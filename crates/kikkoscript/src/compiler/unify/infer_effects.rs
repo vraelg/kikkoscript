@@ -36,13 +36,7 @@ impl Unifier {
         eff: &EffectRow,
     ) -> Result<MatchScrutineeKind, Syntax> {
         let scrut_ty = self.infer(scrutinee, eff)?;
-        let scrut_unsealed = match self.prune_ty(&scrut_ty) {
-            Ty::Named(ref n, ref a) => self
-                .unseal_opaque_alias_ty(n, a)
-                .unwrap_or_else(|| scrut_ty.clone()),
-            _ => scrut_ty.clone(),
-        };
-        let pruned_scrut = self.prune_ty(&scrut_unsealed);
+        let pruned_scrut = self.prune_ty(&scrut_ty);
         let union_has_set_atoms = matches!(
             &pruned_scrut,
             Ty::Union(ms) if ms.iter().any(|m| matches!(
@@ -748,38 +742,6 @@ impl Unifier {
         ok
     }
 
-    /// Returns `true` if matching exact literal singleton `ex` against `ty`
-    /// would pierce a sealed opaque alias/contract whose runtime representation
-    /// overlaps `ex` (including undistributed unions inside intersections such
-    /// as `(Secret | Int) & not "x"`).
-    fn lit_pierces_sealed_opaque(
-        &mut self,
-        ty: &Ty,
-        ex: &Ty,
-        span: &Span,
-        depth: usize,
-    ) -> bool {
-        if depth > 16 {
-            return true;
-        }
-        match self.prune_ty(ty) {
-            Ty::Union(ms) => ms
-                .iter()
-                .any(|m| self.lit_pierces_sealed_opaque(m, ex, span, depth + 1)),
-            Ty::Intersection(ms) => {
-                self.ty_exact_lit_outcome(ty, ex).0
-                    && ms.iter().any(|m| {
-                        !matches!(self.prune_ty(m), Ty::Neg(_))
-                            && self.lit_pierces_sealed_opaque(m, ex, span, depth + 1)
-                    })
-            }
-            Ty::Named(_, _) => {
-                self.ty_exact_lit_outcome(ty, ex).0 && !self.check_subtype_speculative(ex, ty, span)
-            }
-            _ => false,
-        }
-    }
-
     pub(super) fn bind_pattern(
         &mut self,
         pat: &Spanned<Pattern<UniqueSymbol>>,
@@ -837,9 +799,7 @@ impl Unifier {
                         Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
                     ) {
                         let res_exp = self.resolve_ty(expected);
-                        if self.check_subtype_speculative(&ex, &res_exp, span)
-                            && !self.lit_pierces_sealed_opaque(&res_exp, &ex, span, 0)
-                        {
+                        if self.check_subtype_speculative(&ex, &res_exp, span) {
                             return Ok(());
                         }
                         return Err(Syntax::error(

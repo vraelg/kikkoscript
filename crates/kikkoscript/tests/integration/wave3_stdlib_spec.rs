@@ -814,36 +814,33 @@ get-in [:db, :k1] res |> map-option (a -> a + option-or 0 (get-in [:db, :k2] res
         .expect("homogeneous polymorphic `deep-merge` wrapper must succeed");
     assert_eq!(ok_poly_homog, 3);
 
-    // 3. Opaque contract wrapping a Map cannot be deep-merged without re-checking its predicate.
+    // 3. Constructorless opaque contract wrapping a Map is rejected at parse time;
+    //    explicit opaque ADT / opaque record values are atomic overrides in `deep-merge`.
     let err_map_contract = Host::sandbox(200_000)
         .eval_str(
             r#"
 opaque type Single-Map = Map Keyword Int where m -> map-count m == 1
-m1 :: Single-Map = { :a 1 }
-m2 :: Single-Map = { :b 2 }
-a = { :x m1 }
-b = { :x m2 }
-a |> deep-merge b
+0
 "#,
         )
-        .expect_err("deep-merge must reject opaque contract types wrapping `Map` whose predicate could be bypassed");
+        .expect_err("constructorless opaque type contract must be rejected");
     let contract_msg = format!("{err_map_contract:?}");
     assert!(
-        contract_msg.contains("Contract") || contract_msg.contains("deep-merge"),
-        "expected contract deep-merge rejection error, got: {contract_msg}"
+        contract_msg.contains("must declare at least one `|` constructor"),
+        "expected explicit constructor parse error, got: {contract_msg}"
     );
 
-    // Non-map opaque contracts (atomic override) continue to widen cleanly in `deep-merge`.
+    // Non-map opaque record contracts (atomic override) widen cleanly in `deep-merge`.
     let ok_scalar_contract: bool = Host::sandbox(200_000)
         .eval_str_as(
             r#"
-opaque type Port = Int where p -> p > 0
-p :: Port = 80
+opaque record Port = { value :: Int } where p -> p.value > 0
+p :: Port = Port { value = 80 }
 m = { :port p } |> deep-merge { :host "localhost" }
 map-count m == 2
 "#,
         )
-        .expect("non-map opaque contract values in `deep-merge` must work cleanly");
+        .expect("opaque record contract values in `deep-merge` must work cleanly");
     assert!(ok_scalar_contract);
 }
 
@@ -1254,53 +1251,42 @@ true
         .expect("R2-M1 `do ... end` scrutinees in `if-let`/`when-match`/`when-pipe` must compile and pass");
     assert!(m1_ok);
 
-    // R2-M2: Sealed `opaque type` wrapping a `Map` must NOT be deep-merged outside its defining module.
+    // R2-M2: Constructorless opaque alias wrapping a `Map` is rejected at parse time;
+    // explicit-constructor `opaque type` ADTs wrapping a `Map` or `Int` stay atomic
+    // (never recursively merging inner maps) under `deep-merge`.
+    assert!(
+        Host::sandbox(200_000)
+            .check_str("opaque type Cap-Map = Map Keyword Int\n0\n")
+            .is_err(),
+        "constructorless opaque type alias wrapping `Map` must be rejected"
+    );
     let cap_mod = Source::new(
         r#"
-@pub { Cap-Map, single-cap, Token, mk-token }
-opaque type Cap-Map = Map Keyword Int
+@pub { Cap-Map, single-cap, cap-count, Token, mk-token }
+opaque type Cap-Map = | Cap-Map (Map Keyword Int)
 single-cap :: Keyword -> Cap-Map
-single-cap = k -> { k 1 }
+single-cap = k -> Cap-Map { k 1 }
+cap-count :: Cap-Map -> Int
+cap-count = c -> match c do | Cap-Map m -> map-count m end
 
-opaque type Token = Int
+opaque type Token = | Token Int
 mk-token :: Int -> Token
-mk-token = n -> n
+mk-token = n -> Token n
 "#,
         Path::new("src/cap.kk"),
     );
-    let bad_caller = Source::new(
-        r#"
-use cap.{ single-cap }
-forged = { :x (single-cap :a) } |> deep-merge { :x (single-cap :b) }
-forged
-"#,
-        Path::new("src/main.kk"),
-    );
-    let bad_tree = Module::from_parts(
-        bad_caller,
-        vec![Module::from_parts(cap_mod.clone(), vec![])],
-    );
-    let err_sealed = Host::sandbox(200_000)
-        .eval_module(&bad_tree)
-        .expect_err("deep-merge must reject sealed opaque alias wrapping `Map` outside defining module");
-    let sealed_msg = format!("{err_sealed:?}");
-    assert!(
-        sealed_msg.contains("Sealed opaque") || sealed_msg.contains("deep-merge"),
-        "expected sealed opaque map deep-merge error, got: {sealed_msg}"
-    );
-
-    // Non-map sealed opaque alias (`Token = Int`) remains allowed (atomic override).
     let ok_caller = Source::new(
         r#"
-use cap.{ mk-token }
-m = { :t (mk-token 1) } |> deep-merge { :t (mk-token 2) }
-map-count m == 1
+use cap.{ single-cap, cap-count, mk-token }
+m1 = { :x (single-cap :a) } |> deep-merge { :x (single-cap :b) }
+m2 = { :t (mk-token 1) } |> deep-merge { :t (mk-token 2) }
+(option-or 0 (map-option cap-count (:x m1)) == 1) and (map-count m2 == 1)
 "#,
         Path::new("src/main.kk"),
     );
     let ok_tree = Module::from_parts(ok_caller, vec![Module::from_parts(cap_mod, vec![])]);
     let ok_token: bool = Host::sandbox(200_000)
         .eval_module_as(&ok_tree)
-        .expect("non-map sealed opaque alias must remain usable in `deep-merge`");
+        .expect("explicit-constructor opaque ADTs must override atomically in `deep-merge`");
     assert!(ok_token);
 }

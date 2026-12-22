@@ -288,14 +288,6 @@ impl Unifier {
         other: Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
-            return self.unify(&unsealed, &other, span);
-        }
-        if let Ty::Named(n2, a2) = &other {
-            if let Some(unsealed2) = self.unseal_opaque_alias_ty(n2, a2) {
-                return self.unify(&Ty::Named(n, args), &unsealed2, span);
-            }
-        }
         if let Ty::Variant(ref row) = other {
             return self.unify_named_with_variant(&n, &args, row, span);
         }
@@ -317,9 +309,6 @@ impl Unifier {
         args: Vec<Ty>,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
-            return self.unify(&other, &unsealed, span);
-        }
         if let Ty::Variant(ref row) = other {
             return self.unify_named_with_variant(&n, &args, row, span);
         }
@@ -725,12 +714,6 @@ impl Unifier {
                         name: String,
                         fields: Vec<(String, super::PortableTypeExpr)>,
                     },
-                    Alias,
-                    Contract {
-                        is_sealed: bool,
-                        param_count: usize,
-                        base: Option<super::PortableTypeExpr>,
-                    },
                     Other,
                 }
                 let target = match self.lookup_canonical_type_def(n) {
@@ -746,21 +729,6 @@ impl Unifier {
                             param_count: rdef.param_count,
                             name: rdef.name.clone(),
                             fields,
-                        }
-                    }
-                    Some(TypeDef::Alias { .. }) => RecordCheckTarget::Alias,
-                    Some(TypeDef::Contract {
-                        base,
-                        is_opaque,
-                        sealed,
-                        param_count,
-                        ..
-                    }) => {
-                        let is_sealed = *is_opaque && *sealed;
-                        RecordCheckTarget::Contract {
-                            is_sealed,
-                            param_count: *param_count,
-                            base: (!is_sealed && *param_count == args.len()).then(|| base.clone()),
                         }
                     }
                     _ => RecordCheckTarget::Other,
@@ -828,38 +796,6 @@ impl Unifier {
                             }
                         }
                         Ok(())
-                    }
-                    RecordCheckTarget::Alias => {
-                        if let Some(unsealed) = self.unseal_opaque_alias_ty(n, args) {
-                            return self.check_record_constraint_against(&unsealed, rc, span);
-                        }
-                        Err(Syntax::error(
-                            &format!(
-                                "Cannot access fields of opaque type `{}` outside its defining module",
-                                self.resolve_ty(&Ty::Named(n.clone(), args.clone()))
-                            ),
-                            span,
-                        ))
-                    }
-                    RecordCheckTarget::Contract {
-                        is_sealed,
-                        param_count,
-                        base,
-                    } => {
-                        if !is_sealed && param_count == args.len() {
-                            if let Some(base) = base {
-                                let resolved_base =
-                                    self.resolve_portable_type_expr(&base, args, None, span)?;
-                                return self.check_record_constraint_against(&resolved_base, rc, span);
-                            }
-                        }
-                        Err(Syntax::error(
-                            &format!(
-                                "Cannot access fields of sealed opaque contract type `{}` outside its defining module",
-                                self.resolve_ty(&Ty::Named(n.clone(), args.clone()))
-                            ),
-                            span,
-                        ))
                     }
                     RecordCheckTarget::Other => {
                         if rc.fields.is_empty() {
@@ -1404,21 +1340,6 @@ impl Unifier {
             return Ok(());
         }
 
-        // Inside the defining module of an `opaque type` alias/contract, allow
-        // constrained numeric/sequence operations (`p + 1`, `xs ++ ys`) by
-        // unsealing while keeping unconstrained `VarKind::Any` and
-        // `VarKind::DeepMergeClosed` opaque.
-        if matches!(
-            var_kind,
-            VarKind::Seq | VarKind::Numeric | VarKind::Fractional
-        ) {
-            if let Ty::Named(ref name, ref args) = target {
-                if let Some(unsealed) = self.unseal_opaque_alias_ty(name, args) {
-                    return self.bind_ty_var(var, unsealed, span);
-                }
-            }
-        }
-
         // Validate constraint kind (`Seq` / `Numeric` / `Fractional` / `DeepMergeClosed`)
         // against concrete type.
         let target = if matches!(
@@ -1544,8 +1465,8 @@ impl Unifier {
 
     /// Verifies (and propagates `VarKind::DeepMergeClosed` through nested map
     /// type variables) that `ty` is closed under recursive `deep-merge` (never a
-    /// union of two or more `Map` types or a sealed alias/skolem that might hide
-    /// a `Map` inside a union).
+    /// union of two or more `Map` types or a skolem that might hide a `Map`
+    /// inside a union).
     pub(super) fn enforce_deep_merge_closed(
         &mut self,
         ty: &Ty,
@@ -1641,77 +1562,6 @@ impl Unifier {
                 ),
                 span,
             )),
-            Ty::Named(ref n, ref args) => {
-                enum DeepMergeNamed {
-                    Alias {
-                        target: crate::compiler::interface::PortableTypeExpr,
-                        is_opaque: bool,
-                        sealed: bool,
-                    },
-                    Contract {
-                        base: crate::compiler::interface::PortableTypeExpr,
-                    },
-                    Other,
-                }
-                let kind = match self.lookup_canonical_type_def(n) {
-                    Some(super::TypeDef::Alias {
-                        target,
-                        is_opaque,
-                        sealed,
-                        ..
-                    }) => DeepMergeNamed::Alias {
-                        target: target.clone(),
-                        is_opaque: *is_opaque,
-                        sealed: *sealed,
-                    },
-                    Some(super::TypeDef::Contract { base, .. }) => DeepMergeNamed::Contract {
-                        base: base.clone(),
-                    },
-                    _ => DeepMergeNamed::Other,
-                };
-                match kind {
-                    DeepMergeNamed::Alias {
-                        target,
-                        is_opaque,
-                        sealed,
-                    } => {
-                        let resolved_target =
-                            self.resolve_portable_type_expr(&target, args, None, span)?;
-                        if is_opaque && sealed {
-                            let (has_map, has_var) =
-                                self.ty_contains_map_or_var(&resolved_target, depth + 1);
-                            if has_map || has_var {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Sealed opaque type `{}` wraps a `Map` and cannot be deep-merged outside its defining module",
-                                        self.resolve_ty(ty)
-                                    ),
-                                    span,
-                                ));
-                            }
-                            return Ok(());
-                        }
-                        self.enforce_deep_merge_closed(&resolved_target, depth + 1, span)
-                    }
-                    DeepMergeNamed::Contract { base } => {
-                        let resolved_base =
-                            self.resolve_portable_type_expr(&base, args, None, span)?;
-                        let (has_map, has_var) =
-                            self.ty_contains_map_or_var(&resolved_base, depth + 1);
-                        if has_map || has_var {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Contract type `{}` wraps a `Map` and cannot be deep-merged without re-validating its contract predicate",
-                                    self.resolve_ty(ty)
-                                ),
-                                span,
-                            ));
-                        }
-                        Ok(())
-                    }
-                    DeepMergeNamed::Other => Ok(()),
-                }
-            }
             _ => Ok(()),
         }
     }

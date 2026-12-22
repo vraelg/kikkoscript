@@ -3074,9 +3074,9 @@ record Port-Raw = { raw :: String }
 
 net = mod do
     @pub { Port, make, raw }
-    opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make :: Int -> Port can Condition = n -> n
-    raw :: Port -> Int = p -> p + 0
+    opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
+    make :: Int -> Port can Condition = n -> Port { value = n }
+    raw :: Port -> Int = p -> p.value
 end
 use net.{ Port, make, raw }
 

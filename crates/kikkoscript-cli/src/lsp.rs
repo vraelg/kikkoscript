@@ -2999,14 +2999,14 @@ mod tests {
     fn lsp_cross_module_goto_definition_covers_types_traits_impl_opaque_macros_and_live_refresh() {
         let uri_lib = "file:///vpkg2/src/domain.kk";
         let lib_src = concat!(
-            "@pub { Port, Show, render, Box-Item, sub, make-port, wrap-inc }\n", // line 0
-            "opaque type Port = Int where n -> n >= 1 and n <= 65535\n",         // line 1
-            "trait Show a = do\n",                                               // line 2
-            "    render :: a -> String\n",                                       // line 3
-            "end\n",                                                             // line 4
-            "record Box-Item = { val :: Int }\n",                                // line 5
-            "make-port :: Int -> Port can Condition\n",                          // line 6
-            "make-port = n -> n\n",                                              // line 7
+            "@pub { Port, Show, render, Box-Item, sub, make-port, wrap-inc }\n",                 // line 0
+            "opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535\n", // line 1
+            "trait Show a = do\n",                                                               // line 2
+            "    render :: a -> String\n",                                                       // line 3
+            "end\n",                                                                             // line 4
+            "record Box-Item = { val :: Int }\n",                                                // line 5
+            "make-port :: Int -> Port can Condition\n",                                          // line 6
+            "make-port = n -> Port { value = n }\n",                                             // line 7
             "sub = mod do\n",                                                    // line 8
             "    @pub { deep }\n",                                               // line 9
             "    deep = mod do\n",                                               // line 10

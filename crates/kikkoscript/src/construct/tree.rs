@@ -141,7 +141,7 @@ pub struct RecordContract<T, S> {
 pub enum TypeDeclBody<T, S> {
     /// Closed nominal algebraic data type (`| Ctor1 T | Ctor2`).
     Adt(Vec<VariantDef>),
-    /// Type alias (`type Point = { x :: Int, y :: Int }`, or opaque alias inside `mod`).
+    /// Type alias (`type Point = { x :: Int, y :: Int }`).
     Alias(Spanned<TypeExpr>),
     /// Nickel-style boundary contract (`type Port = Int where n -> ...` or
     /// `type Zip = String where /^[0-9]**5$/`), statically verified and lowered
@@ -161,7 +161,7 @@ pub enum TypeDeclBody<T, S> {
 }
 
 /// Surface & IR representation of a named type declaration (`type Tree a = ...`,
-/// `opaque type User-Id = ...`, or `type Port = Int where ...`).
+/// `opaque type User-Id = | User-Id Int`, or `type Port = Int where ...`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeDecl<T, S> {
     pub name: String,

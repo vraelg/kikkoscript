@@ -265,15 +265,12 @@ impl Unifier {
     /// construct (`Union`, `Intersection`, `Neg`, `Singleton`, or `Never`).
     pub(super) fn ty_contains_union(&self, ty: &Ty) -> bool {
         self.ty_dag_any(ty, super::walk::TyDagWalkOpts::default_depth(), false, |ev| {
-            match ev {
+            matches!(
+                ev,
                 super::walk::TyDagEvent::Ty(
                     Ty::Union(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Singleton(_) | Ty::Never,
-                ) => true,
-                super::walk::TyDagEvent::Ty(Ty::Named(name, _)) => {
-                    self.is_unsealed_bidirectional_opaque(name)
-                }
-                _ => false,
-            }
+                )
+            )
         })
     }
 
@@ -607,14 +604,8 @@ impl Unifier {
     }
 
     /// Returns `true` if checking/subtyping against `ty` should use bidirectional
-    /// Hybrid B rules (either explicit unions, closed exact effect rows, or an
-    /// unsealed opaque alias wrapping one).
+    /// Hybrid B rules (either explicit unions or closed exact effect rows).
     pub(super) fn ty_needs_bidirectional(&self, ty: &Ty) -> bool {
-        if let Ty::Named(name, _) = self.prune_ty(ty) {
-            if self.is_unsealed_bidirectional_opaque(&name) {
-                return true;
-            }
-        }
         self.ty_contains_union(ty) || self.ty_has_closed_effect(ty)
     }
 }

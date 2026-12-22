@@ -622,15 +622,15 @@ end
 net = mod do
     @pub { Port, make, raw }
     ;;; Validated TCP port in `1..=65535`.
-    opaque type Port = Int where n -> n >= 1 and n <= 65535
+    opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
 
     ;;; Constructs a validated `Port`.
     make :: Int -> Port can Condition
-    make = n -> n
+    make = n -> Port { value = n }
 
     ;;; Unwraps a validated `Port` back to `Int`.
     raw :: Port -> Int can ()
-    raw = p -> p + 0
+    raw = p -> p.value
 end
 
 ;;; Doubles an integer.
@@ -664,8 +664,8 @@ double = n -> n * 2
             md
         );
         assert!(
-            md.contains("opaque type Port = Int where"),
-            "missing opaque type signature:\n{}",
+            md.contains("opaque record Port = { value :: Int } where"),
+            "missing opaque record signature:\n{}",
             md
         );
         assert!(
@@ -753,17 +753,17 @@ effect Ask-Config
 ;;; Validated port module.
 net = mod do
     ;;; TCP port in 1..65535.
-    opaque type Port = Int where n -> n >= 1 and n <= 65535
+    opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
 
     @pub { Port, make, raw }
 
     ;;; Constructs a validated `Port`.
     make :: Int -> Port can Condition
-    make = n -> n
+    make = n -> Port { value = n }
 
     ;;; Extracts the raw integer port.
     raw :: Port -> Int can ()
-    raw = p -> p + 0
+    raw = p -> p.value
 end
 
 ;;; Computes a fallback port from a default offset.

@@ -49,7 +49,6 @@ enum UnaryKind {
     ContractPred {
         name: String,
         params: Vec<SharedSymbol>,
-        is_opaque: bool,
         base: Spanned<TypeExpr>,
         check_sym: SharedSymbol,
         check_field_name: String,
@@ -472,7 +471,7 @@ impl Desugarer {
                                         CST::Base(Base::TypeDecl(Box::new(TypeDecl {
                                             name: td.name,
                                             params: td.params,
-                                            is_opaque: td.is_opaque,
+                                            is_opaque: false,
                                             body: TypeDeclBody::Alias(te),
                                         }))),
                                         span,
@@ -489,7 +488,6 @@ impl Desugarer {
                                         kind: UnaryKind::ContractPred {
                                             name: td.name,
                                             params: td.params,
-                                            is_opaque: td.is_opaque,
                                             base,
                                             check_sym,
                                             check_field_name,
@@ -788,14 +786,13 @@ impl Desugarer {
                         UnaryKind::ContractPred {
                             name,
                             params,
-                            is_opaque,
                             base,
                             check_sym,
                             check_field_name,
                         } => CST::Base(Base::TypeDecl(Box::new(TypeDecl {
                             name,
                             params,
-                            is_opaque,
+                            is_opaque: false,
                             body: TypeDeclBody::Contract {
                                 base,
                                 predicate: Box::new(val),

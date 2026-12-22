@@ -64,11 +64,6 @@ impl Unifier {
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
         let exp = self.prune_ty(expected);
-        if let Ty::Named(ref name, ref args) = exp {
-            if let Some(unsealed) = self.unseal_opaque_alias_ty(name, args) {
-                return self.check_expr(expr, &unsealed, eff);
-            }
-        }
         let allow_singleton_base_check = (matches!(exp, Ty::Int | Ty::Bool | Ty::String | Ty::Keyword)
             || self.trackers.intersection_arm_ctx.is_some())
             && matches!(

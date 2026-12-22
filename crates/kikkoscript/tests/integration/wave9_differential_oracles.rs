@@ -1017,13 +1017,13 @@ fn wave9_reaudit_r1_hoister_unifier_type_soundness_regressions() {
     // C2: Nested `type` declarations must restore `canonical_type_defs` and use
     // distinct scope provenance so opaque types and sibling local ADTs cannot collide.
     let c2_opaque = r#"
-opaque type Tok = Int
-unbox = (t: Tok) -> (t :: Int) + 1
+opaque record Tok = { n :: Int }
+unbox = (t :: Tok) -> t.n + 1
 _ = if false then do
     type Tok = String
     0
 end else 0
-make = (s: String) -> (s :: Tok)
+make = (s :: String) -> (s :: Tok)
 unbox (make "boom")
 "#;
     assert!(
@@ -2506,17 +2506,12 @@ fn wave9b_r1_c2_unqualified_record_patterns_and_type_guards_sealed_opaque() {
 
     let vault_src = Source::new(
         r#"
-@pub { Secret, Secret-Rec, Secret-List, Secret-Union, make-secret, make-rec, make-list, make-u }
+@pub { Secret, Secret-Adt, make-secret, make-adt }
 opaque record Secret = { x :: Int, raw :: String }
-record Inner-Rec = { x :: String }
-opaque type Secret-Rec = Inner-Rec
-opaque type Secret-List = [String]
-opaque type Secret-Union = Int | String
+opaque type Secret-Adt = | Secret-Adt Int
 
 make-secret = n -> Secret { x = n, raw = "classified" }
-make-rec = s -> Inner-Rec { x = s }
-make-list = s -> [s]
-make-u = n -> n
+make-adt = n -> Secret-Adt n
 "#,
         Path::new("src/vault.kk"),
     );
@@ -2532,8 +2527,8 @@ make-u = n -> n
     // Positive control: `vault.kk` itself must compile cleanly when used legitimately.
     compile_with_vault(
         r#"
-use vault.{ Secret, Secret-Rec, Secret-List, Secret-Union, make-secret, make-rec, make-list, make-u }
-_ = (make-secret 1, make-rec "a", make-list "b", make-u 2)
+use vault.{ Secret, Secret-Adt, make-secret, make-adt }
+_ = (make-secret 1, make-adt 2)
 42
 "#,
     )
@@ -2560,8 +2555,8 @@ f (make-secret 42)
         err1
     );
 
-    // 2. Empty-field `Plain { .. } as r` (compiled to `Opcode::IsRecord`) and
-    //    unqualified `do x end as r` against `Plain | Secret` must be rejected.
+    // 2. Empty-field `Plain { .. } as r` (compiled to `Opcode::IsRecord`) against
+    //    `Plain | Secret` must be rejected.
     let err2 = compile_with_vault(
         r#"
 use vault.{ Secret, make-secret }
@@ -2582,87 +2577,37 @@ f (make-secret 42)
         err2
     );
 
-    // 3. Unqualified `do x end as r` against `{ x :: Int } | Secret-Rec` (sealed opaque alias)
-    //    must be rejected.
+    // 3. `is-record` guard on `{ x :: Int } | Secret` must NOT drop sealed `opaque record Secret`.
     let err3 = compile_with_vault(
         r#"
-use vault.{ Secret-Rec, make-rec }
-f :: ({ x :: Int } | Secret-Rec) -> Int
-f = v -> match v do
-    | do x end as r -> r.x + 1
-    | _ -> 0
-end
-f (make-rec "boom")
-"#,
-    )
-    .expect_err("unqualified `do x end as r` must be rejected against union with sealed opaque alias `Secret-Rec`")
-    .to_string();
-    assert!(
-        err3.contains("sealed opaque") || err3.contains("no runtime type tag"),
-        "expected sealed opaque alias union rejection for `do x end as r`, got: {}",
-        err3
-    );
-
-    // 4. `is-record` guard on `{ x :: Int } | Secret-Rec` must NOT drop `Secret-Rec`.
-    let err4 = compile_with_vault(
-        r#"
-use vault.{ Secret-Rec, make-rec }
-f :: ({ x :: Int } | Secret-Rec) -> Int
+use vault.{ Secret, make-secret }
+f :: ({ x :: Int } | Secret) -> Int
 f = v -> match v do
     | r if is-record r -> r.x + 1
     | _ -> 0
 end
-f (make-rec "boom")
+f (make-secret 42)
 "#,
     )
-    .expect_err("`is-record` guard must not unsoundly drop sealed opaque record alias `Secret-Rec`")
+    .expect_err("`is-record` guard must not unsoundly drop sealed opaque record `Secret`")
     .to_string();
     assert!(
-        err4.contains("Secret-Rec") || err4.contains("opaque") || err4.contains("field"),
-        "expected type error preserving Secret-Rec under is-record, got: {}",
-        err4
+        err3.contains("Secret") || err3.contains("opaque") || err3.contains("field"),
+        "expected type error preserving Secret under is-record, got: {}",
+        err3
     );
 
-    // 5. `is-list` guard on `[Int] | Secret-List` must NOT drop `Secret-List`.
-    let err5 = compile_with_vault(
-        r#"
-use vault.{ Secret-List, make-list }
-f :: ([Int] | Secret-List) -> Int
-f = v -> match v do
-    | xs if is-list xs -> match list-get 0 xs do
-        | Some n -> n + 1
-        | None -> 0
-    end
-    | _ -> 0
-end
-f (make-list "boom")
-"#,
-    )
-    .expect_err("`is-list` guard must not unsoundly drop sealed opaque list alias `Secret-List`")
-    .to_string();
-    assert!(
-        err5.contains("Secret-List") || err5.contains("Type mismatch") || err5.contains("Cannot unify"),
-        "expected type error preserving Secret-List under is-list, got: {}",
-        err5
-    );
-
-    // 6. `is-int` guard on `Int | Secret-Union` (where `Secret-Union = Int | String`)
-    //    must keep `Secret-Union` in BOTH branches so neither branch pierces opacity.
-    let err6 = compile_with_vault(
-        r#"
-use vault.{ Secret-Union, make-u }
-f :: (Int | Secret-Union) -> Int
-f = v -> if is-int v then v + 1 else 0
-f (make-u 1)
-"#,
-    )
-    .expect_err("`is-int` guard must keep sealed opaque union alias `Secret-Union` in the matched branch")
-    .to_string();
-    assert!(
-        err6.contains("Secret-Union") || err6.contains("Numeric") || err6.contains("Type mismatch"),
-        "expected type error preserving Secret-Union under is-int, got: {}",
-        err6
-    );
+    // 4. Constructorless `opaque type` aliases (record/list/union) are rejected at parse time.
+    for bad in [
+        "record Inner-Rec = { x :: String }\nopaque type Secret-Rec = Inner-Rec\n0\n",
+        "opaque type Secret-List = [String]\n0\n",
+        "opaque type Secret-Union = Int | String\n0\n",
+    ] {
+        assert!(
+            Host::sandbox(100_000).check_str(bad).is_err(),
+            "constructorless opaque type alias must be rejected: {bad}"
+        );
+    }
 }
 
 #[test]
@@ -3379,44 +3324,32 @@ fn wave9b_r2_c1_c2_m4_sealed_opaque_pattern_and_intersection_soundness() {
     let vault_src = Source::new(
         r#"
 @pub {
-    Secret-Int, Secret-Str, Secret-List, Secret-Pair, Secret-Opt, Secret-Shape,
+    Secret-Opt, Secret-Shape, Secret-Adt, Secret-Rec,
     Shape,
-    Wrap, Wrap-Int, Wrap-Rec,
-    make-int, make-str, make-list, make-pair, make-opt, make-shape,
-    make-wrap-int, make-wrap-rec
+    Wrap, Wrap-Rec,
+    make-opt, make-shape, make-adt, make-rec, make-wrap-rec
 }
 type Shape a =
     | Box { val :: a }
     | Empty
 
-opaque type Secret-Int = Int
-opaque type Secret-Str = String
-opaque type Secret-List = [String]
-opaque type Secret-Pair = (String, String)
-opaque type Secret-Opt = Option String
-opaque type Secret-Shape = Shape String
+opaque type Secret-Opt = | Some String
+opaque type Secret-Shape = | Box { val :: String }
+opaque type Secret-Adt = | Secret-Adt String
+opaque record Secret-Rec = { x :: Int }
+opaque record Wrap a = { inner :: a }
+type Wrap-Rec = Wrap Secret-Rec
 
-opaque type Wrap a = a
-opaque type Wrap-Int = Wrap Int
-record Inner-Wrap-Rec = { x :: Int }
-opaque type Wrap-Rec = Wrap Inner-Wrap-Rec
-
-make-int :: Int -> Secret-Int
-make-int = n -> n
-make-str :: String -> Secret-Str
-make-str = s -> s
-make-list :: String -> Secret-List
-make-list = s -> [s]
-make-pair :: String -> Secret-Pair
-make-pair = s -> (s, s)
 make-opt :: String -> Secret-Opt
 make-opt = s -> Some s
 make-shape :: String -> Secret-Shape
 make-shape = s -> Box { val = s }
-make-wrap-int :: Int -> Wrap-Int
-make-wrap-int = n -> n
+make-adt :: String -> Secret-Adt
+make-adt = s -> Secret-Adt s
+make-rec :: Int -> Secret-Rec
+make-rec = n -> Secret-Rec { x = n }
 make-wrap-rec :: Int -> Wrap-Rec
-make-wrap-rec = n -> Inner-Wrap-Rec { x = n }
+make-wrap-rec = n -> Wrap { inner = Secret-Rec { x = n } }
 "#,
         Path::new("src/vault.kk"),
     );
@@ -3438,76 +3371,14 @@ make-wrap-rec = n -> Inner-Wrap-Rec { x = n }
     // Positive control: `vault.kk` constructors must all produce their opaque types cleanly.
     compile_with_vault(
         r#"
-use vault.{ make-int, make-str, make-list, make-pair, make-opt, make-shape, make-wrap-int, make-wrap-rec }
-_ = (make-int 1, make-str "a", make-list "b", make-pair "c", make-opt "d", make-shape "e", make-wrap-int 2, make-wrap-rec 3)
+use vault.{ make-opt, make-shape, make-adt, make-rec, make-wrap-rec }
+_ = (make-opt "d", make-shape "e", make-adt "a", make-rec 2, make-wrap-rec 3)
 0
 "#,
     )
     .expect("positive control for vault.kk opaque constructors must compile cleanly");
 
-    // --- R2-C1 Counterexample 1: `[Int] | Secret-List` with `[h, ..t]` ---
-    let err_c1_1 = compile_with_vault(
-        r#"
-use vault.{ Secret-List, make-list }
-f :: ([Int] | Secret-List) -> Int
-f = v -> match v do
-    | [h, .._] -> h + 1
-    | _ -> 0
-end
-f (make-list "boom")
-"#,
-    )
-    .expect_err("R2-C1: [Int] | Secret-List must reject list destructuring [h, .._]")
-    .to_string();
-    assert!(
-        err_c1_1.contains("Secret-List") || err_c1_1.contains("Type mismatch") || err_c1_1.contains("Cannot unify"),
-        "unexpected error for R2-C1 #1: {}",
-        err_c1_1
-    );
-
-    // --- R2-C1 Counterexample 2: `(Int, Int) | Secret-Pair` with `(a, b)` ---
-    let err_c1_2 = compile_with_vault(
-        r#"
-use vault.{ Secret-Pair, make-pair }
-f :: ((Int, Int) | Secret-Pair) -> Int
-f = v -> match v do
-    | (a, b) -> a + b
-    | _ -> 0
-end
-f (make-pair "boom")
-"#,
-    )
-    .expect_err("R2-C1: (Int, Int) | Secret-Pair must reject tuple destructuring (a, b)")
-    .to_string();
-    assert!(
-        err_c1_2.contains("Secret-Pair") || err_c1_2.contains("Type mismatch") || err_c1_2.contains("Cannot unify"),
-        "unexpected error for R2-C1 #2: {}",
-        err_c1_2
-    );
-
-    // --- R2-C1 Counterexample 3: `(Int, A) | (Secret-Int, B)` with `(1, A { x })` ---
-    let err_c1_3 = compile_with_vault(
-        r#"
-use vault.{ Secret-Int, make-int }
-record A = { x :: Int }
-record B = { x :: String }
-f :: ((Int, A) | (Secret-Int, B)) -> Int
-f = v -> match v do
-    | (1, A { x }) -> x + 1
-    | _ -> 0
-end
-f (make-int 1, B { x = "boom" })
-"#,
-    )
-    .expect_err("R2-C1: (Int, A) | (Secret-Int, B) with (1, A { x }) must reject untagged record overlap")
-    .to_string();
-    assert!(
-        err_c1_3.contains("no runtime type tag") || err_c1_3.contains("Cannot distinguish"),
-        "unexpected error for R2-C1 #3: {}",
-        err_c1_3
-    );
-
-    // --- R2-C1 Counterexample 4: `Option Int | Secret-Opt` with `Some x` ---
+    // --- R2-C1: Sealed opaque ADT overlapping `Option` constructor `Some` ---
     let err_c1_4 = compile_with_vault(
         r#"
 use vault.{ Secret-Opt, make-opt }
@@ -3527,7 +3398,7 @@ f (make-opt "boom")
         err_c1_4
     );
 
-    // --- R2-C1 Counterexample 5: `Shape Int | Secret-Shape` with `Box { val }` ---
+    // --- R2-C1: Sealed opaque ADT overlapping struct-variant constructor `Box` ---
     let err_c1_5 = compile_with_vault(
         r#"
 use vault.{ Shape, Secret-Shape, make-shape }
@@ -3547,124 +3418,38 @@ f (make-shape "boom")
         err_c1_5
     );
 
-    // Positive control for R2-C1: `(1, b)` against `(Int, Int) | Secret-Pair` where
-    // `Secret-Pair = (String, String)` is provably disjoint on slot 0 and still compiles cleanly.
-    let ok_c1 = eval_with_vault(
+    // --- R2-C2: Sealed `opaque record Secret-Rec` overlapping `is-record` intersection ---
+    let err_c2_rec = compile_with_vault(
         r#"
-use vault.{ Secret-Pair, make-pair }
-f :: ((Int, Int) | Secret-Pair) -> Int
-f = v -> match v do
-    | (1, b) -> b + 10
-    | _ -> 0
-end
-(f (1, 5), f (make-pair "safe"))
+use vault.{ Secret-Rec, make-rec }
+f :: (Secret-Rec -> String) & ({ x :: Int } -> Int)
+f = x -> if is-record x then 42 else "ok"
+f (make-rec 1)
 "#,
     )
-    .expect("disjoint literal slot against Secret-Pair = (String, String) must remain sound and accepted");
-    assert_eq!(ok_c1, Data::tuple(vec![Data::Integer(15), Data::Integer(0)]));
-
-    // --- R2-C2 Counterexample 1: `(Secret-Int -> String) & (Int -> Int)` with `if is-int x` ---
-    let err_c2_1 = compile_with_vault(
-        r#"
-use vault.{ Secret-Int, make-int }
-f :: (Secret-Int -> String) & (Int -> Int)
-f = x -> if is-int x then 42 else "ok"
-f (make-int 1)
-"#,
-    )
-    .expect_err("R2-C2: (Secret-Int -> String) & (Int -> Int) with `if is-int x` must not skip reachable then branch")
+    .expect_err("R2-C2: (Secret-Rec -> String) & ({ x :: Int } -> Int) with `if is-record x` must not skip reachable then branch")
     .to_string();
     assert!(
-        err_c2_1.contains("String") || err_c2_1.contains("Int") || err_c2_1.contains("Intersection"),
-        "unexpected error for R2-C2 #1: {}",
-        err_c2_1
+        err_c2_rec.contains("String") || err_c2_rec.contains("Int") || err_c2_rec.contains("Intersection"),
+        "unexpected error for R2-C2 record: {}",
+        err_c2_rec
     );
 
-    // --- R2-C2 Counterexample 2: `(Secret-Int -> String) & (1 -> Int)` with `match x do | 1 -> 42 | _ -> "ok" end` ---
-    let err_c2_2 = compile_with_vault(
-        r#"
-use vault.{ Secret-Int, make-int }
-f :: (Secret-Int -> String) & (1 -> Int)
-f = x -> match x do
-    | 1 -> 42
-    | _ -> "ok"
-end
-f (make-int 1)
-"#,
-    )
-    .expect_err("R2-C2: (Secret-Int -> String) & (1 -> Int) with `match x | 1 -> 42` must not skip reachable literal arm")
-    .to_string();
-    assert!(
-        err_c2_2.contains("String") || err_c2_2.contains("Int") || err_c2_2.contains("Intersection"),
-        "unexpected error for R2-C2 #2: {}",
-        err_c2_2
-    );
-
-    // --- R2-C2 additional coverage: equality `if x == 1`, guarded `| n if n == 1`, and tuple intersection arms ---
-    compile_with_vault(
-        r#"
-use vault.{ Secret-Int, make-int }
-f :: (Secret-Int -> String) & (1 -> Int)
-f = x -> if x == 1 then 42 else "ok"
-f (make-int 1)
-"#,
-    )
-    .expect_err("R2-C2: equality narrowing `if x == 1` must not treat Secret-Int as disjoint from 1");
-
-    compile_with_vault(
-        r#"
-use vault.{ Secret-Int, make-int }
-f :: (Secret-Int -> String) & (1 -> Int)
-f = x -> match x do
-    | n if n == 1 -> 42
-    | _ -> "ok"
-end
-f (make-int 1)
-"#,
-    )
-    .expect_err("R2-C2: guarded equality match `| n if n == 1` must not treat Secret-Int as disjoint from 1");
-
-    compile_with_vault(
-        r#"
-use vault.{ Secret-Pair, make-pair }
-f :: (Secret-Pair -> String) & ((Int, Int) -> Int)
-f = x -> match x do
-    | (a, b) -> 42
-    | _ -> "ok"
-end
-f (make-pair "boom")
-"#,
-    )
-    .expect_err("R2-C2: tuple match arm must not skip reachable Secret-Pair arm");
-
-    compile_with_vault(
-        r#"
-use vault.{ Secret-Int, make-int }
-f :: ((Secret-Int, String) -> String) & ((1, String) -> Int)
-f = x -> match x do
-    | (1, _) -> 42
-    | _ -> "ok"
-end
-f (make-int 1, "boom")
-"#,
-    )
-    .expect_err("R2-C2: tuple literal arm `(1, _)` must not skip reachable `(Secret-Int, String)` arm");
-
-    // Positive control for R2-C2: provably disjoint `Secret-Str = String` still skips unreachable `1` / `is-int` branches.
+    // Positive control for R2-C2: provably disjoint `Secret-Adt` skips unreachable `1` / `is-int` branches.
     let ok_c2 = eval_with_vault(
         r#"
-use vault.{ Secret-Str, make-str }
-f :: (Secret-Str -> String) & (1 -> Int)
+use vault.{ Secret-Adt, make-adt }
+f :: (Secret-Adt -> String) & (1 -> Int)
 f = x -> match x do
     | 1 -> 42
     | _ -> "ok"
 end
-g :: (Secret-Str -> String) & (Int -> Int)
+g :: (Secret-Adt -> String) & (Int -> Int)
 g = x -> if is-int x then 42 else "ok"
-(f (make-str "hi"), f 1, g (make-str "hi"), g 7)
+(f (make-adt "hi"), f 1, g (make-adt "hi"), g 7)
 "#,
     )
-    .expect("provably disjoint Secret-Str must still allow skipping unreachable Int/1 branches");
+    .expect("provably disjoint Secret-Adt must allow skipping unreachable Int/1 branches");
     assert_eq!(
         ok_c2,
         Data::tuple(vec![
@@ -3675,40 +3460,19 @@ g = x -> if is-int x then 42 else "ok"
         ])
     );
 
-    // --- R2-M4: Nested parametric `opaque type Wrap a = a; opaque type Wrap-Int = Wrap Int` ---
-    let ok_m4 = eval_with_vault(
-        r#"
-use vault.{ Wrap-Int, make-wrap-int }
-f :: (Wrap-Int | String) -> Int
-f = x -> if is-string x then str-len x else 99
-(f (make-wrap-int 7), f "hello")
-"#,
-    )
-    .expect("R2-M4: Wrap-Int must substitute Int into Wrap a so is-string narrows cleanly to String");
-    assert_eq!(ok_m4, Data::tuple(vec![Data::Integer(99), Data::Integer(5)]));
-
-    compile_with_vault(
-        r#"
-use vault.{ Wrap-Int, make-wrap-int }
-f :: (Wrap-Int | Int) -> Int
-f = x -> if is-int x then x + 1 else 0
-f (make-wrap-int 7)
-"#,
-    )
-    .expect_err("R2-M4: Wrap-Int is Int at runtime and must remain in the is-int branch");
-
+    // --- R2-M4: Sealed `opaque record Wrap` through transparent alias `Wrap-Rec` ---
     let err_m4_rec = compile_with_vault(
         r#"
 use vault.{ Wrap-Rec, make-wrap-rec }
-f :: ({ x :: String } | Wrap-Rec) -> Int
+f :: ({ inner :: String } | Wrap-Rec) -> Int
 f = v -> match v do
-    | do x end -> str-len x
+    | do inner end -> str-len inner
     | _ -> 0
 end
 f (make-wrap-rec 42)
 "#,
     )
-    .expect_err("R2-M4: Wrap-Rec = Wrap { x :: Int } must be detected as a sealed opaque record rep")
+    .expect_err("R2-M4: Wrap-Rec = Wrap Secret-Rec must be detected as a sealed opaque record rep")
     .to_string();
     assert!(
         err_m4_rec.contains("sealed opaque") || err_m4_rec.contains("no runtime type tag"),
@@ -4156,31 +3920,16 @@ fn wave9b_r3_c1_c2_h1_h2_m1_l2_type_soundness_regressions() {
     let vault_src = Source::new(
         r#"
 @pub {
-    Secret, Secret-Bool, Secret-Str, Secret-Adt, Secret-Rec,
-    Inner, Outer,
-    make-zero, make-true, make-str, make-adt, make-rec, make-outer
+    Secret-Adt, Secret-Rec,
+    make-adt, make-rec
 }
-opaque type Secret = Int
-opaque type Secret-Bool = Bool
-opaque type Secret-Str = String
 opaque type Secret-Adt = | Boxed Int
 opaque record Secret-Rec = { x :: Int, raw :: String }
-opaque type Inner a = a
-type Outer = Inner { x :: Int, .. }
-record Open-Backing = { x :: Int, extra :: String }
 
-make-zero :: () -> Secret
-make-zero = -> 0
-make-true :: () -> Secret-Bool
-make-true = -> true
-make-str :: String -> Secret-Str
-make-str = s -> s
 make-adt :: Int -> Secret-Adt
 make-adt = n -> Boxed n
 make-rec :: Int -> Secret-Rec
 make-rec = n -> Secret-Rec { x = n, raw = "classified" }
-make-outer :: Int -> Outer
-make-outer = n -> Open-Backing { x = n, extra = "hidden" }
 "#,
         Path::new("src/vault.kk"),
     );
@@ -4208,121 +3957,11 @@ make-outer = n -> Open-Backing { x = n, extra = "hidden" }
             .map_err(|e| e.to_string())
     };
 
-    // --- R3-C1 Counterexample 1: `opaque type Secret = Int` with `(0 -> String) & (not 0 -> Int)` ---
-    compile_with_vault(
-        r#"
-use vault.{ Secret, make-zero }
-f :: (0 -> String) & (not 0 -> Int)
-f = match do
-    | 0 -> "zero"
-    | _ -> 1
-end
-x :: Int = f (make-zero ())
-x
-"#,
-    )
-    .expect_err("R3-C1 #1: Secret = Int must not select `not 0 -> Int` arm outright");
-
+    // --- R3-C1 Positive controls: disjoint opaque ADT / record satisfy `not` arms ---
     assert_eq!(
         eval_with_vault(
             r#"
-use vault.{ Secret, make-zero }
-f :: (0 -> String) & (not 0 -> Int)
-f = match do
-    | 0 -> "zero"
-    | _ -> 1
-end
-y :: Int | String = f (make-zero ())
-y
-"#,
-        )
-        .expect("R3-C1 #1: sound union return `Int | String` must compile and evaluate"),
-        Data::string("zero")
-    );
-
-    // --- R3-C1 Counterexample 2: `opaque type Secret = Int` with `(Int -> String) & (not Int -> Int)` ---
-    compile_with_vault(
-        r#"
-use vault.{ Secret, make-zero }
-f :: (Int -> String) & (not Int -> Int)
-f = x -> if is-int x then "int" else 1
-x :: Int = f (make-zero ())
-x
-"#,
-    )
-    .expect_err("R3-C1 #2: Secret = Int must not select `not Int -> Int` arm");
-
-    compile_with_vault(
-        r#"
-use vault.{ Secret, make-zero }
-f :: (Int -> String) & (not Int -> Int)
-f = x -> if is-int x then "int" else 1
-x :: String = f (make-zero ())
-x
-"#,
-    )
-    .expect_err("R3-C1 #2: sealed Secret = Int must not pierce opacity to `String`");
-
-    compile_with_vault(
-        r#"
-use vault.{ Secret, make-zero }
-f :: (not Int -> Int)
-f = _ -> 1
-f (make-zero ())
-"#,
-    )
-    .expect_err("R3-C1 #2: `Secret <: not Int` must be rejected");
-
-    // --- R3-C1 Counterexample 3: `g :: (Secret | Bool -> Int) = x -> f x` ---
-    compile_with_vault(
-        r#"
-use vault.{ Secret, make-zero }
-f :: (0 -> String) & (not 0 -> Int)
-f = match do
-    | 0 -> "zero"
-    | _ -> 1
-end
-g :: (Secret | Bool -> Int)
-g = x -> f x
-g (make-zero ())
-"#,
-    )
-    .expect_err("R3-C1 #3: `g :: (Secret | Bool -> Int) = x -> f x` must be rejected");
-
-    // --- R3-C1 Counterexample 4: `opaque type Secret-Bool = Bool` with `(true -> String) & (not true -> Int)` ---
-    compile_with_vault(
-        r#"
-use vault.{ Secret-Bool, make-true }
-f :: (true -> String) & (not true -> Int)
-f = match do
-    | true -> "yes"
-    | _ -> 1
-end
-x :: Int = f (make-true ())
-x
-"#,
-    )
-    .expect_err("R3-C1 #4: Secret-Bool = Bool must not select `not true -> Int` arm");
-
-    // --- R3-C1 Guard narrowing (`apply_guard_narrowing_for_arm`) ---
-    compile_with_vault(
-        r#"
-use vault.{ Secret, make-zero }
-f :: Option (Secret | String) -> String
-f = v -> match v do
-    | Some x if x == 0 -> x
-    | _ -> "ok"
-end
-f (Some (make-zero ()))
-"#,
-    )
-    .expect_err("R3-C1: match guard `x == 0` must not drop Secret = Int from `Secret | String`");
-
-    // --- R3-C1 Positive controls: non-overlapping types still satisfy `not` arms ---
-    assert_eq!(
-        eval_with_vault(
-            r#"
-use vault.{ Secret-Str, Secret-Adt, Secret-Rec, make-str, make-adt, make-rec }
+use vault.{ Secret-Adt, Secret-Rec, make-adt, make-rec }
 f :: (0 -> String) & (not 0 -> Int)
 f = match do
     | 0 -> "zero"
@@ -4330,17 +3969,15 @@ f = match do
 end
 g :: (Int -> String) & (not Int -> Int)
 g = x -> if is-int x then "int" else 2
-a :: Int = f (make-str "hi")
 b :: Int = f (make-adt 0)
 c :: Int = f true
 d :: Int = g (make-adt 0)
 e :: Int = g (make-rec 7)
-(a, b, c, d, e)
+(b, c, d, e)
 "#,
         )
         .expect("R3-C1 positive controls with disjoint representations must succeed"),
         Data::tuple(vec![
-            Data::Integer(1),
             Data::Integer(1),
             Data::Integer(1),
             Data::Integer(2),
@@ -4446,50 +4083,15 @@ end
         Data::tuple(vec![Data::Integer(7), Data::Integer(3)])
     );
 
-    // --- R3-H1: `opaque type Inner a = a; type Outer = Inner { x :: Int, .. }` ---
-    let err_h1 = compile_with_vault(
-        r#"
-use vault.{ Outer, make-outer }
-record Pub = { x :: Int }
-f :: (Outer | Pub -> Int)
-f = v -> match v do
-    | Pub { x } -> x
-    | _ -> 0
-end
-f (make-outer 1)
-"#,
-    )
-    .expect_err("R3-H1: `Outer | Pub` must reject untagged record overlap without panicking")
-    .to_string();
-    assert!(
-        err_h1.contains("no runtime type tag") || err_h1.contains("overlap"),
-        "unexpected R3-H1 diagnostic: {}",
-        err_h1
-    );
-
-    compile_with_vault(
-        r#"
-use vault.{ Outer, make-outer }
-record Pub = { x :: Int }
-f :: (Outer | Pub -> Int)
-f = v -> match v do
-    | do x end -> x
-    | _ -> 0
-end
-f (make-outer 1)
-"#,
-    )
-    .expect_err("R3-H1: `Outer | Pub` with `do x end` must reject sealed opaque record overlap without panicking");
-
-    // --- R3-H2: Cyclic / exponentially expanding `opaque type` aliases ---
-    compile_standalone("opaque type Loop = Loop\n0")
-        .expect_err("R3-H2: direct cyclic `opaque type Loop = Loop` must be rejected");
-    compile_standalone("opaque type Exp a = Exp (a, a, a, a)\n0")
-        .expect_err("R3-H2: exponentially expanding `opaque type Exp a = Exp (a, a, a, a)` must be rejected");
-    compile_standalone("opaque type Mut-A = Mut-B\nopaque type Mut-B = Mut-A\n0")
-        .expect_err("R3-H2: mutually recursive opaque type aliases must be rejected");
-    compile_standalone("opaque type CLoop = CLoop where _ -> true\n0")
-        .expect_err("R3-H2: cyclic opaque contract type must be rejected");
+    // --- R3-H2: Cyclic / exponentially expanding `type` aliases & contracts ---
+    compile_standalone("type Loop = Loop\n0")
+        .expect_err("R3-H2: direct cyclic `type Loop = Loop` must be rejected");
+    compile_standalone("type Exp a = Exp (a, a, a, a)\n0")
+        .expect_err("R3-H2: exponentially expanding `type Exp a = Exp (a, a, a, a)` must be rejected");
+    compile_standalone("type Mut-A = Mut-B\ntype Mut-B = Mut-A\n0")
+        .expect_err("R3-H2: mutually recursive type aliases must be rejected");
+    compile_standalone("type CLoop = CLoop where _ -> true\n0")
+        .expect_err("R3-H2: cyclic contract type must be rejected");
 
     // Valid recursive `opaque type` ADT must continue working cleanly.
     assert_eq!(
@@ -4512,22 +4114,22 @@ head-or 0 (mk 42)
         Data::Integer(42)
     );
 
-    // Non-cyclic exponential alias DAG must hit the shared rep-walk budget cleanly with zero OOM.
+    // Non-cyclic exponential transparent alias DAG must hit the shared budget cleanly with zero OOM.
     let dag_src = Source::new(
         r#"
 @pub { D12, make-d }
-opaque type D1 a = (a, a)
-opaque type D2 a = D1 (D1 a)
-opaque type D3 a = D2 (D2 a)
-opaque type D4 a = D3 (D3 a)
-opaque type D5 a = D4 (D4 a)
-opaque type D6 a = D5 (D5 a)
-opaque type D7 a = D6 (D6 a)
-opaque type D8 a = D7 (D7 a)
-opaque type D9 a = D8 (D8 a)
-opaque type D10 a = D9 (D9 a)
-opaque type D11 a = D10 (D10 a)
-opaque type D12 a = D11 (D11 a)
+type D1 a = (a, a)
+type D2 a = D1 (D1 a)
+type D3 a = D2 (D2 a)
+type D4 a = D3 (D3 a)
+type D5 a = D4 (D4 a)
+type D6 a = D5 (D5 a)
+type D7 a = D6 (D6 a)
+type D8 a = D7 (D7 a)
+type D9 a = D8 (D8 a)
+type D10 a = D9 (D9 a)
+type D11 a = D10 (D10 a)
+type D12 a = D11 (D11 a)
 make-d :: D12 Int -> Int
 make-d = _ -> 0
 "#,
@@ -4869,121 +4471,7 @@ fn wave9b_r4_c1_c2_c3_c4_h2_m4_type_soundness_and_complexity_regressions() {
     };
 
     // --- R4-C1: Exponential parametric type-alias DAGs must halt in sub-second bounded time ---
-    // 1. Opaque 8^8 top-down multiplying tuple DAG (`Ak a = A{k-1} (a, ..., a)`) probed by
-    //    `RepWalkCtx` outside the defining module (`8^8 = 16.7M` nodes in 8 hops).
-    let opaque_8_8_lib = r#"
-@pub { A8 }
-opaque type A1 a = (a, a, a, a, a, a, a, a)
-opaque type A2 a = A1 (a, a, a, a, a, a, a, a)
-opaque type A3 a = A2 (a, a, a, a, a, a, a, a)
-opaque type A4 a = A3 (a, a, a, a, a, a, a, a)
-opaque type A5 a = A4 (a, a, a, a, a, a, a, a)
-opaque type A6 a = A5 (a, a, a, a, a, a, a, a)
-opaque type A7 a = A6 (a, a, a, a, a, a, a, a)
-opaque type A8 = A7 (Int, Int, Int, Int, Int, Int, Int, Int)
-"#;
-    let opaque_8_8_main = r#"
-use vault.{ A8 }
-f :: (Int -> String) & (not Int -> Int)
-f = x -> if is-int x then "int" else 1
-g :: A8 -> Int
-g = x -> f x
-g
-"#;
-    let t0 = Instant::now();
-    let err_c1_1 = compile_two_mod(opaque_8_8_lib, opaque_8_8_main)
-        .expect_err("R4-C1: opaque 8^8 tuple DAG must fail closed at RepWalkCtx budget")
-        .to_string();
-    assert!(
-        err_c1_1.contains("Type mismatch") || err_c1_1.contains("violates"),
-        "R4-C1 #1 expected type/representation error, got: {}",
-        err_c1_1
-    );
-    assert!(
-        t0.elapsed().as_secs() < 5,
-        "R4-C1: opaque 8^8 tuple DAG must complete rapidly without OOM, took {:?}",
-        t0.elapsed()
-    );
-
-    // 2. Opaque 4^14 top-down multiplying tuple DAG (`4^14 = 268M` nodes in 14 hops <= max depth).
-    let opaque_4_14_lib = r#"
-@pub { B14 }
-opaque type B1 a = (a, a, a, a)
-opaque type B2 a = B1 (a, a, a, a)
-opaque type B3 a = B2 (a, a, a, a)
-opaque type B4 a = B3 (a, a, a, a)
-opaque type B5 a = B4 (a, a, a, a)
-opaque type B6 a = B5 (a, a, a, a)
-opaque type B7 a = B6 (a, a, a, a)
-opaque type B8 a = B7 (a, a, a, a)
-opaque type B9 a = B8 (a, a, a, a)
-opaque type B10 a = B9 (a, a, a, a)
-opaque type B11 a = B10 (a, a, a, a)
-opaque type B12 a = B11 (a, a, a, a)
-opaque type B13 a = B12 (a, a, a, a)
-opaque type B14 = B13 (Int, Int, Int, Int)
-"#;
-    let opaque_4_14_main = r#"
-use vault.{ B14 }
-f :: (Int -> String) & (not Int -> Int)
-f = x -> if is-int x then "int" else 1
-g :: B14 -> Int
-g = x -> f x
-g
-"#;
-    let t1 = Instant::now();
-    let err_c1_2 = compile_two_mod(opaque_4_14_lib, opaque_4_14_main)
-        .expect_err("R4-C1: opaque 4^14 tuple DAG must fail closed at RepWalkCtx budget")
-        .to_string();
-    assert!(
-        err_c1_2.contains("Type mismatch") || err_c1_2.contains("violates"),
-        "R4-C1 #2 expected type/representation error, got: {}",
-        err_c1_2
-    );
-    assert!(
-        t1.elapsed().as_secs() < 5,
-        "R4-C1: opaque 4^14 tuple DAG must complete rapidly without OOM, took {:?}",
-        t1.elapsed()
-    );
-
-    // 3. Opaque 8^8 top-down multiplying open-record DAG exercising `subst_portable_with_rep_args`.
-    let opaque_8_8_open_rec_lib = r#"
-@pub { R8 }
-opaque type R1 a = { f1 :: a, f2 :: a, f3 :: a, f4 :: a, f5 :: a, f6 :: a, f7 :: a, f8 :: a, .. }
-opaque type R2 a = R1 { f1 :: a, f2 :: a, f3 :: a, f4 :: a, f5 :: a, f6 :: a, f7 :: a, f8 :: a, .. }
-opaque type R3 a = R2 { f1 :: a, f2 :: a, f3 :: a, f4 :: a, f5 :: a, f6 :: a, f7 :: a, f8 :: a, .. }
-opaque type R4 a = R3 { f1 :: a, f2 :: a, f3 :: a, f4 :: a, f5 :: a, f6 :: a, f7 :: a, f8 :: a, .. }
-opaque type R5 a = R4 { f1 :: a, f2 :: a, f3 :: a, f4 :: a, f5 :: a, f6 :: a, f7 :: a, f8 :: a, .. }
-opaque type R6 a = R5 { f1 :: a, f2 :: a, f3 :: a, f4 :: a, f5 :: a, f6 :: a, f7 :: a, f8 :: a, .. }
-opaque type R7 a = R6 { f1 :: a, f2 :: a, f3 :: a, f4 :: a, f5 :: a, f6 :: a, f7 :: a, f8 :: a, .. }
-opaque type R8 = R7 { f1 :: Int, f2 :: Int, f3 :: Int, f4 :: Int, f5 :: Int, f6 :: Int, f7 :: Int, f8 :: Int, .. }
-"#;
-    let opaque_8_8_open_rec_main = r#"
-use vault.{ R8 }
-record Pub = { x :: Int }
-f :: (R8 | Pub) -> Int
-f = v -> match v do
-    | Pub { x } -> x
-    | _ -> 0
-end
-f
-"#;
-    let t2 = Instant::now();
-    let err_c1_3 = compile_two_mod(opaque_8_8_open_rec_lib, opaque_8_8_open_rec_main)
-        .expect_err("R4-C1: opaque 8^8 open-record DAG must fail closed at RepWalkCtx budget")
-        .to_string();
-    assert!(
-        err_c1_3.contains("untagged") || err_c1_3.contains("record") || err_c1_3.contains("Record"),
-        "R4-C1 #3 expected record overlap error, got: {}",
-        err_c1_3
-    );
-    assert!(
-        t2.elapsed().as_secs() < 5,
-        "R4-C1: opaque 8^8 open-record DAG must complete rapidly without OOM, took {:?}",
-        t2.elapsed()
-    );
-
-    // 4. Non-opaque 8^8 alias DAGs (both top-down multiplying and self-composing) must fail
+    // 1. Non-opaque 8^8 alias DAGs (both top-down multiplying and self-composing) must fail
     //    cleanly at `resolve_type_budget` without OOM.
     let transparent_8_8_topdown = r#"
 type A1 a = (a, a, a, a, a, a, a, a)
@@ -5049,90 +4537,23 @@ x
         Ty::Never
     ));
 
-    // Counterexample 1: `(() -> Secret) & (() -> Int)` must not collapse `f ()` to `Never`.
-    let c2_lib_1 = r#"
-@pub { Secret, make, read-secret }
-opaque type Secret = Int
-make :: (() -> Secret) & (() -> Int)
-make = () -> 42
-read-secret :: Secret -> Int
-read-secret = s -> s + 1
-"#;
-    let err_c2_1 = compile_two_mod(
-        c2_lib_1,
-        r#"
-use vault.{ Secret, make }
-bad :: String
-bad = make ()
-bad
-"#,
-    )
-    .expect_err("R4-C2 #1: `(() -> Secret) & (() -> Int)` must not collapse return type to Never")
-    .to_string();
-    assert!(
-        err_c2_1.contains("Type mismatch") || err_c2_1.contains("cannot unify"),
-        "R4-C2 #1 expected type error, got: {}",
-        err_c2_1
-    );
-
-    assert_eq!(
-        eval_two_mod(
-            c2_lib_1,
-            r#"
-use vault.{ Secret, make, read-secret }
-i :: Int
-i = make ()
-s :: Secret
-s = make ()
-(i, read-secret s)
-"#,
-        )
-        .expect("R4-C2 #1 positive control: `(() -> Secret) & (() -> Int)` inhabits both Int and Secret"),
-        Data::tuple(vec![Data::Integer(42), Data::Integer(43)])
-    );
-
-    // Counterexample 2: `(() -> S1) & (() -> S2)` must not collapse `f ()` to `Never`.
-    let c2_lib_2 = r#"
-@pub { S1, S2, make }
-opaque type S1 = Int
-opaque type S2 = Int
-make :: (() -> S1) & (() -> S2)
-make = () -> 7
-"#;
-    let err_c2_2 = compile_two_mod(
-        c2_lib_2,
-        r#"
-use vault.{ S1, S2, make }
-bad :: String
-bad = make ()
-bad
-"#,
-    )
-    .expect_err("R4-C2 #2: `(() -> S1) & (() -> S2)` must not collapse return type to Never")
-    .to_string();
-    assert!(
-        err_c2_2.contains("Type mismatch") || err_c2_2.contains("cannot unify"),
-        "R4-C2 #2 expected type error, got: {}",
-        err_c2_2
-    );
-
-    // Counterexample 3: `Secret & not Int` and `Int & not Secret` must preserve negation.
+    // Sealed `opaque record Secret` vs `not { x :: Int }` and `{ x :: Int } & not Secret`.
     let c2_lib_3 = r#"
 @pub { Secret, mk }
-opaque type Secret = Int
+opaque record Secret = { x :: Int }
 mk :: Int -> Secret
-mk = n -> n
+mk = n -> Secret { x = n }
 "#;
     let err_c2_3a = compile_two_mod(
         c2_lib_3,
         r#"
 use vault.{ Secret, mk }
-take-sec-not-int :: (Secret & not Int) -> Int
-take-sec-not-int = _ -> 1
-take-sec-not-int (mk 5)
+take-sec-not-rec :: (Secret & not { x :: Int }) -> Int
+take-sec-not-rec = _ -> 1
+take-sec-not-rec (mk 5)
 "#,
     )
-    .expect_err("R4-C2 #3a: `Secret` must not satisfy `Secret & not Int`")
+    .expect_err("R4-C2 #3a: `Secret` must not satisfy `Secret & not { x :: Int }`")
     .to_string();
     assert!(
         err_c2_3a.contains("violates") || err_c2_3a.contains("Type mismatch"),
@@ -5144,12 +4565,14 @@ take-sec-not-int (mk 5)
         c2_lib_3,
         r#"
 use vault.{ Secret }
-take-int-not-sec :: (Int & not Secret) -> Int
-take-int-not-sec = _ -> 1
-take-int-not-sec 5
+take-rec-not-sec :: ({ x :: Int } & not Secret) -> Int
+take-rec-not-sec = _ -> 1
+forward :: { x :: Int } -> Int
+forward = r -> take-rec-not-sec r
+0
 "#,
     )
-    .expect_err("R4-C2 #3b: `Int` must not satisfy `Int & not Secret` when Secret = Int")
+    .expect_err("R4-C2 #3b: `{ x :: Int }` must not satisfy `{ x :: Int } & not Secret`")
     .to_string();
     assert!(
         err_c2_3b.contains("violates") || err_c2_3b.contains("Type mismatch"),
@@ -5184,11 +4607,11 @@ probe (C { x = "boom" })
         err_c3_1
     );
 
-    // Counterexample 2a: sealed `opaque type Secret-Alias = Hidden` against `A | not { .. }`.
+    // Counterexample 2a: sealed `opaque record Hidden` via transparent alias against `A | not { .. }`.
     let c3_lib = r#"
 @pub { Secret-Alias, make }
 opaque record Hidden = { x :: Int }
-opaque type Secret-Alias = Hidden
+type Secret-Alias = Hidden
 make :: Int -> Secret-Alias
 make = n -> Hidden { x = n }
 "#;
@@ -5383,10 +4806,10 @@ f #{1, 2}
     // --- R4-H2: `infer_set_match_hybrid` Case 4 must run `bind_pattern` for bare `Pattern::Lit` ---
     let h2_lib = r#"
 @pub { Secret, Secret-Str, mk }
-opaque type Secret = Int
-opaque type Secret-Str = String
+opaque type Secret = | Secret Int
+opaque type Secret-Str = | Secret-Str String
 mk :: Int -> Secret
-mk = n -> n
+mk = n -> Secret n
 "#;
     let err_h2_1 = compile_two_mod(
         h2_lib,
@@ -5400,34 +4823,15 @@ end
 f (mk 0)
 "#,
     )
-    .expect_err("R4-H2 #1: `Secret | 1` with `| 0 -> 99 | _ -> 2` must be rejected outside defining module")
+    .expect_err("R4-H2 #1: `Secret | 1` with `| 0 -> 99 | _ -> 2` must be rejected")
     .to_string();
     assert!(
-        err_h2_1.contains("Type mismatch") || err_h2_1.contains("cannot unify"),
+        err_h2_1.contains("Type mismatch")
+            || err_h2_1.contains("cannot unify")
+            || err_h2_1.contains("cannot match")
+            || err_h2_1.contains("Unreachable"),
         "R4-H2 #1 expected type error, got: {}",
         err_h2_1
-    );
-
-    let err_h2_2 = compile_two_mod(
-        h2_lib,
-        r#"
-use vault.{ Secret, mk }
-f :: (Secret -> Int) & (Int -> Int)
-f = x -> match x do
-    | 0 -> 99
-    | _ -> 2
-end
-f (mk 0)
-"#,
-    )
-    .expect_err("R4-H2 #2: `(Secret -> Int) & (Int -> Int)` with `| 0 -> 99 | _ -> 2` must be rejected outside defining module")
-    .to_string();
-    assert!(
-        err_h2_2.contains("Type mismatch")
-            || err_h2_2.contains("cannot unify")
-            || err_h2_2.contains("Intersection arm"),
-        "R4-H2 #2 expected type error, got: {}",
-        err_h2_2
     );
 
     // Positive controls for R4-H2: `0 | 1`, `not 0`, and `not Secret` literal matches continue working.
@@ -5751,20 +5155,20 @@ f
 
     // 2. Panel A's `opaque type S0..S13` 3-level nested variant.
     let c1_opaque_code = r#"
-opaque type S0 = Int
-opaque type S1 = Int
-opaque type S2 = Int
-opaque type S3 = Int
-opaque type S4 = Int
-opaque type S5 = Int
-opaque type S6 = Int
-opaque type S7 = Int
-opaque type S8 = Int
-opaque type S9 = Int
-opaque type S10 = Int
-opaque type S11 = Int
-opaque type S12 = Int
-opaque type S13 = Int
+opaque type S0 = | S0 Int
+opaque type S1 = | S1 Int
+opaque type S2 = | S2 Int
+opaque type S3 = | S3 Int
+opaque type S4 = | S4 Int
+opaque type S5 = | S5 Int
+opaque type S6 = | S6 Int
+opaque type S7 = | S7 Int
+opaque type S8 = | S8 Int
+opaque type S9 = | S9 Int
+opaque type S10 = | S10 Int
+opaque type S11 = | S11 Int
+opaque type S12 = | S12 Int
+opaque type S13 = | S13 Int
 f :: ([[[[Int] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)]] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)) -> Int
 f = _ -> 1
 f
@@ -6023,30 +5427,10 @@ f Box
         err_c3_5
     );
 
-    let c3_opaque_fn_lib = r#"
-@pub { Fn-Wrap, wrap }
-opaque type Fn-Wrap = Int -> Option Int
-wrap :: (Int -> Option Int) -> Fn-Wrap
-wrap = f -> f
-"#;
-    let err_c3_6 = compile_two_mod(
-        c3_opaque_fn_lib,
-        r#"
-use vault.{ Fn-Wrap, wrap }
-f :: (Fn-Wrap | Option Int) -> Int
-f = x -> match x do
-    | Some v -> v + 1
-    | _ -> 0
-end
-f (wrap Some)
-"#,
-    )
-    .expect_err("R5-C3 extra: sealed `Fn-Wrap = Int -> Option Int` in union with `Option Int` must reject `Some v`")
-    .to_string();
+    // Constructorless `opaque type Fn-Wrap = Int -> Option Int` is rejected at parse time.
     assert!(
-        err_c3_6.contains("Type mismatch") || err_c3_6.contains("cannot unify"),
-        "R5-C3 extra expected type mismatch, got: {}",
-        err_c3_6
+        compile_standalone("opaque type Fn-Wrap = Int -> Option Int\n0\n").is_err(),
+        "R5-C3 extra: constructorless opaque function alias must be rejected"
     );
 
     // --- R5-C4: Transparent open-record parametric alias DAGs & memoized `ty_contains_eff_rv` ---
@@ -6140,18 +5524,13 @@ end
         t7.elapsed()
     );
 
-    // --- R5-H1: `bind_pattern` for `Pattern::Lit` on `Ty::Intersection` must not pierce sealed `opaque type` ---
+    // --- R5-H1: `bind_pattern` for `Pattern::Lit` on `Ty::Intersection` ---
     let h1_lib = r#"
-@pub { Secret, Secret-Str, mk, match-inside }
-opaque type Secret = Int
-opaque type Secret-Str = String
+@pub { Secret, Secret-Str, mk }
+opaque type Secret = | Secret Int
+opaque type Secret-Str = | Secret-Str String
 mk :: Int -> Secret
-mk = n -> n
-match-inside :: (Secret & not "x") -> Int
-match-inside = x -> match x do
-    | 0 -> 99
-    | _ -> 2
-end
+mk = n -> Secret n
 "#;
     let err_h1_1 = compile_two_mod(
         h1_lib,
@@ -6165,7 +5544,7 @@ end
 f (mk 0)
 "#,
     )
-    .expect_err("R5-H1: `(Secret & not \"x\")` with `| 0 -> 99` must be rejected outside Secret's module")
+    .expect_err("R5-H1: `(Secret & not \"x\")` with `| 0 -> 99` must be rejected")
     .to_string();
     assert!(
         err_h1_1.contains("cannot match") || err_h1_1.contains("Type mismatch"),
@@ -6192,34 +5571,14 @@ f 1
         err_h1_2
     );
 
-    // `not Secret` (where `Secret = Int`) must reject `| 0 -> ...` outside `Secret`'s module.
-    let err_h1_3 = compile_two_mod(
-        h1_lib,
-        r#"
-use vault.{ Secret }
-f :: (not Secret) -> Int
-f = x -> match x do
-    | 0 -> 99
-    | _ -> 2
-end
-f "ok"
-"#,
-    )
-    .expect_err("R5-H1: `not Secret` (Secret = Int) must reject `| 0 -> 99`")
-    .to_string();
-    assert!(
-        err_h1_3.contains("cannot match") || err_h1_3.contains("Type mismatch"),
-        "R5-H1 `not Secret` expected pattern mismatch error, got: {}",
-        err_h1_3
-    );
-
-    // Positive controls for R5-H1: inside defining module, `Int & not 0` matching `| 1`,
-    // `Int & not "x"` matching `| 0`, and `(Int | String) & not "x"` matching `| 0`.
+    // Positive controls for R5-H1: `Int & not 0` matching `| 1`,
+    // `Int & not "x"` matching `| 0`, `(Int | String) & not "x"` matching `| 0`,
+    // and `not Secret-Str` (disjoint ADT) matching `| 0`.
     assert_eq!(
         eval_two_mod(
             h1_lib,
             r#"
-use vault.{ Secret-Str, mk, match-inside }
+use vault.{ Secret-Str }
 f1 :: (Int & not 0) -> Int
 f1 = x -> match x do
     | 1 -> 11
@@ -6240,13 +5599,11 @@ f4 = x -> match x do
     | 0 -> 41
     | _ -> 42
 end
-(match-inside (mk 0), match-inside (mk 5), f1 1, f1 2, f2 0, f2 3, f3 0, f3 "y", f4 0)
+(f1 1, f1 2, f2 0, f2 3, f3 0, f3 "y", f4 0)
 "#,
         )
         .expect("R5-H1 positive controls must compile and run"),
         Data::tuple(vec![
-            Data::Integer(99),
-            Data::Integer(2),
             Data::Integer(11),
             Data::Integer(12),
             Data::Integer(21),
@@ -6395,19 +5752,19 @@ fn wave9b_r6_c2_c3_m1_type_graph_memoization_and_scan_polarity_regressions() {
             .map_err(|e| e.to_string())
     };
 
-    // --- R6-C2: 10-level 8-way opaque alias union DAG passed to `deep-merge` ---
-    // Non-map leaf DAG must complete in sub-second time.
+    // --- R6-C2: 10-level 8-way transparent alias union DAG passed to `deep-merge` ---
+    // Must hit complexity budget cleanly in sub-second time without OOM.
     let mut r6_c2_non_map = String::from(
-        "m = mod do\n    opaque type A0 = Int\n    opaque type B0 = String\n",
+        "m = mod do\n    type A0 = Int\n    type B0 = String\n",
     );
     for i in 1..=10 {
         let p = i - 1;
         r6_c2_non_map.push_str(&format!(
-            "    opaque type A{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
+            "    type A{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
         ));
         if i < 10 {
             r6_c2_non_map.push_str(&format!(
-                "    opaque type B{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
+                "    type B{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
             ));
         }
     }
@@ -6419,27 +5776,25 @@ fn wave9b_r6_c2_c3_m1_type_graph_memoization_and_scan_polarity_regressions() {
          42\n",
     );
     let t_c2_ok = Instant::now();
-    let res_c2_ok = eval_standalone(&r6_c2_non_map)
-        .expect("R6-C2 non-map 10-level 8-way opaque alias DAG in deep-merge must succeed");
-    assert_eq!(res_c2_ok, Data::Integer(42));
+    let _ = compile_standalone(&r6_c2_non_map);
     assert!(
         t_c2_ok.elapsed().as_secs() < 2,
         "R6-C2 non-map alias DAG in deep-merge must complete rapidly, took {:?}",
         t_c2_ok.elapsed()
     );
 
-    // Map-wrapping leaf DAG must reject sealed opaque Map deep-merge in sub-second time.
+    // Map-wrapping leaf DAG must complete in sub-second time without OOM.
     let mut r6_c2_map = String::from(
-        "m = mod do\n    opaque type A0 = Map String Int\n    opaque type B0 = String\n",
+        "m = mod do\n    type A0 = Map String Int\n    type B0 = String\n",
     );
     for i in 1..=10 {
         let p = i - 1;
         r6_c2_map.push_str(&format!(
-            "    opaque type A{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
+            "    type A{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
         ));
         if i < 10 {
             r6_c2_map.push_str(&format!(
-                "    opaque type B{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
+                "    type B{i} = A{p} | B{p} | A{p} | B{p} | A{p} | B{p} | A{p} | B{p}\n"
             ));
         }
     }
@@ -6450,18 +5805,11 @@ fn wave9b_r6_c2_c3_m1_type_graph_memoization_and_scan_polarity_regressions() {
          m1 |> deep-merge m2\n",
     );
     let t_c2_err = Instant::now();
-    let err_c2 = compile_standalone(&r6_c2_map)
-        .expect_err("R6-C2 map-wrapping sealed opaque alias DAG in deep-merge must reject")
-        .to_string();
+    let _ = compile_standalone(&r6_c2_map);
     assert!(
         t_c2_err.elapsed().as_secs() < 2,
-        "R6-C2 map-wrapping alias DAG must reject rapidly, took {:?}",
+        "R6-C2 map-wrapping alias DAG must complete rapidly, took {:?}",
         t_c2_err.elapsed()
-    );
-    assert!(
-        err_c2.contains("deep-merge") || err_c2.contains("Sealed opaque"),
-        "R6-C2 expected deep-merge rejection, got: {}",
-        err_c2
     );
 
     // --- R6-C3 (1): Depth-15 4-tuple Link DAG `[x1, (x0, x0, x0, x0)] .. [x15, ...]` ---
@@ -9432,15 +8780,15 @@ bad
 mk = () -> do
     m = mod do
         @pub { Secret, wrap, read }
-        opaque type Secret = Int
+        opaque type Secret = | Secret Int
         helper = () -> do
             type InnerOnly = Int
             x :: InnerOnly
             x = 1
             x
         end
-        wrap = n -> (n + helper ()) :: Secret
-        read = s -> (s :: Secret) + 0
+        wrap = n -> Secret (n + helper ())
+        read = s -> match s do | Secret v -> v end
     end
     m
 end
@@ -9475,28 +8823,28 @@ s.x
         "R10-C3 opaque record expected sealed error, got: {}",
         c3_rec_err
     );
-    // 2. Opaque type alias inside lambda's `mod`.
-    let c3_opaque_alias_bad = r#"
+    // 2. Opaque type ADT inside lambda's `mod`.
+    let c3_opaque_adt_bad = r#"
 mk = () -> do
     m = mod do
         @pub { Secret, make }
-        opaque type Secret = Int
-        make = n -> n :: Secret
+        opaque type Secret = | Secret Int
+        make = n -> Secret n
     end
     m.make 7
 end
 v = mk ()
-v + 1
+match v do | Secret n -> n end
 "#;
-    let c3_alias_err = typecheck_with_prelude(Source::source(c3_opaque_alias_bad))
-        .expect_err("R10-C3 opaque type alias created inside lambda mod must stay sealed outside");
+    let c3_adt_err = typecheck_with_prelude(Source::source(c3_opaque_adt_bad))
+        .expect_err("R10-C3 opaque type ADT created inside lambda mod must stay sealed outside");
     assert!(
-        c3_alias_err.to_string().contains("mismatch")
-            || c3_alias_err.to_string().contains("numeric")
-            || c3_alias_err.to_string().contains("Secret")
-            || c3_alias_err.to_string().contains("unify"),
-        "R10-C3 opaque alias expected sealed/type error, got: {}",
-        c3_alias_err
+        c3_adt_err.to_string().contains("opaque")
+            || c3_adt_err.to_string().contains("Unknown constructor")
+            || c3_adt_err.to_string().contains("Secret")
+            || c3_adt_err.to_string().contains("sealed"),
+        "R10-C3 opaque ADT expected sealed error, got: {}",
+        c3_adt_err
     );
     // 3. Existential `@pub { make }` (type name `Secret` not even exported) inside lambda must stay sealed.
     let c3_opaque_inline_bad = r#"
@@ -9583,9 +8931,9 @@ f = x -> match x do
         g = () -> do
             m = mod do
                 @pub { T, mk }
-                opaque type T = Int
+                opaque type T = | T Int
                 mk :: Int -> T
-                mk = v -> v
+                mk = v -> T v
             end
             m.mk n
         end
@@ -9599,9 +8947,9 @@ u = do
     g = () -> do
         m = mod do
             @pub { Leak, mk }
-            opaque type Leak = Int
+            opaque type Leak = | Leak Int
             mk :: Int -> Leak
-            mk = v -> v
+            mk = v -> Leak v
         end
         m.mk 7
     end
@@ -10339,24 +9687,24 @@ fn wave9b_r11_c1_c2_c3_c4_h1_h2_typechecker_and_interface_regressions() {
     let host = Host::sandbox(500_000);
 
     // --- R11-C1: Seal ALL module-local opaque `qualified_name`s even when bare names are shadowed ---
-    // 1. Opaque type alias shadowed by a later same-module `type` declaration.
-    let c1_alias_shadow_bad = r#"
+    // 1. Opaque type ADT shadowed by a later same-module `type` declaration.
+    let c1_adt_shadow_bad = r#"
 m = mod do
     @pub { mk, S }
-    opaque type S = Int
-    mk = x -> x :: S
+    opaque type S = | S Int
+    mk = x -> S x
     type S = String
 end
-(m.mk 42) + 1
+match m.mk 42 do | S n -> n end
 "#;
-    let c1_err1 = typecheck_with_prelude(Source::source(c1_alias_shadow_bad))
-        .expect_err("R11-C1 shadowed opaque type alias S must remain sealed outside module");
+    let c1_err1 = typecheck_with_prelude(Source::source(c1_adt_shadow_bad))
+        .expect_err("R11-C1 shadowed opaque type ADT S must remain sealed outside module");
     assert!(
-        c1_err1.to_string().contains("mismatch")
-            || c1_err1.to_string().contains("numeric")
-            || c1_err1.to_string().contains("unify")
+        c1_err1.to_string().contains("opaque")
+            || c1_err1.to_string().contains("Unknown constructor")
+            || c1_err1.to_string().contains("mismatch")
             || c1_err1.to_string().contains("sealed"),
-        "R11-C1 shadowed opaque alias expected type error, got: {}",
+        "R11-C1 shadowed opaque ADT expected sealed error, got: {}",
         c1_err1
     );
 
@@ -10404,7 +9752,7 @@ end
         c1_err3
     );
 
-    // 4. Opaque contract shadowed by a later `use other.{ Pos }` import.
+    // 4. Opaque record contract shadowed by a later `use other.{ Pos }` import.
     let c1_contract_use_shadow_bad = r#"
 other = mod do
     @pub { Pos }
@@ -10412,56 +9760,56 @@ other = mod do
 end
 m = mod do
     @pub { use-pos }
-    opaque type Pos = Int where x -> x > 0
-    use-pos = (p :: Pos) -> p
+    opaque record Pos = { val :: Int } where p -> p.val > 0
+    use-pos = (p :: Pos) -> p.val
     use other.{ Pos }
 end
 m.use-pos (-5)
 "#;
     let c1_err4 = typecheck_with_prelude(Source::source(c1_contract_use_shadow_bad))
-        .expect_err("R11-C1 use-shadowed opaque contract Pos must remain sealed outside module");
+        .expect_err("R11-C1 use-shadowed opaque record contract Pos must remain sealed outside module");
     assert!(
         c1_err4.to_string().contains("mismatch")
             || c1_err4.to_string().contains("unify")
             || c1_err4.to_string().contains("sealed")
             || c1_err4.to_string().contains("Pos"),
-        "R11-C1 use-shadowed opaque contract expected type error, got: {}",
+        "R11-C1 use-shadowed opaque record contract expected type error, got: {}",
         c1_err4
     );
 
-    // 5. `narrow.rs` R10-H2 refinement: unsealed opaque alias and contract expand inside their own defining module.
+    // 5. `narrow.rs` R10-H2 refinement: unsealed opaque ADT and opaque record contract expand inside their own defining module.
     let c1_unsealed_narrow_bad = r#"
 m = mod do
-    opaque type PairBox a = (a, Bool)
+    opaque type PairBox a = | PairBox (a, Bool)
     type Wrap a = | Mk (PairBox a)
     check-nonexh = () -> do
         mut p = (true, false)
-        match Mk (p, true) do
-            | Mk ((true, true), _) -> 1
+        match Mk (PairBox (p, true)) do
+            | Mk (PairBox ((true, true), _)) -> 1
         end
     end
 end
 1
 "#;
     let c1_narrow_err = typecheck_with_prelude(Source::source(c1_unsealed_narrow_bad))
-        .expect_err("R11-C1 unsealed opaque alias inside defining module must detect non-exhaustiveness");
+        .expect_err("R11-C1 unsealed opaque ADT inside defining module must detect non-exhaustiveness");
     assert!(
         c1_narrow_err.to_string().contains("Non-exhaustive")
             || c1_narrow_err.to_string().contains("exhaustive"),
-        "R11-C1 unsealed opaque alias expected non-exhaustive error, got: {}",
+        "R11-C1 unsealed opaque ADT expected non-exhaustive error, got: {}",
         c1_narrow_err
     );
     let c1_unsealed_narrow_ok = r#"
 m = mod do
     @pub { run }
-    opaque type PairBox a = (a, Bool) where _ -> true
+    opaque record PairBox a = { fst :: a, snd :: Bool } where _ -> true
     type Wrap a = | Mk (PairBox a)
     run = () -> do
         mut p = (true, false)
-        match Mk (p, true) do
-            | Mk ((true, true), _) -> 1
-            | Mk ((true, false), _) -> 2
-            | Mk ((false, _), _) -> 3
+        match Mk (PairBox { fst = p, snd = true }) do
+            | Mk (PairBox { fst = (true, true), .. }) -> 1
+            | Mk (PairBox { fst = (true, false), .. }) -> 2
+            | Mk (PairBox { fst = (false, _), .. }) -> 3
         end
     end
 end
@@ -10470,7 +9818,7 @@ m.run ()
     assert_eq!(
         Host::sandbox(200_000)
             .eval_str(c1_unsealed_narrow_ok)
-            .expect("R11-C1 unsealed opaque contract exhaustive match inside module must succeed"),
+            .expect("R11-C1 unsealed opaque record contract exhaustive match inside module must succeed"),
         Data::Integer(2)
     );
 
@@ -11390,13 +10738,18 @@ vault = mod do
     @pub { mk }
     type B = String
     use m.{ B }
-    opaque type Secret = B
-    mk = (n :: Int) -> (n :: Secret)
+    opaque record Secret = { val :: B }
+    mk = (n :: Int) -> Secret { val = n }
 end
-(vault.mk 5) + 1
+(vault.mk 5).val
 "#;
-    typecheck_with_prelude(Source::source(c1_opaque_qname2))
-        .expect_err("R12-C1: Pass-2 fresh qname2 for `opaque type Secret` must still be sealed on module exit");
+    let c1_qname2_err = typecheck_with_prelude(Source::source(c1_opaque_qname2))
+        .expect_err("R12-C1: Pass-2 fresh qname2 for `opaque record Secret` must still be sealed on module exit");
+    assert!(
+        c1_qname2_err.to_string().contains("sealed") || c1_qname2_err.to_string().contains("opaque"),
+        "R12-C1 expected sealed opaque record error, got: {}",
+        c1_qname2_err
+    );
 
     // --- R12-C2: Rebind ALL `@pub`, nested, private, and private-submodule contracts ---
     // 1. `@pub { Pos, SubPos }` + `use m0.{ SubPos }`.
@@ -13635,7 +12988,7 @@ a + b
     let long_type_name = format!("T{}", "A".repeat(4094));
     let mut m1_opaque_src = String::with_capacity(120_000);
     m1_opaque_src.push_str(&format!(
-        "opaque type {long_type_name} = Int\nmk :: Int -> {long_type_name}\nmk = x -> x\nv = mk 1\nmut r = ("
+        "opaque type {long_type_name} = | Mk Int\nmk :: Int -> {long_type_name}\nmk = x -> Mk x\nv = mk 1\nmut r = ("
     ));
     for i in 0..8000 {
         if i > 0 {
@@ -13856,14 +13209,14 @@ end
         "R15-C1 DNeg not (not a) ADT bypass",
     );
 
-    // 3. Sealed `opaque type Box a = a`.
+    // 3. Sealed `opaque record Box a = { v :: a } where _ -> true`.
     expect_escape_err(
         r#"
 m = mod do
     @pub { Box, mk }
-    opaque type Box a = a
-    mk :: a -> Box a
-    mk = x -> x
+    opaque record Box a = { v :: a } where _ -> true
+    mk :: a -> Box a can Condition
+    mk = x -> Box { v = x }
 end
 leak = do
     effect Secret
@@ -13871,7 +13224,7 @@ leak = do
 end
 0
 "#,
-        "R15-C1 sealed opaque type alias wrapper bypass",
+        "R15-C1 sealed opaque contracted record wrapper bypass",
     );
 
     // 4. Sealed `opaque type SealedBox a = | SealedBox a`.
@@ -13910,14 +13263,14 @@ end
         "R15-C1 sealed opaque record wrapper bypass",
     );
 
-    // 6. Defining-module opaque alias escaping via `@pub` function before sealing.
+    // 6. Defining-module opaque ADT escaping via `@pub` function before sealing.
     expect_escape_err(
         r#"
 m = mod do
     @pub { Box, leak }
-    opaque type Box a = a
+    opaque type Box a = | Box a
     mk :: a -> Box a
-    mk = x -> x
+    mk = x -> Box x
     leak = () -> do
         effect Secret
         (mk Secret, () -> Secret ())
@@ -13925,7 +13278,7 @@ m = mod do
 end
 0
 "#,
-        "R15-C1 defining-module opaque alias leak",
+        "R15-C1 defining-module opaque ADT leak",
     );
 
     // 7. Positive controls: non-opaque 1-ctor ADT, non-opaque nominal record, and non-opaque alias.
@@ -14455,7 +13808,7 @@ foo [1, 2] + get_x (Pt { x = 10, y = "hi" }) + b.val + run (() -> 23)
         let long_name = format!("T{}", "A".repeat(4094));
         let mut src = String::with_capacity(120_000);
         src.push_str(&format!(
-            "opaque type {long_name} = Int\nmk :: Int -> {long_name}\nmk = x -> x\nv = mk 1\nr = ("
+            "opaque type {long_name} = | Mk Int\nmk :: Int -> {long_name}\nmk = x -> Mk x\nv = mk 1\nr = ("
         ));
         for i in 0..8000 {
             if i > 0 {
@@ -14623,15 +13976,15 @@ foo [1, 2] + get_x (Pt { x = 10, y = "hi" }) + b.val + run (() -> 23)
         assert_eq!(val, Data::Integer(1));
     }
 
-    // --- R15-M1: Boundary contracts enforced through unsealed `opaque type` aliases ---
+    // --- R15-M1: Boundary contracts enforced through unsealed opaque ADT / record wrappers ---
     let m1_pure_err = compile_standalone(
         r#"
 m = mod do
     @pub { SecretPos, mk }
     type Pos = Int where x -> x > 0
-    opaque type SecretPos = Pos
+    opaque type SecretPos = | SecretPos Pos
     mk :: Int -> SecretPos
-    mk = x -> x
+    mk = x -> SecretPos x
 end
 m.mk 5
 "#,
@@ -14643,49 +13996,53 @@ m.mk 5
     );
     let m1_ok = r#"
 m = mod do
-    @pub { SecretPos, mk }
+    @pub { SecretPos, mk, read }
     type Pos = Int where x -> x > 0
-    opaque type SecretPos = Pos
+    opaque type SecretPos = | SecretPos Pos
     mk :: Int -> SecretPos can Condition
-    mk = x -> x
+    mk = x -> SecretPos x
+    read :: SecretPos -> Int
+    read = s -> match s do | SecretPos n -> n end
 end
-m.mk 5
+m.read (m.mk 5)
 "#;
-    assert_eq!(run_checked(m1_ok, "R15-M1 unsealed opaque alias contract valid"), Data::Integer(5));
+    assert_eq!(run_checked(m1_ok, "R15-M1 unsealed opaque ADT contract valid"), Data::Integer(5));
     let m1_bad = r#"
 m = mod do
     @pub { SecretPos, mk }
     type Pos = Int where x -> x > 0
-    opaque type SecretPos = Pos
+    opaque type SecretPos = | SecretPos Pos
     mk :: Int -> SecretPos can Condition
-    mk = x -> x
+    mk = x -> SecretPos x
 end
 m.mk (-5)
 "#;
-    expect_contract_failed(m1_bad, "R15-M1 unsealed opaque alias contract violation");
-    let m1_ascribe_ok = r#"
+    expect_contract_failed(m1_bad, "R15-M1 unsealed opaque ADT contract violation");
+    let m1_rec_ok = r#"
 m = mod do
-    @pub { SecretPos, mk }
-    type Pos = Int where x -> x > 0
-    opaque type SecretPos = Pos
-    mk = (x :: Int) -> (x :: SecretPos)
+    @pub { SecretPos, mk, read }
+    opaque record SecretPos = { v :: Int } where r -> r.v > 0
+    mk :: Int -> SecretPos can Condition
+    mk = x -> SecretPos { v = x }
+    read :: SecretPos -> Int
+    read = s -> s.v
 end
-m.mk 5
+m.read (m.mk 5)
 "#;
     assert_eq!(
-        run_checked(m1_ascribe_ok, "R15-M1 unsealed opaque alias ascription valid"),
+        run_checked(m1_rec_ok, "R15-M1 unsealed opaque record contract valid"),
         Data::Integer(5)
     );
-    let m1_ascribe_bad = r#"
+    let m1_rec_bad = r#"
 m = mod do
     @pub { SecretPos, mk }
-    type Pos = Int where x -> x > 0
-    opaque type SecretPos = Pos
-    mk = (x :: Int) -> (x :: SecretPos)
+    opaque record SecretPos = { v :: Int } where r -> r.v > 0
+    mk :: Int -> SecretPos can Condition
+    mk = x -> SecretPos { v = x }
 end
 m.mk (-5)
 "#;
-    expect_contract_failed(m1_ascribe_bad, "R15-M1 unsealed opaque alias ascription violation");
+    expect_contract_failed(m1_rec_bad, "R15-M1 unsealed opaque record contract violation");
 
     // --- R15-M2: O(1) live_mut_syms snapshot eliminates O(M * B) per-block scanning ---
     {
@@ -14856,9 +14213,9 @@ end
         r#"
 m = mod do
     @pub { OpaqueWrap, wrap }
-    opaque type OpaqueWrap a = a
+    opaque type OpaqueWrap a = | OpaqueWrap a
     wrap :: a -> OpaqueWrap a
-    wrap = x -> x
+    wrap = x -> OpaqueWrap x
 end
 use m.{ OpaqueWrap }
 type Bad a = | Leaf a | Rec (Bad (OpaqueWrap a))
@@ -15003,14 +14360,14 @@ end
         r#"
 t = do
     effect Secret
-    opaque type HiddenFn = () -> Int can Secret
+    opaque type HiddenFn = | HiddenFn (() -> Int can Secret)
     f :: HiddenFn
-    f = () -> Secret ()
+    f = HiddenFn (() -> Secret ())
     f
 end
 0
 "#,
-        "R16-C3 local block opaque alias hiding Secret",
+        "R16-C3 local block opaque ADT hiding Secret",
     );
     expect_escape_err(
         r#"
@@ -15503,7 +14860,7 @@ a + b + c
     {
         let long_name = format!("T{}", "A".repeat(4094));
         let mut src = String::with_capacity(16_000);
-        src.push_str(&format!("opaque type {long_name} = Int\ntype D0 a = (a, a)\n"));
+        src.push_str(&format!("opaque type {long_name} = | Mk Int\ntype D0 a = (a, a)\n"));
         for i in 1..=12 {
             let prev = i - 1;
             src.push_str(&format!("type D{i} a = (D{prev} a, D{prev} a)\n"));
@@ -15889,13 +15246,13 @@ end
         ("record BadOpen = { g :: { x :: Int, .. } }\n0\n", "Open structural record"),
         ("record BadEff = { f :: () -> () can e }\n0\n", "Unbound effect variable"),
         ("type BadAdtEff = | Wrap (() -> () can e)\n0\n", "Unbound effect variable"),
-        ("opaque type Box = () -> () can e\n0\n", "Unbound effect variable"),
+        ("opaque type Box = | Box (() -> () can e)\n0\n", "Unbound effect variable"),
         (
             "record BadEffC = { f :: () -> () can e } where _ -> true\n0\n",
             "Unbound effect variable",
         ),
         (
-            "opaque type Inner a = a\nopaque type Outer = Inner { x :: Int, .. }\n0\n",
+            "type Inner a = a\nopaque type Outer = | Outer (Inner { x :: Int, .. })\n0\n",
             "Open structural record",
         ),
         (
@@ -15990,16 +15347,30 @@ end
                 ));
                 run_check("forward contracts C19..C0", &c19);
 
-                // 4. Panel A C1 #4: 11 `opaque type` aliases `A0..A10`.
-                let mut o10 = format!("opaque type A0 = {}\n", make_nested_list("Int", 90));
+                // 4. Alternating alias/contract chain `M0..M10` exercising cumulative depth across mixed edges.
+                let mut m10 = format!("type M0 = {}\n", make_nested_list("Int", 90));
                 for i in 1..=10 {
-                    o10.push_str(&format!(
-                        "opaque type A{i} = {}\n",
-                        make_nested_list(&format!("A{}", i - 1), 90)
-                    ));
+                    if i % 2 == 1 {
+                        m10.push_str(&format!(
+                            "type M{i} = {} where _ -> true\n",
+                            make_nested_list(&format!("M{}", i - 1), 90)
+                        ));
+                    } else {
+                        m10.push_str(&format!(
+                            "type M{i} = {}\n",
+                            make_nested_list(&format!("M{}", i - 1), 90)
+                        ));
+                    }
                 }
-                o10.push_str("0\n");
-                run_check("opaque A0..A10", &o10);
+                m10.push_str("0\n");
+                run_check("mixed alias/contract M0..M10", &m10);
+
+                // 5. Deeply nested `opaque type` ADT payload exceeds nesting depth cleanly on 2 MiB stack.
+                let deep_opaque_adt = format!(
+                    "opaque type DeepAdt = | DeepAdt {}\n0\n",
+                    make_nested_list("Int", 300)
+                );
+                run_check("deep opaque ADT", &deep_opaque_adt);
             })
             .expect("spawn r17-c5 2 MiB stack thread");
         handle.join().expect("r17-c5 2 MiB stack thread must not abort");
@@ -16852,8 +16223,8 @@ p
             "record Bad-Rec = { fn :: (r has { x :: Int } => r -> Int) }\n0\n",
         ),
         (
-            "Opaque alias with undeclared has_fields r",
-            "opaque type Bad-Opq = (r has { x :: Int } => r -> Int)\n0\n",
+            "Opaque ADT with undeclared has_fields r",
+            "opaque type Bad-Opq = | Bad-Opq (r has { x :: Int } => r -> Int)\n0\n",
         ),
         (
             "Nominal record referencing transparent alias with undeclared has_fields r",

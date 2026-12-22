@@ -694,16 +694,16 @@ restart and zero new VM opcodes):
 ; Annotated arrows are pure by default; `can Condition` marks the validation boundary.
 net = mod do
     @pub { Port, make, raw }
-    opaque type Port = Int where n -> n >= 1 and n <= 65535
+    opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
 
     ; Takes an Int, validates the `where` range contract to produce a sealed Port,
     ; and may raise `Condition` (`:std/contract-failed`) if `n` is out of range.
     make :: Int -> Port can Condition
-    make = n -> n
+    make = n -> Port { value = n }
 
-    ; Takes an already-validated Port and unwraps its Int; no `can` guarantees zero effects.
+    ; Takes an already-validated Port and reads its Int; no `can` guarantees zero effects.
     raw :: Port -> Int
-    raw = p -> p + 0
+    raw = p -> p.value
 end
 use net.{ Port, make, raw }
 

@@ -572,14 +572,6 @@ impl Unifier {
     }
 
     #[inline]
-    pub(super) fn portable_type_expr_clone_cost_capped(
-        root: &PortableTypeExpr,
-        cap: usize,
-    ) -> usize {
-        portable_type_expr_cost_capped(root, cap)
-    }
-
-    #[inline]
     pub(super) fn type_def_clone_cost_capped(tdef: &TypeDef, cap: usize) -> usize {
         type_def_cost_capped(tdef, &[], cap)
     }

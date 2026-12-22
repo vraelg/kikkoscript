@@ -335,16 +335,16 @@ describe 1
 }
 
 #[test]
-fn cross_module_opaque_sealing_for_adt_record_and_alias() {
+fn cross_module_opaque_sealing_for_adt_and_record() {
     let dir = TempDir::new("opaque_sealing");
     dir.write(
         "vault.kk",
         r#"
-@pub { Secret-Adt, Secret-Rec, Secret-Alias, mk-adt, read-adt, mk-rec, read-rec, mk-alias, read-alias }
+@pub { Secret-Adt, Secret-Rec, Secret-Port, mk-adt, read-adt, mk-rec, read-rec, mk-port, read-port }
 
 opaque type Secret-Adt = | Boxed Int
 opaque record Secret-Rec = { code :: Int }
-opaque type Secret-Alias = Int
+opaque record Secret-Port = { value :: Int } where p -> p.value > 0
 
 mk-adt = n -> Boxed n
 read-adt = x -> match x do
@@ -355,22 +355,22 @@ mk-rec = n -> Secret-Rec { code = n }
 read-rec :: Secret-Rec -> Int
 read-rec = r -> r.code
 
-mk-alias :: Int -> Secret-Alias
-mk-alias = n -> n
+mk-port :: Int -> Secret-Port can Condition
+mk-port = n -> Secret-Port { value = n }
 
-read-alias :: Secret-Alias -> Int
-read-alias = a -> a
+read-port :: Secret-Port -> Int
+read-port = p -> p.value
 "#,
     );
     dir.write(
         "main.kk",
         r#"
-use vault.{ mk-adt, read-adt, mk-rec, read-rec, mk-alias, read-alias }
+use vault.{ mk-adt, read-adt, mk-rec, read-rec, mk-port, read-port }
 
 a = mk-adt 10
 r = mk-rec 20
-s = mk-alias 30
-(read-adt a) + (read-rec r) + (read-alias s)
+p = mk-port 30
+(read-adt a) + (read-rec r) + (read-port p)
 "#,
     );
 
@@ -378,14 +378,14 @@ s = mk-alias 30
     let ok = eval_module(&dir, &mut cache);
     assert_eq!(ok, Data::Integer(60));
 
-    // Attempt 1: forge opaque alias directly by passing a raw Int to `read-alias`.
+    // Attempt 1: forge opaque ADT directly by passing a raw Int to `read-adt`.
     dir.write(
         "main.kk",
-        "use vault.{ read-alias }\nread-alias 123\n",
+        "use vault.{ read-adt }\nread-adt 123\n",
     );
-    let err_alias = compile_module_with_prelude_cache(&dir.load_module(), &mut cache)
-        .expect_err("passing raw Int for opaque alias must be rejected");
-    let _ = err_alias;
+    let err_forge = compile_module_with_prelude_cache(&dir.load_module(), &mut cache)
+        .expect_err("passing raw Int for opaque ADT must be rejected");
+    let _ = err_forge;
 
     // Attempt 2: read field directly from opaque record outside `vault`.
     dir.write(
@@ -409,6 +409,15 @@ end
     let err_adt = compile_module_with_prelude_cache(&dir.load_module(), &mut cache)
         .expect_err("matching opaque ADT constructor outside module must be rejected");
     let _ = err_adt;
+
+    // Attempt 4: forge opaque record with contract outside `vault`.
+    dir.write(
+        "main.kk",
+        "use vault.{ Secret-Port }\nSecret-Port { value = 80 }\n",
+    );
+    let err_port = compile_module_with_prelude_cache(&dir.load_module(), &mut cache)
+        .expect_err("constructing opaque record with contract outside module must be rejected");
+    let _ = err_port;
 }
 
 #[test]

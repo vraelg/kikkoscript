@@ -245,16 +245,8 @@ impl Unifier {
                     let (kind_label, param_count, is_transparent, is_contract) = match def {
                         TypeDef::Adt(adt) => ("Type", adt.param_count, false, false),
                         TypeDef::Record(rec) => ("Record", rec.param_count, false, false),
-                        TypeDef::Alias {
-                            param_count,
-                            is_opaque,
-                            ..
-                        } => ("Type alias", *param_count, !*is_opaque, false),
-                        TypeDef::Contract {
-                            param_count,
-                            is_opaque,
-                            ..
-                        } => ("Contract type", *param_count, !*is_opaque, true),
+                        TypeDef::Alias { param_count, .. } => ("Type alias", *param_count, true, false),
+                        TypeDef::Contract { param_count, .. } => ("Contract type", *param_count, true, true),
                     };
                     let cost = Self::ty_str_cost(def.qualified_name());
                     if args.len() != param_count {
@@ -950,15 +942,13 @@ impl Unifier {
                             TypeDef::Alias {
                                 name: alias_name,
                                 param_count,
-                                is_opaque,
                                 ..
-                            } => ("Type alias", alias_name.as_str(), *param_count, !*is_opaque, false),
+                            } => ("Type alias", alias_name.as_str(), *param_count, true, false),
                             TypeDef::Contract {
                                 name: contract_name,
                                 param_count,
-                                is_opaque,
                                 ..
-                            } => ("Contract type", contract_name.as_str(), *param_count, !*is_opaque, true),
+                            } => ("Contract type", contract_name.as_str(), *param_count, true, true),
                         };
                     let cost = Self::ty_str_cost(def.qualified_name());
                     if args.len() != param_count {
@@ -1308,143 +1298,6 @@ impl Unifier {
         saw_qual && count == 1
     }
 
-    /// Returns `true` if `te` transitively references any non-opaque `where`-contracted
-    /// type or record (whose contract would be stripped by `resolve_portable_type_expr`).
-    /// Fails closed (`true`) once recursion depth reaches 32 or node budget is exhausted.
-    fn portable_ty_contains_non_opaque_contract(&self, te: &PortableTypeExpr, depth: usize) -> bool {
-        let mut clean = HashSet::new();
-        let mut budget = 1024usize;
-        self.portable_ty_contains_non_opaque_contract_inner(te, depth, &mut clean, &mut budget)
-    }
-
-    fn portable_ty_contains_non_opaque_contract_inner(
-        &self,
-        te: &PortableTypeExpr,
-        depth: usize,
-        clean: &mut HashSet<String>,
-        budget: &mut usize,
-    ) -> bool {
-        super::walk::visit_portable_ty(te, depth, false, |node, d| {
-            if d >= 32 || *budget == 0 {
-                return super::walk::PortableVisit::Break(true);
-            }
-            *budget -= 1;
-            if let PortableTypeExpr::Named(name, _) = node {
-                let hit = match self.lookup_canonical_type_def(name) {
-                    Some(TypeDef::Contract { is_opaque: false, .. }) => true,
-                    Some(TypeDef::Record(rec)) => rec.contract.is_some(),
-                    Some(TypeDef::Alias {
-                        qualified_name,
-                        is_opaque: false,
-                        target,
-                        ..
-                    }) => {
-                        if clean.contains(qualified_name) {
-                            false
-                        } else {
-                            let has = self.portable_ty_contains_non_opaque_contract_inner(
-                                target,
-                                d + 1,
-                                clean,
-                                budget,
-                            );
-                            if !has {
-                                clean.insert(qualified_name.clone());
-                            }
-                            has
-                        }
-                    }
-                    _ => false,
-                };
-                if hit {
-                    return super::walk::PortableVisit::Break(true);
-                }
-            }
-            super::walk::PortableVisit::Descend
-        })
-        .unwrap_or(false)
-    }
-
-    /// Shared lockstep predicate determining whether `def` may be unsealed into its
-    /// underlying structural type (used identically by `unseal_opaque_alias_ty` and
-    /// `is_unsealed_bidirectional_opaque`).
-    ///
-    /// Declared `record` types are always nominal (`Ty::Named`) and never unseal
-    /// into structural `Ty::Record`s; read-only polymorphism over records is
-    /// mediated uniformly by `HasFields` constraints, and Rust FFI bridging is
-    /// handled explicitly by `unify_host_boundary_ty`.
-    fn can_unseal_type_def(&self, def: &TypeDef) -> bool {
-        match def {
-            TypeDef::Record(_) | TypeDef::Adt(_) => false,
-            TypeDef::Alias {
-                is_opaque,
-                sealed,
-                target,
-                ..
-            } => {
-                if *sealed {
-                    false
-                } else if *is_opaque {
-                    true
-                } else {
-                    !self.portable_ty_contains_non_opaque_contract(target, 0)
-                }
-            }
-            TypeDef::Contract {
-                is_opaque, sealed, ..
-            } => *is_opaque && !*sealed,
-        }
-    }
-
-    /// If `name` resolves to a contract-free transparent `type` alias OR an
-    /// unsealed `opaque` alias or contract inside its defining module, resolves
-    /// and returns its underlying representation type. Returns `None` for
-    pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
-        if self.limits.resolve_type_budget == 0 || self.limits.alias_depth >= 32 {
-            return None;
-        }
-        let budget = self.limits.resolve_type_budget;
-        let (target, cost) = {
-            let def = self.lookup_canonical_type_def(name)?;
-            if !self.can_unseal_type_def(def) {
-                return None;
-            }
-            match def {
-                TypeDef::Alias {
-                    param_count,
-                    target,
-                    ..
-                }
-                | TypeDef::Contract {
-                    param_count,
-                    base: target,
-                    ..
-                } => {
-                    if *param_count != args.len() {
-                        return None;
-                    }
-                    let cost = Self::portable_type_expr_clone_cost_capped(
-                        target,
-                        budget.saturating_add(1),
-                    );
-                    if cost > budget {
-                        return None;
-                    }
-                    (target.clone(), cost)
-                }
-                TypeDef::Record(_) | TypeDef::Adt(_) => return None,
-            }
-        };
-        self.limits.resolve_type_budget = self.limits.resolve_type_budget.saturating_sub(cost);
-        let dummy_span = Span::point(&crate::common::Source::source(""), 0);
-        self.limits.alias_depth += 1;
-        let res = self
-            .resolve_portable_type_expr(&target, args, None, &dummy_span)
-            .ok();
-        self.limits.alias_depth -= 1;
-        res
-    }
-
     /// Resolves the declared fields of a nominal `TypeDef::Record` instantiated
     /// with `args`, returning `Some((fields, is_sealed))` or `None` if `name` is
     /// not a `TypeDef::Record` or has an arity mismatch.
@@ -1481,66 +1334,6 @@ impl Unifier {
             );
         }
         Ok(Some((fields, is_sealed)))
-    }
-
-    /// Returns `true` if `name` is an unsealable alias/contract/record (matching
-    /// `unseal_opaque_alias_ty` in lockstep) whose underlying type expression
-    /// contains a union, intersection, negation, singleton, or closed effect row.
-    pub(super) fn is_unsealed_bidirectional_opaque(&self, name: &str) -> bool {
-        let mut seen = HashSet::new();
-        self.is_unsealed_bidirectional_opaque_inner(name, 0, &mut seen)
-    }
-
-    fn is_unsealed_bidirectional_opaque_inner(
-        &self,
-        name: &str,
-        depth: usize,
-        seen: &mut HashSet<String>,
-    ) -> bool {
-        if depth >= 32 || !seen.insert(name.to_string()) {
-            return false;
-        }
-        let pte_needs_bidir = |te: &PortableTypeExpr, seen: &mut HashSet<String>| -> bool {
-            super::walk::visit_portable_ty(te, depth, false, |node, d| {
-                if d >= 32 {
-                    return super::walk::PortableVisit::SkipChildren;
-                }
-                match node {
-                    PortableTypeExpr::Union(_)
-                    | PortableTypeExpr::Intersection(_)
-                    | PortableTypeExpr::Neg(_)
-                    | PortableTypeExpr::Never
-                    | PortableTypeExpr::LitBool(_)
-                    | PortableTypeExpr::LitInt(_)
-                    | PortableTypeExpr::LitString(_)
-                    | PortableTypeExpr::LitKeyword(_) => super::walk::PortableVisit::Break(true),
-                    PortableTypeExpr::Function {
-                        effects: Some(spec),
-                        ..
-                    } if matches!(spec.tail, PortableEffectTail::Closed) => {
-                        super::walk::PortableVisit::Break(true)
-                    }
-                    PortableTypeExpr::Named(n, _)
-                        if self.is_unsealed_bidirectional_opaque_inner(n, d + 1, seen) =>
-                    {
-                        super::walk::PortableVisit::Break(true)
-                    }
-                    _ => super::walk::PortableVisit::Descend,
-                }
-            })
-            .unwrap_or(false)
-        };
-        let Some(def) = self.lookup_canonical_type_def(name) else {
-            return false;
-        };
-        if !self.can_unseal_type_def(def) {
-            return false;
-        }
-        match def {
-            TypeDef::Alias { target, .. } => pte_needs_bidir(target, seen),
-            TypeDef::Contract { base, .. } => pte_needs_bidir(base, seen),
-            TypeDef::Record(_) | TypeDef::Adt(_) => false,
-        }
     }
 
     /// Collects the ordered boundary contract chain (outermost-base first) for
@@ -1644,15 +1437,7 @@ impl Unifier {
             return;
         }
         match def {
-            TypeDef::Alias {
-                is_opaque,
-                sealed,
-                target,
-                ..
-            } => {
-                if *is_opaque && (!check_opaque || *sealed) {
-                    return;
-                }
+            TypeDef::Alias { target, .. } => {
                 self.collect_contract_chain_portable(
                     target,
                     check_opaque,
@@ -1665,14 +1450,9 @@ impl Unifier {
                 name: contract_name,
                 qualified_name,
                 base,
-                is_opaque,
-                sealed,
                 check_access,
                 ..
             } => {
-                if *is_opaque && (!check_opaque || *sealed) {
-                    return;
-                }
                 self.collect_contract_chain_portable(
                     base,
                     check_opaque,
@@ -2055,38 +1835,56 @@ impl Unifier {
                     sealed: false,
                 })
             }
-            TypeDeclBody::Alias(target) => TypeDef::Alias {
-                name: td.name.clone(),
-                qualified_name: qualified_name_owned,
-                param_count: td.params.len(),
-                target: self.qualify_portable_type_expr(
-                    PortableTypeExpr::from_spanned(target, &td.params),
-                    self_decl,
-                    &target.span,
-                )?,
-                is_opaque: td.is_opaque,
-                sealed: false,
-            },
+            TypeDeclBody::Alias(target) => {
+                if td.is_opaque {
+                    return Err(Syntax::error(
+                        &format!(
+                            "`opaque type {}` must declare at least one `|` constructor",
+                            td.name
+                        ),
+                        span,
+                    ));
+                }
+                TypeDef::Alias {
+                    name: td.name.clone(),
+                    qualified_name: qualified_name_owned,
+                    param_count: td.params.len(),
+                    target: self.qualify_portable_type_expr(
+                        PortableTypeExpr::from_spanned(target, &td.params),
+                        self_decl,
+                        &target.span,
+                    )?,
+                }
+            }
             TypeDeclBody::Contract {
                 base,
                 check_sym,
                 check_field_name,
                 ..
-            } => TypeDef::Contract {
-                name: td.name.clone(),
-                qualified_name: qualified_name_owned,
-                param_count: td.params.len(),
-                base: self.qualify_portable_type_expr(
-                    PortableTypeExpr::from_spanned(base, &td.params),
-                    self_decl,
-                    &base.span,
-                )?,
-                is_opaque: td.is_opaque,
-                sealed: false,
-                check_access: DictAccess::Local(*check_sym),
-                check_field_name: check_field_name.clone(),
-                kind: ContractKind::Fn,
-            },
+            } => {
+                if td.is_opaque {
+                    return Err(Syntax::error(
+                        &format!(
+                            "`opaque type {}` must declare at least one `|` constructor",
+                            td.name
+                        ),
+                        span,
+                    ));
+                }
+                TypeDef::Contract {
+                    name: td.name.clone(),
+                    qualified_name: qualified_name_owned,
+                    param_count: td.params.len(),
+                    base: self.qualify_portable_type_expr(
+                        PortableTypeExpr::from_spanned(base, &td.params),
+                        self_decl,
+                        &base.span,
+                    )?,
+                    check_access: DictAccess::Local(*check_sym),
+                    check_field_name: check_field_name.clone(),
+                    kind: ContractKind::Fn,
+                }
+            }
             TypeDeclBody::Record { fields, contract } => {
                 let mut portable_fields = Vec::with_capacity(fields.len());
                 for (k, fte) in fields {
@@ -2271,11 +2069,10 @@ impl Unifier {
         .unwrap_or(Ok(false))
     }
 
-    /// Validates that a nominal type declaration (`record`, `type` ADT, or
-    /// `opaque` alias/contract) contains no undeclared type variables,
-    /// wildcards (`_`), open structural records (`{ .. }`), or unbound effect
-    /// variables (`can e`), including through any referenced transparent type
-    /// aliases or contracts.
+    /// Validates that a nominal type declaration (`record` or `type` ADT)
+    /// contains no undeclared type variables, wildcards (`_`), open structural
+    /// records (`{ .. }`), or unbound effect variables (`can e`), including
+    /// through any referenced transparent type aliases or contracts.
     fn validate_nominal_type_expr_closed(
         &self,
         te: &Spanned<TypeExpr>,
@@ -2366,14 +2163,12 @@ impl Unifier {
                                 qualified_name,
                                 param_count: sub_param_count,
                                 target,
-                                is_opaque: false,
                                 ..
                             }
                             | TypeDef::Contract {
                                 qualified_name,
                                 param_count: sub_param_count,
                                 base: target,
-                                is_opaque: false,
                                 ..
                             },
                         ) = def
@@ -2588,11 +2383,10 @@ impl Unifier {
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let is_nominal = td.is_opaque
-            || matches!(
-                &td.body,
-                TypeDeclBody::Record { .. } | TypeDeclBody::Adt(_)
-            );
+        let is_nominal = matches!(
+            &td.body,
+            TypeDeclBody::Record { .. } | TypeDeclBody::Adt(_)
+        );
         if is_nominal {
             let bound_vars: HashSet<SharedSymbol> = td.params.iter().copied().collect();
             let mut visiting_aliases: HashSet<String> = HashSet::new();
@@ -2619,20 +2413,7 @@ impl Unifier {
                         &mut unify_steps,
                     )
                 }),
-                TypeDeclBody::Alias(target) => self.validate_nominal_type_expr_closed(
-                    target,
-                    &td.name,
-                    &bound_vars,
-                    &mut visiting_aliases,
-                    &mut unify_steps,
-                ),
-                TypeDeclBody::Contract { base, .. } => self.validate_nominal_type_expr_closed(
-                    base,
-                    &td.name,
-                    &bound_vars,
-                    &mut visiting_aliases,
-                    &mut unify_steps,
-                ),
+                TypeDeclBody::Alias(_) | TypeDeclBody::Contract { .. } => Ok(()),
             };
             self.limits.unify_steps = unify_steps;
             closed_res?;
@@ -3884,18 +3665,9 @@ impl Unifier {
                 !self.is_adt_accessible_for_escape(adt, adt_vis, memo, unify_steps, span)?,
             ),
             TypeDef::Record(rec) => (rec.param_count, rec.is_opaque || rec.sealed),
-            TypeDef::Alias {
-                param_count,
-                is_opaque,
-                sealed,
-                ..
+            TypeDef::Alias { param_count, .. } | TypeDef::Contract { param_count, .. } => {
+                (*param_count, false)
             }
-            | TypeDef::Contract {
-                param_count,
-                is_opaque,
-                sealed,
-                ..
-            } => (*param_count, *is_opaque || *sealed),
         };
         if param_count == 0 || is_blocked {
             let res = vec![ParamDelivery::None; param_count];
@@ -6261,71 +6033,6 @@ impl Unifier {
         )))
     }
 
-    /// Instantiates all constructors of an ADT OR declared fields of a nominal
-    /// `record` for Maranget exhaustiveness checking (`exhaust::check_match`).
-    /// Sealed `opaque` ADTs and records return `None` so external `match`
-    /// expressions treat them as opaque without leaking internal structure.
-    /// Unwraps unsealed module-local `opaque` aliases/contracts into their
-    /// underlying representation strictly for pattern exhaustiveness inside the
-    /// defining module; once `sealed == true`, opaque types stay abstract.
-    pub(super) fn unwrap_unsealed_opaque_for_exhaust(
-        &mut self,
-        ty: &Ty,
-        span: &Span,
-        depth: usize,
-    ) -> Ty {
-        let pruned = self.prune_ty(ty);
-        if depth >= 16 || self.limits.resolve_type_budget == 0 {
-            return pruned;
-        }
-        if let Ty::Named(ref qname, ref args) = pruned {
-            let budget = self.limits.resolve_type_budget;
-            let mut budget_hit = false;
-            let target_opt = match self.lookup_canonical_type_def(qname) {
-                Some(
-                    TypeDef::Alias {
-                        param_count,
-                        target,
-                        is_opaque: true,
-                        sealed: false,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        param_count,
-                        base: target,
-                        is_opaque: true,
-                        sealed: false,
-                        ..
-                    },
-                ) if *param_count == args.len() => {
-                    let cost = Self::portable_type_expr_clone_cost_capped(
-                        target,
-                        budget.saturating_add(1),
-                    );
-                    if cost > budget {
-                        budget_hit = true;
-                        None
-                    } else {
-                        Some((target.clone(), cost))
-                    }
-                }
-                _ => None,
-            };
-            if budget_hit {
-                self.limits.resolve_type_budget = 0;
-                return pruned;
-            }
-            if let Some((target, cost)) = target_opt {
-                self.limits.resolve_type_budget =
-                    self.limits.resolve_type_budget.saturating_sub(cost);
-                if let Ok(inner) = self.resolve_portable_type_expr(&target, args, None, span) {
-                    return self.unwrap_unsealed_opaque_for_exhaust(&inner, span, depth + 1);
-                }
-            }
-        }
-        pruned
-    }
-
     /// Resolves ADT constructors or nominal record fields for pattern
     /// exhaustiveness and dead-arm checking, returning `(info, budget_exhausted)`.
     /// Sealed opaque types return `(None, false)` so external callers cannot
@@ -6405,7 +6112,7 @@ impl Unifier {
                         Some(te) => match self
                             .resolve_portable_type_expr(&te, type_args, None, &dummy_span)
                         {
-                            Ok(t) => self.unwrap_unsealed_opaque_for_exhaust(&t, &dummy_span, 0),
+                            Ok(t) => self.prune_ty(&t),
                             Err(_) => return (None, self.limits.resolve_type_budget == 0),
                         },
                         None => Ty::Unit,
@@ -6420,7 +6127,7 @@ impl Unifier {
                     let fty = match self
                         .resolve_portable_type_expr(fte, type_args, None, &dummy_span)
                     {
-                        Ok(t) => self.unwrap_unsealed_opaque_for_exhaust(&t, &dummy_span, 0),
+                        Ok(t) => self.prune_ty(&t),
                         Err(_) => return (None, self.limits.resolve_type_budget == 0),
                     };
                     fields.insert(fname.clone(), fty);

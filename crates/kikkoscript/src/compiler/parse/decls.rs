@@ -21,8 +21,8 @@ type PubExportEntries = Vec<(Spanned<String>, Spanned<String>)>;
 
 impl Parser {
     /// Parses `[opaque] type Name [a b ...] = | Ctor1 Payload | Ctor2` (closed ADT),
-    /// `[opaque] type Name [a ...] = TypeExpr` (alias), or
-    /// `[opaque] type Name [a ...] = BaseType where predicate-or-regex` (boundary contract).
+    /// `type Name [a ...] = TypeExpr` (alias), or
+    /// `type Name [a ...] = BaseType where predicate-or-regex` (boundary contract).
     pub(super) fn parse_type_decl(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -131,6 +131,14 @@ impl Parser {
                 ));
             }
             TypeDeclBody::Adt(variants)
+        } else if is_opaque {
+            return Err(Syntax::error(
+                &format!(
+                    "`opaque type {}` must declare at least one `|` constructor",
+                    name
+                ),
+                &rhs[0].span,
+            ));
         } else if let Some(where_pos) = rhs
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"))

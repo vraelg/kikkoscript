@@ -1,5 +1,6 @@
-//! End-to-end verification of `opaque type` module sealing and Nickel-style
-//! boundary contract types (`[opaque] type Name [a ...] = Base where pred-or-regex`).
+//! End-to-end verification of `opaque type` / `opaque record` module sealing
+//! and Nickel-style boundary contract types (`type Name [a ...] = Base where pred-or-regex`,
+//! `[opaque] record Name [a ...] = { ... } where pred`).
 
 use kikkoscript::{
     format_source, typecheck_source, typecheck_with_prelude, Data, Host, Session, Source,
@@ -115,14 +116,115 @@ x
 }
 
 #[test]
-fn opaque_alias_zero_cost_nominal_sealing_and_traits() {
+fn constructorless_opaque_type_aliases_and_contracts_are_rejected() {
+    for (label, code) in [
+        ("opaque alias", "opaque type Secret = Int\n0\n"),
+        (
+            "opaque parametric alias",
+            "opaque type Box a = a\n0\n",
+        ),
+        (
+            "opaque contract",
+            "opaque type Port = Int where p -> p > 0\n0\n",
+        ),
+        (
+            "opaque regex contract",
+            "opaque type Zip = String where /^ \\d ** 5 $/\n0\n",
+        ),
+        (
+            "opaque alias inside mod",
+            "m = mod do\n    @pub { Secret }\n    opaque type Secret = Int\nend\n0\n",
+        ),
+        (
+            "opaque contract inside mod",
+            "m = mod do\n    @pub { Port }\n    opaque type Port = Int where p -> p > 0\nend\n0\n",
+        ),
+    ] {
+        let err = typecheck_with_prelude(src(code))
+            .expect_err(&format!("{label} must be rejected"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("must declare at least one `|` constructor"),
+            "{label}: expected explicit constructor parse error, got: {msg}"
+        );
+    }
+
+    // Explicit-constructor `opaque type`, `opaque record ... where ...`, and
+    // transparent `type` alias / contract all continue working seamlessly.
+    let ok = r#"
+type Alias = Int
+type Pos = Int where x -> x > 0
+box-mod = mod do
+    @pub { Box, wrap, unwrap }
+    opaque type Box a = | Box a
+    wrap :: a -> Box a
+    wrap = x -> Box x
+    unwrap :: Box a -> a
+    unwrap = b -> match b do | Box x -> x end
+end
+net = mod do
+    @pub { Port, make, raw }
+    opaque record Port = { value :: Int } where p -> p.value >= 1
+    make :: Int -> Port can Condition
+    make = n -> Port { value = n }
+    raw :: Port -> Int
+    raw = p -> p.value
+end
+use box-mod.{ Box, wrap, unwrap }
+use net.{ Port, make, raw }
+a :: Alias = 10
+p :: Pos = 5
+b :: Box Int = wrap a
+port :: Port = make 443
+unwrap b + p + raw port
+"#;
+    assert_eq!(eval_with_prelude(ok).unwrap(), Data::Integer(458));
+
+    // External constructor use on `opaque type Box a = | Box a` is rejected.
+    let bad_box = r#"
+box-mod = mod do
+    @pub { Box, wrap }
+    opaque type Box a = | Box a
+    wrap = x -> Box x
+end
+use box-mod.{ Box }
+Box 1
+"#;
+    assert!(
+        typecheck_with_prelude(src(bad_box)).is_err(),
+        "external construction of opaque type Box must be rejected"
+    );
+
+    // External construction of `opaque record Port` is rejected.
+    let bad_port = r#"
+net = mod do
+    @pub { Port, make }
+    opaque record Port = { value :: Int } where p -> p.value >= 1
+    make :: Int -> Port can Condition
+    make = n -> Port { value = n }
+end
+use net.{ Port }
+Port { value = 80 }
+"#;
+    assert!(
+        typecheck_with_prelude(src(bad_port)).is_err(),
+        "external construction of opaque record Port must be rejected"
+    );
+}
+
+#[test]
+fn opaque_adt_nominal_sealing_and_traits() {
     let good = r#"
 emails = mod do
     @pub { Email, make, upper-domain, raw }
-    opaque type Email = String
-    make :: (String -> Email) = s -> s
-    upper-domain = (e :: Email) -> str-upper (e ~ ".ok")
-    raw :: (Email -> String) = e -> e
+    opaque type Email = | Email String
+    make :: (String -> Email) = s -> Email s
+    upper-domain = (e :: Email) -> match e do
+        | Email s -> str-upper (s ~ ".ok")
+    end
+    raw :: (Email -> String) = e -> match e do
+        | Email s -> s
+    end
 end
 use emails.{ Email, make, upper-domain, raw }
 
@@ -140,7 +242,7 @@ e = make "a@b.c"
 (describe "plain", describe e, upper-domain e)
 "#;
     let ty = typecheck_with_prelude(src(good))
-        .expect("opaque alias with distinct trait impl must typecheck");
+        .expect("opaque ADT with distinct trait impl must typecheck");
     assert_eq!(ty.to_string(), "(String, String, String)");
     assert_eq!(
         eval_with_prelude(good).unwrap(),
@@ -155,15 +257,15 @@ e = make "a@b.c"
     let bad_forge = r#"
 emails = mod do
     @pub { Email, make }
-    opaque type Email = String
-    make :: (String -> Email) = s -> s
+    opaque type Email = | Email String
+    make :: (String -> Email) = s -> Email s
 end
 use emails.{ Email }
 bad :: Email = "raw@example.com"
 bad
 "#;
     let err = typecheck_with_prelude(src(bad_forge))
-        .expect_err("forging opaque alias outside defining module must fail");
+        .expect_err("forging opaque ADT outside defining module must fail");
     assert!(
         err.to_string().contains("Email") && err.to_string().contains("String"),
         "expected Email vs String error, got: {}",
@@ -174,8 +276,8 @@ bad
     let bad_unseal = r#"
 emails = mod do
     @pub { Email, make }
-    opaque type Email = String
-    make :: (String -> Email) = s -> s
+    opaque type Email = | Email String
+    make :: (String -> Email) = s -> Email s
 end
 e = emails.make "a@b.c"
 str-len e
@@ -192,8 +294,8 @@ str-len e
     let bad_add = r#"
 emails = mod do
     @pub { Email, make }
-    opaque type Email = String
-    make :: (String -> Email) = s -> s
+    opaque type Email = | Email String
+    make :: (String -> Email) = s -> Email s
 end
 e = emails.make "a@b.c"
 e ~ "x"
@@ -205,25 +307,25 @@ e ~ "x"
 }
 
 #[test]
-fn opaque_parametric_alias_respects_covariant_and_contravariant_variance() {
+fn opaque_parametric_adt_respects_covariant_and_contravariant_variance() {
     let ok_covariant = r#"
 boxes = mod do
     @pub { Boxed, wrap }
-    opaque type Boxed a = [a]
-    wrap :: (a -> Boxed a) = x -> [x]
+    opaque type Boxed a = | Boxed [a]
+    wrap :: (a -> Boxed a) = x -> Boxed [x]
 end
 use boxes.{ Boxed }
 b :: Boxed (Int | String) = boxes.wrap 42
 b
 "#;
     typecheck_with_prelude(src(ok_covariant))
-        .expect("covariant opaque alias `Boxed a = [a]` must allow Boxed Int <: Boxed (Int | String)");
+        .expect("covariant opaque ADT `Boxed a = | Boxed [a]` must allow Boxed Int <: Boxed (Int | String)");
 
     let bad_contravariant = r#"
 sinks = mod do
     @pub { Sink, make }
-    opaque type Sink a = a -> Int
-    make :: ((a -> Int) -> Sink a) = f -> f
+    opaque type Sink a = | Sink (a -> Int)
+    make :: ((a -> Int) -> Sink a) = f -> Sink f
 end
 use sinks.{ Sink }
 s :: Sink Int = sinks.make (n -> n + 1)
@@ -232,7 +334,7 @@ bad
 "#;
     assert!(
         typecheck_with_prelude(src(bad_contravariant)).is_err(),
-        "contravariant opaque alias `Sink a = a -> Int` must reject Sink Int <: Sink (Int | String)"
+        "contravariant opaque ADT `Sink a = | Sink (a -> Int)` must reject Sink Int <: Sink (Int | String)"
     );
 }
 
@@ -403,9 +505,9 @@ fn opaque_boundary_contract_enforces_at_mod_boundary_and_keeps_external_consumer
     let code = r#"
 net = mod do
     @pub { Port, make, raw }
-    opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make :: (Int -> Port can Condition) = n -> n
-    raw :: (Port -> Int can ()) = p -> p + 0
+    opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
+    make :: (Int -> Port can Condition) = n -> Port { value = n }
+    raw :: (Port -> Int can ()) = p -> p.value
 end
 use net.{ Port, make, raw }
 
@@ -423,27 +525,27 @@ end
 (format-port p, format-port bad-fallback)
 "#;
     let ty = typecheck_with_prelude(src(code))
-        .expect("opaque boundary contract with pure `/ {}` external consumer must typecheck");
+        .expect("opaque record boundary contract with pure `can ()` external consumer must typecheck");
     assert_eq!(ty.to_string(), "(String, String) can Condition");
     assert_eq!(
         eval_with_prelude(code).unwrap(),
         Data::tuple(vec![Data::string(":8080"), Data::string(":443")])
     );
 
-    // Forging an opaque contract from a raw Int outside `net` must be rejected statically.
+    // Forging an opaque record contract outside `net` must be rejected statically.
     let bad_forge = r#"
 net = mod do
     @pub { Port, make }
-    opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make :: (Int -> Port can Condition) = n -> n
+    opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
+    make :: (Int -> Port can Condition) = n -> Port { value = n }
 end
 use net.{ Port }
-bad :: Port = 8080
+bad :: Port = Port { value = 8080 }
 bad
 "#;
     assert!(
         typecheck_with_prelude(src(bad_forge)).is_err(),
-        "forging opaque contract `Port` outside defining module must fail statically"
+        "forging opaque record contract `Port` outside defining module must fail statically"
     );
 
     // Transparent (non-opaque) contract exported from `mod` works outside `mod` too.
@@ -576,31 +678,35 @@ end
 #[test]
 fn format_source_handles_opaque_type_and_where_contracts_idempotently() {
     let raw = r#"net = mod do
-opaque type Port = Int where n -> n >= 1 and n <= 65535
+opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
+opaque type Box a = | Box a
 type Zip = String where /^ \d ** 5 $/
-make :: (Int -> Port can Condition) = n -> n
+make :: (Int -> Port can Condition) = n -> Port { value = n }
 end
 "#;
     let once = format_source(raw).expect("format_source must succeed");
     let twice = format_source(&once).expect("second format_source must succeed");
     assert_eq!(once, twice, "formatting must be idempotent");
-    assert!(once.contains("opaque type Port = Int where"));
+    assert!(once.contains("opaque record Port ="));
+    assert!(once.contains("opaque type Box a = | Box a"));
     assert!(once.contains("type Zip = String where /^"));
 }
 
 #[test]
 fn adversarial_opaque_union_nested_mod_named_pred_and_shadowing() {
-    // 1. Opaque alias wrapping an explicit union gets full occurrence typing inside `mod`
+    // 1. Opaque ADT wrapping an explicit union gets full occurrence typing inside `mod`
     //    and remains completely sealed outside `mod`.
     let opaque_union = r#"
 cfg = mod do
     @pub { Config-Val, from-int, from-str, render }
-    opaque type Config-Val = Int | String
-    from-int :: (Int -> Config-Val) = n -> n
-    from-str :: (String -> Config-Val) = s -> s
+    opaque type Config-Val = | Config-Val (Int | String)
+    from-int :: (Int -> Config-Val) = n -> Config-Val n
+    from-str :: (String -> Config-Val) = s -> Config-Val s
     render :: (Config-Val -> String) = v -> match v do
-        | n if is-int n -> "int:" ~ to-string n
-        | s if is-string s -> "str:" ~ s
+        | Config-Val inner -> match inner do
+            | n if is-int n -> "int:" ~ to-string n
+            | s if is-string s -> "str:" ~ s
+        end
     end
 end
 (cfg.render (cfg.from-int 42), cfg.render (cfg.from-str "hi"))
@@ -616,11 +722,11 @@ outer = mod do
     @pub { inner, forged }
     inner = mod do
         @pub { Key, make }
-        opaque type Key = String
-        make :: (String -> Key) = s -> s
+        opaque type Key = | Key String
+        make :: (String -> Key) = s -> Key s
     end
     use inner.{ Key }
-    forged :: Key = "raw"
+    forged :: Key = Key "raw"
     forged
 end
 outer

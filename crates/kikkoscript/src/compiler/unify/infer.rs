@@ -2784,18 +2784,6 @@ impl Unifier {
                 adt.sealed = true;
                 true
             }
-            super::TypeDef::Alias {
-                is_opaque, sealed, ..
-            } if *is_opaque && !*sealed => {
-                *sealed = true;
-                true
-            }
-            super::TypeDef::Contract {
-                is_opaque, sealed, ..
-            } if *is_opaque && !*sealed => {
-                *sealed = true;
-                true
-            }
             super::TypeDef::Record(rec) if rec.is_opaque && !rec.sealed => {
                 rec.sealed = true;
                 true
@@ -4038,202 +4026,10 @@ impl Unifier {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn named_def_contains_map_or_var(
-        &self,
-        qname: &str,
-        body: &crate::compiler::interface::PortableTypeExpr,
-        args: &[Ty],
-        depth: usize,
-        memo: &mut HashMap<String, (bool, bool)>,
-        visiting: &mut HashSet<String>,
-        visited_ty: &mut HashMap<TyVarId, Option<(bool, bool)>>,
-        budget: &mut usize,
-        hit_limit: &mut bool,
-    ) -> (bool, bool) {
-        if args.is_empty() {
-            if let Some(&cached) = memo.get(qname) {
-                return cached;
-            }
-        }
-        if !visiting.insert(qname.to_string()) {
-            return (true, true);
-        }
-        let limit_before = *hit_limit;
-        let res = self.portable_ty_contains_map_or_var_inner(
-            body,
-            args,
-            depth,
-            memo,
-            visiting,
-            visited_ty,
-            budget,
-            hit_limit,
-        );
-        visiting.remove(qname);
-        if args.is_empty() && *hit_limit == limit_before && *budget > 0 {
-            memo.insert(qname.to_string(), res);
-        }
-        res
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn portable_ty_contains_map_or_var_inner(
-        &self,
-        pte: &crate::compiler::interface::PortableTypeExpr,
-        args: &[Ty],
-        depth: usize,
-        memo: &mut HashMap<String, (bool, bool)>,
-        visiting: &mut HashSet<String>,
-        visited_ty: &mut HashMap<TyVarId, Option<(bool, bool)>>,
-        budget: &mut usize,
-        hit_limit: &mut bool,
-    ) -> (bool, bool) {
-        use crate::compiler::interface::PortableTypeExpr;
-        if *budget == 0 || depth > 32 {
-            *hit_limit = true;
-            return (true, true);
-        }
-        *budget -= 1;
-        match pte {
-            PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
-                Some(arg) => self.ty_contains_map_or_var_inner(
-                    arg,
-                    depth + 1,
-                    memo,
-                    visiting,
-                    visited_ty,
-                    budget,
-                    hit_limit,
-                ),
-                None => (false, true),
-            },
-            PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => (false, true),
-            PortableTypeExpr::Union(ms) => {
-                let mut any_map = false;
-                let mut any_var = false;
-                for m in ms {
-                    let (hm, hv) = self.portable_ty_contains_map_or_var_inner(
-                        m,
-                        args,
-                        depth + 1,
-                        memo,
-                        visiting,
-                        visited_ty,
-                        budget,
-                        hit_limit,
-                    );
-                    any_map |= hm;
-                    any_var |= hv;
-                    if any_map && any_var {
-                        break;
-                    }
-                }
-                (any_map, any_var)
-            }
-            PortableTypeExpr::Intersection(ms) => {
-                let mut any_map = false;
-                let mut any_var = false;
-                for m in ms {
-                    let (hm, hv) = self.portable_ty_contains_map_or_var_inner(
-                        m,
-                        args,
-                        depth + 1,
-                        memo,
-                        visiting,
-                        visited_ty,
-                        budget,
-                        hit_limit,
-                    );
-                    any_map |= hm;
-                    any_var |= hv;
-                    if any_map && any_var {
-                        break;
-                    }
-                }
-                (any_map, any_var || any_map)
-            }
-            PortableTypeExpr::Constrained { ty, .. } => self.portable_ty_contains_map_or_var_inner(
-                ty,
-                args,
-                depth + 1,
-                memo,
-                visiting,
-                visited_ty,
-                budget,
-                hit_limit,
-            ),
-            PortableTypeExpr::Named(n, sub_args) => {
-                if n == "Map" {
-                    let has_var = sub_args
-                        .get(1)
-                        .map(|v| {
-                            self.portable_ty_contains_map_or_var_inner(
-                                v,
-                                args,
-                                depth + 1,
-                                memo,
-                                visiting,
-                                visited_ty,
-                                budget,
-                                hit_limit,
-                            )
-                            .1
-                        })
-                        .unwrap_or(true);
-                    return (true, has_var);
-                }
-                match self.lookup_canonical_type_def(n) {
-                    Some(super::TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }) => {
-                        let (hm, hv) = self.named_def_contains_map_or_var(
-                            qualified_name,
-                            target,
-                            &[],
-                            depth + 1,
-                            memo,
-                            visiting,
-                            visited_ty,
-                            budget,
-                            hit_limit,
-                        );
-                        (hm, hv || hm || !sub_args.is_empty())
-                    }
-                    Some(super::TypeDef::Contract {
-                        qualified_name,
-                        base,
-                        ..
-                    }) => {
-                        let (hm, hv) = self.named_def_contains_map_or_var(
-                            qualified_name,
-                            base,
-                            &[],
-                            depth + 1,
-                            memo,
-                            visiting,
-                            visited_ty,
-                            budget,
-                            hit_limit,
-                        );
-                        (hm, hv || hm || !sub_args.is_empty())
-                    }
-                    _ => (false, false),
-                }
-            }
-            _ => (false, false),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn ty_contains_map_or_var_inner(
         &self,
         ty: &Ty,
         depth: usize,
-        memo: &mut HashMap<String, (bool, bool)>,
-        visiting: &mut HashSet<String>,
         visited_ty: &mut HashMap<TyVarId, Option<(bool, bool)>>,
         budget: &mut usize,
         hit_limit: &mut bool,
@@ -4269,8 +4065,6 @@ impl Unifier {
                             break self.ty_contains_map_or_var_inner(
                                 target,
                                 depth + 1,
-                                memo,
-                                visiting,
                                 visited_ty,
                                 budget,
                                 hit_limit,
@@ -4292,8 +4086,6 @@ impl Unifier {
                 let (_, has_var) = self.ty_contains_map_or_var_inner(
                     v,
                     depth + 1,
-                    memo,
-                    visiting,
                     visited_ty,
                     budget,
                     hit_limit,
@@ -4308,8 +4100,6 @@ impl Unifier {
                     let (hm, hv) = self.ty_contains_map_or_var_inner(
                         m,
                         depth + 1,
-                        memo,
-                        visiting,
                         visited_ty,
                         budget,
                         hit_limit,
@@ -4329,8 +4119,6 @@ impl Unifier {
                     let (hm, hv) = self.ty_contains_map_or_var_inner(
                         m,
                         depth + 1,
-                        memo,
-                        visiting,
                         visited_ty,
                         budget,
                         hit_limit,
@@ -4343,61 +4131,18 @@ impl Unifier {
                 }
                 (any_map, any_var || any_map)
             }
-            Ty::Named(ref n, ref args) => match self.lookup_canonical_type_def(n) {
-                Some(super::TypeDef::Alias {
-                    qualified_name,
-                    target,
-                    ..
-                }) => {
-                    let (hm, hv) = self.named_def_contains_map_or_var(
-                        qualified_name,
-                        target,
-                        args,
-                        depth + 1,
-                        memo,
-                        visiting,
-                        visited_ty,
-                        budget,
-                        hit_limit,
-                    );
-                    (hm, hv || hm)
-                }
-                Some(super::TypeDef::Contract {
-                    qualified_name,
-                    base,
-                    ..
-                }) => {
-                    let (hm, hv) = self.named_def_contains_map_or_var(
-                        qualified_name,
-                        base,
-                        args,
-                        depth + 1,
-                        memo,
-                        visiting,
-                        visited_ty,
-                        budget,
-                        hit_limit,
-                    );
-                    (hm, hv || hm)
-                }
-                _ => (false, false),
-            },
             _ => (false, false),
         }
     }
 
     pub(super) fn ty_contains_map_or_var(&self, ty: &Ty, depth: usize) -> (bool, bool) {
         const MAX_MAP_OR_VAR_BUDGET: usize = 4_096;
-        let mut memo: HashMap<String, (bool, bool)> = HashMap::new();
-        let mut visiting: HashSet<String> = HashSet::new();
         let mut visited_ty: HashMap<TyVarId, Option<(bool, bool)>> = HashMap::new();
         let mut budget = MAX_MAP_OR_VAR_BUDGET;
         let mut hit_limit = false;
         self.ty_contains_map_or_var_inner(
             ty,
             depth,
-            &mut memo,
-            &mut visiting,
             &mut visited_ty,
             &mut budget,
             &mut hit_limit,

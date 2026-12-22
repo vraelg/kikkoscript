@@ -3201,41 +3201,21 @@ impl Unifier {
                         qualified_name,
                         param_count,
                         target,
-                        is_opaque,
                         ..
-                    } if *param_count == resolved.len() => {
-                        if *is_opaque {
-                            Some(Ty::Named(qualified_name.clone(), resolved))
-                        } else {
-                            if ctx.visited.contains(qualified_name) {
-                                return None;
-                            }
-                            ctx.visited.insert(qualified_name.clone());
-                            let res =
-                                self.resolve_portable_ty_pure(target, &resolved, depth + 1, ctx);
-                            ctx.visited.remove(qualified_name);
-                            res
-                        }
                     }
-                    super::TypeDef::Contract {
+                    | super::TypeDef::Contract {
                         qualified_name,
                         param_count,
-                        base,
-                        is_opaque,
+                        base: target,
                         ..
                     } if *param_count == resolved.len() => {
-                        if *is_opaque {
-                            Some(Ty::Named(qualified_name.clone(), resolved))
-                        } else {
-                            if ctx.visited.contains(qualified_name) {
-                                return None;
-                            }
-                            ctx.visited.insert(qualified_name.clone());
-                            let res =
-                                self.resolve_portable_ty_pure(base, &resolved, depth + 1, ctx);
-                            ctx.visited.remove(qualified_name);
-                            res
+                        if ctx.visited.contains(qualified_name) {
+                            return None;
                         }
+                        ctx.visited.insert(qualified_name.clone());
+                        let res = self.resolve_portable_ty_pure(target, &resolved, depth + 1, ctx);
+                        ctx.visited.remove(qualified_name);
+                        res
                     }
                     _ => None,
                 }

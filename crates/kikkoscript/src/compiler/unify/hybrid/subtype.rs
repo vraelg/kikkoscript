@@ -1220,9 +1220,7 @@ impl Unifier {
 
     /// Returns `(may_match, may_fail)` describing whether a runtime value of
     /// type `ty` can return `true` and/or `false` for runtime type predicate
-    /// `pred`. Resolves `TypeDef::Alias` and `TypeDef::Contract` (including
-    /// sealed `opaque` ones) strictly for runtime-tag overlap checking without
-    /// exposing underlying structure to user code.
+    /// `pred`.
     pub(super) fn ty_pred_outcome(&self, ty: &Ty, pred: TypePred) -> (bool, bool) {
         let mut ctx = RepWalkCtx::new();
         self.ty_pred_outcome_inner(ty, pred, 0, &mut ctx)
@@ -1659,30 +1657,10 @@ impl Unifier {
                 }
             }
             Ty::Tuple(_) | Ty::Variant(_) | Ty::EffectHandle { .. } => (false, true),
-            Ty::Named(n, args) => match self.lookup_canonical_type_def(&n) {
+            Ty::Named(n, _) => match self.lookup_canonical_type_def(&n) {
                 Some(TypeDef::Record(_)) => exact(pred == TypePred::Record),
                 Some(TypeDef::Adt(_)) => (false, true),
-                Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        ..
-                    },
-                ) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return (true, true);
-                    }
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self.portable_ty_pred_outcome(target, &args, pred, depth + 1, ctx);
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
-                None => {
+                Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
                     let base_name = crate::common::nominal_display_name(&n);
                     if matches!(
                         base_name,
@@ -1766,20 +1744,6 @@ impl Unifier {
             }
             Ty::Skolem(_, _) | _ => (true, true),
         }
-    }
-
-    pub(super) fn portable_ty_pred_outcome(
-        &self,
-        te: &crate::compiler::interface::PortableTypeExpr,
-        args: &[Ty],
-        pred: TypePred,
-        depth: usize,
-        ctx: &mut RepWalkCtx,
-    ) -> (bool, bool) {
-        let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-            return (true, true);
-        };
-        self.portable_ty_pred_outcome_rep(te, &rep_args, pred, depth, ctx)
     }
 
     pub(super) fn portable_ty_pred_outcome_rep(
@@ -1914,9 +1878,7 @@ impl Unifier {
 
     /// Returns `(may_match, may_fail)` describing whether a runtime value of
     /// type `ty` can equal the exact singleton/unit literal `lit_ty` and/or
-    /// differ from it, resolving `TypeDef::Alias` and `TypeDef::Contract`
-    /// (including sealed `opaque` ones) strictly for runtime-compatibility
-    /// checking without piercing opacity.
+    /// differ from it.
     pub(in crate::compiler::unify) fn ty_exact_lit_outcome(&self, ty: &Ty, lit_ty: &Ty) -> (bool, bool) {
         let mut ctx = RepWalkCtx::new();
         self.ty_exact_lit_outcome_inner(ty, lit_ty, 0, &mut ctx)
@@ -1980,46 +1942,9 @@ impl Unifier {
             | Ty::Record(_)
             | Ty::Variant(_)
             | Ty::EffectHandle { .. } => (false, true),
-            Ty::Named(n, args) => match self.lookup_canonical_type_def(&n) {
+            Ty::Named(n, _) => match self.lookup_canonical_type_def(&n) {
                 Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => (false, true),
-                Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        is_opaque,
-                        sealed,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        is_opaque,
-                        sealed,
-                        ..
-                    },
-                ) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return (true, true);
-                    }
-                    let Some(rep_args) = Self::rep_args_from_tys(&args, ctx) else {
-                        return (true, true);
-                    };
-                    ctx.visited.insert(qualified_name.clone());
-                    let (mm, mf) = self.portable_ty_exact_lit_outcome(
-                        target,
-                        &rep_args,
-                        lit_ty,
-                        depth + 1,
-                        ctx,
-                    );
-                    ctx.visited.remove(qualified_name);
-                    if *is_opaque && *sealed {
-                        (mm, true)
-                    } else {
-                        (mm, mf)
-                    }
-                }
-                None => {
+                Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
                     let base_name = crate::common::nominal_display_name(&n);
                     if matches!(
                         base_name,
@@ -2233,15 +2158,11 @@ impl Unifier {
                         TypeDef::Alias {
                             qualified_name,
                             target,
-                            is_opaque,
-                            sealed,
                             ..
                         }
                         | TypeDef::Contract {
                             qualified_name,
                             base: target,
-                            is_opaque,
-                            sealed,
                             ..
                         },
                     ) => {
@@ -2251,7 +2172,7 @@ impl Unifier {
                         let resolved_args =
                             self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
                         ctx.visited.insert(qualified_name.clone());
-                        let (mm, mf) = self.portable_ty_exact_lit_outcome(
+                        let res = self.portable_ty_exact_lit_outcome(
                             target,
                             &resolved_args,
                             lit_ty,
@@ -2259,11 +2180,7 @@ impl Unifier {
                             ctx,
                         );
                         ctx.visited.remove(qualified_name);
-                        if *is_opaque && *sealed {
-                            (mm, true)
-                        } else {
-                            (mm, mf)
-                        }
+                        res
                     }
                     None => (true, true),
                 },
@@ -2648,8 +2565,8 @@ impl Unifier {
             _ => {}
         }
 
-        // Step 5: Handle `Neg` BEFORE expanding sealed opaque aliases so we never
-        // pierce opacity by proving `Secret ⊆ Int` against `not Int`.
+        // Step 5: Handle `Neg` BEFORE expanding transparent aliases/contracts so we
+        // never pierce encapsulation by proving a sealed opaque type is a subset of `not T`.
         match lhs {
             RepView::Ty(Ty::Neg(inner)) => {
                 if let Ty::Neg(double) = inner.as_ref() {
@@ -2711,135 +2628,67 @@ impl Unifier {
             _ => {}
         }
 
-        // Step 6: Expand `TypeDef::Alias` and `TypeDef::Contract` (including
-        // sealed `opaque` ones) symmetrically with cycle & step-budget guards.
-        match lhs {
-            RepView::Ty(Ty::Named(n, args)) => {
-                if let Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        ..
-                    },
-                ) = self.lookup_canonical_type_def(n)
-                {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                        return true;
-                    };
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self.rep_view_may_overlap(
-                        RepView::Portable(target, &rep_args),
-                        rhs,
-                        depth + 1,
-                        ctx,
-                    );
-                    ctx.visited.remove(qualified_name);
-                    return res;
+        // Step 6: Expand transparent `TypeDef::Alias` and `TypeDef::Contract`
+        // inside portable field representations with cycle & step-budget guards.
+        if let RepView::Portable(PortableTypeExpr::Named(name, nargs), outer_args) = lhs {
+            if let Some(
+                TypeDef::Alias {
+                    qualified_name,
+                    target,
+                    ..
                 }
-            }
-            RepView::Portable(PortableTypeExpr::Named(name, nargs), outer_args) => {
-                if let Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        ..
-                    },
-                ) = self.lookup_canonical_type_def(name)
-                {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    let resolved =
-                        self.resolve_portable_rep_args(nargs, outer_args, depth + 1, ctx);
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self.rep_view_may_overlap(
-                        RepView::Portable(target, &resolved),
-                        rhs,
-                        depth + 1,
-                        ctx,
-                    );
-                    ctx.visited.remove(qualified_name);
-                    return res;
+                | TypeDef::Contract {
+                    qualified_name,
+                    base: target,
+                    ..
+                },
+            ) = self.lookup_canonical_type_def(name)
+            {
+                if ctx.visited.contains(qualified_name) {
+                    return true;
                 }
+                let resolved =
+                    self.resolve_portable_rep_args(nargs, outer_args, depth + 1, ctx);
+                ctx.visited.insert(qualified_name.clone());
+                let res = self.rep_view_may_overlap(
+                    RepView::Portable(target, &resolved),
+                    rhs,
+                    depth + 1,
+                    ctx,
+                );
+                ctx.visited.remove(qualified_name);
+                return res;
             }
-            _ => {}
         }
-        match rhs {
-            RepView::Ty(Ty::Named(n, args)) => {
-                if let Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        ..
-                    },
-                ) = self.lookup_canonical_type_def(n)
-                {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                        return true;
-                    };
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self.rep_view_may_overlap(
-                        lhs,
-                        RepView::Portable(target, &rep_args),
-                        depth + 1,
-                        ctx,
-                    );
-                    ctx.visited.remove(qualified_name);
-                    return res;
+        if let RepView::Portable(PortableTypeExpr::Named(name, nargs), outer_args) = rhs {
+            if let Some(
+                TypeDef::Alias {
+                    qualified_name,
+                    target,
+                    ..
                 }
-            }
-            RepView::Portable(PortableTypeExpr::Named(name, nargs), outer_args) => {
-                if let Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        ..
-                    },
-                ) = self.lookup_canonical_type_def(name)
-                {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    let resolved =
-                        self.resolve_portable_rep_args(nargs, outer_args, depth + 1, ctx);
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self.rep_view_may_overlap(
-                        lhs,
-                        RepView::Portable(target, &resolved),
-                        depth + 1,
-                        ctx,
-                    );
-                    ctx.visited.remove(qualified_name);
-                    return res;
+                | TypeDef::Contract {
+                    qualified_name,
+                    base: target,
+                    ..
+                },
+            ) = self.lookup_canonical_type_def(name)
+            {
+                if ctx.visited.contains(qualified_name) {
+                    return true;
                 }
+                let resolved =
+                    self.resolve_portable_rep_args(nargs, outer_args, depth + 1, ctx);
+                ctx.visited.insert(qualified_name.clone());
+                let res = self.rep_view_may_overlap(
+                    lhs,
+                    RepView::Portable(target, &resolved),
+                    depth + 1,
+                    ctx,
+                );
+                ctx.visited.remove(qualified_name);
+                return res;
             }
-            _ => {}
         }
 
         // Step 7: Classify both concrete runtime representations.
@@ -3489,23 +3338,6 @@ impl Unifier {
             {
                 self.check_subtype_record_constraint_var(lhs, v, span)
             }
-            (Ty::Named(n, args), rhs) => {
-                if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
-                    return self.check_subtype(&unsealed, &rhs, span);
-                }
-                if let Ty::Named(n2, a2) = &rhs {
-                    if let Some(unsealed2) = self.unseal_opaque_alias_ty(n2, a2) {
-                        return self.check_subtype(&Ty::Named(n, args), &unsealed2, span);
-                    }
-                }
-                self.unify(&Ty::Named(n, args), &rhs, span)
-            }
-            (lhs, Ty::Named(n, args)) => {
-                if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
-                    return self.check_subtype(&lhs, &unsealed, span);
-                }
-                self.unify(&lhs, &Ty::Named(n, args), span)
-            }
             (lhs, rhs) => self.unify(&lhs, &rhs, span),
         }
     }
@@ -4110,9 +3942,6 @@ impl Unifier {
                 return Ok(());
             }
         }
-        if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
-            return self.check_subtype(&unsealed, &Ty::Record(r2), span);
-        }
         self.unify(&Ty::Named(n, args), &Ty::Record(r2), span)
     }
 
@@ -4234,8 +4063,8 @@ impl Unifier {
     }
 
     /// Ensures the cached epoch-keyed parameter variance table is up to date
-    /// for all declared ADTs, nominal records, aliases (opaque and transparent),
-    /// and contracts using a worklist fixed-point metered against
+    /// for all declared ADTs, nominal records, transparent aliases, and
+    /// contracts using a worklist fixed-point metered against
     /// `MAX_UNIFY_STEPS`.
     pub(in crate::compiler::unify) fn ensure_variance_table(
         &mut self,

@@ -1197,14 +1197,14 @@ pos-fn { val = -999 }
 @pub { Secret, Cred, User-Id, make-secret, make-cred, make-uid, read-uid }
 opaque record Secret = { token :: String }
 opaque type Cred = | Cred String
-opaque type User-Id = Int
+opaque type User-Id = | User-Id Int
 
 make-secret = t -> Secret { token = t }
 make-cred = s -> Cred s
 make-uid :: Int -> User-Id
-make-uid = n -> n
+make-uid = n -> User-Id n
 read-uid :: User-Id -> Int
-read-uid = u -> u
+read-uid = u -> match u do | User-Id n -> n end
 "#,
         Path::new("src/vault.kk"),
     );

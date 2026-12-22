@@ -134,14 +134,24 @@ module.exports = grammar({
       seq('on-effect', optional($._ident), 'do', repeat(choice('\n', $.handle_arm)), 'end'),
     ),
 
-    type_declaration: $ => seq(
-      optional('opaque'),
-      'type',
-      $.label,
-      repeat($._ident),
-      '=',
-      repeat('\n'),
-      $._type_body,
+    type_declaration: $ => choice(
+      seq(
+        'opaque',
+        'type',
+        $.label,
+        repeat($._ident),
+        '=',
+        repeat('\n'),
+        choice($.adt_block, $.adt_variants),
+      ),
+      seq(
+        'type',
+        $.label,
+        repeat($._ident),
+        '=',
+        repeat('\n'),
+        $._type_body,
+      ),
     ),
 
     _type_body: $ => choice(

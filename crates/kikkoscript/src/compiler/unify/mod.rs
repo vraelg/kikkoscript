@@ -294,16 +294,12 @@ enum TypeDef {
         qualified_name: String,
         param_count: usize,
         target: PortableTypeExpr,
-        is_opaque: bool,
-        sealed: bool,
     },
     Contract {
         name: String,
         qualified_name: String,
         param_count: usize,
         base: PortableTypeExpr,
-        is_opaque: bool,
-        sealed: bool,
         check_access: DictAccess,
         check_field_name: String,
         kind: ContractKind,
@@ -348,25 +344,20 @@ impl TypeDef {
                     qualified_name: q1,
                     param_count: p1,
                     target: t1,
-                    is_opaque: o1,
-                    ..
                 },
                 TypeDef::Alias {
                     name: n2,
                     qualified_name: q2,
                     param_count: p2,
                     target: t2,
-                    is_opaque: o2,
-                    ..
                 },
-            ) => n1 == n2 && q1 == q2 && p1 == p2 && t1 == t2 && o1 == o2,
+            ) => n1 == n2 && q1 == q2 && p1 == p2 && t1 == t2,
             (
                 TypeDef::Contract {
                     name: n1,
                     qualified_name: q1,
                     param_count: p1,
                     base: b1,
-                    is_opaque: o1,
                     check_access: ca1,
                     check_field_name: cf1,
                     ..
@@ -376,7 +367,6 @@ impl TypeDef {
                     qualified_name: q2,
                     param_count: p2,
                     base: b2,
-                    is_opaque: o2,
                     check_access: ca2,
                     check_field_name: cf2,
                     ..
@@ -386,7 +376,6 @@ impl TypeDef {
                     && q1 == q2
                     && p1 == p2
                     && b1 == b2
-                    && o1 == o2
                     && ca1 == ca2
                     && cf1 == cf2
             }

@@ -141,14 +141,14 @@ assert-eq (map-option describe-val (:srv/port ns-cfg), map-option describe-val (
 assert-eq (pair-sum (10, 32)) 42
 assert-eq (pair-sum (10, "hi")) 12
 
-; `opaque type` module sealing and Nickel-style `where` boundary contracts
+; `opaque record` module sealing and Nickel-style `where` boundary contracts
 net = mod do
     @pub { Port, make, raw }
-    opaque type Port = Int where n -> n >= 1 and n <= 65535
+    opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
     make :: Int -> Port can Condition
-    make = n -> n
+    make = n -> Port { value = n }
     raw :: Port -> Int
-    raw = p -> p + 0
+    raw = p -> p.value
 end
 use net.{ Port, make, raw }
 

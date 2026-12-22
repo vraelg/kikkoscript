@@ -134,12 +134,7 @@ impl Unifier {
         let Some(orig_scheme) = self.scopes.env.get(&guard.sym).cloned() else {
             return Ok(None);
         };
-        let pruned = self.prune_ty(&orig_scheme.ty);
-        let effective = match &pruned {
-            Ty::Named(n, a) => self.unseal_opaque_alias_ty(n, a).unwrap_or(pruned),
-            _ => pruned,
-        };
-        let Ty::Union(members) = self.prune_ty(&effective) else {
+        let Ty::Union(members) = self.prune_ty(&orig_scheme.ty) else {
             return Ok(None);
         };
         let (matched, rest) = self.partition_union_by_pred(&members, guard.pred);
@@ -1487,102 +1482,6 @@ impl Unifier {
         }
     }
 
-    fn ty_covers_all_records(&self, ty: &Ty, depth: usize, ctx: &mut RepWalkCtx) -> bool {
-        if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
-            return false;
-        }
-        match self.prune_ty(ty) {
-            // An open record row `{ .. }` carries an instantiable row variable
-            // rather than an existential universal record top type, and nominal
-            // or sealed opaque records remain distinct.
-            Ty::Record(_) => false,
-            Ty::Union(ms) => ms
-                .iter()
-                .any(|m| self.ty_covers_all_records(m, depth + 1, ctx)),
-            Ty::Intersection(ms) => {
-                !ms.is_empty()
-                    && ms
-                        .iter()
-                        .all(|m| self.ty_covers_all_records(m, depth + 1, ctx))
-            }
-            Ty::Named(ref n, ref args) => match self.lookup_canonical_type_def(n) {
-                Some(TypeDef::Alias {
-                    qualified_name,
-                    target,
-                    is_opaque,
-                    sealed,
-                    ..
-                }) if !(*is_opaque && *sealed) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return false;
-                    }
-                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                        return false;
-                    };
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self.portable_ty_covers_all_records(target, &rep_args, depth + 1, ctx);
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    fn portable_ty_covers_all_records(
-        &self,
-        te: &crate::compiler::interface::PortableTypeExpr,
-        args: &[PortableRepArg],
-        depth: usize,
-        ctx: &mut RepWalkCtx,
-    ) -> bool {
-        use crate::compiler::interface::PortableTypeExpr;
-        if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
-            return false;
-        }
-        match te {
-            PortableTypeExpr::Record { .. } => false,
-            PortableTypeExpr::Union(ms) => ms
-                .iter()
-                .any(|m| self.portable_ty_covers_all_records(m, args, depth + 1, ctx)),
-            PortableTypeExpr::Intersection(ms) => {
-                !ms.is_empty()
-                    && ms
-                        .iter()
-                        .all(|m| self.portable_ty_covers_all_records(m, args, depth + 1, ctx))
-            }
-            PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
-                Some(PortableRepArg::Ty(t)) => self.ty_covers_all_records(t, depth + 1, ctx),
-                Some(PortableRepArg::Portable(pe)) => {
-                    self.portable_ty_covers_all_records(pe, &[], depth + 1, ctx)
-                }
-                None => false,
-            },
-            PortableTypeExpr::Named(name, nargs) => match self.lookup_canonical_type_def(name) {
-                Some(TypeDef::Alias {
-                    qualified_name,
-                    target,
-                    is_opaque,
-                    sealed,
-                    ..
-                }) if !(*is_opaque && *sealed) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return false;
-                    }
-                    let resolved = self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                    ctx.visited.insert(qualified_name.clone());
-                    let res =
-                        self.portable_ty_covers_all_records(target, &resolved, depth + 1, ctx);
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
     fn ty_has_sealed_opaque_record_rep(
         &self,
         ty: &Ty,
@@ -1593,60 +1492,10 @@ impl Unifier {
             return true;
         }
         match self.prune_ty(ty) {
-            Ty::Named(ref on, ref args) => match self.lookup_canonical_type_def(on) {
-                Some(TypeDef::Record(orec)) => orec.is_opaque && orec.sealed,
-                Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        is_opaque: true,
-                        sealed: true,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        is_opaque: true,
-                        sealed: true,
-                        ..
-                    },
-                ) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self
-                        .portable_ty_pred_outcome(target, args, TypePred::Record, depth + 1, ctx)
-                        .0;
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
-                Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        ..
-                    },
-                ) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                        return true;
-                    };
-                    ctx.visited.insert(qualified_name.clone());
-                    let res =
-                        self.portable_has_sealed_opaque_record_rep(target, &rep_args, depth + 1, ctx);
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
-                _ => false,
-            },
+            Ty::Named(ref on, _) => matches!(
+                self.lookup_canonical_type_def(on),
+                Some(TypeDef::Record(orec)) if orec.is_opaque && orec.sealed
+            ),
             Ty::Union(ms) => ms
                 .iter()
                 .any(|m| self.ty_has_sealed_opaque_record_rep(m, depth + 1, ctx)),
@@ -1663,7 +1512,9 @@ impl Unifier {
                                 && self.ty_has_sealed_opaque_record_rep(m, depth + 1, ctx)
                         }))
             }
-            Ty::Neg(inner) => !self.ty_covers_all_records(&inner, depth + 1, ctx),
+            // No finite type covers the entire record universe, so `not T` can
+            // always still inhabit a sealed opaque record.
+            Ty::Neg(_) => true,
             _ => false,
         }
     }
@@ -1682,40 +1533,6 @@ impl Unifier {
         match te {
             PortableTypeExpr::Named(name, nargs) => match self.lookup_canonical_type_def(name) {
                 Some(TypeDef::Record(orec)) => orec.is_opaque && orec.sealed,
-                Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        is_opaque: true,
-                        sealed: true,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        is_opaque: true,
-                        sealed: true,
-                        ..
-                    },
-                ) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    let resolved_args =
-                        self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self
-                        .portable_ty_pred_outcome_rep(
-                            target,
-                            &resolved_args,
-                            TypePred::Record,
-                            depth + 1,
-                            ctx,
-                        )
-                        .0;
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
                 Some(
                     TypeDef::Alias {
                         qualified_name,
@@ -1770,13 +1587,10 @@ impl Unifier {
                             && self.portable_has_sealed_opaque_record_rep(m, args, depth + 1, ctx)
                     }))
             }
-            PortableTypeExpr::Neg(inner) => {
-                !self.portable_ty_covers_all_records(inner, args, depth + 1, ctx)
-            }
+            PortableTypeExpr::Neg(_) | PortableTypeExpr::Wildcard => true,
             PortableTypeExpr::Constrained { ty, .. } => {
                 self.portable_has_sealed_opaque_record_rep(ty, args, depth + 1, ctx)
             }
-            PortableTypeExpr::Wildcard => true,
             _ => false,
         }
     }
@@ -1811,32 +1625,9 @@ impl Unifier {
                             self.pat_can_match_ty_conservative_inner(&e.item, t, depth + 1, ctx)
                         })
                 }
-                Ty::Named(ref name, ref args) => match self.lookup_canonical_type_def(name) {
-                    Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            target,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            base: target,
-                            ..
-                        },
-                    ) => {
-                        if ctx.visited.contains(qualified_name) {
-                            return true;
-                        }
-                        let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                            return true;
-                        };
-                        ctx.visited.insert(qualified_name.clone());
-                        let res = self.portable_pat_can_match(pat, target, &rep_args, depth + 1, ctx);
-                        ctx.visited.remove(qualified_name);
-                        res
-                    }
+                Ty::Named(ref name, _) => match self.lookup_canonical_type_def(name) {
                     Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => false,
-                    None => {
+                    Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
                         let base_name = crate::common::nominal_display_name(name);
                         !matches!(
                             base_name,
@@ -1886,31 +1677,8 @@ impl Unifier {
                         Some(None) => true,
                         None => false,
                     },
-                    Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            target,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            base: target,
-                            ..
-                        },
-                    ) => {
-                        if ctx.visited.contains(qualified_name) {
-                            return true;
-                        }
-                        let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                            return true;
-                        };
-                        ctx.visited.insert(qualified_name.clone());
-                        let res = self.portable_pat_can_match(pat, target, &rep_args, depth + 1, ctx);
-                        ctx.visited.remove(qualified_name);
-                        res
-                    }
                     Some(TypeDef::Record(_)) => false,
-                    None => {
+                    Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
                         let base_name = crate::common::nominal_display_name(adt_name);
                         matches!(
                             (base_name, tag.as_str()),
@@ -1976,29 +1744,9 @@ impl Unifier {
                         None => false,
                     },
                     Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            target,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            base: target,
-                            ..
-                        },
-                    ) => {
-                        if ctx.visited.contains(qualified_name) {
-                            return true;
-                        }
-                        let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                            return true;
-                        };
-                        ctx.visited.insert(qualified_name.clone());
-                        let res = self.portable_pat_can_match(pat, target, &rep_args, depth + 1, ctx);
-                        ctx.visited.remove(qualified_name);
-                        res
-                    }
-                    Some(TypeDef::Record(_)) | None => false,
+                        TypeDef::Record(_) | TypeDef::Alias { .. } | TypeDef::Contract { .. },
+                    )
+                    | None => false,
                 },
                 Ty::Union(ms) => ms
                     .iter()
@@ -2893,7 +2641,7 @@ impl Unifier {
             return true;
         }
         match self.prune_ty(ty) {
-            Ty::Named(ref on, ref args) => match self.lookup_canonical_type_def(on) {
+            Ty::Named(ref on, _) => match self.lookup_canonical_type_def(on) {
                 Some(TypeDef::Record(orec)) => {
                     if orec.is_opaque && orec.sealed {
                         return true;
@@ -2903,62 +2651,7 @@ impl Unifier {
                         .all(|(k, _)| orec.fields.iter().any(|(ok, _)| ok == k))
                 }
                 Some(TypeDef::Adt(_)) => false,
-                Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        is_opaque: true,
-                        sealed: true,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        is_opaque: true,
-                        sealed: true,
-                        ..
-                    },
-                ) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self
-                        .portable_ty_pred_outcome(target, args, TypePred::Record, depth + 1, ctx)
-                        .0;
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
-                Some(
-                    TypeDef::Alias {
-                        qualified_name,
-                        target,
-                        ..
-                    }
-                    | TypeDef::Contract {
-                        qualified_name,
-                        base: target,
-                        ..
-                    },
-                ) => {
-                    if ctx.visited.contains(qualified_name) {
-                        return true;
-                    }
-                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                        return true;
-                    };
-                    ctx.visited.insert(qualified_name.clone());
-                    let res = self.portable_ty_overlaps_record_pattern_inner(
-                        target,
-                        &rep_args,
-                        pat_fields,
-                        depth + 1,
-                        ctx,
-                    );
-                    ctx.visited.remove(qualified_name);
-                    res
-                }
-                None => {
+                Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
                     let base_name = crate::common::nominal_display_name(on);
                     !matches!(
                         base_name,
@@ -2984,8 +2677,7 @@ impl Unifier {
                         )
                     })
             }
-            Ty::Neg(inner) => !self.ty_covers_all_records(&inner, depth + 1, ctx),
-            Ty::Var(_) | Ty::Skolem(_, _) => true,
+            Ty::Neg(_) | Ty::Var(_) | Ty::Skolem(_, _) => true,
             _ => false,
         }
     }
@@ -3045,40 +2737,6 @@ impl Unifier {
                         TypeDef::Alias {
                             qualified_name,
                             target,
-                            is_opaque: true,
-                            sealed: true,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            base: target,
-                            is_opaque: true,
-                            sealed: true,
-                            ..
-                        },
-                    ) => {
-                        if ctx.visited.contains(qualified_name) {
-                            return true;
-                        }
-                        let resolved =
-                            self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                        ctx.visited.insert(qualified_name.clone());
-                        let res = self
-                            .portable_ty_pred_outcome_rep(
-                                target,
-                                &resolved,
-                                TypePred::Record,
-                                depth + 1,
-                                ctx,
-                            )
-                            .0;
-                        ctx.visited.remove(qualified_name);
-                        res
-                    }
-                    Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            target,
                             ..
                         }
                         | TypeDef::Contract {
@@ -3121,9 +2779,7 @@ impl Unifier {
                         )
                     })
             }
-            PortableTypeExpr::Neg(inner) => {
-                !self.portable_ty_covers_all_records(inner, args, depth + 1, ctx)
-            }
+            PortableTypeExpr::Neg(_) | PortableTypeExpr::Wildcard => true,
             PortableTypeExpr::Constrained { ty, .. } => {
                 self.portable_ty_overlaps_record_pattern_inner(ty, args, pat_fields, depth + 1, ctx)
             }
@@ -3142,7 +2798,6 @@ impl Unifier {
                 }
                 None => true,
             },
-            PortableTypeExpr::Wildcard => true,
             _ => false,
         }
     }
@@ -3197,12 +2852,6 @@ impl Unifier {
                         Ty::Named(ref n, _) => {
                             if pat_rec_name.is_some() {
                                 self.pat_record_matches_named(pat_rec_name.as_deref(), n)
-                                    || (matches!(
-                                        self.lookup_canonical_type_def(n),
-                                        Some(
-                                            TypeDef::Alias { .. } | TypeDef::Contract { .. }
-                                        )
-                                    ) && self.ty_overlaps_untagged_record_pattern(m, pat_fields))
                             } else {
                                 self.ty_overlaps_untagged_record_pattern(m, pat_fields)
                             }
@@ -3617,55 +3266,6 @@ impl Unifier {
                 Ok(Ty::Variant(FieldRow::from_fields(out_fields, tail)))
             }
             Ty::Named(name, args) => {
-                let unsealed_target = if self.limits.resolve_type_budget > 0 {
-                    let budget = self.limits.resolve_type_budget;
-                    match self.lookup_canonical_type_def(&name) {
-                        Some(
-                            TypeDef::Alias {
-                                param_count,
-                                target,
-                                is_opaque: true,
-                                sealed: false,
-                                ..
-                            }
-                            | TypeDef::Contract {
-                                param_count,
-                                base: target,
-                                is_opaque: true,
-                                sealed: false,
-                                ..
-                            },
-                        ) if *param_count == args.len() => {
-                            let cost = Self::portable_type_expr_clone_cost_capped(
-                                target,
-                                budget.saturating_add(1),
-                            );
-                            if cost <= budget {
-                                Some((target.clone(), cost))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let unsealed_expanded = unsealed_target.and_then(|(target, cost)| {
-                    self.limits.resolve_type_budget =
-                        self.limits.resolve_type_budget.saturating_sub(cost);
-                    self.resolve_portable_type_expr(&target, &args, None, span)
-                        .ok()
-                });
-                if let Some(inner_ty) = unsealed_expanded {
-                    return self.prune_ty_for_exhaust_inner(
-                        &inner_ty,
-                        active,
-                        depth + 1,
-                        memo,
-                        span,
-                    );
-                }
                 if args.is_empty() {
                     return Ok(Ty::Named(name, args));
                 }
@@ -3780,35 +3380,6 @@ impl Unifier {
                                 }
                             }
                         }
-                    }
-                }
-                TypeDef::Alias {
-                    param_count,
-                    target,
-                    is_opaque,
-                    sealed,
-                    ..
-                }
-                | TypeDef::Contract {
-                    param_count,
-                    base: target,
-                    is_opaque,
-                    sealed,
-                    ..
-                } if !(*is_opaque && *sealed) && *param_count == arity => {
-                    for &p in active {
-                        self.collect_pats_for_portable_params(
-                            target,
-                            p,
-                            &mut param_pats,
-                            0,
-                            &mut steps,
-                            &mut seen_scope,
-                            memo,
-                            &mut active_named,
-                            &mut truncated,
-                            span,
-                        )?;
                     }
                 }
                 _ => return Ok(None),
@@ -4085,17 +3656,13 @@ impl Unifier {
                             TypeDef::Alias {
                                 param_count,
                                 target,
-                                is_opaque,
-                                sealed,
                                 ..
                             }
                             | TypeDef::Contract {
                                 param_count,
                                 base: target,
-                                is_opaque,
-                                sealed,
                                 ..
-                            } if !(*is_opaque && *sealed) && *param_count == sub_args.len() => {
+                            } if *param_count == sub_args.len() => {
                                 self.collect_pats_for_portable_params(
                                     target,
                                     pat,
@@ -4795,20 +4362,7 @@ impl Unifier {
                                 .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
                         });
                     }
-                    let Some(unsealed) = self.unseal_opaque_alias_ty(n, args) else {
-                        return false;
-                    };
-                    match self.prune_ty(&unsealed) {
-                        Ty::Record(row) => {
-                            let (rec_fields, _) = self.flatten_field_row(&row);
-                            pat_fields.iter().all(|(k, p)| {
-                                rec_fields
-                                    .get(k)
-                                    .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
-                            })
-                        }
-                        _ => false,
-                    }
+                    false
                 }
                 _ => false,
             },
