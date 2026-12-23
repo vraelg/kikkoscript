@@ -2,7 +2,7 @@ use alloc::{collections::VecDeque, sync::Weak};
 
 use crate::{
     common::{
-        Closure, Upvalue, UpvalueCell,
+        Closure, RecGroup, Upvalue, UpvalueCell,
         drain_drop_stack, ContinuationHandle, Data, RecordData,
         effect::Effect,
         lambda::{Captured, Lambda},
@@ -461,28 +461,27 @@ pub(crate) fn estimate_data_heap_bytes(
         }};
     }
 
-    let push_group = |grp: &crate::common::RecGroup,
-                      seen_groups: &mut HashSet<u64>,
-                      visited: usize,
-                      stack: &mut Vec<Work<'_>>|
-     -> Result<(), DataHeapEstimateError> {
-        if seen_groups.insert(grp.id()) {
-            let guard = lock_unpoisoned(&grp.slots);
-            let non_empty = guard.iter().filter(|o| o.is_some()).count();
-            if visited
-                .saturating_add(stack.len())
-                .saturating_add(non_empty)
-                > MAX_DATA_ESTIMATE_NODES
-            {
-                drop(guard);
-                return Err(DataHeapEstimateError::NodeLimitExceeded);
+    macro_rules! push_group {
+        ($grp:expr) => {{
+            let grp: &RecGroup = $grp;
+            if seen_groups.insert(grp.id()) {
+                let guard = lock_unpoisoned(&grp.slots);
+                let slot_count = guard.len();
+                charge_or_fail!(core::mem::size_of::<RecGroup>().saturating_add(
+                    slot_count.saturating_mul(core::mem::size_of::<Option<Data>>()),
+                ));
+                check_node_cap!(slot_count);
+                let mut pushed = 0usize;
+                for v in guard.iter().flatten() {
+                    stack.push(Work::Owned(v.clone()));
+                    pushed += 1;
+                }
+                // Count empty `None` slots against `visited` so many sparse
+                // `RecGroup`s cannot scan unbounded slots under the node cap.
+                visited = visited.saturating_add(slot_count.saturating_sub(pushed));
             }
-            for v in guard.iter().flatten() {
-                stack.push(Work::Owned(v.clone()));
-            }
-        }
-        Ok(())
-    };
+        }};
+    }
 
     while let Some(item) = stack.pop() {
         let node: &Data = match &item {
@@ -550,6 +549,11 @@ pub(crate) fn estimate_data_heap_bytes(
                         c.partial_args
                             .len()
                             .saturating_mul(core::mem::size_of::<Data>()),
+                    )
+                    .saturating_add(
+                        c.rec_groups
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Arc<RecGroup>>()),
                     ));
                 check_node_cap!(c.partial_args.len());
                 for arg in &c.partial_args {
@@ -568,13 +572,14 @@ pub(crate) fn estimate_data_heap_bytes(
                         }
                         Upvalue::WeakGroup { group, .. } => {
                             if let Some(strong) = group.upgrade() {
-                                push_group(&strong, &mut seen_groups, visited, &mut stack)?;
+                                push_group!(&strong);
                             }
                         }
                     }
                 }
+                check_node_cap!(c.rec_groups.len());
                 for grp in &c.rec_groups {
-                    push_group(grp, &mut seen_groups, visited, &mut stack)?;
+                    push_group!(grp);
                 }
             }
             Data::Label(lbl) => {
@@ -1018,7 +1023,7 @@ impl Fiber {
     /// (such as a `ReadFile` response string or `HostFn` return value) against
     /// this fiber's memory budget. Deduplicates shared `Arc` DAG nodes and fails
     /// closed with a `Resource` error before expanding traversal worklists if
-    /// inspection exceeds the configured memory budget or `MAX_HOST_VALUE_NODES`.
+    /// inspection exceeds the configured memory budget or `MAX_DATA_ESTIMATE_NODES`.
     pub fn charge_host_value(&mut self, val: &Data) -> Result<(), Trace> {
         let Some(limit) = self.budgets.memory_budget else {
             return Ok(());
@@ -3096,7 +3101,7 @@ mod list_slice_fiber_tests {
     #[test]
     fn wave12a_charge_host_value_rejects_budget_before_pushing_children() {
         // 1. Wide `List` and `Tuple` exceeding both tight budget (512 bytes) and
-        //    `MAX_HOST_VALUE_NODES` (300_000 > 250_000) must trip the memory budget
+        //    `MAX_DATA_ESTIMATE_NODES` (300_000 > 250_000) must trip the memory budget
         //    immediately before expanding children onto the traversal stack, and
         //    must leave remaining_memory_budget untouched on rejection.
         let wide_list = Data::list(vec![Data::Integer(1); 300_000]);
@@ -3144,12 +3149,12 @@ mod list_slice_fiber_tests {
         }
 
         // 3. Wide `List` that fits in a generous memory budget (64 MiB) still fails
-        //    closed immediately on `MAX_HOST_VALUE_NODES` before pushing 300,000 items.
+        //    closed immediately on `MAX_DATA_ESTIMATE_NODES` before pushing 300,000 items.
         let mut roomy = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
             .with_memory_budget(64 * 1024 * 1024);
         let err_nodes = roomy
             .charge_host_value(&wide_list)
-            .expect_err("300,000-item list must fail closed on MAX_HOST_VALUE_NODES pre-push check");
+            .expect_err("300,000-item list must fail closed on MAX_DATA_ESTIMATE_NODES pre-push check");
         assert_eq!(err_nodes.kind(), "Resource");
         assert!(
             err_nodes.to_string().contains("maximum node inspection limit"),
@@ -3183,5 +3188,113 @@ mod list_slice_fiber_tests {
             .expect_err("deep shared DAG must trip tight budget immediately");
         assert_eq!(err_dag.kind(), "Resource");
         assert_eq!(tight_dag.remaining_memory_budget(), Some(512));
+    }
+
+    #[test]
+    fn wave12a_charge_host_value_bills_rec_groups_and_slots() {
+        let empty_lambda = Arc::new(Lambda::empty());
+
+        // 1. A `RecGroup` filled with `None` slots must be billed for both the
+        //    `RecGroup` header and every `Option<Data>` slot, failing closed
+        //    when the budget is 1 byte short and succeeding at the exact bill.
+        let sparse_slots = 4_096usize;
+        let sparse_group = RecGroup::new(sparse_slots);
+        let mut sparse_closure = Closure::wrap(Arc::clone(&empty_lambda));
+        sparse_closure.rec_groups.push(Arc::clone(&sparse_group));
+        let sparse_val = Data::Closure(Box::new(sparse_closure));
+
+        let expected_sparse_bytes = core::mem::size_of::<Closure>()
+            + core::mem::size_of::<Arc<RecGroup>>()
+            + core::mem::size_of::<RecGroup>()
+            + sparse_slots * core::mem::size_of::<Option<Data>>();
+
+        let mut tight_sparse = Fiber::init(Closure::wrap(Arc::clone(&empty_lambda)))
+            .with_memory_budget(expected_sparse_bytes - 1);
+        let err = tight_sparse
+            .charge_host_value(&sparse_val)
+            .expect_err("sparse RecGroup must fail closed when budget is 1 byte short");
+        assert_eq!(err.kind(), "Resource");
+        assert!(
+            err.to_string().contains("Memory budget exceeded"),
+            "unexpected error: {}",
+            err
+        );
+        assert_eq!(
+            tight_sparse.remaining_memory_budget(),
+            Some(expected_sparse_bytes - 1)
+        );
+
+        let mut exact_sparse = Fiber::init(Closure::wrap(Arc::clone(&empty_lambda)))
+            .with_memory_budget(expected_sparse_bytes);
+        exact_sparse
+            .charge_host_value(&sparse_val)
+            .expect("sparse RecGroup must fit at exact byte bill");
+        assert_eq!(exact_sparse.remaining_memory_budget(), Some(0));
+
+        // 2. A `RecGroup` filled with inline scalar `Some(Data::Integer(_))`
+        //    slots reached via `Upvalue::WeakGroup` is also billed per slot.
+        let scalar_slots = 2_048usize;
+        let scalar_group = RecGroup::new(scalar_slots);
+        {
+            let mut guard = lock_unpoisoned(&scalar_group.slots);
+            for (idx, slot) in guard.iter_mut().enumerate() {
+                *slot = Some(Data::Integer(idx as i64));
+            }
+        }
+        let mut weak_closure = Closure::wrap(Arc::clone(&empty_lambda));
+        weak_closure.captures.push(Upvalue::WeakGroup {
+            group: Arc::downgrade(&scalar_group),
+            slot: 0,
+            group_id: scalar_group.id(),
+        });
+        let weak_val = Data::Closure(Box::new(weak_closure));
+        let min_scalar_bytes = core::mem::size_of::<Closure>()
+            + core::mem::size_of::<Upvalue>()
+            + core::mem::size_of::<RecGroup>()
+            + scalar_slots * core::mem::size_of::<Option<Data>>();
+
+        let mut tight_scalar = Fiber::init(Closure::wrap(Arc::clone(&empty_lambda)))
+            .with_memory_budget(min_scalar_bytes - 1);
+        let err_scalar = tight_scalar
+            .charge_host_value(&weak_val)
+            .expect_err("scalar-filled RecGroup via WeakGroup must fail closed on tight budget");
+        assert_eq!(err_scalar.kind(), "Resource");
+        assert!(err_scalar.to_string().contains("Memory budget exceeded"));
+
+        // 3. Many `rec_groups` entries in a `Closure` are billed for the
+        //    `Vec<Arc<RecGroup>>` storage before iterating groups.
+        let tiny_group = RecGroup::new(1);
+        let mut many_refs_closure = Closure::wrap(Arc::clone(&empty_lambda));
+        for _ in 0..512 {
+            many_refs_closure.rec_groups.push(Arc::clone(&tiny_group));
+        }
+        let many_refs_val = Data::Closure(Box::new(many_refs_closure));
+        let tight_vec_budget = core::mem::size_of::<Closure>() + 64;
+        let mut tight_vec = Fiber::init(Closure::wrap(Arc::clone(&empty_lambda)))
+            .with_memory_budget(tight_vec_budget);
+        let err_vec = tight_vec
+            .charge_host_value(&many_refs_val)
+            .expect_err("rec_groups vector storage must trip tight budget before iterating");
+        assert_eq!(err_vec.kind(), "Resource");
+        assert!(err_vec.to_string().contains("Memory budget exceeded"));
+        assert_eq!(tight_vec.remaining_memory_budget(), Some(tight_vec_budget));
+
+        // 4. A `None`-only `RecGroup` exceeding `MAX_DATA_ESTIMATE_NODES` fails
+        //    closed on the node inspection cap even under a generous memory budget.
+        let huge_sparse = RecGroup::new(MAX_DATA_ESTIMATE_NODES + 1);
+        let mut huge_closure = Closure::wrap(Arc::clone(&empty_lambda));
+        huge_closure.rec_groups.push(huge_sparse);
+        let huge_val = Data::Closure(Box::new(huge_closure));
+        let mut roomy = Fiber::init(Closure::wrap(empty_lambda))
+            .with_memory_budget(64 * 1024 * 1024);
+        let err_nodes = roomy
+            .charge_host_value(&huge_val)
+            .expect_err("huge None-only RecGroup must trip MAX_DATA_ESTIMATE_NODES");
+        assert_eq!(err_nodes.kind(), "Resource");
+        assert!(
+            err_nodes.to_string().contains("maximum node inspection limit"),
+            "unexpected error: {}",
+            err_nodes
+        );
     }
 }

@@ -1010,7 +1010,7 @@ type CompleteCtors<'a> = Vec<(Ctor, Vec<Cow<'a, Ty>>)>;
 /// (e.g. `Bool`, `Unit`, `Tuple`, `List`, `Record`, closed `Variant`, declared
 /// `Named` ADT), or `Ok(None)` for infinite/open types (`Int`, `Float`,
 /// `String`, open `Variant`, unconstrained `Var`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn complete_ctors<'a, F>(
     ty: &'a Ty,
     col_pats: &[&Pat],
@@ -1246,7 +1246,7 @@ where
 /// Computes the argument types for a single constructor `ctor` applied to `ty`,
 /// borrowing structural sub-types directly via `Cow::Borrowed` with zero deep
 /// `Ty` clones and charging string-weighted lookups against `MAX_EXHAUST_STEPS`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn ctor_arg_types<'a, F>(
     ctor: &Ctor,
     ty: &'a Ty,
@@ -2649,7 +2649,7 @@ enum WildcardPlan<'a> {
     Open,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[inline(never)]
 fn plan_wildcard_col<'a, F>(
     matrix: &[Vec<Pat>],

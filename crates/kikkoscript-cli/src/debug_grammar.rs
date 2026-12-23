@@ -1493,6 +1493,7 @@ pub fn escape_kk_string(s: &str) -> String {
 
 const MAX_DEBUG_GRAMMAR_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DEBUG_GRAMMAR_SIBLING_FILES: usize = 64;
+const MAX_DEBUG_GRAMMAR_DIR_ENTRIES: usize = MAX_DEBUG_GRAMMAR_SIBLING_FILES * 64;
 const MAX_DEBUG_GRAMMAR_MODULE_DEPTH: usize = 16;
 
 struct ModuleLoadBudget {
@@ -1566,6 +1567,22 @@ fn load_subdir_children(
     depth: usize,
     budget: &mut ModuleLoadBudget,
 ) -> Result<Vec<Module>, String> {
+    load_subdir_children_with_entry_cap(
+        dir,
+        skip_entry_files,
+        depth,
+        budget,
+        MAX_DEBUG_GRAMMAR_DIR_ENTRIES,
+    )
+}
+
+fn load_subdir_children_with_entry_cap(
+    dir: &Path,
+    skip_entry_files: bool,
+    depth: usize,
+    budget: &mut ModuleLoadBudget,
+    max_entries: usize,
+) -> Result<Vec<Module>, String> {
     if depth > MAX_DEBUG_GRAMMAR_MODULE_DEPTH {
         return Err(format!(
             "Grammar module directory nesting exceeded maximum depth ({}) at `{}`",
@@ -1575,25 +1592,46 @@ fn load_subdir_children(
     }
     let rd = fs::read_dir(dir)
         .map_err(|err| format!("Could not read module directory `{}`: {}", dir.display(), err))?;
-    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|err| {
+            format!(
+                "Could not read entry in module directory `{}`: {}",
+                dir.display(),
+                err
+            )
+        })?;
+        if paths.len() >= max_entries {
+            return Err(format!(
+                "Grammar module directory `{}` exceeded maximum directory entry limit ({})",
+                dir.display(),
+                max_entries
+            ));
+        }
+        paths.push(entry.path());
+    }
     paths.sort();
 
     let mut file_children: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut subdirs: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     for p in paths {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_kk_file = p.extension().and_then(|e| e.to_str()) == Some("kk");
+        // Skip ignored build/VCS/Nix output directories (`.git`, `target`,
+        // `result`, hidden non-`.kk` entries) before symlink inspection so a
+        // Nix `./result` symlink does not falsely trigger symlink rejection.
+        if !is_kk_file && (name.starts_with('.') || matches!(name, "target" | "result")) {
+            continue;
+        }
         let Some(meta) = inspect_no_symlink(&p)? else {
             continue;
         };
         if meta.is_dir() {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || matches!(name, "target" | "result") {
-                continue;
-            }
             subdirs.insert(name.to_string(), p);
-        } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("kk") {
+        } else if meta.is_file() && is_kk_file {
             let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -1619,7 +1657,7 @@ fn load_subdir_children(
                     dup_entry.display()
                 ));
             }
-            load_subdir_children(&sub_dir, false, depth + 1, budget)?
+            load_subdir_children_with_entry_cap(&sub_dir, false, depth + 1, budget, max_entries)?
         } else {
             Vec::new()
         };
@@ -1629,7 +1667,8 @@ fn load_subdir_children(
     for (name, sub_dir) in subdirs {
         if let Some(entry_path) = find_dir_entry_point(&sub_dir)? {
             let src = read_module_source_bounded(&entry_path, budget)?;
-            let nested = load_subdir_children(&sub_dir, true, depth + 1, budget)?;
+            let nested =
+                load_subdir_children_with_entry_cap(&sub_dir, true, depth + 1, budget, max_entries)?;
             children.push(Module::from_parts(src, nested).with_name(name));
         }
     }
@@ -2607,5 +2646,102 @@ Lines
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12a_load_subdir_children_skips_ignored_result_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_dbg_result_symlink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let pkg_dir = base.join("pkg");
+        let nix_store_dir = base.join("nix_out");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&nix_store_dir).unwrap();
+
+        // Ignored symlinks (`result`, `target`, `.git`) inside a module subdir
+        // must be skipped cleanly before symlink inspection.
+        symlink(&nix_store_dir, pkg_dir.join("result")).unwrap();
+        symlink(&nix_store_dir, pkg_dir.join("target")).unwrap();
+        symlink(&nix_store_dir, pkg_dir.join(".git")).unwrap();
+
+        fs::write(
+            pkg_dir.join("mod.kk"),
+            "@pub { G }\nuse child.{ T }\ngrammar G do\n    ..T\n    rule top { <a> }\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("child.kk"),
+            "@pub { T }\ngrammar T do\n    token a { 'a' }\nend\n",
+        )
+        .unwrap();
+
+        let main_kk = base.join("main.kk");
+        fs::write(&main_kk, "use pkg.{ G }\n").unwrap();
+
+        let loaded = load_debug_grammar_module(&main_kk, "G")
+            .expect("Nix `./result`, `target`, and `.git` symlinks must be ignored");
+        assert_eq!(loaded.children().len(), 1);
+        assert_eq!(loaded.children()[0].name().as_deref(), Some("pkg"));
+        assert_eq!(loaded.children()[0].children().len(), 1);
+        assert_eq!(
+            loaded.children()[0].children()[0].name().as_deref(),
+            Some("child")
+        );
+
+        // A symlinked `.kk` file named `result.kk` is still rejected.
+        let real_extra = base.join("real_extra.kk");
+        fs::write(&real_extra, "x = 1\n").unwrap();
+        symlink(&real_extra, pkg_dir.join("result.kk")).unwrap();
+        let err_kk = load_debug_grammar_module(&main_kk, "G")
+            .expect_err("symlinked `result.kk` must still be rejected");
+        assert!(
+            err_kk.contains("Security error") && err_kk.contains("symlink"),
+            "unexpected error: {}",
+            err_kk
+        );
+        fs::remove_file(pkg_dir.join("result.kk")).unwrap();
+
+        // A non-ignored symlinked subdir inside `pkg/` is still rejected.
+        symlink(&nix_store_dir, pkg_dir.join("evil_sub")).unwrap();
+        let err_sub = load_debug_grammar_module(&main_kk, "G")
+            .expect_err("non-ignored symlinked subdir must still be rejected");
+        assert!(
+            err_sub.contains("Security error") && err_sub.contains("symlink"),
+            "unexpected error: {}",
+            err_sub
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave12a_load_subdir_children_caps_directory_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_dbg_entry_cap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for idx in 0..8 {
+            fs::write(base.join(format!("noise_{}.txt", idx)), "ignored").unwrap();
+        }
+        let mut budget = ModuleLoadBudget {
+            files_loaded: 0,
+            bytes_remaining: MAX_DEBUG_GRAMMAR_BYTES as usize,
+        };
+        let err = load_subdir_children_with_entry_cap(&base, false, 1, &mut budget, 4)
+            .expect_err("directory exceeding max entry cap must fail closed");
+        assert!(
+            err.contains("exceeded maximum directory entry limit"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

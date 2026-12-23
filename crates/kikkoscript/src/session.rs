@@ -134,7 +134,7 @@ pub fn is_balanced_input(input: &str) -> bool {
     fn skip_ws_and_comments(mut s: &str) -> &str {
         loop {
             s = s.trim_start_matches([' ', '\t', '\r', '\n']);
-            if s.starts_with(';') || s.starts_with("#;") {
+            if s.starts_with(';') {
                 if let Some(nl) = s.find('\n') {
                     s = &s[nl + 1..];
                 } else {
@@ -289,23 +289,6 @@ pub fn is_balanced_input(input: &str) -> bool {
             }
         }
         if ch == '#' {
-            if input[i..].starts_with("#;") {
-                expect_grammar_body = false;
-                if !at_discard_base && !matches!(delim_stack.last(), Some(BalanceFrame::Paren)) {
-                    prev_op = None;
-                    prev_was_label = false;
-                    prev_word = None;
-                }
-                if let Some(nl_off) = input[i..].find('\n') {
-                    if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                        tracker.on_sep();
-                    }
-                    i += nl_off + 1;
-                } else {
-                    break;
-                }
-                continue;
-            }
             if input[i..].starts_with("#_") {
                 if let Some(top) = discard_stack.last_mut() {
                     if top.base_depth == delim_stack.len() {
@@ -376,6 +359,10 @@ pub fn is_balanced_input(input: &str) -> bool {
                     }
                 }
             }
+            // Any other `#` (including `#;` or bare `#`) is an immediate lex
+            // error in `Lexer`, so submit the buffer right away rather than
+            // letting a following `;` swallow tokens such as `end` as a comment.
+            return true;
         }
         if ch == '"' {
             match scan_double_quoted_string_end(input, i, bytes.len()) {
@@ -538,51 +525,6 @@ pub fn is_balanced_input(input: &str) -> bool {
             }
             let word = &input[start..i];
             let after_dot = prev_op == Some(".");
-            if !after_dot && word == "rx" {
-                let mut j = i;
-                while input[j..].starts_with(':') {
-                    let mut k = j + 1;
-                    while let Some(c) = input[k..].chars().next() {
-                        if c.is_ascii_alphabetic() {
-                            k += c.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    if k == j + 1 {
-                        break;
-                    }
-                    j = k;
-                }
-                if input[j..].starts_with('{') {
-                    match scan_grammar_rule_body_end(input, j) {
-                        Some(end_off) => {
-                            i = end_off;
-                            if at_discard_base {
-                                complete_discard_at_base(
-                                    &mut discard_stack,
-                                    delim_stack.len(),
-                                    &input[i..],
-                                    &mut prev_op,
-                                    &mut prev_was_label,
-                                    &mut prev_word,
-                                    &mut expect_grammar_body,
-                                );
-                            } else {
-                                prev_op = None;
-                                prev_was_label = false;
-                                prev_word = None;
-                                mark_curly_entry_non_start(&mut delim_stack);
-                                if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                                    tracker.on_atom();
-                                }
-                            }
-                            continue;
-                        }
-                        None => return false,
-                    }
-                }
-            }
             let rest = input[i..].trim_start_matches([' ', '\t', '\r']);
             let next_is_eq =
                 rest.starts_with('=') && !rest.as_bytes().get(1).is_some_and(|&b| is_op_byte(b));
@@ -657,8 +599,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                 && !rest.as_bytes().get(2).is_some_and(|&b| is_op_byte(b));
             let next_is_comma = rest.starts_with(',');
             let next_is_close_curly = rest.starts_with('}');
-            let next_is_sep =
-                rest.starts_with('\n') || rest.starts_with(';') || rest.starts_with("#;");
+            let next_is_sep = rest.starts_with('\n') || rest.starts_with(';');
             let next_is_sep_or_eof = rest.is_empty() || next_is_sep;
             let next_is_field_op = next_is_eq || next_is_colon;
             if word == "do" || word == "end" {
@@ -2458,20 +2399,15 @@ mod tests {
     }
 
     #[test]
-    fn is_balanced_input_handles_rx_blocks_and_hash_comments_and_discards() {
-        // Attached `rx{...}` and `rx:adverbs{...}` regex blocks handle escapes,
-        // embedded `;` comments, literal `do`, and multiline spans cleanly.
+    fn is_balanced_input_handles_shebang_discards_and_freed_rx_hash_forms() {
+        // `rx` is an ordinary identifier (ad-hoc regexes use `/.../` only), so
+        // `rx{...}` and `rx:i{...}` are parsed as ordinary identifier + curly
+        // block/map rather than grammar rule bodies.
         let balanced_rx_cases = [
-            "rx{ a | b }",
-            "rx{ \\{ }",
-            "rx{ '[' ~ ']' }",
-            "rx{ do }",
-            "rx{ ; }\n}",
-            "rx{ a\n    b\n}",
-            "rx:i{ cat | dog }",
-            "rx{={ a } b }=}",
-            "do\n    p = rx{ a\n        b\n    }\nend",
+            "rx = /a | b/",
+            "rx{ a = do 1 end }",
             "rx { :a 1 }",
+            "rx:i{ :a 1 }",
         ];
         for case in balanced_rx_cases {
             assert!(
@@ -2482,10 +2418,10 @@ mod tests {
         }
 
         let unclosed_rx_cases = [
-            "rx{ a\n    b",
-            "rx{ ; }\n",
-            "rx:i{ cat | dog",
-            "do\n    p = rx{ a\n        b\n    }\n",
+            "rx{ a = do\n    1",
+            "rx{ a = do\n    1 }",
+            "rx{ do }",
+            "rx:i{ a = do\n    1 }",
             "rx { :a do\n    1",
         ];
         for case in unclosed_rx_cases {
@@ -2496,13 +2432,20 @@ mod tests {
             );
         }
 
-        // `#;` comments skip to end of line without miscounting delimiters or
-        // breaking record field punning.
-        assert!(is_balanced_input("#; (unclosed"));
-        assert!(is_balanced_input("do\n    #; (unclosed {\n    1\nend"));
-        assert!(is_balanced_input("Record {\n    #; comment\n    do\n}"));
-        assert!(is_balanced_input("(Rec #; comment\n{ do })"));
-        assert!(!is_balanced_input("do\n    #; end\n    1\n"));
+        // `#;` is rejected as a lex error at `#` by `Lexer`, so `#; end` does
+        // not swallow `end` as a comment and hang continuation buffering, while
+        // real `;` line comments still skip to end of line.
+        assert!(Lexer::lex(Source::source("do\n    #; end\n")).is_err());
+        assert!(is_balanced_input("do\n    #; end\n"));
+        assert!(is_balanced_input("do\n    #; end\n    1\n"));
+        assert!(is_balanced_input("#; end"));
+        assert!(!is_balanced_input("do\n    ; end\n    1\n"));
+
+        // Line-1 POSIX `#!` shebangs are still skipped cleanly.
+        assert!(is_balanced_input("#!/usr/bin/env kk"));
+        assert!(is_balanced_input("#!/usr/bin/env kk (unclosed\n1"));
+        assert!(is_balanced_input("#!/usr/bin/env kk\ndo\n    1\nend"));
+        assert!(!is_balanced_input("#!/usr/bin/env kk\ndo\n    1\n"));
 
         // `#_` structural discards preserve surrounding record punning, nominal
         // label adjacency, and `if ... else if` chaining while keeping unclosed
@@ -2530,6 +2473,7 @@ mod tests {
             "do\n    #_ end\n",
             "(#_ )",
             "token = { a = do 1 end }",
+            "rule -> { a = do 1 end }",
         ];
         for case in balanced_discard_cases {
             assert!(
@@ -2548,6 +2492,7 @@ mod tests {
             "Rec #_ 1\n{ do }",
             "#_ token { do }",
             "token = { a = do 1 }",
+            "rule -> { a = do 1 }",
             "do\n    #_ (1 + 2)\n",
         ];
         for case in unclosed_discard_cases {

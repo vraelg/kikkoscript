@@ -294,8 +294,6 @@ enum KkMultilineState {
     MultiQuote { quote: u8, count: usize },
     /// Single- or double-quoted string spanning lines.
     SingleQuote { quote: u8 },
-    /// Raku-style `q:to/DELIM/` heredoc closed by a trimmed line equal to `delim`.
-    Heredoc { delim: String },
 }
 
 /// Scans a KikkoScript source snippet for standalone line-start single-`;`
@@ -303,9 +301,9 @@ enum KkMultilineState {
 /// returning `true` when multi-line literal state finishes balanced.
 ///
 /// Tracks multi-quote strings (`"""..."""`, `'''...'''`, arbitrary `N >= 3`),
-/// regular single/double-quoted strings, Raku `<[...]>` character classes, and
-/// `q:to/DELIM/` heredocs so `;` lines inside string literals or heredocs are
-/// never flagged as false positives.
+/// regular single/double-quoted strings, and Raku `<[...]>` character classes
+/// so `;` lines inside string literals or character classes are never flagged
+/// as false positives.
 fn check_kk_four_tier_comments(
     label: &str,
     src: &str,
@@ -316,13 +314,6 @@ fn check_kk_four_tier_comments(
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-
-        if let Some(KkMultilineState::Heredoc { delim }) = &state {
-            if line.trim() == delim {
-                state = None;
-            }
-            continue;
-        }
 
         if state.is_none() {
             let trimmed = line.trim_start_matches([' ', '\t']);
@@ -337,7 +328,6 @@ fn check_kk_four_tier_comments(
 
         let bytes = line.as_bytes();
         let mut i = 0usize;
-        let mut pending_heredoc: Option<String> = None;
 
         while i < bytes.len() {
             match &state {
@@ -374,7 +364,6 @@ fn check_kk_four_tier_comments(
                         i += 1;
                     }
                 }
-                Some(KkMultilineState::Heredoc { .. }) => break,
                 None => {
                     let b = bytes[i];
                     if b == b';' {
@@ -431,35 +420,8 @@ fn check_kk_four_tier_comments(
                         }
                         continue;
                     }
-                    if b == b'q' && line[i..].starts_with("q:to/") {
-                        let boundary_ok = i == 0
-                            || !bytes[i - 1].is_ascii_alphanumeric()
-                                && bytes[i - 1] != b'_'
-                                && bytes[i - 1] != b'-';
-                        if boundary_ok {
-                            let delim_start = i + 5;
-                            if let Some(rel_end) = line[delim_start..].find('/') {
-                                let delim = &line[delim_start..delim_start + rel_end];
-                                if !delim.is_empty()
-                                    && delim
-                                        .bytes()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-                                {
-                                    pending_heredoc = Some(delim.to_string());
-                                    i = delim_start + rel_end + 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
                     i += 1;
                 }
-            }
-        }
-
-        if state.is_none() {
-            if let Some(delim) = pending_heredoc.take() {
-                state = Some(KkMultilineState::Heredoc { delim });
             }
         }
     }
@@ -526,7 +488,7 @@ fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut 
 fn invariant_clojure_four_tier_semicolon_comments_in_kk_files() {
     // Self-check scanner edge cases: catches standalone single `;`, ignores
     // `;;`/`;;;`/`;;;;`, trailing EOL `;`, multi-quote strings (N >= 3),
-    // nested 3-quote inside 4-quote, Raku `<[...]>` char classes, and `q:to/DELIM/`.
+    // nested 3-quote inside 4-quote, and Raku `<[...]>` char classes.
     let mut self_violations = Vec::new();
     let sample_ok = r#";;;; File header
 ;;; Decl doc
@@ -542,9 +504,6 @@ s4 = ''''
 ; still inside quad single quotes
 '''
 ''''
-h = q:to/END/
-; inside heredoc
-END
 "#;
     assert!(
         check_kk_four_tier_comments("<self-ok>", sample_ok, 1, &mut self_violations),

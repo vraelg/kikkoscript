@@ -3959,6 +3959,27 @@ impl Unifier {
         cur
     }
 
+    fn build_nested_map_ty_metered(
+        &mut self,
+        key_ty: &Ty,
+        leaf_ty: Ty,
+        depth: usize,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        if depth > 0 {
+            let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+            let clone_cost =
+                super::cost::ty_cost_capped(key_ty, rem.saturating_add(1)).saturating_mul(depth);
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                clone_cost,
+                "Type inference exceeded unification complexity limit while widening nested map type",
+                span,
+            )?;
+        }
+        Ok(Self::build_nested_map_ty(key_ty, leaf_ty, depth))
+    }
+
     fn collect_reachable_map_values_checked(
         &mut self,
         ty: &Ty,
@@ -4168,6 +4189,48 @@ impl Unifier {
         Ty::union(vec![e, a])
     }
 
+    fn widen_resolved_ty_with_metered(
+        &mut self,
+        existing: Ty,
+        added: Ty,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        const MSG: &str =
+            "Type inference exceeded unification complexity limit while widening nested map type";
+        let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let existing_cost = super::cost::ty_cost_capped(&existing, rem.saturating_add(1));
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, existing_cost, MSG, span)?;
+        let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let added_cost = super::cost::ty_cost_capped(&added, rem.saturating_add(1));
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, added_cost, MSG, span)?;
+        if existing == added {
+            return Ok(existing);
+        }
+        if let Ty::Union(ref members) = existing {
+            let scan_cost = members.len().saturating_mul(added_cost.clamp(1, 16));
+            super::cost::charge_unify_steps(&mut self.limits.unify_steps, scan_cost, MSG, span)?;
+            if members.iter().any(|m| m == &added) {
+                return Ok(existing);
+            }
+        }
+        let combined_members = match (&existing, &added) {
+            (Ty::Union(a), Ty::Union(b)) => a.len().saturating_add(b.len()),
+            (Ty::Union(a), _) => a.len().saturating_add(1),
+            (_, Ty::Union(b)) => b.len().saturating_add(1),
+            _ => 2,
+        };
+        if combined_members > 2 {
+            let log_factor = (usize::BITS - combined_members.leading_zeros()) as usize;
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                combined_members.saturating_mul(log_factor.max(1)),
+                MSG,
+                span,
+            )?;
+        }
+        Ok(Ty::union(vec![existing, added]))
+    }
+
     fn widen_nested_map_ty(
         &mut self,
         map_ty: &Ty,
@@ -4196,17 +4259,18 @@ impl Unifier {
         let Ty::Map(k, v) = resolved else {
             return Ok(resolved);
         };
-        let k = self.resolve_ty_metered_subtype(&k, span)?;
-        let v = self.resolve_ty_metered_subtype(&v, span)?;
+        let k = *k;
+        let mut v = *v;
         if depth == 0 {
             return Ok(Ty::Map(Box::new(k), Box::new(v)));
         }
         let k_out = if matches!(k, Ty::Var(_)) {
             self.unify(&k, key_ty, span)?;
+            v = self.resolve_ty_metered_subtype(&v, span)?;
             self.resolve_ty_metered_subtype(&k, span)?
         } else {
             let rk = self.resolve_ty_metered_subtype(key_ty, span)?;
-            self.widen_ty_with(k, rk)
+            self.widen_resolved_ty_with_metered(k, rk, span)?
         };
         if depth == 1 {
             let v_out = if matches!(v, Ty::Var(_)) {
@@ -4214,7 +4278,7 @@ impl Unifier {
                 self.resolve_ty_metered_subtype(&v, span)?
             } else {
                 let rv = self.resolve_ty_metered_subtype(val_ty, span)?;
-                self.widen_ty_with(v, rv)
+                self.widen_resolved_ty_with_metered(v, rv, span)?
             };
             return Ok(Ty::Map(Box::new(k_out), Box::new(v_out)));
         }
@@ -4256,7 +4320,22 @@ impl Unifier {
                 if !found_map {
                     let rk = self.resolve_ty_metered_subtype(key_ty, span)?;
                     let rv = self.resolve_ty_metered_subtype(val_ty, span)?;
-                    out_members.push(Self::build_nested_map_ty(&rk, rv, depth - 1));
+                    out_members.push(self.build_nested_map_ty_metered(
+                        &rk,
+                        rv,
+                        depth - 1,
+                        span,
+                    )?);
+                }
+                let member_count = out_members.len();
+                if member_count > 1 {
+                    let log_factor = (usize::BITS - member_count.leading_zeros()) as usize;
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        member_count.saturating_mul(log_factor.max(1)),
+                        "Type inference exceeded unification complexity limit while widening nested map type",
+                        span,
+                    )?;
                 }
                 Ty::union(out_members)
             }
@@ -4272,8 +4351,8 @@ impl Unifier {
                 }
                 let rk = self.resolve_ty_metered_subtype(key_ty, span)?;
                 let rv = self.resolve_ty_metered_subtype(val_ty, span)?;
-                let nested = Self::build_nested_map_ty(&rk, rv, depth - 1);
-                self.widen_ty_with(other, nested)
+                let nested = self.build_nested_map_ty_metered(&rk, rv, depth - 1, span)?;
+                self.widen_resolved_ty_with_metered(other, nested, span)?
             }
         };
         Ok(Ty::Map(Box::new(k_out), Box::new(next_v)))
@@ -4683,7 +4762,11 @@ impl Unifier {
                             self.unify(&resolved_fb, &resolved_leaf, &fallback_expr.span)?;
                             self.resolve_ty_metered_subtype(&resolved_leaf, &fallback_expr.span)?
                         } else {
-                            self.widen_ty_with(resolved_leaf, resolved_fb)
+                            self.widen_resolved_ty_with_metered(
+                                resolved_leaf,
+                                resolved_fb,
+                                &fallback_expr.span,
+                            )?
                         };
                         let (out_leaf, fn_eff) = if matches!(in_ty, Ty::Union(_)) {
                             let fn_eff = self.fresh_effect_row();
@@ -5972,5 +6055,101 @@ mod w12a_infer_tests {
              x",
             "bare unapplied re-exported m.get-in",
         );
+    }
+
+    #[test]
+    fn w12a_widen_nested_map_ty_pre_debits_deep_key_replication() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // Build a wide key type whose cost (~1,500 nodes) fits easily in a
+        // single resolution, yet replicating it `depth - 1 = 199` times would
+        // exceed `MAX_UNIFY_STEPS` (~298,500 > 200,000).
+        let big_key = Ty::Tuple((0..1_500).map(|_| Ty::Int).collect());
+        let big_key_cost = super::super::cost::ty_cost_capped(&big_key, usize::MAX);
+        assert!(big_key_cost >= 1_500);
+
+        // 1. Non-map scalar value fallback arm fails closed before cloning `big_key` 199x.
+        {
+            let mut u = Unifier::new(&meta);
+            let map_ty = Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Int));
+            let err = u
+                .widen_nested_map_ty(&map_ty, 200, &big_key, &Ty::String, &span)
+                .expect_err("deep key replication in non-map fallback must fail closed");
+            assert!(
+                err.to_string().contains("unification complexity limit"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // 2. Non-map `Ty::Union` fallback arm (`found_map == false`) also fails closed.
+        {
+            let mut u = Unifier::new(&meta);
+            let union_val = Ty::union(vec![Ty::Int, Ty::Bool]);
+            let map_ty = Ty::Map(Box::new(Ty::Keyword), Box::new(union_val));
+            let err = u
+                .widen_nested_map_ty(&map_ty, 200, &big_key, &Ty::String, &span)
+                .expect_err("deep key replication in non-map union fallback must fail closed");
+            assert!(
+                err.to_string().contains("unification complexity limit"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // 3. Moderate key type under a low remaining budget fails closed before cloning.
+        let mod_key = Ty::Tuple((0..120).map(|_| Ty::Keyword).collect());
+        let mod_key_cost = super::super::cost::ty_cost_capped(&mod_key, usize::MAX);
+        {
+            let mut u = Unifier::new(&meta);
+            u.limits.unify_steps = super::super::MAX_UNIFY_STEPS - 1_000;
+            let map_ty = Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Int));
+            let err = u
+                .widen_nested_map_ty(&map_ty, 20, &mod_key, &Ty::String, &span)
+                .expect_err("low remaining budget must reject key replication before cloning");
+            assert!(
+                err.to_string().contains("unification complexity limit"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // 4. Sufficient budget succeeds and charges at least `key_cost * (depth - 1)`.
+        {
+            let mut u = Unifier::new(&meta);
+            let map_ty = Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Int));
+            let widened = u
+                .widen_nested_map_ty(&map_ty, 4, &mod_key, &Ty::String, &span)
+                .expect("moderate nested widening must succeed with full budget");
+            assert!(matches!(widened, Ty::Map(_, _)));
+            assert!(
+                u.limits.unify_steps >= mod_key_cost * 3,
+                "expected unify_steps ({}) >= key_cost * (depth - 1) ({})",
+                u.limits.unify_steps,
+                mod_key_cost * 3
+            );
+        }
+
+        // 5. `widen_resolved_ty_with_metered` meters union member deduplication
+        //    and fails closed under tight remaining budget.
+        {
+            let mut u = Unifier::new(&meta);
+            let wide_union = Ty::Union(
+                (0..64)
+                    .map(|i| Ty::Named(format!("Tag{}", i), Vec::new()))
+                    .collect(),
+            );
+            u.limits.unify_steps = super::super::MAX_UNIFY_STEPS - 20;
+            let err = u
+                .widen_resolved_ty_with_metered(wide_union, Ty::String, &span)
+                .expect_err("widen_resolved_ty_with_metered must fail closed under tight budget");
+            assert!(
+                err.to_string().contains("unification complexity limit"),
+                "unexpected error: {}",
+                err
+            );
+        }
     }
 }

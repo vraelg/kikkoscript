@@ -29,26 +29,30 @@ pub(crate) fn collect_target_files(
     opts: &WalkOptions<'_>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(target)
-        .map_err(|_| format!("Path '{}' does not exist", target.display()))?;
+    if target.as_os_str().is_empty() {
+        return Err("Path '' does not exist".to_string());
+    }
+    let clean_target = crate::manifest::strip_trailing_slashes(target);
+    let meta = fs::symlink_metadata(&clean_target)
+        .map_err(|_| format!("Path '{}' does not exist", clean_target.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "Refusing to {} symlink '{}' directly",
             action,
-            target.display()
+            clean_target.display()
         ));
     }
     if meta.is_file() {
-        out.push(target.to_path_buf());
+        out.push(clean_target);
         return Ok(());
     }
     if !meta.is_dir() {
         return Err(format!(
             "Path '{}' is not a file or directory",
-            target.display()
+            clean_target.display()
         ));
     }
-    walk_dir(target, opts, out, 0)
+    walk_dir(&clean_target, opts, out, 0)
 }
 
 /// Collects matching files under an optional directory `dir` (returning
@@ -146,4 +150,62 @@ fn walk_dir(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_target_files_rejects_trailing_slash_directory_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_fs_walk_trailing_slash_symlink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_dir = base.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(real_dir.join("a.kk"), "x = 1\n").unwrap();
+
+        let link_dir = base.join("link_to_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let opts = WalkOptions {
+            extensions: &["kk"],
+            suffixes: None,
+            skip_dirs: DEFAULT_SKIP_DIRS,
+            skip_hidden_dirs: true,
+            reject_symlinks: false,
+            ignore_stat_errors: true,
+        };
+
+        for raw in [
+            PathBuf::from(format!("{}/", link_dir.display())),
+            PathBuf::from(format!("{}///", link_dir.display())),
+            link_dir.clone(),
+        ] {
+            let mut out = Vec::new();
+            let err = collect_target_files(&raw, "format", &opts, &mut out)
+                .expect_err("trailing-slash directory symlink must be rejected");
+            assert!(
+                err.contains("Refusing to format symlink"),
+                "unexpected error for {}: {}",
+                raw.display(),
+                err
+            );
+            assert!(out.is_empty());
+        }
+
+        // A real directory with a trailing slash remains accepted.
+        let mut out = Vec::new();
+        let real_with_slash = PathBuf::from(format!("{}/", real_dir.display()));
+        collect_target_files(&real_with_slash, "format", &opts, &mut out)
+            .expect("real directory with trailing slash must succeed");
+        assert_eq!(out, vec![real_dir.join("a.kk")]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

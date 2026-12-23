@@ -762,9 +762,6 @@ fn charge_shared_data_bytes(
                 vec![],
             )),
         })?;
-    if bytes == 0 {
-        return Ok(());
-    }
     let mut cur = shared_mem.load(Ordering::Acquire);
     loop {
         if bytes > cur {
