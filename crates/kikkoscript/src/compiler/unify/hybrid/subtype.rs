@@ -52,13 +52,80 @@ impl RepWalkCtx {
     }
 
     #[inline]
-    pub(in crate::compiler::unify) fn charge_str(&mut self, a: &str, b: &str) {
-        if a.len() == b.len() && core::ptr::eq(a.as_ptr(), b.as_ptr()) {
-            return;
+    pub(super) fn str_eq(&mut self, a: &str, b: &str) -> bool {
+        if a.len() != b.len() {
+            return false;
         }
-        self.str_steps = self.str_steps.saturating_add(
-            super::super::cost::str_cost(a).min(super::super::cost::str_cost(b)),
-        );
+        if core::ptr::eq(a.as_ptr(), b.as_ptr()) {
+            return true;
+        }
+        self.str_steps = self
+            .str_steps
+            .saturating_add(super::super::cost::str_cost(a));
+        a == b
+    }
+
+    #[inline]
+    pub(super) fn consumed_steps(&self, initial_budget: usize) -> usize {
+        initial_budget
+            .saturating_sub(self.budget)
+            .saturating_add(self.str_steps)
+    }
+}
+
+/// Zero-copy borrowed view of an exact unit or singleton literal for
+/// read-only representation walks without heap-cloning string or keyword payloads.
+#[derive(Clone, Copy)]
+pub(super) enum ExactLitRef<'a> {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    String(&'a str),
+    Keyword(&'a str),
+}
+
+impl<'a> ExactLitRef<'a> {
+    #[inline]
+    pub(super) fn from_ty(ty: &'a Ty) -> Option<Self> {
+        match ty {
+            Ty::Unit => Some(Self::Unit),
+            Ty::Singleton(SingletonTy::Bool(b)) => Some(Self::Bool(*b)),
+            Ty::Singleton(SingletonTy::Int(n)) => Some(Self::Int(*n)),
+            Ty::Singleton(SingletonTy::String(s)) => Some(Self::String(s.as_ref())),
+            Ty::Singleton(SingletonTy::Keyword(k)) => Some(Self::Keyword(k.as_ref())),
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+fn singleton_eq(a: &SingletonTy, b: &SingletonTy, ctx: &mut RepWalkCtx) -> bool {
+    match (a, b) {
+        (SingletonTy::Bool(x), SingletonTy::Bool(y)) => x == y,
+        (SingletonTy::Int(x), SingletonTy::Int(y)) => x == y,
+        (SingletonTy::String(x), SingletonTy::String(y)) => ctx.str_eq(x.as_ref(), y.as_ref()),
+        (SingletonTy::Keyword(x), SingletonTy::Keyword(y)) => ctx.str_eq(x.as_ref(), y.as_ref()),
+        _ => false,
+    }
+}
+
+#[inline]
+fn ty_covers_exact_lit(ty: &Ty, lit: ExactLitRef<'_>, ctx: &mut RepWalkCtx) -> bool {
+    match (ty, lit) {
+        (Ty::Unit, ExactLitRef::Unit)
+        | (Ty::Bool, ExactLitRef::Bool(_))
+        | (Ty::Int, ExactLitRef::Int(_))
+        | (Ty::String, ExactLitRef::String(_))
+        | (Ty::Keyword, ExactLitRef::Keyword(_)) => true,
+        (Ty::Singleton(SingletonTy::Bool(a)), ExactLitRef::Bool(b)) => *a == b,
+        (Ty::Singleton(SingletonTy::Int(a)), ExactLitRef::Int(b)) => *a == b,
+        (Ty::Singleton(SingletonTy::String(a)), ExactLitRef::String(b)) => {
+            ctx.str_eq(a.as_ref(), b)
+        }
+        (Ty::Singleton(SingletonTy::Keyword(a)), ExactLitRef::Keyword(b)) => {
+            ctx.str_eq(a.as_ref(), b)
+        }
+        _ => false,
     }
 }
 
@@ -219,31 +286,26 @@ pub(super) fn is_universal_union(members: &[Ty]) -> bool {
 
 fn portable_covers_exact_lit(
     te: &crate::compiler::interface::PortableTypeExpr,
-    lit_ty: &Ty,
+    lit: ExactLitRef<'_>,
+    ctx: &mut RepWalkCtx,
 ) -> bool {
     use crate::compiler::interface::PortableTypeExpr;
-    match (te, lit_ty) {
-        (PortableTypeExpr::Unit, Ty::Unit) => true,
-        (PortableTypeExpr::Bool, Ty::Singleton(SingletonTy::Bool(_))) => true,
-        (PortableTypeExpr::Int, Ty::Singleton(SingletonTy::Int(_))) => true,
-        (PortableTypeExpr::String, Ty::Singleton(SingletonTy::String(_))) => true,
-        (PortableTypeExpr::LitBool(b1), Ty::Singleton(SingletonTy::Bool(b2))) => b1 == b2,
-        (PortableTypeExpr::LitInt(n1), Ty::Singleton(SingletonTy::Int(n2))) => n1 == n2,
-        (PortableTypeExpr::LitString(s1), Ty::Singleton(SingletonTy::String(s2))) => {
-            s1.as_str() == s2.as_ref()
+    match (te, lit) {
+        (PortableTypeExpr::Unit, ExactLitRef::Unit)
+        | (PortableTypeExpr::Bool, ExactLitRef::Bool(_))
+        | (PortableTypeExpr::Int, ExactLitRef::Int(_))
+        | (PortableTypeExpr::String, ExactLitRef::String(_)) => true,
+        (PortableTypeExpr::LitBool(b1), ExactLitRef::Bool(b2)) => *b1 == b2,
+        (PortableTypeExpr::LitInt(n1), ExactLitRef::Int(n2)) => *n1 == n2,
+        (PortableTypeExpr::LitString(s1), ExactLitRef::String(s2)) => ctx.str_eq(s1.as_str(), s2),
+        (PortableTypeExpr::LitKeyword(k1), ExactLitRef::Keyword(k2)) => {
+            ctx.str_eq(k1.as_str(), k2)
         }
-        (PortableTypeExpr::LitKeyword(k1), Ty::Singleton(SingletonTy::Keyword(k2))) => {
-            k1.as_str() == k2.as_ref()
-        }
-        (PortableTypeExpr::Named(name, _), Ty::Unit) => name == "Unit",
-        (PortableTypeExpr::Named(name, _), Ty::Singleton(SingletonTy::Bool(_))) => name == "Bool",
-        (PortableTypeExpr::Named(name, _), Ty::Singleton(SingletonTy::Int(_))) => name == "Int",
-        (PortableTypeExpr::Named(name, _), Ty::Singleton(SingletonTy::String(_))) => {
-            name == "String"
-        }
-        (PortableTypeExpr::Named(name, _), Ty::Singleton(SingletonTy::Keyword(_))) => {
-            name == "Keyword"
-        }
+        (PortableTypeExpr::Named(name, _), ExactLitRef::Unit) => name == "Unit",
+        (PortableTypeExpr::Named(name, _), ExactLitRef::Bool(_)) => name == "Bool",
+        (PortableTypeExpr::Named(name, _), ExactLitRef::Int(_)) => name == "Int",
+        (PortableTypeExpr::Named(name, _), ExactLitRef::String(_)) => name == "String",
+        (PortableTypeExpr::Named(name, _), ExactLitRef::Keyword(_)) => name == "Keyword",
         _ => false,
     }
 }
@@ -1965,14 +2027,17 @@ impl Unifier {
     /// type `ty` can equal the exact singleton/unit literal `lit_ty` and/or
     /// differ from it.
     pub(in crate::compiler::unify) fn ty_exact_lit_outcome(&self, ty: &Ty, lit_ty: &Ty) -> (bool, bool) {
+        let Some(lit) = ExactLitRef::from_ty(lit_ty) else {
+            return (true, true);
+        };
         let mut ctx = RepWalkCtx::new();
-        self.ty_exact_lit_outcome_inner(ty, lit_ty, 0, &mut ctx)
+        self.ty_exact_lit_outcome_inner(ty, lit, 0, &mut ctx)
     }
 
     pub(super) fn ty_exact_lit_outcome_inner(
         &self,
         ty: &Ty,
-        lit_ty: &Ty,
+        lit: ExactLitRef<'_>,
         depth: usize,
         ctx: &mut RepWalkCtx,
     ) -> (bool, bool) {
@@ -1982,39 +2047,31 @@ impl Unifier {
         match self.prune_ty_ref(ty) {
             Ty::Never => (false, false),
             Ty::Unit => {
-                if lit_ty == &Ty::Unit {
+                if matches!(lit, ExactLitRef::Unit) {
                     (true, false)
                 } else {
                     (false, true)
                 }
             }
-            Ty::Bool => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::Bool(_))),
-                true,
-            ),
-            Ty::Int => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::Int(_))),
-                true,
-            ),
-            Ty::String => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::String(_))),
-                true,
-            ),
-            Ty::Keyword => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::Keyword(_))),
-                true,
-            ),
+            Ty::Bool => (matches!(lit, ExactLitRef::Bool(_)), true),
+            Ty::Int => (matches!(lit, ExactLitRef::Int(_)), true),
+            Ty::String => (matches!(lit, ExactLitRef::String(_)), true),
+            Ty::Keyword => (matches!(lit, ExactLitRef::Keyword(_)), true),
             Ty::Singleton(s) => {
-                if matches!(lit_ty, Ty::Singleton(ls) if ls == s) {
+                let eq = match (s, lit) {
+                    (SingletonTy::Bool(a), ExactLitRef::Bool(b)) => *a == b,
+                    (SingletonTy::Int(a), ExactLitRef::Int(b)) => *a == b,
+                    (SingletonTy::String(a), ExactLitRef::String(b)) => ctx.str_eq(a.as_ref(), b),
+                    (SingletonTy::Keyword(a), ExactLitRef::Keyword(b)) => ctx.str_eq(a.as_ref(), b),
+                    _ => false,
+                };
+                if eq {
                     (true, false)
                 } else {
                     (false, true)
                 }
             }
-            Ty::Function { .. } => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::Keyword(_))),
-                true,
-            ),
+            Ty::Function { .. } => (matches!(lit, ExactLitRef::Keyword(_)), true),
             Ty::Float
             | Ty::Rat
             | Ty::Bytes
@@ -2045,7 +2102,7 @@ impl Unifier {
                 let mut may_match = false;
                 let mut may_fail = false;
                 for m in members {
-                    let (mm, mf) = self.ty_exact_lit_outcome_inner(m, lit_ty, depth + 1, ctx);
+                    let (mm, mf) = self.ty_exact_lit_outcome_inner(m, lit, depth + 1, ctx);
                     may_match |= mm;
                     may_fail |= mf;
                 }
@@ -2059,19 +2116,14 @@ impl Unifier {
                     match self.prune_ty_ref(m) {
                         Ty::Neg(inner) => {
                             let pi = self.prune_ty_ref(inner);
-                            if pi == lit_ty
-                                || matches!(
-                                    (lit_ty, pi),
-                                    (Ty::Singleton(s), base) if &s.base_ty() == base
-                                )
-                            {
+                            if ty_covers_exact_lit(pi, lit, ctx) {
                                 may_match = false;
                             }
                         }
                         pos => {
                             saw_positive = true;
                             let (mm, mf) =
-                                self.ty_exact_lit_outcome_inner(pos, lit_ty, depth + 1, ctx);
+                                self.ty_exact_lit_outcome_inner(pos, lit, depth + 1, ctx);
                             may_match &= mm;
                             may_fail &= mf;
                         }
@@ -2085,12 +2137,7 @@ impl Unifier {
             }
             Ty::Neg(inner) => {
                 let pi = self.prune_ty_ref(inner);
-                if pi == lit_ty
-                    || matches!(
-                        (lit_ty, pi),
-                        (Ty::Singleton(s), base) if &s.base_ty() == base
-                    )
-                {
+                if ty_covers_exact_lit(pi, lit, ctx) {
                     (false, true)
                 } else {
                     (true, true)
@@ -2102,10 +2149,9 @@ impl Unifier {
                 }
                 match self.arena.ty_vars.get(id.0) {
                     Some(crate::compiler::unify::TyVarState::Unbound { kind, .. }) => match kind {
-                        crate::common::VarKind::Numeric => (
-                            matches!(lit_ty, Ty::Singleton(SingletonTy::Int(_))),
-                            true,
-                        ),
+                        crate::common::VarKind::Numeric => {
+                            (matches!(lit, ExactLitRef::Int(_)), true)
+                        }
                         crate::common::VarKind::Fractional | crate::common::VarKind::Seq => {
                             (false, true)
                         }
@@ -2124,7 +2170,7 @@ impl Unifier {
         &self,
         te: &crate::compiler::interface::PortableTypeExpr,
         args: &[PortableRepArg],
-        lit_ty: &Ty,
+        lit: ExactLitRef<'_>,
         depth: usize,
         ctx: &mut RepWalkCtx,
     ) -> (bool, bool) {
@@ -2135,56 +2181,44 @@ impl Unifier {
         match te {
             PortableTypeExpr::Never => (false, false),
             PortableTypeExpr::Unit => {
-                if lit_ty == &Ty::Unit {
+                if matches!(lit, ExactLitRef::Unit) {
                     (true, false)
                 } else {
                     (false, true)
                 }
             }
-            PortableTypeExpr::Bool => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::Bool(_))),
-                true,
-            ),
-            PortableTypeExpr::Int => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::Int(_))),
-                true,
-            ),
-            PortableTypeExpr::String => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::String(_))),
-                true,
-            ),
+            PortableTypeExpr::Bool => (matches!(lit, ExactLitRef::Bool(_)), true),
+            PortableTypeExpr::Int => (matches!(lit, ExactLitRef::Int(_)), true),
+            PortableTypeExpr::String => (matches!(lit, ExactLitRef::String(_)), true),
             PortableTypeExpr::LitBool(b) => {
-                if lit_ty == &Ty::singleton_bool(*b) {
+                if matches!(lit, ExactLitRef::Bool(lb) if *b == lb) {
                     (true, false)
                 } else {
                     (false, true)
                 }
             }
             PortableTypeExpr::LitInt(n) => {
-                if lit_ty == &Ty::singleton_int(*n) {
+                if matches!(lit, ExactLitRef::Int(ln) if *n == ln) {
                     (true, false)
                 } else {
                     (false, true)
                 }
             }
             PortableTypeExpr::LitString(s) => {
-                if matches!(lit_ty, Ty::Singleton(SingletonTy::String(ls)) if ls.as_ref() == s.as_str()) {
+                if matches!(lit, ExactLitRef::String(ls) if ctx.str_eq(s.as_str(), ls)) {
                     (true, false)
                 } else {
                     (false, true)
                 }
             }
             PortableTypeExpr::LitKeyword(k) => {
-                if matches!(lit_ty, Ty::Singleton(SingletonTy::Keyword(lk)) if lk.as_ref() == k.as_str()) {
+                if matches!(lit, ExactLitRef::Keyword(lk) if ctx.str_eq(k.as_str(), lk)) {
                     (true, false)
                 } else {
                     (false, true)
                 }
             }
-            PortableTypeExpr::Function { .. } => (
-                matches!(lit_ty, Ty::Singleton(SingletonTy::Keyword(_))),
-                true,
-            ),
+            PortableTypeExpr::Function { .. } => (matches!(lit, ExactLitRef::Keyword(_)), true),
             PortableTypeExpr::Float
             | PortableTypeExpr::List(_)
             | PortableTypeExpr::Record { .. }
@@ -2192,37 +2226,25 @@ impl Unifier {
             PortableTypeExpr::Wildcard => (true, true),
             PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
                 Some(PortableRepArg::Ty(arg_ty)) => {
-                    self.ty_exact_lit_outcome_inner(arg_ty, lit_ty, depth + 1, ctx)
+                    self.ty_exact_lit_outcome_inner(arg_ty, lit, depth + 1, ctx)
                 }
                 Some(PortableRepArg::Portable(pe)) => {
-                    self.portable_ty_exact_lit_outcome(pe, &[], lit_ty, depth + 1, ctx)
+                    self.portable_ty_exact_lit_outcome(pe, &[], lit, depth + 1, ctx)
                 }
                 None => (true, true),
             },
             PortableTypeExpr::Named(name, nargs) => match name.as_str() {
                 "Unit" => {
-                    if lit_ty == &Ty::Unit {
+                    if matches!(lit, ExactLitRef::Unit) {
                         (true, false)
                     } else {
                         (false, true)
                     }
                 }
-                "Int" => (
-                    matches!(lit_ty, Ty::Singleton(SingletonTy::Int(_))),
-                    true,
-                ),
-                "Bool" => (
-                    matches!(lit_ty, Ty::Singleton(SingletonTy::Bool(_))),
-                    true,
-                ),
-                "String" => (
-                    matches!(lit_ty, Ty::Singleton(SingletonTy::String(_))),
-                    true,
-                ),
-                "Keyword" => (
-                    matches!(lit_ty, Ty::Singleton(SingletonTy::Keyword(_))),
-                    true,
-                ),
+                "Int" => (matches!(lit, ExactLitRef::Int(_)), true),
+                "Bool" => (matches!(lit, ExactLitRef::Bool(_)), true),
+                "String" => (matches!(lit, ExactLitRef::String(_)), true),
+                "Keyword" => (matches!(lit, ExactLitRef::Keyword(_)), true),
                 "Never" => (false, false),
                 "Float"
                 | "Rat"
@@ -2260,7 +2282,7 @@ impl Unifier {
                         let res = self.portable_ty_exact_lit_outcome(
                             target,
                             &resolved_args,
-                            lit_ty,
+                            lit,
                             depth + 1,
                             ctx,
                         );
@@ -2275,7 +2297,7 @@ impl Unifier {
                 let mut may_fail = false;
                 for m in ms {
                     let (mm, mf) =
-                        self.portable_ty_exact_lit_outcome(m, args, lit_ty, depth + 1, ctx);
+                        self.portable_ty_exact_lit_outcome(m, args, lit, depth + 1, ctx);
                     may_match |= mm;
                     may_fail |= mf;
                 }
@@ -2287,14 +2309,14 @@ impl Unifier {
                 let mut saw_positive = false;
                 for m in ms {
                     if let PortableTypeExpr::Neg(inner) = m {
-                        if portable_covers_exact_lit(inner, lit_ty) {
+                        if portable_covers_exact_lit(inner, lit, ctx) {
                             may_match = false;
                         }
                         continue;
                     }
                     saw_positive = true;
                     let (mm, mf) =
-                        self.portable_ty_exact_lit_outcome(m, args, lit_ty, depth + 1, ctx);
+                        self.portable_ty_exact_lit_outcome(m, args, lit, depth + 1, ctx);
                     may_match &= mm;
                     may_fail &= mf;
                 }
@@ -2305,14 +2327,14 @@ impl Unifier {
                 }
             }
             PortableTypeExpr::Neg(inner) => {
-                if portable_covers_exact_lit(inner, lit_ty) {
+                if portable_covers_exact_lit(inner, lit, ctx) {
                     (false, true)
                 } else {
                     (true, true)
                 }
             }
             PortableTypeExpr::Constrained { ty, .. } => {
-                self.portable_ty_exact_lit_outcome(ty, args, lit_ty, depth + 1, ctx)
+                self.portable_ty_exact_lit_outcome(ty, args, lit, depth + 1, ctx)
             }
         }
     }
@@ -2330,12 +2352,227 @@ impl Unifier {
     fn types_may_overlap_metered(&self, a: &Ty, b: &Ty) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
         let hit = self.rep_view_may_overlap(RepView::Ty(a), RepView::Ty(b), 0, &mut ctx);
-        (
-            hit,
-            REP_WALK_BUDGET
-                .saturating_sub(ctx.budget)
-                .saturating_add(ctx.str_steps),
-        )
+        (hit, ctx.consumed_steps(REP_WALK_BUDGET))
+    }
+
+    /// Budgeted, iterative structural equality on `Ty` trees for conservative
+    /// `rep_view_definitely_subset_of` checks. Decrements `ctx.budget` per node
+    /// and routes all string, keyword, label, nominal, and effect-tag
+    /// comparisons through `ctx.str_eq`, returning `false` (conservative) on
+    /// budget exhaustion.
+    fn ty_eq_budgeted(&self, a: &Ty, b: &Ty, ctx: &mut RepWalkCtx) -> bool {
+        let mut stack: Vec<(&Ty, &Ty)> = vec![(a, b)];
+        while let Some((lhs, rhs)) = stack.pop() {
+            if !ctx.tick() {
+                return false;
+            }
+            if core::ptr::eq(lhs, rhs) {
+                continue;
+            }
+            match (lhs, rhs) {
+                (Ty::Unit, Ty::Unit)
+                | (Ty::Int, Ty::Int)
+                | (Ty::Float, Ty::Float)
+                | (Ty::Rat, Ty::Rat)
+                | (Ty::Bool, Ty::Bool)
+                | (Ty::String, Ty::String)
+                | (Ty::Keyword, Ty::Keyword)
+                | (Ty::Bytes, Ty::Bytes)
+                | (Ty::FloatArray, Ty::FloatArray)
+                | (Ty::Regex, Ty::Regex)
+                | (Ty::Never, Ty::Never) => {}
+                (Ty::Singleton(s1), Ty::Singleton(s2)) => {
+                    if !singleton_eq(s1, s2, ctx) {
+                        return false;
+                    }
+                }
+                (Ty::Var(v1), Ty::Var(v2)) => {
+                    if v1 != v2 {
+                        return false;
+                    }
+                }
+                (Ty::Skolem(id1, n1), Ty::Skolem(id2, n2)) => {
+                    if id1 != id2 || !ctx.str_eq(n1.as_str(), n2.as_str()) {
+                        return false;
+                    }
+                }
+                (Ty::Neg(x), Ty::Neg(y))
+                | (Ty::List(x), Ty::List(y))
+                | (Ty::Set(x), Ty::Set(y)) => {
+                    if stack.len() >= ctx.budget {
+                        ctx.budget = 0;
+                        return false;
+                    }
+                    stack.push((x.as_ref(), y.as_ref()));
+                }
+                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                    if stack.len().saturating_add(2) > ctx.budget {
+                        ctx.budget = 0;
+                        return false;
+                    }
+                    stack.push((v1.as_ref(), v2.as_ref()));
+                    stack.push((k1.as_ref(), k2.as_ref()));
+                }
+                (
+                    Ty::EffectHandle {
+                        tag: t1,
+                        arg: a1,
+                        ret: r1,
+                    },
+                    Ty::EffectHandle {
+                        tag: t2,
+                        arg: a2,
+                        ret: r2,
+                    },
+                ) => {
+                    if t1.id != t2.id || !ctx.str_eq(t1.name.as_str(), t2.name.as_str()) {
+                        return false;
+                    }
+                    if stack.len().saturating_add(2) > ctx.budget {
+                        ctx.budget = 0;
+                        return false;
+                    }
+                    stack.push((r1.as_ref(), r2.as_ref()));
+                    stack.push((a1.as_ref(), a2.as_ref()));
+                }
+                (Ty::Tuple(xs), Ty::Tuple(ys))
+                | (Ty::Union(xs), Ty::Union(ys))
+                | (Ty::Intersection(xs), Ty::Intersection(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    if stack.len().saturating_add(xs.len()) > ctx.budget {
+                        ctx.budget = 0;
+                        return false;
+                    }
+                    for (x, y) in xs.iter().zip(ys.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                (Ty::Named(n1, a1), Ty::Named(n2, a2)) => {
+                    if a1.len() != a2.len() {
+                        return false;
+                    }
+                    let names_eq = if n1.len() == n2.len() {
+                        ctx.str_eq(n1.as_str(), n2.as_str())
+                    } else {
+                        ctx.str_steps = ctx.str_steps.saturating_add(
+                            super::super::cost::str_cost(n1)
+                                .saturating_add(super::super::cost::str_cost(n2)),
+                        );
+                        self.named_types_match(n1, n2)
+                    };
+                    if !names_eq {
+                        return false;
+                    }
+                    if stack.len().saturating_add(a1.len()) > ctx.budget {
+                        ctx.budget = 0;
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    Ty::Function {
+                        arg: a1,
+                        ret: r1,
+                        effect: e1,
+                    },
+                    Ty::Function {
+                        arg: a2,
+                        ret: r2,
+                        effect: e2,
+                    },
+                ) => {
+                    let mut er1 = e1;
+                    let mut er2 = e2;
+                    loop {
+                        match (er1, er2) {
+                            (EffectRow::Empty, EffectRow::Empty) => break,
+                            (EffectRow::Var(v1), EffectRow::Var(v2)) => {
+                                if v1 != v2 {
+                                    return false;
+                                }
+                                break;
+                            }
+                            (
+                                EffectRow::Extend {
+                                    tag: t1,
+                                    tail: tail1,
+                                },
+                                EffectRow::Extend {
+                                    tag: t2,
+                                    tail: tail2,
+                                },
+                            ) => {
+                                if !ctx.tick() {
+                                    return false;
+                                }
+                                if t1.id != t2.id
+                                    || !ctx.str_eq(t1.name.as_str(), t2.name.as_str())
+                                {
+                                    return false;
+                                }
+                                er1 = tail1;
+                                er2 = tail2;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    if stack.len().saturating_add(2) > ctx.budget {
+                        ctx.budget = 0;
+                        return false;
+                    }
+                    stack.push((r1.as_ref(), r2.as_ref()));
+                    stack.push((a1.as_ref(), a2.as_ref()));
+                }
+                (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
+                    let mut fr1 = r1;
+                    let mut fr2 = r2;
+                    loop {
+                        match (fr1, fr2) {
+                            (FieldRow::Empty, FieldRow::Empty) => break,
+                            (FieldRow::Var(v1), FieldRow::Var(v2)) => {
+                                if v1 != v2 {
+                                    return false;
+                                }
+                                break;
+                            }
+                            (
+                                FieldRow::Extend {
+                                    label: l1,
+                                    ty: t1,
+                                    tail: tail1,
+                                },
+                                FieldRow::Extend {
+                                    label: l2,
+                                    ty: t2,
+                                    tail: tail2,
+                                },
+                            ) => {
+                                if !ctx.tick() {
+                                    return false;
+                                }
+                                if !ctx.str_eq(l1.as_str(), l2.as_str()) {
+                                    return false;
+                                }
+                                if stack.len() >= ctx.budget {
+                                    ctx.budget = 0;
+                                    return false;
+                                }
+                                stack.push((t1.as_ref(), t2.as_ref()));
+                                fr1 = tail1;
+                                fr2 = tail2;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Conservative subset test used strictly to prove `sub ∩ (not sup) = ∅`
@@ -2476,32 +2713,33 @@ impl Unifier {
 
         match (sub, sup) {
             (RepView::Ty(a), RepView::Ty(b)) => {
-                a == b
-                    || matches!(a, Ty::Never)
+                matches!(a, Ty::Never)
                     || is_singleton_strict_subtype(a, b)
-                    || matches!((a, b), (Ty::Named(n1, a1), Ty::Named(n2, a2)) if self.named_types_match(n1, n2) && a1 == a2)
+                    || self.ty_eq_budgeted(a, b, ctx)
             }
             (RepView::Ty(Ty::Never), _) | (RepView::Portable(PortableTypeExpr::Never, _), _) => {
                 true
             }
-            (RepView::Portable(pe, _), RepView::Ty(t)) => {
-                if let Some(ex) = match pe {
-                    PortableTypeExpr::Unit => Some(Ty::Unit),
-                    PortableTypeExpr::LitBool(b) => Some(Ty::singleton_bool(*b)),
-                    PortableTypeExpr::LitInt(n) => Some(Ty::singleton_int(*n)),
-                    PortableTypeExpr::LitString(s) => Some(Ty::singleton_str(s.clone())),
-                    PortableTypeExpr::LitKeyword(k) => Some(Ty::singleton_keyword(k.clone())),
-                    PortableTypeExpr::Int => Some(Ty::Int),
-                    PortableTypeExpr::Float => Some(Ty::Float),
-                    PortableTypeExpr::Bool => Some(Ty::Bool),
-                    PortableTypeExpr::String => Some(Ty::String),
-                    _ => None,
-                } {
-                    &ex == t || is_singleton_strict_subtype(&ex, t)
-                } else {
-                    false
+            (RepView::Portable(pe, _), RepView::Ty(t)) => match (pe, t) {
+                (PortableTypeExpr::Unit, Ty::Unit)
+                | (PortableTypeExpr::Int, Ty::Int)
+                | (PortableTypeExpr::Float, Ty::Float)
+                | (PortableTypeExpr::Bool, Ty::Bool)
+                | (PortableTypeExpr::String, Ty::String)
+                | (PortableTypeExpr::LitBool(_), Ty::Bool)
+                | (PortableTypeExpr::LitInt(_), Ty::Int)
+                | (PortableTypeExpr::LitString(_), Ty::String)
+                | (PortableTypeExpr::LitKeyword(_), Ty::Keyword) => true,
+                (PortableTypeExpr::LitBool(b1), Ty::Singleton(SingletonTy::Bool(b2))) => b1 == b2,
+                (PortableTypeExpr::LitInt(n1), Ty::Singleton(SingletonTy::Int(n2))) => n1 == n2,
+                (PortableTypeExpr::LitString(s1), Ty::Singleton(SingletonTy::String(s2))) => {
+                    ctx.str_eq(s1.as_str(), s2.as_ref())
                 }
-            }
+                (PortableTypeExpr::LitKeyword(k1), Ty::Singleton(SingletonTy::Keyword(k2))) => {
+                    ctx.str_eq(k1.as_str(), k2.as_ref())
+                }
+                _ => false,
+            },
             (RepView::Ty(t), RepView::Portable(pe, _)) => match (t, pe) {
                 (Ty::Unit, PortableTypeExpr::Unit)
                 | (Ty::Int, PortableTypeExpr::Int)
@@ -2511,10 +2749,10 @@ impl Unifier {
                 (Ty::Singleton(SingletonTy::Bool(b1)), PortableTypeExpr::LitBool(b2)) => b1 == b2,
                 (Ty::Singleton(SingletonTy::Int(n1)), PortableTypeExpr::LitInt(n2)) => n1 == n2,
                 (Ty::Singleton(SingletonTy::String(s1)), PortableTypeExpr::LitString(s2)) => {
-                    s1.as_ref() == s2.as_str()
+                    ctx.str_eq(s1.as_ref(), s2.as_str())
                 }
                 (Ty::Singleton(SingletonTy::Keyword(k1)), PortableTypeExpr::LitKeyword(k2)) => {
-                    k1.as_ref() == k2.as_str()
+                    ctx.str_eq(k1.as_ref(), k2.as_str())
                 }
                 (Ty::Singleton(SingletonTy::Bool(_)), PortableTypeExpr::Bool)
                 | (Ty::Singleton(SingletonTy::Int(_)), PortableTypeExpr::Int)
@@ -2532,8 +2770,12 @@ impl Unifier {
                 | (PortableTypeExpr::LitString(_), PortableTypeExpr::String) => true,
                 (PortableTypeExpr::LitBool(a), PortableTypeExpr::LitBool(b)) => a == b,
                 (PortableTypeExpr::LitInt(a), PortableTypeExpr::LitInt(b)) => a == b,
-                (PortableTypeExpr::LitString(a), PortableTypeExpr::LitString(b)) => a == b,
-                (PortableTypeExpr::LitKeyword(a), PortableTypeExpr::LitKeyword(b)) => a == b,
+                (PortableTypeExpr::LitString(a), PortableTypeExpr::LitString(b)) => {
+                    ctx.str_eq(a.as_str(), b.as_str())
+                }
+                (PortableTypeExpr::LitKeyword(a), PortableTypeExpr::LitKeyword(b)) => {
+                    ctx.str_eq(a.as_str(), b.as_str())
+                }
                 _ => false,
             },
         }
@@ -3006,16 +3248,10 @@ impl Unifier {
             (Concrete::Rat, Concrete::Rat) => true,
             (Concrete::String, Concrete::String | Concrete::LitString(_))
             | (Concrete::LitString(_), Concrete::String) => true,
-            (Concrete::LitString(a), Concrete::LitString(b)) => {
-                ctx.charge_str(a, b);
-                a == b
-            }
+            (Concrete::LitString(a), Concrete::LitString(b)) => ctx.str_eq(a, b),
             (Concrete::Keyword, Concrete::Keyword | Concrete::LitKeyword(_))
             | (Concrete::LitKeyword(_), Concrete::Keyword) => true,
-            (Concrete::LitKeyword(a), Concrete::LitKeyword(b)) => {
-                ctx.charge_str(a, b);
-                a == b
-            }
+            (Concrete::LitKeyword(a), Concrete::LitKeyword(b)) => ctx.str_eq(a, b),
             (Concrete::Bytes, Concrete::Bytes) => true,
             (Concrete::FloatArray, Concrete::FloatArray) => true,
             (Concrete::Regex, Concrete::Regex) => true,
@@ -4453,20 +4689,15 @@ impl Unifier {
             "Type inference exceeded unification complexity limit (record constraint too large)",
             span,
         )?;
+        if self.record_constraint_of(v).is_none() {
+            return self.unify(&lhs, &Ty::Var(v), span);
+        }
+        if !(self.ty_needs_bidirectional(&lhs) || self.ty_needs_bidirectional(&Ty::Var(v))) {
+            return self.unify(&lhs, &Ty::Var(v), span);
+        }
         let Some(rc) = self.record_constraint_of(v).cloned() else {
             return self.unify(&lhs, &Ty::Var(v), span);
         };
-        let rc_bidir = rc
-            .fields
-            .values()
-            .any(|t| self.ty_needs_bidirectional(t))
-            || rc
-                .homogeneous
-                .as_ref()
-                .is_some_and(|h| self.ty_needs_bidirectional(h));
-        if !rc_bidir && !self.ty_needs_bidirectional(&lhs) {
-            return self.unify(&lhs, &Ty::Var(v), span);
-        }
         let var_level = match self.arena.ty_vars[v.0] {
             crate::compiler::unify::TyVarState::Unbound { level, .. } => level,
             _ => 0,
@@ -4570,7 +4801,7 @@ impl Unifier {
                 }
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => self.unify(&lhs, &Ty::Var(v), span),
         }
     }
 

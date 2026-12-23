@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    subtype::{PortableRepArg, RepWalkCtx, REP_WALK_BUDGET, REP_WALK_MAX_DEPTH},
+    subtype::{ExactLitRef, PortableRepArg, RepWalkCtx, REP_WALK_BUDGET, REP_WALK_MAX_DEPTH},
     AtomicGuard, TypePred,
 };
 
@@ -1661,7 +1661,7 @@ impl Unifier {
     ) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
         let hit = self.pat_can_match_ty_conservative_inner(pat, ty, 0, &mut ctx);
-        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+        (hit, ctx.consumed_steps(REP_WALK_BUDGET))
     }
 
     fn pat_can_match_ty_conservative_inner(
@@ -1674,8 +1674,8 @@ impl Unifier {
         if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
             return true;
         }
-        if let Some(ex) = pattern_exact_ty(pat) {
-            return self.ty_exact_lit_outcome_inner(ty, &ex, depth + 1, ctx).0;
+        if let Some(ex) = pattern_exact_lit(pat) {
+            return self.ty_exact_lit_outcome_inner(ty, ex, depth + 1, ctx).0;
         }
         match pat {
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
@@ -1949,9 +1949,9 @@ impl Unifier {
         if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
             return true;
         }
-        if let Some(ex) = pattern_exact_ty(pat) {
+        if let Some(ex) = pattern_exact_lit(pat) {
             return self
-                .portable_ty_exact_lit_outcome(te, args, &ex, depth + 1, ctx)
+                .portable_ty_exact_lit_outcome(te, args, ex, depth + 1, ctx)
                 .0;
         }
         match pat {
@@ -3021,19 +3021,19 @@ impl Unifier {
     ) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
         let hit = self.ty_overlaps_untagged_record_pattern_inner(ty, pat_fields, 0, &mut ctx);
-        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+        (hit, ctx.consumed_steps(REP_WALK_BUDGET))
     }
 
-    fn ty_exact_lit_outcome_metered(&self, ty: &Ty, lit_ty: &Ty) -> (bool, usize) {
+    fn ty_exact_lit_outcome_metered(&self, ty: &Ty, lit: ExactLitRef<'_>) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
-        let hit = self.ty_exact_lit_outcome_inner(ty, lit_ty, 0, &mut ctx).0;
-        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+        let hit = self.ty_exact_lit_outcome_inner(ty, lit, 0, &mut ctx).0;
+        (hit, ctx.consumed_steps(REP_WALK_BUDGET))
     }
 
     fn ty_pred_outcome_metered(&self, ty: &Ty, pred: TypePred) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
         let hit = self.ty_pred_outcome_inner(ty, pred, 0, &mut ctx).0;
-        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+        (hit, ctx.consumed_steps(REP_WALK_BUDGET))
     }
 
     fn ty_overlaps_untagged_record_pattern_inner(
@@ -3467,11 +3467,11 @@ impl Unifier {
                 Ok(true)
             }
             other => {
-                if let Some(ex) = pattern_exact_ty(other) {
+                if let Some(ex) = pattern_exact_lit(other) {
                     let mut write = 0usize;
                     for read in 0..unmatched.len() {
                         let idx = unmatched[read];
-                        let (hits, ticks) = self.ty_exact_lit_outcome_metered(&remaining[idx], &ex);
+                        let (hits, ticks) = self.ty_exact_lit_outcome_metered(&remaining[idx], ex);
                         crate::compiler::unify::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
                             1usize.saturating_add(ticks),
@@ -5733,6 +5733,18 @@ fn sst_singleton_ty(sst: &SST) -> Option<Ty> {
             _ => None,
         },
         SST::Base(Base::Block(stmts)) if stmts.len() == 1 => sst_singleton_ty(&stmts[0].item),
+        _ => None,
+    }
+}
+
+fn pattern_exact_lit(pat: &Pattern<UniqueSymbol>) -> Option<ExactLitRef<'_>> {
+    match pat {
+        Pattern::Lit(Lit::Unit) => Some(ExactLitRef::Unit),
+        Pattern::Lit(Lit::Boolean(b)) => Some(ExactLitRef::Bool(*b)),
+        Pattern::Lit(Lit::Integer(n)) => Some(ExactLitRef::Int(*n)),
+        Pattern::Lit(Lit::String(s)) => Some(ExactLitRef::String(s.as_str())),
+        Pattern::Lit(Lit::Keyword(k)) => Some(ExactLitRef::Keyword(k.as_str())),
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_exact_lit(&inner.item),
         _ => None,
     }
 }

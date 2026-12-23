@@ -6339,3 +6339,462 @@ fn r16_m1_l1_large_string_neg_metering_and_shared_dag_record_constraint() {
     };
     assert_eq!(val_l1, Data::Integer(6));
 }
+
+#[test]
+fn r17_h1_m1_l1_rc_single_dag_bidir_str_eq_nested_neg_and_narrow_metering() {
+    let t4_chain = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0, T0, T0)
+type T2 = (T1, T1, T1, T1)
+type T3 = (T2, T2, T2, T2)
+type T4 = (T3, T3, T3, T3)
+";
+    let big36k_expr = "(T4, T4, T4, T4, T4, T4, T4, T4)";
+    let big31k_expr = "(T4, T4, T4, T4, T4, T4, T4)";
+    let big36k_val = "\
+id = x -> x
+v0 = id (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+v1 = id (v0, v0, v0, v0)
+v2 = id (v1, v1, v1, v1)
+v3 = id (v2, v2, v2, v2)
+v4 = id (v3, v3, v3, v3)
+big36k = id (v4, v4, v4, v4, v4, v4, v4, v4)
+";
+    let big31k_val = "\
+id = x -> x
+v0 = id (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+v1 = id (v0, v0, v0, v0)
+v2 = id (v1, v1, v1, v1)
+v3 = id (v2, v2, v2, v2)
+v4 = id (v3, v3, v3, v3)
+big31k = id (v4, v4, v4, v4, v4, v4, v4)
+";
+
+    // 1. R17-A-H1: RecordConstraint with hundreds/thousands of fields sharing one linked
+    //    large tuple variable checked via `check_subtype_record_constraint_var` runs a single
+    //    DAG-memoized `ty_needs_bidirectional(&Ty::Var(v))` walk instead of 2 * F
+    //    independent walks and preserves exact typing for both plain and union fields.
+    let field_count = 500usize;
+    let same_lines = (1..field_count)
+        .map(|i| format!("        _ = same r.f{i} s"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rec_decl_fields = (0..field_count)
+        .map(|i| format!("f{i} :: t"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rec_init_fields = (0..field_count)
+        .map(|i| format!("f{i} = b"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let src_r17_h1_plain = format!(
+        "{t4_chain}\
+         {big31k_val}\
+         record BigRec[t] = {{ {rec_decl_fields} }}\n\
+         same = x y -> if true do x else y end\n\
+         call-union :: (a -> Int) -> (String | a) -> Int\n\
+         call-union = _ _ -> 11\n\
+         (b -> call-union (r -> do\n\
+                 s = r.f0\n\
+         {same_lines}\n\
+                 _ = same s b\n\
+                 1\n\
+             end) (BigRec {{ {rec_init_fields} }})) (id (big31k :: {big31k_expr}))\n"
+    );
+    let t_h1_plain = Instant::now();
+    let res_h1_plain = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_r17_h1_plain,
+        Path::new("r17_h1_rc_500_plain.kk"),
+    ));
+    let Ok(bc_h1_plain) = res_h1_plain else {
+        let err_msg = match res_h1_plain {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-H1 500-field shared Big31k record constraint plain check must compile cleanly, got: {err_msg}");
+    };
+    assert!(
+        t_h1_plain.elapsed().as_secs() < 5,
+        "R17-A-H1 500-field shared Big31k plain record constraint took too long: {:?}",
+        t_h1_plain.elapsed()
+    );
+    let run_h1_plain = Host::sandbox(5_000_000).run_bytecode(bc_h1_plain);
+    let Ok(val_h1_plain) = run_h1_plain else {
+        let err_msg = match run_h1_plain {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-H1 500-field plain check failed at runtime: {err_msg}");
+    };
+    assert_eq!(val_h1_plain, Data::Integer(11));
+
+    let src_r17_h1_bidir = format!(
+        "{t4_chain}\
+         {big31k_val}\
+         record BigRecU[t, u] = {{ {rec_decl_fields}, u :: u }}\n\
+         same = x y -> if true do x else y end\n\
+         take-union :: Int | String -> Int\n\
+         take-union = _ -> 22\n\
+         (b -> (r -> do\n\
+                 s = r.f0\n\
+         {same_lines}\n\
+                 _ = same s b\n\
+                 take-union r.u\n\
+             end) (BigRecU {{ {rec_init_fields}, u = 1 }})) (id (big31k :: {big31k_expr}))\n"
+    );
+    let t_h1_bidir = Instant::now();
+    let res_h1_bidir = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_r17_h1_bidir,
+        Path::new("r17_h1_rc_500_bidir.kk"),
+    ));
+    let Ok(bc_h1_bidir) = res_h1_bidir else {
+        let err_msg = match res_h1_bidir {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-H1 500-field shared Big31k bidirectional record constraint must compile cleanly, got: {err_msg}");
+    };
+    assert!(
+        t_h1_bidir.elapsed().as_secs() < 5,
+        "R17-A-H1 500-field shared Big31k bidirectional check took too long: {:?}",
+        t_h1_bidir.elapsed()
+    );
+    let run_h1_bidir = Host::sandbox(5_000_000).run_bytecode(bc_h1_bidir);
+    let Ok(val_h1_bidir) = run_h1_bidir else {
+        let err_msg = match run_h1_bidir {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-H1 500-field bidirectional check failed at runtime: {err_msg}");
+    };
+    assert_eq!(val_h1_bidir, Data::Integer(22));
+
+    let src_r17_h1_bidir_err = format!(
+        "{t4_chain}\
+         {big31k_val}\
+         record BigRecU[t, u] = {{ {rec_decl_fields}, u :: u }}\n\
+         same = x y -> if true do x else y end\n\
+         take-union :: Int | String -> Int\n\
+         take-union = _ -> 22\n\
+         (b -> (r -> do\n\
+                 s = r.f0\n\
+         {same_lines}\n\
+                 _ = same s b\n\
+                 take-union r.u\n\
+             end) (BigRecU {{ {rec_init_fields}, u = true }})) (id (big31k :: {big31k_expr}))\n"
+    );
+    let err_h1_bidir = compile_err(&src_r17_h1_bidir_err);
+    assert!(
+        err_h1_bidir.contains("not a member of union") || err_h1_bidir.contains("Type mismatch"),
+        "R17-A-H1 bidirectional record constraint must still reject Bool for Int | String field, got: {err_h1_bidir}"
+    );
+
+    let same_lines_1k = (1..1_000usize)
+        .map(|i| format!("        _ = same r.f{i} s"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src_r17_h1_1k_big36k = format!(
+        "{t4_chain}\
+         {big36k_val}\
+         same = x y -> if true do x else y end\n\
+         call-union :: (a -> Int) -> (String | a) -> Int\n\
+         call-union = _ _ -> 11\n\
+         (b -> call-union (r -> do\n\
+                 s = r.f0\n\
+         {same_lines_1k}\n\
+                 _ = same s b\n\
+                 1\n\
+             end) (mod do\n\
+                 @pub {{ x }}\n\
+                 x = 1\n\
+             end)) (id (big36k :: {big36k_expr}))\n"
+    );
+    let t_h1_1k = Instant::now();
+    let err_h1_1k = compile_err(&src_r17_h1_1k_big36k);
+    assert!(
+        t_h1_1k.elapsed().as_secs() < 5,
+        "R17-A-H1 1000-field shared Big36k record constraint check took too long: {:?}",
+        t_h1_1k.elapsed()
+    );
+    assert!(
+        err_h1_1k.contains("missing required field") || err_h1_1k.contains("not a member of union"),
+        "R17-A-H1 1000-field Big36k check against mismatched record must fail cleanly on field mismatch, got: {err_h1_1k}"
+    );
+
+    // 2. R17-A-M1 / R17-B-L1:
+    //    (a) Nested negation `S0 <: not (String & not S0_copy)` with 40 KB strings
+    //        succeeds cleanly on a single check and fails closed swiftly on
+    //        `MAX_UNIFY_STEPS` across a 12-level shared tuple DAG.
+    //    (b) Pointer-identical shared `Arc<str>` `(s, Int) <: not (s, String)` across
+    //        a 12-level shared tuple DAG succeeds instantaneously via `core::ptr::eq`
+    //        short-circuit in `ctx.str_eq`, while distinct allocations of identical
+    //        40 KB content trip `MAX_UNIFY_STEPS`.
+    let prefix = "a".repeat(40_000);
+    let s0 = format!("{prefix}x");
+    let s1 = format!("{prefix}y");
+
+    let src_nested_single_ok = format!(
+        "v-s0 :: \"{s0}\"\n\
+         v-s0 = \"{s0}\"\n\
+         f-nested :: (not (String & not \"{s0}\")) -> Int\n\
+         f-nested = _ -> 13\n\
+         f-nested v-s0\n"
+    );
+    let t_nested_single = Instant::now();
+    let res_nested_single = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_nested_single_ok,
+        Path::new("r17_m1_nested_neg_single.kk"),
+    ));
+    let Ok(bc_nested_single) = res_nested_single else {
+        let err_msg = match res_nested_single {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-M1 single valid nested negation check must compile cleanly, got: {err_msg}");
+    };
+    assert!(
+        t_nested_single.elapsed().as_secs() < 2,
+        "R17-A-M1 single nested negation took too long: {:?}",
+        t_nested_single.elapsed()
+    );
+    let run_nested_single = Host::sandbox(5_000_000).run_bytecode(bc_nested_single);
+    let Ok(val_nested_single) = run_nested_single else {
+        let err_msg = match run_nested_single {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-M1 single nested negation failed at runtime: {err_msg}");
+    };
+    assert_eq!(val_nested_single, Data::Integer(13));
+
+    let src_nested_single_err = format!(
+        "v-s1 :: \"{s1}\"\n\
+         v-s1 = \"{s1}\"\n\
+         f-nested :: (not (String & not \"{s0}\")) -> Int\n\
+         f-nested = _ -> 13\n\
+         f-nested v-s1\n"
+    );
+    let err_nested_single = compile_err(&src_nested_single_err);
+    assert!(
+        err_nested_single.contains("violates"),
+        "R17-A-M1 distinct string violating nested negation must be rejected, got: {err_nested_single}"
+    );
+
+    let mut dag_ab = String::from("a0 = id (mk-a (), mk-a ())\nb0 = id (mk-b (), mk-b ())\n");
+    for level in 1..=12usize {
+        let prev = level - 1;
+        dag_ab.push_str(&format!(
+            "a{level} = id (a{prev}, a{prev})\nb{level} = id (b{prev}, b{prev})\n"
+        ));
+    }
+
+    let src_nested_ctrl = format!(
+        "id = x -> x\n\
+         mk-a :: () -> \"x\"\n\
+         mk-a = () -> \"x\"\n\
+         mk-b :: () -> (not (String & not \"x\"))\n\
+         mk-b = () -> 0\n\
+         {dag_ab}\
+         expect-like :: a -> a -> Int\n\
+         expect-like = _ _ -> 0\n\
+         expect-like b12 a12\n"
+    );
+    assert_eq!(eval(&src_nested_ctrl), Data::Integer(0));
+
+    let src_nested_dag_40k = format!(
+        "id = x -> x\n\
+         mk-a :: () -> \"{s0}\"\n\
+         mk-a = () -> \"{s0}\"\n\
+         mk-b :: () -> (not (String & not \"{s0}\"))\n\
+         mk-b = () -> 0\n\
+         {dag_ab}\
+         expect-like :: a -> a -> Int\n\
+         expect-like = _ _ -> 0\n\
+         expect-like b12 a12\n"
+    );
+    let t_nested_dag = Instant::now();
+    let err_nested_dag = compile_err(&src_nested_dag_40k);
+    assert!(
+        t_nested_dag.elapsed().as_secs() < 2,
+        "R17-A-M1 nested negation across 12-level 40 KB DAG took too long: {:?}",
+        t_nested_dag.elapsed()
+    );
+    assert!(
+        err_nested_dag.contains("unification complexity limit"),
+        "R17-A-M1 nested negation across 12-level 40 KB DAG must fail closed on MAX_UNIFY_STEPS, got: {err_nested_dag}"
+    );
+
+    let mut dag_shared = String::from("a0 = id (mk-a s0, mk-a s0)\nb0 = id (mk-b s0, mk-b s0)\n");
+    let mut dag_distinct =
+        String::from("a0 = id (mk-a s0, mk-a s0)\nb0 = id (mk-b s0-copy, mk-b s0-copy)\n");
+    for level in 1..=12usize {
+        let prev = level - 1;
+        let step = format!("a{level} = id (a{prev}, a{prev})\nb{level} = id (b{prev}, b{prev})\n");
+        dag_shared.push_str(&step);
+        dag_distinct.push_str(&step);
+    }
+
+    let src_ptr_eq_shared = format!(
+        "id = x -> x\n\
+         s0 :: \"{s0}\"\n\
+         s0 = \"{s0}\"\n\
+         mk-a :: a -> (a, Int)\n\
+         mk-a = x -> (x, 0)\n\
+         mk-b :: a -> (not (a, String))\n\
+         mk-b = x -> (x, 0)\n\
+         {dag_shared}\
+         expect-like :: a -> a -> Int\n\
+         expect-like = _ _ -> 17\n\
+         expect-like b12 a12\n"
+    );
+    let t_ptr_eq = Instant::now();
+    let res_ptr_eq = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_ptr_eq_shared,
+        Path::new("r17_m1_ptr_eq_shared_arc.kk"),
+    ));
+    let Ok(bc_ptr_eq) = res_ptr_eq else {
+        let err_msg = match res_ptr_eq {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-M1 pointer-identical shared Arc<str> tuple neg DAG must compile cleanly, got: {err_msg}");
+    };
+    assert!(
+        t_ptr_eq.elapsed().as_secs() < 2,
+        "R17-A-M1 pointer-identical shared Arc<str> tuple neg DAG took too long: {:?}",
+        t_ptr_eq.elapsed()
+    );
+    let run_ptr_eq = Host::sandbox(5_000_000).run_bytecode(bc_ptr_eq);
+    let Ok(val_ptr_eq) = run_ptr_eq else {
+        let err_msg = match run_ptr_eq {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R17-A-M1 pointer-identical shared Arc<str> DAG failed at runtime: {err_msg}");
+    };
+    assert_eq!(val_ptr_eq, Data::Integer(17));
+
+    let src_distinct_arc = format!(
+        "id = x -> x\n\
+         s0 :: \"{s0}\"\n\
+         s0 = \"{s0}\"\n\
+         s0-copy :: \"{s0}\"\n\
+         s0-copy = \"{s0}\"\n\
+         mk-a :: a -> (a, Int)\n\
+         mk-a = x -> (x, 0)\n\
+         mk-b :: a -> (not (a, String))\n\
+         mk-b = x -> (x, 0)\n\
+         {dag_distinct}\
+         expect-like :: a -> a -> Int\n\
+         expect-like = _ _ -> 17\n\
+         expect-like b12 a12\n"
+    );
+    let t_distinct = Instant::now();
+    let err_distinct = compile_err(&src_distinct_arc);
+    assert!(
+        t_distinct.elapsed().as_secs() < 2,
+        "R17-A-M1 distinct 40 KB Arc<str> tuple neg DAG took too long: {:?}",
+        t_distinct.elapsed()
+    );
+    assert!(
+        err_distinct.contains("unification complexity limit"),
+        "R17-A-M1 distinct 40 KB Arc<str> tuple neg DAG must fail closed on MAX_UNIFY_STEPS, got: {err_distinct}"
+    );
+
+    // 3. R17-A-L1: Pattern::Or tuple and bare-literal alternatives against unions
+    //    instantiated at a 40 KB string singleton meter `str_steps` through
+    //    `pat_can_match_ty_conservative_metered` and `ty_exact_lit_outcome_metered`
+    //    and trip `MAX_UNIFY_STEPS` swiftly.
+    let tup_union_60 = (0..60usize)
+        .map(|i| format!("({i}, a)"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let tup_alts_short = ["(_, \"y\")"; 7].join(" | ");
+    let src_l1_tup_ctrl = format!(
+        "v-s0 :: \"x\"\n\
+         v-s0 = \"x\"\n\
+         v-s1 :: \"y\"\n\
+         v-s1 = \"y\"\n\
+         mk-u :: a -> b -> ({tup_union_60} | (60, b))\n\
+         mk-u = x _ -> (0, x)\n\
+         u = mk-u v-s0 v-s1\n\
+         match u do\n\
+             | {tup_alts_short} | (_, \"x\") -> 1\n\
+         end\n"
+    );
+    assert_eq!(eval(&src_l1_tup_ctrl), Data::Integer(1));
+
+    let tup_alt_40k = format!("(_, \"{s1}\")");
+    let tup_alts_40k = [tup_alt_40k.as_str(); 7].join(" | ");
+    let src_l1_tup_40k = format!(
+        "v-s0 :: \"{s0}\"\n\
+         v-s0 = \"{s0}\"\n\
+         v-s1 :: \"{s1}\"\n\
+         v-s1 = \"{s1}\"\n\
+         mk-u :: a -> b -> ({tup_union_60} | (60, b))\n\
+         mk-u = x _ -> (0, x)\n\
+         u = mk-u v-s0 v-s1\n\
+         match u do\n\
+             | {tup_alts_40k} | (_, \"{s0}\") -> 1\n\
+         end\n"
+    );
+    let t_l1_tup = Instant::now();
+    let err_l1_tup = compile_err(&src_l1_tup_40k);
+    assert!(
+        t_l1_tup.elapsed().as_secs() < 2,
+        "R17-A-L1 tuple Pattern::Or narrow metering took too long: {:?}",
+        t_l1_tup.elapsed()
+    );
+    assert!(
+        err_l1_tup.contains("unification complexity limit"),
+        "R17-A-L1 tuple Pattern::Or narrow metering must fail closed on MAX_UNIFY_STEPS, got: {err_l1_tup}"
+    );
+
+    let lit_union_60 = (0..60usize)
+        .map(|i| format!("(a & not {i})"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let lit_alts_short = ["\"y\""; 7].join(" | ");
+    let src_l1_lit_ctrl = format!(
+        "v-s0 :: \"x\"\n\
+         v-s0 = \"x\"\n\
+         v-s1 :: \"y\"\n\
+         v-s1 = \"y\"\n\
+         mk-lit-u :: a -> b -> ({lit_union_60} | b)\n\
+         mk-lit-u = _ y -> y\n\
+         u = mk-lit-u v-s0 v-s1\n\
+         match u do\n\
+             | {lit_alts_short} -> 2\n\
+             | _ -> 3\n\
+         end\n"
+    );
+    assert_eq!(eval(&src_l1_lit_ctrl), Data::Integer(2));
+
+    let lit_alt_40k = format!("\"{s1}\"");
+    let lit_alts_40k = [lit_alt_40k.as_str(); 7].join(" | ");
+    let src_l1_lit_40k = format!(
+        "v-s0 :: \"{s0}\"\n\
+         v-s0 = \"{s0}\"\n\
+         v-s1 :: \"{s1}\"\n\
+         v-s1 = \"{s1}\"\n\
+         mk-lit-u :: a -> b -> ({lit_union_60} | b)\n\
+         mk-lit-u = _ y -> y\n\
+         u = mk-lit-u v-s0 v-s1\n\
+         match u do\n\
+             | {lit_alts_40k} -> 2\n\
+             | _ -> 3\n\
+         end\n"
+    );
+    let t_l1_lit = Instant::now();
+    let err_l1_lit = compile_err(&src_l1_lit_40k);
+    assert!(
+        t_l1_lit.elapsed().as_secs() < 2,
+        "R17-A-L1 literal Pattern::Or narrow metering took too long: {:?}",
+        t_l1_lit.elapsed()
+    );
+    assert!(
+        err_l1_lit.contains("unification complexity limit"),
+        "R17-A-L1 literal Pattern::Or narrow metering must fail closed on MAX_UNIFY_STEPS, got: {err_l1_lit}"
+    );
+}
