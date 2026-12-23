@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 
+use super::ltm_dfa::LtmDfa;
 use crate::{
     regex::{
         ast::{Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass, QuantMode, RegexFlags},
@@ -221,7 +222,7 @@ impl Dispatch64 {
 #[derive(Debug, Clone)]
 pub struct AltTable {
     pub branches: Vec<Pc>, pub first_sets: Vec<FirstSet>, pub dispatch: Option<Box<Dispatch64>>,
-    pub has_cut: bool, #[allow(dead_code)] pub dfa_id: Option<u32>,
+    pub has_cut: bool, pub dfa_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +297,8 @@ pub enum VmRuleArg { Lit(u32), Param(u16) }
 pub struct RuleMeta {
     pub name_id: u32, pub source_id: u32, pub entry_pc: Pc, pub flags: RegexFlags,
     pub has_backrefs: bool, pub first_set: FirstSet, pub proto_start: u32, pub proto_len: u32,
-    pub proto_dispatch: Option<Box<Dispatch64>>, #[allow(dead_code)] pub proto_dfa_id: Option<u32>,
+    pub proto_dispatch: Option<Box<Dispatch64>>, pub proto_dfa_id: Option<u32>,
+    pub is_direct_proto_rule: bool,
 }
 
 /// Immutable, flat arena bytecode representation of a compiled grammar or standalone regex.
@@ -307,6 +309,7 @@ pub struct BytecodeModule {
     pub rule_args: Vec<VmRuleArg>, pub alt_tables: Vec<AltTable>, pub conj_tables: Vec<ConjTable>,
     pub quants: Vec<QuantSpec>, pub goal_meta: Vec<GoalMeta>, pub lookbehinds: Vec<LookbehindMeta>,
     pub rules: Vec<RuleMeta>, pub name_to_id: BTreeMap<String, RuleId>, pub proto_pool: Vec<RuleId>,
+    pub ltm_dfas: Vec<LtmDfa>, pub dfa_enabled: bool,
     pub ws_rule: Option<RuleId>, pub use_first_sets: bool, pub return_pc: Pc,
 }
 

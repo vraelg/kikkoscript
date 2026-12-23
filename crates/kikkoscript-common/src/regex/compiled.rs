@@ -437,6 +437,16 @@ impl CompiledGrammar {
         self.compiled_bytes
     }
 
+    /// Returns a clone of this compiled grammar with LTM byte-transition DFAs
+    /// disabled, forcing all `AltLongest` and `ProtoDispatch` dispatch sites
+    /// onto the Phase 1 bytecode LTM prober for differential verification.
+    #[doc(hidden)]
+    pub fn without_ltm_dfa(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.bytecode.dfa_enabled = false;
+        cloned
+    }
+
     /// Returns the number of rules in this compiled grammar.
     #[inline]
     pub fn rule_count(&self) -> usize {
@@ -796,9 +806,10 @@ fn literal_first_set(lit: &str, flags: RegexFlags) -> FirstSet {
 }
 
 /// Internal fixed-point carrier pairing a conservative [`FirstSet`] with
-/// whether the node can hit an LTM declarative barrier (`::`, `:::`, frugal
-/// quantifier, unset backref) or a runtime `MissingRule` error before consuming
-/// input.
+/// whether the node can hit an LTM declarative or ambiguity barrier (`::`,
+/// `:::`, frugal quantifier, unset backref, nullable `||` / `&&` / `~`,
+/// multi-nullable `|` / `<*>`, or ambiguous zero-width quantifier) or a
+/// runtime `MissingRule` error before consuming input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FirstInfo {
     set: FirstSet,
@@ -1187,7 +1198,7 @@ fn compute_node_first_set(
                 may_error_at_zero: may_err,
             }
         }
-        RxNode::AltOrdered(branches) | RxNode::AltLongest(branches) => {
+        RxNode::AltOrdered(branches) => {
             let mut acc = FirstInfo::empty();
             for b in branches {
                 let b_info = compute_node_first_set(
@@ -1204,9 +1215,45 @@ fn compute_node_first_set(
                 )?;
                 acc = acc.union(b_info);
             }
+            // `||` is procedural: any matching branch sets `terminated = true`,
+            // so a nullable branch terminates LTM probing at offset 0.
+            if acc.set.nullable {
+                acc.barrier_at_zero = true;
+            }
+            acc
+        }
+        RxNode::AltLongest(branches) => {
+            let mut acc = FirstInfo::empty();
+            let mut nullable_branches = 0usize;
+            for b in branches {
+                let b_info = compute_node_first_set(
+                    b,
+                    flags,
+                    cur_rule_idx,
+                    rules,
+                    name_to_id,
+                    ws_rule,
+                    rule_first,
+                    rule_has_missing,
+                    rule_has_cut,
+                    step_budget,
+                )?;
+                if b_info.set.nullable {
+                    nullable_branches += 1;
+                }
+                acc = acc.union(b_info);
+            }
+            // When two or more branches can match empty at offset 0, LTM
+            // probing returns `ambiguous = true` (`stops_seq()`) at `decl = 0`
+            // without probing subsequent `Seq` items.
+            if nullable_branches >= 2 {
+                acc.barrier_at_zero = true;
+                acc.set.nullable = true;
+            }
             acc
         }
         RxNode::ConjOrdered { branches, .. } | RxNode::ConjLongest { branches, .. } => {
+            let is_ordered = matches!(node, RxNode::ConjOrdered { .. });
             if branches.is_empty() {
                 FirstInfo::from_set(FirstSet::empty_nullable())
             } else {
@@ -1250,7 +1297,9 @@ fn compute_node_first_set(
                 if any_barrier || all_nullable {
                     let mut acc = FirstInfo {
                         set: FirstSet::empty_nullable(),
-                        barrier_at_zero: any_barrier,
+                        // `&&` is procedural and sets `terminated = true` whenever
+                        // all branches match, so an all-nullable `&&` stops LTM at 0.
+                        barrier_at_zero: any_barrier || (is_ordered && all_nullable),
                         may_error_at_zero: any_err,
                     };
                     for info in infos {
@@ -1350,6 +1399,12 @@ fn compute_node_first_set(
             let body_nullable = info.set.nullable;
             if *min == 0 {
                 info.set.nullable = true;
+                // With `min == 0`, `max != Some(0)`, and a nullable body, LTM
+                // probing without a local tail records two zero-length counts
+                // (`0` and `1`), setting `ambiguous = true` at offset 0.
+                if *max != Some(0) && body_nullable {
+                    info.barrier_at_zero = true;
+                }
             }
             if !info.barrier_at_zero && !info.may_error_at_zero && body_nullable {
                 if let Some(s) = sep {
@@ -1374,6 +1429,9 @@ fn compute_node_first_set(
                             info.set.nullable = true;
                         } else {
                             info.set.nullable = sep_info.set.nullable;
+                            if *trailing_sep && *max != Some(0) && sep_info.set.nullable {
+                                info.barrier_at_zero = true;
+                            }
                         }
                     } else if *trailing_sep && *max != Some(0) {
                         let sep_info = compute_node_first_set(
@@ -1391,7 +1449,10 @@ fn compute_node_first_set(
                         info.set.ascii_mask |= sep_info.set.ascii_mask;
                         info.set.matches_non_ascii |= sep_info.set.matches_non_ascii;
                         info.may_error_at_zero |= sep_info.may_error_at_zero;
-                        if sep_info.barrier_at_zero || sep_info.may_error_at_zero {
+                        if sep_info.barrier_at_zero
+                            || sep_info.may_error_at_zero
+                            || sep_info.set.nullable
+                        {
                             info.barrier_at_zero = true;
                         }
                         info.set.nullable = true;
@@ -1439,9 +1500,20 @@ fn compute_node_first_set(
         }
         RxNode::ProtoDispatch => {
             let mut acc = FirstInfo::empty();
+            let mut nullable_cands = 0usize;
             for &cand_id in &rules[cur_rule_idx].proto_candidates {
                 tick_budget(step_budget)?;
-                acc = acc.union(rule_first[cand_id.0 as usize]);
+                let c_info = rule_first[cand_id.0 as usize];
+                if c_info.set.nullable {
+                    nullable_cands += 1;
+                }
+                acc = acc.union(c_info);
+            }
+            // Mirror `AltLongest`: two or more nullable `:sym<...>` candidates
+            // stop LTM probing ambiguously at `decl = 0`.
+            if nullable_cands >= 2 {
+                acc.barrier_at_zero = true;
+                acc.set.nullable = true;
             }
             acc
         }

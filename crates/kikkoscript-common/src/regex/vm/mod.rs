@@ -9,6 +9,7 @@ pub(super) mod compile;
 pub(super) mod exec;
 pub(super) mod ir;
 pub(super) mod ltm;
+pub(super) mod ltm_dfa;
 
 use alloc::{
     boxed::Box,
@@ -30,6 +31,7 @@ pub(super) use ir::BytecodeModule;
 use atoms::next_unit_end_budgeted;
 use exec::Vm;
 use ir::MatchSignal;
+use ltm_dfa::DirectProtoExec;
 use crate::regex::types::{
     runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
     ParseErrorKind, PartialScanResult, RegexMatch, RegexRuntimeError, RuleId, SliceContext,
@@ -154,13 +156,44 @@ impl<'a> LineHighlightVm<'a> {
     #[inline] pub(super) fn mark_span_len(&self) -> usize { self.vm.s.span_trail.len() }
     #[inline] pub(super) fn truncate_spans(&mut self, len: usize) { self.vm.s.span_trail.truncate(len); }
     #[inline] pub(super) fn spans_since(&self, mark_len: usize) -> &[HighlightSpan] { &self.vm.s.span_trail[mark_len..] }
+    #[inline] pub(super) fn push_outer_span(&mut self, rule_id: RuleId, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
+        self.vm.push_highlight_span(rule_id, 0, start, end)
+    }
+    #[inline] pub(super) fn clone_spans(&self) -> Vec<HighlightSpan> { self.vm.s.span_trail.clone() }
     #[inline] pub(super) fn charge_alloc(&mut self, bytes: usize) -> Result<(), RegexRuntimeError> { self.vm.charge_alloc(bytes) }
     #[inline] pub(super) fn remaining_budget(&self) -> usize { self.vm.step_budget }
 
     pub(super) fn match_active_rule_at(
         &mut self, rule_id: RuleId, params: Option<&Arc<[String]>>, pos: usize,
     ) -> Result<Option<(usize, usize, usize)>, RegexRuntimeError> {
-        let entry_pc = self.vm.module.get_rule(rule_id).ok_or_else(|| missing_rule_id(rule_id))?.entry_pc;
+        let rule = self.vm.module.get_rule(rule_id).ok_or_else(|| missing_rule_id(rule_id))?;
+        let entry_pc = rule.entry_pc;
+        if params.is_none() && self.vm.module.dfa_enabled && rule.is_direct_proto_rule {
+            if let Some(dfa_id) = rule.proto_dfa_id {
+                match self.vm.run_direct_proto_dfa(dfa_id, pos)? {
+                    DirectProtoExec::PureTerminal { cand_rid, end } if end > pos => {
+                        self.vm.push_highlight_span(cand_rid, 1, pos, end)?;
+                        return Ok(Some((end, pos, end)));
+                    }
+                    DirectProtoExec::PureTerminal { .. } | DirectProtoExec::NoMatch => {
+                        return Ok(None);
+                    }
+                    DirectProtoExec::SingleTail { cand_rid } => {
+                        let cand_entry = self.vm.module.rule(cand_rid).entry_pc;
+                        self.vm.reset_attempt_single_tail(cand_rid);
+                        return match self.vm.run_sub_region::<false, true, false>(cand_entry, pos, None)? {
+                            MatchSignal::Matched(end) if end > pos => {
+                                let (c_start, c_end) = self.vm.effective_match_bounds(pos, end);
+                                self.vm.push_highlight_span(cand_rid, 1, c_start, c_end)?;
+                                Ok(Some((end, pos, end)))
+                            }
+                            _ => Ok(None),
+                        };
+                    }
+                    DirectProtoExec::FallbackToVm => {}
+                }
+            }
+        }
         self.vm.reset_attempt(rule_id, false);
         self.vm.s.param_stack.clear();
         if let Some(p) = params { self.vm.push_param(Some(Arc::clone(p)))?; }
@@ -316,8 +349,186 @@ impl BytecodeModule {
                 return Ok(FlatScanResult { spans: Vec::new(), skipped, end_offset: pos, truncated_by: Some(err) });
             }
         }
+        let direct_proto_dfa = (self.dfa_enabled && params.is_empty() && root_rule.is_direct_proto_rule)
+            .then_some(root_rule.proto_dfa_id)
+            .flatten();
+
+        // Hoisted direct-proto token loop when no ID remapping is needed and call depth fits.
+        if let Some(dfa_id) = direct_proto_dfa {
+            if id_remap.is_none()
+                && (self.ltm_dfas[dfa_id as usize].max_call_depth as usize) <= options.max_depth.max(1)
+            {
+                const TWO_SPANS: usize = 2 * core::mem::size_of::<HighlightSpan>();
+                let est_spans = ((limit - pos) / 4)
+                    .min(options.max_alloc_bytes / core::mem::size_of::<HighlightSpan>())
+                    .min(2048);
+                if est_spans > 0 {
+                    vm.s.span_trail.reserve(est_spans);
+                }
+                while pos < limit {
+                    let mark_len = vm.s.span_trail.len();
+                    match vm.run_direct_proto_dfa(dfa_id, pos) {
+                        Ok(DirectProtoExec::PureTerminal { cand_rid, end }) if end > pos => {
+                            if vm.s.span_trail.len() >= (u32::MAX as usize - 1) {
+                                truncated_by = Some(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+                                break;
+                            }
+                            if let Err(err) = vm.charge_alloc(TWO_SPANS) {
+                                truncated_by = Some(err);
+                                break;
+                            }
+                            vm.s.span_trail.push(HighlightSpan { rule_id: cand_rid, depth: 1, start: pos, end });
+                            vm.s.span_trail.push(HighlightSpan { rule_id: token_rule, depth: 0, start: pos, end });
+                            pos = end;
+                            continue;
+                        }
+                        Ok(DirectProtoExec::PureTerminal { .. } | DirectProtoExec::NoMatch) => {
+                            let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
+                            if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
+                                truncated_by = Some(err);
+                                break;
+                            }
+                            pos = next_pos;
+                            continue;
+                        }
+                        Ok(DirectProtoExec::SingleTail { cand_rid }) => {
+                            let cand_entry = self.rule(cand_rid).entry_pc;
+                            vm.reset_attempt_single_tail(cand_rid);
+                            match vm.run_sub_region::<false, true, false>(cand_entry, pos, None) {
+                                Ok(MatchSignal::Matched(end)) if end > pos => {
+                                    let (c_start, c_end) = vm.effective_match_bounds(pos, end);
+                                    if let Err(err) = vm
+                                        .push_highlight_span(cand_rid, 1, c_start, c_end)
+                                        .and_then(|()| vm.push_highlight_span(token_rule, 0, pos, end))
+                                    {
+                                        vm.s.span_trail.truncate(mark_len);
+                                        truncated_by = Some(err);
+                                        break;
+                                    }
+                                    pos = end;
+                                }
+                                Ok(_) => {
+                                    vm.s.span_trail.truncate(mark_len);
+                                    let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
+                                    if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
+                                        truncated_by = Some(err);
+                                        break;
+                                    }
+                                    pos = next_pos;
+                                }
+                                Err(err) => {
+                                    vm.s.span_trail.truncate(mark_len);
+                                    truncated_by = Some(err);
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(DirectProtoExec::FallbackToVm) => {}
+                        Err(err) => {
+                            vm.s.span_trail.truncate(mark_len);
+                            truncated_by = Some(err);
+                            break;
+                        }
+                    }
+                    vm.reset_attempt(token_rule, false);
+                    match vm.run_sub_region::<false, true, false>(root_rule.entry_pc, pos, None) {
+                        Ok(MatchSignal::Matched(end)) if end > pos => {
+                            let (m_start, m_end) = vm.effective_match_bounds(pos, end);
+                            if let Err(err) = vm.push_highlight_span(token_rule, 0, m_start, m_end) {
+                                vm.s.span_trail.truncate(mark_len);
+                                truncated_by = Some(err);
+                                break;
+                            }
+                            pos = end;
+                        }
+                        Ok(_) => {
+                            vm.s.span_trail.truncate(mark_len);
+                            let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
+                            if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
+                                truncated_by = Some(err);
+                                break;
+                            }
+                            pos = next_pos;
+                        }
+                        Err(err) => {
+                            vm.s.span_trail.truncate(mark_len);
+                            truncated_by = Some(err);
+                            break;
+                        }
+                    }
+                }
+                clamp.commit(vm.step_budget, step_budget);
+                return Ok(FlatScanResult { spans: vm.s.span_trail, skipped, end_offset: pos, truncated_by });
+            }
+        }
+
         while pos < limit {
             let mark_len = vm.s.span_trail.len();
+            if let Some(dfa_id) = direct_proto_dfa {
+                match vm.run_direct_proto_dfa(dfa_id, pos) {
+                    Ok(DirectProtoExec::PureTerminal { cand_rid, end }) if end > pos => {
+                        if let Err(err) = vm
+                            .push_highlight_span(cand_rid, 1, pos, end)
+                            .and_then(|()| vm.push_highlight_span(token_rule, 0, pos, end))
+                        {
+                            vm.s.span_trail.truncate(mark_len);
+                            truncated_by = Some(err);
+                            break;
+                        }
+                        pos = end;
+                        continue;
+                    }
+                    Ok(DirectProtoExec::PureTerminal { .. } | DirectProtoExec::NoMatch) => {
+                        let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
+                        if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
+                            truncated_by = Some(err);
+                            break;
+                        }
+                        pos = next_pos;
+                        continue;
+                    }
+                    Ok(DirectProtoExec::SingleTail { cand_rid }) => {
+                        let cand_entry = self.rule(cand_rid).entry_pc;
+                        vm.reset_attempt_single_tail(cand_rid);
+                        match vm.run_sub_region::<false, true, false>(cand_entry, pos, None) {
+                            Ok(MatchSignal::Matched(end)) if end > pos => {
+                                let (c_start, c_end) = vm.effective_match_bounds(pos, end);
+                                if let Err(err) = vm
+                                    .push_highlight_span(cand_rid, 1, c_start, c_end)
+                                    .and_then(|()| vm.push_highlight_span(token_rule, 0, pos, end))
+                                {
+                                    vm.s.span_trail.truncate(mark_len);
+                                    truncated_by = Some(err);
+                                    break;
+                                }
+                                pos = end;
+                            }
+                            Ok(_) => {
+                                vm.s.span_trail.truncate(mark_len);
+                                let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
+                                if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
+                                    truncated_by = Some(err);
+                                    break;
+                                }
+                                pos = next_pos;
+                            }
+                            Err(err) => {
+                                vm.s.span_trail.truncate(mark_len);
+                                truncated_by = Some(err);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(DirectProtoExec::FallbackToVm) => {}
+                    Err(err) => {
+                        vm.s.span_trail.truncate(mark_len);
+                        truncated_by = Some(err);
+                        break;
+                    }
+                }
+            }
             vm.reset_attempt(token_rule, false);
             match vm.run_sub_region::<false, true, false>(root_rule.entry_pc, pos, None) {
                 Ok(MatchSignal::Matched(end)) if end > pos => {
@@ -500,7 +711,7 @@ mod tests {
     use crate::regex::{
         ast::{BuiltinClass, CharAtom, CharSet, CompositeCharClass},
         legacy_oracle, CompiledGrammar, GrammarOptions, HighlightSpan, IncrementalHighlighter,
-        ParseErrorKind, RegexFlags, RegexProgram, RegexRuntimeError, SliceContext,
+        ParseErrorKind, RegexFlags, RegexProgram, RegexRuntimeError, RuleId, SliceContext,
     };
 
     fn make_grammar(defs: &[(&str, &str, RegexFlags)]) -> BTreeMap<String, Arc<RegexProgram>> {
@@ -819,5 +1030,521 @@ mod tests {
         let empty_cg = CompiledGrammar::compile(BTreeMap::new()).unwrap();
         assert_eq!(empty_cg.bytecode.ops[empty_cg.bytecode.return_pc as usize], Op::Return);
         assert!(empty_cg.compiled_bytes() > 0);
+    }
+
+    #[test]
+    fn ltm_dfa_bench_highlight_compiles_all_17_variants_with_16_pure_terminals() {
+        use super::ltm_dfa::{MAX_DFA_BYTES, MAX_DFA_STATES};
+        use crate::regex::TransitionTarget;
+
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let mut g = make_grammar(&[
+            ("esc", r#"'\\' ."#, toka),
+            ("ident-inner", r#"<alpha + [_]> <alnum + [_]>*"#, toka),
+            ("interp", r#"'${' <ident-inner> '}'"#, toka),
+            ("tok", r#"<*>"#, toka),
+            ("tok:sym<lcomm>", r#"'//' \N*"#, toka),
+            ("tok:sym<bopen>", r#"'/*'"#, toka),
+            ("tok:sym<str>", r#"'"' [ <esc> | <interp> | <-["\\\n]> ]*? '"'"#, toka),
+            ("tok:sym<hex>", r#"'0x' <xdigit>+"#, toka),
+            ("tok:sym<num>", r#"<digit>+ [ '.' <digit>+ ]?"#, toka),
+            ("tok:sym<ident>", r#"<alpha + [_]> <alnum + [_]>*"#, toka),
+            ("tok:sym<op>", r#"'->' | '==' | '!=' | '<=' | '>=' | <[=+*/<>-]>"#, toka),
+            ("tok:sym<punct>", r#"<[(){}\[\],;:]>"#, toka),
+            ("tok:sym<ws>", r#"<space>+"#, toka),
+            ("bclose", r#"'*/'"#, toka),
+            ("bbody", r#"[ <!before '*/'> \N ]+"#, toka),
+            ("in-comment", r#"<bclose> | <bbody>"#, toka),
+        ]);
+        for kw in ["fn", "let", "if", "else", "match", "return", "true", "false"] {
+            g.insert(
+                format!("tok:sym<{kw}>"),
+                Arc::new(RegexProgram::compile_with_sym("<sym> >>", toka, Some(kw)).unwrap()),
+            );
+        }
+
+        let cg = Arc::new(CompiledGrammar::compile(g.clone()).unwrap());
+        let cg_nd = Arc::new(cg.without_ltm_dfa());
+        let tok_id = cg.rule_id("tok").unwrap();
+        let tok_meta = cg.bytecode.rule(tok_id);
+        let dfa_id = tok_meta.proto_dfa_id.expect("Bench-Highlight tok must compile into an LTM-DFA");
+        assert!(tok_meta.is_direct_proto_rule);
+        let dfa = &cg.bytecode.ltm_dfas[dfa_id as usize];
+        assert_eq!(dfa.num_branches, 17);
+        assert!(dfa.all_ascii_mode);
+        assert!(dfa.state_accepts.len() <= MAX_DFA_STATES);
+        assert!(dfa.heap_bytes() <= MAX_DFA_BYTES);
+        assert!(dfa.num_classes <= 64, "expected compressed byte classes, got {}", dfa.num_classes);
+        let pure_count = dfa.branch_meta.iter().filter(|m| m.is_pure_flat()).count();
+        assert_eq!(pure_count, 16, "expected 16 pure-terminal candidates in Bench-Highlight");
+        let fallible_count = dfa.branch_meta.iter().filter(|m| !m.is_infallible()).count();
+        assert_eq!(fallible_count, 1, "only tok:sym<str> should have a procedural tail");
+        assert_eq!(
+            cg.bytecode.ltm_dfas.len(),
+            3,
+            "expected 3 LTM-DFAs in Bench-Highlight (tok proto, op alt, str body alt)"
+        );
+        let esc_id = cg.rule_id("esc").unwrap();
+        let str_body_dfa = cg
+            .bytecode
+            .ltm_dfas
+            .iter()
+            .find(|d| d.branch_meta.iter().any(|m| m.single_rule_span() == Some(esc_id)))
+            .expect("str body AltLongest DFA must mark <esc> as SingleRuleSpan");
+        assert_ne!(str_body_dfa.pure_single_byte_mask & (1u128 << b'a'), 0);
+        assert_eq!(str_body_dfa.pure_single_byte_mask & (1u128 << b'"'), 0);
+        assert_eq!(str_body_dfa.pure_single_byte_mask & (1u128 << b'\\'), 0);
+        assert_eq!(str_body_dfa.pure_single_byte_mask & (1u128 << b'$'), 0);
+
+        let mut rule_ids = BTreeMap::new();
+        for i in 0..cg.rule_count() {
+            let rid = RuleId(i as u32);
+            rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+        }
+        let sample = "fn step_0(x) -> let msg = \"val=${x}\\n ${ab} ${a!} ${ab!} ${}\" + 0x10 + 123.45 + 123. + 0x + fn_id // café 日本語\nreturn true != false == <= >= /* ok */ \"unterminated";
+        let opts = GrammarOptions::default();
+        let (mut b_dfa, mut b_nd, mut b_leg) = (5_000_000usize, 5_000_000usize, 5_000_000usize);
+        let r_dfa = cg.scan_highlights(tok_id, sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_dfa).unwrap();
+        let r_nd = cg_nd.scan_highlights(tok_id, sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_nd).unwrap();
+        let r_leg = legacy_oracle::scan_grammar_highlights_prechecked(&g, &rule_ids, "tok", sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_leg).unwrap();
+        assert_eq!(r_dfa, r_nd, "DFA vs no-DFA scan_highlights mismatch on Bench-Highlight");
+        assert_eq!(r_dfa, r_leg, "DFA vs legacy_oracle scan_highlights mismatch on Bench-Highlight");
+        let steps_dfa = 5_000_000 - b_dfa;
+        let steps_nd = 5_000_000 - b_nd;
+        assert!(steps_dfa < steps_nd, "expected LTM-DFA steps ({steps_dfa}) < Phase 1 VM steps ({steps_nd})");
+
+        let in_comment_id = cg.rule_id("in-comment").unwrap();
+        let bopen_id = cg.rule_id("tok:sym<bopen>").unwrap();
+        let bclose_id = cg.rule_id("bclose").unwrap();
+        let lines = [
+            "fn step_0(x) -> let msg = \"val=${x}\\n\" + 0xBEEF /* open",
+            "  still in block comment */ return 42.5 // trailing",
+        ];
+        let mut hl_dfa = IncrementalHighlighter::new(Arc::clone(&cg), tok_id, opts)
+            .with_transition(bopen_id, TransitionTarget::Push { target_rule: in_comment_id, params: Vec::new() })
+            .with_transition(bclose_id, TransitionTarget::Pop);
+        let mut hl_nd = IncrementalHighlighter::new(Arc::clone(&cg_nd), tok_id, opts)
+            .with_transition(bopen_id, TransitionTarget::Push { target_rule: in_comment_id, params: Vec::new() })
+            .with_transition(bclose_id, TransitionTarget::Pop);
+        let (mut bh1, mut bh2) = (2_000_000usize, 2_000_000usize);
+        let vp1 = hl_dfa.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bh1).unwrap();
+        let vp2 = hl_nd.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bh2).unwrap();
+        assert_eq!(vp1.lines, vp2.lines, "IncrementalHighlighter DFA vs no-DFA mismatch");
+    }
+
+    #[test]
+    fn ltm_dfa_s05_tie_breaking_anchors_slice_context_and_fixed_quant_lit_prefix() {
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let g = make_grammar(&[
+            // Fixed-count literal quant `'a' ** 3` keeps still_lit=true (lit_prefix=3),
+            // beating variable-count `'a' ** 1..3` (lit_prefix=0) on "aaa".
+            ("quant_tie", r#"<*>"#, toka),
+            ("quant_tie:sym<var>", r#"'a' ** 1..3"#, toka),
+            ("quant_tie:sym<fix>", r#"'a' ** 3"#, toka),
+            // Trailing anchors + nested `|` + Goal procedural barrier + non-ratchet backtracking.
+            ("anc", r#"<*>"#, toka),
+            ("anc:sym<kw>", r#"'if' >>"#, toka),
+            ("anc:sym<eol>", r#"'end' $$"#, toka),
+            ("anc:sym<eos>", r#"'eof' $"#, toka),
+            ("anc:sym<wb>", r#"'x' \b"#, toka),
+            ("anc:sym<nwb>", r#"'x' \B"#, toka),
+            ("anc:sym<op>", r#"'->' | '==' | <[=-]>"#, toka),
+            ("anc:sym<goal>", r#"'(' ~ ')' <alnum>+"#, toka),
+            ("anc:sym<id>", r#"<alpha>+"#, toka),
+            // Non-ratchet alternation with pure-terminal branches must still backtrack into branch 1.
+            ("bt", r#"[ 'ab' | 'a' ] 'b'"#, RegexFlags { ascii: true, ..RegexFlags::default() }),
+        ]);
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        assert!(cg.bytecode.rule(cg.rule_id("quant_tie").unwrap()).proto_dfa_id.is_some());
+        assert!(cg.bytecode.rule(cg.rule_id("anc").unwrap()).proto_dfa_id.is_some());
+        assert!(cg.bytecode.alt_tables.iter().any(|t| t.dfa_id.is_some()));
+
+        let opts = GrammarOptions::default();
+        for (rule, hay) in [
+            ("quant_tie", "aaa"),
+            ("quant_tie", "aa"),
+            ("anc", "if"),
+            ("anc", "ifx"),
+            ("anc", "end\n"),
+            ("anc", "endx"),
+            ("anc", "eof"),
+            ("anc", "x "),
+            ("anc", "xy"),
+            ("anc", "->"),
+            ("anc", "(abc)"),
+            ("anc", "(abc"),
+            ("bt", "ab"),
+        ] {
+            let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
+            let r1 = cg.parse_spans(rule, hay, opts, &mut b1).map_err(|e| *e);
+            let r2 = cg_nd.parse_spans(rule, hay, opts, &mut b2).map_err(|e| *e);
+            let (r3, _) = legacy_oracle::parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
+            assert_eq!(r1, r2, "DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
+            assert_eq!(r1, r3, "DFA vs legacy mismatch on `{rule}` / `{hay}`");
+        }
+        // Verify fixed-count literal quant won over variable-count on "aaa".
+        let mut bq = 50_000usize;
+        let qn = cg.parse_spans("quant_tie", "aaa", opts, &mut bq).unwrap();
+        assert_eq!(qn.children[0].rule, "quant_tie:sym<fix>");
+
+        // Verify partial-window SliceContext parity for `>>`, `$$`, `$`, `\b`, `\B`.
+        let anc_id = cg.rule_id("anc").unwrap();
+        for sctx in [
+            SliceContext::subslice(5, false, false, Some('a'), Some('z')),
+            SliceContext::subslice(5, false, false, Some(' '), Some('\n')),
+            SliceContext::subslice(5, false, true, Some(' '), None),
+        ] {
+            for slice in ["if", "end", "eof", "x"] {
+                let (mut b1, mut b2) = (100_000usize, 100_000usize);
+                let s1 = cg.scan_highlights(anc_id, slice, 0, slice.len(), sctx, opts, &mut b1).unwrap();
+                let s2 = cg_nd.scan_highlights(anc_id, slice, 0, slice.len(), sctx, opts, &mut b2).unwrap();
+                assert_eq!(s1, s2, "SliceContext mismatch on `{slice}` with {sctx:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ltm_dfa_unicode_17_fallback_parity_nfc_casefolding_and_crlf() {
+        let uni = RegexFlags { ratchet: true, ascii: false, ..RegexFlags::default() };
+        let uni_ic = RegexFlags { ignore_case: true, ..uni };
+        let g = make_grammar(&[
+            ("tok", r#"<*>"#, uni),
+            ("tok:sym<kw>", r#"'fn' >>"#, uni),
+            ("tok:sym<ss>", r#"'ss'"#, uni_ic),
+            ("tok:sym<ffi>", r#"'ffi'"#, uni_ic),
+            ("tok:sym<k>", r#"'K'"#, uni),
+            ("tok:sym<semi>", r#"';'"#, uni),
+            ("tok:sym<neg>", r#"<-['a']>+"#, uni),
+            ("tok:sym<a_lit>", r#"'a'"#, uni),
+            ("tok:sym<dot>", r#"."#, uni),
+        ]);
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        let tok_id = cg.rule_id("tok").unwrap();
+        let dfa_id = cg.bytecode.rule(tok_id).proto_dfa_id.expect("Unicode ASCII-fast-path proto DFA");
+        assert!(!cg.bytecode.ltm_dfas[dfa_id as usize].all_ascii_mode);
+
+        let mut rule_ids = BTreeMap::new();
+        for i in 0..cg.rule_count() {
+            let rid = RuleId(i as u32);
+            rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+        }
+        let opts = GrammarOptions::default();
+        for hay in [
+            "a\u{0301} fn fn\u{00E9} \u{00DF} \u{FB03} \u{212A} \u{037E} a\r\nb",
+            "\r\n",
+            "e\u{0301}a",
+            "fn",
+        ] {
+            let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
+            let r1 = cg.scan_highlights(tok_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b1).unwrap();
+            let r2 = cg_nd.scan_highlights(tok_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b2).unwrap();
+            let r3 = legacy_oracle::scan_grammar_highlights_prechecked(&g, &rule_ids, "tok", hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b3).unwrap();
+            assert_eq!(r1, r2, "Unicode DFA vs no-DFA mismatch on `{hay:?}`");
+            assert_eq!(r1, r3, "Unicode DFA vs legacy mismatch on `{hay:?}`");
+
+            // Also test non-ASCII SliceContext neighbor boundary.
+            let sctx = SliceContext::subslice(2, false, false, Some('\u{00E9}'), Some('\u{00E9}'));
+            let (mut s1b, mut s2b) = (200_000usize, 200_000usize);
+            let s1 = cg.scan_highlights(tok_id, hay, 0, hay.len(), sctx, opts, &mut s1b).unwrap();
+            let s2 = cg_nd.scan_highlights(tok_id, hay, 0, hay.len(), sctx, opts, &mut s2b).unwrap();
+            assert_eq!(s1, s2, "Unicode SliceContext DFA vs no-DFA mismatch on `{hay:?}`");
+        }
+    }
+
+    #[test]
+    fn ltm_dfa_state_and_byte_caps_fail_closed_cleanly() {
+        // Classic 2^13 = 8,192-state NFA-to-DFA blowup exceeds MAX_DFA_STATES = 2,048.
+        // Must fail closed cleanly (dfa_id == None) without failing compile or OOMing.
+        let greedy_a = RegexFlags { ascii: true, ..RegexFlags::default() };
+        let g = make_grammar(&[
+            ("top", r#"<[01]>* '1' <[01]> ** 12 | 'x'"#, greedy_a),
+        ]);
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        assert!(cg.bytecode.alt_tables.iter().all(|t| t.dfa_id.is_none()), "blowup NFA must fail closed to Phase 1 VM");
+        assert!(cg.bytecode.ltm_dfas.is_empty());
+
+        let opts = GrammarOptions::default();
+        for hay in ["00001000000000000", "0000000000000", "x"] {
+            let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
+            let r1 = cg.parse_spans("top", hay, opts, &mut b1).map_err(|e| *e);
+            let r2 = cg_nd.parse_spans("top", hay, opts, &mut b2).map_err(|e| *e);
+            let (r3, _) = legacy_oracle::parse_grammar_spans(&g, "top", hay, opts, &mut b3, false);
+            assert_eq!(r1, r2);
+            assert_eq!(r1, r3);
+        }
+
+        // Tight compile alloc_budget: bytecode fits, DFA skips cleanly instead of OOMing.
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let g2 = make_grammar(&[
+            ("tok", "<*>", toka),
+            ("tok:sym<alpha>", "'alpha' >>", toka),
+            ("tok:sym<beta>", "'beta' >>", toka),
+            ("tok:sym<gamma>", "'gamma' >>", toka),
+            ("tok:sym<id>", "<alpha>+", toka),
+        ]);
+        let full = CompiledGrammar::compile(g2.clone()).unwrap();
+        assert!(!full.bytecode.ltm_dfas.is_empty());
+        let dfa_bytes = full.bytecode.ltm_dfas.iter().map(|d| d.heap_bytes()).sum::<usize>();
+        let tight_cap = full.compiled_bytes().saturating_sub(dfa_bytes / 2);
+        let mut cb = 500_000usize;
+        if let Ok(bounded) = CompiledGrammar::compile_budgeted_bounded(g2, &mut cb, tight_cap) {
+            assert!(bounded.compiled_bytes() <= tight_cap + core::mem::size_of::<CompiledGrammar>());
+            let mut bp = 100_000usize;
+            assert!(bounded.parse_spans("tok", "alpha", opts, &mut bp).is_ok());
+        }
+    }
+
+    #[test]
+    fn ltm_dfa_trace_mode_bypasses_dfa_with_identical_trace_events() {
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let g = make_grammar(&[
+            ("tok", "<*>", toka),
+            ("tok:sym<fn>", "'fn' >>", toka),
+            ("tok:sym<op>", "'->' | '==' | <[=-]>", toka),
+            ("tok:sym<id>", "<alpha>+", toka),
+            ("top", "<tok> [ ' ' <tok> ]*", toka),
+        ]);
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        assert!(cg.bytecode.rule(cg.rule_id("tok").unwrap()).proto_dfa_id.is_some());
+        assert!(cg.bytecode.alt_tables.iter().any(|t| t.dfa_id.is_some()));
+
+        let opts = GrammarOptions::default();
+        for hay in ["fn -> foo", "fn == =", "fn ???"] {
+            let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
+            let (r1, tr1) = cg.parse_spans_traced("top", hay, opts, &mut b1, true);
+            let (r2, tr2) = cg_nd.parse_spans_traced("top", hay, opts, &mut b2, true);
+            let (r3, tr3) = legacy_oracle::parse_grammar_spans(&g, "top", hay, opts, &mut b3, true);
+            assert_eq!(r1.map_err(|e| *e), r2.map_err(|e| *e));
+            assert_eq!(tr1, tr2, "TRACE mode must bypass LTM-DFA with bit-for-bit identical TraceEvents");
+            assert_eq!(tr1, tr3, "TRACE mode must match legacy_oracle TraceEvents");
+            let _ = r3;
+        }
+    }
+
+    #[test]
+    fn ltm_dfa_phase2b_security_budgets_halt_cleanly_on_adversarial_shapes() {
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let opts = GrammarOptions::default();
+
+        // 1. High-branch AltLongest (140 branches): exercises [MEM-1], [MEM-2], [MEM-3].
+        let mut alt_parts = Vec::with_capacity(140);
+        for i in 0..140u32 {
+            alt_parts.push(alloc::format!("'k{i:03}' <digit>+"));
+        }
+        let high_branch_pat = alt_parts.join(" | ");
+        let g_alt = make_grammar(&[("top", &high_branch_pat, toka)]);
+        let full_alt = CompiledGrammar::compile(g_alt.clone()).unwrap();
+        assert!(full_alt.bytecode.alt_tables.iter().any(|t| t.dfa_id.is_some()));
+        let alt_nd = full_alt.without_ltm_dfa();
+        for hay in ["k00042", "k13999", "zzz"] {
+            let (mut b1, mut b2) = (200_000, 200_000);
+            assert_eq!(
+                full_alt.parse_spans("top", hay, opts, &mut b1).map_err(|e| *e),
+                alt_nd.parse_spans("top", hay, opts, &mut b2).map_err(|e| *e),
+            );
+        }
+        for cap in [128usize, 2_048, 16_384, full_alt.compiled_bytes() / 2] {
+            let mut sb = 500_000usize;
+            match CompiledGrammar::compile_budgeted_bounded(g_alt.clone(), &mut sb, cap) {
+                Ok(cg) => {
+                    assert!(cg.compiled_bytes() <= cap + core::mem::size_of::<CompiledGrammar>());
+                    let mut bp = 100_000usize;
+                    assert!(cg.parse_spans("top", "k0771", opts, &mut bp).is_ok());
+                }
+                Err(RegexRuntimeError::OutputLimitExceeded(limit)) => assert_eq!(limit, cap),
+                Err(other) => panic!("unexpected error under tight alloc cap {cap}: {other:?}"),
+            }
+        }
+        let mut tight_steps = 40usize;
+        assert!(matches!(
+            CompiledGrammar::compile_budgeted_bounded(g_alt, &mut tight_steps, 4 * 1024 * 1024),
+            Err(RegexRuntimeError::StepBudgetExceeded)
+        ));
+
+        // 2. Long Seq (260 items) inside AltLongest: exercises [DOS-3] O(L) backward TailInfo pass.
+        let mut seq_parts = Vec::with_capacity(260);
+        for i in 0..260u32 {
+            seq_parts.push(if i % 2 == 0 { "'a'" } else { "'b'" });
+        }
+        let long_seq_pat = alloc::format!("{} | 'z'", seq_parts.join(" "));
+        let g_seq = make_grammar(&[("top", &long_seq_pat, toka)]);
+        let full_seq = CompiledGrammar::compile(g_seq.clone()).unwrap();
+        let seq_nd = full_seq.without_ltm_dfa();
+        let ab_hay: String = (0..130).map(|_| "ab").collect();
+        for hay in [ab_hay.as_str(), "z", "abx"] {
+            let (mut b1, mut b2) = (200_000, 200_000);
+            assert_eq!(
+                full_seq.parse_spans("top", hay, opts, &mut b1).map_err(|e| *e),
+                seq_nd.parse_spans("top", hay, opts, &mut b2).map_err(|e| *e),
+            );
+        }
+        let mut seq_steps = 30usize;
+        assert!(matches!(
+            CompiledGrammar::compile_budgeted_bounded(g_seq.clone(), &mut seq_steps, 4 * 1024 * 1024),
+            Err(RegexRuntimeError::StepBudgetExceeded)
+        ));
+        let mut seq_sb = 500_000usize;
+        let seq_cap = full_seq.compiled_bytes() / 3;
+        match CompiledGrammar::compile_budgeted_bounded(g_seq, &mut seq_sb, seq_cap) {
+            Ok(cg) => assert!(cg.compiled_bytes() <= seq_cap + core::mem::size_of::<CompiledGrammar>()),
+            Err(RegexRuntimeError::OutputLimitExceeded(limit)) => assert_eq!(limit, seq_cap),
+            Err(other) => panic!("unexpected error on long Seq alloc cap: {other:?}"),
+        }
+
+        // 3. High-class DFA (94 distinct printable ASCII single-byte branches + Unicode fallback):
+        // exercises [DOS-1] build_byte_classes metering and [DOS-2] subset_construct metering.
+        let mut cls_branches = Vec::with_capacity(94);
+        for b in 33u8..=126u8 {
+            let ch = b as char;
+            if ch == '\'' || ch == '\\' {
+                cls_branches.push(alloc::format!("'\\{ch}' <alnum>*"));
+            } else {
+                cls_branches.push(alloc::format!("'{ch}' <alnum>*"));
+            }
+        }
+        let uni_tok = RegexFlags { ratchet: true, ascii: false, ..RegexFlags::default() };
+        let high_cls_pat = cls_branches.join(" | ");
+        let g_cls = make_grammar(&[("top", &high_cls_pat, uni_tok)]);
+        let full_cls = CompiledGrammar::compile(g_cls.clone()).unwrap();
+        let dfa_id = full_cls.bytecode.alt_tables.iter().find_map(|t| t.dfa_id).expect("high-class DFA");
+        assert!(full_cls.bytecode.ltm_dfas[dfa_id as usize].num_classes >= 90);
+        let cls_nd = full_cls.without_ltm_dfa();
+        for hay in ["~abc", "@123", "'x", "\\y"] {
+            let (mut b1, mut b2) = (200_000, 200_000);
+            assert_eq!(
+                full_cls.parse_spans("top", hay, opts, &mut b1).map_err(|e| *e),
+                cls_nd.parse_spans("top", hay, opts, &mut b2).map_err(|e| *e),
+            );
+        }
+        let mut cls_steps = 80usize;
+        assert!(matches!(
+            CompiledGrammar::compile_budgeted_bounded(g_cls.clone(), &mut cls_steps, 4 * 1024 * 1024),
+            Err(RegexRuntimeError::StepBudgetExceeded)
+        ));
+        let mut cls_sb = 500_000usize;
+        let cls_cap = full_cls.compiled_bytes() / 2;
+        match CompiledGrammar::compile_budgeted_bounded(g_cls, &mut cls_sb, cls_cap) {
+            Ok(cg) => assert!(cg.compiled_bytes() <= cls_cap + core::mem::size_of::<CompiledGrammar>()),
+            Err(RegexRuntimeError::OutputLimitExceeded(limit)) => assert_eq!(limit, cls_cap),
+            Err(other) => panic!("unexpected error on high-class alloc cap: {other:?}"),
+        }
+
+        // 4. [MEM-4] Runtime DfaScratch::prepare budget check on multi-branch fallible AltLongest.
+        let greedy_a = RegexFlags { ascii: true, ..RegexFlags::default() };
+        let g_multi = make_grammar(&[
+            ("top", r#"[ 'ab' 'c' | 'a' 'b' 'd' | 'ab' 'e' ]"#, greedy_a),
+        ]);
+        let cg_multi = CompiledGrammar::compile(g_multi).unwrap();
+        assert!(cg_multi.bytecode.alt_tables.iter().any(|t| t.dfa_id.is_some()));
+        let tight_opts = GrammarOptions { max_alloc_bytes: 32, ..GrammarOptions::default() };
+        let mut rb = 50_000usize;
+        let res = cg_multi.parse_spans("top", "abd", tight_opts, &mut rb);
+        assert!(match res {
+            Ok(_) => true,
+            Err(e) => e.kind == crate::regex::types::ParseErrorKind::OutputLimit,
+        });
+    }
+
+    #[test]
+    fn ltm_dfa_phase2b_lazy_prefix_ratchet_loop_and_single_rule_span_parity() {
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let greedya = RegexFlags { ascii: true, ..RegexFlags::default() };
+        let g = make_grammar(&[
+            // String with lazy DFA-backed AltLongest body, escape subrule, and fallible interp subrule.
+            ("esc", r#"'\\' ."#, toka),
+            ("interp", r#"'${' <alnum>+ '}'"#, toka),
+            ("str", r#"'"' [ <esc> | <interp> | <-["\\\n]> ]*? '"'"#, toka),
+            ("tok", r#"<*>"#, toka),
+            ("tok:sym<str>", r#"<str>"#, toka),
+            ("tok:sym<ws>", r#"[ \s | '#' \N* \n? ]+"#, toka),
+            ("tok:sym<id>", r#"<alpha>+"#, toka),
+            ("tok:sym<other>", r#"."#, toka),
+            // Standalone ratchet DFA loop (Nix-Tokens::ws shape) + bounded ratchet + non-pure single-rule-span ratchet.
+            ("ws", r#"[ \s | '#' \N* \n? ]*"#, toka),
+            ("bounded_r", r#"[ 'aa' | 'b' ]**2..4:"#, toka),
+            ("sub_a", r#"'a'+"#, toka),
+            ("ratchet_sub", r#"[ <sub_a> | 'b' ]*"#, toka),
+            // Lazy DFA prefix inside ConjExact and SubVmBarrier (Op::Return can reject and backtrack).
+            ("conj_lazy", r#"[ [ 'a' | 'b' ]*? 'a' ] & 'aa'"#, greedya),
+            ("conj_lazy2", r#"[ [ 'a' | 'b' ]*? 'a' ] & 'aba'"#, greedya),
+            ("la_lazy", r#"<?before [ 'a' | 'b' ]*? 'a' 'b'> <alpha>+"#, greedya),
+            // Multi-candidate fallible proto dispatch vs infallible single-tail proto dispatch.
+            ("pfall", r#"<*>"#, toka),
+            ("pfall:sym<long>", r#"'foo' [ 'bar' | 'baz' ]*? 'z'"#, toka),
+            ("pfall:sym<short>", r#"'foo'"#, toka),
+        ]);
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        let opts = GrammarOptions::default();
+
+        // Confirm DFAs compiled and BranchMeta flags were set on the expected sites.
+        let ratchet_sub_tbl = cg.bytecode.alt_tables.iter().find(|t| {
+            t.dfa_id.is_some_and(|id| {
+                cg.bytecode.ltm_dfas[id as usize]
+                    .branch_meta
+                    .iter()
+                    .any(|m| m.single_rule_span() == cg.rule_id("sub_a"))
+            })
+        });
+        assert!(ratchet_sub_tbl.is_some(), "expected BRANCH_SINGLE_RULE_SPAN for <sub_a>");
+
+        let mut rule_ids = BTreeMap::new();
+        for i in 0..cg.rule_count() {
+            let rid = RuleId(i as u32);
+            rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+        }
+
+        // 1. CST parse_spans parity across all rules and edge cases.
+        let parse_cases: &[(&str, &str)] = &[
+            ("str", "\"hello\\nworld\""),
+            ("str", "\"a${x1}b\\\"c\""),
+            ("str", "\"${ab?}\""),
+            ("str", "\"unterminated\\n\\t"),
+            ("ws", "   # first comment\n\t# second at eof"),
+            ("ws", ""),
+            ("ws", "abc"),
+            ("bounded_r", "aab"),
+            ("bounded_r", "aa"),
+            ("bounded_r", "aabaabaa"),
+            ("ratchet_sub", "aaabaa"),
+            ("ratchet_sub", "bbb"),
+            ("conj_lazy", "aa"),
+            ("conj_lazy", "ab"),
+            ("conj_lazy2", "aba"),
+            ("la_lazy", "aab"),
+            ("la_lazy", "aaa"),
+            ("pfall", "foobarz"),
+            ("pfall", "foobarx"),
+            ("pfall", "foo"),
+        ];
+        for &(rule, hay) in parse_cases {
+            let (mut b1, mut b2, mut b3) = (200_000, 200_000, 200_000);
+            let r1 = cg.parse_spans(rule, hay, opts, &mut b1).map_err(|e| *e);
+            let r2 = cg_nd.parse_spans(rule, hay, opts, &mut b2).map_err(|e| *e);
+            let (r3, _) = legacy_oracle::parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
+            assert_eq!(r1, r2, "CST DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
+            assert_eq!(r1, r3, "CST DFA vs legacy mismatch on `{rule}` / `{hay}`");
+        }
+
+        // 2. FLAT scan_highlights parity across strings, unterminated escapes, comments, and proto dispatch.
+        let scan_cases: &[(&str, &str)] = &[
+            ("tok", "\"ok\\n${v1}\" \"${ab?}\" \"bad\\n\\t\nfoo # cmt\nbar"),
+            ("ws", "  # c1\n  # c2"),
+            ("ratchet_sub", "aaabaa b"),
+            ("pfall", "foobarz foobarx foo"),
+        ];
+        for &(rule, hay) in scan_cases {
+            let rid = cg.rule_id(rule).unwrap();
+            let (mut b1, mut b2, mut b3) = (300_000, 300_000, 300_000);
+            let s1 = cg.scan_highlights(rid, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b1).unwrap();
+            let s2 = cg_nd.scan_highlights(rid, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b2).unwrap();
+            let s3 = legacy_oracle::scan_grammar_highlights_prechecked(&g, &rule_ids, rule, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b3).unwrap();
+            assert_eq!(s1, s2, "FLAT DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
+            assert_eq!(s1, s3, "FLAT DFA vs legacy mismatch on `{rule}` / `{hay}`");
+        }
     }
 }

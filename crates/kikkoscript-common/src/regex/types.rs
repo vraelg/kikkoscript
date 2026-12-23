@@ -200,43 +200,218 @@ pub fn flatten_non_overlapping<F>(
 where
     F: FnMut(RuleId) -> Option<u32>,
 {
+    const INLINE_MAPPED: usize = 64;
+    const INLINE_NEST: usize = 16;
+
+    #[derive(Clone, Copy)]
     struct MappedSpan {
         start: usize,
         end: usize,
-        depth: u16,
-        order: usize,
         scope: u32,
+        depth: u16,
     }
 
-    let mut mapped: Vec<MappedSpan> = Vec::with_capacity(spans.len());
-    for (order, sp) in spans.iter().enumerate() {
+    const EMPTY_MAPPED: MappedSpan = MappedSpan {
+        start: 0,
+        end: 0,
+        scope: 0,
+        depth: 0,
+    };
+
+    #[inline]
+    fn emit_rev(
+        out: &mut Vec<(u32, core::ops::Range<usize>)>,
+        scope: u32,
+        start: usize,
+        end: usize,
+    ) {
+        if let Some(last) = out.last_mut() {
+            if last.0 == scope && last.1.start == end {
+                last.1.start = start;
+                return;
+            }
+        }
+        out.push((scope, start..end));
+    }
+
+    // Pass 1: resolve each non-empty span at most once in exact forward order,
+    // collapsing consecutive identical ranges via shadow deduplication.
+    let mut inline_buf = [EMPTY_MAPPED; INLINE_MAPPED];
+    let mut inline_len = 0usize;
+    let mut heap_buf: Vec<MappedSpan> = Vec::new();
+    let mut spilled = false;
+    let mut strictly_disjoint = true;
+
+    for sp in spans {
         if sp.start >= sp.end {
             continue;
         }
-        if let Some(scope) = resolve_scope(sp.rule_id) {
-            mapped.push(MappedSpan {
-                start: sp.start,
-                end: sp.end,
-                depth: sp.depth,
-                order,
-                scope,
-            });
+        let Some(scope) = resolve_scope(sp.rule_id) else {
+            continue;
+        };
+        let prev = if spilled {
+            heap_buf.last_mut()
+        } else if inline_len > 0 {
+            Some(&mut inline_buf[inline_len - 1])
+        } else {
+            None
+        };
+        if let Some(p) = prev {
+            if p.start == sp.start && p.end == sp.end {
+                if sp.depth >= p.depth {
+                    p.scope = scope;
+                    p.depth = sp.depth;
+                }
+                continue;
+            }
+            if sp.start < p.end {
+                strictly_disjoint = false;
+            }
+        }
+        let item = MappedSpan {
+            start: sp.start,
+            end: sp.end,
+            scope,
+            depth: sp.depth,
+        };
+        if spilled {
+            heap_buf.push(item);
+        } else if inline_len < INLINE_MAPPED {
+            inline_buf[inline_len] = item;
+            inline_len += 1;
+        } else {
+            heap_buf = Vec::with_capacity(spans.len().max(INLINE_MAPPED + 1));
+            heap_buf.extend_from_slice(&inline_buf);
+            heap_buf.push(item);
+            spilled = true;
         }
     }
+
+    let mapped: &[MappedSpan] = if spilled {
+        &heap_buf
+    } else {
+        &inline_buf[..inline_len]
+    };
     if mapped.is_empty() {
         return Vec::new();
     }
 
-    // Event sweep: (byte_pos, is_start, mapped_idx). Process exits (false) before enters (true).
+    // Tier 1: strictly disjoint ascending spans -> single forward pass with coalescing.
+    let mut out: Vec<(u32, core::ops::Range<usize>)> = Vec::with_capacity(mapped.len());
+    if strictly_disjoint {
+        for &m in mapped {
+            if let Some(last) = out.last_mut() {
+                if last.0 == m.scope && last.1.end == m.start {
+                    last.1.end = m.end;
+                    continue;
+                }
+            }
+            out.push((m.scope, m.start..m.end));
+        }
+        return out;
+    }
+
+    // Tier 2: O(N) reverse pre-order stack for post-order properly nested spans.
+    let mut nest_inline = [EMPTY_MAPPED; INLINE_NEST];
+    let mut nest_len = 0usize;
+    let mut nest_heap: Vec<MappedSpan> = Vec::new();
+    let mut nest_spilled = false;
+    let mut cursor = usize::MAX;
+    let mut tier2_ok = true;
+
+    for &cur in mapped.iter().rev() {
+        if cur.end > cursor {
+            tier2_ok = false;
+            break;
+        }
+        loop {
+            let top = if nest_spilled {
+                nest_heap.last().copied()
+            } else if nest_len > 0 {
+                Some(nest_inline[nest_len - 1])
+            } else {
+                None
+            };
+            let Some(t) = top else { break };
+            if cur.end > t.start {
+                break;
+            }
+            if t.start < cursor {
+                emit_rev(&mut out, t.scope, t.start, cursor);
+                cursor = t.start;
+            }
+            if nest_spilled {
+                nest_heap.pop();
+            } else {
+                nest_len -= 1;
+            }
+        }
+        let top = if nest_spilled {
+            nest_heap.last().copied()
+        } else if nest_len > 0 {
+            Some(nest_inline[nest_len - 1])
+        } else {
+            None
+        };
+        if let Some(t) = top {
+            let cur_beats_top = cur.depth > t.depth
+                || (cur.depth == t.depth && (cur.end - cur.start) < (t.end - t.start));
+            if cur.start < t.start || !cur_beats_top {
+                tier2_ok = false;
+                break;
+            }
+            if cur.end < cursor {
+                emit_rev(&mut out, t.scope, cur.end, cursor);
+            }
+        }
+        cursor = cur.end;
+        if nest_spilled {
+            nest_heap.push(cur);
+        } else if nest_len < INLINE_NEST {
+            nest_inline[nest_len] = cur;
+            nest_len += 1;
+        } else {
+            nest_heap = Vec::with_capacity(INLINE_NEST * 2);
+            nest_heap.extend_from_slice(&nest_inline);
+            nest_heap.push(cur);
+            nest_spilled = true;
+        }
+    }
+
+    if tier2_ok {
+        loop {
+            let top = if nest_spilled {
+                nest_heap.pop()
+            } else if nest_len > 0 {
+                nest_len -= 1;
+                Some(nest_inline[nest_len])
+            } else {
+                None
+            };
+            let Some(t) = top else { break };
+            if t.start < cursor {
+                emit_rev(&mut out, t.scope, t.start, cursor);
+                cursor = t.start;
+            }
+        }
+        out.reverse();
+        return out;
+    }
+
+    // Tier 3: general event-sweep fallback reusing already-resolved `mapped`.
+    out.clear();
     let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(mapped.len() * 2);
     for (idx, m) in mapped.iter().enumerate() {
         events.push((m.start, true, idx));
         events.push((m.end, false, idx));
     }
-    events.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    events.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     let mut active: Vec<usize> = Vec::new();
-    let mut out: Vec<(u32, core::ops::Range<usize>)> = Vec::with_capacity(mapped.len());
     let mut prev_pos = events[0].0;
     let mut ev_idx = 0usize;
 
@@ -251,7 +426,7 @@ where
                     || (cand.depth == best.depth
                         && ((cand.end - cand.start) < (best.end - best.start)
                             || ((cand.end - cand.start) == (best.end - best.start)
-                                && cand.order > best.order)));
+                                && cand_idx > best_idx)));
                 if better {
                     best_idx = cand_idx;
                     best = cand;

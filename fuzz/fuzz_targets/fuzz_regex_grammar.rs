@@ -582,18 +582,46 @@ fuzz_target!(|data: &[u8]| {
             true,
         );
 
-        // Differential oracle: CompiledGrammar VM vs legacy_oracle + uncompiled VM
-        // + flatten_non_overlapping + partial-window SliceContext + IncrementalHighlighter.
+        // Differential oracle: CompiledGrammar (Phase 2 LTM-DFA) vs CompiledGrammar::without_ltm_dfa
+        // (Phase 1 VM) vs legacy_oracle + uncompiled VM + flatten_non_overlapping
+        // + partial-window SliceContext + IncrementalHighlighter.
         let mut compile_budget = 50_000usize;
         if let Ok(cg) = CompiledGrammar::compile_budgeted(g.clone(), &mut compile_budget) {
+            let cg_no_dfa = cg.without_ltm_dfa();
             let mut b_cmp = 20_000usize;
             let cmp_res = cg
                 .parse_spans("top", text, opts, &mut b_cmp)
+                .map_err(|b| *b);
+            let mut b_cmp_nodfa = 20_000usize;
+            let cmp_nodfa_res = cg_no_dfa
+                .parse_spans("top", text, opts, &mut b_cmp_nodfa)
                 .map_err(|b| *b);
             let mut b_cmp_t = 20_000usize;
             let (cmp_tr_res, cmp_tr_trace) =
                 cg.parse_spans_traced("top", text, opts, &mut b_cmp_t, true);
             let cmp_tr_res = cmp_tr_res.map_err(|b| *b);
+            let mut b_cmp_nodfa_t = 20_000usize;
+            let (cmp_nodfa_tr_res, cmp_nodfa_tr_trace) =
+                cg_no_dfa.parse_spans_traced("top", text, opts, &mut b_cmp_nodfa_t, true);
+            let cmp_nodfa_tr_res = cmp_nodfa_tr_res.map_err(|b| *b);
+            assert_parse_spans_oracle_parity(
+                "CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans",
+                &cmp_res,
+                &cmp_nodfa_res,
+                None,
+                None,
+                true,
+                false,
+            );
+            assert_parse_spans_oracle_parity(
+                "CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans_traced",
+                &cmp_tr_res,
+                &cmp_nodfa_tr_res,
+                Some(&cmp_tr_trace),
+                Some(&cmp_nodfa_tr_trace),
+                true,
+                false,
+            );
             assert_parse_spans_oracle_parity(
                 "CompiledGrammar::parse_spans vs legacy_oracle",
                 &cmp_res,
@@ -664,6 +692,16 @@ fuzz_target!(|data: &[u8]| {
                     opts,
                     &mut b_scan_c,
                 );
+                let mut b_scan_nd = 20_000usize;
+                let scan_nd = cg_no_dfa.scan_highlights(
+                    top_id,
+                    text,
+                    0,
+                    text.len(),
+                    SliceContext::full_document(),
+                    opts,
+                    &mut b_scan_nd,
+                );
                 assert_flat_scan_oracle_parity(
                     "full scan_grammar_highlights_prechecked vs legacy_oracle",
                     &scan_u,
@@ -682,18 +720,58 @@ fuzz_target!(|data: &[u8]| {
                     &scan_u,
                     false,
                 );
+                assert_flat_scan_oracle_parity(
+                    "full CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) scan_highlights",
+                    &scan_c,
+                    &scan_nd,
+                    false,
+                );
+                if let Some(tok_id) = cg.rule_id("tok") {
+                    let mut b_tok_c = 20_000usize;
+                    let tok_c = cg.scan_highlights(
+                        tok_id,
+                        text,
+                        0,
+                        text.len(),
+                        SliceContext::full_document(),
+                        opts,
+                        &mut b_tok_c,
+                    );
+                    let mut b_tok_nd = 20_000usize;
+                    let tok_nd = cg_no_dfa.scan_highlights(
+                        tok_id,
+                        text,
+                        0,
+                        text.len(),
+                        SliceContext::full_document(),
+                        opts,
+                        &mut b_tok_nd,
+                    );
+                    assert_flat_scan_oracle_parity(
+                        "full proto tok CompiledGrammar(DFA) vs CompiledGrammar(no-DFA)",
+                        &tok_c,
+                        &tok_nd,
+                        false,
+                    );
+                }
                 if let Ok(ref sc) = scan_c {
                     let flat = flatten_non_overlapping(&sc.spans, |rid| Some(rid.0));
-                    let mut prev_end = 0usize;
-                    for (_, r) in flat {
+                    let mut prev: Option<(u32, usize)> = None;
+                    for (scope, r) in flat {
                         assert!(r.start < r.end, "flattened span must be non-empty");
-                        assert!(
-                            r.start >= prev_end,
-                            "flattened spans must be non-overlapping and sorted"
-                        );
+                        if let Some((prev_scope, prev_end)) = prev {
+                            assert!(
+                                r.start >= prev_end,
+                                "flattened spans must be non-overlapping and sorted"
+                            );
+                            assert!(
+                                prev_scope != scope || r.start > prev_end,
+                                "adjacent flattened spans with same scope must coalesce"
+                            );
+                        }
                         assert!(r.end <= text.len(), "flattened span out of bounds");
                         assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
-                        prev_end = r.end;
+                        prev = Some((scope, r.end));
                     }
                 }
 
@@ -748,6 +826,16 @@ fuzz_target!(|data: &[u8]| {
                         opts,
                         &mut b_pc,
                     );
+                    let mut b_pnd = 20_000usize;
+                    let pnd = cg_no_dfa.scan_highlights(
+                        top_id,
+                        slice,
+                        0,
+                        slice.len(),
+                        sctx,
+                        opts,
+                        &mut b_pnd,
+                    );
                     assert_flat_scan_oracle_parity(
                         "partial SliceContext uncompiled VM vs legacy_oracle",
                         &pu,
@@ -766,24 +854,53 @@ fuzz_target!(|data: &[u8]| {
                         &pu,
                         false,
                     );
+                    assert_flat_scan_oracle_parity(
+                        "partial SliceContext CompiledGrammar(DFA) vs CompiledGrammar(no-DFA)",
+                        &pc,
+                        &pnd,
+                        false,
+                    );
                 }
 
-                // Exercise IncrementalHighlighter on split lines + edit convergence.
+                // Exercise IncrementalHighlighter on split lines + edit convergence
+                // and cross-check DFA vs no-DFA viewport output.
                 let cg_arc = Arc::new(cg);
+                let cg_nd_arc = Arc::new(cg_no_dfa);
                 let mut hl = IncrementalHighlighter::new(cg_arc, top_id, opts);
+                let mut hl_nd = IncrementalHighlighter::new(cg_nd_arc, top_id, opts);
                 let lines: Vec<&str> = text.split('\n').collect();
                 let mut b_hl = 20_000usize;
-                if let Ok(vp) =
-                    hl.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut b_hl)
-                {
+                let mut b_hl_nd = 20_000usize;
+                let vp_res =
+                    hl.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut b_hl);
+                let vp_nd_res = hl_nd.highlight_viewport(
+                    lines.len(),
+                    0,
+                    lines.len(),
+                    |i| lines[i],
+                    &mut b_hl_nd,
+                );
+                if let Ok(ref vp) = vp_res {
+                    if let Ok(ref vp_nd) = vp_nd_res {
+                        if !vp.truncated && !vp_nd.truncated {
+                            assert_eq!(
+                                vp.lines, vp_nd.lines,
+                                "IncrementalHighlighter DFA vs no-DFA viewport mismatch"
+                            );
+                        }
+                    }
                     for lh in &vp.lines {
                         let line = lines[lh.line_index];
                         let flat = flatten_non_overlapping(&lh.spans, |rid| Some(rid.0));
-                        let mut prev_end = 0usize;
-                        for (_, r) in flat {
-                            assert!(r.start < r.end && r.start >= prev_end && r.end <= line.len());
+                        let mut prev: Option<(u32, usize)> = None;
+                        for (scope, r) in flat {
+                            assert!(r.start < r.end && r.end <= line.len());
+                            if let Some((prev_scope, prev_end)) = prev {
+                                assert!(r.start >= prev_end);
+                                assert!(prev_scope != scope || r.start > prev_end);
+                            }
                             assert!(line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
-                            prev_end = r.end;
+                            prev = Some((scope, r.end));
                         }
                     }
                 }

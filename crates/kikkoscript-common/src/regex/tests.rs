@@ -3829,3 +3829,494 @@ fn wave11b_r3_a_h1_named_cap_undo_end_after_conj_split_trail() {
         assert_eq!(cmp_tr, unc_tr, "{label}: compiled vs uncompiled trace mismatch");
     }
 }
+
+#[test]
+fn flatten_non_overlapping_3tier_matches_reference_sweep_and_call_order() {
+    use alloc::vec::Vec;
+
+    fn ref_flatten<F>(
+        spans: &[HighlightSpan],
+        mut resolve_scope: F,
+    ) -> Vec<(u32, core::ops::Range<usize>)>
+    where
+        F: FnMut(RuleId) -> Option<u32>,
+    {
+        let mut mapped: Vec<(usize, usize, u16, usize, u32)> = Vec::new();
+        for (order, sp) in spans.iter().enumerate() {
+            if sp.start >= sp.end {
+                continue;
+            }
+            if let Some(scope) = resolve_scope(sp.rule_id) {
+                mapped.push((sp.start, sp.end, sp.depth, order, scope));
+            }
+        }
+        if mapped.is_empty() {
+            return Vec::new();
+        }
+        let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(mapped.len() * 2);
+        for (idx, &(s, e, _, _, _)) in mapped.iter().enumerate() {
+            events.push((s, true, idx));
+            events.push((e, false, idx));
+        }
+        events.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut active: Vec<usize> = Vec::new();
+        let mut out: Vec<(u32, core::ops::Range<usize>)> = Vec::new();
+        let mut prev_pos = events[0].0;
+        let mut ev_idx = 0usize;
+        while ev_idx < events.len() {
+            let cur_pos = events[ev_idx].0;
+            if cur_pos > prev_pos && !active.is_empty() {
+                let mut best_idx = active[0];
+                let mut best = mapped[best_idx];
+                for &cand_idx in &active[1..] {
+                    let cand = mapped[cand_idx];
+                    let better = cand.2 > best.2
+                        || (cand.2 == best.2
+                            && ((cand.1 - cand.0) < (best.1 - best.0)
+                                || ((cand.1 - cand.0) == (best.1 - best.0) && cand.3 > best.3)));
+                    if better {
+                        best_idx = cand_idx;
+                        best = cand;
+                    }
+                }
+                let scope = mapped[best_idx].4;
+                if let Some(last) = out.last_mut() {
+                    if last.0 == scope && last.1.end == prev_pos {
+                        last.1.end = cur_pos;
+                    } else {
+                        out.push((scope, prev_pos..cur_pos));
+                    }
+                } else {
+                    out.push((scope, prev_pos..cur_pos));
+                }
+            }
+            while ev_idx < events.len() && events[ev_idx].0 == cur_pos {
+                let (_, is_start, idx) = events[ev_idx];
+                if is_start {
+                    active.push(idx);
+                } else if let Some(pos) = active.iter().position(|&x| x == idx) {
+                    active.swap_remove(pos);
+                }
+                ev_idx += 1;
+            }
+            prev_pos = cur_pos;
+        }
+        out
+    }
+
+    let mk = |rule: u32, depth: u16, start: usize, end: usize| HighlightSpan {
+        rule_id: RuleId(rule),
+        depth,
+        start,
+        end,
+    };
+
+    let check = |label: &str, spans: &[HighlightSpan]| {
+        let mut calls_actual = Vec::new();
+        let actual = flatten_non_overlapping(spans, |rid| {
+            calls_actual.push(rid);
+            if rid.0 == 99 { None } else { Some(rid.0) }
+        });
+        let mut calls_ref = Vec::new();
+        let expected = ref_flatten(spans, |rid| {
+            calls_ref.push(rid);
+            if rid.0 == 99 { None } else { Some(rid.0) }
+        });
+        assert_eq!(calls_actual, calls_ref, "{label}: resolve_scope call order mismatch");
+        assert_eq!(actual, expected, "{label}: flattened output mismatch");
+        let mut prev: Option<(u32, usize)> = None;
+        for (sc, r) in &actual {
+            assert!(r.start < r.end, "{label}: empty range {r:?}");
+            if let Some((ps, pe)) = prev {
+                assert!(r.start >= pe, "{label}: overlapping ranges");
+                assert!(ps != *sc || r.start > pe, "{label}: uncoalesced adjacent same scope");
+            }
+            prev = Some((*sc, r.end));
+        }
+    };
+
+    // 1. Edge cases: empty, zero-length, reversed, None-mapped.
+    check("empty", &[]);
+    check("zero_and_none", &[mk(1, 0, 3, 3), mk(2, 0, 5, 2), mk(99, 0, 0, 4)]);
+
+    // 2. Tier 1: strictly disjoint + exact-same-range shadow dedup + coalescing.
+    check(
+        "tier1_disjoint_shadow_coalesce",
+        &[
+            mk(1, 1, 0, 4),
+            mk(99, 0, 0, 4),
+            mk(2, 0, 0, 4),
+            mk(1, 1, 4, 8),
+            mk(3, 1, 8, 12),
+            mk(4, 1, 8, 12),
+            mk(5, 2, 8, 12),
+            mk(6, 1, 8, 12),
+        ],
+    );
+
+    // 3. Tier 1 spilled (> 64 spans).
+    let mut wide_disjoint = Vec::new();
+    for i in 0..90usize {
+        let sc = if i % 3 == 0 { 1 } else { 2 };
+        wide_disjoint.push(mk(sc, 1, i * 2, i * 2 + 2));
+        wide_disjoint.push(mk(99, 0, i * 2, i * 2 + 2));
+    }
+    check("tier1_spilled_90", &wide_disjoint);
+
+    // 4. Tier 2: post-order nested spans with multiple children, same-scope child, deep nesting (> 16).
+    check(
+        "tier2_nested_post_order",
+        &[
+            mk(2, 2, 2, 4),
+            mk(2, 2, 4, 6),
+            mk(1, 2, 8, 10),
+            mk(3, 3, 12, 14),
+            mk(4, 2, 11, 15),
+            mk(1, 1, 0, 20),
+            mk(99, 0, 0, 20),
+        ],
+    );
+    let mut deep_nest = Vec::new();
+    for d in (0..24u16).rev() {
+        let s = d as usize;
+        let e = 60 - d as usize;
+        deep_nest.push(mk((d % 5) as u32 + 1, d + 1, s, e));
+    }
+    check("tier2_deep_nest_24", &deep_nest);
+
+    // 5. Tier 3 fallbacks: partial overlap, pre-order, out-of-order, precedence inversion, equal-range non-consecutive.
+    check(
+        "tier3_partial_overlap",
+        &[mk(1, 1, 0, 6), mk(2, 1, 3, 9), mk(3, 2, 4, 7)],
+    );
+    check(
+        "tier3_pre_order_parent_before_child",
+        &[mk(1, 0, 0, 10), mk(2, 1, 3, 7)],
+    );
+    check(
+        "tier3_out_of_order_disjoint",
+        &[mk(1, 0, 10, 15), mk(2, 0, 0, 5)],
+    );
+    check(
+        "tier3_precedence_inversion",
+        &[mk(2, 0, 2, 4), mk(1, 5, 0, 6)],
+    );
+    check(
+        "tier3_equal_depth_equal_width_order",
+        &[mk(1, 2, 0, 6), mk(2, 2, 3, 9), mk(3, 2, 0, 6)],
+    );
+    check(
+        "tier3_non_consecutive_same_range_lower_depth_later",
+        &[mk(1, 3, 0, 6), mk(2, 4, 2, 4), mk(3, 1, 0, 6)],
+    );
+    let mut spilled_tier3 = Vec::new();
+    for i in 0..80usize {
+        spilled_tier3.push(mk((i % 7) as u32 + 1, (i % 4) as u16, i * 2, i * 2 + 5));
+    }
+    check("tier3_spilled_80", &spilled_tier3);
+
+    // 6. Deterministic PRNG differential fuzz (500 mixed nested/overlapping cases).
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    for case_idx in 0..500usize {
+        let len = (next_u64() % 90) as usize;
+        let mut spans = Vec::with_capacity(len);
+        if case_idx % 2 == 0 {
+            // Post-order well-nested trees exercising Tier 1 and Tier 2 heavily.
+            let mut pos = 0usize;
+            for _ in 0..(len / 3).max(1) {
+                let w = ((next_u64() % 12) + 2) as usize;
+                let outer_s = pos;
+                let outer_e = pos + w;
+                let inner_cnt = (next_u64() % 3) as usize;
+                let mut cur = outer_s;
+                for _ in 0..inner_cnt {
+                    if cur + 1 >= outer_e {
+                        break;
+                    }
+                    let cw = ((next_u64() % (outer_e - cur) as u64) + 1) as usize;
+                    let ce = (cur + cw).min(outer_e);
+                    let sc = if next_u64() % 7 == 0 { 99 } else { (next_u64() % 5) as u32 + 1 };
+                    spans.push(mk(sc, 2, cur, ce));
+                    cur = ce;
+                }
+                let osc = if next_u64() % 7 == 0 { 99 } else { (next_u64() % 5) as u32 + 1 };
+                spans.push(mk(osc, 1, outer_s, outer_e));
+                pos = outer_e + (next_u64() % 2) as usize;
+            }
+        } else {
+            // Arbitrary overlapping, out-of-order, zero-length, equal-range spans.
+            for _ in 0..len {
+                let a = (next_u64() % 24) as usize;
+                let b = (next_u64() % 24) as usize;
+                let depth = (next_u64() % 5) as u16;
+                let sc = if next_u64() % 6 == 0 { 99 } else { (next_u64() % 6) as u32 + 1 };
+                spans.push(mk(sc, depth, a, b));
+            }
+        }
+        check("prng_case", &spans);
+    }
+}
+
+#[test]
+fn wave11b_phase2b_soak_traced_dispatch_no_first_set_pruning() {
+    use super::legacy_oracle;
+
+    let opts = GrammarOptions {
+        max_steps: 20_000,
+        max_alloc_bytes: 64 * 1024,
+        ..GrammarOptions::default()
+    };
+
+    // 1. Exact reproduction of Phase 2B soak crash `crash_fuzz_regex_grammar_t2.bin`:
+    //    branch `(|) '-' 30` has FirstSet {'-'} yet stops its declarative LTM probe
+    //    ambiguously at decl = 0 on `(|)`, so uncompiled VM and legacy_oracle count it
+    //    in the LTM trace ("over 2 alt(s)").
+    {
+        let flags = RegexFlags {
+            ignore_case: true,
+            ..RegexFlags::default()
+        };
+        let top_pat = "^^ [ 'caf\u{e9}' | 'stra\u{df}e' | '\u{fb03}' | '\u{390}' | (|) '-' 30 | <word>+ ] $$ | .";
+        let text = "CAFE\u{301}\nSTRASSE\nFFI\n\u{3aa}\u{301}\n\u{e9}-e\u{301}\n\u{1100}\u{1161}\u{11a8}";
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile(top_pat, flags).unwrap()),
+        );
+        g.insert(
+            "sub".to_string(),
+            Arc::new(RegexProgram::compile("<alpha>+", flags).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+
+        let (mut bl, mut bu, mut bc, mut bnd) = (20_000usize, 20_000usize, 20_000usize, 20_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", text, opts, &mut bl, true);
+        let (unc_res, unc_tr) = parse_grammar_spans(&g, "top", text, opts, &mut bu, true);
+        let (cmp_res, cmp_tr) = cg.parse_spans_traced("top", text, opts, &mut bc, true);
+        let (nd_res, nd_tr) = cg_nd.parse_spans_traced("top", text, opts, &mut bnd, true);
+        let cmp_res = cmp_res.map_err(|b| *b);
+        let nd_res = nd_res.map_err(|b| *b);
+
+        let (mut blu, mut buu, mut bcu, mut bndu) = (20_000usize, 20_000usize, 20_000usize, 20_000usize);
+        let (leg_un, _) = legacy_oracle::parse_grammar_spans(&g, "top", text, opts, &mut blu, false);
+        let (unc_un, _) = parse_grammar_spans(&g, "top", text, opts, &mut buu, false);
+        let cmp_un = cg.parse_spans("top", text, opts, &mut bcu).map_err(|b| *b);
+        let nd_un = cg_nd.parse_spans("top", text, opts, &mut bndu).map_err(|b| *b);
+
+        assert_eq!(unc_res, leg_res, "soak crash: uncompiled vs legacy result mismatch");
+        assert_eq!(cmp_res, unc_res, "soak crash: compiled vs uncompiled result mismatch");
+        assert_eq!(nd_res, unc_res, "soak crash: compiled(no-DFA) vs uncompiled result mismatch");
+        assert_eq!(unc_un, leg_un, "soak crash: untraced uncompiled vs legacy mismatch");
+        assert_eq!(cmp_un, unc_un, "soak crash: untraced compiled vs uncompiled mismatch");
+        assert_eq!(nd_un, unc_un, "soak crash: untraced compiled(no-DFA) vs uncompiled mismatch");
+        assert_eq!(unc_tr, leg_tr, "soak crash: uncompiled vs legacy trace mismatch");
+        assert_eq!(cmp_tr, unc_tr, "soak crash: compiled vs uncompiled trace mismatch");
+        assert_eq!(nd_tr, unc_tr, "soak crash: compiled(no-DFA) vs uncompiled trace mismatch");
+        assert!(
+            cmp_tr.iter().any(|e| {
+                e.kind == TraceEventKind::Ltm
+                    && e.detail == "branch #0 won (decl=6, lit=6) over 2 alt(s)"
+            }),
+            "soak crash: expected Ltm trace counting both alternatives, got {cmp_tr:?}"
+        );
+
+        let top_id = cg.rule_id("top").unwrap();
+        let mut rule_ids = BTreeMap::new();
+        for i in 0..cg.rule_count() {
+            let rid = RuleId(i as u32);
+            if let Some(name) = cg.rule_name(rid) {
+                rule_ids.insert(name.to_string(), rid);
+            }
+        }
+        let (mut bs_l, mut bs_u, mut bs_c, mut bs_nd) = (20_000usize, 20_000usize, 20_000usize, 20_000usize);
+        let scan_leg = legacy_oracle::scan_grammar_highlights_prechecked(
+            &g, &rule_ids, "top", text, 0, text.len(), SliceContext::full_document(), opts, &mut bs_l,
+        ).unwrap();
+        let scan_unc = scan_grammar_highlights_prechecked(
+            &g, &rule_ids, "top", text, 0, text.len(), SliceContext::full_document(), opts, &mut bs_u,
+        ).unwrap();
+        let scan_cmp = cg.scan_highlights(
+            top_id, text, 0, text.len(), SliceContext::full_document(), opts, &mut bs_c,
+        ).unwrap();
+        let scan_nd = cg_nd.scan_highlights(
+            top_id, text, 0, text.len(), SliceContext::full_document(), opts, &mut bs_nd,
+        ).unwrap();
+        assert_eq!(scan_unc.spans, scan_leg.spans);
+        assert_eq!(scan_cmp.spans, scan_unc.spans);
+        assert_eq!(scan_nd.spans, scan_unc.spans);
+    }
+
+    // 2. Single FirstSet survivor paired with an ambiguous-zero-decl branch (`(|) '-' 30`):
+    //    must still emit the LTM trace event rather than suppressing it.
+    {
+        let d = RegexFlags::default();
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("'foo' | (|) '-' 30", d).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bu, mut bc) = (20_000usize, 20_000usize, 20_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", "foo", opts, &mut bl, true);
+        let (unc_res, unc_tr) = parse_grammar_spans(&g, "top", "foo", opts, &mut bu, true);
+        let (cmp_res, cmp_tr) = cg.parse_spans_traced("top", "foo", opts, &mut bc, true);
+        assert_eq!(unc_res, leg_res);
+        assert_eq!(cmp_res.map_err(|b| *b), unc_res);
+        assert_eq!(unc_tr, leg_tr);
+        assert_eq!(cmp_tr, unc_tr);
+        assert!(
+            cmp_tr.iter().any(|e| {
+                e.kind == TraceEventKind::Ltm
+                    && e.detail == "branch #0 won (decl=3, lit=3) over 1 alt(s)"
+            }),
+            "single-survivor + ambiguous branch must emit Ltm trace, got {cmp_tr:?}"
+        );
+    }
+
+    // 3. Wide (>64 branches) AltLongest (ScanVec path) and ProtoDispatch `<*>` with
+    //    ambiguous-zero-decl candidate must preserve full trace parity on both match and backtrack.
+    {
+        let d = RegexFlags::default();
+        let mut pat = String::from("'foo'");
+        for i in 0..64 {
+            pat.push_str(&format!(" | 'z{}'", i));
+        }
+        pat.push_str(" | (|) '-' 30");
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(&pat, d).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bu, mut bc) = (50_000usize, 50_000usize, 50_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", "foo", opts, &mut bl, true);
+        let (unc_res, unc_tr) = parse_grammar_spans(&g, "top", "foo", opts, &mut bu, true);
+        let (cmp_res, cmp_tr) = cg.parse_spans_traced("top", "foo", opts, &mut bc, true);
+        assert_eq!(unc_res, leg_res);
+        assert_eq!(cmp_res.map_err(|b| *b), unc_res);
+        assert_eq!(unc_tr, leg_tr);
+        assert_eq!(cmp_tr, unc_tr);
+    }
+    {
+        let d = RegexFlags::default();
+        let mut g = BTreeMap::new();
+        g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+        g.insert("tok:sym<a>".to_string(), Arc::new(RegexProgram::compile("'a' 'b'", d).unwrap()));
+        g.insert("tok:sym<b>".to_string(), Arc::new(RegexProgram::compile("(|) '-' 30", d).unwrap()));
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile("<tok> 'x'", d).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bu, mut bc) = (20_000usize, 20_000usize, 20_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", "aby", opts, &mut bl, true);
+        let (unc_res, unc_tr) = parse_grammar_spans(&g, "top", "aby", opts, &mut bu, true);
+        let (cmp_res, cmp_tr) = cg.parse_spans_traced("top", "aby", opts, &mut bc, true);
+        assert_eq!(unc_res, leg_res);
+        assert_eq!(cmp_res.map_err(|b| *b), unc_res);
+        assert_eq!(unc_tr, leg_tr);
+        assert_eq!(cmp_tr, unc_tr);
+    }
+}
+
+#[test]
+fn wave11b_diag_untraced_barrier_at_zero_first_set_expected_parity() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions::default();
+
+    let assert_four_way_err_parity = |label: &str, g: &BTreeMap<String, Arc<RegexProgram>>, input: &str| {
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        let (mut bl, mut bu, mut bc, mut bnd) = (50_000usize, 50_000usize, 50_000usize, 50_000usize);
+        let (leg_res, _) = legacy_oracle::parse_grammar_spans(g, "top", input, opts, &mut bl, false);
+        let (unc_res, _) = parse_grammar_spans(g, "top", input, opts, &mut bu, false);
+        let cmp_res = cg.parse_spans("top", input, opts, &mut bc).map_err(|b| *b);
+        let nd_res = cg_nd.parse_spans("top", input, opts, &mut bnd).map_err(|b| *b);
+
+        let leg_err = leg_res.expect_err("expected legacy_oracle parse error");
+        let unc_err = unc_res.expect_err("expected uncompiled VM parse error");
+        let cmp_err = cmp_res.expect_err("expected compiled parse_spans error");
+        let nd_err = nd_res.expect_err("expected without_ltm_dfa parse_spans error");
+
+        assert_eq!(unc_err, leg_err, "{label}: uncompiled vs legacy_oracle ParseError mismatch");
+        assert_eq!(cmp_err, leg_err, "{label}: compiled vs legacy_oracle ParseError mismatch");
+        assert_eq!(nd_err, leg_err, "{label}: without_ltm_dfa vs legacy_oracle ParseError mismatch");
+        assert_eq!(cmp_err.expected, leg_err.expected, "{label}: compiled expected list mismatch");
+        assert_eq!(nd_err.expected, leg_err.expected, "{label}: without_ltm_dfa expected list mismatch");
+        assert!(
+            cmp_err.expected.iter().any(|e| e == "'ab'")
+                && cmp_err.expected.iter().any(|e| e == "'-'"),
+            "{label}: expected both `'ab'` and `'-'` in ParseError::expected, got {:?}",
+            cmp_err.expected
+        );
+    };
+
+    // 1. Primary regression: `(|) 'ab' | (|) '-'` on `"ay"` under untraced DIAG.
+    {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("(|) 'ab' | (|) '-'", d).unwrap()),
+        );
+        g.insert(
+            "ambig_branch".to_string(),
+            Arc::new(RegexProgram::compile("(|) '-'", d).unwrap()),
+        );
+        g.insert(
+            "single_nullable_alt".to_string(),
+            Arc::new(RegexProgram::compile("('a' | '') '-'", d).unwrap()),
+        );
+        g.insert(
+            "non_nullable_quant".to_string(),
+            Arc::new(RegexProgram::compile("('a'*) '-'", d).unwrap()),
+        );
+        assert_four_way_err_parity("alt_longest_two_nullable", &g, "ay");
+
+        let cg = CompiledGrammar::compile(g).unwrap();
+        assert!(
+            cg.first_set(cg.rule_id("ambig_branch").unwrap()).unwrap().nullable,
+            "`(|) '-'` must be nullable due to zero-offset ambiguity barrier"
+        );
+        assert!(
+            !cg.first_set(cg.rule_id("single_nullable_alt").unwrap()).unwrap().nullable,
+            "`('a' | '') '-'` must remain non-nullable when only one alt branch is nullable"
+        );
+        assert!(
+            !cg.first_set(cg.rule_id("non_nullable_quant").unwrap()).unwrap().nullable,
+            "`('a'*) '-'` must remain non-nullable when quantifier body is non-nullable"
+        );
+    }
+
+    // 2. Companion zero-width barrier constructs and wrapper propagation (`NamedCapture`,
+    //    `WithFlags`, `AltOrdered`, `ConjOrdered`, nullable-body `Quant`, `ProtoDispatch`).
+    let single_rule_cases = [
+        ("wrapped_named_and_flags", "$<c>=([:i (|)]) 'ab' | $<c>=([:i (|)]) '-'"),
+        ("alt_ordered_nullable", "('z' || '') 'ab' | ('z' || '') '-'"),
+        ("conj_ordered_all_nullable", "('' && '') 'ab' | ('' && '') '-'"),
+        ("quant_min0_nullable_body", "(''?) 'ab' | (''?) '-'"),
+        ("quant_trailing_sep_nullable", "(''+ %% '') 'ab' | (''+ %% '') '-'"),
+    ];
+    for (label, pat) in single_rule_cases {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(pat, d).unwrap()));
+        assert_four_way_err_parity(label, &g, "ay");
+    }
+
+    // 3. `ProtoDispatch` with two nullable `:sym<...>` candidates stops LTM ambiguously at 0.
+    {
+        let mut g = BTreeMap::new();
+        g.insert("p".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+        g.insert("p:sym<a>".to_string(), Arc::new(RegexProgram::compile("''", d).unwrap()));
+        g.insert("p:sym<b>".to_string(), Arc::new(RegexProgram::compile("''", d).unwrap()));
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("<p> 'ab' | <p> '-'", d).unwrap()),
+        );
+        assert_four_way_err_parity("proto_dispatch_two_nullable", &g, "ay");
+    }
+}

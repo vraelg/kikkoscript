@@ -159,6 +159,7 @@ pub struct IncrementalHighlighter {
     grammar: Arc<CompiledGrammar>,
     ground_rule: RuleId,
     transitions: Vec<Option<TransitionTarget>>,
+    has_transitions: bool,
     options: GrammarOptions,
     checkpoints: Vec<Option<LineCheckpoint>>,
     vm_scratch: VmScratch,
@@ -176,6 +177,7 @@ impl IncrementalHighlighter {
             grammar,
             ground_rule,
             transitions: vec![None; rule_count],
+            has_transitions: false,
             options,
             checkpoints: Vec::new(),
             vm_scratch: VmScratch::default(),
@@ -193,6 +195,7 @@ impl IncrementalHighlighter {
         let idx = trigger_rule.0 as usize;
         if idx < self.transitions.len() {
             self.transitions[idx] = Some(target);
+            self.has_transitions = true;
         }
     }
 
@@ -598,30 +601,30 @@ impl IncrementalHighlighter {
 
         let initial_outer = *step_budget;
         let effective_budget = initial_outer.min(self.options.max_steps);
-        let mut state = entry_state.clone();
+        let mut active_rule = entry_state.rule;
+        let mut mutated_state: Option<LexerState> = None;
         let mut pos = 0usize;
         let limit = line.len();
-        let mut spans: Vec<HighlightSpan> = Vec::new();
         let mut skipped: Vec<(usize, usize)> = Vec::new();
         let mut truncated_by: Option<RegexRuntimeError> = None;
         let mut fatal_err: Option<RegexRuntimeError> = None;
 
-        if self.grammar.get_rule(state.rule).is_none() {
+        if self.grammar.get_rule(active_rule).is_none() {
             return Err(RegexRuntimeError::MissingRule(alloc::format!(
                 "RuleId({})",
-                state.rule.0
+                active_rule.0
             )));
         }
-        let mut cached_params: Option<Arc<[String]>> = if state.params.is_empty() {
+        let mut cached_params: Option<Arc<[String]>> = if entry_state.params.is_empty() {
             None
         } else {
-            Some(Arc::from(state.params.clone().into_boxed_slice()))
+            Some(Arc::from(entry_state.params.clone().into_boxed_slice()))
         };
 
         let scratch = core::mem::take(&mut self.vm_scratch);
         let mut vm = self.grammar.bytecode.line_highlighter_vm(
             line,
-            state.rule,
+            active_rule,
             slice_ctx,
             self.options,
             effective_budget,
@@ -630,61 +633,59 @@ impl IncrementalHighlighter {
 
         while pos < limit {
             let mark_len = vm.mark_span_len();
-            match vm.match_active_rule_at(state.rule, cached_params.as_ref(), pos) {
+            match vm.match_active_rule_at(active_rule, cached_params.as_ref(), pos) {
                 Ok(Some((end, m_start, m_end))) => {
                     // Inspect newly emitted subrule spans (plus the active rule itself)
-                    // for a registered mode transition.
+                    // for a registered mode transition when transitions exist.
                     let mut transition_hit: Option<(usize, usize, &TransitionTarget)> = None;
-                    for sp in vm.spans_since(mark_len) {
-                        if let Some(target) =
-                            self.transitions.get(sp.rule_id.0 as usize).and_then(Option::as_ref)
-                        {
-                            transition_hit = Some((sp.start, sp.end, target));
+                    if self.has_transitions {
+                        for sp in vm.spans_since(mark_len) {
+                            if let Some(target) = self
+                                .transitions
+                                .get(sp.rule_id.0 as usize)
+                                .and_then(Option::as_ref)
+                            {
+                                transition_hit = Some((sp.start, sp.end, target));
+                            }
                         }
-                    }
-                    if transition_hit.is_none() {
-                        if let Some(target) = self
-                            .transitions
-                            .get(state.rule.0 as usize)
-                            .and_then(Option::as_ref)
-                        {
-                            transition_hit = Some((m_start, m_end, target));
+                        if transition_hit.is_none() {
+                            if let Some(target) = self
+                                .transitions
+                                .get(active_rule.0 as usize)
+                                .and_then(Option::as_ref)
+                            {
+                                transition_hit = Some((m_start, m_end, target));
+                            }
                         }
                     }
 
                     if emit_spans {
-                        spans.extend_from_slice(vm.spans_since(mark_len));
                         if m_end > m_start {
-                            if let Err(err) =
-                                vm.charge_alloc(core::mem::size_of::<HighlightSpan>())
-                            {
+                            if let Err(err) = vm.push_outer_span(active_rule, m_start, m_end) {
                                 vm.truncate_spans(mark_len);
                                 truncated_by = Some(err);
                                 break;
                             }
-                            spans.push(HighlightSpan {
-                                rule_id: state.rule,
-                                depth: 0,
-                                start: m_start,
-                                end: m_end,
-                            });
                         }
+                    } else {
+                        vm.truncate_spans(mark_len);
                     }
-                    vm.truncate_spans(mark_len);
 
                     if let Some((ts, te, target)) = transition_hit {
-                        Self::apply_transition(self.ground_rule, &mut state, target, &line[ts..te]);
-                        if self.grammar.get_rule(state.rule).is_none() {
+                        let st = mutated_state.get_or_insert_with(|| entry_state.clone());
+                        Self::apply_transition(self.ground_rule, st, target, &line[ts..te]);
+                        active_rule = st.rule;
+                        if self.grammar.get_rule(active_rule).is_none() {
                             fatal_err = Some(RegexRuntimeError::MissingRule(alloc::format!(
                                 "RuleId({})",
-                                state.rule.0
+                                active_rule.0
                             )));
                             break;
                         }
-                        cached_params = if state.params.is_empty() {
+                        cached_params = if st.params.is_empty() {
                             None
                         } else {
-                            Some(Arc::from(state.params.clone().into_boxed_slice()))
+                            Some(Arc::from(st.params.clone().into_boxed_slice()))
                         };
                     }
                     pos = end;
@@ -722,6 +723,11 @@ impl IncrementalHighlighter {
             }
         }
 
+        let spans = if emit_spans {
+            vm.clone_spans()
+        } else {
+            Vec::new()
+        };
         let remaining_budget = vm.remaining_budget();
         self.vm_scratch = vm.into_scratch();
         let consumed = effective_budget.saturating_sub(remaining_budget);
@@ -731,10 +737,11 @@ impl IncrementalHighlighter {
             return Err(err);
         }
 
+        let exit_state = mutated_state.unwrap_or_else(|| entry_state.clone());
         Ok(LineHighlight {
             line_index,
             entry_state,
-            exit_state: state,
+            exit_state,
             spans,
             skipped,
             truncated_by,

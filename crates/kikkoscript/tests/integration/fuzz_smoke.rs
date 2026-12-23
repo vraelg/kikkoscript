@@ -428,10 +428,12 @@ proptest! {
                 prop_assert_eq!(tn, un);
             }
 
-            // Differential mirror: VM vs legacy_oracle + CompiledGrammar + flatten_non_overlapping
+            // Differential mirror: CompiledGrammar (Phase 2 LTM-DFA) vs CompiledGrammar::without_ltm_dfa
+            // (Phase 1 VM) vs legacy_oracle + uncompiled VM + flatten_non_overlapping
             // + IncrementalHighlighter invariants.
             let mut b_compile = 20_000usize;
             if let Ok(cg) = CompiledGrammar::compile_budgeted(g.clone(), &mut b_compile) {
+                let cg_no_dfa = cg.without_ltm_dfa();
                 let opts = GrammarOptions {
                     max_steps: 10_000,
                     max_alloc_bytes: 32 * 1024,
@@ -443,9 +445,32 @@ proptest! {
                 let (unc, unc_tr) = parse_grammar_spans(&g, "top", &text, opts, &mut bu, true);
                 let mut bc = 10_000usize;
                 let cmp = cg.parse_spans("top", &text, opts, &mut bc).map_err(|b| *b);
+                let mut bcn = 10_000usize;
+                let cmp_nd = cg_no_dfa.parse_spans("top", &text, opts, &mut bcn).map_err(|b| *b);
                 let mut bct = 10_000usize;
                 let (cmp_t, cmp_tr) = cg.parse_spans_traced("top", &text, opts, &mut bct, true);
                 let cmp_t = cmp_t.map_err(|b| *b);
+                let mut bcnt = 10_000usize;
+                let (cmp_nd_t, cmp_nd_tr) = cg_no_dfa.parse_spans_traced("top", &text, opts, &mut bcnt, true);
+                let cmp_nd_t = cmp_nd_t.map_err(|b| *b);
+                assert_parse_spans_oracle_parity(
+                    "proptest CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans",
+                    &cmp,
+                    &cmp_nd,
+                    None,
+                    None,
+                    true,
+                    false,
+                );
+                assert_parse_spans_oracle_parity(
+                    "proptest CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans_traced",
+                    &cmp_t,
+                    &cmp_nd_t,
+                    Some(&cmp_tr),
+                    Some(&cmp_nd_tr),
+                    true,
+                    false,
+                );
                 assert_parse_spans_oracle_parity(
                     "proptest parse_grammar_spans(traced) vs legacy_oracle",
                     &unc,
@@ -525,18 +550,32 @@ proptest! {
                         opts,
                         &mut bsc,
                     );
+                    let mut bsnd = 10_000usize;
+                    let snd = cg_no_dfa.scan_highlights(
+                        top_id,
+                        &text,
+                        0,
+                        text.len(),
+                        SliceContext::full_document(),
+                        opts,
+                        &mut bsnd,
+                    );
                     assert_flat_scan_oracle_parity("proptest full uncompiled vs legacy", &su, &sl, true);
                     assert_flat_scan_oracle_parity("proptest full compiled vs legacy", &sc, &sl, true);
                     assert_flat_scan_oracle_parity("proptest full compiled vs uncompiled", &sc, &su, false);
+                    assert_flat_scan_oracle_parity("proptest full compiled(DFA) vs compiled(no-DFA)", &sc, &snd, false);
                     if let Ok(ref sc) = sc {
                         let flat = flatten_non_overlapping(&sc.spans, |rid| Some(rid.0));
-                        let mut prev_end = 0usize;
-                        for (_, r) in flat {
+                        let mut prev: Option<(u32, usize)> = None;
+                        for (scope, r) in flat {
                             prop_assert!(r.start < r.end);
-                            prop_assert!(r.start >= prev_end);
+                            if let Some((prev_scope, prev_end)) = prev {
+                                prop_assert!(r.start >= prev_end);
+                                prop_assert!(prev_scope != scope || r.start > prev_end);
+                            }
                             prop_assert!(r.end <= text.len());
                             prop_assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
-                            prev_end = r.end;
+                            prev = Some((scope, r.end));
                         }
                     }
 
@@ -591,23 +630,47 @@ proptest! {
                             opts,
                             &mut b_pc,
                         );
+                        let mut b_pnd = 10_000usize;
+                        let pnd = cg_no_dfa.scan_highlights(
+                            top_id,
+                            slice,
+                            0,
+                            slice.len(),
+                            sctx,
+                            opts,
+                            &mut b_pnd,
+                        );
                         assert_flat_scan_oracle_parity("proptest partial uncompiled vs legacy", &pu, &pl, true);
                         assert_flat_scan_oracle_parity("proptest partial compiled vs legacy", &pc, &pl, true);
                         assert_flat_scan_oracle_parity("proptest partial compiled vs uncompiled", &pc, &pu, false);
+                        assert_flat_scan_oracle_parity("proptest partial compiled(DFA) vs compiled(no-DFA)", &pc, &pnd, false);
                     }
 
                     let mut hl = IncrementalHighlighter::new(Arc::new(cg), top_id, opts);
+                    let mut hl_nd = IncrementalHighlighter::new(Arc::new(cg_no_dfa), top_id, opts);
                     let lines: Vec<&str> = text.split('\n').collect();
                     let mut bhl = 10_000usize;
-                    if let Ok(vp) = hl.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bhl) {
+                    let mut bhl_nd = 10_000usize;
+                    let vp_res = hl.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bhl);
+                    let vp_nd_res = hl_nd.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bhl_nd);
+                    if let Ok(ref vp) = vp_res {
+                        if let Ok(ref vp_nd) = vp_nd_res {
+                            if !vp.truncated && !vp_nd.truncated {
+                                prop_assert_eq!(&vp.lines, &vp_nd.lines);
+                            }
+                        }
                         for lh in &vp.lines {
                             let line = lines[lh.line_index];
                             let flat = flatten_non_overlapping(&lh.spans, |rid| Some(rid.0));
-                            let mut prev_end = 0usize;
-                            for (_, r) in flat {
-                                prop_assert!(r.start < r.end && r.start >= prev_end && r.end <= line.len());
+                            let mut prev: Option<(u32, usize)> = None;
+                            for (scope, r) in flat {
+                                prop_assert!(r.start < r.end && r.end <= line.len());
+                                if let Some((prev_scope, prev_end)) = prev {
+                                    prop_assert!(r.start >= prev_end);
+                                    prop_assert!(prev_scope != scope || r.start > prev_end);
+                                }
                                 prop_assert!(line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
-                                prev_end = r.end;
+                                prev = Some((scope, r.end));
                             }
                         }
                     }

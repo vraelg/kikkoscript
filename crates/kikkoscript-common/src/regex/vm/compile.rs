@@ -7,17 +7,19 @@ use super::{
         GoalDescSpec, GoalMeta, GoalSeqItem, LookbehindMeta, Op, Pc, QuantSpec, RepeatAtom,
         RuleMeta, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT, CALL_FLAG_ZERO_WIDTH,
     },
+    ltm_dfa::{compile_alt_dfa, compile_proto_dfa, LtmDfa, MAX_DFA_BYTES},
 };
 use crate::regex::{
     ast::{
         builtin_class_name, describe_expected_atom, max_backref_index, sanitize_display_snippet,
-        BuiltinClass, CharAtom, QuantMode, RegexProgram, RuleArg, RxNode,
+        BuiltinClass, CharAtom, QuantMode, RegexFlags, RegexProgram, RuleArg, RxNode,
     },
     compiled::{CompiledRule, FirstSet},
     types::{RegexRuntimeError, RuleId},
 };
 
 type FastQuantSubKey = (u8, u32, usize, Option<usize>, u8, bool, bool);
+type AltDfaSite<'a> = (u32, RuleId, RegexFlags, &'a [RxNode]);
 
 struct Compiler<'a> {
     module: BytecodeModule,
@@ -25,6 +27,7 @@ struct Compiler<'a> {
     lit_dedup: BTreeMap<String, u32>,
     fast_quant_sub_dedup: BTreeMap<FastQuantSubKey, Pc>,
     alt_first_sets: Option<&'a BTreeMap<(RuleId, usize), Vec<FirstSet>>>,
+    alt_dfa_sites: Vec<AltDfaSite<'a>>,
     step_budget: &'a mut usize,
     tick_stride: usize,
     ticks: usize,
@@ -61,9 +64,11 @@ impl<'a> Compiler<'a> {
                 char_sets: Vec::new(), composite_classes: Vec::new(), rule_args: Vec::new(),
                 alt_tables: Vec::new(), conj_tables: Vec::new(), quants: Vec::new(),
                 goal_meta: Vec::new(), lookbehinds: Vec::new(), rules: Vec::new(),
-                name_to_id, proto_pool: Vec::new(), ws_rule, use_first_sets, return_pc: 0,
+                name_to_id, proto_pool: Vec::new(), ltm_dfas: Vec::new(), dfa_enabled: use_first_sets,
+                ws_rule, use_first_sets, return_pc: 0,
             },
             str_dedup: BTreeMap::new(), lit_dedup: BTreeMap::new(), fast_quant_sub_dedup: BTreeMap::new(), alt_first_sets,
+            alt_dfa_sites: Vec::new(),
             step_budget, tick_stride: tick_stride.max(1), ticks: 0, alloc_budget, alloc_used: map_bytes,
         })
     }
@@ -124,21 +129,21 @@ impl<'a> Compiler<'a> {
         Some((tag, val, *min, *max, *mode as u8, *trailing_sep, body_is_fixed_lit))
     }
 
-    fn compile_sub_ret(&mut self, owner_rid: RuleId, node: &RxNode) -> Result<(Pc, bool), RegexRuntimeError> {
+    fn compile_sub_ret(&mut self, owner_rid: RuleId, node: &'a RxNode, cur_flags: RegexFlags) -> Result<(Pc, bool), RegexRuntimeError> {
         if let Some(key) = self.stateless_fast_quant_key(node) {
             if let Some(&pc) = self.fast_quant_sub_dedup.get(&key) {
                 self.tick()?;
                 return Ok((pc, false));
             }
             let start = self.cur_pc()?;
-            let has_cut = self.compile_node(owner_rid, node, false, true)?;
+            let has_cut = self.compile_node(owner_rid, node, cur_flags, false, true)?;
             self.emit(Op::Return)?;
             self.charge_alloc(core::mem::size_of::<(FastQuantSubKey, Pc)>().saturating_add(24))?;
             self.fast_quant_sub_dedup.insert(key, start);
             return Ok((start, has_cut));
         }
         let start = self.cur_pc()?;
-        let has_cut = self.compile_node(owner_rid, node, false, true)?;
+        let has_cut = self.compile_node(owner_rid, node, cur_flags, false, true)?;
         self.emit(Op::Return)?;
         Ok((start, has_cut))
     }
@@ -226,7 +231,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_alt(&mut self, owner_rid: RuleId, branches: &[RxNode], longest: bool) -> Result<bool, RegexRuntimeError> {
+    fn compile_alt(&mut self, owner_rid: RuleId, branches: &'a [RxNode], cur_flags: RegexFlags, longest: bool) -> Result<bool, RegexRuntimeError> {
         let table_id = to_u32(self.module.alt_tables.len())?;
         let first_sets_slice: &[FirstSet] = if longest && self.module.use_first_sets {
             self.alt_first_sets
@@ -247,13 +252,17 @@ impl<'a> Compiler<'a> {
         let dispatch = has_dispatch.then(|| Box::new(Dispatch64::from_first_sets(first_sets_slice)));
         let first_sets = first_sets_slice.to_vec();
         self.module.alt_tables.push(AltTable { branches: Vec::new(), first_sets, dispatch, has_cut: false, dfa_id: None });
+        if longest && self.module.use_first_sets && branches.len() >= 2 {
+            self.charge_alloc(core::mem::size_of::<AltDfaSite<'a>>())?;
+            self.alt_dfa_sites.push((table_id, owner_rid, cur_flags, branches));
+        }
         let make_op = |join: Pc| if longest { Op::AltLongest { table_id, join } } else { Op::AltOrdered { table_id, join } };
         let alt_pc = self.emit(make_op(0))?;
         let (mut branch_pcs, mut end_pcs) = (Vec::with_capacity(branches.len()), Vec::with_capacity(branches.len()));
         let mut has_cut = false;
         for b in branches {
             branch_pcs.push(self.cur_pc()?);
-            has_cut |= self.compile_node(owner_rid, b, false, true)?;
+            has_cut |= self.compile_node(owner_rid, b, cur_flags, false, true)?;
             end_pcs.push(self.emit(Op::AltBranchEnd { join: 0 })?);
         }
         let join_pc = self.cur_pc()?;
@@ -265,7 +274,7 @@ impl<'a> Compiler<'a> {
         Ok(has_cut)
     }
 
-    fn compile_conj(&mut self, owner_rid: RuleId, branches: &[RxNode], pure_span_preds: &[bool], fallback_driver_idx: usize, longest: bool) -> Result<bool, RegexRuntimeError> {
+    fn compile_conj(&mut self, owner_rid: RuleId, branches: &'a [RxNode], cur_flags: RegexFlags, pure_span_preds: &[bool], fallback_driver_idx: usize, longest: bool) -> Result<bool, RegexRuntimeError> {
         let (conj_id, fb) = (to_u32(self.module.conj_tables.len())?, to_u32(fallback_driver_idx)?);
         self.charge_alloc(
             core::mem::size_of::<ConjTable>()
@@ -279,7 +288,7 @@ impl<'a> Compiler<'a> {
         let mut branch_pcs = Vec::with_capacity(branches.len());
         let mut has_cut = false;
         for b in branches {
-            let (b_pc, b_cut) = self.compile_sub_ret(owner_rid, b)?;
+            let (b_pc, b_cut) = self.compile_sub_ret(owner_rid, b, cur_flags)?;
             branch_pcs.push(b_pc);
             has_cut |= b_cut;
         }
@@ -290,7 +299,7 @@ impl<'a> Compiler<'a> {
         Ok(has_cut)
     }
 
-    fn compile_node(&mut self, owner_rid: RuleId, node: &RxNode, in_seq: bool, is_seq_tail: bool) -> Result<bool, RegexRuntimeError> {
+    fn compile_node(&mut self, owner_rid: RuleId, node: &'a RxNode, cur_flags: RegexFlags, in_seq: bool, is_seq_tail: bool) -> Result<bool, RegexRuntimeError> {
         self.tick()?;
         let mut has_cut = false;
         match node {
@@ -326,20 +335,20 @@ impl<'a> Compiler<'a> {
             RxNode::CaptureEnd => { self.emit(Op::CaptureEnd)?; }
             RxNode::WithFlags { flags, body } => {
                 let open_pc = self.emit(Op::PushFlags { flags: *flags, end_pc: 0 })?;
-                has_cut = self.compile_node(owner_rid, body, false, true)?;
+                has_cut = self.compile_node(owner_rid, body, *flags, false, true)?;
                 let end_pc = self.emit(Op::PopFlags)?;
                 self.module.ops[open_pc as usize] = Op::PushFlags { flags: *flags, end_pc };
             }
             RxNode::PosCapture(slot, inner) => {
                 let open_pc = self.emit(Op::PosCapBegin { slot: *slot, end_pc: 0 })?;
-                has_cut = self.compile_node(owner_rid, inner, false, true)?;
+                has_cut = self.compile_node(owner_rid, inner, cur_flags, false, true)?;
                 let end_pc = self.emit(Op::PosCapEnd(*slot))?;
                 self.module.ops[open_pc as usize] = Op::PosCapBegin { slot: *slot, end_pc };
             }
             RxNode::NamedCapture(name, inner) => {
                 let name_id = self.intern_str(name)?;
                 let open_pc = self.emit(Op::NamedCapBegin { name_id, end_pc: 0 })?;
-                has_cut = self.compile_node(owner_rid, inner, false, true)?;
+                has_cut = self.compile_node(owner_rid, inner, cur_flags, false, true)?;
                 let end_pc = self.emit(Op::NamedCapEnd(name_id))?;
                 self.module.ops[open_pc as usize] = Op::NamedCapBegin { name_id, end_pc };
             }
@@ -352,25 +361,25 @@ impl<'a> Compiler<'a> {
                 let wrap = in_seq && !is_seq_tail;
                 let open_pc = if wrap { Some(self.emit(Op::LtmGroupBegin { end_pc: 0 })?) } else { None };
                 let last = items.len().saturating_sub(1);
-                for (i, item) in items.iter().enumerate() { has_cut |= self.compile_node(owner_rid, item, true, i == last)?; }
+                for (i, item) in items.iter().enumerate() { has_cut |= self.compile_node(owner_rid, item, cur_flags, true, i == last)?; }
                 if let Some(opc) = open_pc {
                     let end_pc = self.emit(Op::LtmGroupEnd)?;
                     self.module.ops[opc as usize] = Op::LtmGroupBegin { end_pc };
                 }
             }
-            RxNode::AltOrdered(bs) => has_cut = self.compile_alt(owner_rid, bs, false)?,
-            RxNode::AltLongest(bs) => has_cut = self.compile_alt(owner_rid, bs, true)?,
-            RxNode::ConjOrdered { branches, pure_span_preds } => has_cut = self.compile_conj(owner_rid, branches, pure_span_preds, 0, false)?,
-            RxNode::ConjLongest { branches, pure_span_preds, fallback_driver_idx } => has_cut = self.compile_conj(owner_rid, branches, pure_span_preds, *fallback_driver_idx, true)?,
+            RxNode::AltOrdered(bs) => has_cut = self.compile_alt(owner_rid, bs, cur_flags, false)?,
+            RxNode::AltLongest(bs) => has_cut = self.compile_alt(owner_rid, bs, cur_flags, true)?,
+            RxNode::ConjOrdered { branches, pure_span_preds } => has_cut = self.compile_conj(owner_rid, branches, cur_flags, pure_span_preds, 0, false)?,
+            RxNode::ConjLongest { branches, pure_span_preds, fallback_driver_idx } => has_cut = self.compile_conj(owner_rid, branches, cur_flags, pure_span_preds, *fallback_driver_idx, true)?,
             RxNode::Goal { open, goal, inner, sigspace, .. } => {
                 let goal_id = to_u32(self.module.goal_meta.len())?;
                 self.charge_alloc(core::mem::size_of::<GoalMeta>())?;
                 let (open_desc, goal_desc) = (self.lower_goal_desc(open, true)?, self.lower_goal_desc(goal, false)?);
                 self.module.goal_meta.push(GoalMeta { open_pc: 0, inner_pc: 0, goal_pc: 0, join_pc: 0, sigspace: *sigspace, open_desc, goal_desc });
                 self.emit(Op::Goal(goal_id))?;
-                let (open_pc, open_cut) = self.compile_sub_ret(owner_rid, open)?;
-                let (inner_pc, inner_cut) = self.compile_sub_ret(owner_rid, inner)?;
-                let (goal_pc, goal_cut) = self.compile_sub_ret(owner_rid, goal)?;
+                let (open_pc, open_cut) = self.compile_sub_ret(owner_rid, open, cur_flags)?;
+                let (inner_pc, inner_cut) = self.compile_sub_ret(owner_rid, inner, cur_flags)?;
+                let (goal_pc, goal_cut) = self.compile_sub_ret(owner_rid, goal, cur_flags)?;
                 has_cut = open_cut || inner_cut || goal_cut;
                 let join_pc = self.cur_pc()?;
                 let meta = &mut self.module.goal_meta[goal_id as usize];
@@ -399,9 +408,9 @@ impl<'a> Compiler<'a> {
                     else if !*body_backtracks && !*sep_backtracks { Op::QuantSimple(qid) }
                     else { Op::QuantCompound(qid) };
                 self.emit(q_op)?;
-                let (body_pc, body_cut) = self.compile_sub_ret(owner_rid, body)?;
+                let (body_pc, body_cut) = self.compile_sub_ret(owner_rid, body, cur_flags)?;
                 let (sep_pc, sep_cut) = match sep.as_deref() {
-                    Some(s) => { let (pc, cut) = self.compile_sub_ret(owner_rid, s)?; (Some(pc), cut) }
+                    Some(s) => { let (pc, cut) = self.compile_sub_ret(owner_rid, s, cur_flags)?; (Some(pc), cut) }
                     None => (None, false),
                 };
                 has_cut = body_cut || sep_cut;
@@ -411,7 +420,7 @@ impl<'a> Compiler<'a> {
             }
             RxNode::Lookahead { positive, body } => {
                 let la_pc = self.emit(Op::Lookahead { positive: *positive, body_pc: 0, join_pc: 0 })?;
-                let (body_pc, _) = self.compile_sub_ret(owner_rid, body)?;
+                let (body_pc, _) = self.compile_sub_ret(owner_rid, body, cur_flags)?;
                 let join_pc = self.cur_pc()?;
                 self.module.ops[la_pc as usize] = Op::Lookahead { positive: *positive, body_pc, join_pc };
             }
@@ -422,7 +431,7 @@ impl<'a> Compiler<'a> {
                 let max_br = max_backref_index(body).map(|m| m.min(u16::MAX as usize) as u16);
                 self.module.lookbehinds.push(LookbehindMeta { positive: *positive, body_pc: 0, join_pc: 0, lit_fast_id, max_br });
                 self.emit(Op::Lookbehind(lb_id))?;
-                let (body_pc, _) = self.compile_sub_ret(owner_rid, body)?;
+                let (body_pc, _) = self.compile_sub_ret(owner_rid, body, cur_flags)?;
                 let join_pc = self.cur_pc()?;
                 let meta = &mut self.module.lookbehinds[lb_id as usize];
                 (meta.body_pc, meta.join_pc) = (body_pc, join_pc);
@@ -447,10 +456,11 @@ impl<'a> Compiler<'a> {
                     let op = match (args.is_empty(), BuiltinClass::from_name(name.as_str())) {
                         (true, Some(class)) => Op::CallBuiltinSubrule { class, name_id, flags },
                         _ => {
-                            // Disable FirstSet pruning whenever any rule references an
-                            // undefined subrule so CompiledGrammar preserves exact
+                            // Disable FirstSet pruning and LTM-DFAs whenever any rule references
+                            // an undefined subrule so CompiledGrammar preserves exact
                             // MissingRule parity with uncompiled execution.
                             self.module.use_first_sets = false;
+                            self.module.dfa_enabled = false;
                             Op::CallMissingRule(name_id)
                         }
                     };
@@ -461,17 +471,40 @@ impl<'a> Compiler<'a> {
         Ok(has_cut)
     }
 
+    fn rem_alloc(&self) -> Option<usize> {
+        self.alloc_budget.map(|cap| cap.saturating_sub(self.alloc_used))
+    }
+
+    fn try_register_dfa(
+        &mut self,
+        dfa: Option<LtmDfa>,
+        dfa_bytes_used: &mut usize,
+    ) -> Result<Option<u32>, RegexRuntimeError> {
+        let Some(dfa) = dfa else { return Ok(None) };
+        let bytes = dfa.heap_bytes();
+        if dfa_bytes_used.saturating_add(bytes) <= MAX_DFA_BYTES
+            && self.charge_alloc(bytes).is_ok()
+        {
+            let dfa_id = to_u32(self.module.ltm_dfas.len())?;
+            *dfa_bytes_used = dfa_bytes_used.saturating_add(bytes);
+            self.module.ltm_dfas.push(dfa);
+            return Ok(Some(dfa_id));
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_rule(
-        &mut self, rid: RuleId, name: &str, prog: &RegexProgram, include_source: bool, first_set: FirstSet,
+        &mut self, rid: RuleId, name: &str, prog: &'a RegexProgram, include_source: bool, first_set: FirstSet,
         proto_start: u32, proto_len: u32, proto_dispatch: Option<Box<Dispatch64>>,
     ) -> Result<(), RegexRuntimeError> {
         let source = if include_source { prog.source.as_str() } else { "" };
         let (name_id, source_id) = (self.intern_str(name)?, self.intern_str(source)?);
-        let (entry_pc, _) = self.compile_sub_ret(rid, &prog.root)?;
+        let (entry_pc, _) = self.compile_sub_ret(rid, &prog.root, prog.flags)?;
         self.module.rules.push(RuleMeta {
             name_id, source_id, entry_pc, flags: prog.flags, has_backrefs: prog.has_backrefs,
             first_set, proto_start, proto_len, proto_dispatch, proto_dfa_id: None,
+            is_direct_proto_rule: false,
         });
         Ok(())
     }
@@ -509,6 +542,56 @@ pub fn compile_compiled_grammar_bounded(
         };
         compiler.emit_rule(rule.id, &rule.name, &rule.program, true, rule.first_set, proto_start, proto_len, proto_dispatch)?;
     }
+
+    if compiler.module.use_first_sets {
+        let mut dfa_bytes_used = 0usize;
+        // 1. Compile LTM-DFAs for every `ProtoDispatch` rule (`<*>`) with >= 2 candidates.
+        for rule in rules {
+            if rule.proto_candidates.len() < 2 {
+                continue;
+            }
+            let rem_alloc = compiler.rem_alloc();
+            let dfa = compile_proto_dfa(
+                rules,
+                &compiler.module.name_to_id,
+                &rule.proto_candidates,
+                dfa_bytes_used,
+                rem_alloc,
+                compiler.step_budget,
+                16,
+            )?;
+            if let Some(dfa_id) = compiler.try_register_dfa(dfa, &mut dfa_bytes_used)? {
+                let rm = &mut compiler.module.rules[rule.id.0 as usize];
+                rm.proto_dfa_id = Some(dfa_id);
+                rm.is_direct_proto_rule = matches!(rule.program.root, RxNode::ProtoDispatch)
+                    && rule.program.flags.ratchet
+                    && rule.program.params.is_empty();
+            }
+        }
+        // 2. Compile LTM-DFAs for every cut-free `AltLongest` (`|`) table with >= 2 branches.
+        let alt_sites = core::mem::take(&mut compiler.alt_dfa_sites);
+        for (table_id, owner_rid, active_flags, branches) in alt_sites {
+            if compiler.module.alt_tables[table_id as usize].has_cut {
+                continue;
+            }
+            let rem_alloc = compiler.rem_alloc();
+            let dfa = compile_alt_dfa(
+                rules,
+                &compiler.module.name_to_id,
+                owner_rid,
+                active_flags,
+                branches,
+                dfa_bytes_used,
+                rem_alloc,
+                compiler.step_budget,
+                16,
+            )?;
+            if let Some(dfa_id) = compiler.try_register_dfa(dfa, &mut dfa_bytes_used)? {
+                compiler.module.alt_tables[table_id as usize].dfa_id = Some(dfa_id);
+            }
+        }
+    }
+
     compiler.finish()
 }
 
