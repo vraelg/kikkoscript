@@ -68,7 +68,10 @@ std = mod do
             end
             go = (rem, cur) -> match rem do
                 | [] -> Some cur
-                | [seg, ..rest] -> step seg cur |?> (next -> go (rest, next))
+                | [seg, ..rest] -> match step seg cur do
+                    | Some next -> go (rest, next)
+                    | None -> None
+                end
             end
             go (path, val)
         end

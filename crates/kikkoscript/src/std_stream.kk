@@ -56,7 +56,7 @@ std = mod do
         then-flow :: (a -> b can e) -> (b -> c can e) -> a -> c can e
         then-flow = next prev downstream -> prev (next downstream)
 
-        ; --- Pure Push-Fold Transducers (Zero `mut`, Reusable Across Fibers) -
+        ;; --- Pure Push-Fold Transducers (Zero `mut`, Reusable Across Fibers) -
 
         ;;; Transforms each surviving element with `f` before forwarding downstream.
         mapping :: (a -> b can e) -> { init :: i, step :: acc -> b -> r can e, complete :: c, .. } -> Sink[i, acc -> a -> r can e, c] can ex
@@ -212,7 +212,7 @@ std = mod do
             }
         end
 
-        ; --- Composable First-Class `Sink` Records ---------------------------
+        ;; --- Composable First-Class `Sink` Records ---------------------------
 
         ;;; Collects items into a `List[a]` (O(1) amortized append via FBIP).
         to-list :: Sink[() -> List[a] can ei, List[a] -> a -> Stream-Step[List[a]] can es, List[a] -> List[a] can ec]
@@ -350,7 +350,7 @@ std = mod do
             end,
         }
 
-        ; --- Stream Drivers (Lists & `std.concurrency` Queues) ---------------
+        ;; --- Stream Drivers (Lists & `std.concurrency` Queues) ---------------
 
         ;;; Drives a list `coll` through `xform` into `sink` in a single pass with
         ;;; zero intermediate list allocation and early stop on `Reduced`.

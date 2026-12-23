@@ -649,13 +649,18 @@ impl Fiber {
                 let end = usize::try_from(expect_int(span, end_data, "list-slice")?.max(0))
                     .unwrap_or(usize::MAX);
                 let xs = expect_list(span, list_data, "list-slice")?;
-                let (sliced, copied_elems, alloc_bytes) = xs.slice_with_alloc(start, end);
+                let len = xs.len();
+                let start = start.min(len);
+                let end = end.min(len).max(start);
+                let (copied_elems, alloc_bytes) = xs.slice_alloc_cost(start, end);
                 if copied_elems > 0 {
                     self.charge_work_steps(copied_elems)?;
                 }
                 if alloc_bytes > 0 {
                     self.charge_bytes(alloc_bytes)?;
                 }
+                let (sliced, actual_copied, actual_bytes) = xs.slice_with_alloc(start, end);
+                debug_assert_eq!((copied_elems, alloc_bytes), (actual_copied, actual_bytes));
                 Ok(Data::List(sliced))
             }
             Builtin::ListSet => {
@@ -801,8 +806,9 @@ cat-a = a ++ [99]
             panic!("expected Data::List");
         }
 
-        // Compaction slice (<= 1/4 of >= 128 backing) trips a tight memory budget cleanly.
+        // Compaction slice (<= 1/4 of >= 128 backing) pre-charges memory budget cleanly before allocating.
         let mut tight_mem = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(1_000)
             .with_memory_budget(512);
         let err = tight_mem
             .call_builtin_collections(
@@ -812,8 +818,28 @@ cat-a = a ++ [99]
             )
             .expect_err("compacting 500 elements must exceed 512-byte memory budget");
         assert!(err.to_string().contains("Memory budget") || err.to_string().contains("Resource"));
+        assert_eq!(tight_mem.remaining_memory_budget(), Some(512));
 
-        // Compaction slice with sufficient budget materializes fresh owned backing.
+        // Tight step budget rejects compaction before touching the memory budget or allocating.
+        let mut tight_steps = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(2)
+            .with_memory_budget(64 * 1024);
+        let step_err = tight_steps
+            .call_builtin_collections(
+                Builtin::ListSlice,
+                Data::tuple(vec![Data::Integer(0), Data::Integer(500), big.clone()]),
+                &span,
+            )
+            .expect_err("compacting 500 elements must exceed 2-step work budget");
+        assert!(step_err.to_string().contains("Budget") || step_err.to_string().contains("budget"));
+        assert_eq!(tight_steps.remaining_memory_budget(), Some(64 * 1024));
+
+        // Compaction slice with sufficient budget materializes fresh owned backing and charges exact cost.
+        let expected_cost = match &big {
+            Data::List(ls) => ls.slice_alloc_cost(10, 110),
+            _ => unreachable!(),
+        };
+        assert_eq!(expected_cost, (100, 100 * core::mem::size_of::<Data>()));
         let mut ok_mem = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
             .with_step_budget(10_000)
             .with_memory_budget(64 * 1024);
@@ -824,6 +850,10 @@ cat-a = a ++ [99]
                 &span,
             )
             .expect("compaction slice should fit inside 64 KiB budget");
+        assert_eq!(
+            ok_mem.remaining_memory_budget(),
+            Some(64 * 1024 - expected_cost.1)
+        );
         if let (Data::List(orig_ls), Data::List(comp_ls)) = (&big, &compacted) {
             assert_eq!(comp_ls.len(), 100);
             assert_ne!(comp_ls.backing_ptr(), orig_ls.backing_ptr());

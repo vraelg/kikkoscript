@@ -5,7 +5,7 @@
 ;;;; immutable data, hygienic token-tree macros, algebraic effects, and
 ;;;; Lisp-grade conditions & restarts.
 
-; --- Core Nominal Algebraic Data Types & Records -----------------------------
+;; --- Core Nominal Algebraic Data Types & Records -----------------------------
 
 ;;; Optional value representing presence (`Some a`) or absence (`None`).
 type Option[a] =
@@ -87,7 +87,7 @@ record Spanned-Token = {
 ;;; Either a bare `Token-Tree` or a `Spanned-Token` node (both accepted by macro expansion).
 type Token-Node = Token-Tree | Spanned-Token
 
-; --- Standard Hygienic Control & Logic Macros --------------------------------
+;; --- Standard Hygienic Control & Logic Macros --------------------------------
 
 ;;; Evaluates `body` when `cond` is `true`, otherwise yields `()`.
 macro when = [cond, body] -> Form [
@@ -133,88 +133,86 @@ end
 
 ;; Private compile-time macro factory shared by `if-let` and `when-match`.
 macro __macro-cond-match = [name, usage, expr-noun, build-arms] -> quote do
-    [..args] -> do
-        is-op = __macro-is-op
-        split-last = __macro-split-last
-        make-arms = $build-arms
-        split-eq = (toks, acc) -> match toks do
-            | [] -> Err ("`" ~ $name ~ "` expects `" ~ $usage ~ "`")
-            | [t, ..more] -> if is-op ("=", t) do
-                if acc == [] or more == [] do
-                    Err ("`" ~ $name ~ "` expects a non-empty pattern before `=` and expression after `=`")
-                else
-                    Ok (acc, more)
-                end
+    is-op = __macro-is-op
+    split-last = __macro-split-last
+    make-arms = $build-arms
+    split-eq = (toks, acc) -> match toks do
+        | [] -> Err ("`" ~ $name ~ "` expects `" ~ $usage ~ "`")
+        | [t, ..more] -> if is-op ("=", t) do
+            if acc == [] or more == [] do
+                Err ("`" ~ $name ~ "` expects a non-empty pattern before `=` and expression after `=`")
             else
-                split-eq (more, [..acc, t])
+                Ok (acc, more)
             end
+        else
+            split-eq (more, [..acc, t])
         end
-        has-top-else = (toks, prev-dot) -> match toks do
-            | [] -> false
-            | [t, ..more] -> match t.item do
-                | Iden "else" if prev-dot == false -> true
-                | _ -> has-top-else (more, is-op (".", t))
-            end
+    end
+    has-top-else = (toks, prev-dot) -> match toks do
+        | [] -> false
+        | [t, ..more] -> match t.item do
+            | Iden "else" if prev-dot == false -> true
+            | _ -> has-top-else (more, is-op (".", t))
         end
-        split-line-else = (toks, prev-dot, acc) -> match toks do
-            | [] -> Ok None
-            | [t, ..more] -> match t.item do
-                | Iden "else" if prev-dot == false -> if has-top-else (more, false) do
-                    Err ("Duplicate `else` branch in `" ~ $name ~ "`")
-                else
-                    Ok (Some (acc, more))
-                end
-                | _ -> split-line-else (more, is-op (".", t), [..acc, t])
-            end
-        end
-        split-else-lines = (lines, saw-else, then-acc, else-acc) -> match lines do
-            | [] -> if saw-else do
-                if then-acc == [] do
-                    Err ("`" ~ $name ~ "` expects a non-empty body before `else`")
-                else if else-acc == [] do
-                    Err ("`" ~ $name ~ "` expects a non-empty body after `else`")
-                else
-                    Ok (Block then-acc, Block else-acc)
-                end
+    end
+    split-line-else = (toks, prev-dot, acc) -> match toks do
+        | [] -> Ok None
+        | [t, ..more] -> match t.item do
+            | Iden "else" if prev-dot == false -> if has-top-else (more, false) do
+                Err ("Duplicate `else` branch in `" ~ $name ~ "`")
             else
-                Ok (Block then-acc, Lit ())
+                Ok (Some (acc, more))
             end
-            | [line, ..more] -> match split-line-else (line, false, []) do
-                | Err msg -> Err msg
-                | Ok None -> if saw-else do
-                    split-else-lines (more, true, then-acc, [..else-acc, line])
-                else
-                    split-else-lines (more, false, [..then-acc, line], else-acc)
-                end
-                | Ok (Some (before, after)) -> if saw-else do
-                    Err ("Duplicate `else` branch in `" ~ $name ~ "`")
-                else
-                    next-then = if before == [] do then-acc else [..then-acc, before] end
-                    next-else = if after == [] do else-acc else [..else-acc, after] end
-                    split-else-lines (more, true, next-then, next-else)
-                end
-            end
+            | _ -> split-line-else (more, is-op (".", t), [..acc, t])
         end
-        match split-eq (args, []) do
+    end
+    split-else-lines = (lines, saw-else, then-acc, else-acc) -> match lines do
+        | [] -> if saw-else do
+            if then-acc == [] do
+                Err ("`" ~ $name ~ "` expects a non-empty body before `else`")
+            else if else-acc == [] do
+                Err ("`" ~ $name ~ "` expects a non-empty body after `else`")
+            else
+                Ok (Block then-acc, Block else-acc)
+            end
+        else
+            Ok (Block then-acc, Lit ())
+        end
+        | [line, ..more] -> match split-line-else (line, false, []) do
             | Err msg -> Err msg
-            | Ok (pat-toks, rest) -> match split-last rest do
-                | Some (expr-toks, body-tok) -> match body-tok.item do
-                    | Block lines -> if expr-toks == [] do
-                        Err ("`" ~ $name ~ "` expects " ~ $expr-noun ~ " before `do ... end`")
-                    else
-                        match split-else-lines (lines, false, [], []) do
-                            | Err msg -> Err msg
-                            | Ok (then-body, else-body) -> Ok (Form [
-                                Iden "match",
-                                Form expr-toks,
-                                Block (make-arms (pat-toks, then-body, else-body)),
-                            ])
-                        end
-                    end
-                    | _ -> Err ("`" ~ $name ~ "` expects `" ~ $usage ~ "`")
-                end
-                | None -> Err ("`" ~ $name ~ "` expects " ~ $expr-noun ~ " and `do ... end` body")
+            | Ok None -> if saw-else do
+                split-else-lines (more, true, then-acc, [..else-acc, line])
+            else
+                split-else-lines (more, false, [..then-acc, line], else-acc)
             end
+            | Ok (Some (before, after)) -> if saw-else do
+                Err ("Duplicate `else` branch in `" ~ $name ~ "`")
+            else
+                next-then = if before == [] do then-acc else [..then-acc, before] end
+                next-else = if after == [] do else-acc else [..else-acc, after] end
+                split-else-lines (more, true, next-then, next-else)
+            end
+        end
+    end
+    [..args] -> match split-eq (args, []) do
+        | Err msg -> Err msg
+        | Ok (pat-toks, rest) -> match split-last rest do
+            | Some (expr-toks, body-tok) -> match body-tok.item do
+                | Block lines -> if expr-toks == [] do
+                    Err ("`" ~ $name ~ "` expects " ~ $expr-noun ~ " before `do ... end`")
+                else
+                    match split-else-lines (lines, false, [], []) do
+                        | Err msg -> Err msg
+                        | Ok (then-body, else-body) -> Ok (Form [
+                            Iden "match",
+                            Form expr-toks,
+                            Block (make-arms (pat-toks, then-body, else-body)),
+                        ])
+                    end
+                end
+                | _ -> Err ("`" ~ $name ~ "` expects `" ~ $usage ~ "`")
+            end
+            | None -> Err ("`" ~ $name ~ "` expects " ~ $expr-noun ~ " and `do ... end` body")
         end
     end
 end
@@ -248,55 +246,53 @@ macro when-match = __macro-cond-match "when-match" "<pat> [if <guard>] = <expr> 
 
 ;; Private compile-time macro factory shared by `when-pipe` and `some-pipe`.
 macro __macro-pipe-block = [name, item-noun, init-noun, block-hint, build-steps] -> quote do
-    [..args] -> do
-        is-op = __macro-is-op
-        split-last = __macro-split-last
-        make-steps = $build-steps
-        split-bars = (toks, cur, acc, saw-bar) -> match toks do
-            | [] -> if cur == [] do
+    is-op = __macro-is-op
+    split-last = __macro-split-last
+    make-steps = $build-steps is-op
+    split-bars = (toks, cur, acc, saw-bar) -> match toks do
+        | [] -> if cur == [] do
+            if saw-bar do
+                Err ("Unexpected trailing `|` in `" ~ $name ~ "`")
+            else
+                Ok acc
+            end
+        else
+            Ok [..acc, cur]
+        end
+        | [t, ..more] -> if is-op ("|", t) do
+            if cur == [] do
                 if saw-bar do
-                    Err ("Unexpected trailing `|` in `" ~ $name ~ "`")
+                    Err ("Unexpected empty " ~ $item-noun ~ " after `|` in `" ~ $name ~ "`")
                 else
-                    Ok acc
+                    split-bars (more, [], acc, true)
                 end
             else
-                Ok [..acc, cur]
+                split-bars (more, [], [..acc, cur], true)
             end
-            | [t, ..more] -> if is-op ("|", t) do
-                if cur == [] do
-                    if saw-bar do
-                        Err ("Unexpected empty " ~ $item-noun ~ " after `|` in `" ~ $name ~ "`")
-                    else
-                        split-bars (more, [], acc, true)
-                    end
-                else
-                    split-bars (more, [], [..acc, cur], true)
-                end
+        else
+            split-bars (more, [..cur, t], acc, saw-bar)
+        end
+    end
+    collect-items = (lines, acc) -> match lines do
+        | [] -> Ok acc
+        | [line, ..more] -> match split-bars (line, [], [], false) do
+            | Err msg -> Err msg
+            | Ok parts -> collect-items (more, acc ++ parts)
+        end
+    end
+    [..args] -> match split-last args do
+        | Some (init-toks, block-tok) -> match block-tok.item do
+            | Block lines -> if init-toks == [] do
+                Err ("`" ~ $name ~ "` expects " ~ $init-noun ~ " before `do ... end`")
             else
-                split-bars (more, [..cur, t], acc, saw-bar)
-            end
-        end
-        collect-items = (lines, acc) -> match lines do
-            | [] -> Ok acc
-            | [line, ..more] -> match split-bars (line, [], [], false) do
-                | Err msg -> Err msg
-                | Ok parts -> collect-items (more, acc ++ parts)
-            end
-        end
-        match split-last args do
-            | Some (init-toks, block-tok) -> match block-tok.item do
-                | Block lines -> if init-toks == [] do
-                    Err ("`" ~ $name ~ "` expects " ~ $init-noun ~ " before `do ... end`")
-                else
-                    match collect-items (lines, []) do
-                        | Err msg -> Err msg
-                        | Ok items -> make-steps (is-op, Form init-toks, items)
-                    end
+                match collect-items (lines, []) do
+                    | Err msg -> Err msg
+                    | Ok items -> make-steps (Form init-toks, items)
                 end
-                | _ -> Err ("`" ~ $name ~ "` expects " ~ $block-hint)
             end
-            | None -> Err ("`" ~ $name ~ "` expects " ~ $init-noun ~ " and a `do ... end` block")
+            | _ -> Err ("`" ~ $name ~ "` expects " ~ $block-hint)
         end
+        | None -> Err ("`" ~ $name ~ "` expects " ~ $init-noun ~ " and a `do ... end` block")
     end
 end
 
@@ -305,7 +301,7 @@ end
 ;;; disabled steps:
 ;;; `when-pipe xs do | only-evens -> filter is-even | cap -> take 5 end`
 macro when-pipe = __macro-pipe-block "when-pipe" "clause" "an initial expression" "a trailing `do | cond -> fn ... end` block" (
-    (is-op, init-form, clauses) -> do
+    is-op -> do
         split-arrow = (toks, acc) -> match toks do
             | [] -> Err "Each `when-pipe` clause must have the form `| cond -> fn`"
             | [t, ..more] -> if is-op ("->", t) do
@@ -341,7 +337,7 @@ macro when-pipe = __macro-pipe-block "when-pipe" "clause" "an initial expression
                 end
             end
         end
-        build-steps (init-form, clauses)
+        build-steps
     end
 )
 
@@ -349,16 +345,16 @@ macro when-pipe = __macro-pipe-block "when-pipe" "clause" "an initial expression
 ;;; step in `do ... end` to left-to-right `|?>` optional chaining:
 ;;; `some-pipe (map-get :db cfg) do :host ; step 1 ... end`
 macro some-pipe = __macro-pipe-block "some-pipe" "step" "an initial `Option` expression" "a trailing `do ... end` block of `a -> Option[b]` steps" (
-    (_, init-form, steps) -> do
+    _ -> do
         build-steps = (acc, rem) -> match rem do
             | [] -> Ok acc
             | [step, ..more] -> build-steps (Form [acc, Op "|?>", Form step], more)
         end
-        build-steps (init-form, steps)
+        build-steps
     end
 )
 
-; --- Core Value Combinators & Numeric Helpers --------------------------------
+;; --- Core Value Combinators & Numeric Helpers --------------------------------
 
 ;;; Returns `value` unchanged.
 identity = value -> value
@@ -426,7 +422,7 @@ is-even = n -> n % 2 == 0
 ;;; Returns `true` when `n` is not divisible by `2`.
 is-odd = n -> n % 2 != 0
 
-; --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
+;; --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
 
 ;;; Returns `true` when list `coll` has zero elements.
 is-empty = coll -> match coll do
@@ -724,7 +720,7 @@ sum = nums -> reduce add zero nums
 ;;; Multiplies all elements of `nums` (`Arith[a] => List[a] -> a`, returning `one` on `[]`).
 product = nums -> reduce mul one nums
 
-; --- Condition-First Partial Accessors (with Named Restarts) -----------------
+;; --- Condition-First Partial Accessors (with Named Restarts) -----------------
 
 ;;; Returns the first element of `coll`, raising `:std/empty-list` with `:use-value` restart if empty.
 first = coll -> do
@@ -777,7 +773,7 @@ nth = index coll -> do
     end
 end
 
-; --- Option & Result Predicates & Helpers ------------------------------------
+;; --- Option & Result Predicates & Helpers ------------------------------------
 
 ;;; Returns `true` when `opt` is `Some _`.
 is-some = opt -> match opt do
@@ -907,7 +903,10 @@ end
 list-last = xs -> list-get (list-len xs - 1) xs
 
 ;;; Looks up the 0-based `idx`-th element of `xs` in O(1) time, returning `fallback` when out of bounds.
-list-get-or = idx fallback xs -> option-or fallback (list-get idx xs)
+list-get-or = idx fallback xs -> match list-get idx xs do
+    | Some v -> v
+    | None -> fallback
+end
 
 ;;; Updates the 0-based `idx`-th element of `xs` by applying `transform` to its current value,
 ;;; returning `None` when out of bounds. Reuses uniquely owned lists in place (FBIP) and is
@@ -943,7 +942,7 @@ end
 ;;; Stable ascending sort over numeric lists (`Num[a] => List[a] -> List[a]`).
 list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
-; --- Condition & Warning Combinators -----------------------------------------
+;; --- Condition & Warning Combinators -----------------------------------------
 
 ;;; Runs `thunk ()`; if any condition is signaled, invokes its `:use-value`
 ;;; restart with `fallback` when available, or returns `fallback` directly.
@@ -1003,7 +1002,7 @@ tap = val -> do
     val
 end
 
-; --- Pure Algebraic State Combinator -----------------------------------------
+;; --- Pure Algebraic State Combinator -----------------------------------------
 
 effect State-Get
 effect State-Put
@@ -1029,7 +1028,7 @@ run-state = init thunk -> do
     runner init
 end
 
-; --- Immutable Map & Set Helpers ---------------------------------------------
+;; --- Immutable Map & Set Helpers ---------------------------------------------
 
 ;;; Looks up `key` in `coll`, returning `fallback` when absent.
 map-get-or = key fallback coll -> option-or fallback (map-get key coll)
@@ -1162,7 +1161,7 @@ impl Into for [Map[k, v], Map[k, v]] do
     into = target source -> map-merge source target
 end
 
-; --- Pure UTF-8 String Helpers & Static `To-String` Trait --------------------
+;; --- Pure UTF-8 String Helpers & Static `To-String` Trait --------------------
 
 ;;; Returns `true` when `text` has zero UTF-8 bytes (O(1)).
 str-is-empty = text -> str-byte-len text == 0
@@ -1334,7 +1333,7 @@ impl To-String for (a, b, c, d) where (To-String[a], To-String[b], To-String[c],
     to-string = (w, x, y, z) -> "(" ~ to-string w ~ ", " ~ to-string x ~ ", " ~ to-string y ~ ", " ~ to-string z ~ ")"
 end
 
-; --- Condition-Powered Testing Assertions ------------------------------------
+;; --- Condition-Powered Testing Assertions ------------------------------------
 
 ;;; Signals `:std/assertion-failed` (with a `:continue` restart) if `cond` is `false`.
 assert = cond message -> when (not cond) do
@@ -1370,10 +1369,10 @@ assert-raises = thunk message -> do
     assert caught message
 end
 
-; --- Capability-Gated Subprocess & Standard Library Modules ------------------
-; Core KikkoScript is `#![no_std]` with zero ambient OS access. `Exec-Shell`
-; and `Exec` stay sealed by default unless granted on `Host` or `kk run`.
-; Domain-specific effects and helpers live in lazy `std.*` modules:
-; `std.net`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`,
-; `std.grammar`, `std.map`, `std.pred`, `std.spec`, `std.fmt`, `std.stream`,
-; `std.ord`, `std.json`, `std.concurrency`, `std.supervisor`, and `std.par`.
+;; --- Capability-Gated Subprocess & Standard Library Modules ------------------
+;; Core KikkoScript is `#![no_std]` with zero ambient OS access. `Exec-Shell`
+;; and `Exec` stay sealed by default unless granted on `Host` or `kk run`.
+;; Domain-specific effects and helpers live in lazy `std.*` modules:
+;; `std.net`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`,
+;; `std.grammar`, `std.map`, `std.pred`, `std.spec`, `std.fmt`, `std.stream`,
+;; `std.ord`, `std.json`, `std.concurrency`, `std.supervisor`, and `std.par`.

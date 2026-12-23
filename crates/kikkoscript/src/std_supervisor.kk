@@ -215,7 +215,9 @@ std = mod do
                             match list-get idx slots do
                                 | Some (Slot-Running (cur-gen, _)) if cur-gen == ev-gen -> do
                                     next-tick = tick + 1
-                                    updated-slots = list-set idx (Slot-Finished outcome) slots |> option-or slots
+                                    ;; `idx` is verified in-bounds by the enclosing `list-get` match, so
+                                    ;; dropping the fallback reference lets Vaporization update `slots` in place.
+                                    updated-slots = list-set idx (Slot-Finished outcome) slots |> option-or []
                                     match list-get idx specs do
                                         | Some sp if should-restart (sp.policy, outcome) -> do
                                             recent = filter (t -> next-tick - t < win) restart-ticks
@@ -232,7 +234,9 @@ std = mod do
                                                 match opts.strategy do
                                                     | One-For-One -> do
                                                         restarted = spawn-one (idx, next-gen, sp)
-                                                        next-slots = list-set idx restarted updated-slots |> option-or updated-slots
+                                                        ;; `idx` is verified in-bounds by the enclosing `list-get` match, so
+                                                        ;; dropping the fallback reference lets Vaporization update `updated-slots` in place.
+                                                        next-slots = list-set idx restarted updated-slots |> option-or []
                                                         loop (next-slots, next-gen + 1, next-tick, next-restarts, total-restarts + 1)
                                                     end
                                                     | One-For-All -> do

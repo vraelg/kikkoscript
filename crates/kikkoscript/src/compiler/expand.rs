@@ -2092,7 +2092,7 @@ impl Expander {
             ));
         }
 
-        let mut span_table: Vec<SpanTableEntry> = Vec::new();
+        let mut span_table: Vec<SpanTableEntry<'_>> = Vec::new();
         let encoded_args = Data::list(
             args.iter()
                 .map(|arg| encode_spanned_tree(arg, &mut span_table))
@@ -2197,24 +2197,32 @@ fn stamp_macro_origin(
 
 /// Private span-table entry created during one macro invocation so caller
 /// spans and exact operator spacing round-trip through `{ item, span }`
-/// without adding undeclared fields to `Spanned-Token`.
-struct SpanTableEntry {
-    span: Span,
-    op: Option<(String, i64)>,
+/// without adding undeclared fields to `Spanned-Token` or cloning per-token
+/// `Span` / `String` values.
+struct SpanTableEntry<'a> {
+    span: &'a Span,
+    op: Option<(&'a str, OpSpacing)>,
 }
 
 /// Encodes a caller [`Spanned<TokenTree>`] into KikkoScript runtime [`Data`]
 /// as `{ item: <TokenTree>, span: <span_id> }`, recording the original [`Span`]
 /// in `span_table` so diagnostics, hygiene, and operator spacing survive macro
 /// round-trips.
-fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<SpanTableEntry>) -> Data {
+fn encode_spanned_tree<'a>(
+    tree: &'a Spanned<TokenTree>,
+    span_table: &mut Vec<SpanTableEntry<'a>>,
+) -> Data {
     let span_id = span_table.len() as i64;
     let op_meta = match &tree.item {
-        TokenTree::Op(s, spacing) => Some((s.clone(), spacing.to_tag())),
+        TokenTree::Op(s, spacing)
+            if !spacing.is_synthetic() && op_variant_tag(s, *spacing) == "Op" =>
+        {
+            Some((s.as_str(), *spacing))
+        }
         _ => None,
     };
     span_table.push(SpanTableEntry {
-        span: tree.span.clone(),
+        span: &tree.span,
         op: op_meta,
     });
 
@@ -2305,10 +2313,10 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<SpanTable
         TokenTree::Lit(lit) => Data::label("Lit", lit_to_data(lit)),
     };
 
-    let mut fields = BTreeMap::new();
-    fields.insert("item".into(), item);
-    fields.insert("span".into(), Data::Integer(span_id));
-    Data::record(fields)
+    Data::record_from_pairs(vec![
+        ("item".into(), item),
+        ("span".into(), Data::Integer(span_id)),
+    ])
 }
 
 /// Decodes a KikkoScript [`Data`] value returned by a macro into a [`RawTree`].
@@ -2318,7 +2326,7 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<SpanTable
 /// `Err msg` (which raises a compile-time [`Syntax`] error at `call_span`).
 fn decode_raw_tree(
     data: Data,
-    span_table: &[SpanTableEntry],
+    span_table: &[SpanTableEntry<'_>],
     call_span: &Span,
     is_caller_origin: bool,
     remaining_nodes: &mut usize,
@@ -2378,7 +2386,7 @@ fn decode_raw_tree(
             let (node_span, caller, span_op) = match map.get("span") {
                 Some(Data::Integer(id)) if *id >= 0 && (*id as usize) < span_table.len() => {
                     let entry = &span_table[*id as usize];
-                    (entry.span.clone(), true, entry.op.as_ref())
+                    (entry.span.clone(), true, entry.op)
                 }
                 _ => (call_span.clone(), false, None),
             };
@@ -2390,13 +2398,11 @@ fn decode_raw_tree(
                 remaining_nodes,
                 depth + 1,
             )?;
-            if let (Some((orig_op, orig_tag)), RawKind::Op(ref op, ref mut cur_sp)) =
+            if let (Some((orig_op, orig_sp)), RawKind::Op(ref op, ref mut cur_sp)) =
                 (span_op, &mut decoded.kind)
             {
-                if cur_sp.is_synthetic() && orig_op == op {
-                    if let Some(orig_sp) = OpSpacing::from_tag(*orig_tag) {
-                        *cur_sp = orig_sp;
-                    }
+                if cur_sp.is_synthetic() && orig_op == op.as_str() {
+                    *cur_sp = orig_sp;
                 }
             }
             Ok(decoded)
@@ -2678,7 +2684,7 @@ fn decode_raw_tree(
 fn decode_raw_list(
     data: Data,
     tag: &str,
-    span_table: &[SpanTableEntry],
+    span_table: &[SpanTableEntry<'_>],
     call_span: &Span,
     remaining_nodes: &mut usize,
     depth: usize,
@@ -4919,6 +4925,15 @@ end
             );
             let encoded = encode_spanned_tree(&node, &mut span_table);
             assert_two_field_spanned_records(&encoded);
+            let expects_sidecar =
+                !expected_spacing.is_synthetic() && op_variant_tag(op_text, expected_spacing) == "Op";
+            assert_eq!(
+                span_table[0].op.is_some(),
+                expects_sidecar,
+                "span_table op sidecar presence mismatch for ({:?}, {:?})",
+                op_text,
+                expected_spacing
+            );
             let mut remaining = 64usize;
             let raw = decode_raw_tree(
                 encoded,

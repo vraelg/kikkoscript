@@ -87,29 +87,6 @@ impl OpSpacing {
     pub const fn is_synthetic(self) -> bool {
         matches!(self, Self::Synthetic)
     }
-
-    #[inline]
-    pub const fn to_tag(self) -> i64 {
-        match self {
-            Self::Spaced => 0,
-            Self::Tight => 1,
-            Self::Prefix => 2,
-            Self::Postfix => 3,
-            Self::Synthetic => 4,
-        }
-    }
-
-    #[inline]
-    pub const fn from_tag(tag: i64) -> Option<Self> {
-        match tag {
-            0 => Some(Self::Spaced),
-            1 => Some(Self::Tight),
-            2 => Some(Self::Prefix),
-            3 => Some(Self::Postfix),
-            4 => Some(Self::Synthetic),
-            _ => None,
-        }
-    }
 }
 
 pub type Tokens = Vec<Spanned<Token>>;

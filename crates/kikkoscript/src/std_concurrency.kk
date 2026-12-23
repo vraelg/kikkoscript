@@ -82,6 +82,18 @@ std = mod do
             | Task-Cancelled-State
             | Task-Failed e
 
+        type Coop-Scope[th, ab, fl] = Scope-Handle[
+            (th, ab, fl) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork),
+            () -> () can (Condition, Coop-Yield),
+            Int -> () can (Condition, Coop-Wait),
+            Int -> () can (Condition, Coop-Cancel),
+            () -> Int can (Condition, Coop-Check),
+            Int -> () can (Condition, Coop-Park, Coop-Wake),
+            Int -> () can (Condition, Coop-Park, Coop-Wake),
+            Int -> () can (Condition, Coop-Park, Coop-Wake),
+            () -> () can (Condition, Coop-Check),
+        ]
+
         ;;; Yields control to sibling tasks inside `s` (also a cancellation checkpoint
         ;;; that unwinds nested `defer` cleanups in LIFO order when cancelled).
         yield :: { yield :: () -> a can e, .. } -> a can e
@@ -692,7 +704,7 @@ std = mod do
         ;;; - If any task raises an unhandled condition, all remaining siblings are
         ;;;   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
         ;;; - Mutual `await` or empty-queue cycles raise `:std/scope-deadlock` after running all `defer`s.
-        scope :: (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e1)) -> a can (Condition, ..e1)
+        scope :: (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e1)) -> a can (Condition, ..e1)
         scope = body -> handle (scope-core (false, -> (), body)) with do
             | protocol.Coop-Yield _ -> raise :std/scope-closed (Cond-Msg {
                 message = "Cannot use a foreign or closed `std.concurrency` scope handle",
@@ -720,13 +732,13 @@ std = mod do
         ;;; Nested child nursery inside `parent-s`: interleaves cooperatively with
         ;;; sibling tasks in `parent-s` and cancels its entire child subtree LIFO
         ;;; if the enclosing task in `parent-s` is cancelled.
-        sub-scope :: { yield :: () -> () can (Condition, Coop-Protocol, ..e), .. } -> (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e1), () -> () can (Coop-Protocol, ..e1), err -> () can (Coop-Protocol, ..e1)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, Coop-Protocol, ..e)
+        sub-scope :: { yield :: () -> () can (Condition, Coop-Protocol, ..e), .. } -> (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e1), () -> () can (Coop-Protocol, ..e1), err -> () can (Coop-Protocol, ..e1)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, Coop-Protocol, ..e)
         sub-scope = parent-s body -> scope-core (true, -> yield parent-s, body)
 
         ;;; Runs a list of concurrent branches in isolated nested `sub-scope`s,
         ;;; returning the first result produced and cleanly cancelling all losing
         ;;; branches (together with any child tasks they spawned, firing all `defer`s LIFO).
-        race-all :: List[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)] -> a can (Condition, ..e)
+        race-all :: List[Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)] -> a can (Condition, ..e)
         race-all = branches -> if is-empty branches do
             raise :std/race-empty (Cond-Msg {
                 message = "`race-all` requires at least one branch",
@@ -814,7 +826,7 @@ std = mod do
         ;;; Runs two scoped tasks concurrently in isolated nested `sub-scope`s,
         ;;; returning the first value produced and cleanly cancelling the slower task
         ;;; along with any child tasks it spawned.
-        race :: (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)) -> (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, ..e)
+        race :: (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, ..e)
         race = fn-a fn-b -> race-all [fn-a, fn-b]
 
         ;;; Bounded cooperative backpressure queue scoped to nursery `s`, using real

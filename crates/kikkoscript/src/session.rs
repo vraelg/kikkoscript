@@ -162,6 +162,8 @@ pub fn is_balanced_input(input: &str) -> bool {
 
         if ch == '\n' {
             expect_grammar_body = false;
+            prev_op = None;
+            prev_was_label = false;
             prev_word = None;
             if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                 tracker.on_sep();
@@ -171,6 +173,8 @@ pub fn is_balanced_input(input: &str) -> bool {
         }
         if ch == ';' {
             expect_grammar_body = false;
+            prev_op = None;
+            prev_was_label = false;
             prev_word = None;
             if let Some(nl_off) = input[i..].find('\n') {
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
@@ -2047,5 +2051,21 @@ mod tests {
         // Bare non-nominal `do { end }` stays a mismatched delimiter (not punning)
         // so the REPL submits it to the compiler immediately rather than hanging.
         assert!(is_balanced_input("do { end }"));
+    }
+
+    #[test]
+    fn is_balanced_input_resets_label_and_op_across_newlines_and_comments() {
+        // Same-line nominal record punning is balanced.
+        assert!(is_balanced_input("Rec { do }"));
+
+        // A label on a preceding line (with or without a trailing `;` comment)
+        // does not make a `{` on the next line a nominal record constructor.
+        assert!(!is_balanced_input("x = None\n{ do }"));
+        assert!(!is_balanced_input("x = None ; comment\n{ do }"));
+
+        // A trailing `.` operator on a preceding line (or before a `;` comment)
+        // does not exempt `do` on the next line from opening a block.
+        assert!(!is_balanced_input("r.\ndo 1\n"));
+        assert!(!is_balanced_input("r. ; comment\ndo 1\n"));
     }
 }
