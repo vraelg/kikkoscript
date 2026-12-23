@@ -786,7 +786,7 @@ impl Ty {
                     for slot in &mut flat {
                         if let Ty::Intersection(parts) = slot {
                             // Single O(P) scan for base-type presence eliminates both
-                            // O(P^2) `parts.contains` and `matched_neg.contains` (`R19-A-M1`).
+                            // O(P^2) `parts.contains` and `matched_neg.contains`.
                             let mut p_has_bool = false;
                             let mut p_has_int = false;
                             let mut p_has_str = false;
@@ -1711,11 +1711,10 @@ pub struct Scheme {
     /// Quantified `TyVarId`s whose values flow into a dynamically-typed escape
     /// sink (`raise`, `warn`, `k.restart`, `k.try-restart`, or an effectful
     /// trait method) so instantiation preserves escape tracking across
-    /// compilation units, pre-compiled prelude/stdlib snapshots, and REPL
-    /// turns (`R20-B-C1`).
+    /// compilation units, pre-compiled prelude/stdlib snapshots, and REPL turns.
     pub escape_sink_ty_vars: Vec<TyVarId>,
     /// Quantified `RowVarId`s (effect or field rows) whose contents flow into
-    /// a dynamically-typed escape sink (`R20-B-C1`).
+    /// a dynamically-typed escape sink.
     pub escape_sink_row_vars: Vec<RowVarId>,
     pub ty: Ty,
 }
@@ -1915,7 +1914,7 @@ impl PrettyPrinter {
     ) -> Self {
         let mut eff_steps = byte_budget.map(|b| b.saturating_mul(8).max(4_096));
         let mut eff_var_counts = HashMap::new();
-        count_eff_vars_in_ty(root, &mut eff_var_counts, max_depth, eff_steps.as_mut());
+        count_vars_in_ty(root, VarCounter::Eff(&mut eff_var_counts), max_depth, eff_steps.as_mut());
         for (_, rc) in record_constraints {
             if eff_steps == Some(0) {
                 break;
@@ -1924,11 +1923,11 @@ impl PrettyPrinter {
                 if eff_steps == Some(0) {
                     break;
                 }
-                count_eff_vars_in_ty(fty, &mut eff_var_counts, max_depth, eff_steps.as_mut());
+                count_vars_in_ty(fty, VarCounter::Eff(&mut eff_var_counts), max_depth, eff_steps.as_mut());
             }
             if let Some(ref hom) = rc.homogeneous {
                 if eff_steps != Some(0) {
-                    count_eff_vars_in_ty(hom, &mut eff_var_counts, max_depth, eff_steps.as_mut());
+                    count_vars_in_ty(hom, VarCounter::Eff(&mut eff_var_counts), max_depth, eff_steps.as_mut());
                 }
             }
         }
@@ -1953,7 +1952,7 @@ impl PrettyPrinter {
         // multi-position constrained variables emit `a has { field :: T } => ...`.
         let mut ty_steps = byte_budget.map(|b| b.saturating_mul(8).max(4_096));
         let mut ty_var_counts: HashMap<TyVarId, usize> = HashMap::new();
-        count_ty_vars_in_ty(root, &mut ty_var_counts, max_depth, ty_steps.as_mut());
+        count_vars_in_ty(root, VarCounter::Ty(&mut ty_var_counts), max_depth, ty_steps.as_mut());
         for (_, rc) in record_constraints {
             if ty_steps == Some(0) {
                 break;
@@ -1962,7 +1961,7 @@ impl PrettyPrinter {
                 if ty_steps == Some(0) {
                     break;
                 }
-                count_ty_vars_in_ty(fty, &mut ty_var_counts, max_depth, ty_steps.as_mut());
+                count_vars_in_ty(fty, VarCounter::Ty(&mut ty_var_counts), max_depth, ty_steps.as_mut());
             }
         }
         let mut bound_in_trait: BTreeSet<TyVarId> = BTreeSet::new();
@@ -2494,9 +2493,14 @@ fn format_singleton_string(s: &str) -> String {
     out
 }
 
-fn count_ty_vars_in_ty(
+enum VarCounter<'a> {
+    Ty(&'a mut HashMap<TyVarId, usize>),
+    Eff(&'a mut HashMap<RowVarId, usize>),
+}
+
+fn count_vars_in_ty(
     root: &Ty,
-    counts: &mut HashMap<TyVarId, usize>,
+    mut counter: VarCounter<'_>,
     max_depth: Option<usize>,
     mut step_budget: Option<&mut usize>,
 ) {
@@ -2526,88 +2530,17 @@ fn count_ty_vars_in_ty(
             | Ty::Singleton(_)
             | Ty::Skolem(_, _) => {}
             Ty::Var(id) => {
-                *counts.entry(*id).or_insert(0) += 1;
+                if let VarCounter::Ty(counts) = &mut counter {
+                    *counts.entry(*id).or_insert(0) += 1;
+                }
             }
             Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
                 stack.push((inner, depth + 1));
             }
-            Ty::Intersection(members) | Ty::Union(members) | Ty::Tuple(members) => {
-                for m in members {
-                    if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
-                        break;
-                    }
-                    stack.push((m, depth + 1));
-                }
-            }
-            Ty::Named(_, args) => {
-                for a in args {
-                    if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
-                        break;
-                    }
-                    stack.push((a, depth + 1));
-                }
-            }
-            Ty::Map(k, v) => {
-                stack.push((k, depth + 1));
-                stack.push((v, depth + 1));
-            }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                stack.push((arg, depth + 1));
-                stack.push((ret, depth + 1));
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur = row;
-                while let FieldRow::Extend { ty: fty, tail, .. } = cur {
-                    if let Some(ref mut rem) = step_budget {
-                        if **rem == 0 {
-                            break;
-                        }
-                        **rem -= 1;
-                    }
-                    stack.push((fty, depth + 1));
-                    cur = tail;
-                }
-            }
-        }
-    }
-}
-
-fn count_eff_vars_in_ty(
-    root: &Ty,
-    counts: &mut HashMap<RowVarId, usize>,
-    max_depth: Option<usize>,
-    mut step_budget: Option<&mut usize>,
-) {
-    let mut stack: Vec<(&Ty, usize)> = alloc::vec![(root, 0)];
-    while let Some((ty, depth)) = stack.pop() {
-        if let Some(ref mut rem) = step_budget {
-            if **rem == 0 {
-                break;
-            }
-            **rem -= 1;
-        }
-        if max_depth.is_some_and(|max_d| depth > max_d) {
-            continue;
-        }
-        match ty {
-            Ty::Unit
-            | Ty::Int
-            | Ty::Float
-            | Ty::Rat
-            | Ty::Bool
-            | Ty::String
-            | Ty::Keyword
-            | Ty::Bytes
-            | Ty::FloatArray
-            | Ty::Regex
-            | Ty::Never
-            | Ty::Singleton(_)
-            | Ty::Var(_)
-            | Ty::Skolem(_, _) => {}
-            Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
-                stack.push((inner, depth + 1));
-            }
-            Ty::Intersection(members) | Ty::Tuple(members) | Ty::Union(members) => {
+            Ty::Intersection(members)
+            | Ty::Union(members)
+            | Ty::Tuple(members)
+            | Ty::Named(_, members) => {
                 for m in members {
                     if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
                         break;
@@ -2622,21 +2555,23 @@ fn count_eff_vars_in_ty(
             Ty::Function { arg, ret, effect } => {
                 stack.push((arg, depth + 1));
                 stack.push((ret, depth + 1));
-                let mut er = effect;
-                loop {
-                    if let Some(ref mut rem) = step_budget {
-                        if **rem == 0 {
-                            break;
+                if let VarCounter::Eff(counts) = &mut counter {
+                    let mut er = effect;
+                    loop {
+                        if let Some(ref mut rem) = step_budget {
+                            if **rem == 0 {
+                                break;
+                            }
+                            **rem -= 1;
                         }
-                        **rem -= 1;
-                    }
-                    match er {
-                        EffectRow::Empty => break,
-                        EffectRow::Var(v) => {
-                            *counts.entry(*v).or_insert(0) += 1;
-                            break;
+                        match er {
+                            EffectRow::Empty => break,
+                            EffectRow::Var(v) => {
+                                *counts.entry(*v).or_insert(0) += 1;
+                                break;
+                            }
+                            EffectRow::Extend { tail, .. } => er = tail,
                         }
-                        EffectRow::Extend { tail, .. } => er = tail,
                     }
                 }
             }
@@ -2653,14 +2588,6 @@ fn count_eff_vars_in_ty(
                     cur = tail;
                 }
             }
-            Ty::Named(_, args) => {
-                for a in args {
-                    if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
-                        break;
-                    }
-                    stack.push((a, depth + 1));
-                }
-            }
         }
     }
 }
@@ -2671,7 +2598,7 @@ mod tests {
 
     #[test]
     fn r4_c2_c4_concrete_types_disjoint_soundness() {
-        // R4-C2: `Ty::Named` must never be treated as disjoint from other types.
+        // `Ty::Named` must never be treated as disjoint from other types.
         let secret = Ty::Named("Secret".to_string(), Vec::new());
         let s1 = Ty::Named("S1".to_string(), Vec::new());
         let s2 = Ty::Named("S2".to_string(), Vec::new());
@@ -2695,7 +2622,7 @@ mod tests {
             Ty::Intersection(alloc::vec![Ty::Int, Ty::Neg(Box::new(secret))])
         );
 
-        // R4-C4: Callable subtypes inhabit `Ty::Function` at runtime.
+        // Callable subtypes inhabit `Ty::Function` at runtime.
         let fn_ty = Ty::Function {
             arg: Box::new(Ty::Int),
             ret: Box::new(Ty::Bool),
@@ -2977,7 +2904,7 @@ mod tests {
 
     #[test]
     fn r19_m1_canonical_row_dedup_and_linear_union_inter_simplification() {
-        // 1. R19-B-M1: Differently-ordered equivalent `FieldRow` values must
+        // 1. Differently-ordered equivalent `FieldRow` values must
         //    deduplicate canonically in both `Ty::union` and `Ty::intersection`.
         let r1 = Ty::Record(FieldRow::Extend {
             label: "a".into(),
@@ -3069,7 +2996,7 @@ mod tests {
             i_fn
         );
 
-        // 2. R19-A-M1: `((Int & not 0 & ... & not 4999) | 0 | ... | 4999)` must
+        // 2. `((Int & not 0 & ... & not 4999) | 0 | ... | 4999)` must
         //    simplify to `Int` in linearithmic time without O(P^2) scans.
         const P: i64 = 5_000;
         #[cfg(feature = "std")]
@@ -3191,7 +3118,7 @@ mod tests {
             neg_fn_dedup
         );
 
-        // R20-A-C2: `SingletonTy::String` / `Keyword` clones share `Arc<str>` in O(1).
+        // `SingletonTy::String` / `Keyword` clones share `Arc<str>` in O(1).
         let s_ty = Ty::singleton_str("shared-payload");
         let s_clone = s_ty.clone();
         match (&s_ty, &s_clone) {

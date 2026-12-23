@@ -1016,51 +1016,16 @@ impl Unifier {
         } else {
             self.rollback_trail(mark);
         }
-        let mut seen = HashSet::new();
-        for (fname, val) in fields {
-            if !seen.insert(fname.as_str()) {
-                return Err(Syntax::error(
-                    &format!("Duplicate field `{}` in record `{}`", fname, rec_name),
-                    &val.span,
-                ));
-            }
-            let Some(expected_fty) = expected_fields.get(fname) else {
-                let declared: Vec<&str> = expected_fields.keys().map(|s| s.as_str()).collect();
-                return Err(Syntax::error(
-                    &format!(
-                        "Unknown field `{}` in record `{}` (declared fields: {})",
-                        fname,
-                        rec_name,
-                        declared.join(", ")
-                    ),
-                    &val.span,
-                ));
-            };
-            let pruned_fty = self.prune_ty(expected_fty);
-            self.check_expr(val, &pruned_fty, eff)?;
-        }
-        let missing: Vec<&str> = expected_fields
-            .keys()
-            .filter(|k| !seen.contains(k.as_str()))
-            .map(|s| s.as_str())
-            .collect();
-        if !missing.is_empty() {
-            return Err(Syntax::error(
-                &format!(
-                    "Missing required field(s) `{}` in record `{}`",
-                    missing.join("`, `"),
-                    rec_name
-                ),
-                span,
-            ));
-        }
-        if !checks.is_empty() {
-            self.add_effect_tag(eff, crate::common::EffectTag::condition(), span)?;
-            self.traits
-                .trait_plan
-                .contract_ascribe_sites
-                .insert(span.key(), checks);
-        }
+        self.validate_nominal_record_fields(
+            rec_name,
+            &expected_fields,
+            fields,
+            checks,
+            false,
+            true,
+            eff,
+            span,
+        )?;
         self.check_subtype(&result_ty, exp, span)
     }
 
@@ -1084,39 +1049,16 @@ impl Unifier {
         }
         let pruned_res = self.prune_ty(&result_ty);
         self.check_expr(base, &pruned_res, eff)?;
-        let mut seen = HashSet::new();
-        for (fname, val) in fields {
-            if !seen.insert(fname.as_str()) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Duplicate field `{}` in update of record `{}`",
-                        fname, rec_name
-                    ),
-                    &val.span,
-                ));
-            }
-            let Some(expected_fty) = expected_fields.get(fname) else {
-                let declared: Vec<&str> = expected_fields.keys().map(|s| s.as_str()).collect();
-                return Err(Syntax::error(
-                    &format!(
-                        "Unknown field `{}` in record `{}` (declared fields: {})",
-                        fname,
-                        rec_name,
-                        declared.join(", ")
-                    ),
-                    &val.span,
-                ));
-            };
-            let pruned_fty = self.prune_ty(expected_fty);
-            self.check_expr(val, &pruned_fty, eff)?;
-        }
-        if !checks.is_empty() {
-            self.add_effect_tag(eff, crate::common::EffectTag::condition(), span)?;
-            self.traits
-                .trait_plan
-                .contract_ascribe_sites
-                .insert(span.key(), checks);
-        }
+        self.validate_nominal_record_fields(
+            rec_name,
+            &expected_fields,
+            fields,
+            checks,
+            true,
+            true,
+            eff,
+            span,
+        )?;
         self.check_subtype(&result_ty, exp, span)
     }
 

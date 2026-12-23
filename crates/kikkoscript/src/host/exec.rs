@@ -1,7 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
 use crate::{
     compat::*,
@@ -127,123 +124,67 @@ pub(crate) fn resolve_exec_program(prog: &str) -> PathBuf {
     PathBuf::from(prog)
 }
 
-fn exec_proc_with_policy(
-    req: ExecProc,
+fn build_exec_command(
+    op: &str,
+    argv: &[String],
+    cwd: Option<&str>,
+    env: Option<&BTreeMap<String, String>>,
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
-) -> Result<ProcOutput, ProcError> {
+) -> Result<(String, std::process::Command), ProcError> {
     use std::process::Command;
 
-    let Some((prog, args)) = req.argv.split_first() else {
-        return Err(ProcError::Denied(
-            "Exec-Proc expects a non-empty argv list `[program, ...]`".to_string(),
-        ));
+    let Some((prog, args)) = argv.split_first() else {
+        return Err(ProcError::Denied(format!(
+            "{} expects a non-empty argv list `[program, ...]`",
+            op
+        )));
     };
-    if req.argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
-        return Err(ProcError::Denied(
-            "Exec-Proc argv contains NUL byte".to_string(),
-        ));
+    if argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
+        return Err(ProcError::Denied(format!("{} argv contains NUL byte", op)));
     }
     if let Some(allow) = allowlist {
         if !allow.contains(prog) {
             return Err(ProcError::Denied(format!(
-                "Exec-Proc access denied: program '{}' is not in allowlist",
-                prog
+                "{} access denied: program '{}' is not in allowlist",
+                op, prog
             )));
         }
     }
     let mut c = Command::new(resolve_exec_program(prog));
     c.args(args);
-    if let Some(ref cwd) = req.cwd {
-        if cwd.bytes().any(|b| b == 0) {
-            return Err(ProcError::Denied(
-                "Exec-Proc cwd contains NUL byte".to_string(),
-            ));
-        }
-        let cwd_path = Path::new(cwd);
-        let lmeta = match fs::symlink_metadata(cwd_path) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(ProcError::SpawnFailed(format!(
-                    "Exec-Proc cwd '{}' unavailable: {}",
-                    cwd, err
-                )));
-            }
-        };
-        if lmeta.file_type().is_symlink() {
-            return Err(ProcError::Denied(format!(
-                "Exec-Proc cwd '{}' cannot be a symlink",
-                cwd
-            )));
-        }
-        if !lmeta.file_type().is_dir() {
-            return Err(ProcError::SpawnFailed(format!(
-                "Exec-Proc cwd '{}' is not a directory",
-                cwd
-            )));
-        }
-        let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
-            ProcError::SpawnFailed(format!("Exec-Proc cwd '{}' unavailable: {}", cwd, err))
-        })?;
-        if let Some(ref roots) = policy.allowed_cwd_roots {
-            let permitted = roots.iter().any(|root| {
-                fs::canonicalize(root)
-                    .map(|canon_root| canon_cwd.starts_with(&canon_root))
-                    .unwrap_or(false)
-            });
-            if !permitted {
-                return Err(ProcError::Denied(format!(
-                    "Exec-Proc cwd '{}' is outside allowed working directory roots",
-                    cwd
-                )));
-            }
-        }
+    if let Some(cwd) = cwd {
+        let canon_cwd =
+            crate::kernel::validate_exec_cwd(cwd, op, policy.allowed_cwd_roots.as_deref())?;
         c.current_dir(&canon_cwd);
     }
-    if let Some(ref explicit_env) = req.env {
+    if let Some(explicit_env) = env {
         match &policy.env {
             ExecEnvPolicy::Clear => {
-                return Err(ProcError::Denied(
-                    "Exec-Proc script env overrides require host `with_exec_env_allowlist` (default policy is `Clear`)"
-                        .to_string(),
-                ));
+                return Err(ProcError::Denied(format!(
+                    "{} script env overrides require host `with_exec_env_allowlist` (default policy is `Clear`)",
+                    op
+                )));
             }
             ExecEnvPolicy::ExplicitMap(_) => {
-                return Err(ProcError::Denied(
-                    "Exec-Proc script env overrides are forbidden when host locks an explicit env map"
-                        .to_string(),
-                ));
+                return Err(ProcError::Denied(format!(
+                    "{} script env overrides are forbidden when host locks an explicit env map",
+                    op
+                )));
             }
             ExecEnvPolicy::AllowKeys(allowed) => {
                 for k in explicit_env.keys() {
                     if !allowed.contains(k) {
                         return Err(ProcError::Denied(format!(
-                            "Exec-Proc env key '{}' is not in host allowlist",
-                            k
+                            "{} env key '{}' is not in host allowlist",
+                            op, k
                         )));
                     }
                 }
             }
             ExecEnvPolicy::Inherit => {}
         }
-        for (k, v) in explicit_env {
-            if k.is_empty()
-                || k.contains('=')
-                || k.bytes().any(|b| b == 0)
-                || v.bytes().any(|b| b == 0)
-            {
-                return Err(ProcError::Denied(format!(
-                    "Exec-Proc env entry '{}' is invalid",
-                    k
-                )));
-            }
-            if is_forbidden_exec_env_key(k) {
-                return Err(ProcError::Denied(format!(
-                    "Exec-Proc env key '{}' is forbidden by security policy",
-                    k
-                )));
-            }
-        }
+        crate::kernel::validate_exec_env_entries(explicit_env, op)?;
         c.env_clear();
         for (k, v) in explicit_env {
             c.env(k, v);
@@ -251,6 +192,22 @@ fn exec_proc_with_policy(
     } else {
         apply_exec_env(&mut c, &policy.env, false);
     }
+    Ok((prog.clone(), c))
+}
+
+fn exec_proc_with_policy(
+    req: ExecProc,
+    allowlist: Option<&BTreeSet<String>>,
+    policy: &ExecPolicy,
+) -> Result<ProcOutput, ProcError> {
+    let (prog, mut c) = build_exec_command(
+        "Exec-Proc",
+        &req.argv,
+        req.cwd.as_deref(),
+        req.env.as_ref(),
+        allowlist,
+        policy,
+    )?;
     const MAX_GUEST_PROC_TIMEOUT_MS: u64 = 600_000;
     let effective_timeout = match req.timeout_ms {
         Some(ms) if ms <= 0 => {
@@ -282,128 +239,16 @@ fn exec_interactive_with_policy(
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
 ) -> Result<i64, ProcError> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let Some((prog, args)) = req.argv.split_first() else {
-        return Err(ProcError::Denied(
-            "Exec-Interactive expects a non-empty argv list `[program, ...]`".to_string(),
-        ));
-    };
-    if req.argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
-        return Err(ProcError::Denied(
-            "Exec-Interactive argv contains NUL byte".to_string(),
-        ));
-    }
-    if let Some(allow) = allowlist {
-        if !allow.contains(prog) {
-            return Err(ProcError::Denied(format!(
-                "Exec-Interactive access denied: program '{}' is not in allowlist",
-                prog
-            )));
-        }
-    }
-    let mut c = Command::new(resolve_exec_program(prog));
-    c.args(args);
-    if let Some(ref cwd) = req.cwd {
-        if cwd.bytes().any(|b| b == 0) {
-            return Err(ProcError::Denied(
-                "Exec-Interactive cwd contains NUL byte".to_string(),
-            ));
-        }
-        let cwd_path = Path::new(cwd);
-        let lmeta = match fs::symlink_metadata(cwd_path) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(ProcError::SpawnFailed(format!(
-                    "Exec-Interactive cwd '{}' unavailable: {}",
-                    cwd, err
-                )));
-            }
-        };
-        if lmeta.file_type().is_symlink() {
-            return Err(ProcError::Denied(format!(
-                "Exec-Interactive cwd '{}' cannot be a symlink",
-                cwd
-            )));
-        }
-        if !lmeta.file_type().is_dir() {
-            return Err(ProcError::SpawnFailed(format!(
-                "Exec-Interactive cwd '{}' is not a directory",
-                cwd
-            )));
-        }
-        let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
-            ProcError::SpawnFailed(format!(
-                "Exec-Interactive cwd '{}' unavailable: {}",
-                cwd, err
-            ))
-        })?;
-        if let Some(ref roots) = policy.allowed_cwd_roots {
-            let permitted = roots.iter().any(|root| {
-                fs::canonicalize(root)
-                    .map(|canon_root| canon_cwd.starts_with(&canon_root))
-                    .unwrap_or(false)
-            });
-            if !permitted {
-                return Err(ProcError::Denied(format!(
-                    "Exec-Interactive cwd '{}' is outside allowed working directory roots",
-                    cwd
-                )));
-            }
-        }
-        c.current_dir(&canon_cwd);
-    }
-    if let Some(ref explicit_env) = req.env {
-        match &policy.env {
-            ExecEnvPolicy::Clear => {
-                return Err(ProcError::Denied(
-                    "Exec-Interactive script env overrides require host `with_exec_env_allowlist` (default policy is `Clear`)"
-                        .to_string(),
-                ));
-            }
-            ExecEnvPolicy::ExplicitMap(_) => {
-                return Err(ProcError::Denied(
-                    "Exec-Interactive script env overrides are forbidden when host locks an explicit env map"
-                        .to_string(),
-                ));
-            }
-            ExecEnvPolicy::AllowKeys(allowed) => {
-                for k in explicit_env.keys() {
-                    if !allowed.contains(k) {
-                        return Err(ProcError::Denied(format!(
-                            "Exec-Interactive env key '{}' is not in host allowlist",
-                            k
-                        )));
-                    }
-                }
-            }
-            ExecEnvPolicy::Inherit => {}
-        }
-        for (k, v) in explicit_env {
-            if k.is_empty()
-                || k.contains('=')
-                || k.bytes().any(|b| b == 0)
-                || v.bytes().any(|b| b == 0)
-            {
-                return Err(ProcError::Denied(format!(
-                    "Exec-Interactive env entry '{}' is invalid",
-                    k
-                )));
-            }
-            if is_forbidden_exec_env_key(k) {
-                return Err(ProcError::Denied(format!(
-                    "Exec-Interactive env key '{}' is forbidden by security policy",
-                    k
-                )));
-            }
-        }
-        c.env_clear();
-        for (k, v) in explicit_env {
-            c.env(k, v);
-        }
-    } else {
-        apply_exec_env(&mut c, &policy.env, false);
-    }
+    let (prog, mut c) = build_exec_command(
+        "Exec-Interactive",
+        &req.argv,
+        req.cwd.as_deref(),
+        req.env.as_ref(),
+        allowlist,
+        policy,
+    )?;
     let mut child = c
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())

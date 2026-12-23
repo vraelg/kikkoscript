@@ -28,13 +28,23 @@ enum ParamDelivery {
 
 /// Per-escape-check cache holding memoized nominal handle-delivery modes and
 /// the lazily precomputed set of externally accessible non-opaque ADT
-/// `qualified_name`s (`R21-A-M2`), turning per-ADT visibility checks from
-/// `O(N^2)` into amortized `O(1)` while metering every table entry against
-/// `MAX_UNIFY_STEPS`.
+/// `qualified_name`s, turning per-ADT visibility checks from `O(N^2)` into
+/// amortized `O(1)` while metering every table entry against `MAX_UNIFY_STEPS`.
 #[derive(Default)]
 struct EscapeDeliveryCache {
     modes: HashMap<String, Vec<ParamDelivery>>,
     accessible_adts: Option<HashSet<String>>,
+}
+
+struct EscapeScanCtx<'a, 'b> {
+    fn_tags: &'a mut HashSet<u64>,
+    visited: &'a mut HashSet<(TyVarId, bool)>,
+    visited_row: &'a mut HashSet<(RowVarId, bool)>,
+    visited_named: &'a mut HashSet<String>,
+    delivery_memo: &'a mut EscapeDeliveryCache,
+    adt_vis: &'a super::AdtEscapeVisibility<'b>,
+    unify_steps: &'a mut usize,
+    span: &'a Span,
 }
 
 impl Unifier {
@@ -2597,78 +2607,30 @@ impl Unifier {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scan_field_row_non_handle_tags(
+    #[inline]
+    fn charge_escape_steps(unify_steps: &mut usize, delta: usize, span: &Span) -> Result<(), Syntax> {
+        super::cost::charge_unify_steps(
+            unify_steps,
+            delta,
+            "Type inference exceeded unification complexity limit while checking local effect escape",
+            span,
+        )
+    }
+
+    fn scan_smartmatch_escape(
         &self,
-        start_row: &FieldRow,
-        escaping_tags: &mut HashSet<u64>,
-        depth: usize,
-        visited: &mut HashSet<(TyVarId, bool)>,
-        visited_row: &mut HashSet<(RowVarId, bool)>,
-        visited_named: &mut HashSet<String>,
-        delivery_memo: &mut EscapeDeliveryCache,
-        adt_vis: &super::AdtEscapeVisibility<'_>,
-        unify_steps: &mut usize,
-        span: &Span,
+        sm: &super::traits::DeferredSmartMatch,
+        ctx: &mut EscapeScanCtx<'_, '_>,
     ) -> Result<(), Syntax> {
-        let mut cur = start_row;
-        loop {
-            *unify_steps = unify_steps.saturating_add(1);
-            if *unify_steps > super::MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit while checking local effect escape",
-                    span,
-                ));
-            }
-            match cur {
-                FieldRow::Empty => return Ok(()),
-                FieldRow::Extend { ty, tail, .. } => {
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        ty,
-                        None,
-                        None,
-                        escaping_tags,
-                        depth + 1,
-                        visited,
-                        visited_row,
-                        visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
-                    cur = tail;
-                }
-                FieldRow::Var(rv) => {
-                    if !visited_row.insert((*rv, false)) {
-                        return Ok(());
-                    }
-                    match self.arena.row_vars.get(rv.0) {
-                        Some(super::RowVarState::LinkField(next)) => cur = next,
-                        Some(super::RowVarState::UnboundField {
-                            homogeneous: Some(hom),
-                            ..
-                        }) => {
-                            return self.collect_effect_handles_and_fn_tags_inner(
-                                hom,
-                                None,
-                                None,
-                                escaping_tags,
-                                depth + 1,
-                                visited,
-                                visited_row,
-                                visited_named,
-                                delivery_memo,
-                                adt_vis,
-                                unify_steps,
-                                span,
-                            );
-                        }
-                        _ => return Ok(()),
-                    }
-                }
-            }
-        }
+        self.collect_effect_row_tag_ids(
+            &sm.eff,
+            ctx.fn_tags,
+            ctx.visited_row,
+            ctx.unify_steps,
+            ctx.span,
+        )?;
+        self.collect_effect_handles_and_fn_tags_inner(&sm.lhs_ty, None, None, 0, ctx)?;
+        self.collect_effect_handles_and_fn_tags_inner(&sm.rhs_ty, None, None, 0, ctx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2693,100 +2655,36 @@ impl Unifier {
         let mut visited: HashSet<(TyVarId, bool)> = HashSet::new();
         let mut visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
         let mut visited_named: HashSet<String> = HashSet::new();
-
-        self.collect_effect_row_tag_ids(
-            eff,
-            side_channel_tags,
-            &mut visited_row,
+        let mut ctx = EscapeScanCtx {
+            fn_tags: side_channel_tags,
+            visited: &mut visited,
+            visited_row: &mut visited_row,
+            visited_named: &mut visited_named,
+            delivery_memo,
+            adt_vis,
             unify_steps,
             span,
-        )?;
+        };
+
+        self.collect_effect_row_tag_ids(eff, ctx.fn_tags, ctx.visited_row, ctx.unify_steps, ctx.span)?;
         for extra_eff in extra_eff_rows {
             self.collect_effect_row_tag_ids(
                 extra_eff,
-                side_channel_tags,
-                &mut visited_row,
-                unify_steps,
-                span,
+                ctx.fn_tags,
+                ctx.visited_row,
+                ctx.unify_steps,
+                ctx.span,
             )?;
         }
 
         if let Some(sms) = pending_smartmatches {
             for sm in sms {
-                self.collect_effect_row_tag_ids(
-                    &sm.eff,
-                    side_channel_tags,
-                    &mut visited_row,
-                    unify_steps,
-                    span,
-                )?;
-                self.collect_effect_handles_and_fn_tags_inner(
-                    &sm.lhs_ty,
-                    None,
-                    None,
-                    side_channel_tags,
-                    0,
-                    &mut visited,
-                    &mut visited_row,
-                    &mut visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )?;
-                self.collect_effect_handles_and_fn_tags_inner(
-                    &sm.rhs_ty,
-                    None,
-                    None,
-                    side_channel_tags,
-                    0,
-                    &mut visited,
-                    &mut visited_row,
-                    &mut visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )?;
+                self.scan_smartmatch_escape(sm, &mut ctx)?;
             }
         } else {
             for sm_frame in &self.traits.smartmatch_stack {
                 for sm in sm_frame {
-                    self.collect_effect_row_tag_ids(
-                        &sm.eff,
-                        side_channel_tags,
-                        &mut visited_row,
-                        unify_steps,
-                        span,
-                    )?;
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        &sm.lhs_ty,
-                        None,
-                        None,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        &sm.rhs_ty,
-                        None,
-                        None,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
+                    self.scan_smartmatch_escape(sm, &mut ctx)?;
                 }
             }
         }
@@ -2798,75 +2696,46 @@ impl Unifier {
             let mut res_visited: HashSet<(TyVarId, bool)> = HashSet::new();
             let mut res_visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
             let mut res_visited_named: HashSet<String> = HashSet::new();
+            let mut res_ctx = EscapeScanCtx {
+                fn_tags: result_fn_tags,
+                visited: &mut res_visited,
+                visited_row: &mut res_visited_row,
+                visited_named: &mut res_visited_named,
+                delivery_memo: ctx.delivery_memo,
+                adt_vis: ctx.adt_vis,
+                unify_steps: ctx.unify_steps,
+                span: ctx.span,
+            };
             for result_ty in result_tys {
                 self.collect_effect_handles_and_fn_tags_inner(
                     result_ty,
                     Some(returned_handles),
                     Some(co_located_handles),
-                    result_fn_tags,
                     0,
-                    &mut res_visited,
-                    &mut res_visited_row,
-                    &mut res_visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
+                    &mut res_ctx,
                 )?;
             }
         }
 
         for non_handle_ty in non_handle_tys {
-            self.collect_effect_handles_and_fn_tags_inner(
-                non_handle_ty,
-                None,
-                None,
-                side_channel_tags,
-                0,
-                &mut visited,
-                &mut visited_row,
-                &mut visited_named,
-                delivery_memo,
-                adt_vis,
-                unify_steps,
-                span,
-            )?;
+            self.collect_effect_handles_and_fn_tags_inner(non_handle_ty, None, None, 0, &mut ctx)?;
         }
 
         for &(sym, _) in &self.scopes.live_mut_syms[..mut_bound] {
             if let Some(sch) = self.scopes.env.get(&sym) {
-                self.collect_effect_handles_and_fn_tags_inner(
-                    &sch.ty,
-                    None,
-                    None,
-                    side_channel_tags,
-                    0,
-                    &mut visited,
-                    &mut visited_row,
-                    &mut visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )?;
+                self.collect_effect_handles_and_fn_tags_inner(&sch.ty, None, None, 0, &mut ctx)?;
             }
         }
 
         // Scan every pre-existing outer `RowVarId` mutated during this scope
-        // (`R18-C1`, metered unconditionally per entry per `R19-A-L1`). Bare
-        // outer row variables never deliver an `EffectHandle`.
+        // (metered unconditionally per entry). Bare outer row variables never
+        // deliver an `EffectHandle`.
         let mut seen_mut_row: HashSet<RowVarId> = HashSet::new();
         let row_log_start = frame
             .pre_mut_row_log_len
             .min(self.effects.mutated_row_vars.len());
         for &rv in &self.effects.mutated_row_vars[row_log_start..] {
-            *unify_steps = unify_steps.saturating_add(1);
-            if *unify_steps > super::MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit while checking local effect escape",
-                    span,
-                ));
-            }
+            Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
             if rv.0 >= frame.pre_row_vars_len || !seen_mut_row.insert(rv) {
                 continue;
             }
@@ -2874,51 +2743,27 @@ impl Unifier {
                 Some(super::RowVarState::LinkEffect(erow)) => {
                     self.collect_effect_row_tag_ids(
                         erow,
-                        side_channel_tags,
-                        &mut visited_row,
-                        unify_steps,
-                        span,
+                        ctx.fn_tags,
+                        ctx.visited_row,
+                        ctx.unify_steps,
+                        ctx.span,
                     )?;
                 }
                 Some(super::RowVarState::LinkField(frow)) => {
-                    self.scan_field_row_non_handle_tags(
-                        frow,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
+                    self.scan_field_row_escape(frow, true, None, None, true, 0, &mut ctx)?;
                 }
                 Some(super::RowVarState::UnboundField {
                     homogeneous: Some(hom),
                     ..
                 }) => {
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        hom,
-                        None,
-                        None,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(hom, None, None, 0, &mut ctx)?;
                 }
                 _ => {}
             }
         }
 
-        // Scan every pre-existing outer `TyVarId` mutated during this scope
-        // (`R18-C1`, `R19-B-C1`, `R19-A-L1`), deduplicated by pruned root.
+        // Scan every pre-existing outer `TyVarId` mutated during this scope,
+        // deduplicated by pruned root and metered unconditionally per entry.
         // Mutated outer unification variables are non-handle-delivering side
         // channels (including sealed `opaque` box setters and outer
         // `EffectHandle` payloads) and MUST NEVER use `run_colocated_branch_scan`
@@ -2928,13 +2773,7 @@ impl Unifier {
             .pre_mut_ty_log_len
             .min(self.effects.mutated_ty_vars.len());
         for &tv in &self.effects.mutated_ty_vars[ty_log_start..] {
-            *unify_steps = unify_steps.saturating_add(1);
-            if *unify_steps > super::MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit while checking local effect escape",
-                    span,
-                ));
-            }
+            Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
             if tv.0 >= frame.pre_ty_vars_len {
                 continue;
             }
@@ -2945,13 +2784,7 @@ impl Unifier {
                     chain_seen = true;
                     break;
                 }
-                *unify_steps = unify_steps.saturating_add(1);
-                if *unify_steps > super::MAX_UNIFY_STEPS {
-                    return Err(Syntax::error(
-                        "Type inference exceeded unification complexity limit while checking local effect escape",
-                        span,
-                    ));
-                }
+                Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
                 match self.arena.ty_vars.get(cur_id.0) {
                     Some(super::TyVarState::Link(Ty::Var(next_id))) => {
                         cur_id = *next_id;
@@ -2970,15 +2803,8 @@ impl Unifier {
                         &Ty::Var(cur_id),
                         None,
                         None,
-                        side_channel_tags,
                         0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
+                        &mut ctx,
                     )?;
                 }
                 Some(super::TyVarState::Link(target)) => {
@@ -3000,20 +2826,7 @@ impl Unifier {
                     ) {
                         continue;
                     }
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        target,
-                        None,
-                        None,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(target, None, None, 0, &mut ctx)?;
                 }
                 _ => {}
             }
@@ -3021,118 +2834,57 @@ impl Unifier {
 
         // Scan every dynamically-dispatched escape payload (`raise`, `warn`,
         // `k.restart`, `k.try-restart`, instantiated/linked sink type/row vars,
-        // and solved sink trait constraints) observed inside this scope
-        // (`R19-B-C2`, `R20-B-C1`, `R20-A-C1`).
+        // and solved sink trait constraints) observed inside this scope.
         let payload_log_start = frame
             .pre_payload_log_len
             .min(self.effects.escape_payloads.len());
         for payload in &self.effects.escape_payloads[payload_log_start..] {
-            *unify_steps = unify_steps.saturating_add(1);
-            if *unify_steps > super::MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit while checking local effect escape",
-                    span,
-                ));
-            }
+            Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
             match payload {
                 super::EscapePayload::Ty(payload_ty) => {
                     self.collect_effect_handles_and_fn_tags_inner(
-                        payload_ty,
-                        None,
-                        None,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
+                        payload_ty, None, None, 0, &mut ctx,
                     )?;
                 }
                 super::EscapePayload::EffectRow(erow) => {
                     self.collect_effect_row_tag_ids(
                         erow,
-                        side_channel_tags,
-                        &mut visited_row,
-                        unify_steps,
-                        span,
+                        ctx.fn_tags,
+                        ctx.visited_row,
+                        ctx.unify_steps,
+                        ctx.span,
                     )?;
                 }
                 super::EscapePayload::FieldRow(frow) => {
-                    self.scan_field_row_non_handle_tags(
-                        frow,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
+                    self.scan_field_row_escape(frow, true, None, None, true, 0, &mut ctx)?;
                 }
             }
         }
 
         // Scan any still-pending trait constraint created within this effect
         // scope (`wc.id >= frame.pre_constraint_id`) that may resolve to an
-        // escape-sink `impl` or local given dictionary (`R20-B-C1`, `R21-B-C3`).
-        // Pre-existing outer constraints (`wc.id < frame.pre_constraint_id`)
-        // cannot statically contain tags declared after `push_effect_scope()`,
-        // and any mutation to their type/row variables inside this scope is
-        // already scanned unconditionally via `mutated_ty_vars`/`mutated_row_vars`.
+        // escape-sink `impl` or local given dictionary. Pre-existing outer
+        // constraints (`wc.id < frame.pre_constraint_id`) cannot statically
+        // contain tags declared after `push_effect_scope()`, and any mutation
+        // to their type/row variables inside this scope is already scanned
+        // unconditionally via `mutated_ty_vars`/`mutated_row_vars`.
         for wc_frame in &self.traits.wanted_stack {
             for wc in wc_frame {
-                *unify_steps = unify_steps.saturating_add(1);
-                if *unify_steps > super::MAX_UNIFY_STEPS {
-                    return Err(Syntax::error(
-                        "Type inference exceeded unification complexity limit while checking local effect escape",
-                        span,
-                    ));
-                }
+                Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
                 if wc.id < frame.pre_constraint_id || !self.wanted_may_hit_escape_sink_impl(wc) {
                     continue;
                 }
-                self.collect_effect_handles_and_fn_tags_inner(
-                    &wc.ty,
-                    None,
-                    None,
-                    side_channel_tags,
-                    0,
-                    &mut visited,
-                    &mut visited_row,
-                    &mut visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )?;
+                self.collect_effect_handles_and_fn_tags_inner(&wc.ty, None, None, 0, &mut ctx)?;
                 if let Some(ref mty) = wc.method_ty {
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        mty,
-                        None,
-                        None,
-                        side_channel_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(mty, None, None, 0, &mut ctx)?;
                 }
                 if let Some(ref weff) = wc.effect {
                     self.collect_effect_row_tag_ids(
                         weff,
-                        side_channel_tags,
-                        &mut visited_row,
-                        unify_steps,
-                        span,
+                        ctx.fn_tags,
+                        ctx.visited_row,
+                        ctx.unify_steps,
+                        ctx.span,
                     )?;
                 }
             }
@@ -3309,69 +3061,32 @@ impl Unifier {
         let mut unify_steps = self.limits.unify_steps;
         let mut_bound = pre_mut_len.min(self.scopes.live_mut_syms.len());
         let scan_res: Result<(), Syntax> = (|| {
+            let adt_vis = super::AdtEscapeVisibility::ActiveScope;
+            let mut ctx = EscapeScanCtx {
+                fn_tags: &mut leaked_tags,
+                visited: &mut visited,
+                visited_row: &mut visited_row,
+                visited_named: &mut visited_named,
+                delivery_memo: &mut delivery_memo,
+                adt_vis: &adt_vis,
+                unify_steps: &mut unify_steps,
+                span,
+            };
             self.collect_effect_row_tag_ids(
                 eff,
-                &mut leaked_tags,
-                &mut visited_row,
-                &mut unify_steps,
-                span,
+                ctx.fn_tags,
+                ctx.visited_row,
+                ctx.unify_steps,
+                ctx.span,
             )?;
-            let adt_vis = super::AdtEscapeVisibility::ActiveScope;
             for &(sym, _) in &self.scopes.live_mut_syms[..mut_bound] {
                 if let Some(sch) = self.scopes.env.get(&sym) {
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        &sch.ty,
-                        None,
-                        None,
-                        &mut leaked_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        &mut delivery_memo,
-                        &adt_vis,
-                        &mut unify_steps,
-                        span,
-                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(&sch.ty, None, None, 0, &mut ctx)?;
                 }
             }
             for frame in &self.traits.smartmatch_stack {
                 for sm in frame {
-                    self.collect_effect_row_tag_ids(
-                        &sm.eff,
-                        &mut leaked_tags,
-                        &mut visited_row,
-                        &mut unify_steps,
-                        span,
-                    )?;
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        &sm.lhs_ty,
-                        None,
-                        None,
-                        &mut leaked_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        &mut delivery_memo,
-                        &adt_vis,
-                        &mut unify_steps,
-                        span,
-                    )?;
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        &sm.rhs_ty,
-                        None,
-                        None,
-                        &mut leaked_tags,
-                        0,
-                        &mut visited,
-                        &mut visited_row,
-                        &mut visited_named,
-                        &mut delivery_memo,
-                        &adt_vis,
-                        &mut unify_steps,
-                        span,
-                    )?;
+                    self.scan_smartmatch_escape(sm, &mut ctx)?;
                 }
             }
             Ok(())
@@ -3431,7 +3146,7 @@ impl Unifier {
     /// Collects every non-opaque, unsealed `TypeDef::Adt` canonical name
     /// publicly exported by `exports` (or any transitively nested exported
     /// submodule) into `out`, metering every module/type entry against
-    /// `MAX_UNIFY_STEPS` (`R20-B-C2`, `R21-A-M2`).
+    /// `MAX_UNIFY_STEPS`.
     fn collect_module_exported_adt_qnames(
         exports: &super::ModuleExports,
         out: &mut HashSet<String>,
@@ -3594,10 +3309,9 @@ impl Unifier {
     }
 
     /// Returns `true` iff callers outside the exiting scope/module can
-    /// legally import or pattern-match `adt`'s constructors (`R20-B-C2`,
-    /// `R21-A-M2`). Private/out-of-scope non-opaque ADTs MUST NOT deliver
-    /// handles because callers cannot destructure them to obtain the wrapped
-    /// `EffectHandle`.
+    /// legally import or pattern-match `adt`'s constructors. Private/out-of-scope
+    /// non-opaque ADTs MUST NOT deliver handles because callers cannot
+    /// destructure them to obtain the wrapped `EffectHandle`.
     fn is_adt_accessible_for_escape(
         &self,
         adt: &super::AdtDef,
@@ -3629,7 +3343,7 @@ impl Unifier {
     /// nominal `TypeDef` (`UnconditionalProduct`, `CoLocatedBranch`, or `None`),
     /// distinct from algebraic subtyping variance so double-negated callbacks,
     /// double-negated types, opaque wrappers, and private/out-of-scope ADTs
-    /// (`R20-B-C2`) never forge handle ownership.
+    /// never forge handle ownership.
     ///
     /// Threads cumulative `depth` across all mutual recursion with
     /// `scan_pte_handle_delivery` and `mark_pte_vars_disallowed`, failing closed
@@ -4297,7 +4011,7 @@ impl Unifier {
     }
 
     /// Scans a borrowed [`TypeDef`] body (and any transitively referenced
-    /// nominal types) for concrete generative effect tag IDs (`R18-C2`).
+    /// nominal types) for concrete generative effect tag IDs.
     pub(super) fn collect_type_def_ref_effect_tags(
         &self,
         def: &TypeDef,
@@ -4373,7 +4087,7 @@ impl Unifier {
     /// Walks a normalized `ImplDef::target_template` (whose `Ty::Var` /
     /// `RowVarId` slots are template parameter indices rather than arena IDs)
     /// to collect every concrete generative `EffectTag` ID reachable directly
-    /// or inside referenced `Ty::Named` bodies (`R18-C2`).
+    /// or inside referenced `Ty::Named` bodies.
     pub(super) fn collect_template_ty_effect_tags(
         &self,
         ty: &Ty,
@@ -4562,24 +4276,122 @@ impl Unifier {
         let mut local_visited: HashSet<(TyVarId, bool)> = HashSet::new();
         let mut local_visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
         let mut local_visited_named: HashSet<String> = HashSet::new();
-        self.collect_effect_handles_and_fn_tags_inner(
-            branch_ty,
-            Some(&mut local_handles),
-            Some(co_located_handles),
-            &mut local_fn_tags,
-            depth,
-            &mut local_visited,
-            &mut local_visited_row,
-            &mut local_visited_named,
+        let mut local_ctx = EscapeScanCtx {
+            fn_tags: &mut local_fn_tags,
+            visited: &mut local_visited,
+            visited_row: &mut local_visited_row,
+            visited_named: &mut local_visited_named,
             delivery_memo,
             adt_vis,
             unify_steps,
             span,
+        };
+        self.collect_effect_handles_and_fn_tags_inner(
+            branch_ty,
+            Some(&mut local_handles),
+            Some(co_located_handles),
+            depth,
+            &mut local_ctx,
         )?;
         co_located_handles.extend(local_handles.iter().copied());
         for tag_id in local_fn_tags {
             if !local_handles.contains(&tag_id) {
                 parent_fn_tags.insert(tag_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_colocated_or_non_handle(
+        &self,
+        ty: &Ty,
+        positive: bool,
+        co_located_handles: Option<&mut HashSet<u64>>,
+        depth: usize,
+        ctx: &mut EscapeScanCtx<'_, '_>,
+    ) -> Result<(), Syntax> {
+        if positive {
+            if let Some(co) = co_located_handles {
+                return self.run_colocated_branch_scan(
+                    ty,
+                    co,
+                    ctx.fn_tags,
+                    depth,
+                    ctx.delivery_memo,
+                    ctx.adt_vis,
+                    ctx.unify_steps,
+                    ctx.span,
+                );
+            }
+        }
+        self.collect_effect_handles_and_fn_tags_inner(ty, None, None, depth, ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_field_row_escape(
+        &self,
+        row: &FieldRow,
+        is_record: bool,
+        mut handles: Option<&mut HashSet<u64>>,
+        mut co_located_handles: Option<&mut HashSet<u64>>,
+        charge_first: bool,
+        depth: usize,
+        ctx: &mut EscapeScanCtx<'_, '_>,
+    ) -> Result<(), Syntax> {
+        let positive = handles.is_some();
+        let mut cur_row = row;
+        let mut first = true;
+        loop {
+            if charge_first || !first {
+                Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
+            }
+            first = false;
+            match cur_row {
+                FieldRow::Empty => break,
+                FieldRow::Extend { ty: v, tail, .. } => {
+                    if is_record {
+                        self.collect_effect_handles_and_fn_tags_inner(
+                            v,
+                            handles.as_deref_mut(),
+                            co_located_handles.as_deref_mut(),
+                            depth + 1,
+                            ctx,
+                        )?;
+                    } else {
+                        self.scan_colocated_or_non_handle(
+                            v,
+                            positive,
+                            co_located_handles.as_deref_mut(),
+                            depth + 1,
+                            ctx,
+                        )?;
+                    }
+                    cur_row = tail;
+                }
+                FieldRow::Var(rv) => {
+                    if !ctx.visited_row.insert((*rv, positive)) {
+                        break;
+                    }
+                    match self.arena.row_vars.get(rv.0) {
+                        Some(super::RowVarState::LinkField(next)) => {
+                            cur_row = next;
+                        }
+                        Some(super::RowVarState::UnboundField {
+                            homogeneous: Some(hom),
+                            ..
+                        }) => {
+                            self.collect_effect_handles_and_fn_tags_inner(
+                                hom,
+                                None,
+                                None,
+                                depth + 1,
+                                ctx,
+                            )?;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
             }
         }
         Ok(())
@@ -4603,52 +4415,32 @@ impl Unifier {
     ///   non-opaque `Ty::Named` such as `Option` and `Result`) run a branch-local
     ///   scan cancelling co-located thunks without promoting handles to siblings,
     ///   ONLY when both `handles` and `co_located_handles` are `Some`.
-    #[allow(clippy::too_many_arguments)]
     fn collect_effect_handles_and_fn_tags_inner(
         &self,
         ty: &Ty,
         mut handles: Option<&mut HashSet<u64>>,
         mut co_located_handles: Option<&mut HashSet<u64>>,
-        fn_tags: &mut HashSet<u64>,
         depth: usize,
-        visited: &mut HashSet<(TyVarId, bool)>,
-        visited_row: &mut HashSet<(RowVarId, bool)>,
-        visited_named: &mut HashSet<String>,
-        delivery_memo: &mut EscapeDeliveryCache,
-        adt_vis: &super::AdtEscapeVisibility<'_>,
-        unify_steps: &mut usize,
-        span: &Span,
+        ctx: &mut EscapeScanCtx<'_, '_>,
     ) -> Result<(), Syntax> {
         if depth > super::MAX_TY_WALK_DEPTH {
             return Err(Syntax::error(
                 "Type inference exceeded maximum type nesting depth while checking local effect escape",
-                span,
+                ctx.span,
             ));
         }
-        *unify_steps = unify_steps.saturating_add(1);
-        if *unify_steps > super::MAX_UNIFY_STEPS {
-            return Err(Syntax::error(
-                "Type inference exceeded unification complexity limit while checking local effect escape",
-                span,
-            ));
-        }
+        Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
         let positive = handles.is_some();
         match ty {
             Ty::Var(start_id) => {
                 let mut cur_id = *start_id;
                 let mut first = true;
                 loop {
-                    if !visited.insert((cur_id, positive)) {
+                    if !ctx.visited.insert((cur_id, positive)) {
                         return Ok(());
                     }
                     if !first {
-                        *unify_steps = unify_steps.saturating_add(1);
-                        if *unify_steps > super::MAX_UNIFY_STEPS {
-                            return Err(Syntax::error(
-                                "Type inference exceeded unification complexity limit while checking local effect escape",
-                                span,
-                            ));
-                        }
+                        Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
                     }
                     first = false;
                     match self.arena.ty_vars.get(cur_id.0) {
@@ -4660,15 +4452,8 @@ impl Unifier {
                                 target,
                                 handles,
                                 co_located_handles,
-                                fn_tags,
                                 depth + 1,
-                                visited,
-                                visited_row,
-                                visited_named,
-                                delivery_memo,
-                                adt_vis,
-                                unify_steps,
-                                span,
+                                ctx,
                             );
                         }
                         Some(super::TyVarState::Unbound {
@@ -4679,15 +4464,8 @@ impl Unifier {
                                     fty,
                                     None,
                                     None,
-                                    fn_tags,
                                     depth + 1,
-                                    visited,
-                                    visited_row,
-                                    visited_named,
-                                    delivery_memo,
-                                    adt_vis,
-                                    unify_steps,
-                                    span,
+                                    ctx,
                                 )?;
                             }
                             if let Some(ref hom) = rc.homogeneous {
@@ -4695,15 +4473,8 @@ impl Unifier {
                                     hom,
                                     None,
                                     None,
-                                    fn_tags,
                                     depth + 1,
-                                    visited,
-                                    visited_row,
-                                    visited_named,
-                                    delivery_memo,
-                                    adt_vis,
-                                    unify_steps,
-                                    span,
+                                    ctx,
                                 )?;
                             }
                             return Ok(());
@@ -4719,92 +4490,40 @@ impl Unifier {
                         co.insert(tag.id);
                     }
                 }
-                self.collect_effect_handles_and_fn_tags_inner(
-                    arg,
-                    None,
-                    None,
-                    fn_tags,
-                    depth + 1,
-                    visited,
-                    visited_row,
-                    visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )?;
-                self.collect_effect_handles_and_fn_tags_inner(
-                    ret,
-                    None,
-                    None,
-                    fn_tags,
-                    depth + 1,
-                    visited,
-                    visited_row,
-                    visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )
+                self.collect_effect_handles_and_fn_tags_inner(arg, None, None, depth + 1, ctx)?;
+                self.collect_effect_handles_and_fn_tags_inner(ret, None, None, depth + 1, ctx)
             }
             Ty::Function { arg, ret, effect } => {
                 self.collect_effect_row_tag_ids(
                     effect,
-                    fn_tags,
-                    visited_row,
-                    unify_steps,
-                    span,
+                    ctx.fn_tags,
+                    ctx.visited_row,
+                    ctx.unify_steps,
+                    ctx.span,
                 )?;
-                self.collect_effect_handles_and_fn_tags_inner(
-                    arg,
-                    None,
-                    None,
-                    fn_tags,
-                    depth + 1,
-                    visited,
-                    visited_row,
-                    visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )?;
-                self.collect_effect_handles_and_fn_tags_inner(
-                    ret,
-                    None,
-                    None,
-                    fn_tags,
-                    depth + 1,
-                    visited,
-                    visited_row,
-                    visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )
+                self.collect_effect_handles_and_fn_tags_inner(arg, None, None, depth + 1, ctx)?;
+                self.collect_effect_handles_and_fn_tags_inner(ret, None, None, depth + 1, ctx)
             }
             Ty::Named(name, xs) => {
                 self.collect_type_def_effect_tags(
                     name,
-                    fn_tags,
-                    visited_named,
+                    ctx.fn_tags,
+                    ctx.visited_named,
                     depth + 1,
-                    unify_steps,
-                    span,
+                    ctx.unify_steps,
+                    ctx.span,
                 )?;
                 if !xs.is_empty() {
                     if positive {
                         let mut visiting = HashSet::new();
                         let (modes, _) = self.type_def_handle_delivery_modes(
                             name,
-                            delivery_memo,
+                            ctx.delivery_memo,
                             &mut visiting,
-                            adt_vis,
+                            ctx.adt_vis,
                             depth + 1,
-                            unify_steps,
-                            span,
+                            ctx.unify_steps,
+                            ctx.span,
                         )?;
                         let has_modes = modes.len() == xs.len();
                         for (idx, x) in xs.iter().enumerate() {
@@ -4819,60 +4538,26 @@ impl Unifier {
                                         x,
                                         handles.as_deref_mut(),
                                         co_located_handles.as_deref_mut(),
-                                        fn_tags,
                                         depth + 1,
-                                        visited,
-                                        visited_row,
-                                        visited_named,
-                                        delivery_memo,
-                                        adt_vis,
-                                        unify_steps,
-                                        span,
+                                        ctx,
                                     )?;
                                 }
                                 ParamDelivery::CoLocatedBranch => {
-                                    if let Some(co) = co_located_handles.as_deref_mut() {
-                                        self.run_colocated_branch_scan(
-                                            x,
-                                            co,
-                                            fn_tags,
-                                            depth + 1,
-                                            delivery_memo,
-                                            adt_vis,
-                                            unify_steps,
-                                            span,
-                                        )?;
-                                    } else {
-                                        self.collect_effect_handles_and_fn_tags_inner(
-                                            x,
-                                            None,
-                                            None,
-                                            fn_tags,
-                                            depth + 1,
-                                            visited,
-                                            visited_row,
-                                            visited_named,
-                                            delivery_memo,
-                                            adt_vis,
-                                            unify_steps,
-                                            span,
-                                        )?;
-                                    }
+                                    self.scan_colocated_or_non_handle(
+                                        x,
+                                        true,
+                                        co_located_handles.as_deref_mut(),
+                                        depth + 1,
+                                        ctx,
+                                    )?;
                                 }
                                 ParamDelivery::None => {
                                     self.collect_effect_handles_and_fn_tags_inner(
                                         x,
                                         None,
                                         None,
-                                        fn_tags,
                                         depth + 1,
-                                        visited,
-                                        visited_row,
-                                        visited_named,
-                                        delivery_memo,
-                                        adt_vis,
-                                        unify_steps,
-                                        span,
+                                        ctx,
                                     )?;
                                 }
                             }
@@ -4883,15 +4568,8 @@ impl Unifier {
                                 x,
                                 None,
                                 None,
-                                fn_tags,
                                 depth + 1,
-                                visited,
-                                visited_row,
-                                visited_named,
-                                delivery_memo,
-                                adt_vis,
-                                unify_steps,
-                                span,
+                                ctx,
                             )?;
                         }
                     }
@@ -4904,372 +4582,55 @@ impl Unifier {
                         x,
                         handles.as_deref_mut(),
                         co_located_handles.as_deref_mut(),
-                        fn_tags,
                         depth + 1,
-                        visited,
-                        visited_row,
-                        visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
+                        ctx,
                     )?;
                 }
                 Ok(())
             }
             Ty::Union(xs) => {
                 for x in xs {
-                    if positive {
-                        if let Some(co) = co_located_handles.as_deref_mut() {
-                            self.run_colocated_branch_scan(
-                                x,
-                                co,
-                                fn_tags,
-                                depth + 1,
-                                delivery_memo,
-                                adt_vis,
-                                unify_steps,
-                                span,
-                            )?;
-                        } else {
-                            self.collect_effect_handles_and_fn_tags_inner(
-                                x,
-                                None,
-                                None,
-                                fn_tags,
-                                depth + 1,
-                                visited,
-                                visited_row,
-                                visited_named,
-                                delivery_memo,
-                                adt_vis,
-                                unify_steps,
-                                span,
-                            )?;
-                        }
-                    } else {
-                        self.collect_effect_handles_and_fn_tags_inner(
-                            x,
-                            None,
-                            None,
-                            fn_tags,
-                            depth + 1,
-                            visited,
-                            visited_row,
-                            visited_named,
-                            delivery_memo,
-                            adt_vis,
-                            unify_steps,
-                            span,
-                        )?;
-                    }
+                    self.scan_colocated_or_non_handle(
+                        x,
+                        positive,
+                        co_located_handles.as_deref_mut(),
+                        depth + 1,
+                        ctx,
+                    )?;
                 }
                 Ok(())
             }
             Ty::Intersection(xs) => {
                 for x in xs {
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        x,
-                        None,
-                        None,
-                        fn_tags,
-                        depth + 1,
-                        visited,
-                        visited_row,
-                        visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(x, None, None, depth + 1, ctx)?;
                 }
                 Ok(())
             }
-            Ty::List(x) | Ty::Set(x) => {
-                if positive {
-                    if let Some(co) = co_located_handles.as_deref_mut() {
-                        self.run_colocated_branch_scan(
-                            x,
-                            co,
-                            fn_tags,
-                            depth + 1,
-                            delivery_memo,
-                            adt_vis,
-                            unify_steps,
-                            span,
-                        )
-                    } else {
-                        self.collect_effect_handles_and_fn_tags_inner(
-                            x,
-                            None,
-                            None,
-                            fn_tags,
-                            depth + 1,
-                            visited,
-                            visited_row,
-                            visited_named,
-                            delivery_memo,
-                            adt_vis,
-                            unify_steps,
-                            span,
-                        )
-                    }
-                } else {
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        x,
-                        None,
-                        None,
-                        fn_tags,
-                        depth + 1,
-                        visited,
-                        visited_row,
-                        visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )
-                }
-            }
-            Ty::Neg(x) => self.collect_effect_handles_and_fn_tags_inner(
+            Ty::List(x) | Ty::Set(x) => self.scan_colocated_or_non_handle(
                 x,
-                None,
-                None,
-                fn_tags,
+                positive,
+                co_located_handles.as_deref_mut(),
                 depth + 1,
-                visited,
-                visited_row,
-                visited_named,
-                delivery_memo,
-                adt_vis,
-                unify_steps,
-                span,
+                ctx,
             ),
+            Ty::Neg(x) => {
+                self.collect_effect_handles_and_fn_tags_inner(x, None, None, depth + 1, ctx)
+            }
             Ty::Map(k, v) => {
-                self.collect_effect_handles_and_fn_tags_inner(
-                    k,
-                    None,
-                    None,
-                    fn_tags,
+                self.collect_effect_handles_and_fn_tags_inner(k, None, None, depth + 1, ctx)?;
+                self.scan_colocated_or_non_handle(
+                    v,
+                    positive,
+                    co_located_handles.as_deref_mut(),
                     depth + 1,
-                    visited,
-                    visited_row,
-                    visited_named,
-                    delivery_memo,
-                    adt_vis,
-                    unify_steps,
-                    span,
-                )?;
-                if positive {
-                    if let Some(co) = co_located_handles.as_deref_mut() {
-                        self.run_colocated_branch_scan(
-                            v,
-                            co,
-                            fn_tags,
-                            depth + 1,
-                            delivery_memo,
-                            adt_vis,
-                            unify_steps,
-                            span,
-                        )
-                    } else {
-                        self.collect_effect_handles_and_fn_tags_inner(
-                            v,
-                            None,
-                            None,
-                            fn_tags,
-                            depth + 1,
-                            visited,
-                            visited_row,
-                            visited_named,
-                            delivery_memo,
-                            adt_vis,
-                            unify_steps,
-                            span,
-                        )
-                    }
-                } else {
-                    self.collect_effect_handles_and_fn_tags_inner(
-                        v,
-                        None,
-                        None,
-                        fn_tags,
-                        depth + 1,
-                        visited,
-                        visited_row,
-                        visited_named,
-                        delivery_memo,
-                        adt_vis,
-                        unify_steps,
-                        span,
-                    )
-                }
+                    ctx,
+                )
             }
             Ty::Record(row) => {
-                let mut cur_row = row;
-                let mut first = true;
-                loop {
-                    if !first {
-                        *unify_steps = unify_steps.saturating_add(1);
-                        if *unify_steps > super::MAX_UNIFY_STEPS {
-                            return Err(Syntax::error(
-                                "Type inference exceeded unification complexity limit while checking local effect escape",
-                                span,
-                            ));
-                        }
-                    }
-                    first = false;
-                    match cur_row {
-                        FieldRow::Empty => break,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            self.collect_effect_handles_and_fn_tags_inner(
-                                v,
-                                handles.as_deref_mut(),
-                                co_located_handles.as_deref_mut(),
-                                fn_tags,
-                                depth + 1,
-                                visited,
-                                visited_row,
-                                visited_named,
-                                delivery_memo,
-                                adt_vis,
-                                unify_steps,
-                                span,
-                            )?;
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert((*rv, positive)) {
-                                break;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    self.collect_effect_handles_and_fn_tags_inner(
-                                        hom,
-                                        None,
-                                        None,
-                                        fn_tags,
-                                        depth + 1,
-                                        visited,
-                                        visited_row,
-                                        visited_named,
-                                        delivery_memo,
-                                        adt_vis,
-                                        unify_steps,
-                                        span,
-                                    )?;
-                                    break;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                Ok(())
+                self.scan_field_row_escape(row, true, handles, co_located_handles, false, depth, ctx)
             }
             Ty::Variant(row) => {
-                let mut cur_row = row;
-                let mut first = true;
-                loop {
-                    if !first {
-                        *unify_steps = unify_steps.saturating_add(1);
-                        if *unify_steps > super::MAX_UNIFY_STEPS {
-                            return Err(Syntax::error(
-                                "Type inference exceeded unification complexity limit while checking local effect escape",
-                                span,
-                            ));
-                        }
-                    }
-                    first = false;
-                    match cur_row {
-                        FieldRow::Empty => break,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            if positive {
-                                if let Some(co) = co_located_handles.as_deref_mut() {
-                                    self.run_colocated_branch_scan(
-                                        v,
-                                        co,
-                                        fn_tags,
-                                        depth + 1,
-                                        delivery_memo,
-                                        adt_vis,
-                                        unify_steps,
-                                        span,
-                                    )?;
-                                } else {
-                                    self.collect_effect_handles_and_fn_tags_inner(
-                                        v,
-                                        None,
-                                        None,
-                                        fn_tags,
-                                        depth + 1,
-                                        visited,
-                                        visited_row,
-                                        visited_named,
-                                        delivery_memo,
-                                        adt_vis,
-                                        unify_steps,
-                                        span,
-                                    )?;
-                                }
-                            } else {
-                                self.collect_effect_handles_and_fn_tags_inner(
-                                    v,
-                                    None,
-                                    None,
-                                    fn_tags,
-                                    depth + 1,
-                                    visited,
-                                    visited_row,
-                                    visited_named,
-                                    delivery_memo,
-                                    adt_vis,
-                                    unify_steps,
-                                    span,
-                                )?;
-                            }
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert((*rv, positive)) {
-                                break;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    self.collect_effect_handles_and_fn_tags_inner(
-                                        hom,
-                                        None,
-                                        None,
-                                        fn_tags,
-                                        depth + 1,
-                                        visited,
-                                        visited_row,
-                                        visited_named,
-                                        delivery_memo,
-                                        adt_vis,
-                                        unify_steps,
-                                        span,
-                                    )?;
-                                    break;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                Ok(())
+                self.scan_field_row_escape(row, false, handles, co_located_handles, false, depth, ctx)
             }
             _ => Ok(()),
         }
@@ -5957,9 +5318,9 @@ impl Unifier {
     }
 
     /// Looks up the canonical qualified name of an in-scope nominal `record`
-    /// in O(1) with zero allocation (`R20-A-H1`) so Maranget exhaustiveness
-    /// preserves nominal record identity (including aliased imports) without
-    /// copying all declared records per match.
+    /// in O(1) with zero allocation so Maranget exhaustiveness preserves
+    /// nominal record identity (including aliased imports) without copying all
+    /// declared records per match.
     pub(super) fn nominal_record_qname(&self, name: &str) -> Option<&str> {
         match self.scopes.type_defs.get(name) {
             Some(TypeDef::Record(rdef)) => Some(rdef.qualified_name.as_str()),
@@ -5976,7 +5337,7 @@ impl Unifier {
 
     /// Builds a zero-allocation [`crate::compiler::exhaust::ExhaustLookup`]
     /// adapter borrowing `self` for Maranget pattern lowering and ADT
-    /// constructor resolution (`R20-A-H1`).
+    /// constructor resolution.
     pub(super) fn exhaust_lookup(&mut self) -> UnifierExhaustLookup<'_> {
         UnifierExhaustLookup {
             unifier: self,
@@ -6065,7 +5426,7 @@ impl Unifier {
     /// exhaustiveness and dead-arm checking, returning `(info, budget_exhausted)`.
     /// Sealed opaque types return `(None, false)` so external callers cannot
     /// pattern-match on them, while budget exhaustion returns `(None, true)`
-    /// BEFORE cloning large declarations (`R19-A-H2`).
+    /// BEFORE cloning large declarations.
     pub(super) fn resolve_adt_ctors_for_exhaust_checked(
         &mut self,
         type_name: &str,

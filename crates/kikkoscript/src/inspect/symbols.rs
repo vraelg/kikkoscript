@@ -934,6 +934,89 @@ pub(super) fn extract_raw_root_pub_locals(tree: &Spanned<TokenTree>) -> HashSet<
 /// populating `macro_defs` (for subsequent unqualified invocations) alongside
 /// cross-file `DefinitionLink`s, `HoverEntry`s, and `SymbolOccurrence`s.
 #[allow(clippy::too_many_arguments)]
+fn push_sibling_macro_ref(
+    mod_name: &str,
+    mname: &str,
+    origin: TextRange,
+    target: TextRange,
+    path: &str,
+    doc: Option<&str>,
+    role: OccurrenceRole,
+    hovers: &mut Vec<HoverEntry>,
+    definitions: &mut Vec<DefinitionLink>,
+    occurrences: &mut Vec<SymbolOccurrence>,
+) {
+    definitions.push(DefinitionLink {
+        origin,
+        target,
+        target_path: Some(path.to_string()),
+    });
+    hovers.push(HoverEntry {
+        range: origin,
+        contents: format_sig_hover(&format!("{}.{}", mod_name, mname), "macro", doc),
+    });
+    occurrences.push(SymbolOccurrence {
+        key: SymbolTargetKey::Anchored {
+            path: path.to_string(),
+            start_byte: target.start_byte,
+            end_byte: target.end_byte,
+        },
+        name: mname.to_string(),
+        range: origin,
+        role,
+        kind: SymbolKindTag::Macro,
+        is_exported: true,
+        is_builtin: false,
+        target_path: Some(path.to_string()),
+        target_range: Some(target),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_qualified_macro_items<'a>(
+    items: &'a [Spanned<TokenTree>],
+    user_source: &Arc<Source>,
+    sibling_macros: &HashMap<(String, String), (TextRange, String, Option<String>)>,
+    hovers: &mut Vec<HoverEntry>,
+    definitions: &mut Vec<DefinitionLink>,
+    occurrences: &mut Vec<SymbolOccurrence>,
+    children: &mut Vec<&'a Spanned<TokenTree>>,
+) {
+    let mut i = 0;
+    while i < items.len() {
+        if let (
+            Some(Spanned { item: TokenTree::Iden(mod_name), .. }),
+            Some(Spanned { item: TokenTree::Op(dot, _), .. }),
+            Some(m_tok @ Spanned { item: TokenTree::Iden(mname), .. }),
+        ) = (items.get(i), items.get(i + 1), items.get(i + 2))
+        {
+            if dot == "." && is_user_span(&m_tok.span, user_source) {
+                if let Some((target, path, doc)) =
+                    sibling_macros.get(&(mod_name.clone(), mname.clone()))
+                {
+                    push_sibling_macro_ref(
+                        mod_name,
+                        mname,
+                        span_to_text_range(&m_tok.span),
+                        *target,
+                        path,
+                        doc.as_deref(),
+                        OccurrenceRole::ModuleMember,
+                        hovers,
+                        definitions,
+                        occurrences,
+                    );
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        children.push(&items[i]);
+        i += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_cross_module_macro_refs(
     root: &Spanned<TokenTree>,
     user_source: &Arc<Source>,
@@ -1008,38 +1091,22 @@ pub(super) fn collect_cross_module_macro_refs(
                                                     None
                                                 };
                                                 if is_user_span(&bitems[j].span, user_source) {
-                                                    definitions.push(DefinitionLink {
+                                                    push_sibling_macro_ref(
+                                                        mod_name,
+                                                        mname,
                                                         origin,
-                                                        target: *target,
-                                                        target_path: Some(path.clone()),
-                                                    });
-                                                    hovers.push(HoverEntry {
-                                                        range: origin,
-                                                        contents: format_sig_hover(
-                                                            &format!("{}.{}", mod_name, mname),
-                                                            "macro",
-                                                            doc.as_deref(),
-                                                        ),
-                                                    });
-                                                    occurrences.push(SymbolOccurrence {
-                                                        key: SymbolTargetKey::Anchored {
-                                                            path: path.clone(),
-                                                            start_byte: target.start_byte,
-                                                            end_byte: target.end_byte,
-                                                        },
-                                                        name: mname.clone(),
-                                                        range: origin,
-                                                        role: if alias_name.is_some() {
+                                                        *target,
+                                                        path,
+                                                        doc.as_deref(),
+                                                        if alias_name.is_some() {
                                                             OccurrenceRole::UseImportSource
                                                         } else {
                                                             OccurrenceRole::UseImport
                                                         },
-                                                        kind: SymbolKindTag::Macro,
-                                                        is_exported: true,
-                                                        is_builtin: false,
-                                                        target_path: Some(path.clone()),
-                                                        target_range: Some(*target),
-                                                    });
+                                                        hovers,
+                                                        definitions,
+                                                        occurrences,
+                                                    );
                                                 }
                                                 let local_name =
                                                     alias_name.unwrap_or_else(|| mname.clone());
@@ -1058,107 +1125,27 @@ pub(super) fn collect_cross_module_macro_refs(
                     }
 
                     // Handle qualified `<mod>.<macro>` references on the same line.
-                    let mut i = 0;
-                    while i < items.len() {
-                        if let (
-                            Some(Spanned { item: TokenTree::Iden(mod_name), .. }),
-                            Some(Spanned { item: TokenTree::Op(dot, _), .. }),
-                            Some(m_tok @ Spanned { item: TokenTree::Iden(mname), .. }),
-                        ) = (items.get(i), items.get(i + 1), items.get(i + 2))
-                        {
-                            if dot == "." && is_user_span(&m_tok.span, user_source) {
-                                if let Some((target, path, doc)) =
-                                    sibling_macros.get(&(mod_name.clone(), mname.clone()))
-                                {
-                                    let origin = span_to_text_range(&m_tok.span);
-                                    definitions.push(DefinitionLink {
-                                        origin,
-                                        target: *target,
-                                        target_path: Some(path.clone()),
-                                    });
-                                    hovers.push(HoverEntry {
-                                        range: origin,
-                                        contents: format_sig_hover(
-                                            &format!("{}.{}", mod_name, mname),
-                                            "macro",
-                                            doc.as_deref(),
-                                        ),
-                                    });
-                                    occurrences.push(SymbolOccurrence {
-                                        key: SymbolTargetKey::Anchored {
-                                            path: path.clone(),
-                                            start_byte: target.start_byte,
-                                            end_byte: target.end_byte,
-                                        },
-                                        name: mname.clone(),
-                                        range: origin,
-                                        role: OccurrenceRole::ModuleMember,
-                                        kind: SymbolKindTag::Macro,
-                                        is_exported: true,
-                                        is_builtin: false,
-                                        target_path: Some(path.clone()),
-                                        target_range: Some(*target),
-                                    });
-                                    i += 3;
-                                    continue;
-                                }
-                            }
-                        }
-                        children.push(&items[i]);
-                        i += 1;
-                    }
+                    scan_qualified_macro_items(
+                        items,
+                        user_source,
+                        sibling_macros,
+                        hovers,
+                        definitions,
+                        occurrences,
+                        &mut children,
+                    );
                 }
             }
             TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
-                let mut i = 0;
-                while i < items.len() {
-                    if let (
-                        Some(Spanned { item: TokenTree::Iden(mod_name), .. }),
-                        Some(Spanned { item: TokenTree::Op(dot, _), .. }),
-                        Some(m_tok @ Spanned { item: TokenTree::Iden(mname), .. }),
-                    ) = (items.get(i), items.get(i + 1), items.get(i + 2))
-                    {
-                        if dot == "." && is_user_span(&m_tok.span, user_source) {
-                            if let Some((target, path, doc)) =
-                                sibling_macros.get(&(mod_name.clone(), mname.clone()))
-                            {
-                                let origin = span_to_text_range(&m_tok.span);
-                                definitions.push(DefinitionLink {
-                                    origin,
-                                    target: *target,
-                                    target_path: Some(path.clone()),
-                                });
-                                hovers.push(HoverEntry {
-                                    range: origin,
-                                    contents: format_sig_hover(
-                                        &format!("{}.{}", mod_name, mname),
-                                        "macro",
-                                        doc.as_deref(),
-                                    ),
-                                });
-                                occurrences.push(SymbolOccurrence {
-                                    key: SymbolTargetKey::Anchored {
-                                        path: path.clone(),
-                                        start_byte: target.start_byte,
-                                        end_byte: target.end_byte,
-                                    },
-                                    name: mname.clone(),
-                                    range: origin,
-                                    role: OccurrenceRole::ModuleMember,
-                                    kind: SymbolKindTag::Macro,
-                                    is_exported: true,
-                                    is_builtin: false,
-                                    target_path: Some(path.clone()),
-                                    target_range: Some(*target),
-                                });
-                                i += 3;
-                                continue;
-                            }
-                        }
-                    }
-                    children.push(&items[i]);
-                    i += 1;
-                }
+                scan_qualified_macro_items(
+                    items,
+                    user_source,
+                    sibling_macros,
+                    hovers,
+                    definitions,
+                    occurrences,
+                    &mut children,
+                );
             }
             TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
         }
@@ -1497,7 +1484,7 @@ fn find_use_list_item_ranges(
     )
 }
 
-fn is_do_or_end_keyword(toks: &[Spanned<Token>], idx: usize, kw: &str) -> bool {
+pub(super) fn is_do_or_end_keyword(toks: &[Spanned<Token>], idx: usize, kw: &str) -> bool {
     if !matches!(&toks[idx].item, Token::Iden(s) if s == kw) {
         return false;
     }

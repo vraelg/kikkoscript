@@ -43,17 +43,6 @@ mod pure_core {
         }
     }
 
-    #[allow(dead_code)]
-    #[inline]
-    pub fn rem_euclid(a: f64, b: f64) -> f64 {
-        let r = a % b;
-        if r < 0.0 {
-            r + b.abs()
-        } else {
-            r
-        }
-    }
-
     pub fn sqrt(x: f64) -> f64 {
         if x < 0.0 || x.is_nan() {
             return f64::NAN;
@@ -397,16 +386,6 @@ pub fn round(x: f64) -> f64 {
 #[cfg(not(feature = "std"))]
 pub use pure_core::round;
 
-#[allow(dead_code)]
-#[cfg(feature = "std")]
-#[inline]
-pub fn rem_euclid(a: f64, b: f64) -> f64 {
-    a.rem_euclid(b)
-}
-#[allow(unused_imports)]
-#[cfg(not(feature = "std"))]
-pub use pure_core::rem_euclid;
-
 #[cfg(feature = "std")]
 #[inline]
 pub fn sqrt(x: f64) -> f64 {
@@ -483,7 +462,6 @@ mod tests {
             assert_eq!(pure_core::ceil(x), x.ceil(), "ceil({x})");
             assert_eq!(pure_core::round(x), x.round(), "round({x})");
         }
-        assert_close(pure_core::rem_euclid(-1.25, 3.0), (-1.25_f64).rem_euclid(3.0), 1e-12, "rem_euclid");
 
         for x in [0.0, 1e-310, 1e-12, 0.25, 2.0, 9.0, 1e12] {
             assert_close(pure_core::sqrt(x), x.sqrt(), 1e-13, "sqrt");

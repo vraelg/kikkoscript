@@ -312,7 +312,7 @@ fn portable_covers_exact_lit(
 
 /// Returns `true` if `root` structurally contains any `Ty::Neg(_)` node
 /// (used to flag set-theoretic negation / universal-union subsumption that
-/// could otherwise erase local `EffectTag`s in `R21-B-C2`).
+/// could otherwise erase local `EffectTag`s).
 pub(super) fn ty_contains_neg(root: &Ty) -> bool {
     crate::compiler::unify::walk::visit_ty_structural(
         root,
@@ -331,7 +331,7 @@ pub(super) fn ty_contains_neg(root: &Ty) -> bool {
 /// Returns `true` if `root` structurally contains any `Ty::Intersection(_)`
 /// node (used to flag set-theoretic `Ty::subtract` subsumption paths that
 /// could otherwise drop an intersection conjunct carrying a local `EffectTag`
-/// when wrapped inside a compound type such as a tuple in `R23-B-C1`).
+/// when wrapped inside a compound type such as a tuple).
 pub(super) fn ty_contains_intersection(root: &Ty) -> bool {
     crate::compiler::unify::walk::visit_ty_structural(
         root,
@@ -3799,7 +3799,7 @@ impl Unifier {
                 self.check_subtype(&out_ty, &r2, span)?;
                 if lhs_members.len() > 1 {
                     // Subsuming a multi-arm intersection into a single arrow can drop
-                    // non-selected conjuncts and their local effects (`R22-B-C1`).
+                    // non-selected conjuncts and their local effects.
                     for m in &lhs_members {
                         self.note_effect_escape_payload(m);
                         self.note_ty_escape_sink_vars(m, span)?;
@@ -3986,7 +3986,7 @@ impl Unifier {
             // Subsuming `lhs` into `not inner` erases `lhs`'s structure
             // (including any embedded local `EffectTag`s or effect rows);
             // record `lhs` as a dynamic escape payload and mark its vars so
-            // local effects cannot smuggle past `:: not T` (`R21-B-C2`).
+            // local effects cannot smuggle past `:: not T`.
             self.note_effect_escape_payload(lhs);
             self.note_ty_escape_sink_vars(lhs, span)?;
             return Ok(());
@@ -4102,7 +4102,7 @@ impl Unifier {
             }
         }
         // Any conjunct of `lhs_members` not preserved by a 1-to-1 match in
-        // `rhs_members` was dropped by intersection subsumption (`R22-B-C1`).
+        // `rhs_members` was dropped by intersection subsumption.
         for (idx, lm) in lhs_members.iter().enumerate() {
             if !used[idx] {
                 self.note_effect_escape_payload(lm);
@@ -4450,7 +4450,7 @@ impl Unifier {
         }
         if let Some(tv2) = t2 {
             // Link open tail `tv2` to the residual fields of `r1` not in `r2`
-            // (`R21-B-C1`) so open-record subtyping never leaves `tv2`
+            // so open-record subtyping never leaves `tv2`
             // unconstrained and `lacks`/`homogeneous`/level/occurs/escape-sink
             // checks all fire uniformly.
             let residual_fields: BTreeMap<String, Ty> = all_f1
@@ -4679,7 +4679,7 @@ impl Unifier {
                     }
                 }
                 // Refresh `tv2` in case checking shared fields linked it, then
-                // link the residual fields of `Named` into `tv2` (`R21-B-C1`).
+                // link the residual fields of `Named` into `tv2`.
                 let (extra2, t2_after) = self.flatten_field_row(&FieldRow::Var(tv2));
                 let mut all_f2_keys: BTreeSet<String> = f2.keys().cloned().collect();
                 for (k, exp_ty) in &extra2 {

@@ -592,9 +592,10 @@ impl CompiledGrammar {
         options: GrammarOptions,
         step_budget: &mut usize,
     ) -> Result<FlatScanResult, RegexRuntimeError> {
-        self.bytecode.scan_highlights_with_params(
+        self.bytecode.scan_highlights_mapped(
             token_rule,
             params,
+            None,
             input,
             start_offset,
             end_offset,

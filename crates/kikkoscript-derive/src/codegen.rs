@@ -714,6 +714,55 @@ fn emit_deserialize_body(b: &mut Builder, input: &DeriveInput) {
     }
 }
 
+fn emit_check_tuple_len(b: &mut Builder, len: usize, m: Span) {
+    b.ident("if", m);
+    b.ident("__kikko_elems", m);
+    b.punct('.', Spacing::Alone, m);
+    b.ident("len", m);
+    b.group(Delimiter::Parenthesis, m, |_| {});
+    b.neq(m);
+    b.usize_lit(len, m);
+    b.group(Delimiter::Brace, m, |b| {
+        b.ident("return", m);
+        b.core_path(&["option", "Option", "None"], m);
+        b.punct(';', Spacing::Alone, m);
+    });
+}
+
+fn emit_into_tuple_iter(b: &mut Builder, m: Span) {
+    b.ident("let", m);
+    b.ident("mut", m);
+    b.ident("__kikko_it", m);
+    b.punct('=', Spacing::Alone, m);
+    b.core_path(&["iter", "IntoIterator", "into_iter"], m);
+    b.group(Delimiter::Parenthesis, m, |b| {
+        b.ident("__kikko_elems", m);
+        b.punct('.', Spacing::Alone, m);
+        b.ident("into_vec", m);
+        b.group(Delimiter::Parenthesis, m, |_| {});
+    });
+    b.punct(';', Spacing::Alone, m);
+}
+
+fn emit_deserialize_next_tuple_elem(b: &mut Builder, cp: &[TokenTree], field_span: Span, m: Span) {
+    b.priv_path(cp, &["Inject", "deserialize_bounded"], field_span);
+    b.group(Delimiter::Parenthesis, field_span, |b| {
+        b.core_path(&["iter", "Iterator", "next"], m);
+        b.group(Delimiter::Parenthesis, m, |b| {
+            b.punct('&', Spacing::Alone, m);
+            b.ident("mut", m);
+            b.ident("__kikko_it", m);
+        });
+        b.punct('?', Spacing::Alone, m);
+        b.punct(',', Spacing::Alone, m);
+        b.ident("__kikko_depth", m);
+        b.punct('-', Spacing::Alone, m);
+        b.usize_lit(1, m);
+    });
+    b.punct('?', Spacing::Alone, field_span);
+    b.punct(',', Spacing::Alone, field_span);
+}
+
 fn emit_deserialize_unnamed_struct(
     b: &mut Builder,
     cp: &[TokenTree],
@@ -767,52 +816,15 @@ fn emit_deserialize_unnamed_struct(
     b.punct('=', Spacing::Alone, m);
     b.ident("__kikko_param", m);
     b.group(Delimiter::Brace, m, |b| {
-        b.ident("if", m);
-        b.ident("__kikko_elems", m);
-        b.punct('.', Spacing::Alone, m);
-        b.ident("len", m);
-        b.group(Delimiter::Parenthesis, m, |_| {});
-        b.neq(m);
-        b.usize_lit(fields.len(), m);
-        b.group(Delimiter::Brace, m, |b| {
-            b.ident("return", m);
-            b.core_path(&["option", "Option", "None"], m);
-            b.punct(';', Spacing::Alone, m);
-        });
-        b.ident("let", m);
-        b.ident("mut", m);
-        b.ident("__kikko_it", m);
-        b.punct('=', Spacing::Alone, m);
-        b.core_path(&["iter", "IntoIterator", "into_iter"], m);
-        b.group(Delimiter::Parenthesis, m, |b| {
-            b.ident("__kikko_elems", m);
-            b.punct('.', Spacing::Alone, m);
-            b.ident("into_vec", m);
-            b.group(Delimiter::Parenthesis, m, |_| {});
-        });
-        b.punct(';', Spacing::Alone, m);
+        emit_check_tuple_len(b, fields.len(), m);
+        emit_into_tuple_iter(b, m);
 
         b.core_path(&["option", "Option", "Some"], m);
         b.group(Delimiter::Parenthesis, m, |b| {
             b.push(TokenTree::Ident(ty_ident.clone()));
             b.group(Delimiter::Parenthesis, m, |b| {
                 for f in fields {
-                    b.priv_path(cp, &["Inject", "deserialize_bounded"], f.span);
-                    b.group(Delimiter::Parenthesis, f.span, |b| {
-                        b.core_path(&["iter", "Iterator", "next"], m);
-                        b.group(Delimiter::Parenthesis, m, |b| {
-                            b.punct('&', Spacing::Alone, m);
-                            b.ident("mut", m);
-                            b.ident("__kikko_it", m);
-                        });
-                        b.punct('?', Spacing::Alone, m);
-                        b.punct(',', Spacing::Alone, m);
-                        b.ident("__kikko_depth", m);
-                        b.punct('-', Spacing::Alone, m);
-                        b.usize_lit(1, m);
-                    });
-                    b.punct('?', Spacing::Alone, f.span);
-                    b.punct(',', Spacing::Alone, f.span);
+                    emit_deserialize_next_tuple_elem(b, cp, f.span, m);
                 }
             });
         });
@@ -921,31 +933,9 @@ fn emit_deserialize_named_struct(
         });
         b.fat_arrow(m);
         b.group(Delimiter::Brace, m, |b| {
-            b.ident("if", m);
-            b.ident("__kikko_elems", m);
-            b.punct('.', Spacing::Alone, m);
-            b.ident("len", m);
-            b.group(Delimiter::Parenthesis, m, |_| {});
-            b.neq(m);
-            b.usize_lit(fields.len(), m);
-            b.group(Delimiter::Brace, m, |b| {
-                b.ident("return", m);
-                b.core_path(&["option", "Option", "None"], m);
-                b.punct(';', Spacing::Alone, m);
-            });
+            emit_check_tuple_len(b, fields.len(), m);
             if !fields.is_empty() {
-                b.ident("let", m);
-                b.ident("mut", m);
-                b.ident("__kikko_it", m);
-                b.punct('=', Spacing::Alone, m);
-                b.core_path(&["iter", "IntoIterator", "into_iter"], m);
-                b.group(Delimiter::Parenthesis, m, |b| {
-                    b.ident("__kikko_elems", m);
-                    b.punct('.', Spacing::Alone, m);
-                    b.ident("into_vec", m);
-                    b.group(Delimiter::Parenthesis, m, |_| {});
-                });
-                b.punct(';', Spacing::Alone, m);
+                emit_into_tuple_iter(b, m);
             }
             b.core_path(&["option", "Option", "Some"], m);
             b.group(Delimiter::Parenthesis, m, |b| {
@@ -954,22 +944,7 @@ fn emit_deserialize_named_struct(
                     for f in fields {
                         b.push(TokenTree::Ident(f.ident.clone()));
                         b.punct(':', Spacing::Alone, f.span);
-                        b.priv_path(cp, &["Inject", "deserialize_bounded"], f.span);
-                        b.group(Delimiter::Parenthesis, f.span, |b| {
-                            b.core_path(&["iter", "Iterator", "next"], m);
-                            b.group(Delimiter::Parenthesis, m, |b| {
-                                b.punct('&', Spacing::Alone, m);
-                                b.ident("mut", m);
-                                b.ident("__kikko_it", m);
-                            });
-                            b.punct('?', Spacing::Alone, m);
-                            b.punct(',', Spacing::Alone, m);
-                            b.ident("__kikko_depth", m);
-                            b.punct('-', Spacing::Alone, m);
-                            b.usize_lit(1, m);
-                        });
-                        b.punct('?', Spacing::Alone, f.span);
-                        b.punct(',', Spacing::Alone, f.span);
+                        emit_deserialize_next_tuple_elem(b, cp, f.span, m);
                     }
                 });
             });
@@ -1080,18 +1055,7 @@ fn emit_deserialize_variant_arm(
                     b.usize_lit(fields.len(), m);
                     b.fat_arrow(m);
                     b.group(Delimiter::Brace, vspan, |b| {
-                        b.ident("let", m);
-                        b.ident("mut", m);
-                        b.ident("__kikko_it", m);
-                        b.punct('=', Spacing::Alone, m);
-                        b.core_path(&["iter", "IntoIterator", "into_iter"], m);
-                        b.group(Delimiter::Parenthesis, m, |b| {
-                            b.ident("__kikko_elems", m);
-                            b.punct('.', Spacing::Alone, m);
-                            b.ident("into_vec", m);
-                            b.group(Delimiter::Parenthesis, m, |_| {});
-                        });
-                        b.punct(';', Spacing::Alone, m);
+                        emit_into_tuple_iter(b, m);
 
                         b.core_path(&["option", "Option", "Some"], m);
                         b.group(Delimiter::Parenthesis, vspan, |b| {
@@ -1100,22 +1064,7 @@ fn emit_deserialize_variant_arm(
                             b.push(TokenTree::Ident(v.ident.clone()));
                             b.group(Delimiter::Parenthesis, vspan, |b| {
                                 for f in fields {
-                                    b.priv_path(cp, &["Inject", "deserialize_bounded"], f.span);
-                                    b.group(Delimiter::Parenthesis, f.span, |b| {
-                                        b.core_path(&["iter", "Iterator", "next"], m);
-                                        b.group(Delimiter::Parenthesis, m, |b| {
-                                            b.punct('&', Spacing::Alone, m);
-                                            b.ident("mut", m);
-                                            b.ident("__kikko_it", m);
-                                        });
-                                        b.punct('?', Spacing::Alone, m);
-                                        b.punct(',', Spacing::Alone, m);
-                                        b.ident("__kikko_depth", m);
-                                        b.punct('-', Spacing::Alone, m);
-                                        b.usize_lit(1, m);
-                                    });
-                                    b.punct('?', Spacing::Alone, f.span);
-                                    b.punct(',', Spacing::Alone, f.span);
+                                    emit_deserialize_next_tuple_elem(b, cp, f.span, m);
                                 }
                             });
                         });

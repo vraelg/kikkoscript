@@ -187,7 +187,7 @@ std = mod do
         end
 
         finalize-parsed = (info, cmd-path, flags-set, opt-map, pos-args, rest-args) -> do
-            ; Apply option defaults and verify required options.
+            ;; Apply option defaults and verify required options.
             check-opts = (rem, cur-opts) -> match rem do
                 | [] -> Ok cur-opts
                 | [o, ..tail] -> match map-get o.name cur-opts do

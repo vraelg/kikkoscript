@@ -878,123 +878,21 @@ fn split_std_mod_source(src: &str) -> (&str, &str) {
 }
 
 pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
-    let needs = needs.with_transitive();
-    let mut sources: Vec<&str> = Vec::new();
-    if needs.concurrency {
-        sources.push(STD_CONCURRENCY_SOURCE);
-    }
-    if needs.json {
-        sources.push(STD_JSON_SOURCE);
-    }
-    if needs.par {
-        sources.push(STD_PAR_SOURCE);
-    }
-    if needs.os {
-        sources.push(STD_OS_SOURCE);
-    }
-    if needs.stream {
-        sources.push(STD_STREAM_SOURCE);
-    }
-    if needs.ord {
-        sources.push(STD_ORD_SOURCE);
-    }
-    if needs.net {
-        sources.push(STD_NET_SOURCE);
-    }
-    if needs.grammar {
-        sources.push(STD_GRAMMAR_SOURCE);
-    }
-    if needs.supervisor {
-        sources.push(STD_SUPERVISOR_SOURCE);
-    }
-    if needs.io {
-        sources.push(STD_IO_SOURCE);
-    }
-    if needs.cli {
-        sources.push(STD_CLI_SOURCE);
-    }
-    if needs.term {
-        sources.push(STD_TERM_SOURCE);
-    }
-    if needs.path {
-        sources.push(STD_PATH_SOURCE);
-    }
-    if needs.fmt {
-        sources.push(STD_FMT_SOURCE);
-    }
-    if needs.pred {
-        sources.push(STD_PRED_SOURCE);
-    }
-    if needs.spec {
-        sources.push(STD_SPEC_SOURCE);
-    }
-    if needs.ii {
-        sources.push(STD_II_SOURCE);
+    let mut mods = StdMod::from_needs(needs);
+    if mods.len() == 1 {
+        return mods[0].source();
     }
     // Emit `std.map` last so `map = mod do ... end` inside the combined
     // `std = mod do ... end` block never shadows the prelude's list `map`
     // function for sibling stdlib modules compiled in the same block.
-    if needs.map {
-        sources.push(STD_MAP_SOURCE);
-    }
-    if sources.len() == 1 {
-        if needs.concurrency {
-            return std_concurrency_source();
-        }
-        if needs.json {
-            return std_json_source();
-        }
-        if needs.par {
-            return std_par_source();
-        }
-        if needs.os {
-            return std_os_source();
-        }
-        if needs.stream {
-            return std_stream_source();
-        }
-        if needs.ord {
-            return std_ord_source();
-        }
-        if needs.net {
-            return std_net_source();
-        }
-        if needs.grammar {
-            return std_grammar_source();
-        }
-        if needs.map {
-            return std_map_source();
-        }
-        if needs.supervisor {
-            return std_supervisor_source();
-        }
-        if needs.io {
-            return std_io_source();
-        }
-        if needs.cli {
-            return std_cli_source();
-        }
-        if needs.term {
-            return std_term_source();
-        }
-        if needs.path {
-            return std_path_source();
-        }
-        if needs.fmt {
-            return std_fmt_source();
-        }
-        if needs.pred {
-            return std_pred_source();
-        }
-        if needs.spec {
-            return std_spec_source();
-        }
-        return std_ii_source();
+    if let Some(idx) = mods.iter().position(|&m| m == StdMod::Map) {
+        let map_mod = mods.remove(idx);
+        mods.push(map_mod);
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();
-    for src in sources {
-        let (pre, body) = split_std_mod_source(src);
+    for m in mods {
+        let (pre, body) = split_std_mod_source(m.raw_source());
         prefixes.push_str(pre);
         prefixes.push('\n');
         bodies.push_str(body);
@@ -1360,73 +1258,93 @@ pub(crate) fn cached_prelude_module() -> Arc<CompiledModule> {
     }
 }
 
+/// Owns the cached prelude interface and any intra-std dependency needed when
+/// compiling or inspecting a built-in `std.*` module independently.
+struct StdModDepOwners {
+    prelude_iface: Arc<ModuleInterface>,
+    extra_dep: Option<Arc<CompiledModule>>,
+}
+
+impl StdModDepOwners {
+    fn load(which: StdMod) -> Self {
+        let prelude_iface = cached_prelude_interface();
+        // Intra-std dependencies compiled independently (never string-concatenated).
+        let extra_dep = match which {
+            StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
+            StdMod::Cli => Some(cached_std_module(StdMod::Os)),
+            StdMod::Spec => Some(cached_std_module(StdMod::Pred)),
+            _ => None,
+        };
+        Self {
+            prelude_iface,
+            extra_dep,
+        }
+    }
+
+    fn dep_inputs(&self, which: StdMod) -> Vec<DepInput<'_>> {
+        let mut deps: Vec<DepInput<'_>> = vec![DepInput {
+            param_name: format!("{}prelude", DEP_PARAM_PREFIX),
+            interface: &self.prelude_iface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: prelude_source(),
+                only_fields: None,
+            },
+        }];
+        if let Some(ref extra) = self.extra_dep {
+            match which {
+                StdMod::Supervisor => {
+                    deps.push(DepInput {
+                        param_name: format!("{}std_concurrency", DEP_PARAM_PREFIX),
+                        interface: &extra.interface,
+                        kind: DepBindingKind::BindNestedAs {
+                            local_name: "concurrency".to_string(),
+                            field_path: vec!["std".to_string(), "concurrency".to_string()],
+                            span_source: std_concurrency_source(),
+                        },
+                    });
+                }
+                StdMod::Cli => {
+                    let os_top_fields: Vec<String> = extra
+                        .interface
+                        .value_schemes
+                        .keys()
+                        .filter(|k| k.as_str() != "std")
+                        .cloned()
+                        .collect();
+                    deps.push(DepInput {
+                        param_name: format!("{}std_os", DEP_PARAM_PREFIX),
+                        interface: &extra.interface,
+                        kind: DepBindingKind::OpenTopLevel {
+                            span_source: std_os_source(),
+                            only_fields: Some(os_top_fields),
+                        },
+                    });
+                }
+                StdMod::Spec => {
+                    deps.push(DepInput {
+                        param_name: format!("{}std_pred", DEP_PARAM_PREFIX),
+                        interface: &extra.interface,
+                        kind: DepBindingKind::BindNestedAs {
+                            local_name: "pred".to_string(),
+                            field_path: vec!["std".to_string(), "pred".to_string()],
+                            span_source: std_pred_source(),
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+        deps
+    }
+}
+
 /// Compiles a single built-in `std.*` module independently against the
 /// pre-compiled `prelude` snapshot (and any intra-std dependency such as
 /// `std.concurrency` for `std.supervisor` or `std.os` for `std.cli`).
 #[inline(never)]
 fn build_std_module(which: StdMod) -> CompiledModule {
-    let prelude_iface = cached_prelude_interface();
-    let mut deps: Vec<DepInput<'_>> = vec![DepInput {
-        param_name: format!("{}prelude", DEP_PARAM_PREFIX),
-        interface: &prelude_iface,
-        kind: DepBindingKind::OpenTopLevel {
-            span_source: prelude_source(),
-            only_fields: None,
-        },
-    }];
-
-    // Intra-std dependencies compiled independently (never string-concatenated).
-    let extra_dep: Option<Arc<CompiledModule>> = match which {
-        StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
-        StdMod::Cli => Some(cached_std_module(StdMod::Os)),
-        StdMod::Spec => Some(cached_std_module(StdMod::Pred)),
-        _ => None,
-    };
-
-    if let Some(ref extra) = extra_dep {
-        match which {
-            StdMod::Supervisor => {
-                deps.push(DepInput {
-                    param_name: format!("{}std_concurrency", DEP_PARAM_PREFIX),
-                    interface: &extra.interface,
-                    kind: DepBindingKind::BindNestedAs {
-                        local_name: "concurrency".to_string(),
-                        field_path: vec!["std".to_string(), "concurrency".to_string()],
-                        span_source: std_concurrency_source(),
-                    },
-                });
-            }
-            StdMod::Cli => {
-                let os_top_fields: Vec<String> = extra
-                    .interface
-                    .value_schemes
-                    .keys()
-                    .filter(|k| k.as_str() != "std")
-                    .cloned()
-                    .collect();
-                deps.push(DepInput {
-                    param_name: format!("{}std_os", DEP_PARAM_PREFIX),
-                    interface: &extra.interface,
-                    kind: DepBindingKind::OpenTopLevel {
-                        span_source: std_os_source(),
-                        only_fields: Some(os_top_fields),
-                    },
-                });
-            }
-            StdMod::Spec => {
-                deps.push(DepInput {
-                    param_name: format!("{}std_pred", DEP_PARAM_PREFIX),
-                    interface: &extra.interface,
-                    kind: DepBindingKind::BindNestedAs {
-                        local_name: "pred".to_string(),
-                        field_path: vec!["std".to_string(), "pred".to_string()],
-                        span_source: std_pred_source(),
-                    },
-                });
-            }
-            _ => {}
-        }
-    }
+    let dep_owners = StdModDepOwners::load(which);
+    let deps = dep_owners.dep_inputs(which);
 
     compile_module_unit(
         which.source(),
@@ -1434,7 +1352,7 @@ fn build_std_module(which: StdMod) -> CompiledModule {
         false,
         true,
         true,
-        &prelude_iface.macros,
+        &dep_owners.prelude_iface.macros,
         &deps,
         None,
     )
@@ -1832,67 +1750,10 @@ pub(crate) fn inspect_builtin_std_tree(
         });
     };
 
-    let prelude_iface = cached_prelude_interface();
-    let mut deps: Vec<DepInput<'_>> = vec![DepInput {
-        param_name: format!("{}prelude", DEP_PARAM_PREFIX),
-        interface: &prelude_iface,
-        kind: DepBindingKind::OpenTopLevel {
-            span_source: prelude_source(),
-            only_fields: None,
-        },
-    }];
-    let extra_dep: Option<Arc<CompiledModule>> = match which {
-        StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
-        StdMod::Cli => Some(cached_std_module(StdMod::Os)),
-        StdMod::Spec => Some(cached_std_module(StdMod::Pred)),
-        _ => None,
-    };
-    if let Some(ref extra) = extra_dep {
-        match which {
-            StdMod::Supervisor => {
-                deps.push(DepInput {
-                    param_name: format!("{}std_concurrency", DEP_PARAM_PREFIX),
-                    interface: &extra.interface,
-                    kind: DepBindingKind::BindNestedAs {
-                        local_name: "concurrency".to_string(),
-                        field_path: vec!["std".to_string(), "concurrency".to_string()],
-                        span_source: std_concurrency_source(),
-                    },
-                });
-            }
-            StdMod::Cli => {
-                let os_top_fields: Vec<String> = extra
-                    .interface
-                    .value_schemes
-                    .keys()
-                    .filter(|k| k.as_str() != "std")
-                    .cloned()
-                    .collect();
-                deps.push(DepInput {
-                    param_name: format!("{}std_os", DEP_PARAM_PREFIX),
-                    interface: &extra.interface,
-                    kind: DepBindingKind::OpenTopLevel {
-                        span_source: std_os_source(),
-                        only_fields: Some(os_top_fields),
-                    },
-                });
-            }
-            StdMod::Spec => {
-                deps.push(DepInput {
-                    param_name: format!("{}std_pred", DEP_PARAM_PREFIX),
-                    interface: &extra.interface,
-                    kind: DepBindingKind::BindNestedAs {
-                        local_name: "pred".to_string(),
-                        field_path: vec!["std".to_string(), "pred".to_string()],
-                        span_source: std_pred_source(),
-                    },
-                });
-            }
-            _ => {}
-        }
-    }
+    let dep_owners = StdModDepOwners::load(which);
+    let deps = dep_owners.dep_inputs(which);
 
-    let (expanded, _) = Expander::expand_with_env(user_tree, &prelude_iface.macros)?;
+    let (expanded, _) = Expander::expand_with_env(user_tree, &dep_owners.prelude_iface.macros)?;
     let mut symbols = HashMap::new();
     let ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
     let out = inspect_unit_with_deps(ast, symbols, &deps)?;
@@ -1903,7 +1764,7 @@ pub(crate) fn inspect_builtin_std_tree(
         env_schemes: out.env_schemes,
         side_table: out.side_table,
         result: out.result,
-        prelude_iface: Some(prelude_iface),
+        prelude_iface: Some(dep_owners.prelude_iface),
         std_mods: Vec::new(),
     })
 }

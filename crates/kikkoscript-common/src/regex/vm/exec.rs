@@ -11,11 +11,12 @@ use core::fmt;
 
 use super::{
     atoms::{
-        bytes_eq_budgeted, check_anchor, collect_repeat_atom_offsets, describe_op_expected,
+        check_anchor, collect_repeat_atom_offsets, describe_op_expected,
         eq_param_strings_budgeted, first_set_may_match_at, match_ascii_byte_budgeted,
         match_builtin, match_char_set, match_composite_class, match_default_ws,
         match_literal_budgeted, match_logical_newline, match_neg_builtin, match_not_newline,
-        next_unit_end_budgeted, resync_grapheme_start_budgeted, scan_repeat_atom, RepeatScanResult,
+        next_unit_end_budgeted, resync_grapheme_start_budgeted, scan_repeat_atom, AtomCtx,
+        RepeatScanResult,
     },
     ir::{
         BytecodeModule, GoalDescSpec, GoalFail, GoalSeqItem, LtmScore, MatchSignal, Op, Pc,
@@ -23,17 +24,24 @@ use super::{
         CALL_FLAG_ZERO_WIDTH,
     },
     ltm::LtmScratch,
-    ltm_dfa::{run_ltm_dfa, run_ltm_dfa_winner, DfaExec, DfaScratch, DfaWinner, DirectProtoExec},
+    ltm_dfa::{
+        run_ltm_dfa, run_ltm_dfa_winner, BranchMeta, DfaExec, DfaInput, DfaScratch, DfaWinner,
+        DirectProtoExec,
+    },
 };
 use crate::{
     regex::{
         ast::{sanitize_display_snippet, QuantMode, RegexFlags},
         types::{
-            format_found_at, line_col_at, HighlightSpan, ParseError, ParseErrorKind,
-            RegexRuntimeError, RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
+            format_found_at, line_col_at, GrammarOptions, HighlightSpan, ParseError,
+            ParseErrorKind, RegexRuntimeError, RuleId, SliceContext, SpanNode, TraceEvent,
+            TraceEventKind, DEFAULT_MAX_RULE_DEPTH,
         },
     },
-    unicode::grapheme::{is_flat_ascii, is_guaranteed_grapheme_break, next_grapheme_end_budgeted},
+    unicode::{
+        grapheme::{is_flat_ascii, is_guaranteed_grapheme_break, next_grapheme_end_budgeted},
+        norm::bytes_eq_budgeted,
+    },
 };
 
 pub(super) const CALL_FLAG_WS_WRAPPER: u8 = 1 << 3;
@@ -92,15 +100,60 @@ fn next_sep_or_body<P>(has_prev: bool, q: QuantSpec, sep_p: P, body_p: P) -> (P,
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn can_fast_forward_zero_progress(
-    q: QuantSpec, progressed: bool, count: usize, prev_count: usize,
-    cur_mark: Mark, iter_mark: Mark, trace: bool, no_commit: bool,
+    q: QuantSpec, progressed: bool, count: usize, cur_mark: Mark,
+    iter_mark: Mark, trace: bool, no_commit: bool,
 ) -> bool {
     !progressed && count < q.min && cur_mark == iter_mark
-        && (q.sep_pc.is_none() || prev_count > 0) && !trace
+        && (q.sep_pc.is_none() || count > 1) && !trace
         && q.max.is_none_or(|m| q.min <= m) && no_commit
 }
+
+/// Fast-skips a contiguous ASCII byte run matched by `skip_mask`, debiting 1 step per 64 bytes.
+#[inline(always)]
+fn skip_ascii_mask_run(
+    bytes: &[u8], match_end: usize, skip_mask: u128, pos: &mut usize, count: &mut usize, step_budget: &mut usize,
+) -> Result<(), RegexRuntimeError> {
+    if skip_mask == 0 || *pos >= match_end { return Ok(()); }
+    let (start_run, mut cur) = (*pos, *pos);
+    let skip_limit = match_end.min(start_run.saturating_add(step_budget.saturating_mul(64)));
+    while cur < skip_limit {
+        let b = bytes[cur];
+        if b >= 128 || (skip_mask & (1u128 << b)) == 0 { break; }
+        cur += 1;
+    }
+    let skipped_n = cur - start_run;
+    if skipped_n > 0 {
+        *step_budget = step_budget.saturating_sub((skipped_n + 63) >> 6);
+        *count = count.saturating_add(skipped_n);
+    }
+    *pos = cur;
+    if cur == skip_limit && skip_limit < match_end {
+        let b = bytes[cur];
+        if b < 128 && (skip_mask & (1u128 << b)) != 0 { *step_budget = 0; return Err(RegexRuntimeError::StepBudgetExceeded); }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VmMode { pub(super) trace: bool, pub(super) flat: bool, pub(super) diag: bool }
+impl VmMode {
+    pub(super) const PLAIN: Self = Self { trace: false, flat: false, diag: false };
+    pub(super) const FLAT: Self = Self { trace: false, flat: true, diag: false };
+    #[inline] pub(super) const fn parse(trace: bool) -> Self { Self { trace, flat: false, diag: true } }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VmLimits { pub(super) step_budget: usize, pub(super) max_depth: usize, pub(super) alloc_budget: usize }
+impl VmLimits {
+    #[inline] pub(super) fn from_options(step_budget: usize, o: GrammarOptions) -> Self { Self { step_budget, max_depth: o.max_depth.max(1), alloc_budget: o.max_alloc_bytes } }
+    #[inline] pub(super) const fn standalone(step_budget: usize, alloc_budget: usize) -> Self { Self { step_budget, max_depth: DEFAULT_MAX_RULE_DEPTH, alloc_budget } }
+}
+
+#[derive(Clone, Copy)] pub(super) enum CallArgs<'a> { Explicit(&'a [VmRuleArg]), Forward }
+#[derive(Clone, Copy)] enum ProbeTarget { Alt(u32), Proto(Pc) }
+#[derive(Clone, Copy)] enum ProbeFilter { All, Mask(u64), ScanVec }
+#[derive(Clone, Copy)] struct LazyDfaTarget { table_id: u32, dfa_id: u32, stop_b: u8 }
 
 /// O(1) Copy backtrack checkpoint into `Vm`'s flat trails (40 bytes on 64-bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,32 +394,39 @@ pub(super) struct Vm<'a> {
 }
 
 impl<'a> Vm<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        module: &'a BytecodeModule, input: &'a str, start_rule: RuleId, step_budget: usize,
-        max_depth: usize, alloc_budget: usize, trace_enabled: bool, flat_spans: bool, diag_enabled: bool,
+        module: &'a BytecodeModule, input: &'a str, start_rule: RuleId, limits: VmLimits, mode: VmMode,
     ) -> Self {
-        Self::with_scratch(module, input, start_rule, step_budget, max_depth, alloc_budget, trace_enabled, flat_spans, diag_enabled, VmScratch::default())
+        Self::with_scratch(module, input, start_rule, limits, mode, VmScratch::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_scratch(
-        module: &'a BytecodeModule, input: &'a str, start_rule: RuleId, step_budget: usize,
-        max_depth: usize, alloc_budget: usize, trace_enabled: bool, flat_spans: bool, diag_enabled: bool, mut s: VmScratch,
+        module: &'a BytecodeModule, input: &'a str, start_rule: RuleId, limits: VmLimits, mode: VmMode, mut s: VmScratch,
     ) -> Self {
-        debug_assert!(!trace_enabled || diag_enabled);
+        debug_assert!(!mode.trace || mode.diag);
         s.clear_attempt(true, true);
         let rm = module.rule(start_rule);
         Vm {
-            module, input, match_end: input.len(), flags: rm.flags, step_budget, max_depth,
-            rule_depth: 0, alloc_budget, alloc_used: 0, slice_ctx: SliceContext::full_document(),
-            max_lookbehind_bytes: None, current_rule_id: start_rule, pos_base: 0,
-            active_pos_scope: 0, next_pos_scope: 1, record_pos_in_flat: rm.has_backrefs,
+            module, input, match_end: input.len(), flags: rm.flags, step_budget: limits.step_budget,
+            max_depth: limits.max_depth, rule_depth: 0, alloc_budget: limits.alloc_budget, alloc_used: 0,
+            slice_ctx: SliceContext::full_document(), max_lookbehind_bytes: None, current_rule_id: start_rule,
+            pos_base: 0, active_pos_scope: 0, next_pos_scope: 1, record_pos_in_flat: rm.has_backrefs,
             cap_start_override: None, cap_end_override: None, trace: Vec::new(),
             furthest_pos: 0, furthest_rule: rm.name_id, furthest_expected: None,
             committed_fail: None, goal_fail: None, goal_fail_seq: 0, commit_guard_count: 0, suppress_failures: 0,
-            trace_enabled, diag_enabled, flat_spans, highlight_id_map: None, sub_vm_depth: 0, s,
+            trace_enabled: mode.trace, diag_enabled: mode.diag, flat_spans: mode.flat,
+            highlight_id_map: None, sub_vm_depth: 0, s,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn atom_ctx(&self) -> AtomCtx<'a> {
+        AtomCtx { input: self.input, match_end: self.match_end, flags: self.flags, alloc_budget: self.alloc_budget, alloc_used: self.alloc_used }
+    }
+
+    #[inline(always)]
+    fn dfa_input(&self, rule_depth: usize) -> DfaInput<'a> {
+        DfaInput { input: self.input, match_end: self.match_end, slice_ctx: self.slice_ctx, rule_depth, max_depth: self.max_depth }
     }
 
     pub(super) fn into_scratch(mut self) -> VmScratch {
@@ -594,15 +654,14 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_trace_from_map(
         &mut self, kind: TraceEventKind, rule: &str, depth: usize, offset: usize, end: usize,
-        detail_span: (usize, usize), sub_caps: &BTreeMap<String, (usize, usize)>,
+        sub_caps: &BTreeMap<String, (usize, usize)>,
     ) -> Result<(), RegexRuntimeError> {
         let cap_bytes = sub_caps.iter().fold(0usize, |acc, (k, &(s, e))| acc.saturating_add(k.len()).saturating_add(e.saturating_sub(s)).saturating_add(48));
-        self.charge_alloc(rule.len().saturating_add(detail_span.1.saturating_sub(detail_span.0)).saturating_add(cap_bytes).saturating_add(96))?;
+        self.charge_alloc(rule.len().saturating_add(end.saturating_sub(offset)).saturating_add(cap_bytes).saturating_add(96))?;
         let captures = sub_caps.iter().map(|(k, &(s, e))| (k.clone(), self.input[s..e].to_string())).collect();
-        self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail: self.input[detail_span.0..detail_span.1].to_string(), captures });
+        self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail: self.input[offset..end].to_string(), captures });
         Ok(())
     }
 
@@ -645,9 +704,12 @@ impl<'a> Vm<'a> {
         Ok(eq_param_strings_budgeted(lhs, rhs_str, self.flags, &mut self.step_budget)? == positive)
     }
 
-    pub(super) fn eval_param_frame(&mut self, args: &[VmRuleArg], forward_active: bool) -> Result<Option<Option<Arc<[String]>>>, RegexRuntimeError> {
-        if forward_active { return Ok(Some(self.s.param_stack.last().cloned().flatten())); }
-        if args.is_empty() { return Ok(Some(None)); }
+    pub(super) fn eval_param_frame(&mut self, args: CallArgs<'_>) -> Result<Option<Option<Arc<[String]>>>, RegexRuntimeError> {
+        let args = match args {
+            CallArgs::Forward => return Ok(Some(self.s.param_stack.last().cloned().flatten())),
+            CallArgs::Explicit([]) => return Ok(Some(None)),
+            CallArgs::Explicit(a) => a,
+        };
         if let Some(Some(cur)) = self.s.param_stack.last() {
             if args.len() == cur.len() && args.iter().enumerate().all(|(i, a)| matches!(a, VmRuleArg::Param(p) if *p as usize == i)) {
                 return Ok(Some(Some(Arc::clone(cur))));
@@ -672,18 +734,10 @@ impl<'a> Vm<'a> {
     #[inline] fn furthest_expected_slice(&self) -> &[String] { self.furthest_expected.as_deref().map_or(&[], Vec::as_slice) }
 
     #[inline]
-    fn has_quoted_expected(&self, lit: &str) -> bool {
-        let want_len = lit.len().saturating_add(2);
+    fn has_wrapped_expected(&self, open: char, inner: &str, close: char) -> bool {
+        let want_len = inner.len().saturating_add(2);
         self.furthest_expected_slice().iter().any(|s| {
-            s.len() == want_len && s.starts_with('\'') && s.ends_with('\'') && &s[1..s.len() - 1] == lit
-        })
-    }
-
-    #[inline]
-    fn has_angle_expected(&self, name: &str) -> bool {
-        let want_len = name.len().saturating_add(2);
-        self.furthest_expected_slice().iter().any(|s| {
-            s.len() == want_len && s.starts_with('<') && s.ends_with('>') && &s[1..s.len() - 1] == name
+            s.len() == want_len && s.starts_with(open) && s.ends_with(close) && &s[1..s.len() - 1] == inner
         })
     }
 
@@ -764,21 +818,11 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    fn note_failure_quoted_unchecked(&mut self, pos: usize, lit: &str) -> Result<(), RegexRuntimeError> {
-        if pos > self.furthest_pos || (self.furthest_expected_slice().len() < 12 && !self.has_quoted_expected(lit)) {
-            let cost = self.furthest_insert_container_cost(pos).saturating_add(lit.len()).saturating_add(2);
+    fn note_failure_wrapped_unchecked(&mut self, pos: usize, open: char, inner: &str, close: char) -> Result<(), RegexRuntimeError> {
+        if pos > self.furthest_pos || (self.furthest_expected_slice().len() < 12 && !self.has_wrapped_expected(open, inner, close)) {
+            let cost = self.furthest_insert_container_cost(pos).saturating_add(inner.len()).saturating_add(2);
             self.charge_alloc(cost)?;
-            self.push_furthest_infallible(pos, self.current_rule_name_id(), format!("'{}'", lit));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn note_failure_rule_unchecked(&mut self, pos: usize, rule_name: &str) -> Result<(), RegexRuntimeError> {
-        if pos > self.furthest_pos || (self.furthest_expected_slice().len() < 12 && !self.has_angle_expected(rule_name)) {
-            let cost = self.furthest_insert_container_cost(pos).saturating_add(rule_name.len()).saturating_add(2);
-            self.charge_alloc(cost)?;
-            self.push_furthest_infallible(pos, self.current_rule_name_id(), format!("<{}>", rule_name));
+            self.push_furthest_infallible(pos, self.current_rule_name_id(), format!("{open}{inner}{close}"));
         }
         Ok(())
     }
@@ -1012,32 +1056,7 @@ impl<'a> Vm<'a> {
         ParseError { kind: ParseErrorKind::ParseError, offset, line, col, rule, expected, found, committed, message }
     }
 
-    fn merge_commit_diag_no_record(&mut self, is_rule_cut: bool, saved: CommitSavedDiag) -> Result<(), RegexRuntimeError> {
-        let post_pos = self.furthest_pos;
-        let post_rule = core::mem::replace(&mut self.furthest_rule, saved.furthest_rule);
-        let post_expected = core::mem::replace(&mut self.furthest_expected, saved.furthest_expected);
-        self.furthest_pos = saved.furthest_pos;
-        let post_non_empty = post_expected.as_deref().is_some_and(|v| !v.is_empty());
-        if post_pos > self.furthest_pos && post_non_empty {
-            self.furthest_pos = post_pos;
-            self.furthest_rule = post_rule;
-            self.furthest_expected = post_expected;
-        } else if !is_rule_cut && post_pos == self.furthest_pos && post_non_empty {
-            if self.furthest_expected_slice().is_empty() {
-                self.furthest_expected = post_expected;
-            } else if !opt_expected_ptr_eq(&self.furthest_expected, &post_expected) {
-                if let Some(pe) = post_expected.as_deref() {
-                    self.merge_expected_items(pe)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn merge_commit_diag_and_record(&mut self, is_rule_cut: bool, saved: CommitSavedDiag, record_cut: bool) -> Result<(), RegexRuntimeError> {
-        if !record_cut {
-            return self.merge_commit_diag_no_record(is_rule_cut, saved);
-        }
+    fn merge_commit_diag(&mut self, is_rule_cut: bool, saved: CommitSavedDiag, record_cut: bool) -> Result<(), RegexRuntimeError> {
         let post_pos = self.furthest_pos;
         let post_rule = core::mem::replace(&mut self.furthest_rule, saved.furthest_rule);
         let post_expected = core::mem::replace(&mut self.furthest_expected, saved.furthest_expected);
@@ -1051,12 +1070,10 @@ impl<'a> Vm<'a> {
             if self.furthest_expected_slice().is_empty() {
                 self.furthest_expected = post_expected.clone();
             } else if !opt_expected_ptr_eq(&self.furthest_expected, &post_expected) {
-                if let Some(pe) = post_expected.as_deref() {
-                    self.merge_expected_items(pe)?;
-                }
+                if let Some(pe) = post_expected.as_deref() { self.merge_expected_items(pe)?; }
             }
         }
-        self.record_committed_cand(post_pos, post_rule, post_expected)
+        if record_cut { self.record_committed_cand(post_pos, post_rule, post_expected) } else { Ok(()) }
     }
 
     fn recycle_quant_greedy(&mut self, mut state: Box<QuantGreedyState>) {
@@ -1071,7 +1088,28 @@ impl<'a> Vm<'a> {
         if self.s.quant_comp_pool.len() < 64 { self.s.quant_comp_pool.push(state); }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn take_quant_lazy_state(
+        &mut self, qid: u32, count: usize, cur_pos: usize, marks: (Mark, Mark),
+        phase: QuantSimpleLazyPhase, heights: OpenStackHeights,
+    ) -> Result<Box<QuantSimpleLazyState>, RegexRuntimeError> {
+        let ((start_mark, iter_mark), entry_commit_guards) = (marks, self.commit_guard_count);
+        match self.s.quant_lazy_pool.pop() {
+            Some(mut r) => {
+                r.qid = qid; r.count = count; r.cur_pos = cur_pos; r.start_mark = start_mark;
+                r.iter_mark = iter_mark; r.finish_mark = iter_mark; r.zero_progress_final = false;
+                r.phase = phase; r.heights = heights; r.entry_commit_guards = entry_commit_guards;
+                Ok(r)
+            }
+            None => {
+                self.charge_alloc(core::mem::size_of::<QuantSimpleLazyState>())?;
+                Ok(Box::new(QuantSimpleLazyState {
+                    qid, count, cur_pos, start_mark, iter_mark, finish_mark: iter_mark,
+                    zero_progress_final: false, phase, heights, entry_commit_guards,
+                }))
+            }
+        }
+    }
+
     fn take_quant_comp_state(&mut self, qid: u32, count: usize, start_pos: usize, mark: Mark, phase: QuantCompPhase) -> Result<Box<QuantCompState>, RegexRuntimeError> {
         let entry_commit_guards = self.commit_guard_count;
         let mut st = match self.s.quant_comp_pool.pop() {
@@ -1094,7 +1132,7 @@ impl<'a> Vm<'a> {
                 self.commit_guard_count -= 1;
                 if DIAG {
                     if let Some(sd) = saved_diag {
-                        self.merge_commit_diag_no_record(is_rule_cut, *sd)?;
+                        self.merge_commit_diag(is_rule_cut, *sd, false)?;
                     }
                 }
             }
@@ -1186,13 +1224,13 @@ impl<'a> Vm<'a> {
 
     #[inline]
     fn match_lit(&mut self, lit: &str, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
-        match_literal_budgeted(self.input, self.match_end, lit, pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)
+        match_literal_budgeted(self.atom_ctx(), lit, pos, &mut self.step_budget)
     }
 
     #[inline]
     fn scan_fast_atom<const DIAG: bool>(&mut self, q: QuantSpec, pos: usize) -> Result<RepeatScanResult, RegexRuntimeError> {
         let atom = q.fast_atom.unwrap();
-        let scan = scan_repeat_atom(self.module, atom, self.input, self.match_end, pos, q.max, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?;
+        let scan = scan_repeat_atom(self.module, self.atom_ctx(), atom, pos, q.max, &mut self.step_budget)?;
         if DIAG && scan.stopped_by_mismatch { self.note_failure_op(scan.end_pos, atom.to_op())?; }
         Ok(scan)
     }
@@ -1201,7 +1239,7 @@ impl<'a> Vm<'a> {
     #[inline]
     pub(super) fn exec_atomic_op<const LTM: bool, const DIAG: bool>(&mut self, op: Op, pos: usize) -> Result<AtomicOutcome, RegexRuntimeError> {
         let (matched, lit_kind) = match op {
-            Op::LitAsciiByte(b) => (match_ascii_byte_budgeted(self.input, self.match_end, b, pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?, AtomicLitKind::Literal),
+            Op::LitAsciiByte(b) => (match_ascii_byte_budgeted(self.atom_ctx(), b, pos, &mut self.step_budget)?, AtomicLitKind::Literal),
             Op::Lit(lit_id) => (self.match_lit(self.module.lit(lit_id), pos)?, AtomicLitKind::Literal),
             Op::AnyChar => (next_unit_end_budgeted(self.input, pos, self.match_end, self.flags.ascii, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
             Op::LogicalNewline => (match_logical_newline(self.input, self.match_end, pos, self.flags.ascii), AtomicLitKind::NonLiteral),
@@ -1209,8 +1247,8 @@ impl<'a> Vm<'a> {
             Op::Anchor(anchor) => (check_anchor(self.input, self.slice_ctx, anchor, pos, self.flags.ascii, &mut self.step_budget)?.then_some(pos), AtomicLitKind::ZeroWidth),
             Op::CharBuiltin(cls) | Op::BuiltinOrRule { class: cls, override_rid: None } => (match_builtin(self.input, self.match_end, self.slice_ctx, cls, pos, self.flags, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
             Op::NegBuiltin(cls) => (match_neg_builtin(self.input, self.match_end, cls, pos, self.flags, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
-            Op::Class(id) => (match_char_set(self.input, self.match_end, &self.module.char_sets[id as usize], pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?, AtomicLitKind::NonLiteral),
-            Op::CompositeClass(id) => (match_composite_class(self.input, self.match_end, &self.module.composite_classes[id as usize], pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?, AtomicLitKind::NonLiteral),
+            Op::Class(id) => (match_char_set(self.atom_ctx(), &self.module.char_sets[id as usize], pos, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
+            Op::CompositeClass(id) => (match_composite_class(self.atom_ctx(), &self.module.composite_classes[id as usize], pos, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
             Op::SigSpace { ws_rid: None } => return Ok(match match_default_ws(self.input, self.match_end, self.slice_ctx, pos, self.flags.ascii, &mut self.step_budget)? {
                 Some(end) => AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::NonLiteral },
                 None => { if DIAG { self.note_failure_desc_ref(pos, "<ws>")?; } AtomicOutcome::Fail }
@@ -1223,7 +1261,7 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(match self.match_lit(lit, pos)? {
                     Some(end) => AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::Literal },
-                    None => { if DIAG && self.can_note_failure(pos) { self.note_failure_quoted_unchecked(pos, lit)?; } AtomicOutcome::Fail }
+                    None => { if DIAG && self.can_note_failure(pos) { self.note_failure_wrapped_unchecked(pos, '\'', lit, '\'')?; } AtomicOutcome::Fail }
                 });
             }
             Op::Backref(idx) => {
@@ -1247,7 +1285,7 @@ impl<'a> Vm<'a> {
                 } else if let Some(end) = hit {
                     AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::NonLiteral }
                 } else {
-                    if !LTM && DIAG && self.can_note_failure(pos) { self.note_failure_rule_unchecked(pos, self.module.str_at(name_id))?; }
+                    if !LTM && DIAG && self.can_note_failure(pos) { self.note_failure_wrapped_unchecked(pos, '<', self.module.str_at(name_id), '>')?; }
                     AtomicOutcome::Fail
                 });
             }
@@ -1295,7 +1333,7 @@ impl<'a> Vm<'a> {
             let ret_pc = self.module.return_pc;
             debug_assert_eq!(self.module.ops[ret_pc as usize], Op::Return);
             let diag = self.diag_enabled && !self.flat_spans;
-            let run = match self.enter_rule_call_dyn(false, diag, rid, call_flags, args, false, pos, CallReturnTarget::Pc(ret_pc)) {
+            let run = match self.enter_rule_call_dyn((false, diag), rid, call_flags, CallArgs::Explicit(args), pos, CallReturnTarget::Pc(ret_pc)) {
                 Ok(Some(ep)) if self.flat_spans => self.run_loop::<false, true, false>(ep, pos),
                 Ok(Some(ep)) if self.diag_enabled => self.run_loop::<false, false, true>(ep, pos),
                 Ok(Some(ep)) => self.run_loop::<false, false, false>(ep, pos),
@@ -1324,8 +1362,9 @@ impl<'a> Vm<'a> {
         lb_params: Vec<Option<Arc<[String]>>>, lb_pos: Vec<PosEntry>, scratch: VmScratch,
     ) -> Box<Vm<'a>> {
         let mut sub = Box::new(Vm::with_scratch(
-            eng.module, eng.input, eng.current_rule_id, eng.step_budget, rem_depth,
-            eng.alloc_budget.saturating_sub(eng.alloc_used), false, false, false, scratch,
+            eng.module, eng.input, eng.current_rule_id,
+            VmLimits { step_budget: eng.step_budget, max_depth: rem_depth, alloc_budget: eng.alloc_budget.saturating_sub(eng.alloc_used) },
+            VmMode::PLAIN, scratch,
         ));
         sub.flags = eng.flags;
         sub.match_end = pos.min(eng.match_end);
@@ -1366,7 +1405,11 @@ impl<'a> Vm<'a> {
                     }
                     if flat_safe {
                         let start = pos - lit.len();
-                        if !bytes_eq_budgeted(&prefix.as_bytes()[start..], lit.as_bytes(), &mut self.step_budget)? { return Ok(false); }
+                        if !bytes_eq_budgeted(&prefix.as_bytes()[start..], lit.as_bytes(), &mut self.step_budget)
+                            .map_err(|_| RegexRuntimeError::StepBudgetExceeded)?
+                        {
+                            return Ok(false);
+                        }
                         if start == 0 || matches!((prefix[..start].chars().next_back(), lit.chars().next()), (Some(p), Some(f)) if is_guaranteed_grapheme_break(p, f)) {
                             return Ok(true);
                         }
@@ -1453,23 +1496,21 @@ impl<'a> Vm<'a> {
         self.s.call_diag_stack.push(entry);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn enter_rule_call_dyn(
-        &mut self, trace: bool, diag: bool, rid: RuleId, call_flags: u8,
-        args: &[VmRuleArg], forward_active: bool, pos: usize, return_target: CallReturnTarget,
+        &mut self, trace_diag: (bool, bool), rid: RuleId, call_flags: u8,
+        args: CallArgs<'_>, pos: usize, return_target: CallReturnTarget,
     ) -> Result<Option<Pc>, RegexRuntimeError> {
-        match (trace, diag) {
-            (true, true) => self.enter_rule_call::<true, true>(rid, call_flags, args, forward_active, pos, return_target),
-            (false, true) => self.enter_rule_call::<false, true>(rid, call_flags, args, forward_active, pos, return_target),
-            (true, false) => self.enter_rule_call::<true, false>(rid, call_flags, args, forward_active, pos, return_target),
-            (false, false) => self.enter_rule_call::<false, false>(rid, call_flags, args, forward_active, pos, return_target),
+        match trace_diag {
+            (true, true) => self.enter_rule_call::<true, true>(rid, call_flags, args, pos, return_target),
+            (false, true) => self.enter_rule_call::<false, true>(rid, call_flags, args, pos, return_target),
+            (true, false) => self.enter_rule_call::<true, false>(rid, call_flags, args, pos, return_target),
+            (false, false) => self.enter_rule_call::<false, false>(rid, call_flags, args, pos, return_target),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn enter_rule_call<const TRACE: bool, const DIAG: bool>(
-        &mut self, rid: RuleId, call_flags: u8, args: &[VmRuleArg],
-        forward_active: bool, pos: usize, return_target: CallReturnTarget,
+        &mut self, rid: RuleId, call_flags: u8, args: CallArgs<'_>,
+        pos: usize, return_target: CallReturnTarget,
     ) -> Result<Option<Pc>, RegexRuntimeError> {
         if self.rule_depth >= self.max_depth { return Err(RegexRuntimeError::MaxDepthExceeded); }
         let (silent, zero_width, negated, ws_wrapper) = (
@@ -1477,13 +1518,16 @@ impl<'a> Vm<'a> {
             (call_flags & CALL_FLAG_NEGATED) != 0, (call_flags & CALL_FLAG_WS_WRAPPER) != 0,
         );
         let rule = self.module.rule(rid);
-        let no_args = if forward_active { self.s.param_stack.last().is_none_or(Option::is_none) } else { args.is_empty() };
+        let no_args = match args {
+            CallArgs::Forward => self.s.param_stack.last().is_none_or(Option::is_none),
+            CallArgs::Explicit(a) => a.is_empty(),
+        };
         if !zero_width && !negated && !DIAG && !TRACE && !ws_wrapper && no_args && self.module.use_first_sets
             && !first_set_may_match_at(self.input, self.match_end, rule.first_set, pos)
         {
             return Ok(None);
         }
-        let Some(eval_args) = self.eval_param_frame(args, forward_active)? else { return Ok(None) };
+        let Some(eval_args) = self.eval_param_frame(args)? else { return Ok(None) };
 
         // Pre-check all stack indices and combined allocation deltas before mutating VM state.
         let need_diag_slot = DIAG || TRACE;
@@ -1575,7 +1619,7 @@ impl<'a> Vm<'a> {
         let rule_name_id = self.module.rule(s.rid).name_id;
         let rule_name = self.module.str_at(rule_name_id);
         if trace && self.trace_enabled {
-            self.push_trace_from_map(TraceEventKind::Match, rule_name, self.rule_depth + 1, node_start, node_end, (node_start, node_end), &sub_caps)?;
+            self.push_trace_from_map(TraceEventKind::Match, rule_name, self.rule_depth + 1, node_start, node_end, &sub_caps)?;
         }
         self.push_cap(rule_name_id, node_start, node_end)?;
         self.push_child(SpanNode { rule: rule_name.to_string(), alias: None, start: node_start, end: node_end, captures: sub_caps, captures_all: sub_caps_all, children: sub_children })
@@ -1591,7 +1635,7 @@ impl<'a> Vm<'a> {
         let (sub_fp, sub_fr, sub_fe, prev_goal_seq) = self.pop_call_diag(diag, s);
         let rule_name = self.module.str_at(self.module.rule(s.rid).name_id);
         if zero_width {
-            if !negated && diag && self.can_note_failure(s.start_pos) { self.note_failure_rule_unchecked(s.start_pos, rule_name)?; }
+            if !negated && diag && self.can_note_failure(s.start_pos) { self.note_failure_wrapped_unchecked(s.start_pos, '<', rule_name, '>')?; }
             return Ok(());
         }
         if ws_wrapper {
@@ -1601,7 +1645,7 @@ impl<'a> Vm<'a> {
         let sub_fe_slice: &[String] = sub_fe.as_deref().map_or(&[], Vec::as_slice);
         if diag && self.suppress_failures == 0 {
             if !sub_fe_slice.is_empty() { self.merge_furthest(sub_fp, sub_fr, sub_fe.clone())?; }
-            else if self.can_note_failure(s.start_pos) { self.note_failure_rule_unchecked(s.start_pos, rule_name)?; }
+            else if self.can_note_failure(s.start_pos) { self.note_failure_wrapped_unchecked(s.start_pos, '<', rule_name, '>')?; }
         }
         if trace && self.trace_enabled && !silent {
             let goal_detail = (self.goal_fail_seq != prev_goal_seq).then(|| {
@@ -1702,7 +1746,7 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     fn push_fast_atom_multibyte_greedy(&mut self, qid: u32, atom: RepeatAtom, start_pos: usize, count: usize) -> Result<(), RegexRuntimeError> {
-        let offsets = collect_repeat_atom_offsets(self.module, atom, self.input, self.match_end, start_pos, count, self.flags, &mut self.step_budget, self.alloc_budget, &mut self.alloc_used)?;
+        let offsets = collect_repeat_atom_offsets(self.module, self.atom_ctx(), atom, start_pos, count, &mut self.step_budget, &mut self.alloc_used)?;
         let mark = self.mark();
         let mut state = self.take_quant_greedy_state(qid, count, offsets[count], mark, QuantSimpleGreedyPhase::BacktrackK, self.open_heights())?;
         for p in offsets { self.charge_vec_push(&state.checkpoints)?; state.checkpoints.push((p, mark)); }
@@ -1819,21 +1863,16 @@ impl<'a> Vm<'a> {
             self.alloc_used = next;
             self.s.dfa_scratch = Some(Box::new(DfaScratch::default()));
         }
+        let inp = self.dfa_input(self.rule_depth);
         let ds = self.s.dfa_scratch.as_deref_mut().unwrap();
-        run_ltm_dfa(
-            dfa, self.input, self.match_end, self.slice_ctx, pos,
-            self.rule_depth, self.max_depth, &mut self.step_budget,
-            &mut self.alloc_used, self.alloc_budget, ds,
-        )
+        run_ltm_dfa(dfa, inp, pos, &mut self.step_budget, &mut self.alloc_used, self.alloc_budget, ds)
     }
 
     #[inline]
     pub(super) fn run_direct_proto_dfa(&mut self, dfa_id: u32, pos: usize) -> Result<DirectProtoExec, RegexRuntimeError> {
         let dfa = &self.module.ltm_dfas[dfa_id as usize];
-        match run_ltm_dfa_winner(
-            dfa, self.input, self.match_end, self.slice_ctx, pos,
-            0, self.max_depth, &mut self.step_budget,
-        )? {
+        let inp = self.dfa_input(0);
+        match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
             DfaWinner::NoMatch => Ok(DirectProtoExec::NoMatch),
             DfaWinner::Winner { branch, end, unique } => {
                 let meta = dfa.branch_meta[branch];
@@ -1851,54 +1890,104 @@ impl<'a> Vm<'a> {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn enter_dfa_ranked_alt(
-        &mut self, diag: bool, is_proto: bool, table_id: u32, join: Pc, after_cand_pc: Pc, pos: usize,
-    ) -> Result<StepControl, RegexRuntimeError> {
+    fn enter_dfa_ranked_alt(&mut self, diag: bool, target: ProbeTarget, join: Pc, pos: usize) -> Result<StepControl, RegexRuntimeError> {
         let cur_rid = self.current_rule_id;
         let touched_len = {
             let ds = self.s.dfa_scratch.as_deref_mut().unwrap();
-            let len = ds.touched.len();
-            if len > 1 {
-                ds.sort_touched();
-            }
-            len
+            if ds.touched.len() > 1 { ds.sort_touched(); }
+            ds.touched.len()
         };
         let first_idx = self.s.dfa_scratch.as_deref().unwrap().touched[0] as usize;
         let ranked_start = check_u32_idx(self.s.ranked_buf.len())?;
         let ranked_len = if touched_len > 1 {
             let len = check_u32_idx(touched_len)?;
-            if ranked_start.checked_add(len).is_none() {
-                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
-            }
+            if ranked_start.checked_add(len).is_none() { return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize)); }
             for i in 0..touched_len {
                 let bi = self.s.dfa_scratch.as_deref().unwrap().touched[i] as usize;
-                let val = if is_proto { self.module.proto_candidates(cur_rid)[bi].0 } else { bi as u32 };
+                let val = if matches!(target, ProbeTarget::Proto(_)) { self.module.proto_candidates(cur_rid)[bi].0 } else { bi as u32 };
                 if let Err(e) = push_billed(&mut self.s.ranked_buf, val, &mut self.alloc_used, self.alloc_budget, true) {
                     self.s.ranked_buf.truncate(ranked_start as usize);
                     return Err(e);
                 }
             }
             len
-        } else {
-            0
-        };
+        } else { 0 };
         let diag_idx = if diag { self.push_alt_diag::<true>()? } else { DIAG_NONE };
-        let source = if is_proto {
-            AltSource::Proto { after_cand_pc, ranked_start, ranked_len }
-        } else {
-            AltSource::Longest { table_id, ranked_start, ranked_len }
+        let source = match target {
+            ProbeTarget::Proto(after_cand_pc) => AltSource::Proto { after_cand_pc, ranked_start, ranked_len },
+            ProbeTarget::Alt(table_id) => AltSource::Longest { table_id, ranked_start, ranked_len },
         };
         self.push_alt_frame(AltFrame {
             source, join, next_idx: u32::from(ranked_len != 0), diag_idx, start_pos: pos,
             mark: self.mark(), body_matched: false, k_cut_alt: false,
         })?;
-        if is_proto {
-            let cid = self.module.proto_candidates(cur_rid)[first_idx];
-            Ok(self.enter_rule_call_dyn(false, diag, cid, 0, &[], true, pos, CallReturnTarget::Pc(after_cand_pc))?
-                .map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)))
-        } else {
-            Ok(StepControl::Next(self.module.alt_tables[table_id as usize].branches[first_idx], pos))
+        match target {
+            ProbeTarget::Proto(after_cand_pc) => {
+                let cid = self.module.proto_candidates(cur_rid)[first_idx];
+                Ok(self.enter_rule_call_dyn((false, diag), cid, 0, CallArgs::Forward, pos, CallReturnTarget::Pc(after_cand_pc))?
+                    .map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)))
+            }
+            ProbeTarget::Alt(table_id) => Ok(StepControl::Next(self.module.alt_tables[table_id as usize].branches[first_idx], pos)),
+        }
+    }
+
+    #[inline(always)]
+    fn try_ltm_dfa_fast_path<const IS_PROTO: bool, const TRACE: bool, const FLAT: bool, const DIAG: bool>(
+        &mut self, dfa_id: u32, target: ProbeTarget, join: Pc, pos: usize,
+    ) -> Result<Option<StepControl>, RegexRuntimeError> {
+        let suppress_ok = !DIAG || self.suppress_failures > 0;
+        let finish_pure = |vm: &mut Vm<'a>, meta: BranchMeta, end: usize| -> Result<Option<StepControl>, RegexRuntimeError> {
+            if IS_PROTO {
+                if FLAT && !DIAG && meta.is_pure_flat() {
+                    vm.push_highlight_span(meta.proto_rule_id(), vm.rule_depth + 1, pos, end)?;
+                    return Ok(Some(StepControl::Next(join, end)));
+                }
+            } else {
+                if (if FLAT { meta.is_pure_flat() } else { meta.is_pure_cst() }) && suppress_ok {
+                    return Ok(Some(StepControl::Next(join, end)));
+                }
+                if FLAT && !DIAG {
+                    if let Some(rid) = meta.single_rule_span() {
+                        vm.push_highlight_span(rid, vm.rule_depth + 1, pos, end)?;
+                        return Ok(Some(StepControl::Next(join, end)));
+                    }
+                }
+            }
+            Ok(None)
+        };
+        let enter_single = |vm: &mut Vm<'a>, branch: usize, meta: BranchMeta| -> Result<StepControl, RegexRuntimeError> {
+            if IS_PROTO {
+                Ok(vm.enter_rule_call::<TRACE, DIAG>(meta.proto_rule_id(), 0, CallArgs::Forward, pos, CallReturnTarget::Pc(join))?
+                    .map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)))
+            } else {
+                let ProbeTarget::Alt(table_id) = target else { unreachable!() };
+                Ok(StepControl::Next(vm.module.alt_tables[table_id as usize].branches[branch], pos))
+            }
+        };
+
+        if self.flags.ratchet && suppress_ok {
+            let (dfa, inp, saved_budget) = (&self.module.ltm_dfas[dfa_id as usize], self.dfa_input(self.rule_depth), self.step_budget);
+            match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
+                DfaWinner::NoMatch => return Ok(Some(StepControl::Unwind(MatchSignal::Fail))),
+                DfaWinner::Winner { branch, end, unique } => {
+                    let meta = dfa.branch_meta[branch];
+                    if let Some(ctrl) = finish_pure(self, meta, end)? { return Ok(Some(ctrl)); }
+                    if meta.is_infallible() || (unique && !DIAG) { return Ok(Some(enter_single(self, branch, meta)?)); }
+                    self.step_budget = saved_budget;
+                }
+                DfaWinner::FallbackToVm => return Ok(None),
+            }
+        }
+        match self.run_ltm_dfa_at(dfa_id, pos)? {
+            DfaExec::NoMatch if suppress_ok => Ok(Some(StepControl::Unwind(MatchSignal::Fail))),
+            DfaExec::Single { branch, decl_len } => {
+                let meta = self.module.ltm_dfas[dfa_id as usize].branch_meta[branch];
+                if let Some(ctrl) = finish_pure(self, meta, pos + decl_len)? { return Ok(Some(ctrl)); }
+                if !DIAG { return Ok(Some(enter_single(self, branch, meta)?)); }
+                Ok(Some(self.enter_dfa_ranked_alt(DIAG, target, join, pos)?))
+            }
+            DfaExec::Multi => Ok(Some(self.enter_dfa_ranked_alt(DIAG, target, join, pos)?)),
+            DfaExec::NoMatch | DfaExec::FallbackToVm => Ok(None),
         }
     }
 
@@ -1908,64 +1997,8 @@ impl<'a> Vm<'a> {
         if tbl.branches.is_empty() { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
         if !TRACE && self.module.dfa_enabled {
             if let Some(dfa_id) = tbl.dfa_id {
-                if self.flags.ratchet && (!DIAG || self.suppress_failures > 0) {
-                    let dfa = &self.module.ltm_dfas[dfa_id as usize];
-                    let saved_budget = self.step_budget;
-                    match run_ltm_dfa_winner(
-                        dfa, self.input, self.match_end, self.slice_ctx, pos,
-                        self.rule_depth, self.max_depth, &mut self.step_budget,
-                    )? {
-                        DfaWinner::NoMatch => return Ok(StepControl::Unwind(MatchSignal::Fail)),
-                        DfaWinner::Winner { branch, end, unique } => {
-                            let meta = dfa.branch_meta[branch];
-                            let pure = if FLAT { meta.is_pure_flat() } else { meta.is_pure_cst() };
-                            if pure {
-                                return Ok(StepControl::Next(join, end));
-                            }
-                            if FLAT && !DIAG {
-                                if let Some(rid) = meta.single_rule_span() {
-                                    self.push_highlight_span(rid, self.rule_depth + 1, pos, end)?;
-                                    return Ok(StepControl::Next(join, end));
-                                }
-                            }
-                            if meta.is_infallible() || (unique && !DIAG) {
-                                return Ok(StepControl::Next(self.module.alt_tables[table_id as usize].branches[branch], pos));
-                            }
-                            self.step_budget = saved_budget;
-                        }
-                        DfaWinner::FallbackToVm => {
-                            return self.exec_alt_longest_fallback::<TRACE, DIAG>(table_id, join, pos, bytes);
-                        }
-                    }
-                }
-                match self.run_ltm_dfa_at(dfa_id, pos)? {
-                    DfaExec::NoMatch => {
-                        if !DIAG || self.suppress_failures > 0 {
-                            return Ok(StepControl::Unwind(MatchSignal::Fail));
-                        }
-                    }
-                    DfaExec::Single { branch, decl_len } => {
-                        let dfa = &self.module.ltm_dfas[dfa_id as usize];
-                        let meta = dfa.branch_meta[branch];
-                        let pure = if FLAT { meta.is_pure_flat() } else { meta.is_pure_cst() };
-                        if pure && (!DIAG || self.suppress_failures > 0) {
-                            return Ok(StepControl::Next(join, pos + decl_len));
-                        }
-                        if FLAT && !DIAG {
-                            if let Some(rid) = meta.single_rule_span() {
-                                self.push_highlight_span(rid, self.rule_depth + 1, pos, pos + decl_len)?;
-                                return Ok(StepControl::Next(join, pos + decl_len));
-                            }
-                        }
-                        if !DIAG {
-                            return Ok(StepControl::Next(self.module.alt_tables[table_id as usize].branches[branch], pos));
-                        }
-                        return self.enter_dfa_ranked_alt(DIAG, false, table_id, join, 0, pos);
-                    }
-                    DfaExec::Multi => {
-                        return self.enter_dfa_ranked_alt(DIAG, false, table_id, join, 0, pos);
-                    }
-                    DfaExec::FallbackToVm => {}
+                if let Some(ctrl) = self.try_ltm_dfa_fast_path::<false, TRACE, FLAT, DIAG>(dfa_id, ProbeTarget::Alt(table_id), join, pos)? {
+                    return Ok(ctrl);
                 }
             }
         }
@@ -1976,7 +2009,7 @@ impl<'a> Vm<'a> {
     fn exec_alt_longest_fallback<const TRACE: bool, const DIAG: bool>(&mut self, table_id: u32, join: Pc, pos: usize, bytes: &[u8]) -> Result<StepControl, RegexRuntimeError> {
         let tbl = &self.module.alt_tables[table_id as usize];
         let (d64, fs_len) = (tbl.dispatch.as_deref(), tbl.first_sets.len());
-        let (mask, scan_vec) = match self.filter_dispatch_survivors::<TRACE, DIAG>(d64, bytes, pos, fs_len, |m, i| m.alt_tables[table_id as usize].first_sets[i])? {
+        let filter = match self.filter_dispatch_survivors::<TRACE, DIAG>(d64, bytes, pos, fs_len, |m, i| m.alt_tables[table_id as usize].first_sets[i])? {
             SurvivorFilter::None => return Ok(StepControl::Unwind(MatchSignal::Fail)),
             SurvivorFilter::Single(bi) => {
                 let tbl = &self.module.alt_tables[table_id as usize];
@@ -1985,16 +2018,16 @@ impl<'a> Vm<'a> {
                     // probing: if `probe_declarative_prefix` rejects the branch (for
                     // example, a later `&&` conjunct fails while an earlier one hits
                     // `:::`), uncompiled LTM never enters the branch or fires the cut.
-                    if bi < 64 { (Some(1u64 << bi), false) } else { (None, true) }
+                    if bi < 64 { ProbeFilter::Mask(1u64 << bi) } else { ProbeFilter::ScanVec }
                 } else {
                     return Ok(StepControl::Next(tbl.branches[bi], pos));
                 }
             }
-            SurvivorFilter::Mask(m) => (Some(m), false),
-            SurvivorFilter::ScanVec => (None, true),
-            SurvivorFilter::All => (None, false),
+            SurvivorFilter::Mask(m) => ProbeFilter::Mask(m),
+            SurvivorFilter::ScanVec => ProbeFilter::ScanVec,
+            SurvivorFilter::All => ProbeFilter::All,
         };
-        self.exec_alt_or_proto_probe(TRACE, DIAG, false, table_id, join, 0, pos, mask, scan_vec)
+        self.exec_alt_or_proto_probe(TRACE, DIAG, ProbeTarget::Alt(table_id), join, pos, filter)
     }
 
     #[inline(never)]
@@ -2005,56 +2038,8 @@ impl<'a> Vm<'a> {
         let after_cand_pc = pc + 1;
         if !TRACE && self.module.dfa_enabled {
             if let Some(dfa_id) = self.module.rule(cur_rid).proto_dfa_id {
-                if self.flags.ratchet && (!DIAG || self.suppress_failures > 0) {
-                    let dfa = &self.module.ltm_dfas[dfa_id as usize];
-                    let saved_budget = self.step_budget;
-                    match run_ltm_dfa_winner(
-                        dfa, self.input, self.match_end, self.slice_ctx, pos,
-                        self.rule_depth, self.max_depth, &mut self.step_budget,
-                    )? {
-                        DfaWinner::NoMatch => return Ok(StepControl::Unwind(MatchSignal::Fail)),
-                        DfaWinner::Winner { branch, end, unique } => {
-                            let meta = dfa.branch_meta[branch];
-                            let cid = meta.proto_rule_id();
-                            if FLAT && !DIAG && meta.is_pure_flat() {
-                                self.push_highlight_span(cid, self.rule_depth + 1, pos, end)?;
-                                return Ok(StepControl::Next(join, end));
-                            }
-                            if meta.is_infallible() || (unique && !DIAG) {
-                                return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, &[], true, pos, CallReturnTarget::Pc(join))?
-                                    .map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)));
-                            }
-                            self.step_budget = saved_budget;
-                        }
-                        DfaWinner::FallbackToVm => {
-                            return self.exec_proto_dispatch_fallback::<TRACE, DIAG>(cur_rid, cand_len, after_cand_pc, join, pos, bytes);
-                        }
-                    }
-                }
-                match self.run_ltm_dfa_at(dfa_id, pos)? {
-                    DfaExec::NoMatch => {
-                        if !DIAG || self.suppress_failures > 0 {
-                            return Ok(StepControl::Unwind(MatchSignal::Fail));
-                        }
-                    }
-                    DfaExec::Single { branch, decl_len } => {
-                        let dfa = &self.module.ltm_dfas[dfa_id as usize];
-                        let meta = dfa.branch_meta[branch];
-                        let cid = meta.proto_rule_id();
-                        if FLAT && !DIAG && meta.is_pure_flat() {
-                            self.push_highlight_span(cid, self.rule_depth + 1, pos, pos + decl_len)?;
-                            return Ok(StepControl::Next(join, pos + decl_len));
-                        }
-                        if !DIAG {
-                            return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, &[], true, pos, CallReturnTarget::Pc(join))?
-                                .map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)));
-                        }
-                        return self.enter_dfa_ranked_alt(DIAG, true, 0, join, after_cand_pc, pos);
-                    }
-                    DfaExec::Multi => {
-                        return self.enter_dfa_ranked_alt(DIAG, true, 0, join, after_cand_pc, pos);
-                    }
-                    DfaExec::FallbackToVm => {}
+                if let Some(ctrl) = self.try_ltm_dfa_fast_path::<true, TRACE, FLAT, DIAG>(dfa_id, ProbeTarget::Proto(after_cand_pc), join, pos)? {
+                    return Ok(ctrl);
                 }
             }
         }
@@ -2066,19 +2051,19 @@ impl<'a> Vm<'a> {
         &mut self, cur_rid: RuleId, cand_len: usize, after_cand_pc: Pc, join: Pc, pos: usize, bytes: &[u8],
     ) -> Result<StepControl, RegexRuntimeError> {
         let d64 = self.module.rule(cur_rid).proto_dispatch.as_deref();
-        let (mask, scan_vec) = match self.filter_dispatch_survivors::<TRACE, DIAG>(d64, bytes, pos, cand_len, |m, i| m.rule(m.proto_candidates(cur_rid)[i]).first_set)? {
+        let filter = match self.filter_dispatch_survivors::<TRACE, DIAG>(d64, bytes, pos, cand_len, |m, i| m.rule(m.proto_candidates(cur_rid)[i]).first_set)? {
             SurvivorFilter::None => return Ok(StepControl::Unwind(MatchSignal::Fail)),
             SurvivorFilter::Single(ci) if self.rule_depth < self.max_depth => {
                 let cid = self.module.proto_candidates(cur_rid)[ci];
-                return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, &[], true, pos, CallReturnTarget::Pc(join))?
+                return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, CallArgs::Forward, pos, CallReturnTarget::Pc(join))?
                     .map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)));
             }
-            SurvivorFilter::Single(ci) => if ci < 64 { (Some(1u64 << ci), false) } else { (None, true) },
-            SurvivorFilter::Mask(m) => (Some(m), false),
-            SurvivorFilter::ScanVec => (None, true),
-            SurvivorFilter::All => (None, false),
+            SurvivorFilter::Single(ci) => if ci < 64 { ProbeFilter::Mask(1u64 << ci) } else { ProbeFilter::ScanVec },
+            SurvivorFilter::Mask(m) => ProbeFilter::Mask(m),
+            SurvivorFilter::ScanVec => ProbeFilter::ScanVec,
+            SurvivorFilter::All => ProbeFilter::All,
         };
-        self.exec_alt_or_proto_probe(TRACE, DIAG, true, 0, join, after_cand_pc, pos, mask, scan_vec)
+        self.exec_alt_or_proto_probe(TRACE, DIAG, ProbeTarget::Proto(after_cand_pc), join, pos, filter)
     }
 
     #[inline]
@@ -2140,7 +2125,7 @@ impl<'a> Vm<'a> {
                 AltSource::Proto { after_cand_pc, ranked_start, ranked_len } if af.next_idx < ranked_len => {
                     let cid = RuleId(self.s.ranked_buf[(ranked_start + af.next_idx) as usize]);
                     advance(self);
-                    return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, &[], true, af.start_pos, CallReturnTarget::Pc(after_cand_pc))?.map(|ep| StepControl::Next(ep, af.start_pos)));
+                    return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, CallArgs::Forward, af.start_pos, CallReturnTarget::Pc(after_cand_pc))?.map(|ep| StepControl::Next(ep, af.start_pos)));
                 }
                 _ => {}
             }
@@ -2154,55 +2139,53 @@ impl<'a> Vm<'a> {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn exec_alt_or_proto_probe(
-        &mut self, trace: bool, diag: bool, is_proto: bool, table_id: u32, join: Pc,
-        after_cand_pc: Pc, pos: usize, filter_mask: Option<u64>, filter_by_first_vec: bool,
+        &mut self, trace: bool, diag: bool, target: ProbeTarget, join: Pc, pos: usize, filter: ProbeFilter,
     ) -> Result<StepControl, RegexRuntimeError> {
         let prev_trace = core::mem::replace(&mut self.trace_enabled, false);
         let saved = self.save_full_diag(diag);
         let cur_rid = self.current_rule_id;
-        let total_count = if is_proto { self.module.proto_candidates(cur_rid).len() } else { self.module.alt_tables[table_id as usize].branches.len() };
+        let total_count = match target {
+            ProbeTarget::Proto(_) => self.module.proto_candidates(cur_rid).len(),
+            ProbeTarget::Alt(tid) => self.module.alt_tables[tid as usize].branches.len(),
+        };
 
         let mut scored = core::mem::take(&mut self.s.scored_buf);
         scored.clear();
         let probe_one = |vm: &mut Vm<'a>, i: usize, scored: &mut Vec<(usize, usize, u32)>| -> Result<(), RegexRuntimeError> {
-            let probed = if is_proto {
-                vm.probe_proto_candidate(vm.module.proto_candidates(cur_rid)[i], pos)?
-            } else {
-                let pm = vm.mark();
-                let p = vm.probe_declarative_prefix(vm.module.alt_tables[table_id as usize].branches[i], pos, vm.rule_depth, LtmScore::zero())?;
-                vm.rewind(pm);
-                p.map(|(_, sc)| sc)
+            let probed = match target {
+                ProbeTarget::Proto(_) => vm.probe_proto_candidate(vm.module.proto_candidates(cur_rid)[i], pos)?,
+                ProbeTarget::Alt(tid) => {
+                    let pm = vm.mark();
+                    let p = vm.probe_declarative_prefix(vm.module.alt_tables[tid as usize].branches[i], pos, vm.rule_depth, LtmScore::zero())?;
+                    vm.rewind(pm);
+                    p.map(|(_, sc)| sc)
+                }
             };
             if let Some(sc) = probed { vm.charge_vec_push(scored)?; scored.push((sc.decl_len, sc.lit_prefix, i as u32)); }
             Ok(())
         };
 
         let probe_res: Result<(), RegexRuntimeError> = (|| {
-            if let Some(mut m) = filter_mask {
+            if let ProbeFilter::Mask(mut m) = filter {
                 while m != 0 { let i = m.trailing_zeros() as usize; m &= m - 1; probe_one(self, i, &mut scored)?; }
             } else {
+                let scan_vec = matches!(filter, ProbeFilter::ScanVec);
                 for i in 0..total_count {
                     if i & 63 == 0 { self.tick()?; }
-                    if filter_by_first_vec {
-                        let fs = if is_proto { self.module.rule(self.module.proto_candidates(cur_rid)[i]).first_set }
-                            else { self.module.alt_tables[table_id as usize].first_sets[i] };
+                    if scan_vec {
+                        let fs = match target {
+                            ProbeTarget::Proto(_) => self.module.rule(self.module.proto_candidates(cur_rid)[i]).first_set,
+                            ProbeTarget::Alt(tid) => self.module.alt_tables[tid as usize].first_sets[i],
+                        };
                         if !first_set_may_match_at(self.input, self.match_end, fs, pos) { continue; }
                     }
                     probe_one(self, i, &mut scored)?;
                 }
             }
-            if diag && scored.is_empty() && (filter_mask.is_some() || filter_by_first_vec) {
-                self.furthest_pos = saved.furthest_pos;
-                self.furthest_rule = saved.furthest_rule;
-                self.furthest_expected = saved.furthest_expected.clone();
-                self.committed_fail = saved.committed_fail.clone();
-                self.goal_fail = saved.goal_fail.clone();
-                for i in 0..total_count {
-                    if i & 63 == 0 { self.tick()?; }
-                    probe_one(self, i, &mut scored)?;
-                }
+            if diag && scored.is_empty() && !matches!(filter, ProbeFilter::All) {
+                self.restore_full_diag(saved.clone());
+                for i in 0..total_count { if i & 63 == 0 { self.tick()?; } probe_one(self, i, &mut scored)?; }
             }
             Ok(())
         })();
@@ -2216,7 +2199,7 @@ impl<'a> Vm<'a> {
         let (saved_cf, saved_gf) = (saved.committed_fail.clone(), saved.goal_fail.clone());
         if diag { self.restore_full_diag(saved); }
         if scored.len() > 1 { scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2))); }
-        if !is_proto && trace && self.trace_enabled && scored.len() > 1 {
+        if matches!(target, ProbeTarget::Alt(_)) && trace && self.trace_enabled && scored.len() > 1 {
             let (w_decl, w_lit, w_idx) = scored[0];
             if let Err(e) = self.push_trace_from_trail(TraceEventKind::Ltm, "<ltm>", self.rule_depth, pos, pos + w_decl, format!("branch #{} won (decl={}, lit={}) over {} alt(s)", w_idx, w_decl, w_lit, scored.len() - 1)) {
                 scored.clear(); self.s.scored_buf = scored; return Err(e);
@@ -2224,44 +2207,38 @@ impl<'a> Vm<'a> {
         }
 
         let first_idx = scored[0].2 as usize;
-        let ranked_start = match check_u32_idx(self.s.ranked_buf.len()) {
-            Ok(v) => v,
-            Err(e) => { scored.clear(); self.s.scored_buf = scored; return Err(e); }
-        };
-        let ranked_len = if scored.len() > 1 {
-            let len = match check_u32_idx(scored.len()) {
-                Ok(v) => v,
-                Err(e) => { scored.clear(); self.s.scored_buf = scored; return Err(e); }
-            };
-            if ranked_start.checked_add(len).is_none() {
-                scored.clear();
-                self.s.scored_buf = scored;
-                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
-            }
+        let ranked = (|| -> Result<(u32, u32), RegexRuntimeError> {
+            let ranked_start = check_u32_idx(self.s.ranked_buf.len())?;
+            if scored.len() <= 1 { return Ok((ranked_start, 0)); }
+            let len = check_u32_idx(scored.len())?;
+            if ranked_start.checked_add(len).is_none() { return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize)); }
             for &(_, _, idx) in &scored {
-                let val = if is_proto { self.module.proto_candidates(cur_rid)[idx as usize].0 } else { idx };
+                let val = if matches!(target, ProbeTarget::Proto(_)) { self.module.proto_candidates(cur_rid)[idx as usize].0 } else { idx };
                 if let Err(e) = push_billed(&mut self.s.ranked_buf, val, &mut self.alloc_used, self.alloc_budget, true) {
                     self.s.ranked_buf.truncate(ranked_start as usize);
-                    scored.clear();
-                    self.s.scored_buf = scored;
                     return Err(e);
                 }
             }
-            len
-        } else { 0 };
+            Ok((ranked_start, len))
+        })();
         scored.clear();
         self.s.scored_buf = scored;
+        let (ranked_start, ranked_len) = ranked?;
 
         let diag_idx = if diag && (saved_cf.is_some() || saved_gf.is_some()) {
             push_billed(&mut self.s.alt_diag_stack, SavedDiag { committed_fail: saved_cf, goal_fail: saved_gf }, &mut self.alloc_used, self.alloc_budget, true)?
         } else { DIAG_NONE };
-        let source = if is_proto { AltSource::Proto { after_cand_pc, ranked_start, ranked_len } } else { AltSource::Longest { table_id, ranked_start, ranked_len } };
+        let source = match target {
+            ProbeTarget::Proto(after_cand_pc) => AltSource::Proto { after_cand_pc, ranked_start, ranked_len },
+            ProbeTarget::Alt(table_id) => AltSource::Longest { table_id, ranked_start, ranked_len },
+        };
         self.push_alt_frame(AltFrame { source, join, next_idx: u32::from(ranked_len != 0), diag_idx, start_pos: pos, mark: self.mark(), body_matched: false, k_cut_alt: false })?;
-        if is_proto {
-            let cid = self.module.proto_candidates(cur_rid)[first_idx];
-            Ok(self.enter_rule_call_dyn(trace, diag, cid, 0, &[], true, pos, CallReturnTarget::Pc(after_cand_pc))?.map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)))
-        } else {
-            Ok(StepControl::Next(self.module.alt_tables[table_id as usize].branches[first_idx], pos))
+        match target {
+            ProbeTarget::Proto(after_cand_pc) => {
+                let cid = self.module.proto_candidates(cur_rid)[first_idx];
+                Ok(self.enter_rule_call_dyn((trace, diag), cid, 0, CallArgs::Forward, pos, CallReturnTarget::Pc(after_cand_pc))?.map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)))
+            }
+            ProbeTarget::Alt(table_id) => Ok(StepControl::Next(self.module.alt_tables[table_id as usize].branches[first_idx], pos)),
         }
     }
 
@@ -2328,7 +2305,7 @@ impl<'a> Vm<'a> {
             QuantRatchetPhase::TrailingSep => { self.pop_quant_ratchet(idx, qr.heights); StepControl::Next(q.join_pc, pos) }
             QuantRatchetPhase::Body => {
                 let (mut count, cur_mark) = (next_count, self.mark());
-                if can_fast_forward_zero_progress(q, progressed, count, qr.count, cur_mark, qr.iter_mark, TRACE, no_commit) { count = q.min; }
+                if can_fast_forward_zero_progress(q, progressed, count, cur_mark, qr.iter_mark, TRACE, no_commit) { count = q.min; }
                 if (!progressed && count >= q.min) || q.max.is_some_and(|m| count >= m) {
                     if count < q.min { self.pop_quant_ratchet(idx, qr.heights); self.rewind(qr.start_mark); return Ok(StepControl::Unwind(MatchSignal::Fail)); }
                     if q.trailing_sep && count > 0 {
@@ -2363,74 +2340,56 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    fn lazy_dfa_prefix_target(&self, q: QuantSpec) -> Option<(u32, u32, u8)> {
-        if !self.module.dfa_enabled
-            || !self.flags.ratchet
-            || !self.flags.ascii
-            || self.flags.ignore_case
-            || q.mode != QuantMode::Lazy
-            || q.sep_pc.is_some()
-            || q.trailing_sep
-            || q.min != 0
-            || q.max.is_some()
-        {
-            return None;
-        }
+    fn body_dfa_target(&self, body_pc: Pc) -> Option<(u32, u32)> {
         let ops = self.module.ops.as_slice();
-        let Op::LitAsciiByte(stop_b) = ops[q.join_pc as usize] else { return None };
-        let Op::AltLongest { table_id, join } = ops[q.body_pc as usize] else { return None };
-        if ops[join as usize] != Op::Return {
-            return None;
-        }
+        let Op::AltLongest { table_id, join } = ops[body_pc as usize] else { return None };
+        if ops[join as usize] != Op::Return { return None; }
         let dfa_id = self.module.alt_tables[table_id as usize].dfa_id?;
         let dfa = &self.module.ltm_dfas[dfa_id as usize];
-        if !dfa.all_ascii_mode
-            || self.rule_depth.saturating_add(dfa.max_call_depth as usize) > self.max_depth
+        (dfa.all_ascii_mode && self.rule_depth.saturating_add(dfa.max_call_depth as usize) <= self.max_depth)
+            .then_some((table_id, dfa_id))
+    }
+
+    #[inline]
+    fn lazy_dfa_prefix_target(&self, q: QuantSpec) -> Option<LazyDfaTarget> {
+        if !self.module.dfa_enabled || !self.flags.ratchet || !self.flags.ascii || self.flags.ignore_case
+            || q.mode != QuantMode::Lazy || q.sep_pc.is_some() || q.trailing_sep || q.min != 0 || q.max.is_some()
         {
             return None;
         }
-        Some((table_id, dfa_id, stop_b))
+        let Op::LitAsciiByte(stop_b) = self.module.ops[q.join_pc as usize] else { return None };
+        let (table_id, dfa_id) = self.body_dfa_target(q.body_pc)?;
+        Some(LazyDfaTarget { table_id, dfa_id, stop_b })
     }
 
     /// Iterative zero-recursion fast loop for `FLAT && !TRACE && !DIAG` lazy
     /// `AltLongest` quantifiers terminated by an ASCII byte (such as string bodies).
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn advance_lazy_dfa_prefix(
-        &mut self,
-        qid: u32,
-        table_id: u32,
-        dfa_id: u32,
-        stop_b: u8,
-        existing_fidx: Option<usize>,
-        mut pos: usize,
-        mut count: usize,
-        start_mark: Mark,
-        heights: OpenStackHeights,
+        &mut self, qid: u32, target: LazyDfaTarget, mut pos: usize,
+        resume: Option<(usize, usize, Mark, OpenStackHeights)>,
     ) -> Result<StepControl, RegexRuntimeError> {
+        let (existing_fidx, mut count, start_mark, heights) = match resume {
+            Some((fidx, c, sm, h)) => (Some(fidx), c, sm, h),
+            None => (None, 0, self.mark(), self.open_heights()),
+        };
         let q = self.module.quants[qid as usize];
-        let bytes = self.input.as_bytes();
-        let match_end = self.match_end;
-        let skip_mask = self.module.ltm_dfas[dfa_id as usize].pure_single_byte_mask & !(1u128 << stop_b);
+        let (bytes, match_end) = (self.input.as_bytes(), self.match_end);
+        let skip_mask = self.module.ltm_dfas[target.dfa_id as usize].pure_single_byte_mask & !(1u128 << target.stop_b);
 
-        let fail_clean = |vm: &mut Vm<'a>| -> StepControl {
+        let pop_existing = |vm: &mut Vm<'a>| {
             if let Some(fidx) = existing_fidx {
                 debug_assert_eq!(fidx + 1, vm.s.frames.len());
-                if let Some(Frame::QuantSimpleLazy(st)) = vm.s.frames.pop() {
-                    vm.recycle_quant_lazy(st);
-                }
+                if let Some(Frame::QuantSimpleLazy(st)) = vm.s.frames.pop() { vm.recycle_quant_lazy(st); }
                 vm.truncate_open_heights(heights, false);
             }
+        };
+        let fail_clean = |vm: &mut Vm<'a>| -> StepControl {
+            pop_existing(vm);
             vm.rewind(start_mark);
             StepControl::Unwind(MatchSignal::Fail)
         };
-
-        let handoff = |vm: &mut Vm<'a>,
-                       cur: usize,
-                       cur_count: usize,
-                       phase: QuantSimpleLazyPhase,
-                       target_pc: Pc|
-         -> Result<StepControl, RegexRuntimeError> {
+        let handoff = |vm: &mut Vm<'a>, cur: usize, cur_count: usize, phase: QuantSimpleLazyPhase, target_pc: Pc| -> Result<StepControl, RegexRuntimeError> {
             let cur_mark = vm.mark();
             match existing_fidx {
                 Some(fidx) => {
@@ -2438,301 +2397,112 @@ impl<'a> Vm<'a> {
                     vm.truncate_open_heights(heights, keep_sub);
                     let h_saved = if keep_sub { heights } else { vm.open_heights() };
                     if let Frame::QuantSimpleLazy(st) = &mut vm.s.frames[fidx] {
-                        st.count = cur_count;
-                        st.cur_pos = cur;
-                        st.iter_mark = cur_mark;
-                        st.finish_mark = cur_mark;
-                        st.zero_progress_final = false;
-                        st.phase = phase;
-                        st.heights = h_saved;
+                        st.count = cur_count; st.cur_pos = cur; st.iter_mark = cur_mark; st.finish_mark = cur_mark;
+                        st.zero_progress_final = false; st.phase = phase; st.heights = h_saved;
                     }
                 }
                 None => {
-                    let entry_cg = vm.commit_guard_count;
-                    let st = match vm.s.quant_lazy_pool.pop() {
-                        Some(mut r) => {
-                            r.qid = qid; r.count = cur_count; r.cur_pos = cur;
-                            r.start_mark = start_mark; r.iter_mark = cur_mark;
-                            r.finish_mark = cur_mark; r.zero_progress_final = false;
-                            r.phase = phase; r.heights = heights; r.entry_commit_guards = entry_cg;
-                            r
-                        }
-                        None => {
-                            vm.charge_alloc(core::mem::size_of::<QuantSimpleLazyState>())?;
-                            Box::new(QuantSimpleLazyState {
-                                qid, count: cur_count, cur_pos: cur, start_mark,
-                                iter_mark: cur_mark, finish_mark: cur_mark,
-                                zero_progress_final: false, phase, heights,
-                                entry_commit_guards: entry_cg,
-                            })
-                        }
-                    };
+                    let st = vm.take_quant_lazy_state(qid, cur_count, cur, (start_mark, cur_mark), phase, heights)?;
                     let fidx = vm.push_frame(Frame::QuantSimpleLazy(st))?;
-                    if phase != QuantSimpleLazyPhase::TryK {
-                        vm.push_sub_open(fidx)?;
-                    }
+                    if phase != QuantSimpleLazyPhase::TryK { vm.push_sub_open(fidx)?; }
                 }
             }
             Ok(StepControl::Next(target_pc, cur))
         };
 
+        let dfa = &self.module.ltm_dfas[target.dfa_id as usize];
+        let inp = self.dfa_input(self.rule_depth);
         loop {
-            if skip_mask != 0 && pos < match_end {
-                let start_run = pos;
-                let max_skip = self.step_budget.saturating_mul(64);
-                let skip_limit = match_end.min(pos.saturating_add(max_skip));
-                while pos < skip_limit {
-                    let b = bytes[pos];
-                    if b >= 128 || (skip_mask & (1u128 << b)) == 0 {
-                        break;
-                    }
-                    pos += 1;
-                }
-                let skipped_n = pos - start_run;
-                if skipped_n > 0 {
-                    let ticks = (skipped_n + 63) >> 6;
-                    self.step_budget = self.step_budget.saturating_sub(ticks);
-                    count = count.saturating_add(skipped_n);
-                }
-                if pos == skip_limit && skip_limit < match_end {
-                    let b = bytes[pos];
-                    if b < 128 && (skip_mask & (1u128 << b)) != 0 {
-                        self.step_budget = 0;
-                        return Err(RegexRuntimeError::StepBudgetExceeded);
-                    }
-                }
-            }
-
-            if pos >= match_end {
-                return Ok(fail_clean(self));
-            }
-
-            if bytes[pos] == stop_b {
+            skip_ascii_mask_run(bytes, match_end, skip_mask, &mut pos, &mut count, &mut self.step_budget)?;
+            if pos >= match_end { return Ok(fail_clean(self)); }
+            if bytes[pos] == target.stop_b {
                 let enclosing_sub = if existing_fidx.is_some() {
                     self.s.sub_open.len().checked_sub(2).map(|i| self.s.sub_open[i])
-                } else {
-                    self.s.sub_open.last().copied()
-                };
-                let return_cannot_backtrack =
-                    self.module.ops.get(q.join_pc as usize + 1) == Some(&Op::Return)
-                        && match enclosing_sub {
-                            None => true,
-                            Some(fidx) => matches!(
-                                self.s.frames[fidx],
-                                Frame::SubVmBarrier { target_end: None, .. } | Frame::RuleCall { .. }
-                            ),
-                        };
-                if return_cannot_backtrack {
-                    if let Some(fidx) = existing_fidx {
-                        debug_assert_eq!(fidx + 1, self.s.frames.len());
-                        if let Some(Frame::QuantSimpleLazy(st)) = self.s.frames.pop() {
-                            self.recycle_quant_lazy(st);
-                        }
-                        self.truncate_open_heights(heights, false);
-                    }
-                    return Ok(StepControl::Next(q.join_pc, pos));
-                }
+                } else { self.s.sub_open.last().copied() };
+                let return_cannot_backtrack = self.module.ops.get(q.join_pc as usize + 1) == Some(&Op::Return)
+                    && enclosing_sub.is_none_or(|fidx| matches!(self.s.frames[fidx], Frame::SubVmBarrier { target_end: None, .. } | Frame::RuleCall { .. }));
+                if return_cannot_backtrack { pop_existing(self); return Ok(StepControl::Next(q.join_pc, pos)); }
                 return handoff(self, pos, count, QuantSimpleLazyPhase::TryK, q.join_pc);
             }
-
-            let dfa = &self.module.ltm_dfas[dfa_id as usize];
-            match run_ltm_dfa_winner(
-                dfa, self.input, match_end, self.slice_ctx, pos,
-                self.rule_depth, self.max_depth, &mut self.step_budget,
-            )? {
+            match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
                 DfaWinner::NoMatch => return Ok(fail_clean(self)),
                 DfaWinner::Winner { branch, end, unique } => {
                     let meta = dfa.branch_meta[branch];
                     if end > pos {
-                        if meta.is_pure_flat() {
-                            pos = end;
-                            count = count.saturating_add(1);
-                            continue;
-                        }
+                        if meta.is_pure_flat() { pos = end; count = count.saturating_add(1); continue; }
                         if let Some(rid) = meta.single_rule_span() {
                             self.push_highlight_span(rid, self.rule_depth + 1, pos, end)?;
-                            pos = end;
-                            count = count.saturating_add(1);
-                            continue;
+                            pos = end; count = count.saturating_add(1); continue;
                         }
-                        let target_pc = if unique || meta.is_infallible() {
-                            self.module.alt_tables[table_id as usize].branches[branch]
-                        } else {
-                            q.body_pc
-                        };
+                        let target_pc = if unique || meta.is_infallible() { self.module.alt_tables[target.table_id as usize].branches[branch] } else { q.body_pc };
                         return handoff(self, pos, count, QuantSimpleLazyPhase::Body, target_pc);
                     }
-                    if meta.is_pure_flat() || meta.single_rule_span().is_some() {
-                        return Ok(fail_clean(self));
-                    }
+                    if meta.is_pure_flat() || meta.single_rule_span().is_some() { return Ok(fail_clean(self)); }
                     return handoff(self, pos, count, QuantSimpleLazyPhase::Body, q.body_pc);
                 }
-                DfaWinner::FallbackToVm => {
-                    return handoff(self, pos, count, QuantSimpleLazyPhase::Body, q.body_pc);
-                }
+                DfaWinner::FallbackToVm => return handoff(self, pos, count, QuantSimpleLazyPhase::Body, q.body_pc),
             }
         }
     }
 
     #[inline]
     fn ratchet_dfa_loop_target(&self, q: QuantSpec) -> Option<u32> {
-        if !self.module.dfa_enabled || q.sep_pc.is_some() || q.min != 0 || q.max.is_some() {
-            return None;
-        }
-        let ops = self.module.ops.as_slice();
-        let Op::AltLongest { table_id, join } = ops[q.body_pc as usize] else { return None };
-        if ops[join as usize] != Op::Return {
-            return None;
-        }
-        let dfa_id = self.module.alt_tables[table_id as usize].dfa_id?;
-        let dfa = &self.module.ltm_dfas[dfa_id as usize];
-        if !dfa.all_ascii_mode
-            || self.rule_depth.saturating_add(dfa.max_call_depth as usize) > self.max_depth
-        {
-            return None;
-        }
-        Some(dfa_id)
+        if !self.module.dfa_enabled || q.sep_pc.is_some() || q.min != 0 || q.max.is_some() { return None; }
+        self.body_dfa_target(q.body_pc).map(|(_, dfa_id)| dfa_id)
     }
 
     /// Iterative zero-frame loop for `Op::QuantRatchet` over an ASCII `AltLongest` DFA
     /// (such as whitespace + comment skippers).
     #[inline(never)]
-    fn advance_ratchet_dfa_loop<const FLAT: bool>(
-        &mut self,
-        qid: u32,
-        dfa_id: u32,
-        mut pos: usize,
-    ) -> Result<StepControl, RegexRuntimeError> {
+    fn advance_ratchet_dfa_loop<const FLAT: bool>(&mut self, qid: u32, dfa_id: u32, mut pos: usize) -> Result<StepControl, RegexRuntimeError> {
         let q = self.module.quants[qid as usize];
-        let bytes = self.input.as_bytes();
-        let match_end = self.match_end;
-        let start_mark = self.mark();
+        let (bytes, match_end, start_mark) = (self.input.as_bytes(), self.match_end, self.mark());
         let dfa = &self.module.ltm_dfas[dfa_id as usize];
         let skip_mask = if FLAT { dfa.pure_single_byte_mask } else { dfa.pure_single_byte_mask_cst };
-        let start_accepts = dfa.start_accepts();
-        let mut count = 0usize;
+        let (start_accepts, inp, mut count) = (dfa.start_accepts(), self.dfa_input(self.rule_depth), 0usize);
 
         loop {
-            if skip_mask != 0 && pos < match_end {
-                let start_run = pos;
-                let max_skip = self.step_budget.saturating_mul(64);
-                let skip_limit = match_end.min(pos.saturating_add(max_skip));
-                while pos < skip_limit {
-                    let b = bytes[pos];
-                    if b >= 128 || (skip_mask & (1u128 << b)) == 0 {
-                        break;
-                    }
-                    pos += 1;
-                }
-                let skipped_n = pos - start_run;
-                if skipped_n > 0 {
-                    let ticks = (skipped_n + 63) >> 6;
-                    self.step_budget = self.step_budget.saturating_sub(ticks);
-                    count = count.saturating_add(skipped_n);
-                }
-                if pos == skip_limit && skip_limit < match_end {
-                    let b = bytes[pos];
-                    if b < 128 && (skip_mask & (1u128 << b)) != 0 {
-                        self.step_budget = 0;
-                        return Err(RegexRuntimeError::StepBudgetExceeded);
-                    }
-                }
-            }
-
-            if pos >= match_end && !start_accepts {
-                return Ok(StepControl::Next(q.join_pc, pos));
-            }
-
-            let dfa = &self.module.ltm_dfas[dfa_id as usize];
-            match run_ltm_dfa_winner(
-                dfa, self.input, match_end, self.slice_ctx, pos,
-                self.rule_depth, self.max_depth, &mut self.step_budget,
-            )? {
+            skip_ascii_mask_run(bytes, match_end, skip_mask, &mut pos, &mut count, &mut self.step_budget)?;
+            if pos >= match_end && !start_accepts { return Ok(StepControl::Next(q.join_pc, pos)); }
+            match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
                 DfaWinner::NoMatch => return Ok(StepControl::Next(q.join_pc, pos)),
                 DfaWinner::Winner { branch, end, .. } => {
                     let meta = dfa.branch_meta[branch];
-                    let pure = if FLAT { meta.is_pure_flat() } else { meta.is_pure_cst() };
-                    if pure {
-                        if end == pos {
-                            return Ok(StepControl::Next(q.join_pc, pos));
-                        }
-                        pos = end;
-                        count = count.saturating_add(1);
-                        continue;
+                    if if FLAT { meta.is_pure_flat() } else { meta.is_pure_cst() } {
+                        if end == pos { return Ok(StepControl::Next(q.join_pc, pos)); }
+                        pos = end; count = count.saturating_add(1); continue;
                     }
                     if FLAT {
                         if let Some(rid) = meta.single_rule_span() {
-                            if end == pos {
-                                return Ok(StepControl::Next(q.join_pc, pos));
-                            }
+                            if end == pos { return Ok(StepControl::Next(q.join_pc, pos)); }
                             self.push_highlight_span(rid, self.rule_depth + 1, pos, end)?;
-                            pos = end;
-                            count = count.saturating_add(1);
-                            continue;
+                            pos = end; count = count.saturating_add(1); continue;
                         }
                     }
-                    let (heights, iter_mark) = (self.open_heights(), self.mark());
-                    let idx = push_billed(
-                        &mut self.s.quant_ratchet_stack,
-                        QuantRatchetFrame {
-                            qid, count, cur_pos: pos, start_mark, iter_mark,
-                            phase: QuantRatchetPhase::Body, heights,
-                            entry_commit_guards: self.commit_guard_count,
-                        },
-                        &mut self.alloc_used, self.alloc_budget, true,
-                    )?;
-                    let fidx = self.push_frame(Frame::QuantRatchet { idx })?;
-                    self.push_sub_open(fidx)?;
-                    return Ok(StepControl::Next(q.body_pc, pos));
                 }
-                DfaWinner::FallbackToVm => {
-                    let (heights, iter_mark) = (self.open_heights(), self.mark());
-                    let idx = push_billed(
-                        &mut self.s.quant_ratchet_stack,
-                        QuantRatchetFrame {
-                            qid, count, cur_pos: pos, start_mark, iter_mark,
-                            phase: QuantRatchetPhase::Body, heights,
-                            entry_commit_guards: self.commit_guard_count,
-                        },
-                        &mut self.alloc_used, self.alloc_budget, true,
-                    )?;
-                    let fidx = self.push_frame(Frame::QuantRatchet { idx })?;
-                    self.push_sub_open(fidx)?;
-                    return Ok(StepControl::Next(q.body_pc, pos));
-                }
+                DfaWinner::FallbackToVm => {}
             }
+            let (heights, iter_mark) = (self.open_heights(), self.mark());
+            let idx = push_billed(
+                &mut self.s.quant_ratchet_stack,
+                QuantRatchetFrame { qid, count, cur_pos: pos, start_mark, iter_mark, phase: QuantRatchetPhase::Body, heights, entry_commit_guards: self.commit_guard_count },
+                &mut self.alloc_used, self.alloc_budget, true,
+            )?;
+            let fidx = self.push_frame(Frame::QuantRatchet { idx })?;
+            self.push_sub_open(fidx)?;
+            return Ok(StepControl::Next(q.body_pc, pos));
         }
     }
 
     fn exec_quant_simple_cold(&mut self, trace: bool, diag: bool, qid: u32, pos: usize) -> Result<StepControl, RegexRuntimeError> {
         let q = self.module.quants[qid as usize];
-        let (m, heights, entry_commit_guards) = (self.mark(), self.open_heights(), self.commit_guard_count);
+        let (m, heights) = (self.mark(), self.open_heights());
         if q.mode == QuantMode::Lazy {
             if q.min > 0 && q.max == Some(0) { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
-            let skip_try_k = q.min == 0
-                && q.max != Some(0)
-                && !trace
-                && !diag
-                && self.lazy_skip_lit_byte(q, pos);
-            if skip_try_k {
-                self.tick()?;
-            }
+            let skip_try_k = q.min == 0 && q.max != Some(0) && !trace && !diag && self.lazy_skip_lit_byte(q, pos);
+            if skip_try_k { self.tick()?; }
             let phase = if q.min == 0 && !skip_try_k { QuantSimpleLazyPhase::TryK } else { QuantSimpleLazyPhase::Body };
-            let st = match self.s.quant_lazy_pool.pop() {
-                Some(mut r) => {
-                    r.qid = qid; r.count = 0; r.cur_pos = pos; r.start_mark = m; r.iter_mark = m;
-                    r.finish_mark = m; r.zero_progress_final = false; r.phase = phase;
-                    r.heights = heights; r.entry_commit_guards = entry_commit_guards;
-                    r
-                }
-                None => {
-                    self.charge_alloc(core::mem::size_of::<QuantSimpleLazyState>())?;
-                    Box::new(QuantSimpleLazyState {
-                        qid, count: 0, cur_pos: pos, start_mark: m, iter_mark: m, finish_mark: m,
-                        zero_progress_final: false, phase, heights, entry_commit_guards,
-                    })
-                }
-            };
+            let st = self.take_quant_lazy_state(qid, 0, pos, (m, m), phase, heights)?;
             let fidx = self.push_frame(Frame::QuantSimpleLazy(st))?;
             if phase == QuantSimpleLazyPhase::TryK { return Ok(StepControl::Next(q.join_pc, pos)); }
             self.push_sub_open(fidx)?;
@@ -2800,13 +2570,11 @@ impl<'a> Vm<'a> {
             return Ok(StepControl::Next(q.body_pc, pos));
         }
         let (mut count, cur_mark) = (next_count, self.mark());
-        if can_fast_forward_zero_progress(q, progressed, count, prev_count, cur_mark, iter_mark, trace, no_commit) { count = q.min; }
+        if can_fast_forward_zero_progress(q, progressed, count, cur_mark, iter_mark, trace, no_commit) { count = q.min; }
         if count >= q.min {
             if progressed && flat && !trace && !diag {
-                if let Some((table_id, dfa_id, stop_b)) = self.lazy_dfa_prefix_target(q) {
-                    return self.advance_lazy_dfa_prefix(
-                        qid, table_id, dfa_id, stop_b, Some(barrier_fidx), pos, count, start_mark, heights,
-                    );
+                if let Some(target) = self.lazy_dfa_prefix_target(q) {
+                    return self.advance_lazy_dfa_prefix(qid, target, pos, Some((barrier_fidx, count, start_mark, heights)));
                 }
             }
             if progressed
@@ -2915,7 +2683,7 @@ impl<'a> Vm<'a> {
             return Ok(StepControl::Next(q.body_pc, pos));
         }
         let cur_mark = self.mark();
-        if can_fast_forward_zero_progress(q, progressed, count, prev_count, cur_mark, iter_mark, trace, no_commit) {
+        if can_fast_forward_zero_progress(q, progressed, count, cur_mark, iter_mark, trace, no_commit) {
             let Some(Frame::QuantSimpleGreedy(state)) = self.s.frames.pop() else { unreachable!() };
             self.truncate_open_heights(heights, false); self.recycle_quant_greedy(state);
             return Ok(StepControl::Next(self.enter_quant_finish(qid, q.min, pos)?, pos));
@@ -2990,7 +2758,7 @@ impl<'a> Vm<'a> {
         let direct_k = is_greedy && barrier_fidx + 1 == self.s.frames.len();
         if let Frame::QuantCompGreedy(st) = &mut self.s.frames[barrier_fidx] { st.body_succeeded = true; st.direct_k = direct_k; }
         if !direct_k { self.push_frame(Frame::QuantCompInK { frame_idx: barrier_fidx })?; }
-        if can_fast_forward_zero_progress(q, progressed, next_count, count, self.mark(), iter_mark, trace, no_commit) { next_count = q.min; }
+        if can_fast_forward_zero_progress(q, progressed, next_count, self.mark(), iter_mark, trace, no_commit) { next_count = q.min; }
         if pos == start_pos && next_count >= q.min {
             Ok(StepControl::Next(self.enter_quant_finish(qid, next_count, pos)?, pos))
         } else {
@@ -3003,7 +2771,7 @@ impl<'a> Vm<'a> {
     fn try_goal_ws(&mut self, sigspace: bool, trace: bool, diag: bool, pos: usize, ret_target: CallReturnTarget) -> Result<Result<usize, StepControl>, RegexRuntimeError> {
         if !sigspace { return Ok(Ok(pos)); }
         if let Some(ws_rid) = self.module.ws_rule {
-            return Ok(Err(match self.enter_rule_call_dyn(trace, diag, ws_rid, CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, &[], false, pos, ret_target)? {
+            return Ok(Err(match self.enter_rule_call_dyn((trace, diag), ws_rid, CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, CallArgs::Explicit(&[]), pos, ret_target)? {
                 Some(ep) => StepControl::Next(ep, pos),
                 None => {
                     if diag { self.note_failure_desc_ref(pos, "<ws>")?; }
@@ -3122,8 +2890,8 @@ impl<'a> Vm<'a> {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn enter_conj_exact_step(&mut self, trace: bool, diag: bool, driver_fidx: usize, table_id: u32, idx: u32, start_pos: usize, target_end: usize) -> Result<(Pc, usize), RegexRuntimeError> {
+    fn enter_conj_exact_step(&mut self, trace: bool, diag: bool, driver_fidx: usize, table_id: u32, idx: u32, span: (usize, usize)) -> Result<(Pc, usize), RegexRuntimeError> {
+        let (start_pos, target_end) = span;
         let tbl = &self.module.conj_tables[table_id as usize];
         if (idx as usize) >= tbl.branches.len() {
             if diag {
@@ -3278,7 +3046,7 @@ impl<'a> Vm<'a> {
                 }
                 self.cleanup_frames_above_dyn(diag, barrier_fidx)?;
                 self.s.frames.pop(); self.truncate_open_heights(h, false); self.rewind(m);
-                let (npc, npos) = self.enter_conj_exact_step(trace, diag, driver_fidx, table_id, next_idx, start_pos, target_end)?;
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, driver_fidx, table_id, next_idx, (start_pos, target_end))?;
                 Ok(StepControl::Next(npc, npos))
             }
             Frame::ConjExact(st) => {
@@ -3288,7 +3056,7 @@ impl<'a> Vm<'a> {
                 if let Frame::ConjExact(st) = &mut self.s.frames[barrier_fidx] { st.hit_target = true; }
                 self.s.sub_open.pop();
                 self.push_frame(Frame::ConjExactInNext { fidx: barrier_fidx })?;
-                let (npc, npos) = self.enter_conj_exact_step(trace, diag, driver_fidx, table_id, next_idx, start_pos, target_end)?;
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, driver_fidx, table_id, next_idx, (start_pos, target_end))?;
                 Ok(StepControl::Next(npc, npos))
             }
             Frame::ConjDriverZero(st) => {
@@ -3296,7 +3064,7 @@ impl<'a> Vm<'a> {
                 let (table_id, start_pos) = (st.table_id, st.start_pos);
                 self.s.sub_open.pop();
                 self.push_frame(Frame::ConjDriverZeroInExact { driver_fidx: barrier_fidx })?;
-                let (npc, npos) = self.enter_conj_exact_step(trace, diag, barrier_fidx, table_id, 1, start_pos, pos)?;
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, barrier_fidx, table_id, 1, (start_pos, pos))?;
                 Ok(StepControl::Next(npc, npos))
             }
             Frame::ConjDriverNonZero(state) => {
@@ -3309,7 +3077,7 @@ impl<'a> Vm<'a> {
                 }
                 self.trace_enabled = orig_trace; self.s.sub_open.pop();
                 self.push_frame(Frame::ConjDriverNonZeroInExact { driver_fidx: barrier_fidx })?;
-                let (npc, npos) = self.enter_conj_exact_step(trace, diag, barrier_fidx, table_id, 0, start_pos, pos)?;
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, barrier_fidx, table_id, 0, (start_pos, pos))?;
                 Ok(StepControl::Next(npc, npos))
             }
             _ => unreachable!(),
@@ -3437,7 +3205,7 @@ impl<'a> Vm<'a> {
                 Frame::CommitGuard { is_rule_cut, saved_diag, .. } => {
                     self.commit_guard_count -= 1;
                     let will_cut = matches!(sig, MatchSignal::Fail | MatchSignal::RatchetAbort) || (is_rule_cut && sig == MatchSignal::CutAlt);
-                    if DIAG { if let Some(sd) = saved_diag { self.merge_commit_diag_and_record(is_rule_cut, *sd, will_cut)?; } }
+                    if DIAG { if let Some(sd) = saved_diag { self.merge_commit_diag(is_rule_cut, *sd, will_cut)?; } }
                     if will_cut { sig = if is_rule_cut { MatchSignal::CutRule } else { MatchSignal::CutAlt }; }
                 }
                 Frame::AltInK { alt_frame_idx } => {
@@ -3620,11 +3388,11 @@ impl<'a> Vm<'a> {
                 }
             }
             Op::BuiltinOrRule { override_rid: Some(rid), .. } => {
-                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, 0, &[], false, pos, CallReturnTarget::Pc(pc + 1))? { StepControl::Next(ep, pos) }
+                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, 0, CallArgs::Explicit(&[]), pos, CallReturnTarget::Pc(pc + 1))? { StepControl::Next(ep, pos) }
                 else { StepControl::Unwind(MatchSignal::Fail) }
             }
             Op::SigSpace { ws_rid: Some(rid) } => {
-                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, &[], false, pos, CallReturnTarget::Pc(pc + 1))? {
+                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, CallArgs::Explicit(&[]), pos, CallReturnTarget::Pc(pc + 1))? {
                     StepControl::Next(ep, pos)
                 } else {
                     if DIAG { self.note_failure_desc_ref(pos, "<ws>")?; }
@@ -3712,11 +3480,8 @@ impl<'a> Vm<'a> {
             Op::QuantSimple(qid) => {
                 let q = self.module.quants[qid as usize];
                 if FLAT && !TRACE && !DIAG && q.mode == QuantMode::Lazy {
-                    if let Some((table_id, dfa_id, stop_b)) = self.lazy_dfa_prefix_target(q) {
-                        let (start_mark, heights) = (self.mark(), self.open_heights());
-                        return Ok(Ok(self.advance_lazy_dfa_prefix(
-                            qid, table_id, dfa_id, stop_b, None, pos, 0, start_mark, heights,
-                        )?));
+                    if let Some(target) = self.lazy_dfa_prefix_target(q) {
+                        return Ok(Ok(self.advance_lazy_dfa_prefix(qid, target, pos, None)?));
                     }
                 }
                 if q.mode == QuantMode::Greedy {
@@ -3746,7 +3511,7 @@ impl<'a> Vm<'a> {
             Op::Lookahead { positive, body_pc, join_pc } => StepControl::Next(self.exec_lookahead(DIAG, positive, body_pc, join_pc, pos)?, pos),
             Op::CallRule { rid, flags, args_start, args_len } => {
                 let args = self.module.rule_args_slice(args_start, args_len);
-                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, flags, args, false, pos, CallReturnTarget::Pc(pc + 1))? { StepControl::Next(ep, pos) }
+                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, flags, CallArgs::Explicit(args), pos, CallReturnTarget::Pc(pc + 1))? { StepControl::Next(ep, pos) }
                 else if (flags & CALL_FLAG_NEGATED) != 0 { StepControl::Next(pc + 1, pos) }
                 else { StepControl::Unwind(MatchSignal::Fail) }
             }

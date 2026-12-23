@@ -13,12 +13,13 @@
 
 
 use crate::{
-    common::{Span, Module, Source},
+    common::{Module, Source, Span, Spanned},
     compat::*,
     compiler::{syntax::Syntax, Desugarer, Hoister, Lexer, Reader, Unifier},
+    construct::token::{TokenTree, Tokens},
     prelude::{
         build_module_ast_with_options, inspect_builtin_std_tree, inspect_user_tree_with_prelude,
-        match_builtin_std_source, tokens_std_needs,
+        match_builtin_std_source, tokens_std_needs, InspectPipelineOutput,
     },
 };
 
@@ -384,45 +385,46 @@ pub fn span_to_text_range(span: &Span) -> TextRange {
     }
 }
 
-/// Analyzes a single KikkoScript [`Source`] document against the standard
-/// prelude, returning diagnostics, document symbols, `;;` doc comments, hover
-/// signatures, go-to-definition links, completions, and signature help index.
-pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
-    let mut analysis = DocumentAnalysis::default();
+struct PreparedDocument {
+    analysis: DocumentAnalysis,
+    doc_by_target_line: HashMap<usize, String>,
+    raw_tokens: Spanned<Tokens>,
+    user_tree: Spanned<TokenTree>,
+    self_path: String,
+    macro_referenced_names: HashSet<String>,
+    raw_root_pub_locals: HashSet<String>,
+    macro_def_map: HashMap<String, (TextRange, Option<String>, Option<String>)>,
+}
 
-    // Authenticate exact built-in stdlib sources (`prelude.kk`, `std_*.kk`) so
-    // `kk doc` and `kk lsp` analyze them with their real internal dependencies
-    // without ever granting privileges to modified/untrusted user files.
-    let (source, builtin_std_match) = match match_builtin_std_source(&source) {
-        Some((auth_src, which)) => (auth_src, Some(which)),
-        None => (source, None),
-    };
+fn prepare_document_analysis(
+    source: &Arc<Source>,
+) -> Result<PreparedDocument, Box<DocumentAnalysis>> {
+    let mut analysis = DocumentAnalysis::default();
 
     // Extract `;;;` / `;;;;` doc-comment blocks up front so both module docs and
     // declaration-attached docs are available even if later phases fail.
     let (module_doc, doc_by_target_line) = partition_doc_comments(&source.contents);
     analysis.module_doc = module_doc;
 
-    let tokens = match Lexer::lex(Arc::clone(&source)) {
+    let tokens = match Lexer::lex(Arc::clone(source)) {
         Ok(toks) => toks,
         Err(err) => {
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.diagnostics = syntax_to_diagnostics(&err, source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
-            return analysis;
+            return Err(Box::new(analysis));
         }
     };
     let raw_tokens = tokens.clone();
-    let std_needs = tokens_std_needs(&tokens);
 
     let user_tree = match Reader::read(tokens) {
         Ok(tree) => tree,
         Err(err) => {
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.diagnostics = syntax_to_diagnostics(&err, source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
-            analysis.semantic_tokens = build_semantic_tokens(&source, &raw_tokens, &[]);
-            return analysis;
+            analysis.semantic_tokens = build_semantic_tokens(source, &raw_tokens, &[]);
+            return Err(Box::new(analysis));
         }
     };
 
@@ -433,7 +435,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     let macro_referenced_names = collect_macro_body_referenced_idents(&user_tree);
     let raw_root_pub_locals = extract_raw_root_pub_locals(&user_tree);
     let (macro_symbols, macro_defs) =
-        extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
+        extract_raw_macro_symbols(&user_tree, source, &doc_by_target_line);
     analysis.symbols.extend(macro_symbols);
     let mut macro_def_map: HashMap<String, (TextRange, Option<String>, Option<String>)> =
         HashMap::new();
@@ -459,54 +461,69 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
             target_range: Some(*mrange),
         });
     }
-    if !macro_def_map.is_empty() {
-        collect_raw_macro_refs(
-            &user_tree,
-            &source,
-            &self_path,
-            &macro_def_map,
-            &mut analysis.hovers,
-            &mut analysis.definitions,
-            &mut analysis.occurrences,
-        );
-    }
 
-    let pipeline_res = match builtin_std_match {
-        Some(which) => inspect_builtin_std_tree(user_tree, which),
-        None => inspect_user_tree_with_prelude(user_tree, std_needs),
-    };
-    let pipeline = match pipeline_res {
-        Ok(out) => out,
-        Err(err) => {
-            enforce_hover_budgets(&mut analysis.hovers);
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
-            analysis.completions = static_completion_entries();
-            analysis.signatures = static_signature_entries();
-            analysis.semantic_tokens =
-                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
-            return analysis;
-        }
-    };
+    Ok(PreparedDocument {
+        analysis,
+        doc_by_target_line,
+        raw_tokens,
+        user_tree,
+        self_path,
+        macro_referenced_names,
+        raw_root_pub_locals,
+        macro_def_map,
+    })
+}
+
+fn finish_pipeline_error(
+    mut analysis: DocumentAnalysis,
+    err: &Syntax,
+    source: &Arc<Source>,
+    raw_tokens: &Spanned<Tokens>,
+) -> DocumentAnalysis {
+    enforce_hover_budgets(&mut analysis.hovers);
+    analysis.diagnostics = syntax_to_diagnostics(err, source);
+    analysis.completions = static_completion_entries();
+    analysis.signatures = static_signature_entries();
+    analysis.semantic_tokens = build_semantic_tokens(source, raw_tokens, &analysis.occurrences);
+    analysis
+}
+
+fn finish_document_analysis(
+    prepared: PreparedDocument,
+    source: &Arc<Source>,
+    pipeline: InspectPipelineOutput,
+    index_siblings: bool,
+) -> DocumentAnalysis {
+    let PreparedDocument {
+        mut analysis,
+        doc_by_target_line,
+        raw_tokens,
+        self_path,
+        macro_referenced_names,
+        raw_root_pub_locals,
+        macro_def_map,
+        ..
+    } = prepared;
 
     match &pipeline.result {
         Ok(inferred) => {
             analysis.document_type = Some(docs::format_user_inferred(inferred));
             analysis.warnings = collect_unused_binding_warnings_for_source(
                 &pipeline.sst,
-                &source,
+                source,
                 &pipeline.meta,
                 &macro_referenced_names,
             );
         }
         Err(err) => {
-            analysis.diagnostics = syntax_to_diagnostics(err, &source);
+            analysis.diagnostics = syntax_to_diagnostics(err, source);
         }
     }
 
     let root_pub_aliased_only_locals =
         compute_aliased_only_pub_locals(&pipeline.meta.root_pub_entry_spans);
     let mut index = DefIndex {
-        self_path: self_path.clone(),
+        self_path,
         doc_by_target_line,
         use_import_syms: pipeline.meta.use_import_syms.clone(),
         pub_use_import_syms: pipeline.meta.pub_use_import_syms.clone(),
@@ -518,11 +535,20 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         side_table: pipeline.side_table,
         ..DefIndex::default()
     };
+    if index_siblings {
+        index_sibling_module_defs(
+            &pipeline.sst,
+            source,
+            &pipeline.meta.symbol_names,
+            &pipeline.env_schemes,
+            &mut index,
+        );
+    }
     collect_defs_and_symbols(
         &pipeline.sst,
         true,
         None,
-        &source,
+        source,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
         &mut index,
@@ -532,7 +558,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         &mut analysis.occurrences,
     );
     collect_pub_decl_refs(
-        &source,
+        source,
         &pipeline.meta.symbol_names,
         &macro_def_map,
         &index,
@@ -553,7 +579,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
 
     collect_hovers_and_refs(
         &pipeline.sst,
-        &source,
+        source,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
         &index,
@@ -562,7 +588,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         &mut analysis.occurrences,
     );
     analysis.semantic_tokens =
-        build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
+        build_semantic_tokens(source, &raw_tokens, &analysis.occurrences);
     analysis.completions = build_completion_entries(
         &analysis.symbols,
         &pipeline.meta.symbol_names,
@@ -583,6 +609,53 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     analysis
 }
 
+/// Analyzes a single KikkoScript [`Source`] document against the standard
+/// prelude, returning diagnostics, document symbols, `;;` doc comments, hover
+/// signatures, go-to-definition links, completions, and signature help index.
+pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
+    // Authenticate exact built-in stdlib sources (`prelude.kk`, `std_*.kk`) so
+    // `kk doc` and `kk lsp` analyze them with their real internal dependencies
+    // without ever granting privileges to modified/untrusted user files.
+    let (source, builtin_std_match) = match match_builtin_std_source(&source) {
+        Some((auth_src, which)) => (auth_src, Some(which)),
+        None => (source, None),
+    };
+
+    let mut prepared = match prepare_document_analysis(&source) {
+        Ok(p) => p,
+        Err(analysis) => return *analysis,
+    };
+    let std_needs = tokens_std_needs(&prepared.raw_tokens);
+    if !prepared.macro_def_map.is_empty() {
+        collect_raw_macro_refs(
+            &prepared.user_tree,
+            &source,
+            &prepared.self_path,
+            &prepared.macro_def_map,
+            &mut prepared.analysis.hovers,
+            &mut prepared.analysis.definitions,
+            &mut prepared.analysis.occurrences,
+        );
+    }
+
+    let user_tree = core::mem::replace(
+        &mut prepared.user_tree,
+        Spanned::new(TokenTree::Block(Vec::new()), Span::point(&source, 0)),
+    );
+    let pipeline_res = match builtin_std_match {
+        Some(which) => inspect_builtin_std_tree(user_tree, which),
+        None => inspect_user_tree_with_prelude(user_tree, std_needs),
+    };
+    let pipeline = match pipeline_res {
+        Ok(out) => out,
+        Err(err) => {
+            return finish_pipeline_error(prepared.analysis, &err, &source, &prepared.raw_tokens);
+        }
+    };
+
+    finish_document_analysis(prepared, &source, pipeline, false)
+}
+
 /// Analyzes the root [`Source`] of a multi-file [`Module`] tree with all
 /// sibling/child modules in scope, resolving cross-module `use` imports,
 /// hover signatures, and cross-file go-to-definition links.
@@ -591,63 +664,10 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
         return analyze_document(Arc::clone(module.source()));
     }
     let source = Arc::clone(module.source());
-    let mut analysis = DocumentAnalysis::default();
-
-    let (module_doc, doc_by_target_line) = partition_doc_comments(&source.contents);
-    analysis.module_doc = module_doc;
-
-    let tokens = match Lexer::lex(Arc::clone(&source)) {
-        Ok(toks) => toks,
-        Err(err) => {
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
-            analysis.completions = static_completion_entries();
-            analysis.signatures = static_signature_entries();
-            return analysis;
-        }
+    let mut prepared = match prepare_document_analysis(&source) {
+        Ok(p) => p,
+        Err(analysis) => return *analysis,
     };
-    let raw_tokens = tokens.clone();
-    let user_tree = match Reader::read(tokens) {
-        Ok(tree) => tree,
-        Err(err) => {
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
-            analysis.completions = static_completion_entries();
-            analysis.signatures = static_signature_entries();
-            analysis.semantic_tokens = build_semantic_tokens(&source, &raw_tokens, &[]);
-            return analysis;
-        }
-    };
-
-    let self_path = source.path_display();
-
-    let macro_referenced_names = collect_macro_body_referenced_idents(&user_tree);
-    let raw_root_pub_locals = extract_raw_root_pub_locals(&user_tree);
-    let (macro_symbols, macro_defs) =
-        extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
-    analysis.symbols.extend(macro_symbols);
-    let mut macro_def_map: HashMap<String, (TextRange, Option<String>, Option<String>)> =
-        HashMap::new();
-    for (mname, mrange, mdoc) in &macro_defs {
-        macro_def_map.insert(mname.clone(), (*mrange, None, mdoc.clone()));
-        analysis.hovers.push(HoverEntry {
-            range: *mrange,
-            contents: format_sig_hover(mname, "macro", mdoc.as_deref()),
-        });
-        analysis.occurrences.push(SymbolOccurrence {
-            key: SymbolTargetKey::Anchored {
-                path: self_path.clone(),
-                start_byte: mrange.start_byte,
-                end_byte: mrange.end_byte,
-            },
-            name: mname.clone(),
-            range: *mrange,
-            role: OccurrenceRole::Declaration,
-            kind: SymbolKindTag::Macro,
-            is_exported: true,
-            is_builtin: false,
-            target_path: None,
-            target_range: Some(*mrange),
-        });
-    }
 
     // Index macro definitions from sibling modules for cross-module `use m.{ mac }`
     // and `m.mac` go-to-definition / hover / rename before macro expansion runs.
@@ -664,166 +684,60 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
             if let Ok(ctree) = Reader::read(ctoks) {
                 let (_, cdefs) = extract_raw_macro_symbols(&ctree, child_src, &child_docs);
                 for (mname, mrange, mdoc) in cdefs {
-                    sibling_macros.insert((mod_name.clone(), mname), (mrange, child_path.clone(), mdoc));
+                    sibling_macros.insert(
+                        (mod_name.clone(), mname),
+                        (mrange, child_path.clone(), mdoc),
+                    );
                 }
             }
         }
     }
     if !sibling_macros.is_empty() {
         collect_cross_module_macro_refs(
-            &user_tree,
+            &prepared.user_tree,
             &source,
             &sibling_macros,
-            &mut macro_def_map,
-            &mut analysis.hovers,
-            &mut analysis.definitions,
-            &mut analysis.occurrences,
+            &mut prepared.macro_def_map,
+            &mut prepared.analysis.hovers,
+            &mut prepared.analysis.definitions,
+            &mut prepared.analysis.occurrences,
         );
     }
-    if !macro_def_map.is_empty() {
+    if !prepared.macro_def_map.is_empty() {
         collect_raw_macro_refs(
-            &user_tree,
+            &prepared.user_tree,
             &source,
-            &self_path,
-            &macro_def_map,
-            &mut analysis.hovers,
-            &mut analysis.definitions,
-            &mut analysis.occurrences,
+            &prepared.self_path,
+            &prepared.macro_def_map,
+            &mut prepared.analysis.hovers,
+            &mut prepared.analysis.definitions,
+            &mut prepared.analysis.occurrences,
         );
     }
 
-    let (ast, symbols) = match build_module_ast_with_options(module, true, &[]) {
-        Ok(pair) => pair,
+    let pipeline_res = (|| -> Result<InspectPipelineOutput, Syntax> {
+        let (ast, symbols) = build_module_ast_with_options(module, true, &[])?;
+        let cst = Desugarer::desugar(ast)?;
+        let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+        let (result, env_schemes, side_table) = Unifier::check_for_inspect(&sst, &meta);
+        Ok(InspectPipelineOutput {
+            sst,
+            meta,
+            env_schemes,
+            side_table,
+            result,
+            prelude_iface: Some(crate::prelude::cached_prelude_interface()),
+            std_mods: Vec::new(),
+        })
+    })();
+    let pipeline = match pipeline_res {
+        Ok(out) => out,
         Err(err) => {
-            enforce_hover_budgets(&mut analysis.hovers);
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
-            analysis.completions = static_completion_entries();
-            analysis.signatures = static_signature_entries();
-            analysis.semantic_tokens =
-                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
-            return analysis;
-        }
-    };
-    let cst = match Desugarer::desugar(ast) {
-        Ok(c) => c,
-        Err(err) => {
-            enforce_hover_budgets(&mut analysis.hovers);
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
-            analysis.completions = static_completion_entries();
-            analysis.signatures = static_signature_entries();
-            analysis.semantic_tokens =
-                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
-            return analysis;
-        }
-    };
-    let (sst, _scope, meta) = match Hoister::hoist_with_meta(cst, symbols) {
-        Ok(triple) => triple,
-        Err(err) => {
-            enforce_hover_budgets(&mut analysis.hovers);
-            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
-            analysis.completions = static_completion_entries();
-            analysis.signatures = static_signature_entries();
-            analysis.semantic_tokens =
-                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
-            return analysis;
+            return finish_pipeline_error(prepared.analysis, &err, &source, &prepared.raw_tokens);
         }
     };
 
-    let (result, env_schemes, side_table) = Unifier::check_for_inspect(&sst, &meta);
-    match &result {
-        Ok(inferred) => {
-            analysis.document_type = Some(docs::format_user_inferred(inferred));
-            analysis.warnings = collect_unused_binding_warnings_for_source(
-                &sst,
-                &source,
-                &meta,
-                &macro_referenced_names,
-            );
-        }
-        Err(err) => {
-            analysis.diagnostics = syntax_to_diagnostics(err, &source);
-        }
-    }
-
-    let root_pub_aliased_only_locals =
-        compute_aliased_only_pub_locals(&meta.root_pub_entry_spans);
-    let mut index = DefIndex {
-        self_path: self_path.clone(),
-        doc_by_target_line,
-        use_import_syms: meta.use_import_syms.clone(),
-        pub_use_import_syms: meta.pub_use_import_syms.clone(),
-        mut_syms: meta.mutable_symbols.clone(),
-        root_has_pub: meta.root_has_pub,
-        root_pub_locals: meta.root_pub_locals.clone(),
-        root_pub_aliased_only_locals,
-        pub_decls: vec![(None, meta.root_pub_entry_spans.clone())],
-        side_table,
-        ..DefIndex::default()
-    };
-    index_sibling_module_defs(&sst, &source, &meta.symbol_names, &env_schemes, &mut index);
-    collect_defs_and_symbols(
-        &sst,
-        true,
-        None,
-        &source,
-        &meta.symbol_names,
-        &env_schemes,
-        &mut index,
-        &mut analysis.symbols,
-        &mut analysis.definitions,
-        &mut analysis.hovers,
-        &mut analysis.occurrences,
-    );
-    collect_pub_decl_refs(
-        &source,
-        &meta.symbol_names,
-        &macro_def_map,
-        &index,
-        &mut analysis.definitions,
-        &mut analysis.occurrences,
-    );
-    analysis
-        .symbols
-        .sort_by_key(|s| (s.range.start_byte, s.selection_range.start_byte));
-    if meta.root_has_pub {
-        for sym in &mut analysis.symbols {
-            sym.is_public = meta.root_pub_locals.contains(&sym.name)
-                || (sym.kind == DocumentSymbolKind::Macro
-                    && raw_root_pub_locals.contains(&sym.name));
-        }
-    }
-
-    collect_hovers_and_refs(
-        &sst,
-        &source,
-        &meta.symbol_names,
-        &env_schemes,
-        &index,
-        &mut analysis.hovers,
-        &mut analysis.definitions,
-        &mut analysis.occurrences,
-    );
-    analysis.semantic_tokens =
-        build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
-    let prelude_iface = crate::prelude::cached_prelude_interface();
-    analysis.completions = build_completion_entries(
-        &analysis.symbols,
-        &meta.symbol_names,
-        &env_schemes,
-        &index,
-        Some(prelude_iface.as_ref()),
-        &[],
-    );
-    analysis.signatures = build_signature_entries(
-        &analysis.symbols,
-        &meta.symbol_names,
-        &env_schemes,
-        &index,
-        Some(prelude_iface.as_ref()),
-        &[],
-    );
-
-    analysis
+    finish_document_analysis(prepared, &source, pipeline, true)
 }
 
 

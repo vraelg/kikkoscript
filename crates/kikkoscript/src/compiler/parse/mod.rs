@@ -1456,7 +1456,7 @@ impl Parser {
         }
 
         // Iteratively peel nested single-element non-spread `[ [ ... ] ]` in
-        // value mode too so deep list expressions use O(1) native stack frames (`R19-A-H1`).
+        // value mode too so deep list expressions use O(1) native stack frames.
         let mut val_list_spans: Vec<Span> = Vec::new();
         let mut cur_span = span.clone();
         while trees.len() == 1 {
@@ -1763,7 +1763,6 @@ impl Parser {
         Ok(inner)
     }
 
-    // TODO: rename to `walk` or something?
     /// Entry point to parse a token tree into an AST
     #[inline(never)]
     pub(super) fn rule_prefix(&mut self, token_tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
@@ -2058,7 +2057,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         if !self.in_type_expr && name == "->" {
             // Promoted zero-argument thunk shorthand: `-> expr` or `-> do ... end`,
-            // parsed iteratively across chained `-> -> ...` and `-> x -> ...` (`R19-A-H1`).
+            // parsed iteratively across chained `-> -> ...` and `-> x -> ...`.
             let arrow_span = cur.trees[cur.idx].span.clone();
             let unit_pat = Spanned::new(Pattern::Lit(Lit::Unit), arrow_span);
             self.parse_value_lambda_chain(vec![unit_pat], cur, false)
@@ -2787,7 +2786,7 @@ impl Parser {
         ))
     }
 
-    /// Shared parser for Design 3 effect specifications used by both `can <spec>`
+    /// Shared parser for effect specifications used by both `can <spec>`
     /// and structural effect aliases `effect Net-IO = <spec>`.
     pub(super) fn parse_can_effect_spec(
         &mut self,
@@ -3136,7 +3135,7 @@ impl Parser {
     }
 
     /// Iteratively collects right-associative `a ** b ** c` chains in O(1)
-    /// native stack frames while enforcing `MAX_PARSE_DEPTH` (`R19-A-H1`).
+    /// native stack frames while enforcing `MAX_PARSE_DEPTH`.
     #[inline(never)]
     fn parse_pow_chain(
         &mut self,
@@ -3555,10 +3554,4 @@ mod tests {
     fn test_trailing_comma() {
         test_source("((),)")
     }
-
-    // TODO: once effects are in place
-    // #[test]
-    // fn negation() {
-    //     test_source("- 1")
-    // }
 }

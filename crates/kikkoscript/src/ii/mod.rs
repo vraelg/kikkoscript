@@ -23,7 +23,7 @@
 use core::cmp::Ordering;
 
 use crate::{
-    common::{Data, Rat},
+    common::{cmp_f64_canonical, Data, Rat},
     compat::*,
 };
 
@@ -659,20 +659,75 @@ impl core::fmt::Debug for IIValue {
     }
 }
 
-#[inline]
-pub(crate) fn cmp_f64_canonical(a: f64, b: f64) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => {
-            if a == 0.0 && b == 0.0 {
-                Ordering::Equal
-            } else {
-                a.total_cmp(&b)
-            }
+/// Shared step and byte budget tracker for `.ii` parsing and formatting.
+pub(super) struct IIBudget {
+    pub(super) max_bytes: usize,
+    pub(super) max_steps: usize,
+    pub(super) used_bytes: usize,
+    pub(super) steps: usize,
+}
+
+impl IIBudget {
+    pub(super) fn new(max_bytes: usize, max_steps: usize, initial_steps: usize) -> Self {
+        Self {
+            max_bytes,
+            max_steps,
+            used_bytes: 0,
+            steps: initial_steps,
         }
     }
+
+    #[inline]
+    pub(super) fn charge_steps(&mut self, delta: usize) -> Result<(), IIError> {
+        self.steps = self.steps.saturating_add(delta);
+        if self.steps > self.max_steps {
+            return Err(IIError::StepBudget);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn charge_bytes(&mut self, delta: usize) -> Result<(), IIError> {
+        self.used_bytes = self.used_bytes.saturating_add(delta);
+        if self.used_bytes > self.max_bytes {
+            return Err(IIError::MemoryLimit(self.max_bytes));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn release_bytes(&mut self, delta: usize) {
+        self.used_bytes = self.used_bytes.saturating_sub(delta);
+    }
+
+    #[inline]
+    pub(super) fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used_bytes)
+    }
+}
+
+/// Scans the tail of a kebab-case / snake_case `.ii` identifier starting at
+/// byte offset `pos` (after the leading character).
+pub(super) fn scan_ident_tail(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        let ch = s[pos..].chars().next().unwrap();
+        if ch.is_alphanumeric() || ch == '_' {
+            pos += ch.len_utf8();
+        } else if ch == '-' {
+            let next_pos = pos + 1;
+            if let Some(next_ch) = s[next_pos..].chars().next() {
+                if next_ch.is_alphanumeric() {
+                    pos = next_pos + next_ch.len_utf8();
+                    continue;
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    pos
 }
 
 impl PartialEq for IIValue {

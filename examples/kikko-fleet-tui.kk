@@ -1,14 +1,14 @@
-; Consumer 2 (Wave 7): Real `std.term` Kikko Fleet Monitor TUI Utility
-;
-; Combines:
-; - `std.concurrency` (`scope`, `fork`, `await`, `make-queue`, `try-recv`, `yield`)
-;   for background telemetry producers pushing updates over a bounded channel.
-; - `std.stream` (`collect`, `collect-queue`, `filtering`, `mapping`, `then-flow`,
-;   `sink-both`, `to-sum`, `to-count`, `to-list`) + `trait Arith` for single-pass
-;   exact `Rat` CPU and `Int` memory aggregation.
-; - `std.term` (`with-tui`, `run-app`, `term-size`, `draw-box`, `render-list`,
-;   `render-table`, `render-status-bar`, `render-progress`, `style-fg`,
-;   `style-bold`, `clear-screen`, `with-mock-term`) with pure headless testing.
+;;;; Kikko Fleet Monitor TUI Utility (`std.term` + `std.concurrency` + `std.stream`)
+;;;;
+;;;; Combines:
+;;;; - `std.concurrency` (`scope`, `fork`, `await`, `make-queue`, `try-recv`, `yield`)
+;;;;   for background telemetry producers pushing updates over a bounded channel.
+;;;; - `std.stream` (`collect`, `collect-queue`, `filtering`, `mapping`, `then-flow`,
+;;;;   `sink-both`, `to-sum`, `to-count`, `to-list`) + `trait Arith` for single-pass
+;;;;   exact `Rat` CPU and `Int` memory aggregation.
+;;;; - `std.term` (`with-tui`, `run-app`, `term-size`, `draw-box`, `render-list`,
+;;;;   `render-table`, `render-status-bar`, `render-progress`, `style-fg`,
+;;;;   `style-bold`, `clear-screen`, `with-mock-term`) with pure headless testing.
 
 use std.concurrency.{ scope, fork, await, yield, make-queue, try-recv }
 use std.stream.{
@@ -97,7 +97,7 @@ render-dashboard = model -> do
     shown-len = count shown
     sel = if shown-len == 0 do 0 else clamp 0 (shown-len - 1) model.selected end
 
-    ; Single-pass `std.stream` + `trait Arith` summary over all fleet hosts.
+    ;; Single-pass `std.stream` + `trait Arith` summary over all fleet hosts.
     (total-cpu, (total-mem, healthy-n)) = collect (
         sink-both (mapping .cpu-load to-sum) (sink-both (mapping .mem-mib to-sum) (filtering .healthy to-count))
     ) identity model.hosts
@@ -170,8 +170,8 @@ run-fleet-tui-with-queue = no-color initial-hosts queue on-tick -> with-tui (-> 
     run-app 50 init-model render-dashboard update
 end)
 
-; Runs the full concurrent producer + `std.stream` queue aggregation + headless
-; `with-mock-term` TUI simulation purely with zero real TTY or host IO.
+;;; Runs the full concurrent producer + `std.stream` queue aggregation + headless
+;;; `with-mock-term` TUI simulation purely with zero real TTY or host IO.
 run-headless-demo :: () -> Tui-Run-Summary can Condition
 run-headless-demo = () -> do
     seed-hosts = [
@@ -212,8 +212,8 @@ run-headless-demo = () -> do
         },
     ]
 
-    ; First exercise `std.stream.collect-queue` over a `std.concurrency` bounded queue
-    ; to pre-filter incoming telemetry updates in a single pass.
+    ;; First exercise `std.stream.collect-queue` over a `std.concurrency` bounded queue
+    ;; to pre-filter incoming telemetry updates in a single pass.
     filtered-updates = scope (s -> do
         q-in = make-queue s 4
         producer = fork s (-> do
@@ -225,8 +225,8 @@ run-headless-demo = () -> do
         await s consumer
     end)
 
-    ; Now run the live Elm TUI inside a `std.concurrency.scope` while a background
-    ; producer task feeds telemetry updates across yields into the TUI queue.
+    ;; Now run the live Elm TUI inside a `std.concurrency.scope` while a background
+    ;; producer task feeds telemetry updates across yields into the TUI queue.
     (final-model, frames) = scope (s -> do
         q-live = make-queue s 4
         feeder = fork s (-> do

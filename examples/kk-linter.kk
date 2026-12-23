@@ -1,13 +1,13 @@
-; Consumer 4b (Wave 7, Stage-3 Exp #15): Pure-`.kk` KikkoScript Style & Security Linter
-;
-; Analyzes KikkoScript source files purely in KikkoScript itself, exercising:
-; - `std.ii` + `std.spec` for `.ii` linter configuration parsing and validation.
-; - Wave 6 Raku S05 `grammar` with `~` goal-matching (`'(' ~ ')'`, `'[' ~ ']'`,
-;   `'{' ~ '}'`, `'"' ~ '"'`) for delimiter-balance checking with `FAILGOAL`
-;   opener diagnostics, plus `&` / `&&` conjunction for naming-convention rules.
-; - `std.stream` + `trait Arith` (with custom `impl Arith for Lint-Stats`) for
-;   single-pass finding aggregation and severity scoring.
-; - `impl To-String for Lint-Finding` for structured report formatting.
+;;;; Pure-`.kk` KikkoScript Style & Security Linter
+;;;;
+;;;; Analyzes KikkoScript source files purely in KikkoScript itself, demonstrating:
+;;;; - `std.ii` + `std.spec` for `.ii` linter configuration parsing and validation.
+;;;; - Raku S05 `grammar` with `~` goal-matching (`'(' ~ ')'`, `'[' ~ ']'`,
+;;;;   `'{' ~ '}'`, `'"' ~ '"'`) for delimiter-balance checking with `FAILGOAL`
+;;;;   opener diagnostics, plus `&` / `&&` conjunction for naming-convention rules.
+;;;; - `std.stream` + `trait Arith` (with custom `impl Arith for Lint-Stats`) for
+;;;;   single-pass finding aggregation and severity scoring.
+;;;; - `impl To-String for Lint-Finding` for structured report formatting.
 
 use std.ii.{ parse, stringify-pretty, get-kw, as-int, as-bool }
 use std.pred.{ in-range }
@@ -79,8 +79,8 @@ record Lint-Report = {
     ii-summary :: String,
 }
 
-; Structural delimiter-balance grammar using Wave 6 `~` goal matching so unclosed
-; parens, brackets, braces, or strings pinpoint the exact opening line and column.
+;;; Structural delimiter-balance grammar using `~` goal matching so unclosed
+;;; parens, brackets, braces, or strings pinpoint the exact opening line and column.
 grammar Balance-Grammar do
     token TOP { ^ <chunk>* $ }
     token chunk { <comment> | <str> | <paren> | <brack> | <brace> | <other> }
@@ -92,12 +92,12 @@ grammar Balance-Grammar do
     token other { <-[;()\[\]{}"]>+ }
 end
 
-; Binding-name grammar using Wave 6 `&` and `&&` conjunction to detect
-; snake_case or camelCase identifiers where canonical `kebab-case` is required.
+;;; Binding-name grammar using `&` and `&&` conjunction to detect
+;;; snake_case or camelCase identifiers where canonical `kebab-case` is required.
 grammar Naming-Grammar do
     rule TOP { ^ <binding-name> '=' .* $ }
-    ; Matches an identifier that starts lowercase AND contains either `_` or uppercase
-    ; (demonstrating LTM `&` and sequential `&&` conjunction).
+    ;; Matches an identifier that starts lowercase AND contains either `_` or uppercase
+    ;; (demonstrating LTM `&` and sequential `&&` conjunction).
     token has-underscore { <[a..z]> <[a..zA..Z0..9-]>* '_' <[a..zA..Z0..9_-]>* }
     token has-upper { <[a..z]> <[a..z0..9-]>* <[A..Z]> <[a..zA..Z0..9_-]>* }
     token binding-name { [ <has-underscore> | <has-upper> ] & <[a..z]> <[a..zA..Z0..9_-]>+ && <!before 'if'> <[a..zA..Z0..9_-]>+ }
@@ -125,7 +125,7 @@ parse-lint-config = raw-ii -> match parse raw-ii do
     end
 end
 
-; Extracts the `;` comment portion of a line (outside quotes), if any.
+;;; Extracts the `;` comment portion of a line (outside quotes), if any.
 line-comment-part = line ->
     regex-match /^ <-[;"]>* ';' $<body>=(.*) $/ line |?> (m -> map-get "body" m.captures)
 

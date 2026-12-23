@@ -3,6 +3,8 @@ use std::fs;
 
 use kikkoscript::*;
 
+use crate::test_helpers::{block_on_ready, noop_waker};
+
 #[test]
 fn custom_host_effect_derive_and_unhandled_effect_error() {
     #[derive(Effect, Debug, PartialEq)]
@@ -651,12 +653,7 @@ Write (env-tag ~ ":" ~ to-string recovered)
 
 #[test]
 fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_async() {
-    use std::{
-        future::Future,
-        pin::Pin,
-        sync::atomic::{AtomicI64, Ordering},
-        task::{Context, Poll, Wake, Waker},
-    };
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     // 1. Plain Rust struct AND rich Rust enum with `#[derive(Inject)]`
     #[derive(kikkoscript::Inject, Debug, Clone, PartialEq)]
@@ -792,21 +789,6 @@ end
     assert_eq!(doubled, 42);
 
     // 3. Runtime-agnostic `eval_str_async_as` (pure `std::future::Future`, zero Tokio)
-    fn block_on_ready<F: Future>(fut: F) -> F::Output {
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: std::sync::Arc<Self>) {}
-        }
-        let waker = Waker::from(std::sync::Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(fut);
-        loop {
-            if let Poll::Ready(out) = Pin::as_mut(&mut fut).poll(&mut cx) {
-                return out;
-            }
-        }
-    }
-
     let async_script = r#"
 effect Async-Lookup
 a = Async-Lookup "alpha"
@@ -1095,20 +1077,6 @@ fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and
 
     // 3. `Host::run_closure_async` drains `defer` cleanups when async handler
     //    returns Err OR when an unhandled effect escapes.
-    fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
-        struct NoopWake;
-        impl std::task::Wake for NoopWake {
-            fn wake(self: std::sync::Arc<Self>) {}
-        }
-        let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
-        let mut cx = std::task::Context::from_waker(&waker);
-        let mut fut = std::pin::pin!(fut);
-        match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(out) => out,
-            std::task::Poll::Pending => panic!("test future unexpectedly returned Pending"),
-        }
-    }
-
     let cleaned = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let cleaned_cb = std::sync::Arc::clone(&cleaned);
     let mut async_host = Host::new().with_fn("mark", move |msg: String| {
@@ -1343,14 +1311,6 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
     );
 }
 
-fn noop_waker() -> std::task::Waker {
-    struct NoopWake;
-    impl std::task::Wake for NoopWake {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-    std::task::Waker::from(std::sync::Arc::new(NoopWake))
-}
-
 #[test]
 fn adversarial_async_closures_cancellation_defer_restarts_and_budgets() {
     use kikkoscript::{Data, Host, HostError, ResumeSignal};
@@ -1380,19 +1340,7 @@ fn adversarial_async_closures_cancellation_defer_restarts_and_budgets() {
         }
     }
 
-    fn drive_to_ready<F: Future>(fut: F) -> (F::Output, usize) {
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        let mut pinned = std::pin::pin!(fut);
-        let mut polls = 0usize;
-        loop {
-            polls += 1;
-            if let Poll::Ready(val) = pinned.as_mut().poll(&mut cx) {
-                return (val, polls);
-            }
-            assert!(polls < 10_000, "async test future did not make progress");
-        }
-    }
+    use crate::test_helpers::drive_async as drive_to_ready;
 
     // 1. Stateful `FnMut` closure + multi-poll `Poll::Pending` + async
     //    `InvokeRestart` + sync `Host::with_fn` + sync `on_effect` interop.

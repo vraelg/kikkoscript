@@ -955,11 +955,11 @@ fn wave6_r1_audit_regressions_cuts_driver_diagnostics_goal_leaks_ltm_and_sanitiz
     assert!(!bidi_err.message.contains('\u{202E}'), "BiDi leaked: {:?}", bidi_err.message);
     assert!(bidi_err.message.contains("\\u{202E}"));
 
-    // L2: Bare `::` / `:::` rejected as `~` body.
+    // Bare `::` / `:::` rejected as `~` body.
     assert!(RegexProgram::compile("'(' ~ ')' ::", dflt).is_err());
     assert!(RegexProgram::compile("'(' ~ ')' :::", dflt).is_err());
 
-    // R2-H1: `ConjLongest` (`driver_idx != 0`) unwinds with `CutRule` so `::` inside
+    // `ConjLongest` (`driver_idx != 0`) unwinds with `CutRule` so `::` inside
     // `branches[driver_idx]` cannot downgrade an outer `:::` cut to `Fail` and overwrite
     // `exact_override`.
     let mut g_r2h1 = BTreeMap::new();
@@ -986,7 +986,7 @@ fn wave6_r1_audit_regressions_cuts_driver_diagnostics_goal_leaks_ltm_and_sanitiz
     assert_eq!(r2h1_err.offset, 3, "must report EOF cut: {:?}", r2h1_err);
     assert!(r2h1_err.expected.contains(&"'Y'".to_string()), "got {:?}", r2h1_err);
 
-    // R2-M1: `node_is_non_greedy_driver` inspects through `Goal`, `AltLongest`, and `Quant`.
+    // `node_is_non_greedy_driver` inspects through `Goal`, `AltLongest`, and `Quant`.
     for (pat, input, expected) in [
         ("['(' ~ ')' .*?] & ['(' .* ')']", "(a)b)", "(a)b)"),
         ("['a'+? | 'b'] & 'a'+", "aaa", "aaa"),
@@ -1001,7 +1001,7 @@ fn wave6_r1_audit_regressions_cuts_driver_diagnostics_goal_leaks_ltm_and_sanitiz
         );
     }
 
-    // R2-L1: Driver trace replay preserves subrule `Fail` `end` and `detail` symmetrically.
+    // Driver trace replay preserves subrule `Fail` `end` and `detail` symmetrically.
     let mut g_r2l1 = BTreeMap::new();
     g_r2l1.insert(
         "top".to_string(),

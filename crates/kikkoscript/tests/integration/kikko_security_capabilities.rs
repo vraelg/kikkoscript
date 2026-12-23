@@ -14,48 +14,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::{fs, time::Duration};
 
 use kikkoscript::{Data, Host};
 
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "kk_sec_cap_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
-}
-
-fn find_program(names: &[&str]) -> Option<String> {
-    for candidate in names {
-        if Path::new(candidate).exists() {
-            return Some((*candidate).to_string());
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for candidate in names {
-                let p = dir.join(candidate);
-                if p.is_file() {
-                    return Some(p.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    None
-}
+use crate::test_helpers::{find_program, unique_temp_dir};
 
 #[test]
 fn os_effects_are_excluded_from_prelude_unless_std_os_is_referenced() {

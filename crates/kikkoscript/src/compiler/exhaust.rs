@@ -640,7 +640,7 @@ fn ctor_eq_metered(a: &Ctor, b: &Ctor, steps: &mut usize) -> Result<bool, ()> {
 }
 
 /// Borrowed zero-allocation lookup context supplied to Maranget pattern
-/// lowering and exhaustiveness checking (`R20-A-H1`), replacing per-match
+/// lowering and exhaustiveness checking, replacing per-match
 /// cloning of all in-scope struct-variant constructors and nominal records.
 pub(crate) trait ExhaustLookup {
     fn is_struct_variant_ctor(&self, name: &str) -> bool;

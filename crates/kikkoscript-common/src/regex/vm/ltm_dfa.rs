@@ -265,15 +265,25 @@ fn check_guarded_state_accepts(dfa: &LtmDfa, state: usize, cur: usize, input: &s
     Ok((winner, multi))
 }
 
+/// Read-only input slice and depth bounds passed into LTM-DFA execution.
+#[derive(Clone, Copy)]
+pub(super) struct DfaInput<'a> {
+    pub(super) input: &'a str,
+    pub(super) match_end: usize,
+    pub(super) slice_ctx: SliceContext,
+    pub(super) rule_depth: usize,
+    pub(super) max_depth: usize,
+}
+
 #[inline]
-fn can_run_dfa(dfa: &LtmDfa, input: &str, match_end: usize, rule_depth: usize, max_depth: usize) -> bool {
-    rule_depth.saturating_add(dfa.max_call_depth as usize) <= max_depth && (dfa.all_ascii_mode || match_end == input.len())
+fn can_run_dfa(dfa: &LtmDfa, inp: DfaInput<'_>) -> bool {
+    inp.rule_depth.saturating_add(dfa.max_call_depth as usize) <= inp.max_depth
+        && (dfa.all_ascii_mode || inp.match_end == inp.input.len())
 }
 
 /// Shared pre-multiplied byte scan kernel. Returns `Ok(true)` if scanning completed
 /// normally, `Ok(false)` to fall back to the bytecode VM prober, or `Err(StepBudgetExceeded)`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
     dfa: &LtmDfa, input: &str, match_end: usize, pos: usize, step_budget: &mut usize, mut on_state: F,
 ) -> Result<bool, RegexRuntimeError> {
@@ -306,20 +316,18 @@ fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
 
 /// Zero-scratch single-winner LTM-DFA hot loop for ratchet / direct-proto dispatch.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_ltm_dfa_winner(
-    dfa: &LtmDfa, input: &str, match_end: usize, slice_ctx: SliceContext,
-    pos: usize, rule_depth: usize, max_depth: usize, step_budget: &mut usize,
+    dfa: &LtmDfa, inp: DfaInput<'_>, pos: usize, step_budget: &mut usize,
 ) -> Result<DfaWinner, RegexRuntimeError> {
-    if !can_run_dfa(dfa, input, match_end, rule_depth, max_depth) { return Ok(DfaWinner::FallbackToVm); }
+    if !can_run_dfa(dfa, inp) { return Ok(DfaWinner::FallbackToVm); }
     let (row_stride, mut best_branch, mut best_end, mut seen_multi) = (dfa.row_stride(), u16::MAX, pos, false);
-    if !scan_dfa_bytes(dfa, input, match_end, pos, step_budget, |row, cur, fa| {
+    if !scan_dfa_bytes(dfa, inp.input, inp.match_end, pos, step_budget, |row, cur, fa| {
         if fa < FAST_ACC_CHECK_POOL {
             let win_b = fa & FAST_ACC_BRANCH_MASK;
             seen_multi |= (fa >= FAST_ACC_MULTI_BIT) | (best_branch != u16::MAX && best_branch != win_b);
             (best_branch, best_end) = (win_b, cur);
         } else if fa == FAST_ACC_CHECK_POOL {
-            if let (Some(win_b), state_multi) = check_guarded_state_accepts(dfa, (row - 1) / row_stride, cur, input, slice_ctx)? {
+            if let (Some(win_b), state_multi) = check_guarded_state_accepts(dfa, (row - 1) / row_stride, cur, inp.input, inp.slice_ctx)? {
                 seen_multi |= state_multi | (best_branch != u16::MAX && best_branch != win_b);
                 (best_branch, best_end) = (win_b, cur);
             }
@@ -330,18 +338,16 @@ pub(super) fn run_ltm_dfa_winner(
 }
 
 /// Multi-branch LTM-DFA scan recording all matching branches into `scratch`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_ltm_dfa(
-    dfa: &LtmDfa, input: &str, match_end: usize, slice_ctx: SliceContext,
-    pos: usize, rule_depth: usize, max_depth: usize, step_budget: &mut usize,
+    dfa: &LtmDfa, inp: DfaInput<'_>, pos: usize, step_budget: &mut usize,
     alloc_used: &mut usize, alloc_budget: usize, scratch: &mut DfaScratch,
 ) -> Result<DfaExec, RegexRuntimeError> {
-    if !can_run_dfa(dfa, input, match_end, rule_depth, max_depth)
+    if !can_run_dfa(dfa, inp)
         || !scratch.prepare(dfa.num_branches as usize, alloc_used, alloc_budget)
     { return Ok(DfaExec::FallbackToVm); }
     let row_stride = dfa.row_stride();
-    if !scan_dfa_bytes(dfa, input, match_end, pos, step_budget, |row, cur, fa| {
-        if fa != FAST_ACC_NONE { record_state_accepts(dfa, (row - 1) / row_stride, pos, cur, input, slice_ctx, scratch)?; }
+    if !scan_dfa_bytes(dfa, inp.input, inp.match_end, pos, step_budget, |row, cur, fa| {
+        if fa != FAST_ACC_NONE { record_state_accepts(dfa, (row - 1) / row_stride, pos, cur, inp.input, inp.slice_ctx, scratch)?; }
         Ok(())
     })? { return Ok(DfaExec::FallbackToVm); }
     Ok(match scratch.touched.len() {
@@ -908,9 +914,7 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
                 self.emit_accept_frontier(open_out, ctx.branch_idx, GUARD_NONE)?;
                 Ok(Vec::new())
             }
-            RxNode::Quant { body, min, max, mode, sep, trailing_sep, .. } => {
-                self.build_quant(body, *min, *max, *mode, sep.is_some(), *trailing_sep, frontier, ctx, None, bflags)
-            }
+            RxNode::Quant { .. } => self.build_quant(node, frontier, ctx, None, bflags),
             _ => Err(BuildAbort::FailClosed),
         }
     }
@@ -978,9 +982,9 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
             let item_outer_stop = if rest.is_empty() { ctx.outer_stop_first }
                 else if !ti.is_empty && !ti.only_trailing_guards && !ti.immediate_lazy && !ti.nullable && !ti.has_anchor { Some(ti.first_mask) }
                 else { None };
-            if let RxNode::Quant { body, min, max, mode, sep, trailing_sep, .. } = item {
+            if matches!(item, RxNode::Quant { .. }) {
                 let q_ctx = LowerCtx { at_tail: item_at_tail, outer_stop_first: if rest.is_empty() { ctx.outer_stop_first } else { None }, ..ctx };
-                frontier = self.build_quant(body, *min, *max, *mode, sep.is_some(), *trailing_sep, frontier, q_ctx, (!ti.is_empty).then_some(ti), bflags)?;
+                frontier = self.build_quant(item, frontier, q_ctx, (!ti.is_empty).then_some(ti), bflags)?;
             } else {
                 let ident_rwb = matches!(item, RxNode::Builtin(BuiltinClass::Ident)) && !self.name_to_id.contains_key("ident")
                     && ctx.at_tail && ti.only_trailing_guards && ti.trailing_guards == GUARD_RIGHT_WORD_BOUNDARY;
@@ -1003,12 +1007,12 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
         Ok(frontier)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_quant(
-        &mut self, body: &RxNode, min: usize, max: Option<usize>, mode: QuantMode,
-        has_sep: bool, trailing_sep: bool, frontier: Vec<(u16, LitState)>, ctx: LowerCtx,
+        &mut self, node: &RxNode, frontier: Vec<(u16, LitState)>, ctx: LowerCtx,
         tail_info: Option<TailInfo>, bflags: &mut BranchFlags,
     ) -> BuildRes<Vec<(u16, LitState)>> {
+        let RxNode::Quant { body, min, max, mode, sep, trailing_sep, .. } = node else { unreachable!() };
+        let (body, min, max, mode, has_sep, trailing_sep) = (body.as_ref(), *min, *max, *mode, sep.is_some(), *trailing_sep);
         if mode == QuantMode::Lazy {
             if !ctx.allow_barriers { return Err(BuildAbort::FailClosed); }
             bflags.has_tail = true;
@@ -1200,138 +1204,142 @@ fn eps_closure(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn subset_construct(
-    nodes: &[NfaNode], start_node: u16, all_ascii_mode: bool, needs_non_ascii_fallback: bool,
-    max_call_depth: u8, num_branches: u16, mut branch_meta: Vec<BranchMeta>, budget: &mut DfaSiteBudget<'_>,
-) -> BuildRes<LtmDfa> {
-    use core::mem::size_of;
-    let fallback_mask = if !all_ascii_mode { UNICODE_FALLBACK_BYTES }
-        else if needs_non_ascii_fallback { NON_ASCII_BYTES } else { ByteSet256::EMPTY };
-    let (byte_classes, rep_bytes, class_is_fallback, num_classes) = build_byte_classes(nodes, fallback_mask, budget)?;
-    let (stride, row_stride) = (num_classes as usize, num_classes as usize + 1);
+impl NfaBuilder<'_, '_, '_> {
+    fn into_dfa(self, start_node: u16, num_branches: u16, mut branch_meta: Vec<BranchMeta>) -> BuildRes<LtmDfa> {
+        use core::mem::size_of;
+        let (nodes, all_ascii_mode, needs_non_ascii_fallback, max_call_depth, budget) = (
+            self.nodes.as_slice(), self.all_ascii_mode, self.needs_non_ascii_fallback,
+            self.max_call_depth, self.budget,
+        );
+        let fallback_mask = if !all_ascii_mode { UNICODE_FALLBACK_BYTES }
+            else if needs_non_ascii_fallback { NON_ASCII_BYTES } else { ByteSet256::EMPTY };
+        let (byte_classes, rep_bytes, class_is_fallback, num_classes) = build_byte_classes(nodes, fallback_mask, budget)?;
+        let (stride, row_stride) = (num_classes as usize, num_classes as usize + 1);
 
-    // `branch_meta` was pre-charged in `compile_dfa_site`.
-    budget.charge(size_of::<LtmDfa>(), true)?;
-    let (words, accept_nodes) = (nodes.len().div_ceil(64).max(1), nodes.iter().filter(|n| n.accept.is_some()).count());
-    let scratch_init = words.saturating_mul(size_of::<u64>())
-        .saturating_add(nodes.len().saturating_mul(size_of::<u16>()).saturating_mul(3))
-        .saturating_add(accept_nodes.saturating_mul(size_of::<DfaAccept>()));
-    budget.charge(scratch_init, false)?;
+        // `branch_meta` was pre-charged in `compile_dfa_site`.
+        budget.charge(size_of::<LtmDfa>(), true)?;
+        let (words, accept_nodes) = (nodes.len().div_ceil(64).max(1), nodes.iter().filter(|n| n.accept.is_some()).count());
+        let scratch_init = words.saturating_mul(size_of::<u64>())
+            .saturating_add(nodes.len().saturating_mul(size_of::<u16>()).saturating_mul(3))
+            .saturating_add(accept_nodes.saturating_mul(size_of::<DfaAccept>()));
+        budget.charge(scratch_init, false)?;
 
-    let mut visited = vec![0u64; words];
-    let (mut eps_stack, mut closure_buf, mut move_buf) = (Vec::with_capacity(nodes.len()), Vec::with_capacity(nodes.len()), Vec::with_capacity(nodes.len()));
-    let mut acc_buf: Vec<DfaAccept> = Vec::with_capacity(accept_nodes);
-    let (mut subset_to_id, mut worklist): (BTreeMap<Vec<u16>, u16>, Vec<Vec<u16>>) = (BTreeMap::new(), Vec::new());
-    let (mut transitions, mut state_accepts, mut accept_pool): (Vec<u16>, Vec<(u32, u16)>, Vec<DfaAccept>) = (Vec::new(), Vec::new(), Vec::new());
+        let mut visited = vec![0u64; words];
+        let (mut eps_stack, mut closure_buf, mut move_buf) = (Vec::with_capacity(nodes.len()), Vec::with_capacity(nodes.len()), Vec::with_capacity(nodes.len()));
+        let mut acc_buf: Vec<DfaAccept> = Vec::with_capacity(accept_nodes);
+        let (mut subset_to_id, mut worklist): (BTreeMap<Vec<u16>, u16>, Vec<Vec<u16>>) = (BTreeMap::new(), Vec::new());
+        let (mut transitions, mut state_accepts, mut accept_pool): (Vec<u16>, Vec<(u32, u16)>, Vec<DfaAccept>) = (Vec::new(), Vec::new(), Vec::new());
 
-    let intern_state = |subset: &[u16], map: &mut BTreeMap<Vec<u16>, u16>, wl: &mut Vec<Vec<u16>>, budget: &mut DfaSiteBudget<'_>| -> BuildRes<u16> {
-        if let Some(&id) = map.get(subset) { return Ok(id); }
-        let next_count = wl.len() + 1;
-        if wl.len() >= MAX_DFA_STATES || next_count.checked_mul(row_stride).is_none_or(|n| n >= DFA_FALLBACK as usize) {
-            return Err(BuildAbort::FailClosed);
-        }
-        let cost = subset.len().saturating_mul(size_of::<u16>()).saturating_mul(2)
-            .saturating_add(size_of::<Vec<u16>>().saturating_mul(2)).saturating_add(32);
-        budget.charge(cost, false)?;
-        reserve_vec_billed(wl, 1, MAX_DFA_STATES, false, budget)?;
-        let (id, vec) = (wl.len() as u16, subset.to_vec());
-        map.insert(vec.clone(), id);
-        wl.push(vec);
-        Ok(id)
-    };
-
-    eps_closure(nodes, &[start_node], &mut visited, &mut eps_stack, &mut closure_buf, budget)?;
-    intern_state(&closure_buf, &mut subset_to_id, &mut worklist, budget)?;
-
-    let mut sid = 0usize;
-    while sid < worklist.len() {
-        budget.step()?;
-        acc_buf.clear();
-        let mut acc_work = 0usize;
-        for &nid in &worklist[sid] {
-            acc_work += 1;
-            if let Some(acc) = nodes[nid as usize].accept {
-                acc_work += acc_buf.len() >> 3;
-                if let Some(ex) = acc_buf.iter_mut().find(|a| a.branch_idx == acc.branch_idx && a.guard == acc.guard) {
-                    if acc.lit_prefix > ex.lit_prefix { ex.lit_prefix = acc.lit_prefix; }
-                } else { acc_buf.push(acc); }
+        let intern_state = |subset: &[u16], map: &mut BTreeMap<Vec<u16>, u16>, wl: &mut Vec<Vec<u16>>, budget: &mut DfaSiteBudget<'_>| -> BuildRes<u16> {
+            if let Some(&id) = map.get(subset) { return Ok(id); }
+            let next_count = wl.len() + 1;
+            if wl.len() >= MAX_DFA_STATES || next_count.checked_mul(row_stride).is_none_or(|n| n >= DFA_FALLBACK as usize) {
+                return Err(BuildAbort::FailClosed);
             }
-            while acc_work >= 64 {
-                acc_work -= 64;
-                budget.step()?;
-            }
-        }
-        if acc_buf.len() > 1 {
-            acc_buf.sort_by(|a, b| b.lit_prefix.cmp(&a.lit_prefix).then_with(|| a.branch_idx.cmp(&b.branch_idx)).then_with(|| a.guard.cmp(&b.guard)));
-        }
-        let fast_acc = match acc_buf.first() {
-            None => FAST_ACC_NONE,
-            Some(first) if first.guard == GUARD_NONE => {
-                first.branch_idx | (u16::from(acc_buf.iter().any(|a| a.branch_idx != first.branch_idx)) * FAST_ACC_MULTI_BIT)
-            }
-            Some(_) => FAST_ACC_CHECK_POOL,
+            let cost = subset.len().saturating_mul(size_of::<u16>()).saturating_mul(2)
+                .saturating_add(size_of::<Vec<u16>>().saturating_mul(2)).saturating_add(32);
+            budget.charge(cost, false)?;
+            reserve_vec_billed(wl, 1, MAX_DFA_STATES, false, budget)?;
+            let (id, vec) = (wl.len() as u16, subset.to_vec());
+            map.insert(vec.clone(), id);
+            wl.push(vec);
+            Ok(id)
         };
-        let acc_start = u32::try_from(accept_pool.len()).map_err(|_| BuildAbort::FailClosed)?;
-        let acc_len = u16::try_from(acc_buf.len()).map_err(|_| BuildAbort::FailClosed)?;
-        if !acc_buf.is_empty() {
-            reserve_vec_billed(&mut accept_pool, acc_buf.len(), usize::MAX, true, budget)?;
-            accept_pool.extend_from_slice(&acc_buf);
-        }
-        reserve_vec_billed(&mut state_accepts, 1, MAX_DFA_STATES, true, budget)?;
-        state_accepts.push((acc_start, acc_len));
 
-        reserve_vec_billed(&mut transitions, row_stride, DFA_FALLBACK as usize, true, budget)?;
-        transitions.push(fast_acc);
-        let row_body = transitions.len();
-        transitions.resize(row_body + stride, DFA_DEAD);
+        eps_closure(nodes, &[start_node], &mut visited, &mut eps_stack, &mut closure_buf, budget)?;
+        intern_state(&closure_buf, &mut subset_to_id, &mut worklist, budget)?;
 
-        let subset_len = worklist[sid].len();
-        for ci in 0..stride {
-            if subset_len >= 32 || (ci & 15) == 15 { budget.step()?; }
-            if class_is_fallback[ci] { transitions[row_body + ci] = DFA_FALLBACK; continue; }
-            let rep = rep_bytes[ci];
-            move_buf.clear();
-            for (ni, &nid) in worklist[sid].iter().enumerate() {
-                if (ni & 63) == 63 { budget.step()?; }
-                if let Some((mask, target)) = nodes[nid as usize].trans {
-                    if mask.contains(rep) { move_buf.push(target); }
+        let mut sid = 0usize;
+        while sid < worklist.len() {
+            budget.step()?;
+            acc_buf.clear();
+            let mut acc_work = 0usize;
+            for &nid in &worklist[sid] {
+                acc_work += 1;
+                if let Some(acc) = nodes[nid as usize].accept {
+                    acc_work += acc_buf.len() >> 3;
+                    if let Some(ex) = acc_buf.iter_mut().find(|a| a.branch_idx == acc.branch_idx && a.guard == acc.guard) {
+                        if acc.lit_prefix > ex.lit_prefix { ex.lit_prefix = acc.lit_prefix; }
+                    } else { acc_buf.push(acc); }
+                }
+                while acc_work >= 64 {
+                    acc_work -= 64;
+                    budget.step()?;
                 }
             }
-            if move_buf.is_empty() { continue; }
-            eps_closure(nodes, &move_buf, &mut visited, &mut eps_stack, &mut closure_buf, budget)?;
-            if closure_buf.is_empty() { continue; }
-            let next_sid = intern_state(&closure_buf, &mut subset_to_id, &mut worklist, budget)?;
-            transitions[row_body + ci] = (next_sid as usize * row_stride + 1) as u16;
-        }
-        sid += 1;
-    }
+            if acc_buf.len() > 1 {
+                acc_buf.sort_by(|a, b| b.lit_prefix.cmp(&a.lit_prefix).then_with(|| a.branch_idx.cmp(&b.branch_idx)).then_with(|| a.guard.cmp(&b.guard)));
+            }
+            let fast_acc = match acc_buf.first() {
+                None => FAST_ACC_NONE,
+                Some(first) if first.guard == GUARD_NONE => {
+                    first.branch_idx | (u16::from(acc_buf.iter().any(|a| a.branch_idx != first.branch_idx)) * FAST_ACC_MULTI_BIT)
+                }
+                Some(_) => FAST_ACC_CHECK_POOL,
+            };
+            let acc_start = u32::try_from(accept_pool.len()).map_err(|_| BuildAbort::FailClosed)?;
+            let acc_len = u16::try_from(acc_buf.len()).map_err(|_| BuildAbort::FailClosed)?;
+            if !acc_buf.is_empty() {
+                reserve_vec_billed(&mut accept_pool, acc_buf.len(), usize::MAX, true, budget)?;
+                accept_pool.extend_from_slice(&acc_buf);
+            }
+            reserve_vec_billed(&mut state_accepts, 1, MAX_DFA_STATES, true, budget)?;
+            state_accepts.push((acc_start, acc_len));
 
-    let (mut pure_single_byte_mask, mut pure_single_byte_mask_cst) = (0u128, 0u128);
-    if all_ascii_mode && transitions[0] == FAST_ACC_NONE {
-        for b in 0u8..128 {
-            let r1 = transitions[1 + byte_classes[b as usize] as usize];
-            if r1 < DFA_FALLBACK {
-                let (r1_idx, fa1) = (r1 as usize, transitions[r1 as usize - 1]);
-                if fa1 < FAST_ACC_CHECK_POOL && transitions[r1_idx..r1_idx + stride].iter().all(|&t| t == DFA_DEAD) {
-                    let meta = branch_meta[(fa1 & FAST_ACC_BRANCH_MASK) as usize];
-                    if meta.is_pure_flat() { pure_single_byte_mask |= 1u128 << b; }
-                    if meta.is_pure_cst() { pure_single_byte_mask_cst |= 1u128 << b; }
+            reserve_vec_billed(&mut transitions, row_stride, DFA_FALLBACK as usize, true, budget)?;
+            transitions.push(fast_acc);
+            let row_body = transitions.len();
+            transitions.resize(row_body + stride, DFA_DEAD);
+
+            let subset_len = worklist[sid].len();
+            for ci in 0..stride {
+                if subset_len >= 32 || (ci & 15) == 15 { budget.step()?; }
+                if class_is_fallback[ci] { transitions[row_body + ci] = DFA_FALLBACK; continue; }
+                let rep = rep_bytes[ci];
+                move_buf.clear();
+                for (ni, &nid) in worklist[sid].iter().enumerate() {
+                    if (ni & 63) == 63 { budget.step()?; }
+                    if let Some((mask, target)) = nodes[nid as usize].trans {
+                        if mask.contains(rep) { move_buf.push(target); }
+                    }
+                }
+                if move_buf.is_empty() { continue; }
+                eps_closure(nodes, &move_buf, &mut visited, &mut eps_stack, &mut closure_buf, budget)?;
+                if closure_buf.is_empty() { continue; }
+                let next_sid = intern_state(&closure_buf, &mut subset_to_id, &mut worklist, budget)?;
+                transitions[row_body + ci] = (next_sid as usize * row_stride + 1) as u16;
+            }
+            sid += 1;
+        }
+
+        let (mut pure_single_byte_mask, mut pure_single_byte_mask_cst) = (0u128, 0u128);
+        if all_ascii_mode && transitions[0] == FAST_ACC_NONE {
+            for b in 0u8..128 {
+                let r1 = transitions[1 + byte_classes[b as usize] as usize];
+                if r1 < DFA_FALLBACK {
+                    let (r1_idx, fa1) = (r1 as usize, transitions[r1 as usize - 1]);
+                    if fa1 < FAST_ACC_CHECK_POOL && transitions[r1_idx..r1_idx + stride].iter().all(|&t| t == DFA_DEAD) {
+                        let meta = branch_meta[(fa1 & FAST_ACC_BRANCH_MASK) as usize];
+                        if meta.is_pure_flat() { pure_single_byte_mask |= 1u128 << b; }
+                        if meta.is_pure_cst() { pure_single_byte_mask_cst |= 1u128 << b; }
+                    }
                 }
             }
         }
+        transitions.shrink_to_fit(); state_accepts.shrink_to_fit(); accept_pool.shrink_to_fit(); branch_meta.shrink_to_fit();
+        Ok(LtmDfa {
+            byte_classes, num_classes, transitions, state_accepts, accept_pool, branch_meta,
+            pure_single_byte_mask, pure_single_byte_mask_cst, num_branches, all_ascii_mode, max_call_depth,
+        })
     }
-    transitions.shrink_to_fit(); state_accepts.shrink_to_fit(); accept_pool.shrink_to_fit(); branch_meta.shrink_to_fit();
-    Ok(LtmDfa {
-        byte_classes, num_classes, transitions, state_accepts, accept_pool, branch_meta,
-        pure_single_byte_mask, pure_single_byte_mask_cst, num_branches, all_ascii_mode, max_call_depth,
-    })
 }
 
-enum DfaSiteKind<'a> { Proto(&'a [RuleId]), Alt { owner_rid: RuleId, active_flags: RegexFlags, branches: &'a [RxNode] } }
+pub(super) enum DfaSiteKind<'a> {
+    Proto(&'a [RuleId]),
+    Alt { owner_rid: RuleId, active_flags: RegexFlags, branches: &'a [RxNode] },
+}
 
-#[allow(clippy::too_many_arguments)]
-fn compile_dfa_site(
+pub(super) fn compile_dfa_site(
     rules: &[CompiledRule], name_to_id: &BTreeMap<String, RuleId>, site: DfaSiteKind<'_>,
     dfa_bytes_used: usize, compiler_rem_alloc: Option<usize>, step_budget: &mut usize, tick_stride: usize,
 ) -> Result<Option<LtmDfa>, RegexRuntimeError> {
@@ -1380,25 +1388,7 @@ fn compile_dfa_site(
             } else { EMIT_RULE_NONE };
             branch_meta.push(BranchMeta { flags, emit_rule });
         }
-        let (nodes, all_ascii, needs_fb, max_call_depth) =
-            (builder.nodes, builder.all_ascii_mode, builder.needs_non_ascii_fallback, builder.max_call_depth);
-        subset_construct(&nodes, root, all_ascii, needs_fb, max_call_depth, branch_count as u16, branch_meta, &mut budget)
+        builder.into_dfa(root, branch_count as u16, branch_meta)
     })();
     match res { Ok(dfa) => Ok(Some(dfa)), Err(BuildAbort::FailClosed) => Ok(None), Err(BuildAbort::Fatal(e)) => Err(e) }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compile_proto_dfa(
-    rules: &[CompiledRule], name_to_id: &BTreeMap<String, RuleId>, candidates: &[RuleId],
-    dfa_bytes_used: usize, compiler_rem_alloc: Option<usize>, step_budget: &mut usize, tick_stride: usize,
-) -> Result<Option<LtmDfa>, RegexRuntimeError> {
-    compile_dfa_site(rules, name_to_id, DfaSiteKind::Proto(candidates), dfa_bytes_used, compiler_rem_alloc, step_budget, tick_stride)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compile_alt_dfa(
-    rules: &[CompiledRule], name_to_id: &BTreeMap<String, RuleId>, owner_rid: RuleId, active_flags: RegexFlags,
-    branches: &[RxNode], dfa_bytes_used: usize, compiler_rem_alloc: Option<usize>, step_budget: &mut usize, tick_stride: usize,
-) -> Result<Option<LtmDfa>, RegexRuntimeError> {
-    compile_dfa_site(rules, name_to_id, DfaSiteKind::Alt { owner_rid, active_flags, branches }, dfa_bytes_used, compiler_rem_alloc, step_budget, tick_stride)
 }

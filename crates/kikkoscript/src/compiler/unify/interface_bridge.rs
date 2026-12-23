@@ -727,77 +727,45 @@ impl Unifier {
         }
         let mut internal_contracts: Vec<(String, String, super::ContractKind)> = Vec::new();
         let mut seen_internal_qnames: HashSet<String> = HashSet::new();
-        for (tname, (ptdef, ctors)) in &iface.trait_exports.types {
+        let mut register_imported_typedef = |unifier: &mut Self,
+                                             qname: Option<&str>,
+                                             ptdef: &PortableTypeDef|
+         -> TypeDef {
             let tdef = TypeDef::from_portable(ptdef, root_sym, path);
-            match &tdef {
+            let canonical_qname = qname
+                .map(str::to_string)
+                .unwrap_or_else(|| tdef.qualified_name().to_string());
+            let contract_entry = match &tdef {
                 TypeDef::Contract {
-                    qualified_name,
                     check_field_name,
                     kind,
                     ..
-                } => {
-                    if seen_internal_qnames.insert(qualified_name.clone()) {
-                        internal_contracts.push((
-                            qualified_name.clone(),
-                            check_field_name.clone(),
-                            *kind,
-                        ));
-                    }
+                } => Some((check_field_name.clone(), *kind)),
+                TypeDef::Record(rec) => rec
+                    .contract
+                    .as_ref()
+                    .map(|(_, field)| (field.clone(), super::ContractKind::Fn)),
+                _ => None,
+            };
+            if let Some((check_field_name, kind)) = contract_entry {
+                if seen_internal_qnames.insert(canonical_qname.clone()) {
+                    internal_contracts.push((canonical_qname.clone(), check_field_name, kind));
                 }
-                TypeDef::Record(rec) => {
-                    if let Some((_, ref check_field_name)) = rec.contract {
-                        if seen_internal_qnames.insert(rec.qualified_name.clone()) {
-                            internal_contracts.push((
-                                rec.qualified_name.clone(),
-                                check_field_name.clone(),
-                                super::ContractKind::Fn,
-                            ));
-                        }
-                    }
-                }
-                _ => {}
             }
-            self.scopes
+            unifier
+                .scopes
                 .canonical_type_defs
-                .insert(tdef.qualified_name().to_string(), tdef.clone());
-            self.bump_variance_epoch();
+                .insert(canonical_qname, tdef.clone());
+            unifier.bump_variance_epoch();
+            tdef
+        };
+        for (tname, (ptdef, ctors)) in &iface.trait_exports.types {
+            let tdef = register_imported_typedef(self, None, ptdef);
             traits.types.insert(tname.clone(), (tdef, ctors.clone()));
         }
         // Also ensure top-level `type_exports` are present on `traits.types`.
         for (tname, (ptdef, ctors)) in &iface.type_exports {
-            let tdef = TypeDef::from_portable(ptdef, root_sym, path);
-            match &tdef {
-                TypeDef::Contract {
-                    qualified_name,
-                    check_field_name,
-                    kind,
-                    ..
-                } => {
-                    if seen_internal_qnames.insert(qualified_name.clone()) {
-                        internal_contracts.push((
-                            qualified_name.clone(),
-                            check_field_name.clone(),
-                            *kind,
-                        ));
-                    }
-                }
-                TypeDef::Record(rec) => {
-                    if let Some((_, ref check_field_name)) = rec.contract {
-                        if seen_internal_qnames.insert(rec.qualified_name.clone()) {
-                            internal_contracts.push((
-                                rec.qualified_name.clone(),
-                                check_field_name.clone(),
-                                super::ContractKind::Fn,
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            self.scopes
-                .canonical_type_defs
-                .insert(tdef.qualified_name().to_string(), tdef.clone());
-            self.bump_variance_epoch();
+            let tdef = register_imported_typedef(self, None, ptdef);
             traits
                 .types
                 .entry(tname.clone())
@@ -808,32 +776,7 @@ impl Unifier {
         // or `type_defs`), keeping private contract names unimportable while
         // allowing exported aliases/ADTs/derived contracts to check cleanly.
         for (qname, ptdef) in &iface.internal_contract_defs {
-            let tdef = TypeDef::from_portable(ptdef, root_sym, path);
-            match &tdef {
-                TypeDef::Contract {
-                    check_field_name,
-                    kind,
-                    ..
-                } => {
-                    if seen_internal_qnames.insert(qname.clone()) {
-                        internal_contracts.push((qname.clone(), check_field_name.clone(), *kind));
-                    }
-                }
-                TypeDef::Record(rec) => {
-                    if let Some((_, ref check_field_name)) = rec.contract {
-                        if seen_internal_qnames.insert(qname.clone()) {
-                            internal_contracts.push((
-                                qname.clone(),
-                                check_field_name.clone(),
-                                super::ContractKind::Fn,
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            self.scopes.canonical_type_defs.insert(qname.clone(), tdef);
-            self.bump_variance_epoch();
+            let _ = register_imported_typedef(self, Some(qname), ptdef);
         }
         for (aname, tags) in &iface.effect_aliases {
             traits.effect_aliases.insert(aname.clone(), tags.clone());

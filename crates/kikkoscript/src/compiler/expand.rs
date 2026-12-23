@@ -2357,29 +2357,6 @@ fn decode_raw_tree(
     *remaining_nodes -= 1;
 
     match data {
-        Data::Label(lbl) if lbl.0 == "Ok" => decode_raw_tree(
-            lbl.into_parts().1,
-            span_table,
-            call_span,
-            is_caller_origin,
-            remaining_nodes,
-            depth + 1,
-        ),
-        Data::Label(lbl) if lbl.0 == "Err" => {
-            let msg = match lbl.into_parts().1 {
-                Data::String(s) => s.into_string(),
-                other => other.format_preview(256),
-            };
-            Err(Syntax::error(&msg, call_span))
-        }
-        Data::Label(lbl) if lbl.0 == "Spanned" => decode_raw_tree(
-            lbl.into_parts().1,
-            span_table,
-            call_span,
-            is_caller_origin,
-            remaining_nodes,
-            depth + 1,
-        ),
         Data::Record(map) => {
             let item = map.get("item").cloned().ok_or_else(|| {
                 Syntax::error(
@@ -2417,8 +2394,22 @@ fn decode_raw_tree(
         Data::Label(lbl) => {
             let (tag, inner) = lbl.into_parts();
             match tag.as_str() {
+                "Ok" | "Spanned" => decode_raw_tree(
+                    inner,
+                    span_table,
+                    call_span,
+                    is_caller_origin,
+                    remaining_nodes,
+                    depth + 1,
+                ),
+                "Err" => {
+                    let msg = match inner {
+                        Data::String(s) => s.into_string(),
+                        other => other.format_preview(256),
+                    };
+                    Err(Syntax::error(&msg, call_span))
+                }
                 "Block" | "Brace" => {
-                    let is_brace = tag.as_str() == "Brace";
                     let lines_data = match inner {
                         Data::List(items) => items,
                         other => {
@@ -2432,41 +2423,15 @@ fn decode_raw_tree(
                             ))
                         }
                     };
-                    let mut lines = Vec::with_capacity(lines_data.len().min(*remaining_nodes));
-                    for line_val in lines_data.iter() {
-                        match line_val {
-                            Data::List(toks) => {
-                                let mut line = Vec::with_capacity(toks.len().min(*remaining_nodes));
-                                for tok in toks.iter() {
-                                    // Each child determines its own caller provenance.
-                                    line.push(decode_raw_tree(
-                                        tok.clone(),
-                                        span_table,
-                                        call_span,
-                                        false,
-                                        remaining_nodes,
-                                        depth + 1,
-                                    )?);
-                                }
-                                let lspan = raw_span_union(&line, call_span);
-                                lines.push(Spanned::new(line, lspan));
-                            }
-                            single => {
-                                let tok = decode_raw_tree(
-                                    single.clone(),
-                                    span_table,
-                                    call_span,
-                                    false,
-                                    remaining_nodes,
-                                    depth + 1,
-                                )?;
-                                let lspan = tok.span.clone();
-                                lines.push(Spanned::new(vec![tok], lspan));
-                            }
-                        }
-                    }
+                    let lines = decode_raw_lines(
+                        &lines_data,
+                        span_table,
+                        call_span,
+                        remaining_nodes,
+                        depth,
+                    )?;
                     Ok(RawTree {
-                        kind: if is_brace {
+                        kind: if tag == "Brace" {
                             RawKind::Brace(lines)
                         } else {
                             RawKind::Block(lines)
@@ -2474,75 +2439,64 @@ fn decode_raw_tree(
                         span: call_span.clone(),
                     })
                 }
-                "Set" => {
+                "Set" | "List" | "Form" => {
                     let items = decode_raw_list(
                         inner,
-                        "Set",
+                        &tag,
                         span_table,
                         call_span,
                         remaining_nodes,
                         depth + 1,
                     )?;
+                    let kind = match tag.as_str() {
+                        "Set" => RawKind::Set(items),
+                        "List" => RawKind::List(items),
+                        _ => RawKind::Form(items),
+                    };
                     Ok(RawTree {
-                        kind: RawKind::Set(items),
+                        kind,
                         span: call_span.clone(),
                     })
                 }
-                "List" => {
-                    let items = decode_raw_list(
-                        inner,
-                        "List",
-                        span_table,
-                        call_span,
-                        remaining_nodes,
-                        depth + 1,
-                    )?;
-                    Ok(RawTree {
-                        kind: RawKind::List(items),
-                        span: call_span.clone(),
-                    })
-                }
-                "Form" => {
-                    let items = decode_raw_list(
-                        inner,
-                        "Form",
-                        span_table,
-                        call_span,
-                        remaining_nodes,
-                        depth + 1,
-                    )?;
-                    Ok(RawTree {
-                        kind: RawKind::Form(items),
-                        span: call_span.clone(),
-                    })
-                }
-                "Iden" => match inner {
-                    Data::String(name) => Ok(RawTree {
-                        kind: RawKind::Iden {
-                            name: name.into_string(),
-                            is_macro_origin: !is_caller_origin,
-                        },
-                        span: call_span.clone(),
-                    }),
+                "Iden" | "Label" => match inner {
+                    Data::String(name) => {
+                        let name = name.into_string();
+                        let is_macro_origin = !is_caller_origin;
+                        let kind = if tag == "Iden" {
+                            RawKind::Iden {
+                                name,
+                                is_macro_origin,
+                            }
+                        } else {
+                            RawKind::Label {
+                                name,
+                                is_macro_origin,
+                            }
+                        };
+                        Ok(RawTree {
+                            kind,
+                            span: call_span.clone(),
+                        })
+                    }
                     other => Err(Syntax::error(
-                        &format!("`Iden` expects a String, found '{}'", other.format_preview(256)),
-                        call_span,
-                    )),
-                },
-                "Label" => match inner {
-                    Data::String(name) => Ok(RawTree {
-                        kind: RawKind::Label {
-                            name: name.into_string(),
-                            is_macro_origin: !is_caller_origin,
-                        },
-                        span: call_span.clone(),
-                    }),
-                    other => Err(Syntax::error(
-                        &format!("`Label` expects a String, found '{}'", other.format_preview(256)),
+                        &format!(
+                            "`{}` expects a String, found '{}'",
+                            tag,
+                            other.format_preview(256)
+                        ),
                         call_span,
                     )),
                 },
                 "Ns-Brace" => {
+                    let bad_tuple = |other: &Data| {
+                        Syntax::error(
+                            &format!(
+                                "`Ns-Brace` expects a `(String, List)` tuple, found '{}'",
+                                other.format_preview(256)
+                            ),
+                            call_span,
+                        )
+                    };
                     let (ns, lines_data) = match inner {
                         Data::Tuple(elems) if elems.len() == 2 => {
                             let mut elems = elems.into_vec();
@@ -2572,72 +2526,23 @@ fn decode_raw_tree(
                                     }
                                     ns_str
                                 }
-                                other => {
-                                    return Err(Syntax::error(
-                                        &format!(
-                                            "`Ns-Brace` expects a `(String, List)` tuple, found '{}'",
-                                            other.format_preview(256)
-                                        ),
-                                        call_span,
-                                    ))
-                                }
+                                other => return Err(bad_tuple(&other)),
                             };
                             let lines_list = match lines_val {
                                 Data::List(items) => items,
-                                other => {
-                                    return Err(Syntax::error(
-                                        &format!(
-                                            "`Ns-Brace` expects a `(String, List)` tuple, found '{}'",
-                                            other.format_preview(256)
-                                        ),
-                                        call_span,
-                                    ))
-                                }
+                                other => return Err(bad_tuple(&other)),
                             };
                             (ns, lines_list)
                         }
-                        other => {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "`Ns-Brace` expects a `(String, List)` tuple, found '{}'",
-                                    other.format_preview(256)
-                                ),
-                                call_span,
-                            ))
-                        }
+                        other => return Err(bad_tuple(&other)),
                     };
-                    let mut lines = Vec::with_capacity(lines_data.len().min(*remaining_nodes));
-                    for line_val in lines_data.iter() {
-                        match line_val {
-                            Data::List(toks) => {
-                                let mut line = Vec::with_capacity(toks.len().min(*remaining_nodes));
-                                for tok in toks.iter() {
-                                    line.push(decode_raw_tree(
-                                        tok.clone(),
-                                        span_table,
-                                        call_span,
-                                        false,
-                                        remaining_nodes,
-                                        depth + 1,
-                                    )?);
-                                }
-                                let lspan = raw_span_union(&line, call_span);
-                                lines.push(Spanned::new(line, lspan));
-                            }
-                            single => {
-                                let tok = decode_raw_tree(
-                                    single.clone(),
-                                    span_table,
-                                    call_span,
-                                    false,
-                                    remaining_nodes,
-                                    depth + 1,
-                                )?;
-                                let lspan = tok.span.clone();
-                                lines.push(Spanned::new(vec![tok], lspan));
-                            }
-                        }
-                    }
+                    let lines = decode_raw_lines(
+                        &lines_data,
+                        span_table,
+                        call_span,
+                        remaining_nodes,
+                        depth,
+                    )?;
                     Ok(RawTree {
                         kind: RawKind::NsBrace(ns, lines),
                         span: call_span.clone(),
@@ -2686,6 +2591,49 @@ fn decode_raw_tree(
             call_span,
         )),
     }
+}
+
+fn decode_raw_lines(
+    lines_data: &[Data],
+    span_table: &[SpanTableEntry<'_>],
+    call_span: &Span,
+    remaining_nodes: &mut usize,
+    depth: usize,
+) -> Result<Vec<Spanned<Vec<RawTree>>>, Syntax> {
+    let mut lines = Vec::with_capacity(lines_data.len().min(*remaining_nodes));
+    for line_val in lines_data {
+        match line_val {
+            Data::List(toks) => {
+                let mut line = Vec::with_capacity(toks.len().min(*remaining_nodes));
+                for tok in toks.iter() {
+                    // Each child determines its own caller provenance.
+                    line.push(decode_raw_tree(
+                        tok.clone(),
+                        span_table,
+                        call_span,
+                        false,
+                        remaining_nodes,
+                        depth + 1,
+                    )?);
+                }
+                let lspan = raw_span_union(&line, call_span);
+                lines.push(Spanned::new(line, lspan));
+            }
+            single => {
+                let tok = decode_raw_tree(
+                    single.clone(),
+                    span_table,
+                    call_span,
+                    false,
+                    remaining_nodes,
+                    depth + 1,
+                )?;
+                let lspan = tok.span.clone();
+                lines.push(Spanned::new(vec![tok], lspan));
+            }
+        }
+    }
+    Ok(lines)
 }
 
 fn decode_raw_list(

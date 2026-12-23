@@ -1,79 +1,25 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use kikkoscript::format_source;
 
-/// Collects `.kk` source files from `target` (either a single file or a
-/// directory tree, skipping symlinks, `.git`, `.umibudo`, `target`, and `result` directories).
+use crate::fs_walk::{collect_target_files, WalkOptions, DEFAULT_SKIP_DIRS};
+
+/// Collects `.kk` and `.ii` source files from `target` (either a single file or
+/// a directory tree, skipping symlinks, `.git`, `.umibudo`, `target`, and `result` directories).
 fn collect_kk_files(target: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    collect_kk_files_depth(target, out, 0)
-}
-
-fn collect_kk_files_depth(
-    target: &Path,
-    out: &mut Vec<PathBuf>,
-    depth: usize,
-) -> Result<(), String> {
-    const MAX_FMT_DIR_DEPTH: usize = 64;
-    if depth > MAX_FMT_DIR_DEPTH {
-        return Err(format!(
-            "Directory recursion limit ({}) exceeded at '{}'",
-            MAX_FMT_DIR_DEPTH,
-            target.display()
-        ));
-    }
-    let meta = fs::symlink_metadata(target)
-        .map_err(|_| format!("Path '{}' does not exist", target.display()))?;
-    if meta.file_type().is_symlink() {
-        // Refuse symlinks during directory traversal (and external symlink overwrites).
-        if depth > 0 {
-            return Ok(());
-        }
-        return Err(format!(
-            "Refusing to format symlink '{}' directly",
-            target.display()
-        ));
-    }
-    if meta.is_file() {
-        out.push(target.to_path_buf());
-        return Ok(());
-    }
-    if !meta.is_dir() {
-        return Err(format!("Path '{}' is not a file or directory", target.display()));
-    }
-
-    let mut entries: Vec<PathBuf> = fs::read_dir(target)
-        .map_err(|e| format!("Could not read directory '{}': {}", target.display(), e))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
-    entries.sort();
-
-    for entry in entries {
-        let Ok(entry_meta) = fs::symlink_metadata(&entry) else {
-            continue;
-        };
-        if entry_meta.file_type().is_symlink() {
-            continue;
-        }
-        if entry_meta.is_dir() {
-            if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
-                if matches!(name, ".git" | ".umibudo" | "target" | "result") {
-                    continue;
-                }
-            }
-            collect_kk_files_depth(&entry, out, depth + 1)?;
-        } else if entry_meta.is_file()
-            && matches!(
-                entry.extension().and_then(|e| e.to_str()),
-                Some("kk" | "ii")
-            )
-        {
-            out.push(entry);
-        }
-    }
-    Ok(())
+    collect_target_files(
+        target,
+        "format",
+        &WalkOptions {
+            extensions: &["kk", "ii"],
+            suffixes: None,
+            skip_dirs: DEFAULT_SKIP_DIRS,
+            skip_hidden_dirs: false,
+            reject_symlinks: false,
+            ignore_stat_errors: true,
+        },
+        out,
+    )
 }
 
 /// Formats one `.kk`/`.ii` file or every `.kk` and `.ii` file under `path`.
@@ -144,6 +90,7 @@ pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {

@@ -34,7 +34,7 @@ enum LocalGuardKind {
 
 /// Heap-boxed lexical/effect/env state held across a recursive `if` or `match`
 /// branch evaluation so recursive frames in `hybrid/narrow.rs` keep minimal
-/// debug-stack footprints (`R22-A-C1`).
+/// debug-stack footprints.
 struct BranchScopeFrame {
     saved_env: Vec<(UniqueSymbol, Option<Scheme>)>,
     prev_inter_input: Option<Option<Ty>>,
@@ -328,7 +328,7 @@ impl Unifier {
     /// effect scope: binds `sym -> guard_ty`, checks `guard :: Bool`, and
     /// rebinds `sym -> body_ty` (updating `intersection_arm_ctx.active_input`
     /// when `update_inter_input` is set), returning the heap-boxed scope frame
-    /// so the recursive caller holds only an 8-byte pointer (`R22-A-C1`).
+    /// so the recursive caller holds only an 8-byte pointer.
     #[inline(never)]
     fn enter_guarded_scope(
         &mut self,
@@ -1701,213 +1701,112 @@ impl Unifier {
         if let Some(ex) = pattern_exact_lit(pat) {
             return self.ty_exact_lit_outcome_inner(ty, ex, depth + 1, ctx).0;
         }
+        let is_struct_variant_rec = matches!(
+            pat,
+            Pattern::Record {
+                name: Some(cname),
+                ..
+            } if self.is_struct_variant_ctor(cname)
+        );
         match pat {
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.pat_can_match_ty_conservative_inner(&inner.item, ty, depth + 1, ctx)
+                return self.pat_can_match_ty_conservative_inner(&inner.item, ty, depth + 1, ctx);
             }
-            Pattern::Or(alts) => alts
+            Pattern::Or(alts) => {
+                return alts
+                    .iter()
+                    .any(|a| self.pat_can_match_ty_conservative_inner(&a.item, ty, depth + 1, ctx));
+            }
+            Pattern::Wildcard | Pattern::Symbol(_) => {
+                return !matches!(self.prune_ty_ref(ty), Ty::Never);
+            }
+            Pattern::Record { fields, .. } if !is_struct_variant_rec => {
+                return self.ty_overlaps_untagged_record_pattern_inner(ty, fields, depth + 1, ctx);
+            }
+            Pattern::Tuple(_)
+            | Pattern::List { .. }
+            | Pattern::Label(_, _)
+            | Pattern::Record { .. } => {}
+            _ => {
+                return pattern_type_pred(pat)
+                    .is_none_or(|pred| self.ty_pred_outcome_inner(ty, pred, depth + 1, ctx).0);
+            }
+        }
+
+        match self.prune_ty_ref(ty) {
+            Ty::Union(ms) => ms
                 .iter()
-                .any(|a| self.pat_can_match_ty_conservative_inner(&a.item, ty, depth + 1, ctx)),
-            Pattern::Wildcard | Pattern::Symbol(_) => !matches!(self.prune_ty_ref(ty), Ty::Never),
-            Pattern::Tuple(elems) => match self.prune_ty_ref(ty) {
-                Ty::Tuple(ts) => {
+                .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
+            Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
+                Ty::Neg(_) => true,
+                pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
+            }),
+            Ty::Var(id) => {
+                self.record_constraint_of(*id).is_none()
+                    && match self.arena.ty_vars.get(id.0) {
+                        None
+                        | Some(crate::compiler::unify::TyVarState::Unbound {
+                            kind: VarKind::Any | VarKind::DeepMergeClosed,
+                            ..
+                        }) => true,
+                        Some(crate::compiler::unify::TyVarState::Unbound {
+                            kind: VarKind::Seq,
+                            ..
+                        }) => matches!(pat, Pattern::List { .. }),
+                        _ => false,
+                    }
+            }
+            Ty::Skolem(_, _) | Ty::Neg(_) => true,
+            Ty::Function { .. } => matches!(pat, Pattern::Label(_, _) | Pattern::Record { .. }),
+            Ty::Tuple(ts) => match pat {
+                Pattern::Tuple(elems) => {
                     ts.len() == elems.len()
                         && elems.iter().zip(ts.iter()).all(|(e, t)| {
                             self.pat_can_match_ty_conservative_inner(&e.item, t, depth + 1, ctx)
                         })
                 }
-                Ty::Named(name, _) => match self.lookup_canonical_type_def(name) {
-                    Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => false,
-                    Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
-                        let base_name = crate::common::nominal_display_name(name);
-                        !matches!(
-                            base_name,
-                            "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
-                        )
-                    }
-                },
-                Ty::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
-                    Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
-                }),
-                Ty::Var(id) => {
-                    self.record_constraint_of(*id).is_none()
-                        && matches!(
-                            self.arena.ty_vars.get(id.0),
-                            None | Some(crate::compiler::unify::TyVarState::Unbound {
-                                kind: VarKind::Any | VarKind::DeepMergeClosed,
-                                ..
-                            })
-                        )
-                }
-                Ty::Skolem(_, _) | Ty::Neg(_) => true,
                 _ => false,
             },
-            Pattern::List { head, rest } => match self.prune_ty_ref(ty) {
-                Ty::List(elem_ty) => {
+            Ty::List(elem_ty) => match pat {
+                Pattern::List { head, rest } => {
                     head.iter().all(|e| {
                         self.pat_can_match_ty_conservative_inner(&e.item, elem_ty, depth + 1, ctx)
                     }) && rest.as_deref().is_none_or(|r| {
                         self.pat_can_match_ty_conservative_inner(&r.item, ty, depth + 1, ctx)
                     })
                 }
-                Ty::Named(name, args) => match self.lookup_canonical_type_def(name) {
-                    Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            target,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            base: target,
-                            ..
-                        },
-                    ) => {
-                        if ctx.visited.contains(qualified_name) {
-                            return true;
-                        }
-                        let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                            return true;
-                        };
-                        ctx.visited.insert(qualified_name.clone());
-                        let res = self.portable_pat_can_match(pat, target, &rep_args, depth + 1, ctx);
-                        ctx.visited.remove(qualified_name);
-                        res
-                    }
-                    Some(TypeDef::Record(_) | TypeDef::Adt(_)) => false,
-                    None => self.ty_pred_outcome_inner(ty, TypePred::List, depth + 1, ctx).0,
-                },
-                Ty::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
-                    Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
-                }),
-                Ty::Var(id) => {
-                    self.record_constraint_of(*id).is_none()
-                        && matches!(
-                            self.arena.ty_vars.get(id.0),
-                            None | Some(crate::compiler::unify::TyVarState::Unbound {
-                                kind: VarKind::Any | VarKind::Seq | VarKind::DeepMergeClosed,
-                                ..
-                            })
-                        )
-                }
-                Ty::Skolem(_, _) | Ty::Neg(_) => true,
                 _ => false,
             },
-            Pattern::Label(tag, inner_pat) => match self.prune_ty_ref(ty) {
-                Ty::Named(adt_name, args) => match self.lookup_canonical_type_def(adt_name) {
-                    Some(TypeDef::Adt(adt)) => match adt.constructors.get(tag) {
-                        Some(Some(payload_te)) => {
-                            let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                                return true;
-                            };
-                            self.portable_pat_can_match(
-                                &inner_pat.item,
-                                payload_te,
-                                &rep_args,
-                                depth + 1,
-                                ctx,
-                            )
-                        }
-                        Some(None) => true,
-                        None => false,
-                    },
-                    Some(TypeDef::Record(_)) => false,
-                    Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            target,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            base: target,
-                            ..
-                        },
-                    ) => {
-                        if ctx.visited.contains(qualified_name) {
-                            return true;
-                        }
-                        let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                            return true;
-                        };
-                        ctx.visited.insert(qualified_name.clone());
-                        let res = self.portable_pat_can_match(pat, target, &rep_args, depth + 1, ctx);
-                        ctx.visited.remove(qualified_name);
-                        res
-                    }
-                    None => {
-                        let base_name = crate::common::nominal_display_name(adt_name);
-                        matches!(
-                            (base_name, tag.as_str()),
-                            ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
-                        )
-                    }
-                },
-                Ty::Variant(row) => {
+            Ty::Variant(row) => match pat {
+                Pattern::Label(tag, inner_pat) => {
                     let (fields, tail) = self.flatten_field_row(row);
                     if let Some(pty) = fields.get(tag) {
-                        self.pat_can_match_ty_conservative_inner(&inner_pat.item, pty, depth + 1, ctx)
+                        self.pat_can_match_ty_conservative_inner(
+                            &inner_pat.item,
+                            pty,
+                            depth + 1,
+                            ctx,
+                        )
                     } else {
                         tail.is_some()
                     }
                 }
-                Ty::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
-                    Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
-                }),
-                Ty::Var(id) => {
-                    self.record_constraint_of(*id).is_none()
-                        && matches!(
-                            self.arena.ty_vars.get(id.0),
-                            None | Some(crate::compiler::unify::TyVarState::Unbound {
-                                kind: VarKind::Any | VarKind::DeepMergeClosed,
-                                ..
-                            })
-                        )
-                }
-                Ty::Skolem(_, _) | Ty::Neg(_) | Ty::Function { .. } => true,
                 _ => false,
             },
-            Pattern::Record {
-                name: Some(cname),
-                fields: pat_fields,
-                ..
-            } if self.is_struct_variant_ctor(cname) => match self.prune_ty_ref(ty) {
-                Ty::Named(adt_name, args) => match self.lookup_canonical_type_def(adt_name) {
-                    Some(TypeDef::Adt(adt)) => match adt.constructors.get(cname) {
-                        Some(Some(crate::compiler::interface::PortableTypeExpr::Record {
-                            fields: ctor_fields,
-                            ..
-                        })) => {
-                            let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                                return true;
-                            };
-                            pat_fields.iter().all(|(k, sub_p)| {
-                                ctor_fields.iter().find(|(ck, _)| ck == k).is_some_and(|(_, fte)| {
-                                    self.portable_pat_can_match(
-                                        &sub_p.item,
-                                        fte,
-                                        &rep_args,
-                                        depth + 1,
-                                        ctx,
-                                    )
-                                })
-                            })
+            Ty::Named(name, args) => {
+                if matches!(pat, Pattern::Tuple(_)) {
+                    return match self.lookup_canonical_type_def(name) {
+                        Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => false,
+                        Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
+                            let base_name = crate::common::nominal_display_name(name);
+                            !matches!(
+                                base_name,
+                                "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                            )
                         }
-                        Some(_) => true,
-                        None => false,
-                    },
+                    };
+                }
+                match self.lookup_canonical_type_def(name) {
                     Some(
                         TypeDef::Alias {
                             qualified_name,
@@ -1931,33 +1830,73 @@ impl Unifier {
                         ctx.visited.remove(qualified_name);
                         res
                     }
-                    Some(TypeDef::Record(_)) | None => false,
-                },
-                Ty::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
-                    Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
-                }),
-                Ty::Var(id) => {
-                    self.record_constraint_of(*id).is_none()
-                        && matches!(
-                            self.arena.ty_vars.get(id.0),
-                            None | Some(crate::compiler::unify::TyVarState::Unbound {
-                                kind: VarKind::Any | VarKind::DeepMergeClosed,
+                    Some(TypeDef::Record(_)) => false,
+                    Some(TypeDef::Adt(adt)) => match pat {
+                        Pattern::Label(tag, inner_pat) => match adt.constructors.get(tag) {
+                            Some(Some(payload_te)) => {
+                                let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
+                                    return true;
+                                };
+                                self.portable_pat_can_match(
+                                    &inner_pat.item,
+                                    payload_te,
+                                    &rep_args,
+                                    depth + 1,
+                                    ctx,
+                                )
+                            }
+                            Some(None) => true,
+                            None => false,
+                        },
+                        Pattern::Record {
+                            name: Some(cname),
+                            fields: pat_fields,
+                            ..
+                        } => match adt.constructors.get(cname) {
+                            Some(Some(crate::compiler::interface::PortableTypeExpr::Record {
+                                fields: ctor_fields,
                                 ..
-                            })
-                        )
+                            })) => {
+                                let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
+                                    return true;
+                                };
+                                pat_fields.iter().all(|(k, sub_p)| {
+                                    ctor_fields
+                                        .iter()
+                                        .find(|(ck, _)| ck == k)
+                                        .is_some_and(|(_, fte)| {
+                                            self.portable_pat_can_match(
+                                                &sub_p.item,
+                                                fte,
+                                                &rep_args,
+                                                depth + 1,
+                                                ctx,
+                                            )
+                                        })
+                                })
+                            }
+                            Some(_) => true,
+                            None => false,
+                        },
+                        _ => false,
+                    },
+                    None => match pat {
+                        Pattern::List { .. } => {
+                            self.ty_pred_outcome_inner(ty, TypePred::List, depth + 1, ctx)
+                                .0
+                        }
+                        Pattern::Label(tag, _) => {
+                            let base_name = crate::common::nominal_display_name(name);
+                            matches!(
+                                (base_name, tag.as_str()),
+                                ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
+                            )
+                        }
+                        _ => false,
+                    },
                 }
-                Ty::Skolem(_, _) | Ty::Neg(_) | Ty::Function { .. } => true,
-                _ => false,
-            },
-            Pattern::Record { fields, .. } => {
-                self.ty_overlaps_untagged_record_pattern_inner(ty, fields, depth + 1, ctx)
             }
-            _ => pattern_type_pred(pat)
-                .is_none_or(|pred| self.ty_pred_outcome_inner(ty, pred, depth + 1, ctx).0),
+            _ => false,
         }
     }
 
@@ -1978,209 +1917,134 @@ impl Unifier {
                 .portable_ty_exact_lit_outcome(te, args, ex, depth + 1, ctx)
                 .0;
         }
+        let is_struct_variant_rec = matches!(
+            pat,
+            Pattern::Record {
+                name: Some(cname),
+                ..
+            } if self.is_struct_variant_ctor(cname)
+        );
         match pat {
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.portable_pat_can_match(&inner.item, te, args, depth + 1, ctx)
+                return self.portable_pat_can_match(&inner.item, te, args, depth + 1, ctx);
             }
-            Pattern::Or(alts) => alts
+            Pattern::Or(alts) => {
+                return alts
+                    .iter()
+                    .any(|a| self.portable_pat_can_match(&a.item, te, args, depth + 1, ctx));
+            }
+            Pattern::Wildcard | Pattern::Symbol(_) => {
+                return !matches!(te, PortableTypeExpr::Never);
+            }
+            Pattern::Record { fields, .. } if !is_struct_variant_rec => {
+                return self.portable_ty_overlaps_record_pattern_inner(
+                    te,
+                    args,
+                    fields,
+                    depth + 1,
+                    ctx,
+                );
+            }
+            Pattern::Tuple(_)
+            | Pattern::List { .. }
+            | Pattern::Label(_, _)
+            | Pattern::Record { .. } => {}
+            _ => {
+                return pattern_type_pred(pat).is_none_or(|pred| {
+                    self.portable_ty_pred_outcome_rep(te, args, pred, depth + 1, ctx)
+                        .0
+                });
+            }
+        }
+
+        match te {
+            PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
+                Some(PortableRepArg::Ty(t)) => {
+                    self.pat_can_match_ty_conservative_inner(pat, t, depth + 1, ctx)
+                }
+                Some(PortableRepArg::Portable(pe)) => {
+                    self.portable_pat_can_match(pat, pe, &[], depth + 1, ctx)
+                }
+                None => true,
+            },
+            PortableTypeExpr::Union(ms) => ms
                 .iter()
-                .any(|a| self.portable_pat_can_match(&a.item, te, args, depth + 1, ctx)),
-            Pattern::Wildcard | Pattern::Symbol(_) => !matches!(te, PortableTypeExpr::Never),
-            Pattern::Tuple(elems) => match te {
-                PortableTypeExpr::Tuple(ts) => {
-                    ts.len() == elems.len()
-                        && elems.iter().zip(ts.iter()).all(|(e, t)| {
-                            self.portable_pat_can_match(&e.item, t, args, depth + 1, ctx)
-                        })
-                }
-                PortableTypeExpr::Named(name, nargs) => {
-                    if matches!(
-                        name.as_str(),
-                        "Unit"
-                            | "Int"
-                            | "Float"
-                            | "Rat"
-                            | "Bool"
-                            | "String"
-                            | "Keyword"
-                            | "Bytes"
-                            | "F64Array"
-                            | "Regex"
-                            | "Set"
-                            | "Map"
-                            | "Never"
-                            | "UserData"
-                            | "Option"
-                            | "Result"
-                            | "Json"
-                            | "II"
-                            | "Tcp-Read"
-                    ) {
-                        return false;
+                .any(|m| self.portable_pat_can_match(pat, m, args, depth + 1, ctx)),
+            PortableTypeExpr::Intersection(ms) => ms.iter().all(|m| {
+                matches!(m, PortableTypeExpr::Neg(_))
+                    || self.portable_pat_can_match(pat, m, args, depth + 1, ctx)
+            }),
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.portable_pat_can_match(pat, ty, args, depth + 1, ctx)
+            }
+            PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => true,
+            PortableTypeExpr::Function { .. } => {
+                matches!(pat, Pattern::Label(_, _) | Pattern::Record { .. })
+            }
+            PortableTypeExpr::Named(name, nargs) => {
+                if let Pattern::List { head, rest } = pat {
+                    if name == "List" && nargs.len() == 1 {
+                        return head.iter().all(|e| {
+                            self.portable_pat_can_match(&e.item, &nargs[0], args, depth + 1, ctx)
+                        }) && rest.as_deref().is_none_or(|r| {
+                            self.portable_pat_can_match(&r.item, te, args, depth + 1, ctx)
+                        });
                     }
-                    match self.lookup_canonical_type_def(name) {
-                        Some(
-                            TypeDef::Alias {
-                                qualified_name,
-                                target,
-                                ..
-                            }
-                            | TypeDef::Contract {
-                                qualified_name,
-                                base: target,
-                                ..
-                            },
-                        ) => {
-                            if ctx.visited.contains(qualified_name) {
-                                return true;
-                            }
-                            let resolved =
-                                self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                            ctx.visited.insert(qualified_name.clone());
-                            let res =
-                                self.portable_pat_can_match(pat, target, &resolved, depth + 1, ctx);
-                            ctx.visited.remove(qualified_name);
-                            res
+                }
+                if matches!(
+                    name.as_str(),
+                    "Unit"
+                        | "Int"
+                        | "Float"
+                        | "Rat"
+                        | "Bool"
+                        | "String"
+                        | "Keyword"
+                        | "Bytes"
+                        | "F64Array"
+                        | "Regex"
+                        | "Set"
+                        | "Map"
+                        | "Never"
+                        | "UserData"
+                ) {
+                    return false;
+                }
+                if matches!(pat, Pattern::Tuple(_) | Pattern::List { .. })
+                    && matches!(
+                        name.as_str(),
+                        "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                    )
+                {
+                    return false;
+                }
+                match self.lookup_canonical_type_def(name) {
+                    Some(
+                        TypeDef::Alias {
+                            qualified_name,
+                            target,
+                            ..
                         }
-                        Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => false,
-                        None => true,
-                    }
-                }
-                PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
-                    Some(PortableRepArg::Ty(t)) => {
-                        self.pat_can_match_ty_conservative_inner(pat, t, depth + 1, ctx)
-                    }
-                    Some(PortableRepArg::Portable(pe)) => {
-                        self.portable_pat_can_match(pat, pe, &[], depth + 1, ctx)
-                    }
-                    None => true,
-                },
-                PortableTypeExpr::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.portable_pat_can_match(pat, m, args, depth + 1, ctx)),
-                PortableTypeExpr::Intersection(ms) => ms.iter().all(|m| {
-                    matches!(m, PortableTypeExpr::Neg(_))
-                        || self.portable_pat_can_match(pat, m, args, depth + 1, ctx)
-                }),
-                PortableTypeExpr::Constrained { ty, .. } => {
-                    self.portable_pat_can_match(pat, ty, args, depth + 1, ctx)
-                }
-                PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => true,
-                _ => false,
-            },
-            Pattern::List { head, rest } => match te {
-                PortableTypeExpr::List(elem_te) => {
-                    head.iter().all(|e| {
-                        self.portable_pat_can_match(&e.item, elem_te, args, depth + 1, ctx)
-                    }) && rest.as_deref().is_none_or(|r| {
-                        self.portable_pat_can_match(&r.item, te, args, depth + 1, ctx)
-                    })
-                }
-                PortableTypeExpr::Named(name, nargs) if name == "List" && nargs.len() == 1 => {
-                    head.iter().all(|e| {
-                        self.portable_pat_can_match(&e.item, &nargs[0], args, depth + 1, ctx)
-                    }) && rest.as_deref().is_none_or(|r| {
-                        self.portable_pat_can_match(&r.item, te, args, depth + 1, ctx)
-                    })
-                }
-                PortableTypeExpr::Named(name, nargs) => {
-                    if matches!(
-                        name.as_str(),
-                        "Unit"
-                            | "Int"
-                            | "Float"
-                            | "Rat"
-                            | "Bool"
-                            | "String"
-                            | "Keyword"
-                            | "Bytes"
-                            | "F64Array"
-                            | "Regex"
-                            | "Set"
-                            | "Map"
-                            | "Never"
-                            | "UserData"
-                            | "Option"
-                            | "Result"
-                            | "Json"
-                            | "II"
-                            | "Tcp-Read"
-                    ) {
-                        return false;
-                    }
-                    match self.lookup_canonical_type_def(name) {
-                        Some(
-                            TypeDef::Alias {
-                                qualified_name,
-                                target,
-                                ..
-                            }
-                            | TypeDef::Contract {
-                                qualified_name,
-                                base: target,
-                                ..
-                            },
-                        ) => {
-                            if ctx.visited.contains(qualified_name) {
-                                return true;
-                            }
-                            let resolved =
-                                self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                            ctx.visited.insert(qualified_name.clone());
-                            let res =
-                                self.portable_pat_can_match(pat, target, &resolved, depth + 1, ctx);
-                            ctx.visited.remove(qualified_name);
-                            res
+                        | TypeDef::Contract {
+                            qualified_name,
+                            base: target,
+                            ..
+                        },
+                    ) => {
+                        if ctx.visited.contains(qualified_name) {
+                            return true;
                         }
-                        Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => false,
-                        None => true,
+                        let resolved =
+                            self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
+                        ctx.visited.insert(qualified_name.clone());
+                        let res =
+                            self.portable_pat_can_match(pat, target, &resolved, depth + 1, ctx);
+                        ctx.visited.remove(qualified_name);
+                        res
                     }
-                }
-                PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
-                    Some(PortableRepArg::Ty(t)) => {
-                        self.pat_can_match_ty_conservative_inner(pat, t, depth + 1, ctx)
-                    }
-                    Some(PortableRepArg::Portable(pe)) => {
-                        self.portable_pat_can_match(pat, pe, &[], depth + 1, ctx)
-                    }
-                    None => true,
-                },
-                PortableTypeExpr::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.portable_pat_can_match(pat, m, args, depth + 1, ctx)),
-                PortableTypeExpr::Intersection(ms) => ms.iter().all(|m| {
-                    matches!(m, PortableTypeExpr::Neg(_))
-                        || self.portable_pat_can_match(pat, m, args, depth + 1, ctx)
-                }),
-                PortableTypeExpr::Constrained { ty, .. } => {
-                    self.portable_pat_can_match(pat, ty, args, depth + 1, ctx)
-                }
-                PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => true,
-                _ => false,
-            },
-            Pattern::Label(tag, inner_pat) => match te {
-                PortableTypeExpr::Named(name, nargs) => {
-                    if matches!(
-                        name.as_str(),
-                        "Unit"
-                            | "Int"
-                            | "Float"
-                            | "Rat"
-                            | "Bool"
-                            | "String"
-                            | "Keyword"
-                            | "Bytes"
-                            | "F64Array"
-                            | "Regex"
-                            | "Set"
-                            | "Map"
-                            | "Never"
-                            | "UserData"
-                    ) {
-                        return false;
-                    }
-                    match self.lookup_canonical_type_def(name) {
-                        Some(TypeDef::Adt(adt)) => match adt.constructors.get(tag) {
+                    Some(TypeDef::Record(_)) => false,
+                    Some(TypeDef::Adt(adt)) => match pat {
+                        Pattern::Label(tag, inner_pat) => match adt.constructors.get(tag) {
                             Some(Some(payload_te)) => {
                                 let resolved =
                                     self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
@@ -2195,90 +2059,11 @@ impl Unifier {
                             Some(None) => true,
                             None => false,
                         },
-                        Some(
-                            TypeDef::Alias {
-                                qualified_name,
-                                target,
-                                ..
-                            }
-                            | TypeDef::Contract {
-                                qualified_name,
-                                base: target,
-                                ..
-                            },
-                        ) => {
-                            if ctx.visited.contains(qualified_name) {
-                                return true;
-                            }
-                            let resolved =
-                                self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                            ctx.visited.insert(qualified_name.clone());
-                            let res =
-                                self.portable_pat_can_match(pat, target, &resolved, depth + 1, ctx);
-                            ctx.visited.remove(qualified_name);
-                            res
-                        }
-                        Some(TypeDef::Record(_)) => false,
-                        None => {
-                            let base_name = crate::common::nominal_display_name(name);
-                            matches!(
-                                (base_name, tag.as_str()),
-                                ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
-                            )
-                        }
-                    }
-                }
-                PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
-                    Some(PortableRepArg::Ty(t)) => {
-                        self.pat_can_match_ty_conservative_inner(pat, t, depth + 1, ctx)
-                    }
-                    Some(PortableRepArg::Portable(pe)) => {
-                        self.portable_pat_can_match(pat, pe, &[], depth + 1, ctx)
-                    }
-                    None => true,
-                },
-                PortableTypeExpr::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.portable_pat_can_match(pat, m, args, depth + 1, ctx)),
-                PortableTypeExpr::Intersection(ms) => ms.iter().all(|m| {
-                    matches!(m, PortableTypeExpr::Neg(_))
-                        || self.portable_pat_can_match(pat, m, args, depth + 1, ctx)
-                }),
-                PortableTypeExpr::Constrained { ty, .. } => {
-                    self.portable_pat_can_match(pat, ty, args, depth + 1, ctx)
-                }
-                PortableTypeExpr::Wildcard
-                | PortableTypeExpr::Neg(_)
-                | PortableTypeExpr::Function { .. } => true,
-                _ => false,
-            },
-            Pattern::Record {
-                name: Some(cname),
-                fields: pat_fields,
-                ..
-            } if self.is_struct_variant_ctor(cname) => match te {
-                PortableTypeExpr::Named(name, nargs) => {
-                    if matches!(
-                        name.as_str(),
-                        "Unit"
-                            | "Int"
-                            | "Float"
-                            | "Rat"
-                            | "Bool"
-                            | "String"
-                            | "Keyword"
-                            | "Bytes"
-                            | "F64Array"
-                            | "Regex"
-                            | "Set"
-                            | "Map"
-                            | "Never"
-                            | "UserData"
-                    ) {
-                        return false;
-                    }
-                    match self.lookup_canonical_type_def(name) {
-                        Some(TypeDef::Adt(adt)) => match adt.constructors.get(cname) {
+                        Pattern::Record {
+                            name: Some(cname),
+                            fields: pat_fields,
+                            ..
+                        } => match adt.constructors.get(cname) {
                             Some(Some(PortableTypeExpr::Record {
                                 fields: ctor_fields,
                                 ..
@@ -2303,63 +2088,41 @@ impl Unifier {
                             Some(_) => true,
                             None => false,
                         },
-                        Some(
-                            TypeDef::Alias {
-                                qualified_name,
-                                target,
-                                ..
-                            }
-                            | TypeDef::Contract {
-                                qualified_name,
-                                base: target,
-                                ..
-                            },
-                        ) => {
-                            if ctx.visited.contains(qualified_name) {
-                                return true;
-                            }
-                            let resolved =
-                                self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                            ctx.visited.insert(qualified_name.clone());
-                            let res =
-                                self.portable_pat_can_match(pat, target, &resolved, depth + 1, ctx);
-                            ctx.visited.remove(qualified_name);
-                            res
+                        _ => false,
+                    },
+                    None => match pat {
+                        Pattern::Tuple(_) | Pattern::List { .. } => true,
+                        Pattern::Label(tag, _) => {
+                            let base_name = crate::common::nominal_display_name(name);
+                            matches!(
+                                (base_name, tag.as_str()),
+                                ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
+                            )
                         }
-                        Some(TypeDef::Record(_)) | None => false,
-                    }
+                        _ => false,
+                    },
                 }
-                PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
-                    Some(PortableRepArg::Ty(t)) => {
-                        self.pat_can_match_ty_conservative_inner(pat, t, depth + 1, ctx)
-                    }
-                    Some(PortableRepArg::Portable(pe)) => {
-                        self.portable_pat_can_match(pat, pe, &[], depth + 1, ctx)
-                    }
-                    None => true,
-                },
-                PortableTypeExpr::Union(ms) => ms
-                    .iter()
-                    .any(|m| self.portable_pat_can_match(pat, m, args, depth + 1, ctx)),
-                PortableTypeExpr::Intersection(ms) => ms.iter().all(|m| {
-                    matches!(m, PortableTypeExpr::Neg(_))
-                        || self.portable_pat_can_match(pat, m, args, depth + 1, ctx)
-                }),
-                PortableTypeExpr::Constrained { ty, .. } => {
-                    self.portable_pat_can_match(pat, ty, args, depth + 1, ctx)
+            }
+            PortableTypeExpr::Tuple(ts) => match pat {
+                Pattern::Tuple(elems) => {
+                    ts.len() == elems.len()
+                        && elems.iter().zip(ts.iter()).all(|(e, t)| {
+                            self.portable_pat_can_match(&e.item, t, args, depth + 1, ctx)
+                        })
                 }
-                PortableTypeExpr::Wildcard
-                | PortableTypeExpr::Neg(_)
-                | PortableTypeExpr::Function { .. } => true,
                 _ => false,
             },
-            Pattern::Record { fields, .. } => {
-                self.portable_ty_overlaps_record_pattern_inner(te, args, fields, depth + 1, ctx)
-            }
-            _ => pattern_type_pred(pat).is_none_or(|pred| {
-                self.portable_ty_pred_outcome_rep(te, args, pred, depth + 1, ctx)
-                    .0
-            }),
+            PortableTypeExpr::List(elem_te) => match pat {
+                Pattern::List { head, rest } => {
+                    head.iter().all(|e| {
+                        self.portable_pat_can_match(&e.item, elem_te, args, depth + 1, ctx)
+                    }) && rest.as_deref().is_none_or(|r| {
+                        self.portable_pat_can_match(&r.item, te, args, depth + 1, ctx)
+                    })
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -5174,7 +4937,7 @@ impl Unifier {
 
     /// Prepares and enters one arm of `infer_set_match_hybrid`, returning
     /// `Ok(None)` when the arm is skipped as unreachable inside an active
-    /// intersection arm (`R22-A-C1`).
+    /// intersection arm.
     #[inline(never)]
     fn enter_set_match_arm(
         &mut self,

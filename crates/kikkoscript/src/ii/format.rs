@@ -7,11 +7,14 @@
 //! prefixes, and literal spellings (`'raw'`, `"""..."""`, `'''...'''`, exact
 //! decimals). Enforces strict byte and step budgets across every phase.
 
-use crate::compat::*;
+use crate::{
+    compat::*,
+    compiler::lex::{compute_multiquote_dedent, find_multi_quote_close},
+};
 
 use super::{
-    parse::{compute_multiquote_dedent, find_multi_quote_close, parse_ii_value},
-    DEFAULT_MAX_II_BYTES, IIError, MAX_II_DEPTH, MAX_SAFE_II_DEPTH,
+    parse::parse_ii_value,
+    scan_ident_tail, DEFAULT_MAX_II_BYTES, IIBudget, IIError, MAX_II_DEPTH, MAX_SAFE_II_DEPTH,
 };
 
 const INDENT_WIDTH: usize = 4;
@@ -71,70 +74,7 @@ struct OpenContainer {
     inner_indent: usize,
 }
 
-struct FormatBudget {
-    max_bytes: usize,
-    max_steps: usize,
-    used_bytes: usize,
-    steps: usize,
-}
-
-impl FormatBudget {
-    fn new(max_bytes: usize, max_steps: usize, initial_steps: usize) -> Self {
-        Self {
-            max_bytes,
-            max_steps,
-            used_bytes: 0,
-            steps: initial_steps,
-        }
-    }
-
-    #[inline]
-    fn charge_steps(&mut self, delta: usize) -> Result<(), IIError> {
-        self.steps = self.steps.saturating_add(delta);
-        if self.steps > self.max_steps {
-            return Err(IIError::StepBudget);
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn charge_bytes(&mut self, delta: usize) -> Result<(), IIError> {
-        self.used_bytes = self.used_bytes.saturating_add(delta);
-        if self.used_bytes > self.max_bytes {
-            return Err(IIError::MemoryLimit(self.max_bytes));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn release_bytes(&mut self, delta: usize) {
-        self.used_bytes = self.used_bytes.saturating_sub(delta);
-    }
-}
-
-fn scan_ident_tail(s: &str, mut pos: usize) -> usize {
-    let bytes = s.as_bytes();
-    while pos < bytes.len() {
-        let ch = s[pos..].chars().next().unwrap();
-        if ch.is_alphanumeric() || ch == '_' {
-            pos += ch.len_utf8();
-        } else if ch == '-' {
-            let next_pos = pos + 1;
-            if let Some(next_ch) = s[next_pos..].chars().next() {
-                if next_ch.is_alphanumeric() {
-                    pos = next_pos + next_ch.len_utf8();
-                    continue;
-                }
-            }
-            break;
-        } else {
-            break;
-        }
-    }
-    pos
-}
-
-fn tokenize_ii<'a>(src: &'a str, budget: &mut FormatBudget) -> Result<Vec<RawTok<'a>>, IIError> {
+fn tokenize_ii<'a>(src: &'a str, budget: &mut IIBudget) -> Result<Vec<RawTok<'a>>, IIError> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -245,8 +185,15 @@ fn tokenize_ii<'a>(src: &'a str, budget: &mut FormatBudget) -> Result<Vec<RawTok
                 let quote = b;
                 let qcount = bytes[pos..].iter().take_while(|&&c| c == quote).count();
                 if qcount >= 3 {
-                    let (_, close_end) =
-                        find_multi_quote_close(src, pos + qcount, quote, qcount, quote == b'"')
+                    let (_, close_end) = find_multi_quote_close(
+                        src,
+                        pos + qcount,
+                        len,
+                        quote,
+                        qcount,
+                        quote == b'"',
+                        false,
+                    )
                             .ok_or_else(|| {
                                 IIError::syntax("Unterminated multi-quote string literal".into())
                             })?;
@@ -368,7 +315,7 @@ fn tokenize_ii<'a>(src: &'a str, budget: &mut FormatBudget) -> Result<Vec<RawTok
 fn parse_gap<'a>(
     raw: &'a str,
     allow_inline: bool,
-    budget: &mut FormatBudget,
+    budget: &mut IIBudget,
 ) -> Result<(ParsedGap<'a>, usize), IIError> {
     let mut parsed = ParsedGap::default();
     if raw.is_empty() {
@@ -443,7 +390,7 @@ fn push_multiquote_reindented(
     raw: &str,
     qcount: usize,
     line_indent: usize,
-    budget: &mut FormatBudget,
+    budget: &mut IIBudget,
 ) -> Result<(), IIError> {
     budget.charge_steps(raw.len().max(1))?;
     if !raw.contains('\n') || has_bare_cr(raw) {
@@ -531,7 +478,7 @@ fn needs_space_between(prev: TokKind, next: TokKind) -> bool {
 }
 
 #[inline]
-fn push_str_budgeted(out: &mut String, s: &str, budget: &mut FormatBudget) -> Result<(), IIError> {
+fn push_str_budgeted(out: &mut String, s: &str, budget: &mut IIBudget) -> Result<(), IIError> {
     budget.charge_bytes(s.len())?;
     budget.charge_steps(s.len().max(1))?;
     out.push_str(s);
@@ -542,7 +489,7 @@ fn push_str_budgeted(out: &mut String, s: &str, budget: &mut FormatBudget) -> Re
 fn push_spaces_budgeted(
     out: &mut String,
     cols: usize,
-    budget: &mut FormatBudget,
+    budget: &mut IIBudget,
 ) -> Result<(), IIError> {
     if cols == 0 {
         return Ok(());
@@ -577,7 +524,7 @@ pub(crate) fn format_ii_bounded(
     // Strict validation pass on the exact unmodified input: never rewrite `\r`
     // inside string literals or format malformed `.ii`.
     let (_, parse_steps, _) = parse_ii_value(input, None, capped_depth, max_bytes, max_steps)?;
-    let mut budget = FormatBudget::new(max_bytes, max_steps, parse_steps);
+    let mut budget = IIBudget::new(max_bytes, max_steps, parse_steps);
 
     let tokens = tokenize_ii(input, &mut budget)?;
     if tokens.is_empty() {

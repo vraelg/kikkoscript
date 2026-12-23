@@ -102,10 +102,10 @@ and checks `S <: T`):
     cleanly.
 
 ```kk
-; Live-verified check of key bidirectional & Castagna rules
+;; Live-verified check of key bidirectional & Castagna rules
 type Val = Bool | Int | String | Keyword
 
-; Bidirectional checking across handle, list `++`, bare `{ :k v }` / `#:ns{...}` maps, and `record-to-map`
+;; Bidirectional checking across handle, list `++`, bare `{ :k v }` / `#:ns{...}` maps, and `record-to-map`
 effect Flag
 chosen :: Val = handle do
     if Flag () do 42 else "from-body" end
@@ -119,7 +119,7 @@ ns-cfg :: Map[Keyword, Val] = #:srv{ :port 443, :tls true, :_/env :prod }
 record Raw-Cfg = { port :: Int, host :: String, tls :: Bool }
 str-cfg :: Map[String, Val] = record-to-map (Raw-Cfg { port = 443, host = "kikko", tls = true })
 
-; Occurrence narrowing with `and` / `not`, `is-keyword`, and multi-member structural match
+;; Occurrence narrowing with `and` / `not`, `is-keyword`, and multi-member structural match
 describe-val = (v :: Val) -> match v do
     | true  -> "true"
     | false -> "false"
@@ -141,7 +141,7 @@ assert-eq (map-option describe-val (:srv/port ns-cfg), map-option describe-val (
 assert-eq (pair-sum (10, 32)) 42
 assert-eq (pair-sum (10, "hi")) 12
 
-; `opaque record` module sealing and Nickel-style `where` boundary contracts
+;; `opaque record` module sealing and Nickel-style `where` boundary contracts
 net = mod do
     @pub { Port, make, raw }
     opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535

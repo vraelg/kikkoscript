@@ -1,5 +1,5 @@
 //! Executes all live KikkoScript doctests in repository documentation and
-//! enforces the repository-wide no-exclamation-mark invariant across docs and
+//! enforces repository-wide style invariants across docs, `.kk` files, and
 //! code comments.
 
 use std::{fs, path::Path};
@@ -283,6 +283,361 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
     assert!(
         violations.is_empty(),
         "No-exclamation-mark invariant violated in {} location(s):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KkMultilineState {
+    /// Multi-quote string (`"""..."""`, `'''...'''`, or arbitrary `N >= 3` quotes).
+    MultiQuote { quote: u8, count: usize },
+    /// Single- or double-quoted string spanning lines.
+    SingleQuote { quote: u8 },
+    /// Raku-style `q:to/DELIM/` heredoc closed by a trimmed line equal to `delim`.
+    Heredoc { delim: String },
+}
+
+/// Scans a KikkoScript source snippet for standalone line-start single-`;`
+/// comments (`trimmed.starts_with(';') && !trimmed.starts_with(";;")`),
+/// returning `true` when multi-line literal state finishes balanced.
+///
+/// Tracks multi-quote strings (`"""..."""`, `'''...'''`, arbitrary `N >= 3`),
+/// regular single/double-quoted strings, Raku `<[...]>` character classes, and
+/// `q:to/DELIM/` heredocs so `;` lines inside string literals or heredocs are
+/// never flagged as false positives.
+fn check_kk_four_tier_comments(
+    label: &str,
+    src: &str,
+    base_line: usize,
+    violations: &mut Vec<String>,
+) -> bool {
+    let mut state: Option<KkMultilineState> = None;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if let Some(KkMultilineState::Heredoc { delim }) = &state {
+            if line.trim() == delim {
+                state = None;
+            }
+            continue;
+        }
+
+        if state.is_none() {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with(';') && !trimmed.starts_with(";;") {
+                violations.push(format!("{}:{}: {}", label, base_line + idx, trimmed));
+                continue;
+            }
+            if trimmed.starts_with(";;") {
+                continue;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut pending_heredoc: Option<String> = None;
+
+        while i < bytes.len() {
+            match &state {
+                Some(KkMultilineState::MultiQuote { quote, count }) => {
+                    let (q, needed) = (*quote, *count);
+                    if q == b'"' && bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i += line[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    } else if bytes[i] == q {
+                        let start = i;
+                        while i < bytes.len() && bytes[i] == q {
+                            i += 1;
+                        }
+                        if i - start >= needed {
+                            state = None;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                Some(KkMultilineState::SingleQuote { quote }) => {
+                    let q = *quote;
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i += line[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    } else if bytes[i] == q {
+                        i += 1;
+                        state = None;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Some(KkMultilineState::Heredoc { .. }) => break,
+                None => {
+                    let b = bytes[i];
+                    if b == b';' {
+                        // Trailing end-of-line comment: ignore remainder of line.
+                        break;
+                    }
+                    if b == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i += line[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                        continue;
+                    }
+                    if b == b'<' {
+                        let rest = &line[i..];
+                        let cc_prefix = if rest.starts_with("<[") {
+                            Some(2)
+                        } else if rest.starts_with("<-[") || rest.starts_with("<+[") {
+                            Some(3)
+                        } else {
+                            None
+                        };
+                        if let Some(skip) = cc_prefix {
+                            i += skip;
+                            while i < bytes.len() {
+                                if bytes[i] == b'\\' {
+                                    i += 1;
+                                    if i < bytes.len() {
+                                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                                    }
+                                } else if bytes[i] == b']' {
+                                    i += 1;
+                                    break;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if b == b'"' || b == b'\'' {
+                        let start = i;
+                        while i < bytes.len() && bytes[i] == b {
+                            i += 1;
+                        }
+                        let run_len = i - start;
+                        if run_len >= 3 {
+                            state = Some(KkMultilineState::MultiQuote {
+                                quote: b,
+                                count: run_len,
+                            });
+                        } else if run_len == 1 {
+                            state = Some(KkMultilineState::SingleQuote { quote: b });
+                        }
+                        continue;
+                    }
+                    if b == b'q' && line[i..].starts_with("q:to/") {
+                        let boundary_ok = i == 0
+                            || !bytes[i - 1].is_ascii_alphanumeric()
+                                && bytes[i - 1] != b'_'
+                                && bytes[i - 1] != b'-';
+                        if boundary_ok {
+                            let delim_start = i + 5;
+                            if let Some(rel_end) = line[delim_start..].find('/') {
+                                let delim = &line[delim_start..delim_start + rel_end];
+                                if !delim.is_empty()
+                                    && delim
+                                        .bytes()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                                {
+                                    pending_heredoc = Some(delim.to_string());
+                                    i = delim_start + rel_end + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        if state.is_none() {
+            if let Some(delim) = pending_heredoc.take() {
+                state = Some(KkMultilineState::Heredoc { delim });
+            }
+        }
+    }
+
+    state.is_none()
+}
+
+fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut Vec<String>) {
+    let mut in_kk = false;
+    let mut fence_char = b'`';
+    let mut fence_len = 0usize;
+    let mut block_start_line = 0usize;
+    let mut block_buf = String::new();
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+
+        if !in_kk {
+            if let Some(first) = trimmed.bytes().next() {
+                if first == b'`' || first == b'~' {
+                    let count = trimmed.bytes().take_while(|&b| b == first).count();
+                    if count >= 3 {
+                        let info = trimmed[count..].trim();
+                        let is_kk = info == "kk"
+                            || info.starts_with("kk,")
+                            || info.starts_with("kk ")
+                            || info == "kikkoscript"
+                            || info.starts_with("kikkoscript,")
+                            || info.starts_with("kikkoscript ");
+                        if is_kk {
+                            in_kk = true;
+                            fence_char = first;
+                            fence_len = count;
+                            block_start_line = line_no + 1;
+                            block_buf.clear();
+                        }
+                    }
+                }
+            }
+        } else {
+            let trimmed_all = line.trim();
+            let is_close = !trimmed_all.is_empty()
+                && trimmed_all.bytes().all(|b| b == fence_char)
+                && trimmed_all.len() >= fence_len;
+            if is_close {
+                check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
+                in_kk = false;
+                block_buf.clear();
+            } else {
+                block_buf.push_str(line);
+                block_buf.push('\n');
+            }
+        }
+    }
+
+    if in_kk {
+        check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
+    }
+}
+
+#[test]
+fn invariant_clojure_four_tier_semicolon_comments_in_kk_files() {
+    // Self-check scanner edge cases: catches standalone single `;`, ignores
+    // `;;`/`;;;`/`;;;;`, trailing EOL `;`, multi-quote strings (N >= 3),
+    // nested 3-quote inside 4-quote, Raku `<[...]>` char classes, and `q:to/DELIM/`.
+    let mut self_violations = Vec::new();
+    let sample_ok = r#";;;; File header
+;;; Decl doc
+;; Standalone note
+x = 1 ; trailing note
+tok = /^ <-[;"]>* ';' $/
+s3 = """
+; inside triple double quotes
+"""
+s4 = ''''
+; inside quad single quotes
+'''
+; still inside quad single quotes
+'''
+''''
+h = q:to/END/
+; inside heredoc
+END
+"#;
+    assert!(
+        check_kk_four_tier_comments("<self-ok>", sample_ok, 1, &mut self_violations),
+        "scanner must finish balanced on valid multi-line literals"
+    );
+    assert!(
+        self_violations.is_empty(),
+        "scanner raised false positives: {:?}",
+        self_violations
+    );
+
+    let sample_bad = "x = 1\n; bad standalone\n    ; bad indented\n";
+    let mut bad_hits = Vec::new();
+    check_kk_four_tier_comments("<self-bad>", sample_bad, 1, &mut bad_hits);
+    assert_eq!(
+        bad_hits.len(),
+        2,
+        "scanner must catch both standalone and indented single-semicolon lines"
+    );
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+
+    let mut violations = Vec::new();
+    let mut kk_files = Vec::new();
+
+    for dir_rel in ["crates/kikkoscript/src", "examples"] {
+        let dir = workspace_root.join(dir_rel);
+        let entries = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", dir.display(), e));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("kk") {
+                kk_files.push(path);
+            }
+        }
+    }
+    kk_files.sort();
+    assert!(
+        kk_files.len() >= 20,
+        "expected at least 20 .kk files across stdlib and examples, found {}",
+        kk_files.len()
+    );
+
+    for path in &kk_files {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
+        let rel = path
+            .strip_prefix(workspace_root)
+            .unwrap_or(path)
+            .to_string_lossy();
+        let balanced = check_kk_four_tier_comments(&rel, &text, 1, &mut violations);
+        assert!(
+            balanced,
+            "four-tier comment scanner ended inside unclosed literal in {}",
+            rel
+        );
+    }
+
+    let mut md_files = vec![
+        workspace_root.join("README.md"),
+        workspace_root.join("ARCHITECTURE.md"),
+    ];
+    let docs_dir = workspace_root.join("docs");
+    let doc_entries = fs::read_dir(&docs_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", docs_dir.display(), e));
+    let mut top_docs: Vec<std::path::PathBuf> = doc_entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("md")
+                && p.file_name().and_then(|n| n.to_str()) != Some("roadmap-waves.md")
+        })
+        .collect();
+    top_docs.sort();
+    md_files.extend(top_docs);
+
+    for path in &md_files {
+        if let Ok(text) = fs::read_to_string(path) {
+            let rel = path
+                .strip_prefix(workspace_root)
+                .unwrap_or(path)
+                .to_string_lossy();
+            check_markdown_kk_fences_four_tier(&rel, &text, &mut violations);
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Clojure 4-tier semicolon comment invariant violated in {} location(s) (use `;;`, `;;;`, or `;;;;` for standalone lines; reserve single `;` for trailing EOL comments):\n{}",
         violations.len(),
         violations.join("\n")
     );

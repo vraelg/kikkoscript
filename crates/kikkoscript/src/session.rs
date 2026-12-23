@@ -942,11 +942,10 @@ pub struct Session {
     /// has been declared in this session.
     has_persisted_contracts: bool,
     /// Polymorphic schemes for persisted prelude and session functions so
-    /// static trait, contract, and escape-sink checking persists across turns
-    /// (`R20-B-C1`).
+    /// static trait, contract, and escape-sink checking persists across turns.
     env_schemes: HashMap<String, Scheme>,
     /// Persisted module-export schemes (recursively across nested submodules)
-    /// for user-defined `mod do ... end` values in the session (`R20-B-C1`).
+    /// for user-defined `mod do ... end` values in the session.
     env_module_schemes: HashMap<String, SessionModuleSchemes>,
     /// Committed declaration sources kept purely for zero-execution static
     /// `:type` inference across prompts, paired with the live top-level

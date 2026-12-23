@@ -463,7 +463,7 @@ fn unwrap_single_symbol(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
     }
 }
 
-fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>) {
+pub(crate) fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>) {
     match pat {
         Pattern::Symbol(sym) => out.push(*sym),
         Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {

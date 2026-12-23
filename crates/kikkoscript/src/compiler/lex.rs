@@ -571,87 +571,20 @@ impl Lexer {
     }
 
     fn decode_escape_within(&self, pos: usize, limit: usize) -> Result<(char, usize), Syntax> {
-        if pos >= limit {
-            return Err(Syntax::error(
-                "Unexpected end of source after `\\` in string literal",
-                &Span::point(&self.source, pos),
-            ));
-        }
-        let ch = self.source.contents[pos..limit].chars().next().unwrap();
-        let ch_len = ch.len_utf8();
-        match ch {
-            '"' => Ok(('"', pos + 1)),
-            '\\' => Ok(('\\', pos + 1)),
-            '$' => Ok(('$', pos + 1)),
-            'n' => Ok(('\n', pos + 1)),
-            'r' => Ok(('\r', pos + 1)),
-            't' => Ok(('\t', pos + 1)),
-            '0' => Ok(('\0', pos + 1)),
-            'x' => {
-                let hex_start = pos + 1;
-                let hex_end = hex_start.saturating_add(2);
-                if hex_end > limit || !self.source.contents.is_char_boundary(hex_end) {
-                    return Err(Syntax::error(
-                        "Expected 2 hexadecimal digits after `\\x` escape",
-                        &Span::new(
-                            &self.source,
-                            pos.saturating_sub(1),
-                            limit - pos.saturating_sub(1),
-                        ),
-                    ));
+        decode_escape_at(&self.source.contents, pos.saturating_sub(1), limit, false).map_err(
+            |err| match err {
+                EscapeError::Invalid { pos, len, msg } => {
+                    Syntax::error(&msg, &Span::new(&self.source, pos, len))
                 }
-                let hex = &self.source.contents[hex_start..hex_end];
-                let byte = u8::from_str_radix(hex, 16).map_err(|_| {
-                    Syntax::error(
-                        &format!("Invalid hexadecimal escape `\\x{}`", hex),
-                        &Span::new(&self.source, pos.saturating_sub(1), 4),
-                    )
-                })?;
-                Ok((char::from(byte), hex_end))
-            }
-            'u' => {
-                let brace_pos = pos + 1;
-                if brace_pos >= limit || !self.source.contents[brace_pos..limit].starts_with('{') {
-                    return Err(Syntax::error(
-                        "Expected `{...}` after `\\u` Unicode escape (e.g. `\\u{1F600}`)",
-                        &Span::new(&self.source, pos.saturating_sub(1), 2),
-                    ));
-                }
-                let hex_start = brace_pos + 1;
-                let rest = &self.source.contents[hex_start..limit];
-                let Some(close_rel) = rest.find('}') else {
-                    return Err(Syntax::error(
-                        "Unclosed `\\u{...}` Unicode escape in string literal",
-                        &Span::new(&self.source, pos.saturating_sub(1), 3),
-                    ));
-                };
-                let hex = &rest[..close_rel];
-                if hex.is_empty() || hex.len() > 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Invalid Unicode escape `\\u{{{}}}` (expected 1 to 6 hex digits)",
-                            hex
-                        ),
-                        &Span::new(&self.source, pos.saturating_sub(1), 4 + close_rel),
-                    ));
-                }
-                let code = u32::from_str_radix(hex, 16).unwrap();
-                let decoded = char::from_u32(code).ok_or_else(|| {
-                    Syntax::error(
-                        &format!("Invalid Unicode scalar value `\\u{{{}}}`", hex),
-                        &Span::new(&self.source, pos.saturating_sub(1), 4 + close_rel),
-                    )
-                })?;
-                Ok((decoded, hex_start + close_rel + 1))
-            }
-            o => Err(Syntax::error_with_note(
-                &format!("Unknown escape code `\\{}` in string literal", o),
-                Note::new_with_hint(
-                    "To include a single backslash `\\`, escape it first: `\\\\`",
-                    &Span::new(&self.source, pos, ch_len),
+                EscapeError::Unknown { pos, ch } => Syntax::error_with_note(
+                    &format!("Unknown escape code `\\{}` in string literal", ch),
+                    Note::new_with_hint(
+                        "To include a single backslash `\\`, escape it first: `\\\\`",
+                        &Span::new(&self.source, pos, ch.len_utf8()),
+                    ),
                 ),
-            )),
-        }
+            },
+        )
     }
 
     fn string(&self) -> Result<(Token, usize), Syntax> {
@@ -721,9 +654,15 @@ impl Lexer {
     /// dedenting lines by the closing delimiter's leading indentation.
     fn lex_multi_single_string(&self, qcount: usize) -> Result<(Token, usize), Syntax> {
         let open_end = self.index + qcount;
-        let Some((body_end, close_end)) =
-            find_multi_quote_close(&self.source.contents, open_end, self.end, b'\'', qcount, false)
-        else {
+        let Some((body_end, close_end)) = find_multi_quote_close(
+            &self.source.contents,
+            open_end,
+            self.end,
+            b'\'',
+            qcount,
+            false,
+            false,
+        ) else {
             let quotes: String = core::iter::repeat_n('\'', qcount).collect();
             return Err(Syntax::error(
                 &format!(
@@ -737,7 +676,7 @@ impl Lexer {
         let (content_start, content_end, indent) =
             compute_multiquote_dedent(&self.source.contents, open_end, body_end);
         let raw_body = &self.source.contents[content_start..content_end];
-        let dedented = dedent_verbatim_body(raw_body, &indent);
+        let dedented = dedent_verbatim_body(raw_body, indent);
         Ok((Token::Lit(Lit::String(dedented)), close_end - self.index))
     }
 
@@ -747,9 +686,15 @@ impl Lexer {
     fn lex_multi_double_string(&mut self, qcount: usize) -> Result<(), Syntax> {
         let start_idx = self.index;
         let open_end = start_idx + qcount;
-        let Some((body_end, close_end)) =
-            find_multi_quote_close(&self.source.contents, open_end, self.end, b'"', qcount, true)
-        else {
+        let Some((body_end, close_end)) = find_multi_quote_close(
+            &self.source.contents,
+            open_end,
+            self.end,
+            b'"',
+            qcount,
+            true,
+            true,
+        ) else {
             let quotes: String = core::iter::repeat_n('"', qcount).collect();
             return Err(Syntax::error(
                 &format!(
@@ -773,7 +718,7 @@ impl Lexer {
             while pos < content_end {
                 if at_line_start {
                     at_line_start = false;
-                    pos += matched_indent_len(&self.source.contents[pos..content_end], &indent);
+                    pos += matched_indent_len(&self.source.contents[pos..content_end], indent);
                     if pos >= content_end {
                         break;
                     }
@@ -813,6 +758,8 @@ impl Lexer {
             self.index = close_end;
             return Ok(());
         }
+
+        let indent = indent.to_string();
 
         let open_span = Span::new(&self.source, start_idx, qcount);
         self.tokens
@@ -2147,7 +2094,191 @@ fn looks_like_grammar_rule(rest: &str) -> bool {
     false
 }
 
-fn matched_indent_len(line: &str, indent: &str) -> usize {
+pub(crate) enum EscapeError {
+    Invalid { pos: usize, len: usize, msg: String },
+    Unknown { pos: usize, ch: char },
+}
+
+fn parse_escape_hex4(
+    src: &str,
+    pos: usize,
+    limit: usize,
+    esc_pos: usize,
+) -> Result<(u16, usize), EscapeError> {
+    let bytes = src.as_bytes();
+    if pos + 4 > limit {
+        return Err(EscapeError::Invalid {
+            pos: esc_pos,
+            len: limit.saturating_sub(esc_pos).max(1),
+            msg: "Incomplete `\\uXXXX` Unicode escape".into(),
+        });
+    }
+    let mut val: u16 = 0;
+    for i in 0..4 {
+        let b = bytes[pos + i];
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => {
+                let bad_ch = src[pos + i..limit].chars().next().unwrap_or('\u{FFFD}');
+                return Err(EscapeError::Invalid {
+                    pos: pos + i,
+                    len: bad_ch.len_utf8(),
+                    msg: format!("Invalid hex digit `{}` in `\\uXXXX` escape", bad_ch),
+                });
+            }
+        };
+        val = (val << 4) | d;
+    }
+    Ok((val, pos + 4))
+}
+
+/// Decodes a backslash escape starting at `backslash_pos` within `limit`,
+/// returning `(decoded_char, next_byte_pos)`. Shared between the `.kk` lexer
+/// (`is_ii == false`: supports `\xHH` and `\u{H...}`) and the `.ii` parser
+/// (`is_ii == true`: supports `\/`, `\b`, `\f`, `\u{H...}`, and JSON `\uXXXX`
+/// UTF-16 surrogate pairs).
+pub(crate) fn decode_escape_at(
+    src: &str,
+    backslash_pos: usize,
+    limit: usize,
+    is_ii: bool,
+) -> Result<(char, usize), EscapeError> {
+    let pos = backslash_pos + 1;
+    if pos >= limit {
+        return Err(EscapeError::Invalid {
+            pos: if is_ii { backslash_pos } else { pos },
+            len: 0,
+            msg: if is_ii {
+                "Unterminated escape sequence in string literal".into()
+            } else {
+                "Unexpected end of source after `\\` in string literal".into()
+            },
+        });
+    }
+    let ch = src[pos..limit].chars().next().unwrap();
+    match ch {
+        '"' => Ok(('"', pos + 1)),
+        '\\' => Ok(('\\', pos + 1)),
+        '$' => Ok(('$', pos + 1)),
+        'n' => Ok(('\n', pos + 1)),
+        'r' => Ok(('\r', pos + 1)),
+        't' => Ok(('\t', pos + 1)),
+        '0' => Ok(('\0', pos + 1)),
+        '/' if is_ii => Ok(('/', pos + 1)),
+        'b' if is_ii => Ok(('\u{0008}', pos + 1)),
+        'f' if is_ii => Ok(('\u{000C}', pos + 1)),
+        'x' if !is_ii => {
+            let hex_start = pos + 1;
+            let hex_end = hex_start.saturating_add(2);
+            if hex_end > limit || !src.is_char_boundary(hex_end) {
+                return Err(EscapeError::Invalid {
+                    pos: backslash_pos,
+                    len: limit - backslash_pos,
+                    msg: "Expected 2 hexadecimal digits after `\\x` escape".into(),
+                });
+            }
+            let hex = &src[hex_start..hex_end];
+            let byte = u8::from_str_radix(hex, 16).map_err(|_| EscapeError::Invalid {
+                pos: backslash_pos,
+                len: 4,
+                msg: format!("Invalid hexadecimal escape `\\x{}`", hex),
+            })?;
+            Ok((char::from(byte), hex_end))
+        }
+        'u' => {
+            let brace_pos = pos + 1;
+            if brace_pos < limit && src.as_bytes()[brace_pos] == b'{' {
+                let hex_start = brace_pos + 1;
+                let rest = &src[hex_start..limit];
+                let Some(close_rel) = rest.find('}') else {
+                    return Err(EscapeError::Invalid {
+                        pos: backslash_pos,
+                        len: 3,
+                        msg: if is_ii {
+                            "Unterminated `\\u{...}` Unicode escape".into()
+                        } else {
+                            "Unclosed `\\u{...}` Unicode escape in string literal".into()
+                        },
+                    });
+                };
+                let hex = &rest[..close_rel];
+                if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(EscapeError::Invalid {
+                        pos: backslash_pos,
+                        len: 4 + close_rel,
+                        msg: format!(
+                            "Invalid Unicode escape `\\u{{{}}}` (expected 1 to 6 hex digits)",
+                            hex
+                        ),
+                    });
+                }
+                let code = u32::from_str_radix(hex, 16).unwrap();
+                let decoded = char::from_u32(code).ok_or_else(|| EscapeError::Invalid {
+                    pos: backslash_pos,
+                    len: 4 + close_rel,
+                    msg: format!("Invalid Unicode scalar value `\\u{{{}}}`", hex),
+                })?;
+                Ok((decoded, hex_start + close_rel + 1))
+            } else if is_ii {
+                let (first, next_pos) = parse_escape_hex4(src, brace_pos, limit, backslash_pos)?;
+                if (0xD800..=0xDBFF).contains(&first) {
+                    let bytes = src.as_bytes();
+                    if next_pos + 6 > limit
+                        || bytes[next_pos] != b'\\'
+                        || bytes[next_pos + 1] != b'u'
+                    {
+                        return Err(EscapeError::Invalid {
+                            pos: backslash_pos,
+                            len: next_pos - backslash_pos,
+                            msg: "Unpaired high UTF-16 surrogate in `\\uXXXX` escape".into(),
+                        });
+                    }
+                    let (second, after_pair) =
+                        parse_escape_hex4(src, next_pos + 2, limit, backslash_pos)?;
+                    if !(0xDC00..=0xDFFF).contains(&second) {
+                        return Err(EscapeError::Invalid {
+                            pos: backslash_pos,
+                            len: after_pair - backslash_pos,
+                            msg: "Invalid low UTF-16 surrogate in `\\uXXXX` escape".into(),
+                        });
+                    }
+                    let cp = 0x10000 + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00));
+                    let decoded = char::from_u32(cp).ok_or_else(|| EscapeError::Invalid {
+                        pos: backslash_pos,
+                        len: after_pair - backslash_pos,
+                        msg: "Invalid UTF-16 surrogate codepoint".into(),
+                    })?;
+                    Ok((decoded, after_pair))
+                } else if (0xDC00..=0xDFFF).contains(&first) {
+                    Err(EscapeError::Invalid {
+                        pos: backslash_pos,
+                        len: next_pos - backslash_pos,
+                        msg: "Unpaired low UTF-16 surrogate in `\\uXXXX` escape".into(),
+                    })
+                } else {
+                    let decoded =
+                        char::from_u32(first as u32).ok_or_else(|| EscapeError::Invalid {
+                            pos: backslash_pos,
+                            len: next_pos - backslash_pos,
+                            msg: "Invalid Unicode codepoint in `\\uXXXX`".into(),
+                        })?;
+                    Ok((decoded, next_pos))
+                }
+            } else {
+                Err(EscapeError::Invalid {
+                    pos: backslash_pos,
+                    len: 2,
+                    msg: "Expected `{...}` after `\\u` Unicode escape (e.g. `\\u{1F600}`)".into(),
+                })
+            }
+        }
+        other => Err(EscapeError::Unknown { pos, ch: other }),
+    }
+}
+
+pub(crate) fn matched_indent_len(line: &str, indent: &str) -> usize {
     let mut matched = 0;
     for (a, b) in line.bytes().zip(indent.bytes()) {
         if a == b {
@@ -2159,11 +2290,11 @@ fn matched_indent_len(line: &str, indent: &str) -> usize {
     matched
 }
 
-fn compute_multiquote_dedent(
+pub(crate) fn compute_multiquote_dedent(
     contents: &str,
     open_end: usize,
     body_end: usize,
-) -> (usize, usize, String) {
+) -> (usize, usize, &str) {
     let mut content_start = open_end;
     if content_start < body_end {
         if contents[content_start..body_end].starts_with("\r\n") {
@@ -2173,12 +2304,12 @@ fn compute_multiquote_dedent(
         }
     }
     let mut content_end = body_end;
-    let mut indent = String::new();
+    let mut indent = "";
     if let Some(last_nl_rel) = contents[content_start..body_end].rfind('\n') {
         let last_line_start = content_start + last_nl_rel + 1;
         let trailing = &contents[last_line_start..body_end];
         if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
-            indent = trailing.to_string();
+            indent = trailing;
             content_end = content_start + last_nl_rel;
             if content_end > content_start && contents.as_bytes()[content_end - 1] == b'\r' {
                 content_end -= 1;
@@ -2188,7 +2319,7 @@ fn compute_multiquote_dedent(
         // Closing delimiter appeared on the line immediately after opening newline.
         let trailing = &contents[content_start..body_end];
         if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
-            indent = trailing.to_string();
+            indent = trailing;
             content_end = content_start;
         }
     }
@@ -2249,24 +2380,36 @@ fn slice_has_dollar_interp(contents: &str, start: usize, end: usize) -> bool {
 /// `body_start` within `limit`, returning `Some((body_end, close_end))`.
 /// If a run of `m >= qcount` quotes closes the literal, the first `m - qcount`
 /// quotes belong to the body and the final `qcount` quotes close the delimiter.
-fn find_multi_quote_close(
+pub(crate) fn find_multi_quote_close(
     contents: &str,
     body_start: usize,
     limit: usize,
     quote: u8,
     qcount: usize,
-    interpolated: bool,
+    escaped: bool,
+    allow_interp: bool,
 ) -> Option<(usize, usize)> {
-    find_multi_quote_close_inner(contents, body_start, limit, quote, qcount, interpolated, 0)
+    find_multi_quote_close_inner(
+        contents,
+        body_start,
+        limit,
+        quote,
+        qcount,
+        escaped,
+        allow_interp,
+        0,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_multi_quote_close_inner(
     contents: &str,
     body_start: usize,
     limit: usize,
     quote: u8,
     qcount: usize,
-    interpolated: bool,
+    escaped: bool,
+    allow_interp: bool,
     rec_depth: usize,
 ) -> Option<(usize, usize)> {
     if rec_depth >= MAX_INTERP_SCAN_DEPTH {
@@ -2275,20 +2418,18 @@ fn find_multi_quote_close_inner(
     let bytes = contents.as_bytes();
     let mut pos = body_start;
     while pos < limit {
-        if interpolated {
-            if bytes[pos] == b'\\' {
-                pos = (pos + 1).min(limit);
-                if pos < limit {
-                    pos += contents[pos..limit].chars().next().unwrap().len_utf8();
-                }
-                continue;
+        if escaped && bytes[pos] == b'\\' {
+            pos = (pos + 1).min(limit);
+            if pos < limit {
+                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
             }
-            if bytes[pos] == b'$' && pos + 1 < limit && bytes[pos + 1] == b'{' {
-                let (_, _, after) =
-                    find_interpolation_close_inner(contents, pos, limit, rec_depth + 1).ok()?;
-                pos = after;
-                continue;
-            }
+            continue;
+        }
+        if allow_interp && bytes[pos] == b'$' && pos + 1 < limit && bytes[pos + 1] == b'{' {
+            let (_, _, after) =
+                find_interpolation_close_inner(contents, pos, limit, rec_depth + 1).ok()?;
+            pos = after;
+            continue;
         }
         if bytes[pos] == quote {
             let run_start = pos;
@@ -2639,7 +2780,7 @@ pub fn scan_single_quoted_string_end(contents: &str, start: usize, limit: usize)
     let qcount = count_leading_byte(&contents[start..limit], b'\'');
     if qcount >= 3 {
         let (_, close_end) =
-            find_multi_quote_close(contents, start + qcount, limit, b'\'', qcount, false)?;
+            find_multi_quote_close(contents, start + qcount, limit, b'\'', qcount, false, false)?;
         return Some(close_end);
     }
     if qcount == 2 {
@@ -2693,6 +2834,7 @@ fn scan_double_quoted_string_end_inner(
             limit,
             b'"',
             qcount,
+            true,
             true,
             rec_depth + 1,
         )?;
@@ -2773,7 +2915,26 @@ mod test {
         #[test]
         fn integers(s in "-?[0-9]+") {
             let result = Lexer::lex(Source::source(&s));
-            let _ = format!("{:?}", result);
+            let (neg, digits) = match s.strip_prefix('-') {
+                Some(d) => (true, d),
+                None => (false, s.as_str()),
+            };
+            match digits.parse::<i64>() {
+                Ok(expected) => {
+                    let toks = result.expect("valid integer digits must lex cleanly").item;
+                    if neg {
+                        prop_assert_eq!(toks.len(), 2);
+                        prop_assert!(matches!(&toks[0].item, Token::Op(op, _) if op == "-"));
+                        prop_assert_eq!(&toks[1].item, &Token::Lit(Lit::Integer(expected)));
+                    } else {
+                        prop_assert_eq!(toks.len(), 1);
+                        prop_assert_eq!(&toks[0].item, &Token::Lit(Lit::Integer(expected)));
+                    }
+                }
+                Err(_) => {
+                    prop_assert!(result.is_err(), "overflowing integer `{}` must error", s);
+                }
+            }
         }
 
         #[test]

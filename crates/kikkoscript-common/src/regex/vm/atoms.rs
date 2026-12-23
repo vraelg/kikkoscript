@@ -13,9 +13,24 @@ use crate::{
     },
     unicode::{
         grapheme::{is_guaranteed_grapheme_break, next_grapheme_end_budgeted, next_grapheme_end_up_to_budgeted, GraphemeStep},
-        norm::{canon_decomp_1, canon_eq_budgeted, canonical_casefold_budgeted, is_nfc_quick_budgeted, normalize_nfc_budgeted, NfcQuickCheck, NormError},
+        norm::{
+            bytes_eq_budgeted as norm_bytes_eq_budgeted,
+            bytes_is_ascii_budgeted as norm_bytes_is_ascii_budgeted, canon_decomp_1,
+            canon_eq_budgeted, canonical_casefold_budgeted, is_nfc_quick_budgeted,
+            normalize_nfc_budgeted, NfcQuickCheck, NormError,
+        },
     },
 };
+
+/// Read-only execution context passed by value into atomic match helpers.
+#[derive(Clone, Copy)]
+pub(super) struct AtomCtx<'a> {
+    pub(super) input: &'a str,
+    pub(super) match_end: usize,
+    pub(super) flags: RegexFlags,
+    pub(super) alloc_budget: usize,
+    pub(super) alloc_used: usize,
+}
 
 #[inline]
 pub fn tick_budget(step_budget: &mut usize) -> Result<(), RegexRuntimeError> {
@@ -49,20 +64,7 @@ fn is_flat_ascii_unit(bytes: &[u8], pos: usize, match_end: usize, ascii: bool) -
 
 #[inline]
 fn bytes_is_ascii_budgeted(bytes: &[u8], step_budget: &mut usize) -> Result<bool, RegexRuntimeError> {
-    for (idx, chunk) in bytes.chunks(64).enumerate() {
-        if idx > 0 { tick_budget(step_budget)?; }
-        if !chunk.is_ascii() { return Ok(false); }
-    }
-    Ok(true)
-}
-
-#[inline]
-pub fn bytes_eq_budgeted(a: &[u8], b: &[u8], step_budget: &mut usize) -> Result<bool, RegexRuntimeError> {
-    for (idx, (ac, bc)) in a.chunks(64).zip(b.chunks(64)).enumerate() {
-        if idx > 0 { tick_budget(step_budget)?; }
-        if ac != bc { return Ok(false); }
-    }
-    Ok(true)
+    norm_bytes_is_ascii_budgeted(bytes, step_budget).map_err(|_| RegexRuntimeError::StepBudgetExceeded)
 }
 
 /// Scans backward from `end` down to `floor` until a guaranteed UAX #29 grapheme break
@@ -129,7 +131,10 @@ pub fn eq_param_strings_budgeted(lhs: &str, rhs: &str, flags: RegexFlags, step_b
     const PARAM_NORM_LIMIT: usize = 4 * 1024 * 1024;
     if flags.ascii {
         if lhs.len() != rhs.len() { return Ok(false); }
-        if !flags.ignore_case { return bytes_eq_budgeted(lhs.as_bytes(), rhs.as_bytes(), step_budget); }
+        if !flags.ignore_case {
+            return norm_bytes_eq_budgeted(lhs.as_bytes(), rhs.as_bytes(), step_budget)
+                .map_err(|_| RegexRuntimeError::StepBudgetExceeded);
+        }
         let (mut lc, mut rc, mut checked) = (lhs.chars(), rhs.chars(), 0usize);
         loop {
             match (lc.next(), rc.next()) {
@@ -162,42 +167,41 @@ pub fn eq_param_strings_budgeted(lhs: &str, rhs: &str, flags: RegexFlags, step_b
 
 /// Hot single-ASCII-byte literal matcher honoring `:a`, `:i`, Unicode singletons, and grapheme atomicity.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn match_ascii_byte_budgeted(
-    input: &str, match_end: usize, b: u8, pos: usize, flags: RegexFlags,
-    step_budget: &mut usize, alloc_budget: usize, alloc_used: usize,
+pub(super) fn match_ascii_byte_budgeted(
+    ctx: AtomCtx<'_>, b: u8, pos: usize, step_budget: &mut usize,
 ) -> Result<Option<usize>, RegexRuntimeError> {
-    let bytes = &input.as_bytes()[..match_end];
+    let bytes = &ctx.input.as_bytes()[..ctx.match_end];
     let Some(&rb) = bytes.get(pos) else { return Ok(None) };
-    let byte_hit = if flags.ignore_case { rb.eq_ignore_ascii_case(&b) } else { rb == b };
-    if flags.ascii { return Ok(byte_hit.then_some(pos + 1)); }
+    let byte_hit = if ctx.flags.ignore_case { rb.eq_ignore_ascii_case(&b) } else { rb == b };
+    if ctx.flags.ascii { return Ok(byte_hit.then_some(pos + 1)); }
     if rb < 0x80 {
         if !byte_hit { return Ok(None); }
         let ok = (b != b'\r' && bytes.get(pos + 1).is_none_or(|&nb| nb < 0x80))
-            || is_grapheme_boundary_after(&input[..match_end], pos, pos + 1, step_budget)?;
+            || is_grapheme_boundary_after(&ctx.input[..ctx.match_end], pos, pos + 1, step_budget)?;
         return Ok(ok.then_some(pos + 1));
     }
-    if flags.ignore_case || matches!(b, b';' | b'K' | b'`') {
+    if ctx.flags.ignore_case || matches!(b, b';' | b'K' | b'`') {
         let buf = [b];
-        return match_literal_budgeted(input, match_end, core::str::from_utf8(&buf).unwrap_or(""), pos, flags, step_budget, alloc_budget, alloc_used);
+        return match_literal_budgeted(ctx, core::str::from_utf8(&buf).unwrap_or(""), pos, step_budget);
     }
     Ok(None)
 }
 
 /// Budgeted literal matcher supporting `:a`, `:i`, Unicode NFC, canonical casefolding, and grapheme atomicity.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn match_literal_budgeted(
-    input: &str, match_end: usize, lit: &str, pos: usize, flags: RegexFlags,
-    step_budget: &mut usize, alloc_budget: usize, alloc_used: usize,
+pub(super) fn match_literal_budgeted(
+    ctx: AtomCtx<'_>, lit: &str, pos: usize, step_budget: &mut usize,
 ) -> Result<Option<usize>, RegexRuntimeError> {
     if lit.is_empty() { return Ok(Some(pos)); }
-    let rest = if pos >= match_end { "" } else { &input[pos..match_end] };
+    let rest = if pos >= ctx.match_end { "" } else { &ctx.input[pos..ctx.match_end] };
     let (lb, rb) = (lit.as_bytes(), rest.as_bytes());
-    if flags.ascii {
-        if !flags.ignore_case {
+    if ctx.flags.ascii {
+        if !ctx.flags.ignore_case {
             if rb.len() < lb.len() { return Ok(None); }
-            let hit = if lb.len() <= 64 { rb.starts_with(lb) } else { bytes_eq_budgeted(&rb[..lb.len()], lb, step_budget)? };
+            let hit = if lb.len() <= 64 { rb.starts_with(lb) } else {
+                norm_bytes_eq_budgeted(&rb[..lb.len()], lb, step_budget)
+                    .map_err(|_| RegexRuntimeError::StepBudgetExceeded)?
+            };
             return Ok(hit.then_some(pos + lb.len()));
         }
         let (mut r_chars, mut consumed, mut checked) = (rest.chars(), 0usize, 0usize);
@@ -211,9 +215,9 @@ pub fn match_literal_budgeted(
         return Ok(Some(pos + consumed));
     }
 
-    let bounded = &input[..match_end];
-    let rem_alloc = alloc_budget.saturating_sub(alloc_used).max(4096);
-    if !flags.ignore_case {
+    let bounded = &ctx.input[..ctx.match_end];
+    let rem_alloc = ctx.alloc_budget.saturating_sub(ctx.alloc_used).max(4096);
+    if !ctx.flags.ignore_case {
         if lb.len() <= 64 {
             if rb.starts_with(lb) {
                 let (end, last_b) = (pos + lb.len(), lb[lb.len() - 1]);
@@ -256,7 +260,7 @@ pub fn match_literal_budgeted(
             let Some(r_end) = next_grapheme_end_budgeted(bounded, r_pos, &mut r_fwd, step_budget)
                 .map_err(|_| RegexRuntimeError::StepBudgetExceeded)? else { return Ok(None) };
             if !canon_eq_budgeted(&lit[l_pos..l_end], &bounded[r_pos..r_end], step_budget, rem_alloc)
-                .map_err(|e| norm_err_to_regex(e, alloc_budget))?
+                .map_err(|e| norm_err_to_regex(e, ctx.alloc_budget))?
             {
                 return Ok(None);
             }
@@ -285,13 +289,13 @@ pub fn match_literal_budgeted(
         }
     }
 
-    let lit_folded = canonical_casefold_budgeted(lit, step_budget, rem_alloc).map_err(|e| norm_err_to_regex(e, alloc_budget))?;
+    let lit_folded = canonical_casefold_budgeted(lit, step_budget, rem_alloc).map_err(|e| norm_err_to_regex(e, ctx.alloc_budget))?;
     let (mut matched_bytes, mut cur, mut checked) = (0usize, pos, 0usize);
     while matched_bytes < lit_folded.len() {
         checked += 1;
         if (checked & 15) == 0 { tick_budget(step_budget)?; }
-        let Some(g_end) = next_unit_end_budgeted(input, cur, match_end, false, step_budget)? else { return Ok(None) };
-        let rg = canonical_casefold_budgeted(&bounded[cur..g_end], step_budget, rem_alloc).map_err(|e| norm_err_to_regex(e, alloc_budget))?;
+        let Some(g_end) = next_unit_end_budgeted(ctx.input, cur, ctx.match_end, false, step_budget)? else { return Ok(None) };
+        let rg = canonical_casefold_budgeted(&bounded[cur..g_end], step_budget, rem_alloc).map_err(|e| norm_err_to_regex(e, ctx.alloc_budget))?;
         if !lit_folded[matched_bytes..].starts_with(rg.as_str()) { return Ok(None); }
         matched_bytes += rg.len();
         cur = g_end;
@@ -300,12 +304,12 @@ pub fn match_literal_budgeted(
 }
 
 #[inline]
-fn grapheme_nfc<'b>(g: &'b str, step_budget: &mut usize, alloc_budget: usize, alloc_used: usize) -> Result<Cow<'b, str>, RegexRuntimeError> {
-    if g.len() <= 1 || is_nfc_quick_budgeted(g, step_budget).map_err(|e| norm_err_to_regex(e, alloc_budget))? == NfcQuickCheck::Yes {
+fn grapheme_nfc<'b>(g: &'b str, ctx: AtomCtx<'_>, step_budget: &mut usize) -> Result<Cow<'b, str>, RegexRuntimeError> {
+    if g.len() <= 1 || is_nfc_quick_budgeted(g, step_budget).map_err(|e| norm_err_to_regex(e, ctx.alloc_budget))? == NfcQuickCheck::Yes {
         return Ok(Cow::Borrowed(g));
     }
-    let rem = alloc_budget.saturating_sub(alloc_used).max(256);
-    Ok(Cow::Owned(normalize_nfc_budgeted(g, step_budget, rem).map_err(|e| norm_err_to_regex(e, alloc_budget))?))
+    let rem = ctx.alloc_budget.saturating_sub(ctx.alloc_used).max(256);
+    Ok(Cow::Owned(normalize_nfc_budgeted(g, step_budget, rem).map_err(|e| norm_err_to_regex(e, ctx.alloc_budget))?))
 }
 
 #[inline] fn char_before(input: &str, slice_ctx: SliceContext, pos: usize) -> Option<char> { if pos > 0 { input[..pos].chars().next_back() } else { slice_ctx.prev_char } }
@@ -366,19 +370,18 @@ pub fn check_anchor(
 
 /// Scans a greedy run of units matching `ascii_mask` (fast path) or `pred_char` (Unicode fallback).
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn scan_char_pred_run(
-    input: &str, match_end: usize, mut cur: usize, ascii: bool, ascii_mask: u128,
+    bounded: &str, mut cur: usize, ascii: bool, ascii_mask: u128,
     decomp: bool, pred_char: fn(char, bool) -> bool, step_budget: &mut usize,
 ) -> Result<usize, RegexRuntimeError> {
-    let (bytes, mut scanned) = (&input.as_bytes()[..match_end], 0usize);
+    let (bytes, match_end, mut scanned) = (bounded.as_bytes(), bounded.len(), 0usize);
     while cur < match_end {
         if is_flat_ascii_unit(bytes, cur, match_end, ascii) {
             if ((ascii_mask >> bytes[cur]) & 1) == 0 { break; }
             cur += 1;
         } else {
-            let Some(next_end) = next_unit_end_budgeted(input, cur, match_end, ascii, step_budget)? else { break };
-            let Some(raw) = input[cur..next_end].chars().next() else { break };
+            let Some(next_end) = next_unit_end_budgeted(bounded, cur, match_end, ascii, step_budget)? else { break };
+            let Some(raw) = bounded[cur..next_end].chars().next() else { break };
             let ch = if !ascii && decomp { canon_decomp_1(raw).unwrap_or(raw) } else { raw };
             if !pred_char(ch, ascii) { break; }
             cur = next_end;
@@ -395,21 +398,20 @@ pub fn match_default_ws(
     let before = unit_base_before(input, slice_ctx, pos, ascii, step_budget)?.is_some_and(|c| is_word_char(c, ascii));
     let after = unit_base_after(input, slice_ctx, pos, ascii).is_some_and(|c| is_word_char(c, ascii));
     if before && after { return Ok(None); }
-    Ok(Some(scan_char_pred_run(input, match_end, pos, ascii, BUILTIN_ASCII_MASK[BuiltinClass::Space as usize], false, is_ws_char, step_budget)?))
+    Ok(Some(scan_char_pred_run(&input[..match_end], pos, ascii, BUILTIN_ASCII_MASK[BuiltinClass::Space as usize], false, is_ws_char, step_budget)?))
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn match_single_builtin(
-    input: &str, match_end: usize, cls: BuiltinClass, pos: usize,
-    ignore_case: bool, ascii: bool, negated: bool, decomp: bool, step_budget: &mut usize,
+    bounded: &str, cls: BuiltinClass, pos: usize, flags: RegexFlags,
+    negated: bool, decomp: bool, step_budget: &mut usize,
 ) -> Result<Option<usize>, RegexRuntimeError> {
-    let Some(end) = next_unit_end_budgeted(input, pos, match_end, ascii, step_budget)? else { return Ok(None) };
+    let Some(end) = next_unit_end_budgeted(bounded, pos, bounded.len(), flags.ascii, step_budget)? else { return Ok(None) };
     let hit = if end == pos + 1 {
-        ((builtin_ascii_mask(cls, ignore_case) >> input.as_bytes()[pos]) & 1) != 0
+        ((builtin_ascii_mask(cls, flags.ignore_case) >> bounded.as_bytes()[pos]) & 1) != 0
     } else {
-        let raw = input[pos..end].chars().next().unwrap();
-        cls.matches_char(if !ascii && decomp { canon_decomp_1(raw).unwrap_or(raw) } else { raw }, ignore_case, ascii)
+        let raw = bounded[pos..end].chars().next().unwrap();
+        cls.matches_char(if !flags.ascii && decomp { canon_decomp_1(raw).unwrap_or(raw) } else { raw }, flags.ignore_case, flags.ascii)
     };
     Ok((hit != negated).then_some(end))
 }
@@ -433,15 +435,15 @@ pub fn match_builtin(
                 (if ascii { ch.is_ascii_alphabetic() } else { ch.is_alphabetic() }) || ch == '_'
             };
             if !valid_first { return Ok(None); }
-            Ok(Some(scan_char_pred_run(input, match_end, first_end, ascii, BUILTIN_ASCII_MASK[BuiltinClass::Word as usize], true, is_word_char, step_budget)?))
+            Ok(Some(scan_char_pred_run(&input[..match_end], first_end, ascii, BUILTIN_ASCII_MASK[BuiltinClass::Word as usize], true, is_word_char, step_budget)?))
         }
-        other => match_single_builtin(input, match_end, other, pos, flags.ignore_case, ascii, false, true, step_budget),
+        other => match_single_builtin(&input[..match_end], other, pos, flags, false, true, step_budget),
     }
 }
 
 #[inline]
 pub fn match_neg_builtin(input: &str, match_end: usize, cls: BuiltinClass, pos: usize, flags: RegexFlags, step_budget: &mut usize) -> Result<Option<usize>, RegexRuntimeError> {
-    match_single_builtin(input, match_end, cls, pos, flags.ignore_case, flags.ascii, true, true, step_budget)
+    match_single_builtin(&input[..match_end], cls, pos, flags, true, true, step_budget)
 }
 
 #[inline]
@@ -453,66 +455,52 @@ pub fn match_logical_newline(input: &str, match_end: usize, pos: usize, ascii: b
 
 #[inline]
 pub fn match_not_newline(input: &str, match_end: usize, pos: usize, ascii: bool, step_budget: &mut usize) -> Result<Option<usize>, RegexRuntimeError> {
-    match_single_builtin(input, match_end, BuiltinClass::VSpace, pos, false, ascii, true, false, step_budget)
+    match_single_builtin(&input[..match_end], BuiltinClass::VSpace, pos, RegexFlags { ascii, ..RegexFlags::default() }, true, false, step_budget)
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn match_compiled_class(
-    input: &str, match_end: usize, masks: AsciiMask4, pos: usize, flags: RegexFlags,
-    step_budget: &mut usize, alloc_budget: usize, alloc_used: usize,
+    ctx: AtomCtx<'_>, masks: AsciiMask4, pos: usize, step_budget: &mut usize,
     match_char: impl FnOnce(char, bool) -> bool, match_grapheme: impl FnOnce(&str, bool) -> bool,
 ) -> Result<Option<usize>, RegexRuntimeError> {
-    let Some(end) = next_unit_end_budgeted(input, pos, match_end, flags.ascii, step_budget)? else { return Ok(None) };
+    let Some(end) = next_unit_end_budgeted(ctx.input, pos, ctx.match_end, ctx.flags.ascii, step_budget)? else { return Ok(None) };
     let hit = if end == pos + 1 {
-        ((masks.for_flags(flags) >> input.as_bytes()[pos]) & 1) != 0
-    } else if flags.ascii {
-        match_char(input[pos..end].chars().next().unwrap(), flags.ignore_case)
+        ((masks.for_flags(ctx.flags) >> ctx.input.as_bytes()[pos]) & 1) != 0
+    } else if ctx.flags.ascii {
+        match_char(ctx.input[pos..end].chars().next().unwrap(), ctx.flags.ignore_case)
     } else {
-        match_grapheme(&grapheme_nfc(&input[pos..end], step_budget, alloc_budget, alloc_used)?, flags.ignore_case)
+        match_grapheme(&grapheme_nfc(&ctx.input[pos..end], ctx, step_budget)?, ctx.flags.ignore_case)
     };
     Ok(hit.then_some(end))
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn match_char_set(
-    input: &str, match_end: usize, cs: &CompiledCharSet, pos: usize, flags: RegexFlags,
-    step_budget: &mut usize, alloc_budget: usize, alloc_used: usize,
+pub(super) fn match_char_set(
+    ctx: AtomCtx<'_>, cs: &CompiledCharSet, pos: usize, step_budget: &mut usize,
 ) -> Result<Option<usize>, RegexRuntimeError> {
-    match_compiled_class(
-        input, match_end, cs.masks, pos, flags, step_budget, alloc_budget, alloc_used,
-        |ch, ic| cs.set.matches(ch, ic, true), |g, ic| cs.set.matches_grapheme(g, ic),
-    )
+    match_compiled_class(ctx, cs.masks, pos, step_budget, |ch, ic| cs.set.matches(ch, ic, true), |g, ic| cs.set.matches_grapheme(g, ic))
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn match_composite_class(
-    input: &str, match_end: usize, cc: &CompiledCompositeClass, pos: usize, flags: RegexFlags,
-    step_budget: &mut usize, alloc_budget: usize, alloc_used: usize,
+pub(super) fn match_composite_class(
+    ctx: AtomCtx<'_>, cc: &CompiledCompositeClass, pos: usize, step_budget: &mut usize,
 ) -> Result<Option<usize>, RegexRuntimeError> {
-    match_compiled_class(
-        input, match_end, cc.masks, pos, flags, step_budget, alloc_budget, alloc_used,
-        |ch, ic| cc.class.matches(ch, ic, true), |g, ic| cc.class.matches_grapheme(g, ic),
-    )
+    match_compiled_class(ctx, cc.masks, pos, step_budget, |ch, ic| cc.class.matches(ch, ic, true), |g, ic| cc.class.matches_grapheme(g, ic))
 }
 
 /// Matches a single unit of a [`RepeatAtom`] (fallback for non-ASCII / `\r\n` units).
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn match_repeat_atom_one(
-    module: &BytecodeModule, atom: RepeatAtom, input: &str, match_end: usize, pos: usize,
-    flags: RegexFlags, step_budget: &mut usize, alloc_budget: usize, alloc_used: usize,
+    module: &BytecodeModule, ctx: AtomCtx<'_>, atom: RepeatAtom, pos: usize, step_budget: &mut usize,
 ) -> Result<Option<usize>, RegexRuntimeError> {
     match atom {
-        RepeatAtom::LitAsciiByte(b) => match_ascii_byte_budgeted(input, match_end, b, pos, flags, step_budget, alloc_budget, alloc_used),
-        RepeatAtom::AnyChar => next_unit_end_budgeted(input, pos, match_end, flags.ascii, step_budget),
-        RepeatAtom::NotNewline => match_not_newline(input, match_end, pos, flags.ascii, step_budget),
-        RepeatAtom::CharBuiltin(cls) => match_builtin(input, match_end, SliceContext::full_document(), cls, pos, flags, step_budget),
-        RepeatAtom::NegBuiltin(cls) => match_neg_builtin(input, match_end, cls, pos, flags, step_budget),
-        RepeatAtom::Class(id) => match_char_set(input, match_end, &module.char_sets[id as usize], pos, flags, step_budget, alloc_budget, alloc_used),
-        RepeatAtom::CompositeClass(id) => match_composite_class(input, match_end, &module.composite_classes[id as usize], pos, flags, step_budget, alloc_budget, alloc_used),
+        RepeatAtom::LitAsciiByte(b) => match_ascii_byte_budgeted(ctx, b, pos, step_budget),
+        RepeatAtom::AnyChar => next_unit_end_budgeted(ctx.input, pos, ctx.match_end, ctx.flags.ascii, step_budget),
+        RepeatAtom::NotNewline => match_not_newline(ctx.input, ctx.match_end, pos, ctx.flags.ascii, step_budget),
+        RepeatAtom::CharBuiltin(cls) => match_builtin(ctx.input, ctx.match_end, SliceContext::full_document(), cls, pos, ctx.flags, step_budget),
+        RepeatAtom::NegBuiltin(cls) => match_neg_builtin(ctx.input, ctx.match_end, cls, pos, ctx.flags, step_budget),
+        RepeatAtom::Class(id) => match_char_set(ctx, &module.char_sets[id as usize], pos, step_budget),
+        RepeatAtom::CompositeClass(id) => match_composite_class(ctx, &module.composite_classes[id as usize], pos, step_budget),
     }
 }
 
@@ -522,24 +510,23 @@ pub struct RepeatScanResult { pub end_pos: usize, pub count: usize, pub stopped_
 /// Tight inline byte-scanning loop for pure single-atom repetitions (both `:a` and
 /// flat-ASCII runs inside Unicode mode), ticking `step_budget` every 64 units.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn scan_repeat_atom(
-    module: &BytecodeModule, atom: RepeatAtom, input: &str, match_end: usize, start_pos: usize,
-    max: Option<usize>, flags: RegexFlags, step_budget: &mut usize, alloc_budget: usize, alloc_used: usize,
+pub(super) fn scan_repeat_atom(
+    module: &BytecodeModule, ctx: AtomCtx<'_>, atom: RepeatAtom, start_pos: usize,
+    max: Option<usize>, step_budget: &mut usize,
 ) -> Result<RepeatScanResult, RegexRuntimeError> {
-    let (bytes, mask, max_reps) = (&input.as_bytes()[..match_end], atom.ascii_mask(module, flags), max.unwrap_or(usize::MAX));
+    let (bytes, mask, max_reps) = (&ctx.input.as_bytes()[..ctx.match_end], atom.ascii_mask(module, ctx.flags), max.unwrap_or(usize::MAX));
     let (mut cur, mut count, mut all_single_byte) = (start_pos, 0usize, true);
     while count < max_reps {
-        if cur >= match_end {
+        if cur >= ctx.match_end {
             return Ok(RepeatScanResult { end_pos: cur, count, stopped_by_mismatch: true, all_single_byte });
         }
-        if is_flat_ascii_unit(bytes, cur, match_end, flags.ascii) {
+        if is_flat_ascii_unit(bytes, cur, ctx.match_end, ctx.flags.ascii) {
             if ((mask >> bytes[cur]) & 1) == 0 {
                 return Ok(RepeatScanResult { end_pos: cur, count, stopped_by_mismatch: true, all_single_byte });
             }
             cur += 1;
         } else {
-            let Some(next) = match_repeat_atom_one(module, atom, input, match_end, cur, flags, step_budget, alloc_budget, alloc_used)? else {
+            let Some(next) = match_repeat_atom_one(module, ctx, atom, cur, step_budget)? else {
                 return Ok(RepeatScanResult { end_pos: cur, count, stopped_by_mismatch: true, all_single_byte });
             };
             all_single_byte &= next - cur == 1;
@@ -552,22 +539,22 @@ pub fn scan_repeat_atom(
 }
 
 /// Re-scans exact unit end offsets for a multi-byte `RepeatAtom` match of `target_count` units.
-#[allow(clippy::too_many_arguments)]
-pub fn collect_repeat_atom_offsets(
-    module: &BytecodeModule, atom: RepeatAtom, input: &str, match_end: usize, start_pos: usize,
-    target_count: usize, flags: RegexFlags, step_budget: &mut usize, alloc_budget: usize, alloc_used: &mut usize,
+pub(super) fn collect_repeat_atom_offsets(
+    module: &BytecodeModule, ctx: AtomCtx<'_>, atom: RepeatAtom, start_pos: usize,
+    target_count: usize, step_budget: &mut usize, alloc_used: &mut usize,
 ) -> Result<Vec<usize>, RegexRuntimeError> {
-    let bytes = &input.as_bytes()[..match_end];
+    let bytes = &ctx.input.as_bytes()[..ctx.match_end];
     let needed = target_count.saturating_add(1);
     let next_used = alloc_used.saturating_add(needed.saturating_mul(core::mem::size_of::<usize>()));
-    if next_used > alloc_budget { return Err(RegexRuntimeError::OutputLimitExceeded(alloc_budget)); }
+    if next_used > ctx.alloc_budget { return Err(RegexRuntimeError::OutputLimitExceeded(ctx.alloc_budget)); }
     *alloc_used = next_used;
     let mut offsets = Vec::with_capacity(needed);
     offsets.push(start_pos);
     let mut cur = start_pos;
+    let step_ctx = AtomCtx { alloc_used: *alloc_used, ..ctx };
     for i in 1..=target_count {
-        if is_flat_ascii_unit(bytes, cur, match_end, flags.ascii) { cur += 1; }
-        else { cur = match_repeat_atom_one(module, atom, input, match_end, cur, flags, step_budget, alloc_budget, *alloc_used)?.unwrap_or(cur); }
+        if is_flat_ascii_unit(bytes, cur, ctx.match_end, ctx.flags.ascii) { cur += 1; }
+        else { cur = match_repeat_atom_one(module, step_ctx, atom, cur, step_budget)?.unwrap_or(cur); }
         offsets.push(cur);
         if (i & 63) == 0 { tick_budget(step_budget)?; }
     }

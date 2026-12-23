@@ -268,6 +268,43 @@ fn push_symbol_ref_occurrence(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn push_trait_ref(
+    trait_name: &str,
+    span: &Span,
+    user_source: &Arc<Source>,
+    index: &DefIndex,
+    hovers: &mut HoverSink<'_>,
+    definitions: &mut Vec<DefinitionLink>,
+    occurrences: &mut Vec<SymbolOccurrence>,
+) {
+    if !is_user_span(span, user_source) {
+        return;
+    }
+    let Some((target, target_path, summary, doc)) = index.trait_defs.get(trait_name) else {
+        return;
+    };
+    let origin = find_ident_subrange(span, trait_name);
+    definitions.push(DefinitionLink {
+        origin,
+        target: *target,
+        target_path: target_path.clone(),
+    });
+    hovers.push(origin, format_sig_hover(trait_name, summary, doc.as_deref()));
+    let (key, is_exp) = index.trait_rename_key(trait_name, target_path.as_deref(), *target);
+    occurrences.push(SymbolOccurrence {
+        key,
+        name: trait_name.to_string(),
+        range: origin,
+        role: OccurrenceRole::Reference,
+        kind: SymbolKindTag::Trait,
+        is_exported: is_exp,
+        is_builtin: false,
+        target_path: target_path.clone(),
+        target_range: Some(*target),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_type_expr_refs(
     root: &Spanned<TypeExpr>,
     user_source: &Arc<Source>,
@@ -338,38 +375,15 @@ fn collect_type_expr_refs(
                 ty,
             } => {
                 for c in constraints {
-                    if is_user_span(&c.span, user_source) {
-                        if let Some((target, target_path, summary, doc)) =
-                            index.trait_defs.get(&c.trait_name)
-                        {
-                            let origin = find_ident_subrange(&c.span, &c.trait_name);
-                            definitions.push(DefinitionLink {
-                                origin,
-                                target: *target,
-                                target_path: target_path.clone(),
-                            });
-                            hovers.push(
-                                origin,
-                                format_sig_hover(&c.trait_name, summary, doc.as_deref()),
-                            );
-                            let (key, is_exp) = index.trait_rename_key(
-                                &c.trait_name,
-                                target_path.as_deref(),
-                                *target,
-                            );
-                            occurrences.push(SymbolOccurrence {
-                                key,
-                                name: c.trait_name.clone(),
-                                range: origin,
-                                role: OccurrenceRole::Reference,
-                                kind: SymbolKindTag::Trait,
-                                is_exported: is_exp,
-                                is_builtin: false,
-                                target_path: target_path.clone(),
-                                target_range: Some(*target),
-                            });
-                        }
-                    }
+                    push_trait_ref(
+                        &c.trait_name,
+                        &c.span,
+                        user_source,
+                        index,
+                        hovers,
+                        definitions,
+                        occurrences,
+                    );
                 }
                 stack.push(ty);
                 for hf in has_fields.iter().rev() {
@@ -1071,71 +1085,25 @@ pub(super) fn collect_hovers_and_refs(
                     }
                 }
                 Base::Impl(imp) => {
-                    if is_user_span(&imp.trait_span, user_source) {
-                        if let Some((target, target_path, summary, doc)) =
-                            index.trait_defs.get(&imp.trait_name)
-                        {
-                            let origin = find_ident_subrange(&imp.trait_span, &imp.trait_name);
-                            definitions.push(DefinitionLink {
-                                origin,
-                                target: *target,
-                                target_path: target_path.clone(),
-                            });
-                            hovers.push(
-                                origin,
-                                format_sig_hover(&imp.trait_name, summary, doc.as_deref()),
-                            );
-                            let (key, is_exp) = index.trait_rename_key(
-                                &imp.trait_name,
-                                target_path.as_deref(),
-                                *target,
-                            );
-                            occurrences.push(SymbolOccurrence {
-                                key,
-                                name: imp.trait_name.clone(),
-                                range: origin,
-                                role: OccurrenceRole::Reference,
-                                kind: SymbolKindTag::Trait,
-                                is_exported: is_exp,
-                                is_builtin: false,
-                                target_path: target_path.clone(),
-                                target_range: Some(*target),
-                            });
-                        }
-                    }
+                    push_trait_ref(
+                        &imp.trait_name,
+                        &imp.trait_span,
+                        user_source,
+                        index,
+                        hovers,
+                        definitions,
+                        occurrences,
+                    );
                     for c in &imp.constraints {
-                        if is_user_span(&c.span, user_source) {
-                            if let Some((target, target_path, summary, doc)) =
-                                index.trait_defs.get(&c.trait_name)
-                            {
-                                let origin = find_ident_subrange(&c.span, &c.trait_name);
-                                definitions.push(DefinitionLink {
-                                    origin,
-                                    target: *target,
-                                    target_path: target_path.clone(),
-                                });
-                                hovers.push(
-                                    origin,
-                                    format_sig_hover(&c.trait_name, summary, doc.as_deref()),
-                                );
-                                let (key, is_exp) = index.trait_rename_key(
-                                    &c.trait_name,
-                                    target_path.as_deref(),
-                                    *target,
-                                );
-                                occurrences.push(SymbolOccurrence {
-                                    key,
-                                    name: c.trait_name.clone(),
-                                    range: origin,
-                                    role: OccurrenceRole::Reference,
-                                    kind: SymbolKindTag::Trait,
-                                    is_exported: is_exp,
-                                    is_builtin: false,
-                                    target_path: target_path.clone(),
-                                    target_range: Some(*target),
-                                });
-                            }
-                        }
+                        push_trait_ref(
+                            &c.trait_name,
+                            &c.span,
+                            user_source,
+                            index,
+                            hovers,
+                            definitions,
+                            occurrences,
+                        );
                     }
                     for (m_name, m_span, body) in imp.methods.iter().rev() {
                         stack.push(HoverWork::Node(body));

@@ -15,8 +15,8 @@ std = mod do
         is-abs :: String -> Bool
         is-abs = p -> str-starts-with "/" p
 
-        ; Internal O(N) helper collapsing `.` and `..` segments cleanly via
-        ; right-to-left parent-skip cancellation and O(1) amortized CoW append.
+        ;; Internal O(N) helper collapsing `.` and `..` segments cleanly via
+        ;; right-to-left parent-skip cancellation and O(1) amortized CoW append.
         collapse-segments = (abs, segs) -> do
             push-ups = (n, acc) -> if n <= 0 do acc else push-ups (n - 1, [..acc, ".."]) end
             step = (remaining, skip, acc) -> match remaining do
@@ -70,18 +70,18 @@ std = mod do
             | [first, ..rest] -> reduce (acc seg -> join acc seg) (normalize first) rest
         end
 
-        ; Internal helper finding the last `/` scalar index in `p`.
-        last-slash-index = p -> do
-            chars = str-scalars p
+        ;; Internal helper finding the last `needle` scalar index in `s`.
+        last-scalar-index = (needle, s) -> do
+            chars = str-scalars s
             go = (idx, last-idx, rem) -> match rem do
                 | [] -> last-idx
-                | ["/", ..rest] -> go (idx + 1, Some idx, rest)
+                | [ch, ..rest] if ch == needle -> go (idx + 1, Some idx, rest)
                 | [_, ..rest] -> go (idx + 1, last-idx, rest)
             end
             go (0, None, chars)
         end
 
-        ; Strips trailing `/` characters except when the entire path is `/`.
+        ;; Strips trailing `/` characters except when the entire path is `/`.
         strip-trailing-slashes = p -> do
             go = s -> if str-scalar-len s > 1 and str-ends-with "/" s do
                 go (str-scalar-slice 0 (str-scalar-len s - 1) s)
@@ -100,7 +100,7 @@ std = mod do
             if cleaned == "/" do
                 ("/", "")
             else
-                match last-slash-index cleaned do
+                match last-scalar-index ("/", cleaned) do
                     | None -> (".", cleaned)
                     | Some 0 -> ("/", str-scalar-slice 1 (str-scalar-len cleaned) cleaned)
                     | Some idx -> (
@@ -119,18 +119,10 @@ std = mod do
         basename :: String -> String
         basename = p -> (split p).1
 
-        ; Internal helper finding the last `.` scalar index in a basename (`> 0`).
-        last-dot-index = name -> do
-            chars = str-scalars name
-            go = (idx, last-idx, rem) -> match rem do
-                | [] -> last-idx
-                | [".", ..rest] -> go (idx + 1, Some idx, rest)
-                | [_, ..rest] -> go (idx + 1, last-idx, rest)
-            end
-            match go (0, None, chars) do
-                | Some 0 -> None
-                | other -> other
-            end
+        ;; Internal helper finding the last `.` scalar index in a basename (`> 0`).
+        last-dot-index = name -> match last-scalar-index (".", name) do
+            | Some 0 -> None
+            | other -> other
         end
 
         ;;; Returns the file extension of `p` including the leading `.` (e.g. `Some ".kk"`),
@@ -177,7 +169,7 @@ std = mod do
             end
         end
 
-        ; Drops common leading segments from two normalized segment lists.
+        ;; Drops common leading segments from two normalized segment lists.
         drop-common-prefix = (xs, ys) -> match (xs, ys) do
             | ([a, ..ra], [b, ..rb]) if a == b -> drop-common-prefix (ra, rb)
             | _ -> (xs, ys)

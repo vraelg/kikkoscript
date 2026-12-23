@@ -615,8 +615,8 @@ impl Compiler {
     }
 
     fn field(&mut self, record: &Spanned<SST>, name: &str, span: &Span) -> Result<(), Syntax> {
-        // Seam 2 (Wave 10): move overwritten field out of uniquely-owned dead
-        // record-update base in-place (`TakeField` / `TakeFieldAt`).
+        // Move an overwritten field out of a uniquely-owned dead record-update
+        // base in-place (`TakeField` / `TakeFieldAt`).
         if let SST::Base(Base::Symbol(sym)) = &record.item {
             let site = self.sym_visit_count;
             if self.move_plan.should_take_field(site) {

@@ -276,7 +276,7 @@ Crate authors have **two complementary tools** for exposing recoverable conditio
 Here is the complete, live-tested `.kk` companion shim pattern (simulating the Rust `Vault-Fetch` effect with an `on-effect` stub so `kk test` executes every line):
 
 ```kk
-; --- Companion `.kk` shim shipped alongside a Rust crate (e.g. `vault/src/lib.kk`) ---
+;; --- Companion `.kk` shim shipped alongside a Rust crate (e.g. `vault/src/lib.kk`) ---
 
 effect Vault-Fetch
 
@@ -291,12 +291,12 @@ type Vault-Error =
 vault = mod do
     @pub { try-fetch, fetch }
 
-    ; Layer 1: explicit Result API for callers who want Rust-style `match` handling.
+    ;;; Layer 1: explicit Result API for callers who want Rust-style `match` handling.
     try-fetch = key -> Vault-Fetch key
 
-    ; Layer 2: Condition + Restart API built on top of `Vault-Fetch`.
-    ; Callers (in `.kk` via `on-raise`, or in Rust via `Host::on_condition`)
-    ; can retry, swap the key, or supply a fallback without unwinding the stack.
+    ;;; Layer 2: Condition + Restart API built on top of `Vault-Fetch`.
+    ;;; Callers (in `.kk` via `on-raise`, or in Rust via `Host::on_condition`)
+    ;;; can retry, swap the key, or supply a fallback without unwinding the stack.
     fetch = key -> do
         attempt = cur-key -> match Vault-Fetch cur-key do
             | Ok entry -> entry
@@ -318,10 +318,10 @@ vault = mod do
     end
 end
 
-; --- Application code calling `vault.fetch` (oblivious to recovery policy) ---
+;; --- Application code calling `vault.fetch` (oblivious to recovery policy) ---
 load-pair = -> (vault.fetch 'primary-key', vault.fetch 'transient-key')
 
-; --- Simulate the Rust crate's `on_effect::<VaultFetch, Result<SecretEntry, VaultError>, _>` ---
+;; --- Simulate the Rust crate's `on_effect::<VaultFetch, Result<SecretEntry, VaultError>, _>` ---
 with-mock-rust-vault = thunk -> do
     mut transient-calls = 0
     do
@@ -349,8 +349,8 @@ with-mock-rust-vault = thunk -> do
     end
 end
 
-; Policy 1 (in-script `on-raise`): redirect `:vault/not-found` via `:use-key` and
-; retry `:vault/rate-limited` in place without unwinding `load-pair`.
+;; Policy 1 (in-script `on-raise`): redirect `:vault/not-found` via `:use-key` and
+;; retry `:vault/rate-limited` in place without unwinding `load-pair`.
 (first-entry, second-entry) = with-mock-rust-vault (-> do
     on-raise err do
         | (:vault/not-found, _)    -> err.restart :use-key 'backup-key'
@@ -360,8 +360,8 @@ end
 end)
 assert-eq (first-entry.key-name, second-entry.version) ('backup-key', 9)
 
-; Policy 2 (`with-default` from prelude): any condition offering `:use-value`
-; plugs straight into standard KikkoScript combinators.
+;; Policy 2 (`with-default` from prelude): any condition offering `:use-value`
+;; plugs straight into standard KikkoScript combinators.
 fallback = Secret-Entry { key-name = 'offline-default', version = 0 }
 recovered = with-mock-rust-vault (-> with-default fallback (-> vault.fetch 'missing-key'))
 assert-eq recovered fallback

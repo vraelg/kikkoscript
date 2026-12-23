@@ -1,6 +1,85 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::type_complexity)]
 
+pub(crate) mod test_helpers {
+    use std::{
+        fs,
+        future::Future,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
+        let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kk_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    pub(crate) fn find_program(names: &[&str]) -> Option<String> {
+        for candidate in names {
+            if Path::new(candidate).exists() {
+                return Some((*candidate).to_string());
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for candidate in names {
+                    let p = dir.join(candidate);
+                    if p.is_file() {
+                        return Some(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn noop_waker() -> Waker {
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        Waker::from(Arc::new(NoopWake))
+    }
+
+    pub(crate) fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = std::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("test future unexpectedly returned Pending"),
+        }
+    }
+
+    pub(crate) fn drive_async<F: Future>(fut: F) -> (F::Output, usize) {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = std::pin::pin!(fut);
+        let mut polls = 0usize;
+        loop {
+            polls += 1;
+            assert!(polls < 10_000, "async future did not settle");
+            if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+                return (out, polls);
+            }
+        }
+    }
+}
+
 mod doctests;
 mod dogfood_experiments;
 mod effects_and_conditions;

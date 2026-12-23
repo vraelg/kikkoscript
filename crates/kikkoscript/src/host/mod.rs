@@ -36,7 +36,7 @@ use crate::{
         Inject,
         Source,
         Span,
-        EffectRow, RowVarId, Ty, TyVarId,
+        Ty, TyVarId,
         EffectType,
     },
     compat::*,
@@ -82,7 +82,7 @@ pub use types::{
 
 #[cfg(feature = "std")]
 use exec::ExecPolicy;
-use module::wrap_typed_host_fn;
+use module::{insert_raw_fn, insert_typed_fn};
 #[cfg(feature = "std")]
 use par::ParPolicy;
 #[cfg(feature = "std")]
@@ -250,20 +250,15 @@ impl<'a> Host<'a> {
     /// Registers a single custom `.ii` tagged literal handler on this host
     /// (builder style).
     pub fn with_ii_tag<F>(
-        self,
+        mut self,
         tag: impl Into<String>,
         handler: F,
     ) -> Result<Self, crate::ii::IIError>
     where
         F: Fn(crate::ii::IIValue) -> Result<crate::ii::IIValue, String> + Send + Sync + 'static,
     {
-        let mut reg = self
-            .ii_tags
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(crate::ii::TagRegistry::new);
-        reg.register(tag, handler)?;
-        Ok(self.with_ii_tags(reg))
+        self.register_ii_tag(tag, handler)?;
+        Ok(self)
     }
 
     /// Registers a single custom `.ii` tagged literal handler on this host in
@@ -513,16 +508,7 @@ impl<'a> Host<'a> {
         F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
     {
         let fn_name = name.into();
-        let wrapped = wrap_typed_host_fn(fn_name.clone(), true, func);
-        self.globals.insert(fn_name.clone(), wrapped);
-        self.global_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(A::ty()),
-                ret: Box::new(R::ty()),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_typed_fn(&mut self.globals, &mut self.global_tys, fn_name.clone(), fn_name, true, func);
         self
     }
 
@@ -536,16 +522,7 @@ impl<'a> Host<'a> {
         F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
     {
         let fn_name = name.into();
-        let wrapped = wrap_typed_host_fn(fn_name.clone(), false, func);
-        self.globals.insert(fn_name.clone(), wrapped);
-        self.global_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(A::ty()),
-                ret: Box::new(R::ty()),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_typed_fn(&mut self.globals, &mut self.global_tys, fn_name.clone(), fn_name, false, func);
         self
     }
 
@@ -563,16 +540,7 @@ impl<'a> Host<'a> {
         F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
     {
         let fn_name = name.into();
-        self.globals
-            .insert(fn_name.clone(), Data::host_fn(fn_name.clone(), func));
-        self.global_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(Ty::Var(TyVarId(0))),
-                ret: Box::new(Ty::Var(TyVarId(0))),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_raw_fn(&mut self.globals, &mut self.global_tys, fn_name.clone(), fn_name, true, func);
         self
     }
 
@@ -583,16 +551,7 @@ impl<'a> Host<'a> {
         F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
     {
         let fn_name = name.into();
-        self.globals
-            .insert(fn_name.clone(), Data::impure_host_fn(fn_name.clone(), func));
-        self.global_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(Ty::Var(TyVarId(0))),
-                ret: Box::new(Ty::Var(TyVarId(0))),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_raw_fn(&mut self.globals, &mut self.global_tys, fn_name.clone(), fn_name, false, func);
         self
     }
 

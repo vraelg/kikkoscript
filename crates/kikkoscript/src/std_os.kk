@@ -370,7 +370,7 @@ std = mod do
         sleep-ms :: Int -> () can Clock-Sleep
         sleep-ms = ms -> Clock-Sleep ms
 
-        ; Pure Howard Hinnant civil-from-days UTC ISO-8601 formatter (zero `mut`).
+        ;; Pure Howard Hinnant civil-from-days UTC ISO-8601 formatter (zero `mut`).
         pad2 = n -> if n < 10 do "0${n}" else to-string n end
         pad3 = n -> if n < 10 do "00${n}" else if n < 100 do "0${n}" else to-string n end
         pad4 = n -> if n < 10 do "000${n}" else if n < 100 do "00${n}" else if n < 1000 do "0${n}" else to-string n end

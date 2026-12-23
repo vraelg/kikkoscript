@@ -77,7 +77,7 @@ impl<'a> Host<'a> {
     /// `std.par.{ par-map, par-filter, par-flat-map }`).
     ///
     /// Sealed by default in [`Host::sandbox`] and [`Host::new`]. Every callback
-    /// invoked via `Par-Map` is checked both statically (Design 3 pure arrow
+    /// invoked via `Par-Map` is checked both statically (pure arrow
     /// `a -> b`) and dynamically (rejecting any closure capturing a shared
     /// outer `mut` cell). Worker threads are capped by
     /// [`Host::with_max_parallel_threads`] (defaulting to
@@ -742,259 +742,26 @@ fn charge_shared_data_bytes(
     val: &Data,
     shared_mem: &std::sync::atomic::AtomicUsize,
 ) -> Result<(), HostError> {
-    use crate::common::{
-        Upvalue, UpvalueCell,
-        sync::lock_unpoisoned,
-    };
+    use crate::vm::fiber::{estimate_data_heap_bytes, DataHeapEstimateError};
     use std::sync::atomic::Ordering;
-    const MAX_PAR_OUTPUT_NODES: usize = 250_000;
-    enum Work<'a> {
-        Borrowed(&'a Data),
-        Owned(Data),
-    }
+
     let remaining = shared_mem.load(Ordering::Acquire);
-    let mut visited: HashSet<(u8, usize, usize)> = HashSet::new();
-    let mut visited_cells: HashSet<u64> = HashSet::new();
-    let mut visited_groups: HashSet<u64> = HashSet::new();
-    let mut seen_list_backings: HashSet<usize> = HashSet::new();
-    let mut bytes = core::mem::size_of::<Data>();
-    if bytes > remaining {
-        return Err(HostError::Runtime(Trace::error(
-            "Resource",
-            &format!(
-                "Parallel memory budget exceeded ({} bytes requested, {} bytes remaining)",
-                bytes, remaining
-            ),
-            vec![],
-        )));
-    }
-    let mut visits = 0usize;
-    let mut stack: Vec<Work<'_>> = vec![Work::Borrowed(val)];
-
-    macro_rules! charge_or_fail {
-        ($delta:expr) => {{
-            let delta: usize = $delta;
-            match bytes.checked_add(delta) {
-                Some(next) if next <= remaining => {
-                    bytes = next;
-                }
-                other => {
-                    let req = other.unwrap_or(usize::MAX);
-                    return Err(HostError::Runtime(Trace::error(
-                        "Resource",
-                        &format!(
-                            "Parallel memory budget exceeded ({} bytes requested, {} bytes remaining)",
-                            req, remaining
-                        ),
-                        vec![],
-                    )));
-                }
-            }
-        }};
-    }
-
-    macro_rules! check_node_cap {
-        ($adding:expr) => {{
-            let adding: usize = $adding;
-            if visits
-                .saturating_add(stack.len())
-                .saturating_add(adding)
-                > MAX_PAR_OUTPUT_NODES
-            {
-                return Err(HostError::Runtime(Trace::error(
-                    "Resource",
-                    "Parallel output exceeded value node budget",
-                    vec![],
-                )));
-            }
-        }};
-    }
-
-    while let Some(item) = stack.pop() {
-        let d: &Data = match &item {
-            Work::Borrowed(x) => x,
-            Work::Owned(x) => x,
-        };
-        visits += 1;
-        if visits > MAX_PAR_OUTPUT_NODES {
-            return Err(HostError::Runtime(Trace::error(
+    let bytes = estimate_data_heap_bytes(val, core::mem::size_of::<Data>(), remaining, 0)
+        .map_err(|err| match err {
+            DataHeapEstimateError::BytesExceeded(req) => HostError::Runtime(Trace::error(
+                "Resource",
+                &format!(
+                    "Parallel memory budget exceeded ({} bytes requested, {} bytes remaining)",
+                    req, remaining
+                ),
+                vec![],
+            )),
+            DataHeapEstimateError::NodeLimitExceeded => HostError::Runtime(Trace::error(
                 "Resource",
                 "Parallel output exceeded value node budget",
                 vec![],
-            )));
-        }
-        if let Data::List(ls) = d {
-            // Inspect `Data::List` via `seen_list_backings` before `heap_identity`
-            // deduplication so distinct `Arc<LargeListSlice>` descriptors sharing
-            // the same visible window remain individually accounted while still
-            // deduplicating both descriptor and backing pointers in O(1).
-            if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
-                if seen_list_backings.insert(desc_ptr) {
-                    charge_or_fail!(ls.large_descriptor_bytes());
-                }
-            }
-            if seen_list_backings.insert(ls.backing_ptr()) {
-                let backing = ls.backing_slice();
-                charge_or_fail!(backing.len().saturating_mul(core::mem::size_of::<Data>()));
-                check_node_cap!(backing.len());
-                for x in backing {
-                    stack.push(Work::Owned(x.clone()));
-                }
-            }
-            continue;
-        }
-        if let Some(id) = d.heap_identity() {
-            if !visited.insert(id) {
-                continue;
-            }
-        }
-        match d {
-            Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
-                charge_or_fail!(s.heap_backing_bytes());
-            }
-            Data::Bytes(b) => {
-                charge_or_fail!(b.heap_backing_bytes());
-            }
-            Data::FloatArray(f) => {
-                charge_or_fail!(f.len().saturating_mul(core::mem::size_of::<f64>()));
-            }
-            Data::Regex(rx) => {
-                charge_or_fail!(rx.source.len().saturating_add(core::mem::size_of::<Data>()));
-            }
-            Data::Rat(_) => {
-                charge_or_fail!(core::mem::size_of::<crate::common::Rat>());
-            }
-            Data::UserData(_) | Data::HostFn(_) => {
-                charge_or_fail!(64);
-            }
-            Data::Closure(c) => {
-                charge_or_fail!(core::mem::size_of::<Closure>()
-                    .saturating_add(
-                        c.captures
-                            .len()
-                            .saturating_mul(core::mem::size_of::<Upvalue>()),
-                    )
-                    .saturating_add(
-                        c.partial_args
-                            .len()
-                            .saturating_mul(core::mem::size_of::<Data>()),
-                    ));
-                check_node_cap!(c.partial_args.len());
-                for arg in &c.partial_args {
-                    stack.push(Work::Owned(arg.clone()));
-                }
-                for up in &c.captures {
-                    match up {
-                        Upvalue::Strong(cell) => {
-                            if visited_cells.insert(cell.id()) {
-                                charge_or_fail!(core::mem::size_of::<UpvalueCell>());
-                                if let Some(v) = lock_unpoisoned(&cell.slot).clone() {
-                                    check_node_cap!(1);
-                                    stack.push(Work::Owned(v));
-                                }
-                            }
-                        }
-                        Upvalue::WeakGroup { group, .. } => {
-                            if let Some(strong) = group.upgrade() {
-                                if visited_groups.insert(strong.id()) {
-                                    let guard = lock_unpoisoned(&strong.slots);
-                                    let non_empty = guard.iter().filter(|o| o.is_some()).count();
-                                    if visits
-                                        .saturating_add(stack.len())
-                                        .saturating_add(non_empty)
-                                        > MAX_PAR_OUTPUT_NODES
-                                    {
-                                        drop(guard);
-                                        return Err(HostError::Runtime(Trace::error(
-                                            "Resource",
-                                            "Parallel output exceeded value node budget",
-                                            vec![],
-                                        )));
-                                    }
-                                    for v in guard.iter().flatten() {
-                                        stack.push(Work::Owned(v.clone()));
-                                    }
-                                    drop(guard);
-                                }
-                            }
-                        }
-                    }
-                }
-                for grp in &c.rec_groups {
-                    if visited_groups.insert(grp.id()) {
-                        let guard = lock_unpoisoned(&grp.slots);
-                        let non_empty = guard.iter().filter(|o| o.is_some()).count();
-                        if visits
-                            .saturating_add(stack.len())
-                            .saturating_add(non_empty)
-                            > MAX_PAR_OUTPUT_NODES
-                        {
-                            drop(guard);
-                            return Err(HostError::Runtime(Trace::error(
-                                "Resource",
-                                "Parallel output exceeded value node budget",
-                                vec![],
-                            )));
-                        }
-                        for v in guard.iter().flatten() {
-                            stack.push(Work::Owned(v.clone()));
-                        }
-                        drop(guard);
-                    }
-                }
-            }
-            Data::PartialBuiltin(pb) => {
-                charge_or_fail!(pb
-                    .args()
-                    .len()
-                    .saturating_add(2)
-                    .saturating_mul(core::mem::size_of::<Data>()));
-                check_node_cap!(pb.args().len());
-                for arg in pb.args() {
-                    stack.push(Work::Owned(arg.clone()));
-                }
-            }
-            Data::List(_) => unreachable!("Data::List handled above"),
-            Data::Tuple(xs) => {
-                charge_or_fail!(xs.len().saturating_mul(core::mem::size_of::<Data>()));
-                check_node_cap!(xs.len());
-                for x in xs.iter() {
-                    stack.push(Work::Owned(x.clone()));
-                }
-            }
-            Data::Record(r) => {
-                charge_or_fail!(r.len().saturating_mul(core::mem::size_of::<Data>() + 24));
-                check_node_cap!(r.len());
-                for (k, v) in r.iter() {
-                    charge_or_fail!(k.len());
-                    stack.push(Work::Owned(v.clone()));
-                }
-            }
-            Data::Map(m) => {
-                charge_or_fail!(m
-                    .len()
-                    .saturating_mul(core::mem::size_of::<Data>() * 2 + 24));
-                check_node_cap!(m.len().saturating_mul(2));
-                for (k, v) in m.iter() {
-                    stack.push(Work::Owned(k.clone()));
-                    stack.push(Work::Owned(v.clone()));
-                }
-            }
-            Data::Set(s) => {
-                charge_or_fail!(s.len().saturating_mul(core::mem::size_of::<Data>() + 24));
-                check_node_cap!(s.len());
-                for x in s.iter() {
-                    stack.push(Work::Owned(x.clone()));
-                }
-            }
-            Data::Label(l) => {
-                charge_or_fail!(l.0.len().saturating_add(core::mem::size_of::<Data>()));
-                check_node_cap!(1);
-                stack.push(Work::Owned(l.1.clone()));
-            }
-            _ => {}
-        }
-    }
+            )),
+        })?;
     if bytes == 0 {
         return Ok(());
     }

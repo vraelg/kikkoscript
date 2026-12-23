@@ -1,5 +1,4 @@
 use std::{
-    fs,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,6 +18,7 @@ use crate::{
     cli::TestOpts,
     deps::ResolveOptions,
     doc::{load_workspace_member_candidates, select_referenced_siblings},
+    fs_walk::{collect_optional_dir_files, WalkOptions, TEST_SKIP_DIRS},
     manifest::WorkspaceContext,
     SOURCE,
 };
@@ -237,20 +237,13 @@ fn run_test_source_filtered(
     results
 }
 
-fn run_test_closure(
-    case_name: String,
-    closure: Closure,
-    span: kikkoscript::Span,
-) -> TestCaseResult {
-    let mut fiber = Fiber::init_call(closure, Data::Unit, span)
-        .with_step_budget(2_000_000)
-        .with_max_frames(256);
+fn run_test_fiber(fiber: Fiber) -> Result<Data, String> {
+    let mut fiber = fiber.with_step_budget(2_000_000).with_max_frames(256);
     let mut out = Vec::new();
     let mut input: Option<ResumeSignal> = None;
-
-    let outcome = loop {
+    loop {
         match fiber.resume_signal(input) {
-            Ok(Step::Done(_)) => break Ok(()),
+            Ok(Step::Done(val)) => return Ok(val),
             Ok(Step::Effect(mut eff)) => {
                 if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
                     match res {
@@ -258,30 +251,41 @@ fn run_test_closure(
                             input = Some(ResumeSignal::Value(val));
                             continue;
                         }
-                        Err(msg) => break Err(msg.to_string()),
+                        Err(msg) => return Err(msg.to_string()),
                     }
                 }
-                break Err(format_condition_failure(&eff));
+                return Err(format_condition_failure(&eff));
             }
-            Err(trace) => break Err(trace.to_string()),
-            Ok(_) => break Err("unexpected VM fiber step".to_string()),
+            Err(trace) => return Err(trace.to_string()),
+            Ok(_) => return Err("unexpected VM fiber step".to_string()),
         }
-    };
+    }
+}
 
+fn outcome_to_case(name: String, outcome: Result<(), String>) -> TestCaseResult {
     match outcome {
         Ok(()) => TestCaseResult {
-            name: case_name,
+            name,
             passed: true,
             ignored: false,
             detail: None,
         },
         Err(detail) => TestCaseResult {
-            name: case_name,
+            name,
             passed: false,
             ignored: false,
             detail: Some(detail),
         },
     }
+}
+
+fn run_test_closure(
+    case_name: String,
+    closure: Closure,
+    span: kikkoscript::Span,
+) -> TestCaseResult {
+    let outcome = run_test_fiber(Fiber::init_call(closure, Data::Unit, span)).map(|_| ());
+    outcome_to_case(case_name, outcome)
 }
 
 fn run_test_source_with_siblings(
@@ -342,44 +346,8 @@ fn run_test_source_with_siblings(
                     }]
                 }
             };
-            let mut fiber = Fiber::init(closure)
-                .with_step_budget(2_000_000)
-                .with_max_frames(256);
-            let mut out = Vec::new();
-            let mut input: Option<ResumeSignal> = None;
-            let outcome = loop {
-                match fiber.resume_signal(input) {
-                    Ok(Step::Done(_)) => break Ok(()),
-                    Ok(Step::Effect(mut eff)) => {
-                        if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
-                            match res {
-                                Ok(val) => {
-                                    input = Some(ResumeSignal::Value(val));
-                                    continue;
-                                }
-                                Err(msg) => break Err(msg.to_string()),
-                            }
-                        }
-                        break Err(format_condition_failure(&eff));
-                    }
-                    Err(trace) => break Err(trace.to_string()),
-                    Ok(_) => break Err("unexpected VM fiber step".to_string()),
-                }
-            };
-            results.push(match outcome {
-                Ok(()) => TestCaseResult {
-                    name: label.to_string(),
-                    passed: true,
-                    ignored: false,
-                    detail: None,
-                },
-                Err(detail) => TestCaseResult {
-                    name: label.to_string(),
-                    passed: false,
-                    ignored: false,
-                    detail: Some(detail),
-                },
-            });
+            let outcome = run_test_fiber(Fiber::init(closure)).map(|_| ());
+            results.push(outcome_to_case(label.to_string(), outcome));
         } else {
             let tail = if test_names.len() == 1 {
                 test_names[0].clone()
@@ -400,31 +368,7 @@ fn run_test_source_with_siblings(
                     }]
                 }
             };
-            let mut fiber = Fiber::init(init_closure)
-                .with_step_budget(2_000_000)
-                .with_max_frames(256);
-            let mut out = Vec::new();
-            let mut input: Option<ResumeSignal> = None;
-            let eval_res = loop {
-                match fiber.resume_signal(input) {
-                    Ok(Step::Done(val)) => break Ok(val),
-                    Ok(Step::Effect(mut eff)) => {
-                        if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
-                            match res {
-                                Ok(val) => {
-                                    input = Some(ResumeSignal::Value(val));
-                                    continue;
-                                }
-                                Err(msg) => break Err(msg.to_string()),
-                            }
-                        }
-                        break Err(format_condition_failure(&eff));
-                    }
-                    Err(trace) => break Err(trace.to_string()),
-                    Ok(_) => break Err("unexpected VM fiber step".to_string()),
-                }
-            };
-            let collected = match eval_res {
+            let collected = match run_test_fiber(Fiber::init(init_closure)) {
                 Ok(val) => {
                     if test_names.len() == 1 {
                         vec![val]
@@ -494,85 +438,18 @@ fn collect_files_with_ext(
     reject_symlinks: bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    let clean_dir = crate::manifest::strip_trailing_slashes(dir);
-    match fs::symlink_metadata(&clean_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(format!(
-                "Could not inspect directory '{}': {}",
-                clean_dir.display(),
-                e
-            ))
-        }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Security error: `{}` cannot be a symlink",
-                    clean_dir.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!("Expected directory at '{}'", clean_dir.display()));
-            }
-        }
-    }
-    collect_files_with_ext_depth(&clean_dir, ext, suffix_filter, reject_symlinks, out, 0)
-}
-
-fn collect_files_with_ext_depth(
-    dir: &Path,
-    ext: &str,
-    suffix_filter: Option<&[&str]>,
-    reject_symlinks: bool,
-    out: &mut Vec<PathBuf>,
-    depth: usize,
-) -> Result<(), String> {
-    const MAX_TEST_DIR_DEPTH: usize = 64;
-    if depth > MAX_TEST_DIR_DEPTH {
-        return Err(format!(
-            "Directory recursion limit ({}) exceeded at '{}'",
-            MAX_TEST_DIR_DEPTH,
-            dir.display()
-        ));
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("Could not read directory '{}': {}", dir.display(), e))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-
-    for path in paths {
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("Could not inspect '{}': {}", path.display(), e))?;
-        if meta.file_type().is_symlink() {
-            if reject_symlinks {
-                return Err(format!(
-                    "Security error: `{}` cannot be a symlink",
-                    path.display()
-                ));
-            }
-            continue;
-        }
-        if meta.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if matches!(name, ".git" | ".umibudo" | "target" | "result" | "node_modules") {
-                    continue;
-                }
-            }
-            collect_files_with_ext_depth(&path, ext, suffix_filter, reject_symlinks, out, depth + 1)?;
-        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            let matches_filter = match suffix_filter {
-                None => true,
-                Some(suffixes) => path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| suffixes.iter().any(|suf| name.ends_with(suf))),
-            };
-            if matches_filter {
-                out.push(path);
-            }
-        }
-    }
-    Ok(())
+    collect_optional_dir_files(
+        dir,
+        &WalkOptions {
+            extensions: &[ext],
+            suffixes: suffix_filter,
+            skip_dirs: TEST_SKIP_DIRS,
+            skip_hidden_dirs: false,
+            reject_symlinks,
+            ignore_stat_errors: false,
+        },
+        out,
+    )
 }
 
 fn is_markdown_path(path: &Path) -> bool {
@@ -941,6 +818,7 @@ pub fn test(path: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn runs_multiple_condition_powered_tests_and_formats_failures() {

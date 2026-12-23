@@ -28,7 +28,7 @@ pub const EMBEDDED_EXEC_MAGIC_V1: &[u8; 8] = b"KKBEXEC1";
 /// Fixed 24-byte legacy trailer: `[payload_len: u64 BE][sha256_prefix: 8][magic: 8]`.
 const FOOTER_V1_LEN: usize = 24;
 
-/// Wave 5 authenticated 8-byte trailer magic binding `.kkb` v2 bytecode and
+/// Authenticated 8-byte trailer magic binding `.kkb` v2 bytecode and
 /// `.ii` capability policy together under a full 256-bit SHA-256 digest.
 pub const EMBEDDED_EXEC_MAGIC: &[u8; 8] = b"KKBEXEC2";
 /// Fixed 56-byte trailer: `[kkb_len: u64 BE][meta_len: u64 BE][sha256: 32][magic: 8]`.

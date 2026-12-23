@@ -10,8 +10,8 @@ use core::cmp::{Ordering, Reverse};
 use super::{
     atoms::{collect_repeat_atom_offsets, first_set_may_match_at, scan_repeat_atom, RepeatScanResult},
     exec::{
-        vec_push_delta_bytes, AtomicLitKind, AtomicOutcome, Mark, Vm, CALL_FLAG_WS_WRAPPER,
-        MAX_SUB_VM_DEPTH,
+        vec_push_delta_bytes, AtomicLitKind, AtomicOutcome, CallArgs, Mark, Vm,
+        CALL_FLAG_WS_WRAPPER, MAX_SUB_VM_DEPTH,
     },
     ir::{
         BytecodeModule, LtmScore, MatchSignal, Op, Pc, QuantSpec, VmRuleArg, CALL_FLAG_SILENT,
@@ -90,16 +90,16 @@ fn inherit_cut_flags(dst: &mut LtmScore, src: LtmScore) {
     if src.has_cut() { dst.cut_alt |= src.cut_alt; dst.cut_rule |= src.cut_rule; }
 }
 
+#[derive(Clone, Copy)]
+struct ProbePos { pos: usize, depth: usize, score: LtmScore }
+
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn build_conj_score(
-    base: LtmScore, start_pos: usize, end: usize, lit_inc: usize, any_full_lit: bool,
-    terminated: bool, cut_alt: bool, cut_rule: bool, ambiguous: bool,
-) -> LtmScore {
+fn build_conj_score(base: LtmScore, delta: usize, lit_inc: usize, any_full_lit: bool) -> LtmScore {
     LtmScore {
-        decl_len: base.decl_len + end.saturating_sub(start_pos),
+        decl_len: base.decl_len + delta,
         lit_prefix: if base.still_lit { base.lit_prefix + lit_inc } else { base.lit_prefix },
-        still_lit: base.still_lit && any_full_lit, terminated, cut_alt, cut_rule, ambiguous,
+        still_lit: base.still_lit && any_full_lit,
+        ..base
     }
 }
 
@@ -115,10 +115,10 @@ enum ProbeRet { Prefix(Option<(usize, LtmScore)>), Endpoints(Vec<(usize, LtmScor
 enum ProbeTask {
     Seq { pc: Pc, pos: usize, depth: usize, score: LtmScore, single_op: bool },
     Endpoints { pc: Pc, pos: usize, depth: usize, score: LtmScore, whole_seq: bool },
-    QuantDfsStart { qid: u32, base_lit_prefix: usize, start_pos: usize, start_score: LtmScore, start_count: usize, depth: usize },
-    SubLookahead { positive: bool, body_pc: Pc, join_pc: Pc, pos: usize, depth: usize, score: LtmScore, single_op: bool },
+    QuantDfsStart { qid: u32, base_lit_prefix: usize, at: ProbePos, start_count: usize },
+    SubLookahead { positive: bool, body_pc: Pc, join_pc: Pc, at: ProbePos, single_op: bool },
     SubLookbehind { lb_id: u32, pos: usize, depth: usize, score: LtmScore, single_op: bool },
-    SubRule { rid: RuleId, call_flags: u8, args_start: u32, args_len: u16, is_ws: bool, next_pc: Pc, pos: usize, depth: usize, score: LtmScore, single_op: bool },
+    SubRule { rid: RuleId, call_flags: u8, args_spec: Option<(u32, u16)>, next_pc: Pc, at: ProbePos, single_op: bool },
     Deliver(ProbeRet),
 }
 
@@ -160,11 +160,11 @@ struct QuantPrefixState {
 }
 
 impl QuantPrefixState {
-    #[allow(clippy::too_many_arguments)]
-    fn reset(&mut self, qid: u32, has_tail: bool, tail_pc: Pc, depth: usize, base_score: LtmScore, pos: usize, cur_score: LtmScore) {
+    fn reset(&mut self, qid: u32, q: QuantSpec, has_tail: bool, depth: usize, base_score: LtmScore, pos: usize) {
+        let cur_score = LtmScore { still_lit: base_score.still_lit && q.body_is_fixed_lit, ..base_score };
         let (mut candidates, mut dfs_entries) = (core::mem::take(&mut self.candidates), core::mem::take(&mut self.dfs_entries));
         candidates.clear(); dfs_entries.clear();
-        *self = QuantPrefixState { qid, has_tail, tail_pc, depth, base_score, cur_pos: pos, cur_score, iter_pos: pos, iter_score: cur_score, candidates, dfs_entries, ..Default::default() };
+        *self = QuantPrefixState { qid, has_tail, tail_pc: q.join_pc, depth, base_score, cur_pos: pos, cur_score, iter_pos: pos, iter_score: cur_score, candidates, dfs_entries, ..Default::default() };
     }
 }
 
@@ -328,16 +328,17 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    #[allow(clippy::vec_box, clippy::too_many_arguments)]
-    fn take_quant_prefix(&mut self, pool: &mut Vec<Box<QuantPrefixState>>, qid: u32, has_tail: bool, tail_pc: Pc, depth: usize, base_score: LtmScore, pos: usize, cur_score: LtmScore) -> Result<Box<QuantPrefixState>, RegexRuntimeError> {
+    #[allow(clippy::vec_box)]
+    fn take_quant_prefix(&mut self, pool: &mut Vec<Box<QuantPrefixState>>, qid: u32, has_tail: bool, depth: usize, base_score: LtmScore, pos: usize) -> Result<Box<QuantPrefixState>, RegexRuntimeError> {
         let mut b = match pool.pop() { Some(r) => r, None => { self.charge_alloc(core::mem::size_of::<QuantPrefixState>())?; Box::default() } };
-        b.reset(qid, has_tail, tail_pc, depth, base_score, pos, cur_score);
+        b.reset(qid, self.module.quants[qid as usize], has_tail, depth, base_score, pos);
         Ok(b)
     }
 
-    #[allow(clippy::vec_box, clippy::too_many_arguments)]
-    fn take_quant_greedy_ends(&mut self, pool: &mut Vec<Box<QuantGreedyEndsState>>, qid: u32, depth: usize, base_lit_prefix: usize, pos: usize, cur_score: LtmScore, phase: QuantGreedyEndsPhase) -> Result<Box<QuantGreedyEndsState>, RegexRuntimeError> {
+    #[allow(clippy::vec_box)]
+    fn take_quant_greedy_ends(&mut self, pool: &mut Vec<Box<QuantGreedyEndsState>>, qid: u32, depth: usize, base_lit_prefix: usize, pos: usize, cur_score: LtmScore) -> Result<Box<QuantGreedyEndsState>, RegexRuntimeError> {
         let mut b = match pool.pop() { Some(r) => r, None => { self.charge_alloc(core::mem::size_of::<QuantGreedyEndsState>())?; Box::default() } };
+        let phase = if self.module.quants[qid as usize].sep_pc.is_none() { QuantGreedyEndsPhase::Body } else { QuantGreedyEndsPhase::Dfs };
         b.reset(qid, depth, base_lit_prefix, pos, cur_score, phase);
         Ok(b)
     }
@@ -361,15 +362,14 @@ impl<'a> Vm<'a> {
     #[inline]
     fn scan_fast_atom_ltm(&mut self, q: QuantSpec, pos: usize) -> Result<RepeatScanResult, RegexRuntimeError> {
         let atom = q.fast_atom.unwrap();
-        let scan = scan_repeat_atom(self.module, atom, self.input, self.match_end, pos, q.max, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?;
+        let scan = scan_repeat_atom(self.module, self.atom_ctx(), atom, pos, q.max, &mut self.step_budget)?;
         if self.diag_enabled && scan.stopped_by_mismatch { self.note_failure_op(scan.end_pos, atom.to_op())?; }
         Ok(scan)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn enter_probe_rule(
         &mut self, stack: &mut Vec<ProbeFrame>, rid: RuleId, param_frame: Option<alloc::sync::Arc<[alloc::string::String]>>,
-        saved_cut_alt: bool, saved_cut_rule: bool, mode: RestoreRuleMode, pos: usize, depth: usize, score: LtmScore,
+        saved_cuts: (bool, bool), mode: RestoreRuleMode, at: ProbePos,
     ) -> Result<ProbeTask, RegexRuntimeError> {
         let delta = vec_push_delta_bytes(&self.s.param_stack).saturating_add(vec_push_delta_bytes(stack));
         if delta > 0 { self.charge_alloc(delta)?; }
@@ -377,24 +377,23 @@ impl<'a> Vm<'a> {
         let prev_flags = core::mem::replace(&mut self.flags, crule.flags);
         let prev_rid = core::mem::replace(&mut self.current_rule_id, rid);
         self.s.param_stack.push(param_frame);
-        stack.push(ProbeFrame::RestoreRule { prev_flags, prev_rid, pushed_param: true, saved_cut_alt, saved_cut_rule, mode });
+        stack.push(ProbeFrame::RestoreRule { prev_flags, prev_rid, pushed_param: true, saved_cut_alt: saved_cuts.0, saved_cut_rule: saved_cuts.1, mode });
         Ok(match mode {
-            RestoreRuleMode::Prefix => ProbeTask::seq(crule.entry_pc, pos, depth + 1, score),
-            RestoreRuleMode::AtomicPrefix | RestoreRuleMode::AtomicEndpoints => ProbeTask::ends(crule.entry_pc, pos, depth + 1, LtmScore { ambiguous: false, ..score }, true),
+            RestoreRuleMode::Prefix => ProbeTask::seq(crule.entry_pc, at.pos, at.depth + 1, at.score),
+            RestoreRuleMode::AtomicPrefix | RestoreRuleMode::AtomicEndpoints => ProbeTask::ends(crule.entry_pc, at.pos, at.depth + 1, LtmScore { ambiguous: false, ..at.score }, true),
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_enter_probe_rule(
-        &mut self, stack: &mut Vec<ProbeFrame>, rid: RuleId, args: &[VmRuleArg], pos: usize, depth: usize,
-        score: LtmScore, mode: RestoreRuleMode, cont_pc: Option<Pc>, single_op: bool,
+        &mut self, stack: &mut Vec<ProbeFrame>, rid: RuleId, args: &[VmRuleArg], at: ProbePos,
+        mode: RestoreRuleMode, cont: Option<(Pc, bool)>,
     ) -> Result<Option<ProbeTask>, RegexRuntimeError> {
-        if depth >= self.max_depth { return Err(RegexRuntimeError::MaxDepthExceeded); }
+        if at.depth >= self.max_depth { return Err(RegexRuntimeError::MaxDepthExceeded); }
         let crule = self.module.rule(rid);
-        if !self.diag_enabled && self.module.use_first_sets && args.is_empty() && !first_set_may_match_at(self.input, self.match_end, crule.first_set, pos) { return Ok(None); }
-        let eval_args = if args.is_empty() { None } else { let Some(ea) = self.eval_param_frame(args, false)? else { return Ok(None) }; ea };
-        if let Some(npc) = cont_pc { self.push_seq_cont(stack, single_op, npc, depth)?; }
-        Ok(Some(self.enter_probe_rule(stack, rid, eval_args, score.cut_alt, score.cut_rule, mode, pos, depth, score)?))
+        if !self.diag_enabled && self.module.use_first_sets && args.is_empty() && !first_set_may_match_at(self.input, self.match_end, crule.first_set, at.pos) { return Ok(None); }
+        let eval_args = if args.is_empty() { None } else { let Some(ea) = self.eval_param_frame(CallArgs::Explicit(args))? else { return Ok(None) }; ea };
+        if let Some((npc, single_op)) = cont { self.push_seq_cont(stack, single_op, npc, at.depth)?; }
+        Ok(Some(self.enter_probe_rule(stack, rid, eval_args, (at.score.cut_alt, at.score.cut_rule), mode, at)?))
     }
 
     fn next_alt_longest_branch(&mut self, table_id: u32, pos: usize, next_bi: &mut u32, mask: &mut Option<u64>, filter_vec: bool) -> Result<Option<usize>, RegexRuntimeError> {
@@ -518,7 +517,7 @@ impl<'a> Vm<'a> {
         st.had_ambiguous_sep = true;
         if st.has_tail && st.count >= q.min && st.candidates.last().is_some_and(|&(p, _)| p == st.cur_pos) { st.candidates.pop(); }
         st.phase = QuantPrefixPhase::Dfs;
-        Ok(ProbeTask::QuantDfsStart { qid: st.qid, base_lit_prefix: st.base_score.lit_prefix, start_pos: st.cur_pos, start_score: st.cur_score, start_count: st.count, depth: st.depth })
+        Ok(ProbeTask::QuantDfsStart { qid: st.qid, base_lit_prefix: st.base_score.lit_prefix, at: ProbePos { pos: st.cur_pos, depth: st.depth, score: st.cur_score }, start_count: st.count })
     }
 
     fn advance_quant_dfs(&mut self, st: &mut QuantDfsState) -> Result<Option<ProbeTask>, RegexRuntimeError> {
@@ -616,11 +615,13 @@ impl<'a> Vm<'a> {
         Ok(None)
     }
 
-    #[allow(clippy::vec_box, clippy::too_many_arguments)]
+    #[allow(clippy::vec_box)]
     fn enter_quant_prefix_fast_atom(
         &mut self, stack: &mut Vec<ProbeFrame>, pool: &mut Vec<Box<QuantPrefixState>>,
-        qid: u32, q: QuantSpec, pos: usize, depth: usize, score: LtmScore, has_tail: bool,
+        qid: u32, at: ProbePos, has_tail: bool,
     ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
+        let q = self.module.quants[qid as usize];
+        let (pos, depth, score) = (at.pos, at.depth, at.score);
         let scan = self.scan_fast_atom_ltm(q, pos)?;
         if scan.count < q.min { return Ok(None); }
         let mut end_score = apply_fast_atom_score(q, score, scan.end_pos - pos);
@@ -629,8 +630,7 @@ impl<'a> Vm<'a> {
             return Ok(Some((scan.end_pos, end_score)));
         }
         if scan.count == q.min { return Ok(Some((scan.end_pos, end_score))); }
-        let cur_score = LtmScore { still_lit: score.still_lit && q.body_is_fixed_lit, ..score };
-        let mut st = self.take_quant_prefix(pool, qid, true, q.join_pc, depth, score, pos, cur_score)?;
+        let mut st = self.take_quant_prefix(pool, qid, true, depth, score, pos)?;
         if scan.all_single_byte {
             for k in q.min..=scan.count {
                 if (k - q.min) & 63 == 0 { self.tick()?; }
@@ -638,7 +638,7 @@ impl<'a> Vm<'a> {
                 st.candidates.push((pos + k, LtmScore { decl_len: score.decl_len + k, still_lit: false, ..score }));
             }
         } else {
-            let offsets = collect_repeat_atom_offsets(self.module, q.fast_atom.unwrap(), self.input, self.match_end, pos, scan.count, self.flags, &mut self.step_budget, self.alloc_budget, &mut self.alloc_used)?;
+            let offsets = collect_repeat_atom_offsets(self.module, self.atom_ctx(), q.fast_atom.unwrap(), pos, scan.count, &mut self.step_budget, &mut self.alloc_used)?;
             for &p in &offsets[q.min..=scan.count] {
                 self.charge_vec_push(&st.candidates)?;
                 st.candidates.push((p, LtmScore { decl_len: score.decl_len + (p - pos), still_lit: false, ..score }));
@@ -658,28 +658,27 @@ impl<'a> Vm<'a> {
         if scan.all_single_byte {
             for k in (lo..=scan.count).rev() { self.push_decl_endpoint(&mut out, pos + k, apply_fast_atom_score(q, start_score, k))?; }
         } else {
-            let offsets = collect_repeat_atom_offsets(self.module, q.fast_atom.unwrap(), self.input, self.match_end, pos, scan.count, self.flags, &mut self.step_budget, self.alloc_budget, &mut self.alloc_used)?;
+            let offsets = collect_repeat_atom_offsets(self.module, self.atom_ctx(), q.fast_atom.unwrap(), pos, scan.count, &mut self.step_budget, &mut self.alloc_used)?;
             for &p in offsets[lo..=scan.count].iter().rev() { self.push_decl_endpoint(&mut out, p, apply_fast_atom_score(q, start_score, p - pos))?; }
         }
         Ok(out)
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn exec_probe_sub_lookahead(
-        &mut self, positive: bool, body_pc: Pc, join_pc: Pc, pos: usize, depth: usize, score: LtmScore, single_op: bool,
+        &mut self, positive: bool, body_pc: Pc, join_pc: Pc, at: ProbePos, single_op: bool,
     ) -> Result<ProbeTask, RegexRuntimeError> {
         if self.sub_vm_depth >= MAX_SUB_VM_DEPTH { return Err(RegexRuntimeError::MaxDepthExceeded); }
         let m = self.mark();
         let (saved_cf, saved_gf) = if self.diag_enabled { (self.committed_fail.clone(), self.goal_fail.clone()) } else { (None, None) };
-        let (saved_end, saved_rd) = (core::mem::replace(&mut self.match_end, self.input.len()), core::mem::replace(&mut self.rule_depth, depth));
+        let (saved_end, saved_rd) = (core::mem::replace(&mut self.match_end, self.input.len()), core::mem::replace(&mut self.rule_depth, at.depth));
         self.suppress_failures += 1; self.sub_vm_depth += 1;
-        let res = self.run_sub_region_dynamic(body_pc, pos, None);
+        let res = self.run_sub_region_dynamic(body_pc, at.pos, None);
         self.sub_vm_depth -= 1; self.suppress_failures -= 1; self.rule_depth = saved_rd; self.match_end = saved_end; self.rewind(m);
         if self.diag_enabled { self.committed_fail = saved_cf; self.goal_fail = saved_gf; }
         if matches!(res?, MatchSignal::Matched(_)) != positive { return Ok(ProbeTask::prefix(None)); }
-        if single_op { return Ok(ProbeTask::prefix(Some((pos, score)))); }
-        Ok(ProbeTask::seq(join_pc, pos, depth, score))
+        if single_op { return Ok(ProbeTask::prefix(Some((at.pos, at.score)))); }
+        Ok(ProbeTask::seq(join_pc, at.pos, at.depth, at.score))
     }
 
     #[inline(never)]
@@ -696,34 +695,32 @@ impl<'a> Vm<'a> {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn exec_probe_sub_rule(
-        &mut self, rid: RuleId, call_flags: u8, args_start: u32, args_len: u16, is_ws: bool,
-        next_pc: Pc, pos: usize, depth: usize, mut score: LtmScore, single_op: bool,
+        &mut self, rid: RuleId, call_flags: u8, args_spec: Option<(u32, u16)>,
+        next_pc: Pc, mut at: ProbePos, single_op: bool,
     ) -> Result<ProbeTask, RegexRuntimeError> {
-        let args = if is_ws { &[] } else { self.module.rule_args_slice(args_start, args_len) };
-        let (m, saved_rd) = (self.mark(), core::mem::replace(&mut self.rule_depth, depth));
-        let res = self.run_subrule_from_ltm(rid, call_flags, args, pos);
+        let args = match args_spec { Some((s, l)) => self.module.rule_args_slice(s, l), None => &[] };
+        let (m, saved_rd) = (self.mark(), core::mem::replace(&mut self.rule_depth, at.depth));
+        let res = self.run_subrule_from_ltm(rid, call_flags, args, at.pos);
         self.rule_depth = saved_rd; self.rewind(m);
         let MatchSignal::Matched(end) = res? else { return Ok(ProbeTask::prefix(None)) };
-        let next_pos = if is_ws {
-            score.decl_len += end - pos; score.still_lit = false; end
+        let next_pos = if args_spec.is_none() {
+            at.score.decl_len += end - at.pos; at.score.still_lit = false; end
         } else {
-            pos
+            at.pos
         };
-        if single_op { return Ok(ProbeTask::prefix(Some((next_pos, score)))); }
-        Ok(ProbeTask::seq(next_pc, next_pos, depth, score))
+        if single_op { return Ok(ProbeTask::prefix(Some((next_pos, at.score)))); }
+        Ok(ProbeTask::seq(next_pc, next_pos, at.depth, at.score))
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn start_quant_dfs(
         &mut self, stack: &mut Vec<ProbeFrame>, qid: u32, base_lit_prefix: usize,
-        start_pos: usize, start_score: LtmScore, start_count: usize, depth: usize,
+        at: ProbePos, start_count: usize,
     ) -> Result<ProbeTask, RegexRuntimeError> {
         self.charge_alloc(core::mem::size_of::<QuantDfsState>())?;
-        let mut st = Box::new(QuantDfsState { qid, base_lit_prefix, depth, ..Default::default() });
-        let next = match self.try_push_quant_dfs_frame(&mut st, start_pos, start_score, start_count)? {
+        let mut st = Box::new(QuantDfsState { qid, base_lit_prefix, depth: at.depth, ..Default::default() });
+        let next = match self.try_push_quant_dfs_frame(&mut st, at.pos, at.score, start_count)? {
             Some(t) => Some(t),
             None => self.advance_quant_dfs(&mut st)?,
         };
@@ -739,17 +736,17 @@ impl<'a> Vm<'a> {
             task = match task {
                 ProbeTask::Seq { pc, pos, depth, score, single_op } => self.step_probe_seq(scratch, pc, pos, depth, score, single_op)?,
                 ProbeTask::Endpoints { pc, pos, depth, score, whole_seq } => self.step_probe_endpoints(scratch, pc, pos, depth, score, whole_seq)?,
-                ProbeTask::QuantDfsStart { qid, base_lit_prefix, start_pos, start_score, start_count, depth } => {
-                    self.start_quant_dfs(&mut scratch.stack, qid, base_lit_prefix, start_pos, start_score, start_count, depth)?
+                ProbeTask::QuantDfsStart { qid, base_lit_prefix, at, start_count } => {
+                    self.start_quant_dfs(&mut scratch.stack, qid, base_lit_prefix, at, start_count)?
                 }
-                ProbeTask::SubLookahead { positive, body_pc, join_pc, pos, depth, score, single_op } => {
-                    self.exec_probe_sub_lookahead(positive, body_pc, join_pc, pos, depth, score, single_op)?
+                ProbeTask::SubLookahead { positive, body_pc, join_pc, at, single_op } => {
+                    self.exec_probe_sub_lookahead(positive, body_pc, join_pc, at, single_op)?
                 }
                 ProbeTask::SubLookbehind { lb_id, pos, depth, score, single_op } => {
                     self.exec_probe_sub_lookbehind(lb_id, pos, depth, score, single_op)?
                 }
-                ProbeTask::SubRule { rid, call_flags, args_start, args_len, is_ws, next_pc, pos, depth, score, single_op } => {
-                    self.exec_probe_sub_rule(rid, call_flags, args_start, args_len, is_ws, next_pc, pos, depth, score, single_op)?
+                ProbeTask::SubRule { rid, call_flags, args_spec, next_pc, at, single_op } => {
+                    self.exec_probe_sub_rule(rid, call_flags, args_spec, next_pc, at, single_op)?
                 }
                 ProbeTask::Deliver(ret) => match self.deliver_probe_ret(scratch, ret)? {
                     Ok(next) => next,
@@ -809,19 +806,19 @@ impl<'a> Vm<'a> {
                     pc = q.join_pc;
                 }
                 Op::Lookahead { positive, body_pc, join_pc } => {
-                    return Ok(ProbeTask::SubLookahead { positive, body_pc, join_pc, pos, depth, score, single_op });
+                    return Ok(ProbeTask::SubLookahead { positive, body_pc, join_pc, at: ProbePos { pos, depth, score }, single_op });
                 }
                 Op::Lookbehind(lb_id) => {
                     return Ok(ProbeTask::SubLookbehind { lb_id, pos, depth, score, single_op });
                 }
                 Op::SigSpace { ws_rid: Some(rid) } => {
                     return Ok(ProbeTask::SubRule {
-                        rid, call_flags: CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, args_start: 0, args_len: 0,
-                        is_ws: true, next_pc: pc + 1, pos, depth, score, single_op,
+                        rid, call_flags: CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, args_spec: None,
+                        next_pc: pc + 1, at: ProbePos { pos, depth, score }, single_op,
                     });
                 }
                 Op::BuiltinOrRule { override_rid: Some(rid), .. } => {
-                    return Ok(self.try_enter_probe_rule(stack, rid, &[], pos, depth, score, RestoreRuleMode::Prefix, Some(pc + 1), single_op)?.unwrap_or_else(|| ProbeTask::prefix(None)));
+                    return Ok(self.try_enter_probe_rule(stack, rid, &[], ProbePos { pos, depth, score }, RestoreRuleMode::Prefix, Some((pc + 1, single_op)))?.unwrap_or_else(|| ProbeTask::prefix(None)));
                 }
                 Op::PosCapBegin { end_pc, .. } | Op::NamedCapBegin { end_pc, .. } | Op::LtmGroupBegin { end_pc } => {
                     self.push_seq_cont(stack, single_op, end_pc + 1, depth)?;
@@ -879,7 +876,7 @@ impl<'a> Vm<'a> {
                         owner_rid, pos, depth, score, branch_score, next_ci, mask, best: None, match_count: 0,
                     })))?;
                     let fwd = self.s.param_stack.last().cloned().flatten();
-                    return self.enter_probe_rule(stack, cid, fwd, false, false, RestoreRuleMode::Prefix, pos, depth, branch_score);
+                    return self.enter_probe_rule(stack, cid, fwd, (false, false), RestoreRuleMode::Prefix, ProbePos { pos, depth, score: branch_score });
                 }
                 Op::ConjOrdered(table_id) | Op::ConjLongest(table_id) => {
                     let tbl = &self.module.conj_tables[table_id as usize];
@@ -921,7 +918,7 @@ impl<'a> Vm<'a> {
                             if !has_tail { return Ok(ProbeTask::prefix(Some((pos, score)))); }
                             pc = q.join_pc; continue;
                         }
-                        match self.enter_quant_prefix_fast_atom(stack, &mut scratch.quant_prefix_pool, qid, q, pos, depth, score, has_tail)? {
+                        match self.enter_quant_prefix_fast_atom(stack, &mut scratch.quant_prefix_pool, qid, ProbePos { pos, depth, score }, has_tail)? {
                             None => return Ok(ProbeTask::prefix(None)),
                             Some((usize::MAX, _)) => {
                                 let Some(ProbeFrame::QuantPrefix(mut st)) = stack.pop() else { unreachable!() };
@@ -935,9 +932,8 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    let cur_score = LtmScore { still_lit: score.still_lit && q.body_is_fixed_lit, ..score };
-                    let mut st = self.take_quant_prefix(&mut scratch.quant_prefix_pool, qid, has_tail, q.join_pc, depth, score, pos, cur_score)?;
-                    if q.min == 0 { self.record_quant_cand(&mut st, pos, cur_score)?; }
+                    let mut st = self.take_quant_prefix(&mut scratch.quant_prefix_pool, qid, has_tail, depth, score, pos)?;
+                    if q.min == 0 { let cs = st.cur_score; self.record_quant_cand(&mut st, pos, cs)?; }
                     let t = self.step_quant_prefix_loop(&mut st)?;
                     self.finish_or_push_quant_prefix(stack, &mut scratch.quant_prefix_pool, st, &t)?;
                     return Ok(t);
@@ -945,12 +941,12 @@ impl<'a> Vm<'a> {
                 Op::CallRule { rid, flags, args_start, args_len } => {
                     if (flags & CALL_FLAG_ZERO_WIDTH) != 0 {
                         return Ok(ProbeTask::SubRule {
-                            rid, call_flags: flags | CALL_FLAG_SILENT, args_start, args_len,
-                            is_ws: false, next_pc: pc + 1, pos, depth, score, single_op,
+                            rid, call_flags: flags | CALL_FLAG_SILENT, args_spec: Some((args_start, args_len)),
+                            next_pc: pc + 1, at: ProbePos { pos, depth, score }, single_op,
                         });
                     }
                     let args = self.module.rule_args_slice(args_start, args_len);
-                    return Ok(self.try_enter_probe_rule(stack, rid, args, pos, depth, score, RestoreRuleMode::Prefix, Some(pc + 1), single_op)?.unwrap_or_else(|| ProbeTask::prefix(None)));
+                    return Ok(self.try_enter_probe_rule(stack, rid, args, ProbePos { pos, depth, score }, RestoreRuleMode::Prefix, Some((pc + 1, single_op)))?.unwrap_or_else(|| ProbeTask::prefix(None)));
                 }
                 Op::CallMissingRule(name_id) => return Err(RegexRuntimeError::MissingRule(self.module.str_at(name_id).to_string())),
                 _ => unreachable!(),
@@ -998,14 +994,14 @@ impl<'a> Vm<'a> {
                     owner_rid, pos, depth, score, branch_score, next_ci, mask, local_ends: Vec::new(),
                 })))?;
                 let fwd = self.s.param_stack.last().cloned().flatten();
-                self.enter_probe_rule(stack, cid, fwd, false, false, RestoreRuleMode::AtomicPrefix, pos, depth, branch_score)
+                self.enter_probe_rule(stack, cid, fwd, (false, false), RestoreRuleMode::AtomicPrefix, ProbePos { pos, depth, score: branch_score })
             }
             Op::CallRule { rid, flags, args_start, args_len } if (flags & CALL_FLAG_ZERO_WIDTH) == 0 => {
                 let args = self.module.rule_args_slice(args_start, args_len);
-                Ok(self.try_enter_probe_rule(stack, rid, args, pos, depth, score, RestoreRuleMode::AtomicEndpoints, None, false)?.unwrap_or_else(|| ProbeTask::end_list(Vec::new())))
+                Ok(self.try_enter_probe_rule(stack, rid, args, ProbePos { pos, depth, score }, RestoreRuleMode::AtomicEndpoints, None)?.unwrap_or_else(|| ProbeTask::end_list(Vec::new())))
             }
             Op::BuiltinOrRule { override_rid: Some(rid), .. } => {
-                Ok(self.try_enter_probe_rule(stack, rid, &[], pos, depth, score, RestoreRuleMode::AtomicEndpoints, None, false)?.unwrap_or_else(|| ProbeTask::end_list(Vec::new())))
+                Ok(self.try_enter_probe_rule(stack, rid, &[], ProbePos { pos, depth, score }, RestoreRuleMode::AtomicEndpoints, None)?.unwrap_or_else(|| ProbeTask::end_list(Vec::new())))
             }
             Op::ConjLongest(table_id) => {
                 let tbl = &self.module.conj_tables[table_id as usize];
@@ -1053,14 +1049,13 @@ impl<'a> Vm<'a> {
                 let start_score = LtmScore { still_lit: score.still_lit && q.body_is_fixed_lit, ambiguous: false, ..score };
                 if q.max == Some(0) { return if q.min == 0 { self.single_end(pos, start_score) } else { Ok(ProbeTask::end_list(Vec::new())) }; }
                 if q.fast_atom.is_some() { return Ok(ProbeTask::end_list(self.probe_fast_atom_greedy_ends(q, pos, start_score, &mut scratch.ends_pool)?)); }
-                let phase = if q.sep_pc.is_none() { QuantGreedyEndsPhase::Body } else { QuantGreedyEndsPhase::Dfs };
-                let mut st = self.take_quant_greedy_ends(&mut scratch.greedy_pool, qid, depth, score.lit_prefix, pos, start_score, phase)?;
+                let mut st = self.take_quant_greedy_ends(&mut scratch.greedy_pool, qid, depth, score.lit_prefix, pos, start_score)?;
                 if q.sep_pc.is_none() && q.min == 0 { self.charge_vec_push(&st.fast_cands)?; st.fast_cands.push((pos, start_score)); }
                 self.push_probe_frame(stack, ProbeFrame::QuantGreedyEndpoints(st))?;
                 Ok(if q.sep_pc.is_none() {
                     ProbeTask::seq(q.body_pc, pos, depth, start_score)
                 } else {
-                    ProbeTask::QuantDfsStart { qid, base_lit_prefix: score.lit_prefix, start_pos: pos, start_score, start_count: 0, depth }
+                    ProbeTask::QuantDfsStart { qid, base_lit_prefix: score.lit_prefix, at: ProbePos { pos, depth, score: start_score }, start_count: 0 }
                 })
             }
             _ => {
@@ -1121,7 +1116,7 @@ impl<'a> Vm<'a> {
                 let (owner_rid, pos, depth, branch_score) = (st.owner_rid, st.pos, st.depth, st.branch_score);
                 if let Some(cid) = self.next_proto_cand(owner_rid, pos, &mut st.next_ci, &mut st.mask, false)? {
                     let fwd = self.s.param_stack.last().cloned().flatten();
-                    return Ok(Ok(self.enter_probe_rule(stack, cid, fwd, false, false, RestoreRuleMode::Prefix, pos, depth, branch_score)?));
+                    return Ok(Ok(self.enter_probe_rule(stack, cid, fwd, (false, false), RestoreRuleMode::Prefix, ProbePos { pos, depth, score: branch_score })?));
                 }
                 let Some(ProbeFrame::ProtoPrefix(st)) = stack.pop() else { unreachable!() };
                 return Ok(Ok(ProbeTask::prefix(st.best.map(|(end, mut s)| {
@@ -1160,9 +1155,8 @@ impl<'a> Vm<'a> {
                 let Some(ProbeFrame::ConjLongestPrefix(st)) = stack.pop() else { unreachable!() };
                 let md = st.min_end.saturating_sub(st.pos);
                 let sc = build_conj_score(
-                    st.score, st.pos, st.min_end, st.max_lit_prefix.min(md), st.max_still_lit_prefix.is_some_and(|l| l >= md),
-                    st.score.terminated || st.any_terminated, st.score.cut_alt || st.any_cut_alt, st.score.cut_rule || st.any_cut_rule,
-                    st.score.ambiguous || st.any_ambiguous || st.min_end != st.max_end,
+                    LtmScore { terminated: st.score.terminated || st.any_terminated, cut_alt: st.score.cut_alt || st.any_cut_alt, cut_rule: st.score.cut_rule || st.any_cut_rule, ambiguous: st.score.ambiguous || st.any_ambiguous || st.min_end != st.max_end, ..st.score },
+                    md, st.max_lit_prefix.min(md), st.max_still_lit_prefix.is_some_and(|l| l >= md),
                 );
                 return Ok(Ok(ProbeTask::prefix(Some((st.min_end, sc)))));
             }
@@ -1184,7 +1178,7 @@ impl<'a> Vm<'a> {
                 let (owner_rid, pos, depth, branch_score) = (st.owner_rid, st.pos, st.depth, st.branch_score);
                 if let Some(cid) = self.next_proto_cand(owner_rid, pos, &mut st.next_ci, &mut st.mask, true)? {
                     let fwd = self.s.param_stack.last().cloned().flatten();
-                    return Ok(Ok(self.enter_probe_rule(stack, cid, fwd, false, false, RestoreRuleMode::AtomicPrefix, pos, depth, branch_score)?));
+                    return Ok(Ok(self.enter_probe_rule(stack, cid, fwd, (false, false), RestoreRuleMode::AtomicPrefix, ProbePos { pos, depth, score: branch_score })?));
                 }
                 let Some(ProbeFrame::ProtoEndpoints(st)) = stack.pop() else { unreachable!() };
                 return Ok(Ok(ProbeTask::end_list(self.finalize_alt_endpoints(st.local_ends, st.score)?)));
@@ -1318,14 +1312,14 @@ impl<'a> Vm<'a> {
 
         self.charge_alloc(st.common_non_term.len().saturating_mul(core::mem::size_of::<(usize, LtmScore, bool)>()))?;
         let mut common_scores: Vec<(usize, LtmScore, bool)> = st.common_non_term.into_iter().map(|(end, li, fl, blk)| {
-            (end, build_conj_score(st.score, st.pos, end, li, fl, st.score.terminated, st.score.cut_alt, st.score.cut_rule, false), blk)
+            (end, build_conj_score(LtmScore { ambiguous: false, ..st.score }, end.saturating_sub(st.pos), li, fl), blk)
         }).collect();
         common_scores.sort_by_key(|a| Reverse(a.1.key()));
 
         let barrier = st.any_terminated.then(|| {
             let be = st.min_end.min(st.term_min_end);
             let bd = be.saturating_sub(st.pos);
-            (be, build_conj_score(st.score, st.pos, be, st.max_lit_prefix.min(bd), st.max_still_lit_prefix.is_some_and(|l| l >= bd), true, st.score.cut_alt || st.any_cut_alt, st.score.cut_rule || st.any_cut_rule, false))
+            (be, build_conj_score(LtmScore { terminated: true, cut_alt: st.score.cut_alt || st.any_cut_alt, cut_rule: st.score.cut_rule || st.any_cut_rule, ambiguous: false, ..st.score }, bd, st.max_lit_prefix.min(bd), st.max_still_lit_prefix.is_some_and(|l| l >= bd)))
         });
 
         let (mut local_ends, mut emitted_barrier, mut barrier_stopped) = (Vec::new(), false, false);
@@ -1687,7 +1681,7 @@ impl<'a> Vm<'a> {
                         st.phase = QuantGreedyEndsPhase::Dfs;
                         return Ok(ProbeTask::QuantDfsStart {
                             qid: st.qid, base_lit_prefix: st.base_lit_prefix,
-                            start_pos: st.cur_pos, start_score: st.cur_score, start_count: st.count, depth: st.depth,
+                            at: ProbePos { pos: st.cur_pos, depth: st.depth, score: st.cur_score }, start_count: st.count,
                         });
                     }
                     st.count = st.count.saturating_add(1);

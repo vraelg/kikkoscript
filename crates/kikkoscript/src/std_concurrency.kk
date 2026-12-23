@@ -162,11 +162,11 @@ std = mod do
                 | Coop-Step-Park (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
                 | Coop-Step-Wake (Int, Bool, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
 
-            ; Call-local unspoofable write-to-private-cell scope identity probe
-            ; (zero module-level `mut` so `Host::par_call` remains pure and
-            ; bit-for-bit deterministic) wrapped in private `opaque Scope-Token`
-            ; and paired with a `defer`-armed closed flag rejecting any post-exit
-            ; leaked handle use. Only `my-probe` closes over lexical `scope-marker`.
+            ;; Call-local unspoofable write-to-private-cell scope identity probe
+            ;; (zero module-level `mut` so `Host::par_call` remains pure and
+            ;; bit-for-bit deterministic) wrapped in private `opaque Scope-Token`
+            ;; and paired with a `defer`-armed closed flag rejecting any post-exit
+            ;; leaked handle use. Only `my-probe` closes over lexical `scope-marker`.
             mut scope-marker = 0
             my-probe :: Int -> () can ()
             my-probe = v -> do
@@ -395,7 +395,7 @@ std = mod do
                 | Coop-Foreign -> Coop-Step-Aborted
             end)]
             mut ready-back = []
-            ; Separate waiter namespaces prevent task-ID (`>= 0`) and signal (`<= -2`) collisions.
+            ;; Separate waiter namespaces prevent task-ID (`>= 0`) and signal (`<= -2`) collisions.
             mut task-waiters = {}
             mut sig-waiters = {}
             mut first-err = None

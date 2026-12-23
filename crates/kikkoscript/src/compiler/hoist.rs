@@ -140,13 +140,13 @@ struct ModulePubContext {
     /// Top-level contracts declared later in this module's block whose runtime
     /// checker symbols were pre-allocated so earlier nested submodules can
     /// forward them cleanly, indexed by deterministic insertion sequence for
-    /// O(log C) removal without tombstones (`R14-L1`).
+    /// O(log C) removal without tombstones.
     upcoming_contracts: BTreeMap<usize, (String, UniqueSymbol)>,
     upcoming_contracts_index: HashMap<UniqueSymbol, usize>,
     next_upcoming_seq: usize,
     imported_contracts: Vec<(String, UniqueSymbol)>,
     impl_dicts: Vec<(String, UniqueSymbol)>,
-    /// Deduplication maps by canonical origin ID (`R13-C3`):
+    /// Deduplication maps by canonical origin ID:
     seen_contract_origins: HashMap<u64, UniqueSymbol>,
     seen_pub_impl_origins: HashMap<u64, UniqueSymbol>,
     seen_local_impl_origins: HashMap<u64, UniqueSymbol>,
@@ -1026,9 +1026,9 @@ impl Hoister {
     ) -> Result<SST, Syntax> {
         let pre_contract = self.preallocated_contract_sym.take();
         // Remove any pre-allocated `check_sym` from `upcoming_contracts` BEFORE
-        // walking the contract's own `where` predicate (`R14-H2`, `R14-L1`) so
-        // an inline `mod do ... end` inside that predicate cannot capture and
-        // eagerly read this contract's own uninitialized `check_sym`.
+        // walking the contract's own `where` predicate so an inline `mod do ... end`
+        // inside that predicate cannot capture and eagerly read this contract's own
+        // uninitialized `check_sym`.
         if let Some((pre_unique, _)) = pre_contract {
             if self.at_module_top_level() {
                 if let Some(ctx) = self.module_pub_stack.last_mut() {
@@ -1834,6 +1834,63 @@ impl Hoister {
         Ok(SST::Base(Base::Lit(crate::common::Lit::Unit)))
     }
 
+    fn record_use_binding(
+        &mut self,
+        unique: UniqueSymbol,
+        is_pub: bool,
+        shape: Option<Arc<ModuleShape>>,
+    ) {
+        self.use_import_syms.insert(unique);
+        if is_pub {
+            self.pub_use_import_syms.insert(unique);
+        }
+        if let Some(shape) = shape {
+            self.module_shapes.insert(unique, shape);
+        }
+    }
+
+    fn push_pub_use_entry(&mut self, name: String, span: &Span) {
+        if let Some(ctx) = self.module_pub_stack.last_mut() {
+            ctx.pub_entries.push((
+                Spanned::new(name.clone(), span.clone()),
+                Spanned::new(name, span.clone()),
+            ));
+        }
+    }
+
+    fn finish_use_destructure(
+        target: Spanned<SST>,
+        record_pats: Vec<(String, Spanned<Pattern<UniqueSymbol>>)>,
+        type_imports: Vec<(String, String)>,
+        span: Span,
+    ) -> SST {
+        if record_pats.is_empty() && !type_imports.is_empty() {
+            return SST::Base(Base::TypeUse(Box::new((target, type_imports))));
+        }
+        let assign = SST::Base(Base::assign(
+            Spanned::new(
+                Pattern::Record {
+                    name: None,
+                    fields: record_pats,
+                    open: true,
+                },
+                span.clone(),
+            ),
+            target.clone(),
+        ));
+        if type_imports.is_empty() {
+            assign
+        } else {
+            SST::Base(Base::Block(vec![
+                Spanned::new(
+                    SST::Base(Base::TypeUse(Box::new((target, type_imports)))),
+                    span.clone(),
+                ),
+                Spanned::new(assign, span),
+            ]))
+        }
+    }
+
     /// Lowers a `use` (or `@pub use`) import into a local lexical binding,
     /// structural record destructuring, and/or compile-time [`Base::TypeUse`].
     #[inline(never)]
@@ -1863,21 +1920,10 @@ impl Hoister {
         match spec.items {
             UseItems::Whole(local_sym) => {
                 let unique = self.resolve_bind(local_sym.item, false, false);
-                self.use_import_syms.insert(unique);
-                if spec.is_pub {
-                    self.pub_use_import_syms.insert(unique);
-                }
-                if let Some(shape) = target_shape {
-                    self.module_shapes.insert(unique, shape);
-                }
+                self.record_use_binding(unique, spec.is_pub, target_shape);
                 if spec.is_pub {
                     if let Some(local_name) = self.shared_names.get(&local_sym.item).cloned() {
-                        if let Some(ctx) = self.module_pub_stack.last_mut() {
-                            ctx.pub_entries.push((
-                                Spanned::new(local_name.clone(), local_sym.span.clone()),
-                                Spanned::new(local_name, local_sym.span.clone()),
-                            ));
-                        }
+                        self.push_pub_use_entry(local_name, &local_sym.span);
                     }
                 }
                 Ok(SST::Base(Base::assign(
@@ -1949,13 +1995,7 @@ impl Hoister {
                         }
                         if is_runtime {
                             let unique = self.resolve_bind(local_sym.item, false, false);
-                            self.use_import_syms.insert(unique);
-                            if spec.is_pub {
-                                self.pub_use_import_syms.insert(unique);
-                            }
-                            if let Some(sub) = shape.find_field(&field_name) {
-                                self.module_shapes.insert(unique, sub);
-                            }
+                            self.record_use_binding(unique, spec.is_pub, shape.find_field(&field_name));
                             record_pats.push((
                                 field_name.clone(),
                                 Spanned::new(Pattern::Symbol(unique), local_sym.span.clone()),
@@ -1970,32 +2010,16 @@ impl Hoister {
                                 }
                             }
                         }
-                        if spec.is_pub {
-                            if let Some(ctx) = self.module_pub_stack.last_mut() {
-                                ctx.pub_entries.push((
-                                    Spanned::new(local_name.clone(), local_sym.span.clone()),
-                                    Spanned::new(local_name, local_sym.span.clone()),
-                                ));
-                            }
-                        }
                     } else {
                         let unique = self.resolve_bind(local_sym.item, false, false);
-                        self.use_import_syms.insert(unique);
-                        if spec.is_pub {
-                            self.pub_use_import_syms.insert(unique);
-                        }
+                        self.record_use_binding(unique, spec.is_pub, None);
                         record_pats.push((
                             field_name,
                             Spanned::new(Pattern::Symbol(unique), local_sym.span.clone()),
                         ));
-                        if spec.is_pub {
-                            if let Some(ctx) = self.module_pub_stack.last_mut() {
-                                ctx.pub_entries.push((
-                                    Spanned::new(local_name.clone(), local_sym.span.clone()),
-                                    Spanned::new(local_name, local_sym.span.clone()),
-                                ));
-                            }
-                        }
+                    }
+                    if spec.is_pub {
+                        self.push_pub_use_entry(local_name, &local_sym.span);
                     }
                 }
                 if let Some(ref shape) = target_shape {
@@ -2056,31 +2080,12 @@ impl Hoister {
                         }
                     }
                 }
-                if record_pats.is_empty() && !type_imports.is_empty() {
-                    return Ok(SST::Base(Base::TypeUse(Box::new((target, type_imports)))));
-                }
-                let assign = SST::Base(Base::assign(
-                    Spanned::new(
-                        Pattern::Record {
-                            name: None,
-                            fields: record_pats,
-                            open: true,
-                        },
-                        span.clone(),
-                    ),
-                    target.clone(),
-                ));
-                if type_imports.is_empty() {
-                    Ok(assign)
-                } else {
-                    Ok(SST::Base(Base::Block(vec![
-                        Spanned::new(
-                            SST::Base(Base::TypeUse(Box::new((target, type_imports)))),
-                            span.clone(),
-                        ),
-                        Spanned::new(assign, span),
-                    ])))
-                }
+                Ok(Self::finish_use_destructure(
+                    target,
+                    record_pats,
+                    type_imports,
+                    span,
+                ))
             }
             UseItems::Wildcard => {
                 let shape = target_shape.ok_or_else(|| {
@@ -2096,12 +2101,9 @@ impl Hoister {
                     if at_mod_top {
                         if let Some(ctx) = self.module_pub_stack.last_mut() {
                             ctx.imported_types.insert(tname.clone(), tname.clone());
-                            if spec.is_pub {
-                                ctx.pub_entries.push((
-                                    Spanned::new(tname.clone(), span.clone()),
-                                    Spanned::new(tname.clone(), span.clone()),
-                                ));
-                            }
+                        }
+                        if spec.is_pub {
+                            self.push_pub_use_entry(tname.clone(), &span);
                         }
                     }
                 }
@@ -2154,13 +2156,7 @@ impl Hoister {
                     if let Some(oid) = origin_id {
                         self.sym_internal_origins.insert(unique, oid);
                     }
-                    self.use_import_syms.insert(unique);
-                    if spec.is_pub {
-                        self.pub_use_import_syms.insert(unique);
-                    }
-                    if let Some(sub_shape) = sub {
-                        self.module_shapes.insert(unique, Arc::clone(sub_shape));
-                    }
+                    self.record_use_binding(unique, spec.is_pub, sub.as_ref().map(Arc::clone));
                     if spec.is_pub {
                         if is_internal_dict {
                             if at_mod_top {
@@ -2177,12 +2173,7 @@ impl Hoister {
                                 }
                             }
                         } else if !shape.type_exports.contains(field_name) {
-                            if let Some(ctx) = self.module_pub_stack.last_mut() {
-                                ctx.pub_entries.push((
-                                    Spanned::new(field_name.clone(), span.clone()),
-                                    Spanned::new(field_name.clone(), span.clone()),
-                                ));
-                            }
+                            self.push_pub_use_entry(field_name.clone(), &span);
                         }
                     } else if is_contract && at_mod_top {
                         if let Some(ctx) = self.module_pub_stack.last_mut() {
@@ -2203,31 +2194,12 @@ impl Hoister {
                         Spanned::new(Pattern::Symbol(unique), span.clone()),
                     ));
                 }
-                if record_pats.is_empty() && !type_imports.is_empty() {
-                    return Ok(SST::Base(Base::TypeUse(Box::new((target, type_imports)))));
-                }
-                let assign = SST::Base(Base::assign(
-                    Spanned::new(
-                        Pattern::Record {
-                            name: None,
-                            fields: record_pats,
-                            open: true,
-                        },
-                        span.clone(),
-                    ),
-                    target.clone(),
-                ));
-                if type_imports.is_empty() {
-                    Ok(assign)
-                } else {
-                    Ok(SST::Base(Base::Block(vec![
-                        Spanned::new(
-                            SST::Base(Base::TypeUse(Box::new((target, type_imports)))),
-                            span.clone(),
-                        ),
-                        Spanned::new(assign, span),
-                    ])))
-                }
+                Ok(Self::finish_use_destructure(
+                    target,
+                    record_pats,
+                    type_imports,
+                    span,
+                ))
             }
         }
     }
@@ -3034,7 +3006,7 @@ impl Hoister {
     }
 
     /// Iteratively hoists a chain of nested lambdas (`x -> y -> ... -> body` or
-    /// `-> -> ... -> body`) in O(1) native stack frames (`R19-A-H1`).
+    /// `-> -> ... -> body`) in O(1) native stack frames.
     #[inline(never)]
     fn lambda_chain(
         &mut self,

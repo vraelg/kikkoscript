@@ -1063,43 +1063,98 @@ impl Fiber {
         ]))
     }
 
+    #[inline(always)]
+    fn field_key_const(
+        &self,
+        key_con: usize,
+        op: &str,
+    ) -> Result<&crate::common::SharedString, Trace> {
+        match self.const_at(key_con)? {
+            Data::String(s) => Ok(s),
+            other => Err(Trace::error(
+                "Bytecode",
+                &format!(
+                    "Expected String field name constant for {}, found '{}'",
+                    op,
+                    other.format_preview(128)
+                ),
+                vec![self.current_span()],
+            )),
+        }
+    }
+
+    fn non_record_field_err(&self, key: &str, other: &Data) -> Trace {
+        Trace::error(
+            "Field",
+            &format!(
+                "Cannot access field `{}` on non-record '{}'",
+                key,
+                other.format_preview(256)
+            ),
+            vec![self.current_span()],
+        )
+    }
+
+    fn tuple_field_at(&self, elems: &[Data], key: &str) -> Result<Data, Trace> {
+        if let Ok(idx) = key.parse::<usize>() {
+            elems.get(idx).cloned().ok_or_else(|| {
+                Trace::error(
+                    "Field",
+                    &format!(
+                        "Tuple index `.{}` is out of bounds for {}-element tuple",
+                        idx,
+                        elems.len()
+                    ),
+                    vec![self.current_span()],
+                )
+            })
+        } else {
+            Err(Trace::error(
+                "Field",
+                &format!(
+                    "Cannot access field `{}` on tuple (use numeric index like `.0`)",
+                    key
+                ),
+                vec![self.current_span()],
+            ))
+        }
+    }
+
+    fn finish_local_record_field(
+        &mut self,
+        local: usize,
+        slot: Option<usize>,
+        key: crate::common::SharedString,
+        width: usize,
+    ) -> Result<Tick, Trace> {
+        let rec_val = self.load_local_val(local)?;
+        match rec_val {
+            Data::Record(ref map) => {
+                let val = match slot {
+                    Some(s) => map.get_at_guarded(s, key.as_str()).cloned(),
+                    None => map.get(key.as_str()).cloned(),
+                };
+                if let Some(val) = val {
+                    self.stack.push_data(val);
+                    self.ip += width;
+                    Ok(Tick::Continue)
+                } else {
+                    self.ip += width;
+                    Ok(Tick::Yield(Self::missing_field_condition(key, rec_val)))
+                }
+            }
+            other => Err(self.non_record_field_err(key.as_str(), &other)),
+        }
+    }
+
     pub(super) fn field(&mut self) -> Result<Tick, Trace> {
         // Perceus borrowed read: read field directly off the stack before replacing.
         let found = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
             (Data::Record(map), Data::String(key)) => map.get(key).cloned(),
             (Data::Tuple(elems), Data::String(key)) => {
-                if let Ok(idx) = key.as_str().parse::<usize>() {
-                    if let Some(val) = elems.get(idx).cloned() {
-                        Some(val)
-                    } else {
-                        return Err(Trace::error(
-                            "Field",
-                            &format!(
-                                "Tuple index `.{}` is out of bounds for {}-element tuple",
-                                idx,
-                                elems.len()
-                            ),
-                            vec![self.current_span()],
-                        ));
-                    }
-                } else {
-                    return Err(Trace::error(
-                        "Field",
-                        &format!(
-                            "Cannot access field `{}` on tuple (use numeric index like `.0`)",
-                            key
-                        ),
-                        vec![self.current_span()],
-                    ));
-                }
+                Some(self.tuple_field_at(elems, key.as_str())?)
             }
-            (other, Data::String(key)) => {
-                return Err(Trace::error(
-                    "Field",
-                    &format!("Cannot access field `{}` on non-record '{}'", key, other.format_preview(256)),
-                    vec![self.current_span()],
-                ))
-            }
+            (other, Data::String(key)) => return Err(self.non_record_field_err(key.as_str(), other)),
             (_, other) => {
                 return Err(Trace::error(
                     "Bytecode",
@@ -1129,32 +1184,10 @@ impl Fiber {
     pub(super) fn field_at(&mut self) -> Result<Tick, Trace> {
         let slot = self.read_u16(self.ip + 1)? as usize;
         let key_con = self.read_u16(self.ip + 3)? as usize;
-        let key = match self.const_at(key_con)? {
-            Data::String(s) => s,
-            other => {
-                return Err(Trace::error(
-                    "Bytecode",
-                    &format!(
-                        "Expected String field name constant for FieldAt, found '{}'",
-                        other.format_preview(128)
-                    ),
-                    vec![self.current_span()],
-                ))
-            }
-        };
+        let key = self.field_key_const(key_con, "FieldAt")?;
         let found = match self.stack.peek_data() {
             Data::Record(map) => map.get_at_guarded(slot, key.as_str()).cloned(),
-            other => {
-                return Err(Trace::error(
-                    "Field",
-                    &format!(
-                        "Cannot access field `{}` on non-record '{}'",
-                        key,
-                        other.format_preview(256)
-                    ),
-                    vec![self.current_span()],
-                ))
-            }
+            other => return Err(self.non_record_field_err(key.as_str(), other)),
         };
         if let Some(value) = found {
             self.stack.replace_top_data(value);
@@ -1173,19 +1206,7 @@ impl Fiber {
     pub(super) fn load_field(&mut self) -> Result<Tick, Trace> {
         let local = self.read_u16(self.ip + 1)? as usize;
         let key_con = self.read_u16(self.ip + 3)? as usize;
-        let key = match self.const_at(key_con)? {
-            Data::String(s) => s,
-            other => {
-                return Err(Trace::error(
-                    "Bytecode",
-                    &format!(
-                        "Expected String field name constant for LoadField, found '{}'",
-                        other.format_preview(128)
-                    ),
-                    vec![self.current_span()],
-                ))
-            }
-        };
+        let key = self.field_key_const(key_con, "LoadField")?;
         // Perceus borrowed-read fast path: inspect inline local record/tuple without cloning `Arc`.
         match self.stack.get_local_slot(local) {
             Some(Slot::Data(Data::Record(map))) => {
@@ -1220,42 +1241,12 @@ impl Fiber {
                 }
             }
             Data::Tuple(ref elems) => {
-                if let Ok(idx) = key_owned.as_str().parse::<usize>() {
-                    if let Some(val) = elems.get(idx).cloned() {
-                        self.stack.push_data(val);
-                        self.ip += 5;
-                        Ok(Tick::Continue)
-                    } else {
-                        Err(Trace::error(
-                            "Field",
-                            &format!(
-                                "Tuple index `.{}` is out of bounds for {}-element tuple",
-                                idx,
-                                elems.len()
-                            ),
-                            vec![self.current_span()],
-                        ))
-                    }
-                } else {
-                    Err(Trace::error(
-                        "Field",
-                        &format!(
-                            "Cannot access field `{}` on tuple (use numeric index like `.0`)",
-                            key_owned
-                        ),
-                        vec![self.current_span()],
-                    ))
-                }
+                let val = self.tuple_field_at(elems, key_owned.as_str())?;
+                self.stack.push_data(val);
+                self.ip += 5;
+                Ok(Tick::Continue)
             }
-            other => Err(Trace::error(
-                "Field",
-                &format!(
-                    "Cannot access field `{}` on non-record '{}'",
-                    key_owned,
-                    other.format_preview(256)
-                ),
-                vec![self.current_span()],
-            )),
+            other => Err(self.non_record_field_err(key_owned.as_str(), &other)),
         }
     }
 
@@ -1266,19 +1257,7 @@ impl Fiber {
         let local = self.read_u16(self.ip + 1)? as usize;
         let slot = self.read_u16(self.ip + 3)? as usize;
         let key_con = self.read_u16(self.ip + 5)? as usize;
-        let key = match self.const_at(key_con)? {
-            Data::String(s) => s,
-            other => {
-                return Err(Trace::error(
-                    "Bytecode",
-                    &format!(
-                        "Expected String field name constant for LoadFieldAt, found '{}'",
-                        other.format_preview(128)
-                    ),
-                    vec![self.current_span()],
-                ))
-            }
-        };
+        let key = self.field_key_const(key_con, "LoadFieldAt")?;
         // Perceus borrowed-read fast path: zero Arc refcount traffic on hit.
         if let Some(Slot::Data(Data::Record(map))) = self.stack.get_local_slot(local) {
             if let Some(val) = map.get_at_guarded(slot, key.as_str()).cloned() {
@@ -1288,28 +1267,54 @@ impl Fiber {
             }
         }
         let key_owned = key.clone();
-        let rec_val = self.load_local_val(local)?;
-        match rec_val {
-            Data::Record(ref map) => {
-                if let Some(val) = map.get_at_guarded(slot, key_owned.as_str()).cloned() {
-                    self.stack.push_data(val);
-                    self.ip += 7;
-                    Ok(Tick::Continue)
-                } else {
-                    self.ip += 7;
-                    Ok(Tick::Yield(Self::missing_field_condition(key_owned, rec_val)))
-                }
+        self.finish_local_record_field(local, Some(slot), key_owned, 7)
+    }
+
+    #[inline]
+    fn take_local_field(
+        &mut self,
+        local: usize,
+        slot: Option<usize>,
+        key_con: usize,
+        width: usize,
+        op: &str,
+    ) -> Result<Tick, Trace> {
+        let key = match self.closure.lambda.constants.get(key_con) {
+            Some(Data::String(s)) => s,
+            Some(other) => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!(
+                        "Expected String field name constant for {}, found '{}'",
+                        op,
+                        other.format_preview(128)
+                    ),
+                    vec![self.current_span()],
+                ))
             }
-            other => Err(Trace::error(
-                "Field",
-                &format!(
-                    "Cannot access field `{}` on non-record '{}'",
-                    key_owned,
-                    other.format_preview(256)
-                ),
-                vec![self.current_span()],
-            )),
+            None => return Err(self.bytecode_err("Constant index out of bounds")),
+        };
+        if let Some(Slot::Data(Data::Record(map))) = self.stack.get_local_slot_mut(local) {
+            let taken = if let Some(rec) = Arc::get_mut(map) {
+                let entry = match slot {
+                    Some(s) => rec.get_mut_at_guarded(s, key.as_str()),
+                    None => rec.get_mut(key.as_str()),
+                };
+                entry.map(|e| core::mem::replace(e, Data::Unit))
+            } else {
+                match slot {
+                    Some(s) => map.get_at_guarded(s, key.as_str()).cloned(),
+                    None => map.get(key.as_str()).cloned(),
+                }
+            };
+            if let Some(val) = taken {
+                self.stack.push_data(val);
+                self.ip += width;
+                return Ok(Tick::Continue);
+            }
         }
+        let key_owned = key.clone();
+        self.finish_local_record_field(local, slot, key_owned, width)
     }
 
     /// Vaporized field move for dead-local record updates
@@ -1320,57 +1325,7 @@ impl Fiber {
     pub(super) fn take_field(&mut self) -> Result<Tick, Trace> {
         let local = self.read_u16(self.ip + 1)? as usize;
         let key_con = self.read_u16(self.ip + 3)? as usize;
-        let key = match self.closure.lambda.constants.get(key_con) {
-            Some(Data::String(s)) => s,
-            Some(other) => {
-                return Err(Trace::error(
-                    "Bytecode",
-                    &format!(
-                        "Expected String field name constant for TakeField, found '{}'",
-                        other.format_preview(128)
-                    ),
-                    vec![self.current_span()],
-                ))
-            }
-            None => return Err(self.bytecode_err("Constant index out of bounds")),
-        };
-        if let Some(Slot::Data(Data::Record(map))) = self.stack.get_local_slot_mut(local) {
-            if let Some(rec) = Arc::get_mut(map) {
-                if let Some(entry) = rec.get_mut(key.as_str()) {
-                    let val = core::mem::replace(entry, Data::Unit);
-                    self.stack.push_data(val);
-                    self.ip += 5;
-                    return Ok(Tick::Continue);
-                }
-            } else if let Some(val) = map.get(key.as_str()).cloned() {
-                self.stack.push_data(val);
-                self.ip += 5;
-                return Ok(Tick::Continue);
-            }
-        }
-        let key_owned = key.clone();
-        let rec_val = self.load_local_val(local)?;
-        match rec_val {
-            Data::Record(ref map) => {
-                if let Some(val) = map.get(key_owned.as_str()).cloned() {
-                    self.stack.push_data(val);
-                    self.ip += 5;
-                    Ok(Tick::Continue)
-                } else {
-                    self.ip += 5;
-                    Ok(Tick::Yield(Self::missing_field_condition(key_owned, rec_val)))
-                }
-            }
-            other => Err(Trace::error(
-                "Field",
-                &format!(
-                    "Cannot access field `{}` on non-record '{}'",
-                    key_owned,
-                    other.format_preview(256)
-                ),
-                vec![self.current_span()],
-            )),
-        }
+        self.take_local_field(local, None, key_con, 5, "TakeField")
     }
 
     /// Guarded O(1) vaporized field move (`TakeFieldAt <local: u16> <slot: u16> <key_con: u16>`).
@@ -1379,57 +1334,7 @@ impl Fiber {
         let local = self.read_u16(self.ip + 1)? as usize;
         let slot = self.read_u16(self.ip + 3)? as usize;
         let key_con = self.read_u16(self.ip + 5)? as usize;
-        let key = match self.closure.lambda.constants.get(key_con) {
-            Some(Data::String(s)) => s,
-            Some(other) => {
-                return Err(Trace::error(
-                    "Bytecode",
-                    &format!(
-                        "Expected String field name constant for TakeFieldAt, found '{}'",
-                        other.format_preview(128)
-                    ),
-                    vec![self.current_span()],
-                ))
-            }
-            None => return Err(self.bytecode_err("Constant index out of bounds")),
-        };
-        if let Some(Slot::Data(Data::Record(map))) = self.stack.get_local_slot_mut(local) {
-            if let Some(rec) = Arc::get_mut(map) {
-                if let Some(entry) = rec.get_mut_at_guarded(slot, key.as_str()) {
-                    let val = core::mem::replace(entry, Data::Unit);
-                    self.stack.push_data(val);
-                    self.ip += 7;
-                    return Ok(Tick::Continue);
-                }
-            } else if let Some(val) = map.get_at_guarded(slot, key.as_str()).cloned() {
-                self.stack.push_data(val);
-                self.ip += 7;
-                return Ok(Tick::Continue);
-            }
-        }
-        let key_owned = key.clone();
-        let rec_val = self.load_local_val(local)?;
-        match rec_val {
-            Data::Record(ref map) => {
-                if let Some(val) = map.get_at_guarded(slot, key_owned.as_str()).cloned() {
-                    self.stack.push_data(val);
-                    self.ip += 7;
-                    Ok(Tick::Continue)
-                } else {
-                    self.ip += 7;
-                    Ok(Tick::Yield(Self::missing_field_condition(key_owned, rec_val)))
-                }
-            }
-            other => Err(Trace::error(
-                "Field",
-                &format!(
-                    "Cannot access field `{}` on non-record '{}'",
-                    key_owned,
-                    other.format_preview(256)
-                ),
-                vec![self.current_span()],
-            )),
-        }
+        self.take_local_field(local, Some(slot), key_con, 7, "TakeFieldAt")
     }
 
     /// Superinstruction: `Load a; Load b; Add` (`<a: u16> <b: u16>`).

@@ -7,7 +7,7 @@ use super::{
         GoalDescSpec, GoalMeta, GoalSeqItem, LookbehindMeta, Op, Pc, QuantSpec, RepeatAtom,
         RuleMeta, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT, CALL_FLAG_ZERO_WIDTH,
     },
-    ltm_dfa::{compile_alt_dfa, compile_proto_dfa, LtmDfa, MAX_DFA_BYTES},
+    ltm_dfa::{compile_dfa_site, DfaSiteKind, LtmDfa, MAX_DFA_BYTES},
 };
 use crate::regex::{
     ast::{
@@ -512,7 +512,6 @@ impl<'a> Compiler<'a> {
 
 /// Lowers a pre-analyzed `CompiledGrammar` into a flat [`BytecodeModule`],
 /// returning `(module, estimated_heap_bytes)`.
-#[allow(clippy::too_many_arguments)]
 pub fn compile_compiled_grammar_bounded(
     rules: &[CompiledRule], name_to_id: &BTreeMap<String, RuleId>, ws_rule: Option<RuleId>,
     alt_first_sets: &BTreeMap<(RuleId, usize), Vec<FirstSet>>, use_first_sets: bool,
@@ -551,10 +550,10 @@ pub fn compile_compiled_grammar_bounded(
                 continue;
             }
             let rem_alloc = compiler.rem_alloc();
-            let dfa = compile_proto_dfa(
+            let dfa = compile_dfa_site(
                 rules,
                 &compiler.module.name_to_id,
-                &rule.proto_candidates,
+                DfaSiteKind::Proto(&rule.proto_candidates),
                 dfa_bytes_used,
                 rem_alloc,
                 compiler.step_budget,
@@ -575,12 +574,10 @@ pub fn compile_compiled_grammar_bounded(
                 continue;
             }
             let rem_alloc = compiler.rem_alloc();
-            let dfa = compile_alt_dfa(
+            let dfa = compile_dfa_site(
                 rules,
                 &compiler.module.name_to_id,
-                owner_rid,
-                active_flags,
-                branches,
+                DfaSiteKind::Alt { owner_rid, active_flags, branches },
                 dfa_bytes_used,
                 rem_alloc,
                 compiler.step_budget,

@@ -7,7 +7,7 @@ use crate::{
     compat::*,
 };
 
-use super::{is_valid_inst, is_valid_tag_name, is_valid_uuid, IIError, IIValue};
+use super::{is_valid_inst, is_valid_tag_name, is_valid_uuid, scan_ident_tail, IIError, IIValue};
 
 const INDENT_STEP: &str = "    ";
 
@@ -166,7 +166,7 @@ fn is_valid_keyword_name(s: &str) -> bool {
         return false;
     }
     let bytes = s.as_bytes();
-    let mut pos = scan_ident_end(s, first.len_utf8());
+    let mut pos = scan_ident_tail(s, first.len_utf8());
     let mut saw_dot = false;
     let mut saw_slash = false;
     while pos < bytes.len() {
@@ -179,7 +179,7 @@ fn is_valid_keyword_name(s: &str) -> bool {
             if !(ch.is_alphabetic() || ch == '_') {
                 return false;
             }
-            pos = scan_ident_end(s, pos + ch.len_utf8());
+            pos = scan_ident_tail(s, pos + ch.len_utf8());
         } else if bytes[pos] == b'/' && !saw_slash {
             saw_slash = true;
             pos += 1;
@@ -189,7 +189,7 @@ fn is_valid_keyword_name(s: &str) -> bool {
             if !(ch.is_alphabetic() || ch == '_') {
                 return false;
             }
-            pos = scan_ident_end(s, pos + ch.len_utf8());
+            pos = scan_ident_tail(s, pos + ch.len_utf8());
         } else {
             return false;
         }
@@ -197,30 +197,8 @@ fn is_valid_keyword_name(s: &str) -> bool {
     pos == bytes.len() && (!saw_dot || saw_slash)
 }
 
-fn scan_ident_end(s: &str, mut pos: usize) -> usize {
-    let bytes = s.as_bytes();
-    while pos < bytes.len() {
-        let ch = s[pos..].chars().next().unwrap();
-        if ch.is_alphanumeric() || ch == '_' {
-            pos += ch.len_utf8();
-        } else if ch == '-' {
-            let next_pos = pos + 1;
-            if let Some(next_ch) = s[next_pos..].chars().next() {
-                if next_ch.is_alphanumeric() {
-                    pos = next_pos + next_ch.len_utf8();
-                    continue;
-                }
-            }
-            break;
-        } else {
-            break;
-        }
-    }
-    pos
-}
-
 fn is_valid_ident_rest(s: &str, start: usize) -> bool {
-    scan_ident_end(s, start) == s.len()
+    scan_ident_tail(s, start) == s.len()
 }
 
 fn needs_prefix_parens_val(v: &IIValue) -> bool {

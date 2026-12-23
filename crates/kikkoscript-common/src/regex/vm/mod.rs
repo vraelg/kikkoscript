@@ -27,13 +27,13 @@ pub(super) use exec::VmScratch;
 pub(super) use ir::BytecodeModule;
 
 use atoms::next_unit_end_budgeted;
-use exec::Vm;
+use exec::{Vm, VmLimits, VmMode};
 use ir::MatchSignal;
 use ltm_dfa::DirectProtoExec;
 use crate::regex::types::{
     runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
     ParseErrorKind, PartialScanResult, RegexMatch, RegexRuntimeError, RuleId, SliceContext,
-    SpanNode, TraceEvent, TraceEventKind, DEFAULT_MAX_RULE_DEPTH,
+    SpanNode, TraceEvent, TraceEventKind,
 };
 
 /// Zero-copy standalone match spans returned by [`BytecodeModule::match_standalone_spans_at`].
@@ -106,6 +106,88 @@ fn push_skipped_range(vm: &mut Vm<'_>, skipped: &mut Vec<(usize, usize)>, start:
     Ok(())
 }
 
+/// Advances past one unmatched UTF-8 scalar and records the skipped range.
+#[inline(always)]
+fn advance_skipped(
+    vm: &mut Vm<'_>, input: &str, skipped: &mut Vec<(usize, usize)>, pos: usize, limit: usize,
+) -> Result<usize, RegexRuntimeError> {
+    let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
+    push_skipped_range(vm, skipped, pos, next_pos)?;
+    Ok(next_pos)
+}
+
+/// Core flat-span highlight scan loop specialized over `FAST_DIRECT`: when `true`,
+/// direct-proto pure terminals bypass `highlight_id_map` and pre-charge both spans in one check.
+#[inline(always)]
+fn run_scan_highlights_loop<const FAST_DIRECT: bool>(
+    vm: &mut Vm<'_>, token_rule: RuleId, direct_proto_dfa: Option<u32>, mut pos: usize, limit: usize,
+) -> (usize, Vec<(usize, usize)>, Option<RegexRuntimeError>) {
+    let (module, input) = (vm.module, vm.input);
+    let root_entry_pc = module.rule(token_rule).entry_pc;
+    let (mut skipped, mut truncated_by) = (Vec::new(), None);
+    if FAST_DIRECT {
+        let est_spans = ((limit - pos) / 4)
+            .min(vm.alloc_budget / core::mem::size_of::<HighlightSpan>())
+            .min(2048);
+        if est_spans > 0 { vm.s.span_trail.reserve(est_spans); }
+    }
+    while pos < limit {
+        let mark_len = vm.s.span_trail.len();
+        let step: Result<usize, RegexRuntimeError> = (|| {
+            if let Some(dfa_id) = direct_proto_dfa {
+                match vm.run_direct_proto_dfa(dfa_id, pos)? {
+                    DirectProtoExec::PureTerminal { cand_rid, end } if end > pos => {
+                        if FAST_DIRECT {
+                            const TWO_SPANS: usize = 2 * core::mem::size_of::<HighlightSpan>();
+                            if vm.s.span_trail.len() >= (u32::MAX as usize - 1) {
+                                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+                            }
+                            vm.charge_alloc(TWO_SPANS)?;
+                            vm.s.span_trail.push(HighlightSpan { rule_id: cand_rid, depth: 1, start: pos, end });
+                            vm.s.span_trail.push(HighlightSpan { rule_id: token_rule, depth: 0, start: pos, end });
+                        } else {
+                            vm.push_highlight_span(cand_rid, 1, pos, end)?;
+                            vm.push_highlight_span(token_rule, 0, pos, end)?;
+                        }
+                        return Ok(end);
+                    }
+                    DirectProtoExec::PureTerminal { .. } | DirectProtoExec::NoMatch => {
+                        return advance_skipped(vm, input, &mut skipped, pos, limit);
+                    }
+                    DirectProtoExec::SingleTail { cand_rid } => {
+                        let cand_entry = module.rule(cand_rid).entry_pc;
+                        vm.reset_attempt_single_tail(cand_rid);
+                        return match vm.run_sub_region::<false, true, false>(cand_entry, pos, None)? {
+                            MatchSignal::Matched(end) if end > pos => {
+                                let (c_start, c_end) = vm.effective_match_bounds(pos, end);
+                                vm.push_highlight_span(cand_rid, 1, c_start, c_end)?;
+                                vm.push_highlight_span(token_rule, 0, pos, end)?;
+                                Ok(end)
+                            }
+                            _ => { vm.s.span_trail.truncate(mark_len); advance_skipped(vm, input, &mut skipped, pos, limit) }
+                        };
+                    }
+                    DirectProtoExec::FallbackToVm => {}
+                }
+            }
+            vm.reset_attempt(token_rule, false);
+            match vm.run_sub_region::<false, true, false>(root_entry_pc, pos, None)? {
+                MatchSignal::Matched(end) if end > pos => {
+                    let (m_start, m_end) = vm.effective_match_bounds(pos, end);
+                    vm.push_highlight_span(token_rule, 0, m_start, m_end)?;
+                    Ok(end)
+                }
+                _ => { vm.s.span_trail.truncate(mark_len); advance_skipped(vm, input, &mut skipped, pos, limit) }
+            }
+        })();
+        match step {
+            Ok(next_pos) => pos = next_pos,
+            Err(err) => { vm.s.span_trail.truncate(mark_len); truncated_by = Some(err); break; }
+        }
+    }
+    (pos, skipped, truncated_by)
+}
+
 fn extract_standalone_spans<'m>(
     module: &'m BytecodeModule, vm: &mut Vm<'_>, start: usize, end: usize,
 ) -> Result<StandaloneSpanMatch<'m>, RegexRuntimeError> {
@@ -142,8 +224,7 @@ impl<'a> LineHighlightVm<'a> {
         slice_ctx: SliceContext, options: GrammarOptions, step_budget: usize, scratch: VmScratch,
     ) -> Self {
         let mut vm = Vm::with_scratch(
-            module, line, initial_rule, step_budget, options.max_depth.max(1),
-            options.max_alloc_bytes, false, true, false, scratch,
+            module, line, initial_rule, VmLimits::from_options(step_budget, options), VmMode::FLAT, scratch,
         );
         vm.max_lookbehind_bytes = options.max_lookbehind_bytes;
         vm.slice_ctx = slice_ctx;
@@ -206,15 +287,11 @@ impl<'a> LineHighlightVm<'a> {
 }
 
 impl BytecodeModule {
-    #[allow(clippy::too_many_arguments)]
     fn make_vm<'a>(
         &'a self, input: &'a str, start_rule: RuleId, step_budget: usize, slice_ctx: SliceContext,
-        options: GrammarOptions, trace: bool, flat: bool, diag: bool,
+        options: GrammarOptions, mode: VmMode,
     ) -> Vm<'a> {
-        let mut vm = Vm::new(
-            self, input, start_rule, step_budget, options.max_depth.max(1),
-            options.max_alloc_bytes, trace, flat, diag,
-        );
+        let mut vm = Vm::new(self, input, start_rule, VmLimits::from_options(step_budget, options), mode);
         vm.max_lookbehind_bytes = options.max_lookbehind_bytes;
         vm.slice_ctx = slice_ctx;
         vm
@@ -239,7 +316,7 @@ impl BytecodeModule {
         };
         let root_rule = self.rule(root_id);
         let clamp = BudgetClamp::new(*step_budget, options.max_steps);
-        let mut vm = self.make_vm(input, root_id, clamp.effective, SliceContext::full_document(), options, TRACE, false, true);
+        let mut vm = self.make_vm(input, root_id, clamp.effective, SliceContext::full_document(), options, VmMode::parse(TRACE));
 
         if TRACE {
             if let Err(rt_err) = vm.push_trace(TraceEvent {
@@ -261,7 +338,7 @@ impl BytecodeModule {
                 };
                 if TRACE {
                     if let Err(rt_err) = vm.push_trace_from_map(
-                        TraceEventKind::Match, start_rule, 0, m_start, m_end, (m_start, m_end), &captures,
+                        TraceEventKind::Match, start_rule, 0, m_start, m_end, &captures,
                     ) {
                         return (Err(Box::new(runtime_err_to_parse_error(&rt_err, start_rule, input, m_end))), vm.trace);
                     }
@@ -298,7 +375,7 @@ impl BytecodeModule {
         let root_rule = self.get_rule(rule_id).ok_or_else(|| missing_rule_id(rule_id))?;
 
         let clamp = BudgetClamp::new(*step_budget, options.max_steps);
-        let mut vm = self.make_vm(input, rule_id, clamp.effective, slice_ctx, options, false, true, false);
+        let mut vm = self.make_vm(input, rule_id, clamp.effective, slice_ctx, options, VmMode::FLAT);
         if !params.is_empty() { vm.push_param(Some(Arc::from(params.to_vec().into_boxed_slice())))?; }
 
         let res = vm.run_sub_region::<false, true, false>(root_rule.entry_pc, start_offset, None);
@@ -316,16 +393,6 @@ impl BytecodeModule {
         }
     }
 
-    /// Resynchronizing flat-span highlight scanner over `input[start_offset..end_offset]`
-    /// executing on the non-recursive VM (`TRACE = false, FLAT = true, DIAG = false`).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn scan_highlights_with_params(
-        &self, token_rule: RuleId, params: &[String], input: &str, start_offset: usize, end_offset: usize,
-        slice_ctx: SliceContext, options: GrammarOptions, step_budget: &mut usize,
-    ) -> Result<FlatScanResult, RegexRuntimeError> {
-        self.scan_highlights_mapped(token_rule, params, None, input, start_offset, end_offset, slice_ctx, options, step_budget)
-    }
-
     /// Resynchronizing flat-span highlight scanner with optional dense-to-caller
     /// [`RuleId`] remapping for uncompiled `scan_grammar_highlights_prechecked`.
     #[allow(clippy::too_many_arguments)]
@@ -337,229 +404,33 @@ impl BytecodeModule {
         if input.len() > options.max_bytes { return Err(RegexRuntimeError::InputTooLarge(options.max_bytes)); }
         let root_rule = self.get_rule(token_rule).ok_or_else(|| missing_rule_id(token_rule))?;
         let clamp = BudgetClamp::new(*step_budget, options.max_steps);
-        let (mut pos, limit) = clamp_scan_bounds(input, start_offset, end_offset);
-        let (mut skipped, mut truncated_by) = (Vec::new(), None);
+        let (pos, limit) = clamp_scan_bounds(input, start_offset, end_offset);
 
-        let mut vm = self.make_vm(input, token_rule, clamp.effective, slice_ctx, options, false, true, false);
+        let mut vm = self.make_vm(input, token_rule, clamp.effective, slice_ctx, options, VmMode::FLAT);
         vm.highlight_id_map = id_remap;
         if !params.is_empty() {
             if let Err(err) = vm.push_param(Some(Arc::from(params.to_vec().into_boxed_slice()))) {
-                return Ok(FlatScanResult { spans: Vec::new(), skipped, end_offset: pos, truncated_by: Some(err) });
+                return Ok(FlatScanResult { spans: Vec::new(), skipped: Vec::new(), end_offset: pos, truncated_by: Some(err) });
             }
         }
         let direct_proto_dfa = (self.dfa_enabled && params.is_empty() && root_rule.is_direct_proto_rule)
             .then_some(root_rule.proto_dfa_id)
             .flatten();
 
-        // Hoisted direct-proto token loop when no ID remapping is needed and call depth fits.
-        if let Some(dfa_id) = direct_proto_dfa {
-            if id_remap.is_none()
-                && (self.ltm_dfas[dfa_id as usize].max_call_depth as usize) <= options.max_depth.max(1)
+        let (end_offset, skipped, truncated_by) = match direct_proto_dfa {
+            Some(dfa_id)
+                if id_remap.is_none()
+                    && (self.ltm_dfas[dfa_id as usize].max_call_depth as usize) <= options.max_depth.max(1) =>
             {
-                const TWO_SPANS: usize = 2 * core::mem::size_of::<HighlightSpan>();
-                let est_spans = ((limit - pos) / 4)
-                    .min(options.max_alloc_bytes / core::mem::size_of::<HighlightSpan>())
-                    .min(2048);
-                if est_spans > 0 {
-                    vm.s.span_trail.reserve(est_spans);
-                }
-                while pos < limit {
-                    let mark_len = vm.s.span_trail.len();
-                    match vm.run_direct_proto_dfa(dfa_id, pos) {
-                        Ok(DirectProtoExec::PureTerminal { cand_rid, end }) if end > pos => {
-                            if vm.s.span_trail.len() >= (u32::MAX as usize - 1) {
-                                truncated_by = Some(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
-                                break;
-                            }
-                            if let Err(err) = vm.charge_alloc(TWO_SPANS) {
-                                truncated_by = Some(err);
-                                break;
-                            }
-                            vm.s.span_trail.push(HighlightSpan { rule_id: cand_rid, depth: 1, start: pos, end });
-                            vm.s.span_trail.push(HighlightSpan { rule_id: token_rule, depth: 0, start: pos, end });
-                            pos = end;
-                            continue;
-                        }
-                        Ok(DirectProtoExec::PureTerminal { .. } | DirectProtoExec::NoMatch) => {
-                            let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
-                            if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
-                                truncated_by = Some(err);
-                                break;
-                            }
-                            pos = next_pos;
-                            continue;
-                        }
-                        Ok(DirectProtoExec::SingleTail { cand_rid }) => {
-                            let cand_entry = self.rule(cand_rid).entry_pc;
-                            vm.reset_attempt_single_tail(cand_rid);
-                            match vm.run_sub_region::<false, true, false>(cand_entry, pos, None) {
-                                Ok(MatchSignal::Matched(end)) if end > pos => {
-                                    let (c_start, c_end) = vm.effective_match_bounds(pos, end);
-                                    if let Err(err) = vm
-                                        .push_highlight_span(cand_rid, 1, c_start, c_end)
-                                        .and_then(|()| vm.push_highlight_span(token_rule, 0, pos, end))
-                                    {
-                                        vm.s.span_trail.truncate(mark_len);
-                                        truncated_by = Some(err);
-                                        break;
-                                    }
-                                    pos = end;
-                                }
-                                Ok(_) => {
-                                    vm.s.span_trail.truncate(mark_len);
-                                    let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
-                                    if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
-                                        truncated_by = Some(err);
-                                        break;
-                                    }
-                                    pos = next_pos;
-                                }
-                                Err(err) => {
-                                    vm.s.span_trail.truncate(mark_len);
-                                    truncated_by = Some(err);
-                                    break;
-                                }
-                            }
-                            continue;
-                        }
-                        Ok(DirectProtoExec::FallbackToVm) => {}
-                        Err(err) => {
-                            vm.s.span_trail.truncate(mark_len);
-                            truncated_by = Some(err);
-                            break;
-                        }
-                    }
-                    vm.reset_attempt(token_rule, false);
-                    match vm.run_sub_region::<false, true, false>(root_rule.entry_pc, pos, None) {
-                        Ok(MatchSignal::Matched(end)) if end > pos => {
-                            let (m_start, m_end) = vm.effective_match_bounds(pos, end);
-                            if let Err(err) = vm.push_highlight_span(token_rule, 0, m_start, m_end) {
-                                vm.s.span_trail.truncate(mark_len);
-                                truncated_by = Some(err);
-                                break;
-                            }
-                            pos = end;
-                        }
-                        Ok(_) => {
-                            vm.s.span_trail.truncate(mark_len);
-                            let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
-                            if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
-                                truncated_by = Some(err);
-                                break;
-                            }
-                            pos = next_pos;
-                        }
-                        Err(err) => {
-                            vm.s.span_trail.truncate(mark_len);
-                            truncated_by = Some(err);
-                            break;
-                        }
-                    }
-                }
-                clamp.commit(vm.step_budget, step_budget);
-                return Ok(FlatScanResult { spans: vm.s.span_trail, skipped, end_offset: pos, truncated_by });
+                run_scan_highlights_loop::<true>(&mut vm, token_rule, Some(dfa_id), pos, limit)
             }
-        }
-
-        while pos < limit {
-            let mark_len = vm.s.span_trail.len();
-            if let Some(dfa_id) = direct_proto_dfa {
-                match vm.run_direct_proto_dfa(dfa_id, pos) {
-                    Ok(DirectProtoExec::PureTerminal { cand_rid, end }) if end > pos => {
-                        if let Err(err) = vm
-                            .push_highlight_span(cand_rid, 1, pos, end)
-                            .and_then(|()| vm.push_highlight_span(token_rule, 0, pos, end))
-                        {
-                            vm.s.span_trail.truncate(mark_len);
-                            truncated_by = Some(err);
-                            break;
-                        }
-                        pos = end;
-                        continue;
-                    }
-                    Ok(DirectProtoExec::PureTerminal { .. } | DirectProtoExec::NoMatch) => {
-                        let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
-                        if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
-                            truncated_by = Some(err);
-                            break;
-                        }
-                        pos = next_pos;
-                        continue;
-                    }
-                    Ok(DirectProtoExec::SingleTail { cand_rid }) => {
-                        let cand_entry = self.rule(cand_rid).entry_pc;
-                        vm.reset_attempt_single_tail(cand_rid);
-                        match vm.run_sub_region::<false, true, false>(cand_entry, pos, None) {
-                            Ok(MatchSignal::Matched(end)) if end > pos => {
-                                let (c_start, c_end) = vm.effective_match_bounds(pos, end);
-                                if let Err(err) = vm
-                                    .push_highlight_span(cand_rid, 1, c_start, c_end)
-                                    .and_then(|()| vm.push_highlight_span(token_rule, 0, pos, end))
-                                {
-                                    vm.s.span_trail.truncate(mark_len);
-                                    truncated_by = Some(err);
-                                    break;
-                                }
-                                pos = end;
-                            }
-                            Ok(_) => {
-                                vm.s.span_trail.truncate(mark_len);
-                                let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
-                                if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
-                                    truncated_by = Some(err);
-                                    break;
-                                }
-                                pos = next_pos;
-                            }
-                            Err(err) => {
-                                vm.s.span_trail.truncate(mark_len);
-                                truncated_by = Some(err);
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    Ok(DirectProtoExec::FallbackToVm) => {}
-                    Err(err) => {
-                        vm.s.span_trail.truncate(mark_len);
-                        truncated_by = Some(err);
-                        break;
-                    }
-                }
-            }
-            vm.reset_attempt(token_rule, false);
-            match vm.run_sub_region::<false, true, false>(root_rule.entry_pc, pos, None) {
-                Ok(MatchSignal::Matched(end)) if end > pos => {
-                    let (m_start, m_end) = vm.effective_match_bounds(pos, end);
-                    if let Err(err) = vm.push_highlight_span(token_rule, 0, m_start, m_end) {
-                        vm.s.span_trail.truncate(mark_len);
-                        truncated_by = Some(err);
-                        break;
-                    }
-                    pos = end;
-                }
-                Ok(_) => {
-                    vm.s.span_trail.truncate(mark_len);
-                    let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
-                    if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
-                        truncated_by = Some(err);
-                        break;
-                    }
-                    pos = next_pos;
-                }
-                Err(err) => {
-                    vm.s.span_trail.truncate(mark_len);
-                    truncated_by = Some(err);
-                    break;
-                }
-            }
-        }
+            other => run_scan_highlights_loop::<false>(&mut vm, token_rule, other, pos, limit),
+        };
         clamp.commit(vm.step_budget, step_budget);
-        Ok(FlatScanResult { spans: vm.s.span_trail, skipped, end_offset: pos, truncated_by })
+        Ok(FlatScanResult { spans: vm.s.span_trail, skipped, end_offset, truncated_by })
     }
 
     /// Creates a reusable flat-span VM session for line-by-line incremental highlighting.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn line_highlighter_vm<'a>(
         &'a self, line: &'a str, initial_rule: RuleId, slice_ctx: SliceContext,
         options: GrammarOptions, step_budget: usize, scratch: VmScratch,
@@ -568,7 +439,6 @@ impl BytecodeModule {
     }
 
     /// Matches a rule anchored at `start_offset` returning a [`SpanNode`].
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn match_rule_at(
         &self, start_rule: &str, input: &str, start_offset: usize,
         slice_ctx: SliceContext, options: GrammarOptions, step_budget: &mut usize,
@@ -579,7 +449,7 @@ impl BytecodeModule {
         let root_rule = self.rule(root_id);
 
         let clamp = BudgetClamp::new(*step_budget, options.max_steps);
-        let mut vm = self.make_vm(input, root_id, clamp.effective, slice_ctx, options, false, false, false);
+        let mut vm = self.make_vm(input, root_id, clamp.effective, slice_ctx, options, VmMode::PLAIN);
         let res = vm.run_sub_region::<false, false, false>(root_rule.entry_pc, start_offset, None);
         clamp.commit(vm.step_budget, step_budget);
 
@@ -608,7 +478,7 @@ impl BytecodeModule {
         let clamp = BudgetClamp::new(*step_budget, options.max_steps);
         let (mut pos, limit) = clamp_scan_bounds(input, start_offset, end_offset);
         let (mut nodes, mut skipped, mut truncated_by) = (Vec::new(), Vec::new(), None);
-        let mut vm = self.make_vm(input, root_id, clamp.effective, slice_ctx, options, false, false, false);
+        let mut vm = self.make_vm(input, root_id, clamp.effective, slice_ctx, options, VmMode::PLAIN);
 
         while pos < limit {
             vm.reset_attempt(root_id, true);
@@ -627,14 +497,10 @@ impl BytecodeModule {
                     });
                     pos = end;
                 }
-                Ok(_) => {
-                    let next_pos = (pos + input[pos..].chars().next().map_or(1, char::len_utf8)).min(limit);
-                    if let Err(err) = push_skipped_range(&mut vm, &mut skipped, pos, next_pos) {
-                        truncated_by = Some(err);
-                        break;
-                    }
-                    pos = next_pos;
-                }
+                Ok(_) => match advance_skipped(&mut vm, input, &mut skipped, pos, limit) {
+                    Ok(next_pos) => pos = next_pos,
+                    Err(err) => { truncated_by = Some(err); break; }
+                },
                 Err(err) => { truncated_by = Some(err); break; }
             }
         }
@@ -648,7 +514,7 @@ impl BytecodeModule {
     ) -> Result<Option<StandaloneSpanMatch<'m>>, RegexRuntimeError> {
         if offset > input.len() || !input.is_char_boundary(offset) { return Ok(None); }
         let root_id = RuleId(0);
-        let mut vm = Vm::new(self, input, root_id, *step_budget, DEFAULT_MAX_RULE_DEPTH, max_alloc_bytes, false, false, false);
+        let mut vm = Vm::new(self, input, root_id, VmLimits::standalone(*step_budget, max_alloc_bytes), VmMode::PLAIN);
         let res = vm.run_sub_region::<false, false, false>(self.rule(root_id).entry_pc, offset, None);
         *step_budget = vm.step_budget;
         match res? {
@@ -674,7 +540,7 @@ impl BytecodeModule {
         if start_offset > input.len() || !input.is_char_boundary(start_offset) { return Ok(None); }
         let root_id = RuleId(0);
         let root_rule = self.rule(root_id);
-        let mut vm = Vm::new(self, input, root_id, *step_budget, DEFAULT_MAX_RULE_DEPTH, max_alloc_bytes, false, false, false);
+        let mut vm = Vm::new(self, input, root_id, VmLimits::standalone(*step_budget, max_alloc_bytes), VmMode::PLAIN);
         let mut pos = start_offset;
         loop {
             vm.reset_attempt(root_id, true);

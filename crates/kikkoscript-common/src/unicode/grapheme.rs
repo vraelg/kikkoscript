@@ -876,6 +876,73 @@ fn debit_grapheme_bytes(
     Ok(())
 }
 
+struct BreakState {
+    prev_gcb: Gcb,
+    ri_odd: bool,
+    gb11_state: u8,
+    gb9c_state: u8,
+}
+
+impl BreakState {
+    #[inline(always)]
+    fn new(first_char: char) -> Self {
+        let prev_gcb = classify_gcb(first_char);
+        Self {
+            prev_gcb,
+            ri_odd: prev_gcb == Gcb::RegionalIndicator,
+            gb11_state: u8::from(is_extended_pictographic(first_char)),
+            gb9c_state: u8::from(classify_incb(first_char, prev_gcb) == Incb::Consonant),
+        }
+    }
+
+    /// Tests whether UAX #29 rules GB3–GB13/GB999 mandate a cluster break before `c`.
+    /// Returns `true` on break; otherwise advances the state machine to incorporate `c`.
+    #[inline(always)]
+    fn should_break_or_advance(&mut self, c: char) -> bool {
+        let cur_gcb = classify_gcb(c);
+        let cur_ext_pic = is_extended_pictographic(c);
+        let cur_incb = classify_incb(c, cur_gcb);
+
+        let should_break = match (self.prev_gcb, cur_gcb) {
+            (Gcb::Cr, Gcb::Lf) => false,
+            (Gcb::Control | Gcb::Cr | Gcb::Lf, _) => true,
+            (_, Gcb::Control | Gcb::Cr | Gcb::Lf) => true,
+            (Gcb::L, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt) => false,
+            (Gcb::Lv | Gcb::V, Gcb::V | Gcb::T) => false,
+            (Gcb::Lvt | Gcb::T, Gcb::T) => false,
+            (_, Gcb::Extend | Gcb::Zwj) => false,
+            (_, Gcb::SpacingMark) => false,
+            (Gcb::Prepend, _) => false,
+            _ if self.gb9c_state == 2 && cur_incb == Incb::Consonant => false,
+            _ if self.gb11_state == 2 && cur_ext_pic => false,
+            (Gcb::RegionalIndicator, Gcb::RegionalIndicator) if self.ri_odd => false,
+            _ => true,
+        };
+        if should_break {
+            return true;
+        }
+
+        self.ri_odd = cur_gcb == Gcb::RegionalIndicator && !self.ri_odd;
+        self.gb11_state = match self.gb11_state {
+            1 => match cur_gcb {
+                Gcb::Extend => 1,
+                Gcb::Zwj => 2,
+                _ => u8::from(cur_ext_pic),
+            },
+            _ => u8::from(cur_ext_pic),
+        };
+        self.gb9c_state = match (self.gb9c_state, cur_incb) {
+            (_, Incb::Consonant) => 1,
+            (1 | 2, Incb::Linker) => 2,
+            (1, Incb::Extend) => 1,
+            (2, Incb::Extend) => 2,
+            _ => 0,
+        };
+        self.prev_gcb = cur_gcb;
+        false
+    }
+}
+
 fn next_grapheme_end_up_to_opt_budgeted(
     s: &str,
     pos: usize,
@@ -892,89 +959,15 @@ fn next_grapheme_end_up_to_opt_budgeted(
     };
     debit_grapheme_bytes(fwd_bytes, first_char.len_utf8(), step_budget)?;
 
-    let mut prev_gcb = classify_gcb(first_char);
-    let mut ri_odd = prev_gcb == Gcb::RegionalIndicator;
-    let mut gb11_state: u8 = if is_extended_pictographic(first_char) {
-        1
-    } else {
-        0
-    };
-    let mut gb9c_state: u8 = if classify_incb(first_char, prev_gcb) == Incb::Consonant {
-        1
-    } else {
-        0
-    };
-
+    let mut state = BreakState::new(first_char);
     for (rel_idx, c) in iter {
-        let cur_gcb = classify_gcb(c);
-        let cur_ext_pic = is_extended_pictographic(c);
-        let cur_incb = classify_incb(c, cur_gcb);
-
-        let should_break = match (prev_gcb, cur_gcb) {
-            (Gcb::Cr, Gcb::Lf) => false,
-            (Gcb::Control | Gcb::Cr | Gcb::Lf, _) => true,
-            (_, Gcb::Control | Gcb::Cr | Gcb::Lf) => true,
-            (Gcb::L, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt) => false,
-            (Gcb::Lv | Gcb::V, Gcb::V | Gcb::T) => false,
-            (Gcb::Lvt | Gcb::T, Gcb::T) => false,
-            (_, Gcb::Extend | Gcb::Zwj) => false,
-            (_, Gcb::SpacingMark) => false,
-            (Gcb::Prepend, _) => false,
-            _ if gb9c_state == 2 && cur_incb == Incb::Consonant => false,
-            _ if gb11_state == 2 && cur_ext_pic => false,
-            (Gcb::RegionalIndicator, Gcb::RegionalIndicator) if ri_odd => false,
-            _ => true,
-        };
-
-        if should_break {
+        if state.should_break_or_advance(c) {
             return Ok(GraphemeStep::End(pos + rel_idx));
         }
-
         debit_grapheme_bytes(fwd_bytes, c.len_utf8(), step_budget)?;
-        if let Some(limit) = stop_after {
-            if pos + rel_idx >= limit {
-                return Ok(GraphemeStep::CrossedLimit);
-            }
+        if stop_after.is_some_and(|limit| pos + rel_idx >= limit) {
+            return Ok(GraphemeStep::CrossedLimit);
         }
-
-        if cur_gcb == Gcb::RegionalIndicator {
-            ri_odd = !ri_odd;
-        } else {
-            ri_odd = false;
-        }
-
-        gb11_state = match gb11_state {
-            1 => match cur_gcb {
-                Gcb::Extend => 1,
-                Gcb::Zwj => 2,
-                _ if cur_ext_pic => 1,
-                _ => 0,
-            },
-            2 => {
-                if cur_ext_pic {
-                    1
-                } else {
-                    0
-                }
-            }
-            _ => {
-                if cur_ext_pic {
-                    1
-                } else {
-                    0
-                }
-            }
-        };
-
-        gb9c_state = match (gb9c_state, cur_incb) {
-            (_, Incb::Consonant) => 1,
-            (1 | 2, Incb::Linker) => 2,
-            (1, Incb::Extend) => 1,
-            (2, Incb::Extend) => 2,
-            _ => 0,
-        };
-
-        prev_gcb = cur_gcb;
     }
 
     Ok(GraphemeStep::End(s.len()))
@@ -1029,93 +1022,17 @@ impl<'a> Iterator for GraphemeIndices<'a> {
     type Item = (usize, &'a str);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos >= self.s.len() {
-            return None;
-        }
-        let start = self.pos;
-        let rest = &self.s[start..];
+        let rest = self.s.get(self.pos..)?;
         let mut iter = rest.char_indices();
         let (_, first_char) = iter.next()?;
-
-        let mut prev_gcb = classify_gcb(first_char);
-        let mut ri_odd = prev_gcb == Gcb::RegionalIndicator;
-        let mut gb11_state: u8 = if is_extended_pictographic(first_char) {
-            1
-        } else {
-            0
-        };
-        let mut gb9c_state: u8 = if classify_incb(first_char, prev_gcb) == Incb::Consonant {
-            1
-        } else {
-            0
-        };
-
+        let start = self.pos;
+        let mut state = BreakState::new(first_char);
         for (rel_idx, c) in iter {
-            let cur_gcb = classify_gcb(c);
-            let cur_ext_pic = is_extended_pictographic(c);
-            let cur_incb = classify_incb(c, cur_gcb);
-
-            let should_break = match (prev_gcb, cur_gcb) {
-                (Gcb::Cr, Gcb::Lf) => false,
-                (Gcb::Control | Gcb::Cr | Gcb::Lf, _) => true,
-                (_, Gcb::Control | Gcb::Cr | Gcb::Lf) => true,
-                (Gcb::L, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt) => false,
-                (Gcb::Lv | Gcb::V, Gcb::V | Gcb::T) => false,
-                (Gcb::Lvt | Gcb::T, Gcb::T) => false,
-                (_, Gcb::Extend | Gcb::Zwj) => false,
-                (_, Gcb::SpacingMark) => false,
-                (Gcb::Prepend, _) => false,
-                _ if gb9c_state == 2 && cur_incb == Incb::Consonant => false,
-                _ if gb11_state == 2 && cur_ext_pic => false,
-                (Gcb::RegionalIndicator, Gcb::RegionalIndicator) if ri_odd => false,
-                _ => true,
-            };
-
-            if should_break {
+            if state.should_break_or_advance(c) {
                 self.pos = start + rel_idx;
                 return Some((start, &self.s[start..self.pos]));
             }
-
-            if cur_gcb == Gcb::RegionalIndicator {
-                ri_odd = !ri_odd;
-            } else {
-                ri_odd = false;
-            }
-
-            gb11_state = match gb11_state {
-                1 => match cur_gcb {
-                    Gcb::Extend => 1,
-                    Gcb::Zwj => 2,
-                    _ if cur_ext_pic => 1,
-                    _ => 0,
-                },
-                2 => {
-                    if cur_ext_pic {
-                        1
-                    } else {
-                        0
-                    }
-                }
-                _ => {
-                    if cur_ext_pic {
-                        1
-                    } else {
-                        0
-                    }
-                }
-            };
-
-            gb9c_state = match (gb9c_state, cur_incb) {
-                (_, Incb::Consonant) => 1,
-                (1 | 2, Incb::Linker) => 2,
-                (1, Incb::Extend) => 1,
-                (2, Incb::Extend) => 2,
-                _ => 0,
-            };
-
-            prev_gcb = cur_gcb;
         }
-
         self.pos = self.s.len();
         Some((start, &self.s[start..]))
     }
@@ -1739,7 +1656,7 @@ mod tests {
             GraphemeStep, TwoWaySearcher,
         };
 
-        // R2-H3: `next_grapheme_end_up_to_budgeted` stops in O(1) as soon as a
+        // `next_grapheme_end_up_to_budgeted` stops in O(1) as soon as a
         // huge Zalgo cluster crosses past `stop_after`, while unbounded stepping
         // charges 1 step per 64 bytes inside the single cluster.
         let mut zalgo = String::from("a");
@@ -1761,7 +1678,7 @@ mod tests {
         assert_eq!(err, GraphemeBudgetExceeded);
         assert_eq!(tiny_budget, 0);
 
-        // R2-H4: Zalgo (`"a" + "\u{0301}".repeat(50_000)` / `"\u{0301}".repeat(25_000)`)
+        // Zalgo (`"a" + "\u{0301}".repeat(50_000)` / `"\u{0301}".repeat(25_000)`)
         // finishes in linear O(N) steps without quadratic backtracking.
         let zalgo_needle = "\u{0301}".repeat(25_000);
         let mut z_budget = 10_000usize;
@@ -1771,7 +1688,7 @@ mod tests {
         );
         assert!(z_budget > 0);
 
-        // R2-H4: Periodic combining (`"a\u{0301}".repeat(25_000)` / `"a\u{0301}".repeat(12_500) + "a"`)
+        // Periodic combining (`"a\u{0301}".repeat(25_000)` / `"a\u{0301}".repeat(12_500) + "a"`)
         // finishes in strictly linear O(N) steps via persistent Two-Way state.
         let periodic_hay = "a\u{0301}".repeat(25_000);
         let mut periodic_needle = "a\u{0301}".repeat(12_500);
@@ -1783,7 +1700,7 @@ mod tests {
         );
         assert!(p_budget > 0);
 
-        // R2-H4: Regional Indicator pairs: cluster width is 8 bytes while byte period
+        // Regional Indicator pairs: cluster width is 8 bytes while byte period
         // is 4 bytes; must stay O(N) on both non-matching even hay and matching odd hay.
         let ri_hay_even = "\u{1F1E6}".repeat(10_000);
         let ri_needle = "\u{1F1E6}".repeat(5_001);

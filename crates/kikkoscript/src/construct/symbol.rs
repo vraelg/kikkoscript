@@ -2,8 +2,6 @@ use core::hash::Hash;
 
 use crate::compat::*;
 
-// TODO: should SharedSymbol be hash of name or something similar?
-
 /// Represents a symbol that corresponds to a name.
 /// In other words, if two variables have the same name,
 /// even if they exist in different scopes,
@@ -16,8 +14,6 @@ pub struct SharedSymbol(pub usize);
 /// scopes, They will have different [`UniqueSymbol`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UniqueSymbol(pub usize);
-
-// TODO: use VecSet in place of Symbol Table
 
 /// Represents a set of symbols, whether they be unique by name
 /// Or unique by some other measure.

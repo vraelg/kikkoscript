@@ -136,7 +136,7 @@ std = mod do
                     Slot-Running (gen, th)
                 end
 
-                ; Start all children in forward specification order (0 .. n-1).
+                ;; Start all children in forward specification order (0 .. n-1).
                 start-initial = (idx, rem, gen, acc) -> match rem do
                     | [] -> (list-reverse acc, gen)
                     | [sp, ..more] -> do
@@ -145,7 +145,7 @@ std = mod do
                     end
                 end
 
-                ; Cancel running slots at indices `>= from-idx` in reverse order (OTP style).
+                ;; Cancel running slots at indices `>= from-idx` in reverse order (OTP style).
                 cancel-range = (from-idx, skip-idx, slots) -> do
                     indexed = do
                         go = (i, rem, acc) -> match rem do
@@ -169,8 +169,8 @@ std = mod do
                     walk indexed
                 end
 
-                ; Respawn slots in `[from-idx .. n)` in forward order (skipping already-finished
-                ; `Temporary` children unless they are `trigger-idx`).
+                ;; Respawn slots in `[from-idx .. n)` in forward order (skipping already-finished
+                ;; `Temporary` children unless they are `trigger-idx`).
                 respawn-range = (from-idx, trigger-idx, specs-list, slots, next-gen) -> do
                     go = (i, sp-rem, sl-rem, gen, acc) -> match (sp-rem, sl-rem) do
                         | ([sp, ..sp-more], [sl, ..sl-more]) -> if i < from-idx do
@@ -255,7 +255,7 @@ std = mod do
                                         | _ -> loop (updated-slots, next-gen, next-tick, restart-ticks, total-restarts)
                                     end
                                 end
-                                ; Ignore stale exit events from superseded generations.
+                                ;; Ignore stale exit events from superseded generations.
                                 | _ -> loop (slots, next-gen, tick, restart-ticks, total-restarts)
                             end
                     end

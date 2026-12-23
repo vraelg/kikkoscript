@@ -995,23 +995,7 @@ impl Unifier {
                         ));
                     }
                 }
-                let lit_ty = match lit {
-                    Lit::Unit => Ty::Unit,
-                    Lit::Integer(_) => Ty::Int,
-                    Lit::Float(_) => Ty::Float,
-                    Lit::Rat(_) => Ty::Rat,
-                    Lit::Regex(_) => Ty::Regex,
-                    Lit::Decimal(_) => {
-                        let ty = self.fresh_ty_var(VarKind::Fractional);
-                        if let Ty::Var(id) = ty {
-                            self.trackers.decimal_lit_vars.push((span.key(), id));
-                        }
-                        ty
-                    }
-                    Lit::Boolean(_) => Ty::Bool,
-                    Lit::String(_) => Ty::String,
-                    Lit::Keyword(_) => Ty::Keyword,
-                };
+                let lit_ty = self.infer_lit(lit, span);
                 self.unify(expected, &lit_ty, span)
             }
             Pattern::Label(tag, inner) => {

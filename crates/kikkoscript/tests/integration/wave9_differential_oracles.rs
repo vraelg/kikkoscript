@@ -32,6 +32,15 @@ use kikkoscript::{
 };
 use proptest::prelude::*;
 
+fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
+    Host::sandbox(500_000).compile_bytecode(Source::source(src))
+}
+
+fn eval_standalone(src: &str) -> Result<Data, kikkoscript::host::HostError> {
+    let bc = compile_standalone(src)?;
+    Host::sandbox(2_000_000).run_bytecode(bc)
+}
+
 fn data_semantically_equivalent(lhs: &Data, rhs: &Data) -> bool {
     let mut stack = vec![(lhs, rhs)];
     let mut visited = 0usize;
@@ -11484,10 +11493,6 @@ fn wave9b_r13_c1_c2_c3_c4_c5_m1_m2_l1_typechecker_hoist_stack_and_export_regress
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::Instant;
 
-    fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
-        Host::sandbox(500_000).compile_bytecode(Source::source(src))
-    }
-
     // --- R13-C1: Fail-closed iterative `clamp_levels` / `clamp_scheme_free_levels` ---
     // 1. Panel B's live depth-130 `wrap64 (wrap64 (wrap (wrap (make-cell ()))))` counterexample
     //    must never generalize the mutable cell to `forall a` or permit `Int -> String` confusion.
@@ -12336,10 +12341,6 @@ fn wave9b_r14_c1_c2_c3_h1_h2_m1_m2_l1_l2_regressions() {
     use kikkoscript::{Data, Host, Session};
     use std::time::Instant;
 
-    fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
-        Host::sandbox(500_000).compile_bytecode(Source::source(src))
-    }
-
     let run_checked = |src: &str, label: &str| -> Data {
         let bc = compile_standalone(src)
             .unwrap_or_else(|e| panic!("{label} must compile cleanly, got: {e}"));
@@ -13154,10 +13155,6 @@ a + b
 fn wave9b_r15_c1_c2_c3_c4_c5_c6_h1_m1_m2_l1_regressions() {
     use kikkoscript::{Data, Host};
     use std::time::Instant;
-
-    fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
-        Host::sandbox(500_000).compile_bytecode(Source::source(src))
-    }
 
     let run_checked = |src: &str, label: &str| -> Data {
         let bc = compile_standalone(src)
@@ -14101,10 +14098,6 @@ m.mk (-5)
 fn wave9b_r16_c1_c2_c3_c4_c5_c6_c7_h1_regressions() {
     use kikkoscript::{Data, Host};
     use std::time::Instant;
-
-    fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
-        Host::sandbox(500_000).compile_bytecode(Source::source(src))
-    }
 
     let run_checked = |src: &str, label: &str| -> Data {
         let bc = compile_standalone(src)
@@ -15630,15 +15623,6 @@ fn wave9b_r18_c1_c2_c3_c4_a_c1_c2_c3_h1_h2_m1_regressions() {
     use std::path::Path;
     use std::time::Instant;
 
-    fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
-        Host::sandbox(500_000).compile_bytecode(Source::new(src, Path::new("r18.kk")))
-    }
-
-    fn eval_standalone(src: &str) -> Result<Data, kikkoscript::host::HostError> {
-        let bc = compile_standalone(src)?;
-        Host::sandbox(2_000_000).run_bytecode(bc)
-    }
-
     let expect_escape = |label: &str, src: &str| {
         let err = compile_standalone(src)
             .expect_err(&format!("{label} must be rejected statically"));
@@ -16572,15 +16556,6 @@ fn wave9b_r19_regressions() {
     use std::path::Path;
     use std::time::Instant;
 
-    fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
-        Host::sandbox(500_000).compile_bytecode(Source::new(src, Path::new("r19.kk")))
-    }
-
-    fn eval_standalone(src: &str) -> Result<Data, kikkoscript::host::HostError> {
-        let bc = compile_standalone(src)?;
-        Host::sandbox(2_000_000).run_bytecode(bc)
-    }
-
     // --- R19-B-C1: Mutated outer TyVars and side-channel local-effect escapes ---
     let expect_local_escape = |label: &str, src: &str| {
         let err = compile_standalone(src)
@@ -17181,15 +17156,6 @@ fn wave9b_r20_regressions() {
     };
     use std::path::Path;
     use std::time::Instant;
-
-    fn compile_standalone(src: &str) -> Result<HostBytecode, kikkoscript::host::HostError> {
-        Host::sandbox(500_000).compile_bytecode(Source::new(src, Path::new("r20.kk")))
-    }
-
-    fn eval_standalone(src: &str) -> Result<Data, kikkoscript::host::HostError> {
-        let bc = compile_standalone(src)?;
-        Host::sandbox(2_000_000).run_bytecode(bc)
-    }
 
     let expect_local_escape = |label: &str, src: &str| {
         let err = compile_standalone(src)
@@ -18022,14 +17988,7 @@ fn wave9b_r21_regressions() {
     use std::path::Path;
     use std::time::Instant;
 
-    fn eval_standalone(src: &str) -> Result<Data, String> {
-        let bc = Host::sandbox(500_000)
-            .compile_bytecode(Source::new(src, Path::new("r21.kk")))
-            .map_err(|e| e.to_string())?;
-        Host::sandbox(2_000_000)
-            .run_bytecode(bc)
-            .map_err(|e| e.to_string())
-    }
+    let eval_standalone = |src: &str| eval_standalone(src).map_err(|e| e.to_string());
 
     // --- R21-A-C1: String-weighted metering across Ty::Named, Ty::EffectHandle, FieldRow::Extend, EffectRow::Extend ---
     {

@@ -57,16 +57,7 @@ impl HostModule {
     {
         let fn_name = name.into();
         let qualified = format!("{}.{}", self.name, fn_name);
-        let wrapped = wrap_typed_host_fn(qualified, true, func);
-        self.exports.insert(fn_name.clone(), wrapped);
-        self.export_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(A::ty()),
-                ret: Box::new(R::ty()),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_typed_fn(&mut self.exports, &mut self.export_tys, fn_name, qualified, true, func);
         self
     }
 
@@ -81,16 +72,7 @@ impl HostModule {
     {
         let fn_name = name.into();
         let qualified = format!("{}.{}", self.name, fn_name);
-        let wrapped = wrap_typed_host_fn(qualified, false, func);
-        self.exports.insert(fn_name.clone(), wrapped);
-        self.export_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(A::ty()),
-                ret: Box::new(R::ty()),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_typed_fn(&mut self.exports, &mut self.export_tys, fn_name, qualified, false, func);
         self
     }
 
@@ -109,15 +91,7 @@ impl HostModule {
     {
         let fn_name = name.into();
         let qualified = format!("{}.{}", self.name, fn_name);
-        self.exports.insert(fn_name.clone(), Data::host_fn(qualified, func));
-        self.export_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(Ty::Var(TyVarId(0))),
-                ret: Box::new(Ty::Var(TyVarId(0))),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_raw_fn(&mut self.exports, &mut self.export_tys, fn_name, qualified, true, func);
         self
     }
 
@@ -129,16 +103,7 @@ impl HostModule {
     {
         let fn_name = name.into();
         let qualified = format!("{}.{}", self.name, fn_name);
-        self.exports
-            .insert(fn_name.clone(), Data::impure_host_fn(qualified, func));
-        self.export_tys.insert(
-            fn_name,
-            Ty::Function {
-                arg: Box::new(Ty::Var(TyVarId(0))),
-                ret: Box::new(Ty::Var(TyVarId(0))),
-                effect: EffectRow::Var(RowVarId(0)),
-            },
-        );
+        insert_raw_fn(&mut self.exports, &mut self.export_tys, fn_name, qualified, false, func);
         self
     }
 
@@ -181,7 +146,57 @@ impl HostModule {
     }
 }
 
-pub(super) fn wrap_typed_host_fn<A, R, F>(name: String, is_pure: bool, func: F) -> Data
+pub(super) fn insert_typed_fn<A, R, F>(
+    values: &mut BTreeMap<String, Data>,
+    tys: &mut BTreeMap<String, Ty>,
+    key: String,
+    diag_name: String,
+    is_pure: bool,
+    func: F,
+) where
+    A: Inject,
+    R: Inject,
+    F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+{
+    let wrapped = wrap_typed_host_fn(diag_name, is_pure, func);
+    values.insert(key.clone(), wrapped);
+    tys.insert(
+        key,
+        Ty::Function {
+            arg: Box::new(A::ty()),
+            ret: Box::new(R::ty()),
+            effect: EffectRow::Var(RowVarId(0)),
+        },
+    );
+}
+
+pub(super) fn insert_raw_fn<F>(
+    values: &mut BTreeMap<String, Data>,
+    tys: &mut BTreeMap<String, Ty>,
+    key: String,
+    diag_name: String,
+    is_pure: bool,
+    func: F,
+) where
+    F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
+{
+    let wrapped = if is_pure {
+        Data::host_fn(diag_name, func)
+    } else {
+        Data::impure_host_fn(diag_name, func)
+    };
+    values.insert(key.clone(), wrapped);
+    tys.insert(
+        key,
+        Ty::Function {
+            arg: Box::new(Ty::Var(TyVarId(0))),
+            ret: Box::new(Ty::Var(TyVarId(0))),
+            effect: EffectRow::Var(RowVarId(0)),
+        },
+    );
+}
+
+fn wrap_typed_host_fn<A, R, F>(name: String, is_pure: bool, func: F) -> Data
 where
     A: Inject,
     R: Inject,

@@ -13,13 +13,7 @@
 //!   `dir-symlink`, `dir-readlink`, `dir-rename`)
 //! - Incremental `Session` lazy loading of `std.path`, `std.io`, `std.cli`, `std.term`.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Cursor,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{collections::BTreeMap, fs, io::Cursor};
 
 use kikkoscript::{
     format_source,
@@ -27,39 +21,7 @@ use kikkoscript::{
     Data, Host, HostError, MockTermDriver, Session,
 };
 
-static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "kikko_wave6_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn find_program(names: &[&str]) -> Option<String> {
-    for candidate in names {
-        if Path::new(candidate).exists() {
-            return Some((*candidate).to_string());
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for candidate in names {
-                let p = dir.join(candidate);
-                if p.is_file() {
-                    return Some(p.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    None
-}
+use crate::test_helpers::{find_program, unique_temp_dir};
 
 #[test]
 fn shebang_lexes_executes_and_formats_idempotently() {

@@ -90,6 +90,84 @@ impl MovePlan {
 /// `CallN` / `enter_closure` stay on the inline argument path).
 const MAX_MOVED_BODY_CAPTURES: usize = 8;
 
+struct ForwardBody<'a> {
+    expr: &'a Spanned<SST>,
+    site_start: usize,
+    site_end: usize,
+    body_start: usize,
+    body_end: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_move_plan_fixpoint(
+    bodies: &[ForwardBody<'_>],
+    scope: &Scope,
+    live_at_exit: &[UniqueSymbol],
+    field_slots: &HashMap<SpanKey, u16>,
+    allow_take_cap: bool,
+    mut hard_captured: HashSet<UniqueSymbol>,
+    def_init_at_body: Vec<HashSet<UniqueSymbol>>,
+    def_init_at_assign: HashMap<*const Spanned<SST>, HashSet<UniqueSymbol>>,
+    total_sites: usize,
+) -> MovePlan {
+    let total_scoped_bodies = def_init_at_body.len();
+    loop {
+        let mut move_sites = HashSet::new();
+        let mut take_field_sites = HashSet::new();
+        let mut take_cap_sites = HashSet::new();
+        let mut moved_body_captures = HashMap::new();
+        let mut newly_captured = HashSet::new();
+        for b in bodies {
+            let mut live = if live_at_exit.is_empty() {
+                LiveState::default()
+            } else {
+                LiveState::from_whole(live_at_exit.iter().copied().collect())
+            };
+            let mut protected_bases = Vec::new();
+            let mut cursor = b.site_end;
+            let mut body_cursor = b.body_end;
+            let mut ctx = BackwardCtx {
+                scope,
+                field_slots,
+                allow_take_cap,
+                hard_captured: &hard_captured,
+                def_init_at_body: &def_init_at_body,
+                def_init_at_assign: &def_init_at_assign,
+                cursor: &mut cursor,
+                body_cursor: &mut body_cursor,
+                protected_bases: &mut protected_bases,
+                move_sites: &mut move_sites,
+                take_field_sites: &mut take_field_sites,
+                take_cap_sites: &mut take_cap_sites,
+                take_cap_target: None,
+                moved_body_captures: &mut moved_body_captures,
+                newly_captured: &mut newly_captured,
+            };
+            analyze_backward(b.expr, &mut live, None, &mut ctx);
+            debug_assert_eq!(
+                cursor, b.site_start,
+                "vaporize backward cursor must match forward site range"
+            );
+            debug_assert_eq!(
+                body_cursor, b.body_start,
+                "vaporize backward scoped-body cursor must match forward range"
+            );
+        }
+        if newly_captured.is_empty() {
+            return MovePlan {
+                move_sites,
+                take_field_sites,
+                take_cap_sites,
+                captured: hard_captured,
+                moved_body_captures,
+                total_sites,
+                total_scoped_bodies,
+            };
+        }
+        hard_captured.extend(newly_captured);
+    }
+}
+
 /// Analyzes `body` within `scope`, treating `live_at_exit` (e.g. module
 /// exports) as live after `body` finishes and `param_syms` as definitely
 /// initialized upon entering `body`, returning the exact [`MovePlan`].
@@ -116,57 +194,24 @@ pub(crate) fn analyze_scope_moves(
         &mut def_init_at_body,
         &mut def_init_at_assign,
     );
-    let total_scoped_bodies = def_init_at_body.len();
-
-    loop {
-        let mut live = LiveState::from_whole(live_at_exit.iter().copied().collect());
-        let mut move_sites = HashSet::new();
-        let mut take_field_sites = HashSet::new();
-        let mut take_cap_sites = HashSet::new();
-        let mut moved_body_captures = HashMap::new();
-        let mut newly_captured = HashSet::new();
-        let mut protected_bases = Vec::new();
-        let mut cursor = total_sites;
-        let mut body_cursor = total_scoped_bodies;
-        let mut ctx = BackwardCtx {
-            scope,
-            field_slots,
-            allow_take_cap,
-            hard_captured: &hard_captured,
-            def_init_at_body: &def_init_at_body,
-            def_init_at_assign: &def_init_at_assign,
-            cursor: &mut cursor,
-            body_cursor: &mut body_cursor,
-            protected_bases: &mut protected_bases,
-            move_sites: &mut move_sites,
-            take_field_sites: &mut take_field_sites,
-            take_cap_sites: &mut take_cap_sites,
-            take_cap_target: None,
-            moved_body_captures: &mut moved_body_captures,
-            newly_captured: &mut newly_captured,
-        };
-        analyze_backward(body, &mut live, None, &mut ctx);
-        debug_assert_eq!(
-            cursor, 0,
-            "vaporize backward cursor must match forward site count"
-        );
-        debug_assert_eq!(
-            body_cursor, 0,
-            "vaporize backward scoped-body cursor must match forward count"
-        );
-        if newly_captured.is_empty() {
-            return MovePlan {
-                move_sites,
-                take_field_sites,
-                take_cap_sites,
-                captured: hard_captured,
-                moved_body_captures,
-                total_sites,
-                total_scoped_bodies,
-            };
-        }
-        hard_captured.extend(newly_captured);
-    }
+    let bodies = [ForwardBody {
+        expr: body,
+        site_start: 0,
+        site_end: total_sites,
+        body_start: 0,
+        body_end: def_init_at_body.len(),
+    }];
+    solve_move_plan_fixpoint(
+        &bodies,
+        scope,
+        live_at_exit,
+        field_slots,
+        allow_take_cap,
+        hard_captured,
+        def_init_at_body,
+        def_init_at_assign,
+        total_sites,
+    )
 }
 
 /// Analyzes all arm expressions inside a `ScopedHandle` dispatch closure.
@@ -181,7 +226,7 @@ pub(crate) fn analyze_handle_dispatch_moves(
     let mut total_sites = 0usize;
     let mut def_init_at_body = Vec::new();
     let mut def_init_at_assign = HashMap::new();
-    let mut body_ranges = Vec::with_capacity(arms.len());
+    let mut bodies = Vec::with_capacity(arms.len());
     let base_init: HashSet<UniqueSymbol> = param_syms.iter().copied().collect();
 
     for arm in arms {
@@ -221,66 +266,29 @@ pub(crate) fn analyze_handle_dispatch_moves(
             &mut def_init_at_body,
             &mut def_init_at_assign,
         );
-        body_ranges.push((site_start, total_sites, body_start, def_init_at_body.len()));
+        bodies.push(ForwardBody {
+            expr: &arm.body,
+            site_start,
+            site_end: total_sites,
+            body_start,
+            body_end: def_init_at_body.len(),
+        });
     }
-    let total_scoped_bodies = def_init_at_body.len();
 
     // Only arm bodies execute exclusively once matched (effect match expressions
     // and guards run before arm entry and may fall through to subsequent arms,
     // so we conservatively keep locals live across guards).
-    loop {
-        let mut move_sites = HashSet::new();
-        let mut take_field_sites = HashSet::new();
-        let mut take_cap_sites = HashSet::new();
-        let mut moved_body_captures = HashMap::new();
-        let mut newly_captured = HashSet::new();
-        for (arm, &(site_start, site_end, body_start, body_end)) in
-            arms.iter().zip(body_ranges.iter())
-        {
-            let mut live = LiveState::default();
-            let mut protected_bases = Vec::new();
-            let mut cursor = site_end;
-            let mut body_cursor = body_end;
-            let mut ctx = BackwardCtx {
-                scope,
-                field_slots,
-                allow_take_cap,
-                hard_captured: &hard_captured,
-                def_init_at_body: &def_init_at_body,
-                def_init_at_assign: &def_init_at_assign,
-                cursor: &mut cursor,
-                body_cursor: &mut body_cursor,
-                protected_bases: &mut protected_bases,
-                move_sites: &mut move_sites,
-                take_field_sites: &mut take_field_sites,
-                take_cap_sites: &mut take_cap_sites,
-                take_cap_target: None,
-                moved_body_captures: &mut moved_body_captures,
-                newly_captured: &mut newly_captured,
-            };
-            analyze_backward(&arm.body, &mut live, None, &mut ctx);
-            debug_assert_eq!(
-                cursor, site_start,
-                "vaporize handle-arm cursor must match forward site range"
-            );
-            debug_assert_eq!(
-                body_cursor, body_start,
-                "vaporize handle-arm scoped-body cursor must match forward range"
-            );
-        }
-        if newly_captured.is_empty() {
-            return MovePlan {
-                move_sites,
-                take_field_sites,
-                take_cap_sites,
-                captured: hard_captured,
-                moved_body_captures,
-                total_sites,
-                total_scoped_bodies,
-            };
-        }
-        hard_captured.extend(newly_captured);
-    }
+    solve_move_plan_fixpoint(
+        &bodies,
+        scope,
+        &[],
+        field_slots,
+        allow_take_cap,
+        hard_captured,
+        def_init_at_body,
+        def_init_at_assign,
+        total_sites,
+    )
 }
 
 /// Analyzes all recovery arm bodies inside a `ScopedRestart` dispatch closure.
@@ -295,7 +303,7 @@ pub(crate) fn analyze_restart_dispatch_moves(
     let mut total_sites = 0usize;
     let mut def_init_at_body = Vec::new();
     let mut def_init_at_assign = HashMap::new();
-    let mut body_ranges = Vec::with_capacity(arms.len());
+    let mut bodies = Vec::with_capacity(arms.len());
     let base_init: HashSet<UniqueSymbol> = param_syms.iter().copied().collect();
 
     for arm in arms {
@@ -312,63 +320,26 @@ pub(crate) fn analyze_restart_dispatch_moves(
             &mut def_init_at_body,
             &mut def_init_at_assign,
         );
-        body_ranges.push((site_start, total_sites, body_start, def_init_at_body.len()));
+        bodies.push(ForwardBody {
+            expr: &arm.body,
+            site_start,
+            site_end: total_sites,
+            body_start,
+            body_end: def_init_at_body.len(),
+        });
     }
-    let total_scoped_bodies = def_init_at_body.len();
 
-    loop {
-        let mut move_sites = HashSet::new();
-        let mut take_field_sites = HashSet::new();
-        let mut take_cap_sites = HashSet::new();
-        let mut moved_body_captures = HashMap::new();
-        let mut newly_captured = HashSet::new();
-        for (arm, &(site_start, site_end, body_start, body_end)) in
-            arms.iter().zip(body_ranges.iter())
-        {
-            let mut live = LiveState::default();
-            let mut protected_bases = Vec::new();
-            let mut cursor = site_end;
-            let mut body_cursor = body_end;
-            let mut ctx = BackwardCtx {
-                scope,
-                field_slots,
-                allow_take_cap,
-                hard_captured: &hard_captured,
-                def_init_at_body: &def_init_at_body,
-                def_init_at_assign: &def_init_at_assign,
-                cursor: &mut cursor,
-                body_cursor: &mut body_cursor,
-                protected_bases: &mut protected_bases,
-                move_sites: &mut move_sites,
-                take_field_sites: &mut take_field_sites,
-                take_cap_sites: &mut take_cap_sites,
-                take_cap_target: None,
-                moved_body_captures: &mut moved_body_captures,
-                newly_captured: &mut newly_captured,
-            };
-            analyze_backward(&arm.body, &mut live, None, &mut ctx);
-            debug_assert_eq!(
-                cursor, site_start,
-                "vaporize restart-arm cursor must match forward site range"
-            );
-            debug_assert_eq!(
-                body_cursor, body_start,
-                "vaporize restart-arm scoped-body cursor must match forward range"
-            );
-        }
-        if newly_captured.is_empty() {
-            return MovePlan {
-                move_sites,
-                take_field_sites,
-                take_cap_sites,
-                captured: hard_captured,
-                moved_body_captures,
-                total_sites,
-                total_scoped_bodies,
-            };
-        }
-        hard_captured.extend(newly_captured);
-    }
+    solve_move_plan_fixpoint(
+        &bodies,
+        scope,
+        &[],
+        field_slots,
+        allow_take_cap,
+        hard_captured,
+        def_init_at_body,
+        def_init_at_assign,
+        total_sites,
+    )
 }
 
 /// Collects every local symbol of the current scope that must be heap-captured

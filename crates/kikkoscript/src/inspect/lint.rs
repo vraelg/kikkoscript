@@ -89,109 +89,146 @@ fn find_cap_ident_subrange(span: &Span, ident: &str) -> TextRange {
     find_ident_subrange(span, ident)
 }
 
+fn push_common_expr_children<'a>(
+    base: &'a Base<Spanned<SST>, UniqueSymbol>,
+    mut push: impl FnMut(&'a Spanned<SST>),
+) {
+    match base {
+        Base::Tuple(xs) | Base::List(xs) => {
+            for x in xs.iter().rev() {
+                push(x);
+            }
+        }
+        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            for (_, v) in fs.iter().rev() {
+                push(v);
+            }
+        }
+        Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+            for (_, v) in fs.iter().rev() {
+                push(v);
+            }
+            push(b);
+        }
+        Base::MutAssign(_, rhs)
+        | Base::Field(rhs, _)
+        | Base::UnaryOp(_, rhs)
+        | Base::Module(rhs, _)
+        | Base::Raise(rhs)
+        | Base::Warn(rhs)
+        | Base::TypeAscribe(rhs, _) => {
+            push(rhs);
+        }
+        Base::BinOp(_, l, r) | Base::Call(l, r) => {
+            push(r);
+            push(l);
+        }
+        Base::If(c, t, e) => {
+            push(e);
+            push(t);
+            push(c);
+        }
+        _ => {}
+    }
+}
+
+fn push_sst_children<'a>(node: &'a Spanned<SST>, stack: &mut Vec<&'a Spanned<SST>>) {
+    match &node.item {
+        SST::Base(base) => match base {
+            Base::Block(xs) => {
+                for x in xs.iter().rev() {
+                    stack.push(x);
+                }
+            }
+            Base::Assign(_, rhs) | Base::DeclareMut(_, rhs) | Base::Defer(rhs) => {
+                stack.push(rhs);
+            }
+            Base::Match(s, arms) => {
+                for arm in arms.iter().rev() {
+                    stack.push(&arm.body);
+                    if let Some(g) = &arm.guard {
+                        stack.push(g);
+                    }
+                }
+                stack.push(s);
+            }
+            Base::Handle { body, arms, .. } => {
+                for arm in arms.iter().rev() {
+                    stack.push(&arm.body);
+                    if let Some(g) = &arm.guard {
+                        stack.push(g);
+                    }
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &arm.kind {
+                        stack.push(eff);
+                    }
+                }
+                stack.push(body);
+            }
+            Base::Restart { body, arms } => {
+                for arm in arms.iter().rev() {
+                    stack.push(&arm.body);
+                }
+                stack.push(body);
+            }
+            Base::TypeDecl(td) => match &td.body {
+                TypeDeclBody::Contract { predicate, .. } => {
+                    stack.push(predicate);
+                }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    stack.push(&c.predicate);
+                }
+                _ => {}
+            },
+            Base::Impl(imp) => {
+                for (_, _, body) in imp.methods.iter().rev() {
+                    stack.push(body);
+                }
+            }
+            other => push_common_expr_children(other, |child| stack.push(child)),
+        },
+        SST::ScopedLambda(sl) => {
+            stack.push(&sl.body);
+        }
+        SST::ScopedModule(sm) => {
+            stack.push(&sm.body);
+        }
+        SST::ScopedHandle(sh) => {
+            for arm in sh.arms.iter().rev() {
+                stack.push(&arm.body);
+                if let Some(g) = &arm.guard {
+                    stack.push(g);
+                }
+                if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                    stack.push(eff);
+                }
+            }
+            stack.push(&sh.body);
+        }
+        SST::ScopedRestart(sr) => {
+            for arm in sr.arms.iter().rev() {
+                stack.push(&arm.body);
+            }
+            stack.push(&sr.body);
+        }
+        SST::ScopedDefer(sd) => {
+            stack.push(&sd.body);
+        }
+    }
+}
+
 fn collect_used_symbols(root: &Spanned<SST>, used: &mut HashSet<UniqueSymbol>) {
     let mut stack: Vec<&Spanned<SST>> = vec![root];
     while let Some(node) = stack.pop() {
         match &node.item {
-            SST::Base(base) => match base {
-                Base::Symbol(sym) => {
-                    used.insert(*sym);
-                }
-                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
-                    for x in xs.iter().rev() {
-                        stack.push(x);
-                    }
-                }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                    for (_, v) in fs.iter().rev() {
-                        stack.push(v);
-                    }
-                }
-                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                    for (_, v) in fs.iter().rev() {
-                        stack.push(v);
-                    }
-                    stack.push(b);
-                }
-                Base::Assign(_, rhs)
-                | Base::DeclareMut(_, rhs)
-                | Base::MutAssign(_, rhs)
-                | Base::Field(rhs, _)
-                | Base::UnaryOp(_, rhs)
-                | Base::Module(rhs, _)
-                | Base::Raise(rhs)
-                | Base::Warn(rhs)
-                | Base::Defer(rhs)
-                | Base::TypeAscribe(rhs, _) => {
-                    stack.push(rhs);
-                }
-                Base::TypeUse(tu) => {
-                    stack.push(&tu.0);
-                }
-                Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                    stack.push(r);
-                    stack.push(l);
-                }
-                Base::If(c, t, e) => {
-                    stack.push(e);
-                    stack.push(t);
-                    stack.push(c);
-                }
-                Base::Match(s, arms) => {
-                    for arm in arms.iter().rev() {
-                        stack.push(&arm.body);
-                        if let Some(g) = &arm.guard {
-                            stack.push(g);
-                        }
-                    }
-                    stack.push(s);
-                }
-                Base::Handle { body, arms, .. } => {
-                    for arm in arms.iter().rev() {
-                        stack.push(&arm.body);
-                        if let Some(g) = &arm.guard {
-                            stack.push(g);
-                        }
-                        if let crate::construct::tree::HandleArmKind::Effect(eff) = &arm.kind {
-                            stack.push(eff);
-                        }
-                    }
-                    stack.push(body);
-                }
-                Base::Restart { body, arms } => {
-                    for arm in arms.iter().rev() {
-                        stack.push(&arm.body);
-                    }
-                    stack.push(body);
-                }
-                Base::TypeDecl(td) => match &td.body {
-                    TypeDeclBody::Contract { predicate, .. } => {
-                        stack.push(predicate);
-                    }
-                    TypeDeclBody::Record {
-                        contract: Some(c), ..
-                    } => {
-                        stack.push(&c.predicate);
-                    }
-                    _ => {}
-                },
-                Base::Impl(imp) => {
-                    for (_, _, body) in imp.methods.iter().rev() {
-                        stack.push(body);
-                    }
-                }
-                Base::Wildcard
-                | Base::Label(_, _)
-                | Base::Lit(_)
-                | Base::Effect(_, _)
-                | Base::EffectAlias(_, _)
-                | Base::Builtin(_)
-                | Base::Trait(_)
-                | Base::Use(_)
-                | Base::Pub(_) => {}
-            },
-            SST::ScopedLambda(sl) => {
-                stack.push(&sl.body);
+            SST::Base(Base::Symbol(sym)) => {
+                used.insert(*sym);
+                continue;
+            }
+            SST::Base(Base::TypeUse(tu)) => {
+                stack.push(&tu.0);
+                continue;
             }
             SST::ScopedModule(sm) => {
                 for (exp_name, sym) in &sm.exports {
@@ -199,30 +236,10 @@ fn collect_used_symbols(root: &Spanned<SST>, used: &mut HashSet<UniqueSymbol>) {
                         used.insert(*sym);
                     }
                 }
-                stack.push(&sm.body);
             }
-            SST::ScopedHandle(sh) => {
-                for arm in sh.arms.iter().rev() {
-                    stack.push(&arm.body);
-                    if let Some(g) = &arm.guard {
-                        stack.push(g);
-                    }
-                    if let HandleArmMatch::Effect(eff) = &arm.matcher {
-                        stack.push(eff);
-                    }
-                }
-                stack.push(&sh.body);
-            }
-            SST::ScopedRestart(sr) => {
-                for arm in sr.arms.iter().rev() {
-                    stack.push(&arm.body);
-                }
-                stack.push(&sr.body);
-            }
-            SST::ScopedDefer(sd) => {
-                stack.push(&sd.body);
-            }
+            _ => {}
         }
+        push_sst_children(node, &mut stack);
     }
 }
 
@@ -438,40 +455,8 @@ fn collect_candidate_bindings(
                         stack.push(CandWork::AssignPat(pat, &node.span, scope_mode));
                         stack.push(CandWork::Node(rhs, LintScope::Local, false));
                     }
-                    Base::MutAssign(_, rhs)
-                    | Base::Field(rhs, _)
-                    | Base::UnaryOp(_, rhs)
-                    | Base::Module(rhs, _)
-                    | Base::Raise(rhs)
-                    | Base::Warn(rhs)
-                    | Base::Defer(rhs)
-                    | Base::TypeAscribe(rhs, _) => {
+                    Base::Defer(rhs) => {
                         stack.push(CandWork::Node(rhs, LintScope::Local, false));
-                    }
-                    Base::Tuple(xs) | Base::List(xs) => {
-                        for x in xs.iter().rev() {
-                            stack.push(CandWork::Node(x, LintScope::Local, false));
-                        }
-                    }
-                    Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                        for (_, v) in fs.iter().rev() {
-                            stack.push(CandWork::Node(v, LintScope::Local, false));
-                        }
-                    }
-                    Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                        for (_, v) in fs.iter().rev() {
-                            stack.push(CandWork::Node(v, LintScope::Local, false));
-                        }
-                        stack.push(CandWork::Node(b, LintScope::Local, false));
-                    }
-                    Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                        stack.push(CandWork::Node(r, LintScope::Local, false));
-                        stack.push(CandWork::Node(l, LintScope::Local, false));
-                    }
-                    Base::If(c, t, e) => {
-                        stack.push(CandWork::Node(e, LintScope::Local, false));
-                        stack.push(CandWork::Node(t, LintScope::Local, false));
-                        stack.push(CandWork::Node(c, LintScope::Local, false));
                     }
                     Base::Match(s, arms) => {
                         for arm in arms.iter().rev() {
@@ -516,17 +501,9 @@ fn collect_candidate_bindings(
                             stack.push(CandWork::Node(body, LintScope::Local, false));
                         }
                     }
-                    Base::Wildcard
-                    | Base::Symbol(_)
-                    | Base::Label(_, _)
-                    | Base::Lit(_)
-                    | Base::Effect(_, _)
-                    | Base::EffectAlias(_, _)
-                    | Base::Builtin(_)
-                    | Base::Trait(_)
-                    | Base::Use(_)
-                    | Base::Pub(_)
-                    | Base::TypeUse(_) => {}
+                    other => push_common_expr_children(other, |child| {
+                        stack.push(CandWork::Node(child, LintScope::Local, false));
+                    }),
                 },
                 SST::ScopedLambda(sl) => {
                     stack.push(CandWork::Node(&sl.body, LintScope::Local, false));
@@ -596,40 +573,7 @@ fn collect_direct_defer_spans<'a>(root: &'a Spanned<SST>, out: &mut Vec<&'a Span
             SST::Base(base) => match base {
                 Base::Defer(_) => out.push(&node.span),
                 Base::Block(_) => {}
-                Base::Tuple(xs) | Base::List(xs) => {
-                    for x in xs.iter().rev() {
-                        stack.push(x);
-                    }
-                }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                    for (_, v) in fs.iter().rev() {
-                        stack.push(v);
-                    }
-                }
-                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                    for (_, v) in fs.iter().rev() {
-                        stack.push(v);
-                    }
-                    stack.push(b);
-                }
-                Base::Assign(_, e)
-                | Base::DeclareMut(_, e)
-                | Base::MutAssign(_, e)
-                | Base::Field(e, _)
-                | Base::UnaryOp(_, e)
-                | Base::Module(e, _)
-                | Base::Raise(e)
-                | Base::Warn(e)
-                | Base::TypeAscribe(e, _) => stack.push(e),
-                Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                    stack.push(r);
-                    stack.push(l);
-                }
-                Base::If(c, t, e) => {
-                    stack.push(e);
-                    stack.push(t);
-                    stack.push(c);
-                }
+                Base::Assign(_, e) | Base::DeclareMut(_, e) => stack.push(e),
                 Base::Match(scrut, arms) => {
                     for arm in arms.iter().rev() {
                         stack.push(&arm.body);
@@ -639,7 +583,7 @@ fn collect_direct_defer_spans<'a>(root: &'a Spanned<SST>, out: &mut Vec<&'a Span
                     }
                     stack.push(scrut);
                 }
-                _ => {}
+                other => push_common_expr_children(other, |child| stack.push(child)),
             },
         }
     }
@@ -780,108 +724,16 @@ fn collect_defer_tco_warnings(
 ) {
     let mut stack: Vec<&Spanned<SST>> = vec![root];
     while let Some(node) = stack.pop() {
-        match &node.item {
-            SST::Base(base) => match base {
-                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
-                    for x in xs.iter().rev() {
-                        stack.push(x);
-                    }
-                }
-                Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
-                    if let (Some(sym), Some(body)) = (
-                        pattern_single_symbol(&pat.item),
-                        unwrap_curried_lambda_body(rhs),
-                    ) {
-                        let fn_name = names.get(&sym).map(|s| s.as_str()).unwrap_or("function");
-                        check_tail_defer_in_fn(body, sym, fn_name, source_filter, warnings);
-                    }
-                    stack.push(rhs);
-                }
-                Base::MutAssign(_, rhs)
-                | Base::Field(rhs, _)
-                | Base::UnaryOp(_, rhs)
-                | Base::Module(rhs, _)
-                | Base::Raise(rhs)
-                | Base::Warn(rhs)
-                | Base::Defer(rhs)
-                | Base::TypeAscribe(rhs, _) => {
-                    stack.push(rhs);
-                }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                    for (_, v) in fs.iter().rev() {
-                        stack.push(v);
-                    }
-                }
-                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                    for (_, v) in fs.iter().rev() {
-                        stack.push(v);
-                    }
-                    stack.push(b);
-                }
-                Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                    stack.push(r);
-                    stack.push(l);
-                }
-                Base::If(c, t, e) => {
-                    stack.push(e);
-                    stack.push(t);
-                    stack.push(c);
-                }
-                Base::Match(scrut, arms) => {
-                    for arm in arms.iter().rev() {
-                        stack.push(&arm.body);
-                        if let Some(g) = &arm.guard {
-                            stack.push(g);
-                        }
-                    }
-                    stack.push(scrut);
-                }
-                Base::Impl(imp) => {
-                    for (_, _, e) in imp.methods.iter().rev() {
-                        stack.push(e);
-                    }
-                }
-                Base::TypeDecl(td) => match &td.body {
-                    TypeDeclBody::Contract { predicate, .. } => {
-                        stack.push(predicate);
-                    }
-                    TypeDeclBody::Record {
-                        contract: Some(c), ..
-                    } => {
-                        stack.push(&c.predicate);
-                    }
-                    _ => {}
-                },
-                _ => {}
-            },
-            SST::ScopedLambda(sl) => {
-                stack.push(&sl.body);
-            }
-            SST::ScopedModule(sm) => {
-                stack.push(&sm.body);
-            }
-            SST::ScopedHandle(sh) => {
-                for arm in sh.arms.iter().rev() {
-                    stack.push(&arm.body);
-                    if let Some(g) = &arm.guard {
-                        stack.push(g);
-                    }
-                    if let HandleArmMatch::Effect(eff) = &arm.matcher {
-                        stack.push(eff);
-                    }
-                }
-                stack.push(&sh.body);
-            }
-            SST::ScopedRestart(sr) => {
-                for arm in sr.arms.iter().rev() {
-                    stack.push(&arm.body);
-                }
-                stack.push(&sr.body);
-            }
-            SST::ScopedDefer(sd) => {
-                stack.push(&sd.body);
+        if let SST::Base(Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs)) = &node.item {
+            if let (Some(sym), Some(body)) = (
+                pattern_single_symbol(&pat.item),
+                unwrap_curried_lambda_body(rhs),
+            ) {
+                let fn_name = names.get(&sym).map(|s| s.as_str()).unwrap_or("function");
+                check_tail_defer_in_fn(body, sym, fn_name, source_filter, warnings);
             }
         }
+        push_sst_children(node, &mut stack);
     }
 }
 

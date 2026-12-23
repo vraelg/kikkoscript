@@ -3,6 +3,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use kikkoscript::{
     analyze_document,
     inspect::{lint_module_with_prelude, DiagnosticInfo},
+    json::escape_string as json_escape,
     typecheck_module_with_prelude, typecheck_with_prelude, Edition, Module, Syntax,
 };
 
@@ -11,6 +12,7 @@ use crate::{
     cli::CheckOpts,
     deps::{self, ResolveOptions},
     doc::{load_workspace_member_candidates, select_referenced_siblings},
+    fs_walk::{collect_optional_dir_files, WalkOptions, DEFAULT_SKIP_DIRS},
     manifest::{discover_bins, discover_examples, ResolvedTarget, TargetKind, WorkspaceContext},
     SOURCE,
 };
@@ -73,77 +75,18 @@ fn collect_test_kk_files_for_check(
     suffix: Option<&[&str]>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    fn walk(
-        dir: &std::path::Path,
-        suffix: Option<&[&str]>,
-        out: &mut Vec<PathBuf>,
-        depth: usize,
-    ) -> Result<(), String> {
-        if depth > 64 {
-            return Err(format!(
-                "Directory recursion limit exceeded while scanning '{}'",
-                dir.display()
-            ));
-        }
-        let rd = fs::read_dir(dir)
-            .map_err(|e| format!("Could not read directory '{}': {}", dir.display(), e))?;
-        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
-            let meta = fs::symlink_metadata(&p)
-                .map_err(|e| format!("Could not inspect '{}': {}", p.display(), e))?;
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Security error: `{}` cannot be a symlink",
-                    p.display()
-                ));
-            }
-            if meta.is_dir() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if matches!(name, ".git" | ".umibudo" | "target" | "result") {
-                        continue;
-                    }
-                }
-                walk(&p, suffix, out, depth + 1)?;
-            } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("kk") {
-                let ok = match suffix {
-                    None => true,
-                    Some(sufs) => p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| sufs.iter().any(|s| n.ends_with(s))),
-                };
-                if ok {
-                    out.push(p);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let clean_dir = crate::manifest::strip_trailing_slashes(dir);
-    match fs::symlink_metadata(&clean_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(format!(
-                "Could not inspect '{}': {}",
-                clean_dir.display(),
-                e
-            ))
-        }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Security error: `{}` cannot be a symlink",
-                    clean_dir.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!("Expected directory at '{}'", clean_dir.display()));
-            }
-        }
-    }
-    walk(&clean_dir, suffix, out, 0)
+    collect_optional_dir_files(
+        dir,
+        &WalkOptions {
+            extensions: &["kk"],
+            suffixes: suffix,
+            skip_dirs: DEFAULT_SKIP_DIRS,
+            skip_hidden_dirs: false,
+            reject_symlinks: true,
+            ignore_stat_errors: false,
+        },
+        out,
+    )
 }
 
 fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
@@ -327,26 +270,6 @@ fn run_check(path: &std::path::Path, strict_effects: bool) -> Result<CheckSucces
         strict_effects,
         ..CheckOpts::default()
     })
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn format_json_ok(checker: &str, ty: &str) -> String {

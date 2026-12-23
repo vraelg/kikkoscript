@@ -394,8 +394,6 @@ fn append_outer_origin(
     })
 }
 
-// TODO: tests
-// TODO: this can be vastly simplified
 impl Display for Span {
     /// Given a `Span`, `fmt` will print out where the
     /// `Span` occurs in its source. Single-line
@@ -535,8 +533,6 @@ impl<T: Debug> Debug for Spanned<T> {
             " @ {}:{}",
             self.span.line(self.span.offset) + 1,
             self.span.col(self.span.offset) + 1,
-            // self.span.offset,
-            // self.span.end(),
         )
     }
 }
@@ -574,5 +570,19 @@ mod test {
         let span = Span::point(&source, 0);
         let formatted = format!("{}", span);
         assert!(!formatted.is_empty());
+    }
+
+    #[test]
+    fn display_single_and_multiline_spans() {
+        let source = Source::source("let x = 1\nlet y = 2");
+        let single = Span::new(&source, 4, 5);
+        let single_out = format!("{}", single);
+        assert!(single_out.contains("1 | let x = 1"));
+        assert!(single_out.contains("^^^^^"));
+
+        let multi = Span::new(&source, 4, 15);
+        let multi_out = format!("{}", multi);
+        assert!(multi_out.contains("1 > let x = 1"));
+        assert!(multi_out.contains("2 > let y = 2"));
     }
 }

@@ -245,7 +245,6 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
     }
 }
 
-// TODO: convert symbols to type alias somewhere
 pub fn compile_cst(
     cst: Spanned<CST>,
     symbols: HashMap<String, SharedSymbol>,
@@ -360,7 +359,7 @@ pub(crate) fn compile_session_wrapper(
     // constrained polymorphic bindings (e.g. `shout: (Describe a => a -> String)`)
     // generalize cleanly instead of being instantiated ambiguously at export,
     // and extract closed function/module schemes (including `escape_sink_*`
-    // annotations) to persist across REPL turns (`R20-B-C1`).
+    // annotations) to persist across REPL turns.
     let mut check_stmts = wrapper_stmts.clone();
     check_stmts.push(Spanned::new(
         AST::Base(Base::Symbol(res_sym)),
@@ -438,28 +437,16 @@ pub(crate) fn compile_session_wrapper(
     Ok((lambda, constrained_names, extracted_schemes))
 }
 
-/// Iteratively checks whether `ast` contains any `trait`, `impl`, `opaque`, or
-/// contract declaration without consuming native call stack frames (`R19-A-C1`).
-pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
+/// Iteratively tests whether any node in `ast` satisfies `pred` without
+/// consuming native call stack frames.
+fn ast_any(ast: &AST, mut pred: impl FnMut(&AST) -> bool) -> bool {
     let mut stack: Vec<&AST> = vec![ast];
     while let Some(cur) = stack.pop() {
+        if pred(cur) {
+            return true;
+        }
         match cur {
             AST::Base(base) => match base {
-                Base::Trait(_) | Base::Impl(_) => return true,
-                Base::TypeDecl(td) => {
-                    if td.is_opaque
-                        || matches!(
-                            td.body,
-                            crate::construct::tree::TypeDeclBody::Contract { .. }
-                                | crate::construct::tree::TypeDeclBody::Record {
-                                    contract: Some(_),
-                                    ..
-                                }
-                        )
-                    {
-                        return true;
-                    }
-                }
                 Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                     for x in xs {
                         stack.push(&x.item);
@@ -522,7 +509,14 @@ pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
                         stack.push(&a.body.item);
                     }
                 }
-                Base::Lit(_)
+                Base::Impl(imp) => {
+                    for (_, _, e) in &imp.methods {
+                        stack.push(&e.item);
+                    }
+                }
+                Base::Trait(_)
+                | Base::TypeDecl(_)
+                | Base::Lit(_)
                 | Base::Wildcard
                 | Base::Symbol(_)
                 | Base::Label(_, _)
@@ -575,118 +569,43 @@ pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
     false
 }
 
+/// Iteratively checks whether `ast` contains any `trait`, `impl`, `opaque`, or
+/// contract declaration without consuming native call stack frames.
+pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
+    ast_any(ast, |cur| match cur {
+        AST::Base(Base::Trait(_) | Base::Impl(_)) => true,
+        AST::Base(Base::TypeDecl(td)) => {
+            td.is_opaque
+                || matches!(
+                    td.body,
+                    crate::construct::tree::TypeDeclBody::Contract { .. }
+                        | crate::construct::tree::TypeDeclBody::Record {
+                            contract: Some(_),
+                            ..
+                        }
+                )
+        }
+        _ => false,
+    })
+}
+
 /// Iteratively checks whether `ast` contains any local effect declaration,
 /// `raise`, `warn`, `handle`, or `restart` expression so bare `Session::new()`
-/// prompts still run full static escape-sink checking (`R20-B-C1`).
+/// prompts still run full static escape-sink checking.
 pub(crate) fn ast_contains_effect_or_signal(ast: &AST) -> bool {
-    let mut stack: Vec<&AST> = vec![ast];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            AST::Base(base) => match base {
+    ast_any(ast, |cur| {
+        matches!(
+            cur,
+            AST::Base(
                 Base::Effect(_, _)
-                | Base::EffectAlias(_, _)
-                | Base::Raise(_)
-                | Base::Warn(_)
-                | Base::Handle { .. }
-                | Base::Restart { .. } => return true,
-                Base::List(xs) | Base::Tuple(xs) | Base::Block(xs) => {
-                    for x in xs {
-                        stack.push(&x.item);
-                    }
-                }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                    for (_, v) in fs {
-                        stack.push(&v.item);
-                    }
-                }
-                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                    stack.push(&b.item);
-                    for (_, v) in fs {
-                        stack.push(&v.item);
-                    }
-                }
-                Base::Field(e, _)
-                | Base::UnaryOp(_, e)
-                | Base::Module(e, _)
-                | Base::Defer(e)
-                | Base::TypeAscribe(e, _)
-                | Base::Assign(_, e)
-                | Base::DeclareMut(_, e)
-                | Base::MutAssign(_, e) => stack.push(&e.item),
-                Base::Call(a, b) | Base::BinOp(_, a, b) => {
-                    stack.push(&a.item);
-                    stack.push(&b.item);
-                }
-                Base::If(c, t, e) => {
-                    stack.push(&c.item);
-                    stack.push(&t.item);
-                    stack.push(&e.item);
-                }
-                Base::Match(s, arms) => {
-                    stack.push(&s.item);
-                    for a in arms {
-                        if let Some(g) = &a.guard {
-                            stack.push(&g.item);
-                        }
-                        stack.push(&a.body.item);
-                    }
-                }
-                Base::Impl(imp) => {
-                    for (_, _, e) in &imp.methods {
-                        stack.push(&e.item);
-                    }
-                }
-                Base::Trait(_)
-                | Base::TypeDecl(_)
-                | Base::Lit(_)
-                | Base::Wildcard
-                | Base::Symbol(_)
-                | Base::Label(_, _)
-                | Base::Builtin(_)
-                | Base::Use(_)
-                | Base::Pub(_)
-                | Base::TypeUse(_) => {}
-            },
-            AST::Lambda(l) => stack.push(&l.body.item),
-            AST::Sugar(s) => match s {
-                crate::construct::tree::Sugar::Form(xs)
-                | crate::construct::tree::Sugar::TypeUnion(xs)
-                | crate::construct::tree::Sugar::PatternOr(xs)
-                | crate::construct::tree::Sugar::TypeIntersection(xs)
-                | crate::construct::tree::Sugar::TypeApp(_, xs) => {
-                    for x in xs {
-                        stack.push(&x.item);
-                    }
-                }
-                crate::construct::tree::Sugar::Group(e)
-                | crate::construct::tree::Sugar::TypeNot(e) => stack.push(&e.item),
-                crate::construct::tree::Sugar::Spread(opt) => {
-                    if let Some(e) = opt.as_deref() {
-                        stack.push(&e.item);
-                    }
-                }
-                crate::construct::tree::Sugar::OpenRecord(fs)
-                | crate::construct::tree::Sugar::NominalOpenRecord(_, fs) => {
-                    for (_, v) in fs {
-                        stack.push(&v.item);
-                    }
-                }
-                crate::construct::tree::Sugar::Arrow(a, b)
-                | crate::construct::tree::Sugar::TypeConstrained(a, b)
-                | crate::construct::tree::Sugar::TypeHasFields(a, b)
-                | crate::construct::tree::Sugar::Is(a, b)
-                | crate::construct::tree::Sugar::As(a, b)
-                | crate::construct::tree::Sugar::Comp(a, b) => {
-                    stack.push(&a.item);
-                    stack.push(&b.item);
-                }
-                crate::construct::tree::Sugar::Keyword(_)
-                | crate::construct::tree::Sugar::EffectRow(_)
-                | crate::construct::tree::Sugar::TypeReduce(_) => {}
-            },
-        }
-    }
-    false
+                    | Base::EffectAlias(_, _)
+                    | Base::Raise(_)
+                    | Base::Warn(_)
+                    | Base::Handle { .. }
+                    | Base::Restart { .. }
+            )
+        )
+    })
 }
 
 /// Runs desugaring, hoisting, and KikkoScript's canonical Hybrid B type

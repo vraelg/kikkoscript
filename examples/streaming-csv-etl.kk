@@ -1,14 +1,14 @@
-; Consumer 4a (Wave 7, Stage-3 Exp #12): Streaming RFC 4180 CSV ETL & Exact-Rat Ledger
-;
-; Demonstrates:
-; - Wave 6 Raku S05 grammar with `'"' ~ '"'` goal-matching for RFC 4180 quoted
-;   CSV fields (giving `FAILGOAL` diagnostics on unclosed quotes) and `&`/`&&`
-;   conjunction for SKU validation (with `std.spec.one-of-spec` for currency).
-; - Exact `Rat` financial arithmetic + custom `impl Arith for Ledger-Totals`.
-; - Zero-allocation single-pass `std.stream` transducers (`keeping`, `mapping`,
-;   `dedupe`, `chunk`, `then-flow`, `sink-both`, `to-sum`, `to-count`).
-; - `std.spec` validation, `:skip-row` / `:use-value` condition restarts,
-;   `collect-warnings` outlier detection, and canonical `std.ii` output.
+;;;; Streaming RFC 4180 CSV ETL & Exact-Rat Ledger
+;;;;
+;;;; Demonstrates:
+;;;; - Raku S05 grammar with `'"' ~ '"'` goal-matching for RFC 4180 quoted
+;;;;   CSV fields (giving `FAILGOAL` diagnostics on unclosed quotes) and `&`/`&&`
+;;;;   conjunction for SKU validation (with `std.spec.one-of-spec` for currency).
+;;;; - Exact `Rat` financial arithmetic + custom `impl Arith for Ledger-Totals`.
+;;;; - Zero-allocation single-pass `std.stream` transducers (`keeping`, `mapping`,
+;;;;   `dedupe`, `chunk`, `then-flow`, `sink-both`, `to-sum`, `to-count`).
+;;;; - `std.spec` validation, `:skip-row` / `:use-value` condition restarts,
+;;;;   `collect-warnings` outlier detection, and canonical `std.ii` output.
 
 use std.grammar.{ parse-with-result-map }
 use std.ii.{ stringify-pretty }
@@ -72,7 +72,7 @@ record Etl-Summary = {
     ii-report :: String,
 }
 
-; RFC 4180 CSV row grammar using Wave 6 `~` goal matching on quoted fields.
+;;; RFC 4180 CSV row grammar using `~` goal matching on quoted fields.
 grammar Csv-Row-Grammar do
     token TOP { ^ <field>+ % ',' $ }
     token field { <quoted> | <bare> }
@@ -81,9 +81,9 @@ grammar Csv-Row-Grammar do
     token bare { <-[,\n\r"]>* }
 end
 
-; SKU validator grammar exercising Wave 6 `&` and `&&` conjunction:
-; 2..4 uppercase letters + '-' + 4 digits, at least one non-zero digit in the
-; numeric suffix (rejects `KK-0000`), and not using the reserved `TEST-` prefix.
+;;; SKU validator grammar using `&` and `&&` conjunction:
+;;; 2..4 uppercase letters + '-' + 4 digits, at least one non-zero digit in the
+;;; numeric suffix (rejects `KK-0000`), and not using the reserved `TEST-` prefix.
 grammar Sku-Grammar do
     token TOP { ^ <sku> $ }
     token sku { <[A..Z]> ** 2..4 '-' <digit> ** 4 & <[A..Z]>+ '-' '0'* <[1..9]> <[0..9]>* && <!before 'TEST-'> <[A..Z0..9-]>+ }
@@ -164,7 +164,7 @@ run-csv-etl = raw-csv -> do
     end
     numbered = enumerate-from 2 data-lines
 
-    ; Track skipped rows via pure condition handler invoking `:skip-row` restart.
+    ;; Track skipped rows via pure condition handler invoking `:skip-row` restart.
     ((parsed-rows, skipped), warnings) = collect-warnings (-> do
         run-state 0 (-> map ((line-no, line) -> do
             on-raise err do
@@ -187,8 +187,8 @@ run-csv-etl = raw-csv -> do
         end) numbered)
     end)
 
-    ; Single-pass `std.stream` pipeline: keep valid rows, dedupe consecutive exact duplicates,
-    ; compute totals + accepted count + currency breakdown + 2-row chunk count in one pass.
+    ;; Single-pass `std.stream` pipeline: keep valid rows, dedupe consecutive exact duplicates,
+    ;; compute totals + accepted count + currency breakdown + 2-row chunk count in one pass.
     xform = keeping identity |> then-flow dedupe
     currency-sink = Sink {
         init = -> {},

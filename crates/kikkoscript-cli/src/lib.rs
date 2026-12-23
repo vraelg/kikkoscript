@@ -8,6 +8,7 @@ pub(crate) mod cache;
 pub(crate) mod cli;
 pub(crate) mod deps;
 pub(crate) mod error;
+pub(crate) mod fs_walk;
 pub(crate) mod manifest;
 pub(crate) mod status;
 

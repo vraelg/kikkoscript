@@ -217,7 +217,7 @@ impl Drop for TokenTree {
 
 impl Clone for TokenTree {
     /// Iteratively clones `TokenTree` using an explicit heap stack so deeply
-    /// nested token trees never overflow 2 MiB debug thread stacks (`R19-A-H1`).
+    /// nested token trees never overflow 2 MiB debug thread stacks.
     fn clone(&self) -> Self {
         match self {
             TokenTree::Iden(s) => return TokenTree::Iden(s.clone()),

@@ -1,17 +1,17 @@
-; Consumer 1 (Wave 7): Realistic Kikko NixOS Fleet Policy & Firewall Evaluator
-;
-; Exercises Wave 1-6 features end to end in a real downstream workload:
-; - `std.ii`: inert `.ii` manifest parsing with `#:kikko{...}` namespaced maps,
-;   `#_` discards, `'''...'''` Nix heredocs, `#inst` timestamps, exact `Rat`
-;   quotas, and custom `#mib` / `#cores` tags resolved via `parse-strict`.
-; - Raku S05 `grammar`: Wave 6 `~` goal-matching (`'[' ~ ']'`, `'{' ~ '}'`) for
-;   automatic `FAILGOAL` opener diagnostics plus `&` and `&&` conjunction rules
-;   reduced via `std.grammar.parse-with-result-map`.
-; - `std.spec`: data-driven `spec-keys`, `spec-all`, `spec-by`, `coll-bounded`,
-;   `matching`, `validate`, `explain-str`, and `assert-spec` (`:use-value`).
-; - `trait Arith` + `std.stream`: single-pass `sink-both` / `to-sum` / `to-count`
-;   rollups over `Int`, exact `Rat`, and a custom `impl Arith for Quota`.
-; - `std.os.cmd`: shell-free `Exec-Proc` verification with `..spread` flags.
+;;;; Kikko NixOS Fleet Policy & Firewall Evaluator
+;;;;
+;;;; Demonstrates an end-to-end declarative infrastructure workflow:
+;;;; - `std.ii`: inert `.ii` manifest parsing with `#:kikko{...}` namespaced maps,
+;;;;   `#_` discards, `'''...'''` Nix heredocs, `#inst` timestamps, exact `Rat`
+;;;;   quotas, and custom `#mib` / `#cores` tags resolved via `parse-strict`.
+;;;; - Raku S05 `grammar`: `~` goal-matching (`'[' ~ ']'`, `'{' ~ '}'`) for
+;;;;   automatic `FAILGOAL` opener diagnostics plus `&` and `&&` conjunction rules
+;;;;   reduced via `std.grammar.parse-with-result-map`.
+;;;; - `std.spec`: data-driven `spec-keys`, `spec-all`, `spec-by`, `coll-bounded`,
+;;;;   `matching`, `validate`, `explain-str`, and `assert-spec` (`:use-value`).
+;;;; - `trait Arith` + `std.stream`: single-pass `sink-both` / `to-sum` / `to-count`
+;;;;   rollups over `Int`, exact `Rat`, and a custom `impl Arith for Quota`.
+;;;; - `std.os.cmd`: shell-free `Exec-Proc` verification with `..spread` flags.
 
 use std.grammar.{ parse-with-result-map }
 use std.ii.{
@@ -90,10 +90,10 @@ record Fleet-Eval-Report = {
     warnings-count :: Int,
 }
 
-; Raku S05 grammar for firewall rules such as:
-;   allow tcp [443, 8443] { unit = api-gateway }
-; Exercises Wave 6 `~` goal matching (`'[' ~ ']'`, `'{' ~ '}'`), LTM `&`,
-; and sequential `&&` conjunction.
+;;; Raku S05 grammar for firewall rules such as:
+;;;   allow tcp [443, 8443] { unit = api-gateway }
+;;; Uses `~` goal matching (`'[' ~ ']'`, `'{' ~ '}'`), LTM `&`,
+;;; and sequential `&&` conjunction.
 grammar Firewall-Grammar do
     rule TOP { ^ <stmt> $ }
     rule stmt { <action> <proto> <port-list> <block> }
@@ -102,9 +102,9 @@ grammar Firewall-Grammar do
     rule port-list { '[' ~ ']' [ <port>+ % ',' ] }
     token port { <digit>+ }
     rule block { '{' ~ '}' [ 'unit' '=' <safe-unit> ] }
-    ; LTM `&` enforces both identifier syntax and bounded length 3..24.
+    ;; LTM `&` enforces both identifier syntax and bounded length 3..24.
     token bounded-ident { <[a..z]> <[a..z0..9-]>+ & <[a..z]> <[a..z0..9-]> ** 2..23 }
-    ; Sequential `&&` verifies prefix guard before matching the bounded identifier.
+    ;; Sequential `&&` verifies prefix guard before matching the bounded identifier.
     token safe-unit { <!before 'root-'> <[a..z0..9-]>+ && <bounded-ident> }
 end
 
@@ -183,7 +183,7 @@ parse-firewall-rule = text -> do
     end
 end
 
-; Custom `.ii` tag handlers for `#cores` (exact Rat) and `#mib` (positive Int).
+;;; Custom `.ii` tag handlers for `#cores` (exact Rat) and `#mib` (positive Int).
 ii-tag-handlers :: Map[String, II -> Result[II, String]]
 ii-tag-handlers = {
     "cores" (v -> match v do
@@ -197,7 +197,7 @@ ii-tag-handlers = {
     end)
 }
 
-; `std.spec` validators for firewall rules and host policies.
+;; `std.spec` validators for firewall rules and host policies.
 port-spec = in-range-spec :kikko/port "TCP/UDP port (1..65535)" 1 65535
 unit-spec = matching :kikko/unit "systemd unit identifier" /^ <[a..z]> <[a..z0..9-]> ** 2..23 $/
 tier-spec = one-of-spec :kikko/tier "deployment tier" #{:tier/prod, :tier/staging, :tier/edge}
@@ -215,7 +215,7 @@ host-spec = spec-all :kikko/host-policy [
     spec-by :host/rules .rules (coll-bounded :host/rule-list 1 (Some 32) rule-spec),
 ]
 
-; Also validate raw host `.ii` metadata keys using `spec-keys`.
+;; Also validate raw host `.ii` metadata keys using `spec-keys`.
 host-ii-keys-spec = spec-keys :kikko/host-ii (Keys-Spec {
     req = [:kikko/name, :kikko/tier, :kikko/enabled, :kikko/cpu, :kikko/mem, :kikko/rules],
     opt = [:kikko/nix-extra],
@@ -296,7 +296,7 @@ render-host-nix = h -> do
 end
 
 evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
-    ; Verify input `.ii` formats cleanly before parsing.
+    ;; Verify input `.ii` formats cleanly before parsing.
     _ = match format manifest-ii do
         | Ok _ -> ()
         | Err e -> raise :kikko/ii-format-error e
@@ -312,7 +312,7 @@ evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
         | Err msg -> raise :kikko/invalid-host msg
     end) raw-hosts
 
-    ; Emit an advisory warning for disabled hosts via `tap`-compatible `warn`.
+    ;; Emit an advisory warning for disabled hosts via `tap`-compatible `warn`.
     (_, collected-warns) = collect-warnings (-> do
         _ = map (h -> if not h.enabled do
             warn :kikko/host-disabled h.name
@@ -321,7 +321,7 @@ evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
         ()
     end)
 
-    ; Single-pass streaming rollup using `std.stream` + custom `impl Arith for Quota`.
+    ;; Single-pass streaming rollup using `std.stream` + custom `impl Arith for Quota`.
     active-flow = filtering .enabled
     (total-quota, (active-count, total-ports)) = collect (
         sink-both (mapping .quota to-sum) (sink-both to-count (mapping (h -> sum (map (r -> count r.ports) h.rules)) to-sum))
@@ -340,7 +340,7 @@ evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
         (II-Keyword :kikko/total-ports) (II-Int total-ports)
     }
 
-    ; Shell-free verification via `std.os.cmd` with `..spread` arguments.
+    ;; Shell-free verification via `std.os.cmd` with `..spread` arguments.
     verify-exit = match cmd ["kikko-verify", "--fleet", fleet-name, "--hosts", active-count, ..extra-verify-flags] do
         | Ok out -> out.exit-code
         | Err _ -> -1

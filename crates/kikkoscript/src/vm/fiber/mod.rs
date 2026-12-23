@@ -398,6 +398,240 @@ type GrammarLrCacheEntry = (
     usize,
 );
 
+pub(crate) const MAX_DATA_ESTIMATE_NODES: usize = 250_000;
+
+pub(crate) enum DataHeapEstimateError {
+    BytesExceeded(usize),
+    NodeLimitExceeded,
+}
+
+/// Estimates the approximate heap footprint of `val` against a remaining byte
+/// budget and node cap, deduplicating shared `Arc` DAG subgraphs via
+/// `heap_identity` and `ListSlice` descriptor/backing pointers while failing
+/// closed before expanding traversal worklists.
+pub(crate) fn estimate_data_heap_bytes(
+    val: &Data,
+    initial_bytes: usize,
+    remaining: usize,
+    dedup_after: usize,
+) -> Result<usize, DataHeapEstimateError> {
+    enum Work<'a> {
+        Borrowed(&'a Data),
+        Owned(Data),
+    }
+
+    let mut bytes = initial_bytes;
+    if bytes > remaining {
+        return Err(DataHeapEstimateError::BytesExceeded(bytes));
+    }
+
+    let mut stack: Vec<Work<'_>> = vec![Work::Borrowed(val)];
+    let mut visited: usize = 0;
+    let mut seen: Option<HashSet<(u8, usize, usize)>> = None;
+    let mut seen_cells: HashSet<u64> = HashSet::new();
+    let mut seen_groups: HashSet<u64> = HashSet::new();
+    let mut seen_list_backings: HashSet<usize> = HashSet::new();
+
+    macro_rules! charge_or_fail {
+        ($delta:expr) => {{
+            let delta: usize = $delta;
+            match bytes.checked_add(delta) {
+                Some(next) if next <= remaining => {
+                    bytes = next;
+                }
+                other => {
+                    return Err(DataHeapEstimateError::BytesExceeded(
+                        other.unwrap_or(usize::MAX),
+                    ));
+                }
+            }
+        }};
+    }
+
+    macro_rules! check_node_cap {
+        ($adding:expr) => {{
+            let adding: usize = $adding;
+            if visited
+                .saturating_add(stack.len())
+                .saturating_add(adding)
+                > MAX_DATA_ESTIMATE_NODES
+            {
+                return Err(DataHeapEstimateError::NodeLimitExceeded);
+            }
+        }};
+    }
+
+    let push_group = |grp: &crate::common::RecGroup,
+                      seen_groups: &mut HashSet<u64>,
+                      visited: usize,
+                      stack: &mut Vec<Work<'_>>|
+     -> Result<(), DataHeapEstimateError> {
+        if seen_groups.insert(grp.id()) {
+            let guard = lock_unpoisoned(&grp.slots);
+            let non_empty = guard.iter().filter(|o| o.is_some()).count();
+            if visited
+                .saturating_add(stack.len())
+                .saturating_add(non_empty)
+                > MAX_DATA_ESTIMATE_NODES
+            {
+                drop(guard);
+                return Err(DataHeapEstimateError::NodeLimitExceeded);
+            }
+            for v in guard.iter().flatten() {
+                stack.push(Work::Owned(v.clone()));
+            }
+        }
+        Ok(())
+    };
+
+    while let Some(item) = stack.pop() {
+        let node: &Data = match &item {
+            Work::Borrowed(d) => d,
+            Work::Owned(d) => d,
+        };
+        visited += 1;
+        if visited > MAX_DATA_ESTIMATE_NODES {
+            return Err(DataHeapEstimateError::NodeLimitExceeded);
+        }
+        if let Data::List(ls) = node {
+            // Inspect `Data::List` via `seen_list_backings` before `heap_identity`
+            // deduplication so distinct `Arc<LargeListSlice>` descriptors sharing
+            // the same visible window remain individually accounted while still
+            // deduplicating both descriptor and backing pointers in O(1).
+            if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
+                if seen_list_backings.insert(desc_ptr) {
+                    charge_or_fail!(ls.large_descriptor_bytes());
+                }
+            }
+            if seen_list_backings.insert(ls.backing_ptr()) {
+                let backing = ls.backing_slice();
+                charge_or_fail!(backing.len().saturating_mul(core::mem::size_of::<Data>()));
+                check_node_cap!(backing.len());
+                for elem in backing {
+                    stack.push(Work::Owned(elem.clone()));
+                }
+            }
+            continue;
+        }
+        if visited > dedup_after {
+            if let Some(id) = node.heap_identity() {
+                if !seen.get_or_insert_with(HashSet::new).insert(id) {
+                    continue;
+                }
+            }
+        }
+        match node {
+            Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
+                charge_or_fail!(s.heap_backing_bytes());
+            }
+            Data::Bytes(b) => {
+                charge_or_fail!(b.heap_backing_bytes());
+            }
+            Data::FloatArray(v) => {
+                charge_or_fail!(v.len().saturating_mul(core::mem::size_of::<f64>()));
+            }
+            Data::Regex(rx) => {
+                charge_or_fail!(rx.source.len().saturating_add(core::mem::size_of::<Data>()));
+            }
+            Data::Rat(_) => {
+                charge_or_fail!(core::mem::size_of::<crate::common::Rat>());
+            }
+            Data::UserData(_) | Data::HostFn(_) => {
+                charge_or_fail!(64);
+            }
+            Data::Closure(c) => {
+                charge_or_fail!(core::mem::size_of::<Closure>()
+                    .saturating_add(
+                        c.captures
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Upvalue>()),
+                    )
+                    .saturating_add(
+                        c.partial_args
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Data>()),
+                    ));
+                check_node_cap!(c.partial_args.len());
+                for arg in &c.partial_args {
+                    stack.push(Work::Owned(arg.clone()));
+                }
+                for up in &c.captures {
+                    match up {
+                        Upvalue::Strong(cell) => {
+                            if seen_cells.insert(cell.id()) {
+                                charge_or_fail!(core::mem::size_of::<UpvalueCell>());
+                                if let Some(v) = lock_unpoisoned(&cell.slot).clone() {
+                                    check_node_cap!(1);
+                                    stack.push(Work::Owned(v));
+                                }
+                            }
+                        }
+                        Upvalue::WeakGroup { group, .. } => {
+                            if let Some(strong) = group.upgrade() {
+                                push_group(&strong, &mut seen_groups, visited, &mut stack)?;
+                            }
+                        }
+                    }
+                }
+                for grp in &c.rec_groups {
+                    push_group(grp, &mut seen_groups, visited, &mut stack)?;
+                }
+            }
+            Data::Label(lbl) => {
+                charge_or_fail!(lbl.0.len().saturating_add(core::mem::size_of::<Data>()));
+                check_node_cap!(1);
+                stack.push(Work::Owned(lbl.1.clone()));
+            }
+            Data::Tuple(t) => {
+                charge_or_fail!(t.len().saturating_mul(core::mem::size_of::<Data>()));
+                check_node_cap!(t.len());
+                for elem in t.iter() {
+                    stack.push(Work::Owned(elem.clone()));
+                }
+            }
+            Data::List(_) => unreachable!("Data::List handled above"),
+            Data::Record(rec) => {
+                charge_or_fail!(rec.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                check_node_cap!(rec.len());
+                for (k, v) in rec.iter() {
+                    charge_or_fail!(k.len());
+                    stack.push(Work::Owned(v.clone()));
+                }
+            }
+            Data::Map(m) => {
+                charge_or_fail!(m
+                    .len()
+                    .saturating_mul(core::mem::size_of::<Data>() * 2 + 24));
+                check_node_cap!(m.len().saturating_mul(2));
+                for (k, v) in m.iter() {
+                    stack.push(Work::Owned(k.clone()));
+                    stack.push(Work::Owned(v.clone()));
+                }
+            }
+            Data::Set(s) => {
+                charge_or_fail!(s.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                check_node_cap!(s.len());
+                for elem in s.iter() {
+                    stack.push(Work::Owned(elem.clone()));
+                }
+            }
+            Data::PartialBuiltin(pb) => {
+                charge_or_fail!(pb
+                    .args()
+                    .len()
+                    .saturating_add(2)
+                    .saturating_mul(core::mem::size_of::<Data>()));
+                check_node_cap!(pb.args().len());
+                for elem in pb.args() {
+                    stack.push(Work::Owned(elem.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(bytes)
+}
+
 #[cfg(feature = "std")]
 fn claim_atomic_steps(budget: &std::sync::atomic::AtomicUsize, want: usize) -> usize {
     use std::sync::atomic::Ordering;
@@ -790,263 +1024,31 @@ impl Fiber {
             return Ok(());
         };
         let remaining = self.remaining_memory_budget().unwrap_or(0);
-        const MAX_HOST_VALUE_NODES: usize = 250_000;
-        enum Work<'a> {
-            Borrowed(&'a Data),
-            Owned(Data),
-        }
-        let mut bytes: usize = 0;
-        let mut stack: Vec<Work<'_>> = vec![Work::Borrowed(val)];
-        let mut visited: usize = 0;
-        let mut seen: Option<BTreeSet<(u8, usize, usize)>> = None;
-        let mut seen_cells: BTreeSet<u64> = BTreeSet::new();
-        let mut seen_groups: BTreeSet<u64> = BTreeSet::new();
-        let mut seen_list_backings: BTreeSet<usize> = BTreeSet::new();
-
-        macro_rules! charge_or_fail {
-            ($delta:expr) => {{
-                let delta: usize = $delta;
-                match bytes.checked_add(delta) {
-                    Some(next) if next <= remaining => {
-                        bytes = next;
-                    }
-                    other => {
-                        let req = other.unwrap_or(usize::MAX);
-                        if req > remaining {
-                            return self.charge_bytes(req);
-                        }
-                        return Err(Trace::error(
-                            "Resource",
-                            &format!(
-                                "Memory budget exceeded (allocation accounting overflow, limit {} bytes)",
-                                limit
-                            ),
-                            vec![self.current_span()],
-                        ));
-                    }
-                }
-            }};
-        }
-
-        macro_rules! check_node_cap {
-            ($adding:expr) => {{
-                let adding: usize = $adding;
-                if visited
-                    .saturating_add(stack.len())
-                    .saturating_add(adding)
-                    > MAX_HOST_VALUE_NODES
-                {
-                    return Err(Trace::error(
+        match estimate_data_heap_bytes(val, 0, remaining, 256) {
+            Ok(bytes) => self.charge_bytes(bytes),
+            Err(DataHeapEstimateError::BytesExceeded(req)) => {
+                if req > remaining {
+                    self.charge_bytes(req)
+                } else {
+                    Err(Trace::error(
                         "Resource",
                         &format!(
-                            "Host value exceeded maximum node inspection limit ({} nodes)",
-                            MAX_HOST_VALUE_NODES
+                            "Memory budget exceeded (allocation accounting overflow, limit {} bytes)",
+                            limit
                         ),
                         vec![self.current_span()],
-                    ));
+                    ))
                 }
-            }};
+            }
+            Err(DataHeapEstimateError::NodeLimitExceeded) => Err(Trace::error(
+                "Resource",
+                &format!(
+                    "Host value exceeded maximum node inspection limit ({} nodes)",
+                    MAX_DATA_ESTIMATE_NODES
+                ),
+                vec![self.current_span()],
+            )),
         }
-
-        while let Some(item) = stack.pop() {
-            let node: &Data = match &item {
-                Work::Borrowed(d) => d,
-                Work::Owned(d) => d,
-            };
-            visited += 1;
-            if visited > MAX_HOST_VALUE_NODES {
-                return Err(Trace::error(
-                    "Resource",
-                    &format!(
-                        "Host value exceeded maximum node inspection limit ({} nodes)",
-                        MAX_HOST_VALUE_NODES
-                    ),
-                    vec![self.current_span()],
-                ));
-            }
-            if let Data::List(ls) = node {
-                // Inspect `Data::List` via `seen_list_backings` before the
-                // `visited > 256` `seen` short-circuit so distinct
-                // `Arc<LargeListSlice>` descriptors sharing the same window
-                // remain individually accounted while still deduplicating
-                // both descriptor and backing pointers in O(1).
-                if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
-                    if seen_list_backings.insert(desc_ptr) {
-                        charge_or_fail!(ls.large_descriptor_bytes());
-                    }
-                }
-                if seen_list_backings.insert(ls.backing_ptr()) {
-                    let backing = ls.backing_slice();
-                    charge_or_fail!(backing.len().saturating_mul(core::mem::size_of::<Data>()));
-                    check_node_cap!(backing.len());
-                    for item in backing {
-                        stack.push(Work::Owned(item.clone()));
-                    }
-                }
-                continue;
-            }
-            if visited > 256 {
-                if let Some(id) = node.heap_identity() {
-                    if !seen.get_or_insert_with(BTreeSet::new).insert(id) {
-                        continue;
-                    }
-                }
-            }
-            match node {
-                Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
-                    charge_or_fail!(s.heap_backing_bytes());
-                }
-                Data::Bytes(b) => {
-                    charge_or_fail!(b.heap_backing_bytes());
-                }
-                Data::FloatArray(v) => {
-                    charge_or_fail!(v.len().saturating_mul(core::mem::size_of::<f64>()));
-                }
-                Data::Regex(rx) => {
-                    charge_or_fail!(rx.source.len().saturating_add(core::mem::size_of::<Data>()));
-                }
-                Data::Rat(_) => {
-                    charge_or_fail!(core::mem::size_of::<crate::common::Rat>());
-                }
-                Data::UserData(_) | Data::HostFn(_) => {
-                    charge_or_fail!(64);
-                }
-                Data::Closure(c) => {
-                    charge_or_fail!(core::mem::size_of::<Closure>()
-                        .saturating_add(
-                            c.captures
-                                .len()
-                                .saturating_mul(core::mem::size_of::<Upvalue>()),
-                        )
-                        .saturating_add(
-                            c.partial_args
-                                .len()
-                                .saturating_mul(core::mem::size_of::<Data>()),
-                        ));
-                    check_node_cap!(c.partial_args.len());
-                    for arg in &c.partial_args {
-                        stack.push(Work::Owned(arg.clone()));
-                    }
-                    for up in &c.captures {
-                        match up {
-                            Upvalue::Strong(cell) => {
-                                if seen_cells.insert(cell.id()) {
-                                    charge_or_fail!(core::mem::size_of::<UpvalueCell>());
-                                    if let Some(v) = lock_unpoisoned(&cell.slot).clone() {
-                                        check_node_cap!(1);
-                                        stack.push(Work::Owned(v));
-                                    }
-                                }
-                            }
-                            Upvalue::WeakGroup { group, .. } => {
-                                if let Some(strong) = group.upgrade() {
-                                    if seen_groups.insert(strong.id()) {
-                                        let guard = lock_unpoisoned(&strong.slots);
-                                        let non_empty =
-                                            guard.iter().filter(|o| o.is_some()).count();
-                                        if visited
-                                            .saturating_add(stack.len())
-                                            .saturating_add(non_empty)
-                                            > MAX_HOST_VALUE_NODES
-                                        {
-                                            drop(guard);
-                                            return Err(Trace::error(
-                                                "Resource",
-                                                &format!(
-                                                    "Host value exceeded maximum node inspection limit ({} nodes)",
-                                                    MAX_HOST_VALUE_NODES
-                                                ),
-                                                vec![self.current_span()],
-                                            ));
-                                        }
-                                        for v in guard.iter().flatten() {
-                                            stack.push(Work::Owned(v.clone()));
-                                        }
-                                        drop(guard);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for grp in &c.rec_groups {
-                        if seen_groups.insert(grp.id()) {
-                            let guard = lock_unpoisoned(&grp.slots);
-                            let non_empty = guard.iter().filter(|o| o.is_some()).count();
-                            if visited
-                                .saturating_add(stack.len())
-                                .saturating_add(non_empty)
-                                > MAX_HOST_VALUE_NODES
-                            {
-                                drop(guard);
-                                return Err(Trace::error(
-                                    "Resource",
-                                    &format!(
-                                        "Host value exceeded maximum node inspection limit ({} nodes)",
-                                        MAX_HOST_VALUE_NODES
-                                    ),
-                                    vec![self.current_span()],
-                                ));
-                            }
-                            for v in guard.iter().flatten() {
-                                stack.push(Work::Owned(v.clone()));
-                            }
-                            drop(guard);
-                        }
-                    }
-                }
-                Data::Label(lbl) => {
-                    charge_or_fail!(lbl.0.len().saturating_add(core::mem::size_of::<Data>()));
-                    check_node_cap!(1);
-                    stack.push(Work::Owned(lbl.1.clone()));
-                }
-                Data::Tuple(t) => {
-                    charge_or_fail!(t.len().saturating_mul(core::mem::size_of::<Data>()));
-                    check_node_cap!(t.len());
-                    for item in t.iter() {
-                        stack.push(Work::Owned(item.clone()));
-                    }
-                }
-                Data::List(_) => unreachable!("Data::List handled above"),
-                Data::Record(rec) => {
-                    charge_or_fail!(rec.len().saturating_mul(core::mem::size_of::<Data>() + 24));
-                    check_node_cap!(rec.len());
-                    for (k, v) in rec.iter() {
-                        charge_or_fail!(k.len());
-                        stack.push(Work::Owned(v.clone()));
-                    }
-                }
-                Data::Map(m) => {
-                    charge_or_fail!(m
-                        .len()
-                        .saturating_mul(core::mem::size_of::<Data>() * 2 + 24));
-                    check_node_cap!(m.len().saturating_mul(2));
-                    for (k, v) in m.iter() {
-                        stack.push(Work::Owned(k.clone()));
-                        stack.push(Work::Owned(v.clone()));
-                    }
-                }
-                Data::Set(s) => {
-                    charge_or_fail!(s.len().saturating_mul(core::mem::size_of::<Data>() + 24));
-                    check_node_cap!(s.len());
-                    for item in s.iter() {
-                        stack.push(Work::Owned(item.clone()));
-                    }
-                }
-                Data::PartialBuiltin(pb) => {
-                    charge_or_fail!(pb
-                        .args()
-                        .len()
-                        .saturating_add(2)
-                        .saturating_mul(core::mem::size_of::<Data>()));
-                    check_node_cap!(pb.args().len());
-                    for item in pb.args() {
-                        stack.push(Work::Owned(item.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.charge_bytes(bytes)
     }
 
     /// Builds a fresh [`Fiber`] ready to call `callee(arg)` via a 3-instruction

@@ -546,6 +546,229 @@ impl Cli {
     }
 }
 
+/// Splits `--flag=value` into `("--flag", Some("value"))`; leaves bare flags,
+/// short flags (including `-p=foo`), and positional arguments as `(arg, None)`.
+fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--") {
+        if let Some((flag, val)) = arg.split_once('=') {
+            return (flag, Some(val));
+        }
+    }
+    (arg, None)
+}
+
+fn flag_label(flag: &str, inline: Option<&str>) -> String {
+    if inline.is_some() {
+        format!("{}=", flag)
+    } else {
+        flag.to_string()
+    }
+}
+
+fn resolve_default_path(path: Option<String>) -> Result<PathBuf, String> {
+    package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())
+}
+
+/// Cursor over a subcommand's CLI arguments providing uniform `--flag value` /
+/// `--flag=value` extraction and positional-path helpers.
+struct ArgParser<'a> {
+    cmd: &'a str,
+    args: &'a [String],
+    i: usize,
+}
+
+impl<'a> ArgParser<'a> {
+    fn new(cmd: &'a str, args: &'a [String]) -> Self {
+        Self { cmd, args, i: 0 }
+    }
+
+    fn next(&mut self) -> Option<&'a str> {
+        let arg = self.args.get(self.i)?;
+        self.i += 1;
+        Some(arg.as_str())
+    }
+
+    fn rest(&mut self) -> &'a [String] {
+        let tail = &self.args[self.i..];
+        self.i = self.args.len();
+        tail
+    }
+
+    fn val(&mut self, inline: Option<&'a str>, missing_err: &str) -> Result<&'a str, String> {
+        match inline {
+            Some(val) => Ok(val),
+            None => self.next().ok_or_else(|| missing_err.to_string()),
+        }
+    }
+
+    fn nonempty(
+        &mut self,
+        inline: Option<&'a str>,
+        flag: &str,
+        missing_err: &str,
+    ) -> Result<String, String> {
+        let val = self.val(inline, missing_err)?;
+        parse_nonempty_flag_value(self.cmd, &flag_label(flag, inline), val)
+    }
+
+    fn package(&mut self, inline: Option<&'a str>) -> Result<String, String> {
+        let msg = format!(
+            "Expected package name after `-p` / `--package` for `kk {}`",
+            self.cmd
+        );
+        self.nonempty(inline, "--package", &msg)
+    }
+
+    fn positive_usize(&mut self, inline: Option<&'a str>, flag: &str) -> Result<usize, String> {
+        let msg = format!("Expected positive integer after `{}`", flag);
+        let raw = self.val(inline, &msg)?;
+        parse_positive_usize(flag, raw)
+    }
+
+    fn set_path(
+        &self,
+        slot: &mut Option<String>,
+        arg: &str,
+        positional_word: bool,
+    ) -> Result<(), String> {
+        if slot.is_some() {
+            let kind = if positional_word {
+                "positional argument"
+            } else {
+                "argument"
+            };
+            return Err(format!(
+                "Unexpected extra {} `{}` for `kk {}`",
+                kind, arg, self.cmd
+            ));
+        }
+        *slot = Some(arg.to_string());
+        Ok(())
+    }
+
+    fn take_single_rest(
+        &mut self,
+        slot: &mut Option<String>,
+        positional_word: bool,
+    ) -> Result<(), String> {
+        for p in self.rest() {
+            self.set_path(slot, p, positional_word)?;
+        }
+        Ok(())
+    }
+
+    fn unknown<T>(&self, arg: &str) -> Result<T, String> {
+        Err(format!("Unknown flag `{}` for `kk {}`", arg, self.cmd))
+    }
+}
+
+/// Mutable view over the workspace, target, capability, and budget flags shared
+/// identically by `kk run` and `kk build`.
+struct SharedExecCaps<'a> {
+    target_noun: &'a str,
+    locked: &'a mut bool,
+    offline: &'a mut bool,
+    package: &'a mut Option<String>,
+    bin: &'a mut Option<String>,
+    example: &'a mut Option<String>,
+    allow_shell: &'a mut bool,
+    allow_exec: &'a mut Vec<String>,
+    allow_env: &'a mut Vec<String>,
+    allow_tcp: &'a mut Vec<(String, u16)>,
+    step_budget: &'a mut Option<usize>,
+    memory_budget: &'a mut Option<usize>,
+}
+
+impl SharedExecCaps<'_> {
+    fn try_parse<'a>(
+        &mut self,
+        p: &mut ArgParser<'a>,
+        flag: &str,
+        inline: Option<&'a str>,
+    ) -> Result<bool, String> {
+        match (flag, inline) {
+            ("--locked", None) => *self.locked = true,
+            ("--offline", None) => *self.offline = true,
+            ("--allow-shell", None) => *self.allow_shell = true,
+            ("-p" | "--package", v) => *self.package = Some(p.package(v)?),
+            ("--bin", v) => {
+                let msg = format!(
+                    "Expected binary{} name after `--bin` for `kk {}`",
+                    self.target_noun, p.cmd
+                );
+                *self.bin = Some(p.nonempty(v, "--bin", &msg)?);
+            }
+            ("--example", v) => {
+                let msg = format!(
+                    "Expected example{} name after `--example` for `kk {}`",
+                    self.target_noun, p.cmd
+                );
+                *self.example = Some(p.nonempty(v, "--example", &msg)?);
+            }
+            ("--allow-exec", v) => push_allow_exec(
+                self.allow_exec,
+                p.val(v, "Expected executable name(s) after `--allow-exec`")?,
+            )?,
+            ("--allow-env", v) => push_csv_nonempty(
+                "--allow-env",
+                self.allow_env,
+                p.val(
+                    v,
+                    "Expected environment variable name(s) after `--allow-env`",
+                )?,
+            )?,
+            ("--allow-tcp", v) => push_allow_tcp(
+                self.allow_tcp,
+                p.val(v, "Expected `HOST:PORT` endpoint(s) after `--allow-tcp`")?,
+            )?,
+            ("--step-budget", v) => *self.step_budget = Some(p.positive_usize(v, "--step-budget")?),
+            ("--memory-budget", v) => {
+                *self.memory_budget = Some(p.positive_usize(v, "--memory-budget")?);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+impl RunOpts {
+    fn shared_caps(&mut self) -> SharedExecCaps<'_> {
+        SharedExecCaps {
+            target_noun: " target",
+            locked: &mut self.locked,
+            offline: &mut self.offline,
+            package: &mut self.package,
+            bin: &mut self.bin,
+            example: &mut self.example,
+            allow_shell: &mut self.allow_shell,
+            allow_exec: &mut self.allow_exec,
+            allow_env: &mut self.allow_env,
+            allow_tcp: &mut self.allow_tcp,
+            step_budget: &mut self.step_budget,
+            memory_budget: &mut self.memory_budget,
+        }
+    }
+}
+
+impl BuildOpts {
+    fn shared_caps(&mut self) -> SharedExecCaps<'_> {
+        SharedExecCaps {
+            target_noun: "",
+            locked: &mut self.locked,
+            offline: &mut self.offline,
+            package: &mut self.package,
+            bin: &mut self.bin,
+            example: &mut self.example,
+            allow_shell: &mut self.allow_shell,
+            allow_exec: &mut self.allow_exec,
+            allow_env: &mut self.allow_env,
+            allow_tcp: &mut self.allow_tcp,
+            step_budget: &mut self.step_budget,
+            memory_budget: &mut self.memory_budget,
+        }
+    }
+}
+
 fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
     let mut input_file: Option<PathBuf> = None;
     let mut why = false;
@@ -557,97 +780,65 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
     let mut ignores: Vec<String> = Vec::new();
     let mut max_steps: Option<usize> = None;
     let mut positionals: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--why" => why = true,
-            "--profile" => profile = true,
-            "--trace" => trace = true,
-            "--json" => json = true,
-            "--break-fail" => break_fail = true,
-            "--break" => {
-                i += 1;
-                let Some(spec) = args.get(i) else {
-                    return Err("`--break` requires a rule name or conditional breakpoint spec".to_string());
-                };
+    let mut p = ArgParser::new("debug-grammar", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--why", None) => why = true,
+            ("--profile", None) => profile = true,
+            ("--trace", None) => trace = true,
+            ("--json", None) => json = true,
+            ("--break-fail", None) => break_fail = true,
+            ("--break", v) => {
+                let spec = p.val(
+                    v,
+                    "`--break` requires a rule name or conditional breakpoint spec",
+                )?;
                 if spec.trim().is_empty() {
-                    return Err("`--break` requires a non-empty breakpoint spec".to_string());
-                }
-                breaks.push(spec.clone());
-            }
-            s if s.starts_with("--break=") => {
-                let spec = &s["--break=".len()..];
-                if spec.trim().is_empty() {
-                    return Err("`--break=` requires a non-empty breakpoint spec".to_string());
+                    return Err(format!(
+                        "`{}` requires a non-empty breakpoint spec",
+                        flag_label("--break", v)
+                    ));
                 }
                 breaks.push(spec.to_string());
             }
-            "--ignore" => {
-                i += 1;
-                let Some(rule) = args.get(i) else {
-                    return Err("`--ignore` requires a rule name".to_string());
-                };
-                if rule.trim().is_empty() {
-                    return Err("`--ignore` requires a non-empty rule name".to_string());
-                }
-                ignores.push(rule.trim().to_string());
-            }
-            s if s.starts_with("--ignore=") => {
-                let rule = s["--ignore=".len()..].trim();
+            ("--ignore", v) => {
+                let rule = p.val(v, "`--ignore` requires a rule name")?.trim();
                 if rule.is_empty() {
-                    return Err("`--ignore=` requires a non-empty rule name".to_string());
+                    return Err(format!(
+                        "`{}` requires a non-empty rule name",
+                        flag_label("--ignore", v)
+                    ));
                 }
                 ignores.push(rule.to_string());
             }
-            "--max-steps" => {
-                i += 1;
-                let Some(raw) = args.get(i) else {
-                    return Err("`--max-steps` requires a positive integer".to_string());
-                };
+            ("--max-steps", v) => {
+                let raw = p.val(v, "`--max-steps` requires a positive integer")?;
+                let label = flag_label("--max-steps", v);
                 let parsed = raw
                     .parse::<usize>()
-                    .map_err(|_| format!("Invalid `--max-steps` value `{}`", raw))?;
+                    .map_err(|_| format!("Invalid `{}` value `{}`", label, raw))?;
                 if parsed == 0 || parsed > 50_000_000 {
-                    return Err("`--max-steps` must be between 1 and 50000000".to_string());
+                    return Err(format!("`{}` must be between 1 and 50000000", label));
                 }
                 max_steps = Some(parsed);
             }
-            s if s.starts_with("--max-steps=") => {
-                let raw = &s["--max-steps=".len()..];
-                let parsed = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("Invalid `--max-steps=` value `{}`", raw))?;
-                if parsed == 0 || parsed > 50_000_000 {
-                    return Err("`--max-steps=` must be between 1 and 50000000".to_string());
+            ("--input-file", v) => {
+                let path = p.val(
+                    v,
+                    "`--input-file` requires a file path (or `-` for stdin)",
+                )?;
+                if v.is_some() && path.is_empty() {
+                    return Err(
+                        "`--input-file=` requires a non-empty path (or `-` for stdin)".to_string(),
+                    );
                 }
-                max_steps = Some(parsed);
+                input_file = Some(PathBuf::from(path));
             }
-            "--input-file" => {
-                i += 1;
-                let Some(p) = args.get(i) else {
-                    return Err("`--input-file` requires a file path (or `-` for stdin)".to_string());
-                };
-                input_file = Some(PathBuf::from(p));
-            }
-            s if s.starts_with("--input-file=") => {
-                let p = &s["--input-file=".len()..];
-                if p.is_empty() {
-                    return Err("`--input-file=` requires a non-empty path (or `-` for stdin)".to_string());
-                }
-                input_file = Some(PathBuf::from(p));
-            }
-            "--" => {
-                positionals.extend(args[i + 1..].iter().cloned());
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk debug-grammar`", s));
-            }
-            _ => positionals.push(args[i].clone()),
+            ("--", None) => positionals.extend(p.rest().iter().cloned()),
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => positionals.push(arg.to_string()),
         }
-        i += 1;
     }
 
     if positionals.len() < 3 || positionals.len() > 4 {
@@ -688,52 +879,28 @@ fn parse_new(args: &[String]) -> Result<Cli, String> {
     let mut lib = false;
     let mut name: Option<String> = None;
     let mut path: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--lib" => lib = true,
-            "--name" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected a package name after `--name` for `kk new`".to_string());
-                };
-                if next.trim().is_empty() {
-                    return Err("Package name for `--name` cannot be empty".to_string());
-                }
-                name = Some(next.clone());
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--name=") => {
-                let val = &s["--name=".len()..];
+    let mut p = ArgParser::new("new", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--lib", None) => lib = true,
+            ("--name", v) => {
+                let val = p.val(v, "Expected a package name after `--name` for `kk new`")?;
                 if val.trim().is_empty() {
-                    return Err("Package name for `--name=` cannot be empty".to_string());
+                    return Err(format!(
+                        "Package name for `{}` cannot be empty",
+                        flag_label("--name", v)
+                    ));
                 }
                 name = Some(val.to_string());
             }
-            "--" => {
-                for p in &args[i + 1..] {
-                    if path.is_some() {
-                        return Err(format!("Unexpected extra argument `{}` for `kk new`", p));
-                    }
-                    path = Some(p.clone());
-                }
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk new`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk new`", p));
-                }
-                path = Some(p.to_string());
-            }
+            ("--", None) => p.take_single_rest(&mut path, false)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, false)?,
         }
-        i += 1;
     }
     Ok(Cli::New(NewOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
         lib,
         name,
     }))
@@ -765,49 +932,25 @@ fn parse_init(args: &[String]) -> Result<Cli, String> {
     let mut lib = false;
     let mut name: Option<String> = None;
     let mut path: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--lib" => lib = true,
-            "--name" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected a package name after `--name` for `kk init`".to_string());
-                };
-                name = Some(parse_nonempty_flag_value("init", "--name", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--name=") => {
-                name = Some(parse_nonempty_flag_value(
-                    "init",
-                    "--name=",
-                    &s["--name=".len()..],
+    let mut p = ArgParser::new("init", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--lib", None) => lib = true,
+            ("--name", v) => {
+                name = Some(p.nonempty(
+                    v,
+                    "--name",
+                    "Expected a package name after `--name` for `kk init`",
                 )?);
             }
-            "--" => {
-                for p in &args[i + 1..] {
-                    if path.is_some() {
-                        return Err(format!("Unexpected extra argument `{}` for `kk init`", p));
-                    }
-                    path = Some(p.clone());
-                }
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk init`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk init`", p));
-                }
-                path = Some(p.to_string());
-            }
+            ("--", None) => p.take_single_rest(&mut path, false)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, false)?,
         }
-        i += 1;
     }
     Ok(Cli::Init(InitOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
         lib,
         name,
     }))
@@ -823,105 +966,55 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
     let mut package: Option<String> = None;
     let mut offline = false;
     let mut path: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--dev" => dev = true,
-            "--offline" => offline = true,
-            "--path" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected directory path after `--path` for `kk add`".to_string());
-                };
-                dep_path = Some(parse_nonempty_flag_value("add", "--path", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--path=") => {
-                dep_path = Some(parse_nonempty_flag_value(
-                    "add",
-                    "--path=",
-                    &s["--path=".len()..],
+    let mut p = ArgParser::new("add", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--dev", None) => dev = true,
+            ("--offline", None) => offline = true,
+            ("--path", v) => {
+                dep_path = Some(p.nonempty(
+                    v,
+                    "--path",
+                    "Expected directory path after `--path` for `kk add`",
                 )?);
             }
-            "--git" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected git URL after `--git` for `kk add`".to_string());
-                };
-                git = Some(parse_nonempty_flag_value("add", "--git", next)?);
-                i += 2;
-                continue;
+            ("--git", v) => {
+                git = Some(p.nonempty(v, "--git", "Expected git URL after `--git` for `kk add`")?);
             }
-            s if s.starts_with("--git=") => {
-                git = Some(parse_nonempty_flag_value("add", "--git=", &s["--git=".len()..])?);
-            }
-            "--rev" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected 40-hex commit SHA after `--rev` for `kk add`".to_string());
-                };
-                rev = Some(parse_nonempty_flag_value("add", "--rev", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--rev=") => {
-                rev = Some(parse_nonempty_flag_value("add", "--rev=", &s["--rev=".len()..])?);
-            }
-            "--ref" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected git ref name after `--ref` for `kk add`".to_string());
-                };
-                git_ref = Some(parse_nonempty_flag_value("add", "--ref", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--ref=") => {
-                git_ref = Some(parse_nonempty_flag_value(
-                    "add",
-                    "--ref=",
-                    &s["--ref=".len()..],
+            ("--rev", v) => {
+                rev = Some(p.nonempty(
+                    v,
+                    "--rev",
+                    "Expected 40-hex commit SHA after `--rev` for `kk add`",
                 )?);
             }
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected package name after `-p` / `--package` for `kk add`".to_string());
-                };
-                package = Some(parse_nonempty_flag_value("add", "--package", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--package=") => {
-                package = Some(parse_nonempty_flag_value(
-                    "add",
-                    "--package=",
-                    &s["--package=".len()..],
+            ("--ref", v) => {
+                git_ref = Some(p.nonempty(
+                    v,
+                    "--ref",
+                    "Expected git ref name after `--ref` for `kk add`",
                 )?);
             }
-            "--" => {
-                for pos in &args[i + 1..] {
+            ("-p" | "--package", v) => package = Some(p.package(v)?),
+            ("--", None) => {
+                for pos in p.rest() {
                     if dep_name.is_none() {
                         dep_name = Some(parse_nonempty_flag_value("add", "NAME", pos)?);
-                    } else if path.is_none() {
-                        path = Some(pos.clone());
                     } else {
-                        return Err(format!("Unexpected extra argument `{}` for `kk add`", pos));
+                        p.set_path(&mut path, pos, false)?;
                     }
                 }
-                break;
             }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk add`", s));
-            }
-            pos => {
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => {
                 if dep_name.is_none() {
-                    dep_name = Some(parse_nonempty_flag_value("add", "NAME", pos)?);
-                } else if path.is_none() {
-                    path = Some(pos.to_string());
+                    dep_name = Some(parse_nonempty_flag_value("add", "NAME", arg)?);
                 } else {
-                    return Err(format!("Unexpected extra argument `{}` for `kk add`", pos));
+                    p.set_path(&mut path, arg, false)?;
                 }
             }
         }
-        i += 1;
     }
 
     let dep_name = dep_name.ok_or_else(|| {
@@ -949,7 +1042,7 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
         dev,
         package,
         offline,
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
     }))
 }
 
@@ -970,78 +1063,40 @@ fn parse_update(args: &[String]) -> Result<Cli, String> {
     let mut package: Option<String> = None;
     let mut offline = false;
     let mut positionals: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--offline" => offline = true,
-            "--dep" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected dependency name after `--dep` for `kk update`".to_string());
-                };
-                dep = Some(parse_nonempty_flag_value("update", "--dep", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--dep=") => {
-                dep = Some(parse_nonempty_flag_value(
-                    "update",
-                    "--dep=",
-                    &s["--dep=".len()..],
+    let mut p = ArgParser::new("update", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--offline", None) => offline = true,
+            ("--dep", v) => {
+                dep = Some(p.nonempty(
+                    v,
+                    "--dep",
+                    "Expected dependency name after `--dep` for `kk update`",
                 )?);
             }
-            "--ref" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected git ref name after `--ref` for `kk update`".to_string());
-                };
-                git_ref = Some(parse_nonempty_flag_value("update", "--ref", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--ref=") => {
-                git_ref = Some(parse_nonempty_flag_value(
-                    "update",
-                    "--ref=",
-                    &s["--ref=".len()..],
+            ("--ref", v) => {
+                git_ref = Some(p.nonempty(
+                    v,
+                    "--ref",
+                    "Expected git ref name after `--ref` for `kk update`",
                 )?);
             }
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err(
-                        "Expected package name after `-p` / `--package` for `kk update`".to_string(),
-                    );
-                };
-                package = Some(parse_nonempty_flag_value("update", "--package", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--package=") => {
-                package = Some(parse_nonempty_flag_value(
-                    "update",
-                    "--package=",
-                    &s["--package=".len()..],
-                )?);
-            }
-            "--" => {
-                positionals.extend(args[i + 1..].iter().cloned());
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk update`", s));
-            }
-            pos => positionals.push(pos.to_string()),
+            ("-p" | "--package", v) => package = Some(p.package(v)?),
+            ("--", None) => positionals.extend(p.rest().iter().cloned()),
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => positionals.push(arg.to_string()),
         }
-        i += 1;
     }
 
     let path_str = match positionals.len() {
         0 => None,
         1 => {
-            let p = positionals.remove(0);
-            if dep.is_some() || looks_like_filesystem_path(&p) {
-                Some(p)
+            let pos = positionals.remove(0);
+            if dep.is_some() || looks_like_filesystem_path(&pos) {
+                Some(pos)
             } else {
-                dep = Some(p);
+                dep = Some(pos);
                 None
             }
         }
@@ -1052,9 +1107,7 @@ fn parse_update(args: &[String]) -> Result<Cli, String> {
             dep = Some(positionals.remove(0));
             Some(positionals.remove(0))
         }
-        _ => {
-            return Err("Too many positional arguments for `kk update`".to_string());
-        }
+        _ => return Err("Too many positional arguments for `kk update`".to_string()),
     };
 
     Ok(Cli::Update(UpdateOpts {
@@ -1062,8 +1115,7 @@ fn parse_update(args: &[String]) -> Result<Cli, String> {
         git_ref,
         package,
         offline,
-        path: package_dir(OsStr::new(path_str.as_deref().unwrap_or(".")))
-            .map_err(|e| e.to_string())?,
+        path: resolve_default_path(path_str)?,
     }))
 }
 
@@ -1073,51 +1125,21 @@ fn parse_tree(args: &[String]) -> Result<Cli, String> {
     let mut locked = false;
     let mut offline = false;
     let mut path: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--dev" => dev = true,
-            "--locked" => locked = true,
-            "--offline" => offline = true,
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected package name after `-p` / `--package` for `kk tree`".to_string());
-                };
-                package = Some(parse_nonempty_flag_value("tree", "--package", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--package=") => {
-                package = Some(parse_nonempty_flag_value(
-                    "tree",
-                    "--package=",
-                    &s["--package=".len()..],
-                )?);
-            }
-            "--" => {
-                for p in &args[i + 1..] {
-                    if path.is_some() {
-                        return Err(format!("Unexpected extra argument `{}` for `kk tree`", p));
-                    }
-                    path = Some(p.clone());
-                }
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk tree`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk tree`", p));
-                }
-                path = Some(p.to_string());
-            }
+    let mut p = ArgParser::new("tree", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--dev", None) => dev = true,
+            ("--locked", None) => locked = true,
+            ("--offline", None) => offline = true,
+            ("-p" | "--package", v) => package = Some(p.package(v)?),
+            ("--", None) => p.take_single_rest(&mut path, false)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, false)?,
         }
-        i += 1;
     }
     Ok(Cli::Tree(TreeOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
         package,
         dev,
         locked,
@@ -1129,33 +1151,19 @@ fn parse_clean(args: &[String]) -> Result<Cli, String> {
     let mut deps = false;
     let mut all = false;
     let mut path: Option<String> = None;
-    let mut after_sep = false;
-    for arg in args {
-        if after_sep {
-            if path.is_some() {
-                return Err(format!("Unexpected extra argument `{}` for `kk clean`", arg));
-            }
-            path = Some(arg.clone());
-            continue;
-        }
-        match arg.as_str() {
+    let mut p = ArgParser::new("clean", args);
+    while let Some(arg) = p.next() {
+        match arg {
             "-h" | "--help" => return Ok(Cli::Help),
             "--deps" => deps = true,
             "--all" => all = true,
-            "--" => after_sep = true,
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk clean`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk clean`", p));
-                }
-                path = Some(p.to_string());
-            }
+            "--" => p.take_single_rest(&mut path, false)?,
+            s if s.starts_with('-') => return p.unknown(s),
+            pos => p.set_path(&mut path, pos, false)?,
         }
     }
     Ok(Cli::Clean(CleanOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
         deps,
         all,
     }))
@@ -1165,39 +1173,19 @@ fn parse_fetch(args: &[String]) -> Result<Cli, String> {
     let mut locked = false;
     let mut offline = false;
     let mut path: Option<String> = None;
-    let mut after_sep = false;
-    for arg in args {
-        if after_sep {
-            if path.is_some() {
-                return Err(format!(
-                    "Unexpected extra positional argument `{}` for `kk fetch`",
-                    arg
-                ));
-            }
-            path = Some(arg.clone());
-            continue;
-        }
-        match arg.as_str() {
+    let mut p = ArgParser::new("fetch", args);
+    while let Some(arg) = p.next() {
+        match arg {
             "-h" | "--help" => return Ok(Cli::Help),
             "--locked" => locked = true,
             "--offline" => offline = true,
-            "--" => after_sep = true,
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk fetch`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!(
-                        "Unexpected extra positional argument `{}` for `kk fetch`",
-                        p
-                    ));
-                }
-                path = Some(p.to_string());
-            }
+            "--" => p.take_single_rest(&mut path, true)?,
+            s if s.starts_with('-') => return p.unknown(s),
+            pos => p.set_path(&mut path, pos, true)?,
         }
     }
     Ok(Cli::Fetch(FetchOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
         locked,
         offline,
     }))
@@ -1206,192 +1194,91 @@ fn parse_fetch(args: &[String]) -> Result<Cli, String> {
 fn parse_lock(args: &[String]) -> Result<Cli, String> {
     let mut offline = false;
     let mut path: Option<String> = None;
-    let mut after_sep = false;
-    for arg in args {
-        if after_sep {
-            if path.is_some() {
-                return Err(format!(
-                    "Unexpected extra positional argument `{}` for `kk lock`",
-                    arg
-                ));
-            }
-            path = Some(arg.clone());
-            continue;
-        }
-        match arg.as_str() {
+    let mut p = ArgParser::new("lock", args);
+    while let Some(arg) = p.next() {
+        match arg {
             "-h" | "--help" => return Ok(Cli::Help),
             "--offline" => offline = true,
-            "--" => after_sep = true,
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk lock`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!(
-                        "Unexpected extra positional argument `{}` for `kk lock`",
-                        p
-                    ));
-                }
-                path = Some(p.to_string());
-            }
+            "--" => p.take_single_rest(&mut path, true)?,
+            s if s.starts_with('-') => return p.unknown(s),
+            pos => p.set_path(&mut path, pos, true)?,
         }
     }
     Ok(Cli::Lock(LockOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
         offline,
     }))
 }
 
 fn parse_test(args: &[String]) -> Result<Cli, String> {
-    let mut package: Option<String> = None;
-    let mut filter: Option<String> = None;
-    let mut locked = false;
-    let mut offline = false;
+    let mut opts = TestOpts::default();
     let mut positionals: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--locked" => locked = true,
-            "--offline" => offline = true,
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected package name after `-p` / `--package` for `kk test`".to_string());
-                };
-                package = Some(parse_nonempty_flag_value("test", "--package", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--package=") => {
-                package = Some(parse_nonempty_flag_value(
-                    "test",
-                    "--package=",
-                    &s["--package=".len()..],
+    let mut p = ArgParser::new("test", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--locked", None) => opts.locked = true,
+            ("--offline", None) => opts.offline = true,
+            ("-p" | "--package", v) => opts.package = Some(p.package(v)?),
+            ("-k" | "--filter", v) => {
+                opts.filter = Some(p.nonempty(
+                    v,
+                    "--filter",
+                    "Expected pattern after `--filter` for `kk test`",
                 )?);
             }
-            "-k" | "--filter" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected pattern after `--filter` for `kk test`".to_string());
-                };
-                filter = Some(parse_nonempty_flag_value("test", "--filter", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--filter=") => {
-                filter = Some(parse_nonempty_flag_value(
-                    "test",
-                    "--filter=",
-                    &s["--filter=".len()..],
-                )?);
-            }
-            "--" => {
-                positionals.extend(args[i + 1..].iter().cloned());
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk test`", s));
-            }
-            pos => positionals.push(pos.to_string()),
+            ("--", None) => positionals.extend(p.rest().iter().cloned()),
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => positionals.push(arg.to_string()),
         }
-        i += 1;
     }
 
     let path_str = match positionals.len() {
         0 => None,
         1 => {
             let arg = positionals.remove(0);
-            if filter.is_some() || looks_like_filesystem_path(&arg) {
+            if opts.filter.is_some() || looks_like_filesystem_path(&arg) {
                 Some(arg)
             } else {
-                filter = Some(arg);
+                opts.filter = Some(arg);
                 None
             }
         }
         2 => {
-            if filter.is_some() {
+            if opts.filter.is_some() {
                 return Err("Unexpected extra positional arguments for `kk test`".to_string());
             }
-            let p = positionals.remove(0);
-            filter = Some(positionals.remove(0));
-            Some(p)
+            let pos_path = positionals.remove(0);
+            opts.filter = Some(positionals.remove(0));
+            Some(pos_path)
         }
-        _ => {
-            return Err("Too many positional arguments for `kk test`".to_string());
-        }
+        _ => return Err("Too many positional arguments for `kk test`".to_string()),
     };
 
-    Ok(Cli::Test(TestOpts {
-        path: package_dir(OsStr::new(path_str.as_deref().unwrap_or(".")))
-            .map_err(|e| e.to_string())?,
-        package,
-        filter,
-        locked,
-        offline,
-    }))
+    opts.path = resolve_default_path(path_str)?;
+    Ok(Cli::Test(opts))
 }
 
 fn parse_check(args: &[String]) -> Result<Cli, String> {
-    let mut json = false;
-    let mut strict_effects = false;
-    let mut package: Option<String> = None;
-    let mut tests = false;
-    let mut locked = false;
-    let mut offline = false;
+    let mut opts = CheckOpts::default();
     let mut path: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--json" => json = true,
-            "--strict-effects" => strict_effects = true,
-            "--tests" => tests = true,
-            "--locked" => locked = true,
-            "--offline" => offline = true,
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected package name after `-p` / `--package` for `kk check`".to_string());
-                };
-                package = Some(parse_nonempty_flag_value("check", "--package", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--package=") => {
-                package = Some(parse_nonempty_flag_value(
-                    "check",
-                    "--package=",
-                    &s["--package=".len()..],
-                )?);
-            }
-            "--" => {
-                for p in &args[i + 1..] {
-                    if path.is_some() {
-                        return Err(format!("Unexpected extra argument `{}` for `kk check`", p));
-                    }
-                    path = Some(p.clone());
-                }
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk check`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk check`", p));
-                }
-                path = Some(p.to_string());
-            }
+    let mut p = ArgParser::new("check", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--json", None) => opts.json = true,
+            ("--strict-effects", None) => opts.strict_effects = true,
+            ("--tests", None) => opts.tests = true,
+            ("--locked", None) => opts.locked = true,
+            ("--offline", None) => opts.offline = true,
+            ("-p" | "--package", v) => opts.package = Some(p.package(v)?),
+            ("--", None) => p.take_single_rest(&mut path, false)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, false)?,
         }
-        i += 1;
     }
-    Ok(Cli::Check(CheckOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
-        json,
-        strict_effects,
-        package,
-        tests,
-        locked,
-        offline,
-    }))
+    opts.path = resolve_default_path(path)?;
+    Ok(Cli::Check(opts))
 }
 
 fn is_valid_kk_binding_name(name: &str) -> bool {
@@ -1521,297 +1408,113 @@ fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
 fn parse_run(args: &[String]) -> Result<Cli, String> {
     let mut opts = RunOpts::default();
     let mut path: Option<String> = None;
-    let mut end_of_flags = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if end_of_flags {
-            if path.is_none() {
-                if arg.bytes().any(|b| b == 0) {
-                    return Err("Script path for `kk run` contains NUL byte".to_string());
-                }
-                path = Some(arg.to_string());
-            } else {
-                opts.script_args.push(arg.to_string());
-            }
-            i += 1;
+    let mut p = ArgParser::new("run", args);
+    while let Some(arg) = p.next() {
+        let (flag, inline) = split_long_flag(arg);
+        if opts.shared_caps().try_parse(&mut p, flag, inline)? {
             continue;
         }
-        match arg {
-            "--" => {
-                end_of_flags = true;
+        match (flag, inline) {
+            ("--", None) => {
+                for tail in p.rest() {
+                    if path.is_none() {
+                        if tail.bytes().any(|b| b == 0) {
+                            return Err("Script path for `kk run` contains NUL byte".to_string());
+                        }
+                        path = Some(tail.clone());
+                    } else {
+                        opts.script_args.push(tail.clone());
+                    }
+                }
             }
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--locked" => opts.locked = true,
-            "--offline" => opts.offline = true,
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected package name after `-p` / `--package` for `kk run`".to_string());
-                };
-                opts.package = Some(parse_nonempty_flag_value("run", "--package", next)?);
-                i += 2;
-                continue;
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--sandbox", None) => opts.sandbox = true,
+            ("--forbid-root", None) => opts.forbid_root = true,
+            ("--forbid-shell", None) => opts.forbid_shell = true,
+            ("--forbid-net", None) => opts.forbid_net = true,
+            ("--allow-csprng", None) => opts.allow_csprng = true,
+            ("--allow-uid", None) => opts.allow_uid = true,
+            ("--allow-clock", None) => opts.allow_clock = true,
+            ("--allow-stdin", None) => opts.allow_stdin = true,
+            ("--allow-term", None) => opts.allow_term = true,
+            ("--allow-pid", None) => opts.allow_pid = true,
+            ("--allow-cwd", None) => opts.allow_cwd = true,
+            ("--allow-which", None) => opts.allow_which = true,
+            ("--allow-par", None) => opts.allow_par = true,
+            ("--allow-exec-interactive", v) => push_csv_nonempty(
+                "--allow-exec-interactive",
+                &mut opts.allow_exec_interactive,
+                p.val(
+                    v,
+                    "Expected executable name(s) after `--allow-exec-interactive`",
+                )?,
+            )?,
+            ("--allow-exec-env", v) => push_csv_nonempty(
+                "--allow-exec-env",
+                &mut opts.allow_exec_env,
+                p.val(
+                    v,
+                    "Expected environment variable key(s) after `--allow-exec-env`",
+                )?,
+            )?,
+            ("--max-par-threads", v) => {
+                opts.max_par_threads = Some(p.positive_usize(v, "--max-par-threads")?);
             }
-            s if s.starts_with("--package=") => {
-                opts.package = Some(parse_nonempty_flag_value(
-                    "run",
-                    "--package=",
-                    &s["--package=".len()..],
-                )?);
-            }
-            "--bin" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected binary target name after `--bin` for `kk run`".to_string());
-                };
-                opts.bin = Some(parse_nonempty_flag_value("run", "--bin", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--bin=") => {
-                opts.bin = Some(parse_nonempty_flag_value("run", "--bin=", &s["--bin=".len()..])?);
-            }
-            "--example" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected example target name after `--example` for `kk run`".to_string());
-                };
-                opts.example = Some(parse_nonempty_flag_value("run", "--example", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--example=") => {
-                opts.example = Some(parse_nonempty_flag_value(
-                    "run",
-                    "--example=",
-                    &s["--example=".len()..],
-                )?);
-            }
-            "--sandbox" => opts.sandbox = true,
-            "--allow-shell" => opts.allow_shell = true,
-            "--forbid-root" => opts.forbid_root = true,
-            "--forbid-shell" => opts.forbid_shell = true,
-            "--forbid-net" => opts.forbid_net = true,
-            "--allow-csprng" => opts.allow_csprng = true,
-            "--allow-uid" => opts.allow_uid = true,
-            "--allow-clock" => opts.allow_clock = true,
-            "--allow-stdin" => opts.allow_stdin = true,
-            "--allow-term" => opts.allow_term = true,
-            "--allow-pid" => opts.allow_pid = true,
-            "--allow-cwd" => opts.allow_cwd = true,
-            "--allow-which" => opts.allow_which = true,
-            "--allow-par" => opts.allow_par = true,
-            "--allow-exec" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected executable name(s) after `--allow-exec`".to_string());
-                };
-                push_allow_exec(&mut opts.allow_exec, next)?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-exec=") => {
-                push_allow_exec(&mut opts.allow_exec, &s["--allow-exec=".len()..])?;
-            }
-            "--allow-exec-interactive" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err(
-                        "Expected executable name(s) after `--allow-exec-interactive`".to_string(),
-                    );
-                };
-                push_csv_nonempty(
-                    "--allow-exec-interactive",
-                    &mut opts.allow_exec_interactive,
-                    next,
-                )?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-exec-interactive=") => {
-                push_csv_nonempty(
-                    "--allow-exec-interactive",
-                    &mut opts.allow_exec_interactive,
-                    &s["--allow-exec-interactive=".len()..],
-                )?;
-            }
-            "--allow-exec-env" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err(
-                        "Expected environment variable key(s) after `--allow-exec-env`".to_string(),
-                    );
-                };
-                push_csv_nonempty("--allow-exec-env", &mut opts.allow_exec_env, next)?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-exec-env=") => {
-                push_csv_nonempty(
-                    "--allow-exec-env",
-                    &mut opts.allow_exec_env,
-                    &s["--allow-exec-env=".len()..],
-                )?;
-            }
-            "--allow-env" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected environment variable name(s) after `--allow-env`".to_string());
-                };
-                push_csv_nonempty("--allow-env", &mut opts.allow_env, next)?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-env=") => {
-                push_csv_nonempty("--allow-env", &mut opts.allow_env, &s["--allow-env=".len()..])?;
-            }
-            "--allow-tcp" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected `HOST:PORT` endpoint(s) after `--allow-tcp`".to_string());
-                };
-                push_allow_tcp(&mut opts.allow_tcp, next)?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-tcp=") => {
-                push_allow_tcp(&mut opts.allow_tcp, &s["--allow-tcp=".len()..])?;
-            }
-            "--max-par-threads" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected positive integer after `--max-par-threads`".to_string());
-                };
-                opts.max_par_threads = Some(parse_positive_usize("--max-par-threads", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--max-par-threads=") => {
-                opts.max_par_threads = Some(parse_positive_usize(
-                    "--max-par-threads",
-                    &s["--max-par-threads=".len()..],
-                )?);
-            }
-            "--step-budget" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected positive integer after `--step-budget`".to_string());
-                };
-                opts.step_budget = Some(parse_positive_usize("--step-budget", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--step-budget=") => {
-                opts.step_budget = Some(parse_positive_usize(
-                    "--step-budget",
-                    &s["--step-budget=".len()..],
-                )?);
-            }
-            "--memory-budget" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected positive integer after `--memory-budget`".to_string());
-                };
-                opts.memory_budget = Some(parse_positive_usize("--memory-budget", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--memory-budget=") => {
-                opts.memory_budget = Some(parse_positive_usize(
-                    "--memory-budget",
-                    &s["--memory-budget=".len()..],
-                )?);
-            }
-            "--max-frames" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected positive integer after `--max-frames`".to_string());
-                };
-                opts.max_frames = Some(parse_positive_usize("--max-frames", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--max-frames=") => {
-                opts.max_frames = Some(parse_positive_usize(
-                    "--max-frames",
-                    &s["--max-frames=".len()..],
-                )?);
-            }
-            "--ro-dir" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected `[NAME=]PATH` after `--ro-dir`".to_string());
-                };
-                opts.ro_dirs.push(parse_named_dir("--ro-dir", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--ro-dir=") => {
-                opts.ro_dirs
-                    .push(parse_named_dir("--ro-dir", &s["--ro-dir=".len()..])?);
-            }
-            "--rw-dir" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected `[NAME=]PATH` after `--rw-dir`".to_string());
-                };
-                opts.rw_dirs.push(parse_named_dir("--rw-dir", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--rw-dir=") => {
-                opts.rw_dirs
-                    .push(parse_named_dir("--rw-dir", &s["--rw-dir=".len()..])?);
-            }
-            "--allow-mktemp" => {
+            ("--max-frames", v) => opts.max_frames = Some(p.positive_usize(v, "--max-frames")?),
+            ("--ro-dir", v) => opts.ro_dirs.push(parse_named_dir(
+                "--ro-dir",
+                p.val(v, "Expected `[NAME=]PATH` after `--ro-dir`")?,
+            )?),
+            ("--rw-dir", v) => opts.rw_dirs.push(parse_named_dir(
+                "--rw-dir",
+                p.val(v, "Expected `[NAME=]PATH` after `--rw-dir`")?,
+            )?),
+            ("--allow-mktemp", v) => {
                 if opts.allow_mktemp.is_some() {
                     return Err("Duplicate `--allow-mktemp` flag on `kk run`".to_string());
                 }
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected a base directory path after `--allow-mktemp`".to_string());
-                };
-                if next.is_empty() || next.bytes().any(|b| b == 0) {
-                    return Err(
-                        "Expected a valid non-empty base directory path after `--allow-mktemp`"
-                            .to_string(),
-                    );
-                }
-                opts.allow_mktemp = Some(PathBuf::from(next));
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-mktemp=") => {
-                if opts.allow_mktemp.is_some() {
-                    return Err("Duplicate `--allow-mktemp` flag on `kk run`".to_string());
-                }
-                let val = &s["--allow-mktemp=".len()..];
+                let val = p.val(v, "Expected a base directory path after `--allow-mktemp`")?;
                 if val.is_empty() || val.bytes().any(|b| b == 0) {
-                    return Err(
-                        "Expected a valid non-empty base directory path after `--allow-mktemp=`"
-                            .to_string(),
-                    );
+                    return Err(format!(
+                        "Expected a valid non-empty base directory path after `{}`",
+                        flag_label("--allow-mktemp", v)
+                    ));
                 }
                 opts.allow_mktemp = Some(PathBuf::from(val));
             }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk run`", s));
-            }
-            p => {
-                if p.bytes().any(|b| b == 0) {
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => {
+                if arg.bytes().any(|b| b == 0) {
                     return Err("Script path for `kk run` contains NUL byte".to_string());
                 }
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk run`", p));
-                }
-                path = Some(p.to_string());
+                p.set_path(&mut path, arg, false)?;
             }
         }
-        i += 1;
     }
-    if opts.sandbox && opts.allow_shell {
-        return Err("Cannot combine `--sandbox` with `--allow-shell` on `kk run`".to_string());
+    for (conflict, a, b) in [
+        (opts.sandbox && opts.allow_shell, "--sandbox", "--allow-shell"),
+        (
+            opts.forbid_shell && opts.allow_shell,
+            "--forbid-shell",
+            "--allow-shell",
+        ),
+        (
+            opts.allow_shell && !opts.allow_exec.is_empty(),
+            "--allow-shell",
+            "--allow-exec",
+        ),
+        (
+            opts.forbid_net && !opts.allow_tcp.is_empty(),
+            "--forbid-net",
+            "--allow-tcp",
+        ),
+        (opts.bin.is_some() && opts.example.is_some(), "--bin", "--example"),
+    ] {
+        if conflict {
+            return Err(format!("Cannot combine `{}` with `{}` on `kk run`", a, b));
+        }
     }
-    if opts.forbid_shell && opts.allow_shell {
-        return Err("Cannot combine `--forbid-shell` with `--allow-shell` on `kk run`".to_string());
-    }
-    if opts.allow_shell && !opts.allow_exec.is_empty() {
-        return Err("Cannot combine `--allow-shell` with `--allow-exec` on `kk run`".to_string());
-    }
-    if opts.forbid_net && !opts.allow_tcp.is_empty() {
-        return Err("Cannot combine `--forbid-net` with `--allow-tcp` on `kk run`".to_string());
-    }
-    if opts.bin.is_some() && opts.example.is_some() {
-        return Err("Cannot combine `--bin` with `--example` on `kk run`".to_string());
-    }
-    opts.path =
-        package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?;
+    opts.path = resolve_default_path(path)?;
     Ok(Cli::Run(opts))
 }
 
@@ -1819,235 +1522,99 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
     let mut opts = BuildOpts::default();
     let mut mode: Option<BuildMode> = None;
     let mut path: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--bytecode" => {
+    let mut p = ArgParser::new("build", args);
+    while let Some(arg) = p.next() {
+        let (flag, inline) = split_long_flag(arg);
+        if opts.shared_caps().try_parse(&mut p, flag, inline)? {
+            continue;
+        }
+        match (flag, inline) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--bytecode", None) => {
                 if mode.is_some() {
-                    return Err("Cannot combine `--bytecode` with `--emit-rust` on `kk build`".to_string());
+                    return Err(
+                        "Cannot combine `--bytecode` with `--emit-rust` on `kk build`".to_string(),
+                    );
                 }
                 mode = Some(BuildMode::Bytecode);
             }
-            "--emit-rust" => {
+            ("--emit-rust", None) => {
                 if mode.is_some() {
-                    return Err("Cannot combine `--emit-rust` with `--bytecode` on `kk build`".to_string());
+                    return Err(
+                        "Cannot combine `--emit-rust` with `--bytecode` on `kk build`".to_string(),
+                    );
                 }
                 mode = Some(BuildMode::EmitRust);
             }
-            "--no-typecheck" => opts.no_typecheck = true,
-            "--locked" => opts.locked = true,
-            "--offline" => opts.offline = true,
-            "--allow-clock" => opts.allow_clock = Some(true),
-            "--no-clock" => opts.allow_clock = Some(false),
-            "--allow-mktemp" => opts.allow_mktemp = Some(true),
-            "--allow-shell" => opts.allow_shell = true,
-            "--trust-manifest-caps" => opts.trust_manifest_caps = true,
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected package name after `-p` / `--package` for `kk build`".to_string());
-                };
-                opts.package = Some(parse_nonempty_flag_value("build", "--package", next)?);
-                i += 2;
-                continue;
+            ("--no-typecheck", None) => opts.no_typecheck = true,
+            ("--allow-clock", None) => opts.allow_clock = Some(true),
+            ("--no-clock", None) => opts.allow_clock = Some(false),
+            ("--allow-mktemp", None) => opts.allow_mktemp = Some(true),
+            ("--trust-manifest-caps", None) => opts.trust_manifest_caps = true,
+            ("--profile", v) => {
+                let val = p.val(
+                    v,
+                    "Expected profile (`pure`, `sandbox`, `cli`, or `script`) after `--profile`",
+                )?;
+                opts.profile = Some(parse_build_profile(val)?);
             }
-            s if s.starts_with("--package=") => {
-                opts.package = Some(parse_nonempty_flag_value(
-                    "build",
-                    "--package=",
-                    &s["--package=".len()..],
-                )?);
-            }
-            "--bin" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected binary name after `--bin` for `kk build`".to_string());
-                };
-                opts.bin = Some(parse_nonempty_flag_value("build", "--bin", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--bin=") => {
-                opts.bin = Some(parse_nonempty_flag_value("build", "--bin=", &s["--bin=".len()..])?);
-            }
-            "--example" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected example name after `--example` for `kk build`".to_string());
-                };
-                opts.example = Some(parse_nonempty_flag_value("build", "--example", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--example=") => {
-                opts.example = Some(parse_nonempty_flag_value(
-                    "build",
-                    "--example=",
-                    &s["--example=".len()..],
-                )?);
-            }
-            "--profile" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected profile (`pure`, `sandbox`, `cli`, or `script`) after `--profile`".to_string());
-                };
-                opts.profile = Some(parse_build_profile(next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--profile=") => {
-                opts.profile = Some(parse_build_profile(&s["--profile=".len()..])?);
-            }
-            "--allow-exec" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected executable name(s) after `--allow-exec`".to_string());
-                };
-                push_allow_exec(&mut opts.allow_exec, next)?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-exec=") => {
-                push_allow_exec(&mut opts.allow_exec, &s["--allow-exec=".len()..])?;
-            }
-            "--allow-env" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected environment variable name(s) after `--allow-env`".to_string());
-                };
-                push_csv_nonempty("--allow-env", &mut opts.allow_env, next)?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-env=") => {
-                push_csv_nonempty("--allow-env", &mut opts.allow_env, &s["--allow-env=".len()..])?;
-            }
-            "--allow-tcp" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected `HOST:PORT` endpoint(s) after `--allow-tcp`".to_string());
-                };
-                push_allow_tcp(&mut opts.allow_tcp, next)?;
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--allow-tcp=") => {
-                push_allow_tcp(&mut opts.allow_tcp, &s["--allow-tcp=".len()..])?;
-            }
-            "--step-budget" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected positive integer after `--step-budget`".to_string());
-                };
-                opts.step_budget = Some(parse_positive_usize("--step-budget", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--step-budget=") => {
-                opts.step_budget = Some(parse_positive_usize(
-                    "--step-budget",
-                    &s["--step-budget=".len()..],
-                )?);
-            }
-            "--memory-budget" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected positive integer after `--memory-budget`".to_string());
-                };
-                opts.memory_budget = Some(parse_positive_usize("--memory-budget", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--memory-budget=") => {
-                opts.memory_budget = Some(parse_positive_usize(
-                    "--memory-budget",
-                    &s["--memory-budget=".len()..],
-                )?);
-            }
-            "-o" | "--output" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected an output path after `-o` / `--output` for `kk build`".to_string());
-                };
-                if next.is_empty() || next.bytes().any(|b| b == 0) {
-                    return Err("Output path for `kk build` cannot be empty or contain NUL".to_string());
-                }
-                opts.output = Some(PathBuf::from(next));
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--output=") => {
-                let val = &s["--output=".len()..];
+            ("-o" | "--output", v) => {
+                let val = p.val(
+                    v,
+                    "Expected an output path after `-o` / `--output` for `kk build`",
+                )?;
                 if val.is_empty() || val.bytes().any(|b| b == 0) {
-                    return Err("Output path for `--output=` cannot be empty or contain NUL".to_string());
+                    let scope = if v.is_some() { "`--output=`" } else { "`kk build`" };
+                    return Err(format!(
+                        "Output path for {} cannot be empty or contain NUL",
+                        scope
+                    ));
                 }
                 opts.output = Some(PathBuf::from(val));
             }
-            "--" => {
-                for p in &args[i + 1..] {
-                    if p.bytes().any(|b| b == 0) {
+            ("--", None) => {
+                for pos in p.rest() {
+                    if pos.bytes().any(|b| b == 0) {
                         return Err("Target path for `kk build` contains NUL byte".to_string());
                     }
-                    if path.is_some() {
-                        return Err(format!("Unexpected extra argument `{}` for `kk build`", p));
-                    }
-                    path = Some(p.clone());
+                    p.set_path(&mut path, pos, false)?;
                 }
-                break;
             }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk build`", s));
-            }
-            p => {
-                if p.bytes().any(|b| b == 0) {
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => {
+                if arg.bytes().any(|b| b == 0) {
                     return Err("Target path for `kk build` contains NUL byte".to_string());
                 }
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk build`", p));
-                }
-                path = Some(p.to_string());
+                p.set_path(&mut path, arg, false)?;
             }
         }
-        i += 1;
     }
     if opts.bin.is_some() && opts.example.is_some() {
         return Err("Cannot combine `--bin` with `--example` on `kk build`".to_string());
     }
     if opts.profile == Some(BuildProfile::Pure) {
-        if opts.trust_manifest_caps {
-            return Err(
-                "Cannot combine `--profile pure` with `--trust-manifest-caps` on `kk build`"
-                    .to_string(),
-            );
-        }
-        if opts.allow_shell {
-            return Err(
-                "Cannot combine `--profile pure` with `--allow-shell` on `kk build`".to_string(),
-            );
-        }
-        if !opts.allow_exec.is_empty() {
-            return Err(
-                "Cannot combine `--profile pure` with `--allow-exec` on `kk build`".to_string(),
-            );
-        }
-        if !opts.allow_env.is_empty() {
-            return Err(
-                "Cannot combine `--profile pure` with `--allow-env` on `kk build`".to_string(),
-            );
-        }
-        if !opts.allow_tcp.is_empty() {
-            return Err(
-                "Cannot combine `--profile pure` with `--allow-tcp` on `kk build`".to_string(),
-            );
-        }
-        if opts.allow_clock == Some(true) {
-            return Err(
-                "Cannot combine `--profile pure` with `--allow-clock` on `kk build`".to_string(),
-            );
-        }
-        if opts.allow_mktemp == Some(true) {
-            return Err(
-                "Cannot combine `--profile pure` with `--allow-mktemp` on `kk build`".to_string(),
-            );
+        for (conflict, flag) in [
+            (opts.trust_manifest_caps, "--trust-manifest-caps"),
+            (opts.allow_shell, "--allow-shell"),
+            (!opts.allow_exec.is_empty(), "--allow-exec"),
+            (!opts.allow_env.is_empty(), "--allow-env"),
+            (!opts.allow_tcp.is_empty(), "--allow-tcp"),
+            (opts.allow_clock == Some(true), "--allow-clock"),
+            (opts.allow_mktemp == Some(true), "--allow-mktemp"),
+        ] {
+            if conflict {
+                return Err(format!(
+                    "Cannot combine `--profile pure` with `{}` on `kk build`",
+                    flag
+                ));
+            }
         }
     }
     if opts.allow_shell && !opts.allow_exec.is_empty() {
         return Err("Cannot combine `--allow-shell` with `--allow-exec` on `kk build`".to_string());
     }
     opts.mode = mode.unwrap_or(BuildMode::Standalone);
-    opts.path =
-        package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?;
+    opts.path = resolve_default_path(path)?;
     Ok(Cli::Build(opts))
 }
 
@@ -2059,9 +1626,7 @@ fn parse_repl(args: &[String]) -> Result<Cli, String> {
             "-h" | "--help" => return Ok(Cli::Help),
             "--sandbox" => sandbox = true,
             "--allow-shell" => allow_shell = true,
-            other => {
-                return Err(format!("Unexpected argument `{}` for `kk repl`", other));
-            }
+            other => return Err(format!("Unexpected argument `{}` for `kk repl`", other)),
         }
     }
     if sandbox && allow_shell {
@@ -2076,33 +1641,19 @@ fn parse_repl(args: &[String]) -> Result<Cli, String> {
 fn parse_fmt(args: &[String]) -> Result<Cli, String> {
     let mut check = false;
     let mut path: Option<String> = None;
-    let mut after_sep = false;
-    for arg in args {
-        if after_sep {
-            if path.is_some() {
-                return Err(format!("Unexpected extra argument `{}` for `kk fmt`", arg));
-            }
-            path = Some(arg.clone());
-            continue;
-        }
-        match arg.as_str() {
+    let mut p = ArgParser::new("fmt", args);
+    while let Some(arg) = p.next() {
+        match arg {
             "-h" | "--help" => return Ok(Cli::Help),
             "--check" => check = true,
-            "--" => after_sep = true,
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk fmt`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk fmt`", p));
-                }
-                path = Some(p.to_string());
-            }
+            "--" => p.take_single_rest(&mut path, false)?,
+            s if s.starts_with('-') => return p.unknown(s),
+            pos => p.set_path(&mut path, pos, false)?,
         }
     }
     Ok(Cli::Fmt(FmtOpts {
         check,
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
     }))
 }
 
@@ -2110,63 +1661,25 @@ fn parse_doc(args: &[String]) -> Result<Cli, String> {
     let mut output: Option<PathBuf> = None;
     let mut package: Option<String> = None;
     let mut path: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "-o" | "--output" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected a file path after `--output` for `kk doc`".to_string());
-                };
-                output = Some(PathBuf::from(next));
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--output=") => {
-                let val = &s["--output=".len()..];
-                if val.is_empty() {
+    let mut p = ArgParser::new("doc", args);
+    while let Some(arg) = p.next() {
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("-o" | "--output", v) => {
+                let val = p.val(v, "Expected a file path after `--output` for `kk doc`")?;
+                if v.is_some() && val.is_empty() {
                     return Err("Expected a non-empty file path after `--output=`".to_string());
                 }
                 output = Some(PathBuf::from(val));
             }
-            "-p" | "--package" => {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("Expected package name after `-p` / `--package` for `kk doc`".to_string());
-                };
-                package = Some(parse_nonempty_flag_value("doc", "--package", next)?);
-                i += 2;
-                continue;
-            }
-            s if s.starts_with("--package=") => {
-                package = Some(parse_nonempty_flag_value(
-                    "doc",
-                    "--package=",
-                    &s["--package=".len()..],
-                )?);
-            }
-            "--" => {
-                for p in &args[i + 1..] {
-                    if path.is_some() {
-                        return Err(format!("Unexpected extra argument `{}` for `kk doc`", p));
-                    }
-                    path = Some(p.clone());
-                }
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(format!("Unknown flag `{}` for `kk doc`", s));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("Unexpected extra argument `{}` for `kk doc`", p));
-                }
-                path = Some(p.to_string());
-            }
+            ("-p" | "--package", v) => package = Some(p.package(v)?),
+            ("--", None) => p.take_single_rest(&mut path, false)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, false)?,
         }
-        i += 1;
     }
     Ok(Cli::Doc(DocOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
+        path: resolve_default_path(path)?,
         output,
         package,
     }))

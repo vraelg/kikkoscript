@@ -1274,25 +1274,11 @@ handle do Par-Map 41 end with k do | Par-Map x -> k.resume (x + 1) end
 
 #[test]
 fn hardening_redteam_round_3_all_p0_p1_p2_regressions() {
+    use crate::test_helpers::block_on_ready as drive_ready;
     use kikkoscript::{
         common::effect::EffectType,
         session::Session,
     };
-    use std::task::{Context, Poll, Waker};
-
-    struct NoopWake;
-    impl std::task::Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
-    fn drive_ready<F: std::future::Future>(fut: F) -> F::Output {
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
-        let mut pinned = Box::pin(fut);
-        match pinned.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => out,
-            Poll::Pending => panic!("expected immediately ready future"),
-        }
-    }
 
     // R3-1 (P0): Failed Par-Map debits consumed steps back to parent, preventing
     // O(B^2) amplification through defer chains.

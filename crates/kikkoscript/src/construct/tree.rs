@@ -992,7 +992,7 @@ impl Pattern<SharedSymbol> {
         }
         let mut ast = AST::peel_groups(ast);
         // Iteratively peel `List([single])` / `Sugar::Form([Label, ...])` without
-        // native stack recursion or O(N^2) tail re-wrapping (`R19-A-C1`).
+        // native stack recursion or O(N^2) tail re-wrapping.
         let mut list_prefix_spans: Vec<Span> = Vec::new();
         while matches!(&ast.item, AST::Base(Base::List(xs)) if xs.len() == 1 && !matches!(xs[0].item, AST::Sugar(Sugar::Spread(_))))
         {
@@ -1109,21 +1109,15 @@ impl Pattern<SharedSymbol> {
                 }
                 Pattern::List { head, rest }
             }
-            AstParts::Base(Base::Record(fields)) => {
-                let mut pats = Vec::with_capacity(fields.len());
-                for (name, val) in fields {
-                    pats.push((
-                        name,
-                        Pattern::try_from_spanned_depth(val, resolve_name, eff_depth + 1)?,
-                    ));
-                }
-                Pattern::Record {
-                    name: None,
-                    fields: pats,
-                    open: false,
-                }
-            }
-            AstParts::Base(Base::NominalRecord(rec_name, fields)) => {
+            parts @ (AstParts::Base(Base::Record(_) | Base::NominalRecord(_, _))
+            | AstParts::Sugar(Sugar::OpenRecord(_) | Sugar::NominalOpenRecord(_, _))) => {
+                let (name, fields, open) = match parts {
+                    AstParts::Base(Base::Record(f)) => (None, f, false),
+                    AstParts::Base(Base::NominalRecord(n, f)) => (Some(n), f, false),
+                    AstParts::Sugar(Sugar::OpenRecord(f)) => (None, f, true),
+                    AstParts::Sugar(Sugar::NominalOpenRecord(n, f)) => (Some(n), f, true),
+                    _ => unreachable!(),
+                };
                 let mut pats = Vec::with_capacity(fields.len());
                 for (fname, val) in fields {
                     pats.push((
@@ -1132,37 +1126,9 @@ impl Pattern<SharedSymbol> {
                     ));
                 }
                 Pattern::Record {
-                    name: Some(rec_name),
+                    name,
                     fields: pats,
-                    open: false,
-                }
-            }
-            AstParts::Sugar(Sugar::OpenRecord(fields)) => {
-                let mut pats = Vec::with_capacity(fields.len());
-                for (name, val) in fields {
-                    pats.push((
-                        name,
-                        Pattern::try_from_spanned_depth(val, resolve_name, eff_depth + 1)?,
-                    ));
-                }
-                Pattern::Record {
-                    name: None,
-                    fields: pats,
-                    open: true,
-                }
-            }
-            AstParts::Sugar(Sugar::NominalOpenRecord(rec_name, fields)) => {
-                let mut pats = Vec::with_capacity(fields.len());
-                for (fname, val) in fields {
-                    pats.push((
-                        fname,
-                        Pattern::try_from_spanned_depth(val, resolve_name, eff_depth + 1)?,
-                    ));
-                }
-                Pattern::Record {
-                    name: Some(rec_name),
-                    fields: pats,
-                    open: true,
+                    open,
                 }
             }
             AstParts::Base(Base::RecordUpdate(_, _) | Base::NominalRecordUpdate(_, _, _)) => {
@@ -1234,7 +1200,7 @@ impl Pattern<SharedSymbol> {
             }
             AstParts::Sugar(Sugar::Form(form)) => {
                 // Label application pattern: `Banana color`, `Some (a, b)`, `Some Ok x`.
-                // Iteratively peel label prefixes in O(N) with O(1) stack frames (`R19-A-C1`).
+                // Iteratively peel label prefixes in O(N) with O(1) stack frames.
                 if form.len() >= 2 && matches!(form[0].item, AST::Base(Base::Label(_, _))) {
                     let mut label_chain: Vec<(String, Span)> = Vec::new();
                     let mut iter = form.into_iter().peekable();

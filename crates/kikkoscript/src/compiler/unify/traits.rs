@@ -28,8 +28,16 @@ const MAX_IMPL_SEARCH_DEPTH: usize = 16;
 const TRAIT_REP_WALK_BUDGET: usize = 4_096;
 const MAX_SINK_SEARCH_STEPS: usize = 4_096;
 
+struct ReduceCtx<'a> {
+    gen_set: &'a HashSet<TyVarId>,
+    gen_row_set: &'a HashSet<RowVarId>,
+    allow_abstract: bool,
+    allow_existing_abstract: bool,
+    abstracted: &'a mut Vec<(TraitBound, UniqueSymbol)>,
+}
+
 /// Escape-sink propagation level returned by [`Unifier::solve_constraint`] and
-/// [`Unifier::solve_constraint_reducing`] (`R21-B-C3`).
+/// [`Unifier::solve_constraint_reducing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SolveSinkKind {
     /// Conclusively resolved to finalized non-sink `impl`s.
@@ -239,7 +247,7 @@ pub(super) struct TraitDef {
     pub has_effect_param: bool,
     pub methods: Vec<(String, PortableTypeExpr)>,
     /// Monotonic declaration identity (`0` when deserialized without a local ID)
-    /// used to skip redundant clones on duplicate `use` imports (`R19-A-C3`).
+    /// used to skip redundant clones on duplicate `use` imports.
     pub origin_id: u64,
 }
 
@@ -281,7 +289,7 @@ pub(super) struct ImplDef {
     pub origin: (ModuleId, String),
     /// `true` if any method body of this `impl` forwards a type/row/effect
     /// parameter into a dynamically-dispatched escape sink (`raise`, `warn`,
-    /// `k.restart`, `k.try-restart`, or a sink helper/trait) (`R20-B-C1`).
+    /// `k.restart`, `k.try-restart`, or a sink helper/trait).
     pub has_escape_sink: bool,
 }
 
@@ -315,7 +323,7 @@ pub(super) struct WantedConstraint {
     pub span: Span,
     pub method_name: Option<String>,
     /// Instantiated method/call-site type so escape-sink propagation also
-    /// covers extra method-level type/effect parameters (`R20-B-C1`).
+    /// covers extra method-level type/effect parameters.
     pub method_ty: Option<Ty>,
 }
 
@@ -1251,7 +1259,7 @@ impl Unifier {
             }
             // Any trait method whose signature explicitly mentions `Condition`
             // (`raise`) or `Warning` (`warn`) may forward any type or row
-            // parameter into that dynamic escape channel (`R20-B-C1`).
+            // parameter into that dynamic escape channel.
             if self.ty_mentions_condition_or_warning(&resolved) {
                 scheme.escape_sink_ty_vars = scheme.ty_vars.iter().map(|(id, _)| *id).collect();
                 scheme.escape_sink_row_vars = scheme.row_vars.clone();
@@ -1321,7 +1329,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         // Validate method names match the trait definition 1-to-1 while
         // borrowing `self.traits.trait_defs`, and debit the clone cost before
-        // copying `TraitDef` (`R18-A-H2`).
+        // copying `TraitDef`.
         let trait_clone_cost = {
             let td = self.traits.trait_defs.get(&decl.trait_name).ok_or_else(|| {
                 Syntax::error(
@@ -1874,23 +1882,14 @@ impl Unifier {
                     let expected_ty = self.resolve_ty(&expected_ty_raw);
 
                     // Isolate every method expression in its own lexical
-                    // declaration + effect scope (`R18-C3`) so nested `impl`,
+                    // declaration + effect scope so nested `impl`,
                     // `trait`, `type`, and `effect` declarations inside a
                     // method body can never leak across methods or out of the
                     // enclosing `impl` declaration.
                     let mut method_has_sink = false;
                     self.with_decl_scope_and_effects_unit(&Ty::Unit, eff, &m_expr.span, |u| {
                         let pre_payloads_len = u.effects.escape_payloads.len();
-                        let res = if u.ty_needs_bidirectional(&expected_ty) {
-                            u.check_expr(m_expr, &expected_ty, eff)
-                        } else {
-                            let impl_ty = u.infer(m_expr, eff)?;
-                            if u.ty_needs_bidirectional(&impl_ty) {
-                                u.check_subtype(&impl_ty, &expected_ty, &m_expr.span)
-                            } else {
-                                u.unify(&impl_ty, &expected_ty, &m_expr.span)
-                            }
-                        };
+                        let res = u.infer_or_check_against(m_expr, &expected_ty, eff, &m_expr.span);
                         if res.is_ok()
                             && u.escape_payloads_mention_impl_skolems(
                                 pre_payloads_len,
@@ -2178,7 +2177,7 @@ impl Unifier {
                 // type/row variables being generalized into the binding's
                 // scheme (e.g. `g = x -> boom tag x` inside a constrained fn);
                 // mark escape-sink vars now so every future instantiation of
-                // the binding stays tracked (`R21-B-C3`).
+                // the binding stays tracked.
                 if self.wanted_may_hit_escape_sink_impl(&wc) {
                     self.note_wanted_escape_sink(&wc, &target)?;
                 }
@@ -2247,247 +2246,13 @@ impl Unifier {
     /// (when `allow_abstract` is `true`) abstracts bare generalized `Ty::Var`s
     /// into new dictionary parameters (even underneath `impl Describe a => Describe [a]`).
     #[allow(clippy::too_many_arguments)]
-    fn solve_constraint_reducing(
+    fn solve_constraint_inner(
         &mut self,
         trait_name: &str,
         ty: &Ty,
         wanted_eff: Option<&EffectRow>,
         method_name: Option<&str>,
-        gen_set: &HashSet<TyVarId>,
-        gen_row_set: &HashSet<RowVarId>,
-        allow_abstract: bool,
-        allow_existing_abstract: bool,
-        abstracted: &mut Vec<(TraitBound, UniqueSymbol)>,
-        span: &Span,
-        depth: usize,
-    ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
-        if depth > MAX_IMPL_SEARCH_DEPTH {
-            return Ok(None);
-        }
-        let target = self.resolve_ty(ty);
-
-        // 1. Direct zero-allocation self-impl shortcut.
-        if let Some(m_name) = method_name {
-            let mut found = None;
-            for active in self.traits.active_self_impls.iter().rev() {
-                if active.trait_name == trait_name && active.skolem_target == target {
-                    if let Some(&local_sym) = active.method_syms.get(m_name) {
-                        found = Some((local_sym, active.effect.clone()));
-                        break;
-                    }
-                }
-            }
-            if let Some((local_sym, active_eff)) = found {
-                if let (Some(a_eff), Some(w_eff)) = (&active_eff, wanted_eff) {
-                    self.check_effect_subtype(a_eff, w_eff, span)?;
-                }
-                return Ok(Some((
-                    DictExpr::SelfImplMethod(local_sym),
-                    SolveSinkKind::LocalOnly,
-                )));
-            }
-        }
-
-        // 2. Local given dictionaries.
-        let mut found_given = None;
-        for (g_idx, given) in self.traits.given_dicts.iter().enumerate().rev() {
-            if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
-                found_given = Some((g_idx, given.expr.clone(), given.effect.clone()));
-                break;
-            }
-        }
-        if let Some((g_idx, expr, given_eff)) = found_given {
-            if let (Some(g_eff), Some(w_eff)) = (&given_eff, wanted_eff) {
-                self.check_effect_subtype(g_eff, w_eff, span)?;
-            }
-            let own_impl_given = self
-                .traits
-                .active_impl_given_start
-                .last()
-                .is_some_and(|&start| g_idx >= start);
-            let sink_kind = if own_impl_given {
-                SolveSinkKind::LocalOnly
-            } else {
-                SolveSinkKind::Full
-            };
-            return Ok(Some((expr, sink_kind)));
-        }
-
-        // 3. Bare generalized type variable(s): reuse or abstract into a dictionary param.
-        let abstractable_vars: Option<Vec<TyVarId>> = match &target {
-            Ty::Var(v_id) if gen_set.contains(v_id) => Some(vec![*v_id]),
-            Ty::Tuple(elems)
-                if elems.len() > 1
-                    && (self
-                        .traits
-                        .trait_defs
-                        .get(trait_name)
-                        .is_some_and(|td| td.param_count == elems.len())
-                        || (trait_name == "Accepts"
-                            && self
-                                .accepts_trait_arity_and_eff()
-                                .is_some_and(|(arity, _)| arity == elems.len())))
-                    && elems
-                        .iter()
-                        .all(|e| matches!(e, Ty::Var(v_id) if gen_set.contains(v_id))) =>
-            {
-                Some(
-                    elems
-                        .iter()
-                        .map(|e| match e {
-                            Ty::Var(v) => *v,
-                            _ => unreachable!(),
-                        })
-                        .collect(),
-                )
-            }
-            _ => None,
-        };
-        if let Some(v_ids) = abstractable_vars {
-            if allow_existing_abstract {
-                if let Some((bound, p_sym)) = abstracted
-                    .iter()
-                    .find(|(b, _)| b.trait_name == trait_name && b.ty_vars == v_ids)
-                    .cloned()
-                {
-                    if let (Some(ev), Some(w_eff)) = (bound.eff_var, wanted_eff) {
-                        self.check_effect_subtype(&EffectRow::Var(ev), w_eff, span)?;
-                    }
-                    return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
-                }
-                if allow_abstract {
-                    if abstracted.len() >= super::MAX_CONSTRAINTS_PER_DECL {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Too many inferred trait constraints on a single binding (maximum is {})",
-                                super::MAX_CONSTRAINTS_PER_DECL
-                            ),
-                            span,
-                        ));
-                    }
-                    let eff_var = if let Some(w_eff) = wanted_eff {
-                        let (_, tail) = self.flatten_effect_row(w_eff);
-                        tail.filter(|rv| gen_row_set.contains(rv))
-                    } else {
-                        None
-                    };
-                    let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
-                    self.traits.next_synthetic_sym += 1;
-                    abstracted.push((
-                        TraitBound {
-                            trait_name: trait_name.to_string(),
-                            ty_vars: v_ids,
-                            eff_var,
-                        },
-                        p_sym,
-                    ));
-                    return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
-                }
-            }
-            return Ok(None);
-        }
-
-        // 4. In-scope `impl` declarations (with recursive context reduction).
-        let impl_count = self.traits.impl_defs.len();
-        for idx in (0..impl_count).rev() {
-            if self.traits.impl_defs[idx].trait_name != trait_name {
-                continue;
-            }
-            let matched = self.match_impl_target(
-                &self.traits.impl_defs[idx].target_template,
-                self.traits.impl_defs[idx].param_count,
-                self.traits.impl_defs[idx].effect_param_count,
-                &target,
-            );
-            if let Some((bindings, matched_effs)) = matched {
-                let access = self.traits.impl_defs[idx].access.clone();
-                let constraints = self.traits.impl_defs[idx].constraints.clone();
-                let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
-                let eff_param_count = self.traits.impl_defs[idx].effect_param_count;
-                let eff_tail_var = self.traits.impl_defs[idx].effect_tail_var;
-                let mut uses_sink = if self.traits.impl_defs[idx].has_escape_sink {
-                    SolveSinkKind::Full
-                } else if self.traits.active_impl_indices.contains(&idx) {
-                    SolveSinkKind::LocalOnly
-                } else {
-                    SolveSinkKind::None
-                };
-
-                let mut eff_rows = Vec::with_capacity(eff_param_count);
-                for slot in matched_effs {
-                    eff_rows.push(slot.unwrap_or_else(|| EffectRow::Var(self.fresh_effect_row_var())));
-                }
-
-                let saved_abs_len = abstracted.len();
-                let mut sub_dicts = Vec::with_capacity(constraints.len());
-                let mut all_ok = true;
-                for (sub_trait, p_idxs, sub_eff_spec) in &constraints {
-                    let sub_eff = match sub_eff_spec {
-                        ConstraintEffect::None => None,
-                        ConstraintEffect::Pure => Some(EffectRow::Empty),
-                        ConstraintEffect::Param(e_idx) => Some(eff_rows[*e_idx].clone()),
-                        ConstraintEffect::Concrete(tags) => {
-                            Some(EffectRow::from_tags(tags.iter().cloned().collect(), None))
-                        }
-                    };
-                    let sub_target = if p_idxs.len() == 1 {
-                        bindings[p_idxs[0]].clone()
-                    } else {
-                        Ty::Tuple(p_idxs.iter().map(|&i| bindings[i].clone()).collect())
-                    };
-                    if let Some((sub_dict, sub_sink)) = self.solve_constraint_reducing(
-                        sub_trait,
-                        &sub_target,
-                        sub_eff.as_ref(),
-                        None,
-                        gen_set,
-                        gen_row_set,
-                        allow_abstract,
-                        allow_existing_abstract,
-                        abstracted,
-                        span,
-                        depth + 1,
-                    )? {
-                        uses_sink = uses_sink.join(sub_sink);
-                        sub_dicts.push(sub_dict);
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if all_ok {
-                    if let Some(w_eff) = wanted_eff {
-                        let impl_eff = combine_impl_effect_row(
-                            eff_tags,
-                            eff_tail_var.map(|i| &eff_rows[i]),
-                            self,
-                        );
-                        self.check_effect_subtype(&impl_eff, w_eff, span)?;
-                    }
-                    let expr = if sub_dicts.is_empty() {
-                        DictExpr::ImplRef(access)
-                    } else {
-                        DictExpr::ImplApp(access, sub_dicts)
-                    };
-                    return Ok(Some((expr, uses_sink)));
-                }
-                abstracted.truncate(saved_abs_len);
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Attempts to construct a [`DictExpr`] proving `trait_name` holds for `ty`
-    /// using local givens, active self-impls, and in-scope `impl` declarations.
-    /// Returns `(dict, sink_kind)` so callers propagate dynamic escape sinks
-    /// across concrete, transitive, self-impl, and given selections (`R20-B-C1`, `R21-B-C3`).
-    pub(super) fn solve_constraint(
-        &mut self,
-        trait_name: &str,
-        ty: &Ty,
-        wanted_eff: Option<&EffectRow>,
-        method_name: Option<&str>,
+        mut reduce: Option<&mut ReduceCtx<'_>>,
         span: &Span,
         depth: usize,
     ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
@@ -2543,23 +2308,99 @@ impl Unifier {
             return Ok(Some((expr, sink_kind)));
         }
 
-        // Never eagerly pick an `impl` for an unconstrained bare type variable.
-        if matches!(target, Ty::Var(_)) {
+        // 3. Bare type variable(s): reuse/abstract generalized params when
+        // reducing, or refuse eager `impl` selection on bare variables.
+        if let Some(ref mut r) = reduce {
+            let abstractable_vars: Option<Vec<TyVarId>> = match &target {
+                Ty::Var(v_id) if r.gen_set.contains(v_id) => Some(vec![*v_id]),
+                Ty::Tuple(elems)
+                    if elems.len() > 1
+                        && (self
+                            .traits
+                            .trait_defs
+                            .get(trait_name)
+                            .is_some_and(|td| td.param_count == elems.len())
+                            || (trait_name == "Accepts"
+                                && self
+                                    .accepts_trait_arity_and_eff()
+                                    .is_some_and(|(arity, _)| arity == elems.len())))
+                        && elems
+                            .iter()
+                            .all(|e| matches!(e, Ty::Var(v_id) if r.gen_set.contains(v_id))) =>
+                {
+                    Some(
+                        elems
+                            .iter()
+                            .map(|e| match e {
+                                Ty::Var(v) => *v,
+                                _ => unreachable!(),
+                            })
+                            .collect(),
+                    )
+                }
+                _ => None,
+            };
+            if let Some(v_ids) = abstractable_vars {
+                if r.allow_existing_abstract {
+                    if let Some((bound, p_sym)) = r
+                        .abstracted
+                        .iter()
+                        .find(|(b, _)| b.trait_name == trait_name && b.ty_vars == v_ids)
+                        .cloned()
+                    {
+                        if let (Some(ev), Some(w_eff)) = (bound.eff_var, wanted_eff) {
+                            self.check_effect_subtype(&EffectRow::Var(ev), w_eff, span)?;
+                        }
+                        return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
+                    }
+                    if r.allow_abstract {
+                        if r.abstracted.len() >= super::MAX_CONSTRAINTS_PER_DECL {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Too many inferred trait constraints on a single binding (maximum is {})",
+                                    super::MAX_CONSTRAINTS_PER_DECL
+                                ),
+                                span,
+                            ));
+                        }
+                        let eff_var = if let Some(w_eff) = wanted_eff {
+                            let (_, tail) = self.flatten_effect_row(w_eff);
+                            tail.filter(|rv| r.gen_row_set.contains(rv))
+                        } else {
+                            None
+                        };
+                        let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
+                        self.traits.next_synthetic_sym += 1;
+                        r.abstracted.push((
+                            TraitBound {
+                                trait_name: trait_name.to_string(),
+                                ty_vars: v_ids,
+                                eff_var,
+                            },
+                            p_sym,
+                        ));
+                        return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
+                    }
+                }
+                return Ok(None);
+            }
+        } else if matches!(target, Ty::Var(_)) {
             return Ok(None);
         }
 
-        // 3. In-scope `impl` declarations (search most-recent lexical scope first).
+        // 4. In-scope `impl` declarations (search most-recent lexical scope first).
         let impl_count = self.traits.impl_defs.len();
         for idx in (0..impl_count).rev() {
             if self.traits.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
-            if let Some((bindings, matched_effs)) = self.match_impl_target(
+            let matched = self.match_impl_target(
                 &self.traits.impl_defs[idx].target_template,
                 self.traits.impl_defs[idx].param_count,
                 self.traits.impl_defs[idx].effect_param_count,
                 &target,
-            ) {
+            );
+            if let Some((bindings, matched_effs)) = matched {
                 let access = self.traits.impl_defs[idx].access.clone();
                 let constraints = self.traits.impl_defs[idx].constraints.clone();
                 let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
@@ -2575,9 +2416,11 @@ impl Unifier {
 
                 let mut eff_rows = Vec::with_capacity(eff_param_count);
                 for slot in matched_effs {
-                    eff_rows.push(slot.unwrap_or_else(|| EffectRow::Var(self.fresh_effect_row_var())));
+                    eff_rows
+                        .push(slot.unwrap_or_else(|| EffectRow::Var(self.fresh_effect_row_var())));
                 }
 
+                let saved_abs_len = reduce.as_ref().map(|r| r.abstracted.len());
                 let mut sub_dicts = Vec::with_capacity(constraints.len());
                 let mut all_ok = true;
                 for (sub_trait, p_idxs, sub_eff_spec) in &constraints {
@@ -2594,11 +2437,12 @@ impl Unifier {
                     } else {
                         Ty::Tuple(p_idxs.iter().map(|&i| bindings[i].clone()).collect())
                     };
-                    if let Some((sub_dict, sub_sink)) = self.solve_constraint(
+                    if let Some((sub_dict, sub_sink)) = self.solve_constraint_inner(
                         sub_trait,
                         &sub_target,
                         sub_eff.as_ref(),
                         None,
+                        reduce.as_deref_mut(),
                         span,
                         depth + 1,
                     )? {
@@ -2625,10 +2469,62 @@ impl Unifier {
                     };
                     return Ok(Some((expr, uses_sink)));
                 }
+                if let (Some(r), Some(saved)) = (reduce.as_deref_mut(), saved_abs_len) {
+                    r.abstracted.truncate(saved);
+                }
             }
         }
 
         Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_constraint_reducing(
+        &mut self,
+        trait_name: &str,
+        ty: &Ty,
+        wanted_eff: Option<&EffectRow>,
+        method_name: Option<&str>,
+        gen_set: &HashSet<TyVarId>,
+        gen_row_set: &HashSet<RowVarId>,
+        allow_abstract: bool,
+        allow_existing_abstract: bool,
+        abstracted: &mut Vec<(TraitBound, UniqueSymbol)>,
+        span: &Span,
+        depth: usize,
+    ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
+        let mut ctx = ReduceCtx {
+            gen_set,
+            gen_row_set,
+            allow_abstract,
+            allow_existing_abstract,
+            abstracted,
+        };
+        self.solve_constraint_inner(
+            trait_name,
+            ty,
+            wanted_eff,
+            method_name,
+            Some(&mut ctx),
+            span,
+            depth,
+        )
+    }
+
+    /// Attempts to construct a [`DictExpr`] proving `trait_name` holds for `ty`
+    /// using local givens, active self-impls, and in-scope `impl` declarations.
+    /// Returns `(dict, sink_kind)` so callers propagate dynamic escape sinks
+    /// across concrete, transitive, self-impl, and given selections.
+    pub(super) fn solve_constraint(
+        &mut self,
+        trait_name: &str,
+        ty: &Ty,
+        wanted_eff: Option<&EffectRow>,
+        method_name: Option<&str>,
+        span: &Span,
+        depth: usize,
+    ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
+        self.solve_constraint_inner(trait_name, ty, wanted_eff, method_name, None, span, depth)
     }
 
     /// Attempts to resolve a `lhs ~~ rhs` smartmatch expression via an in-scope
@@ -3127,7 +3023,7 @@ impl Unifier {
     ///
     /// Iteratively peels nested `TypeExpr::Constrained` layers in O(1) native
     /// stack frames while enforcing the cumulative `MAX_CONSTRAINTS_PER_DECL`
-    /// cap across all layers (`R19-A-C2`).
+    /// cap across all layers.
     pub(super) fn resolve_maybe_constrained_type(
         &mut self,
         te: &Spanned<TypeExpr>,
@@ -4718,7 +4614,7 @@ impl Unifier {
     }
 
     /// Returns `true` if `ty` mentions any `Condition` (`raise`) or `Warning`
-    /// (`warn`) effect tag in any reachable effect row or handle (`R20-B-C1`).
+    /// (`warn`) effect tag in any reachable effect row or handle.
     /// Fails closed (`true`) if the iterative traversal exceeds `MAX_UNIFY_STEPS`.
     fn ty_mentions_condition_or_warning(&self, ty: &Ty) -> bool {
         let opts = super::walk::TyDagWalkOpts::step_bounded(super::MAX_UNIFY_STEPS);
@@ -4730,8 +4626,8 @@ impl Unifier {
     }
 
     /// Iterative worklist checking whether any reachable type, effect row, or
-    /// field row mentions a rigid skolem belonging to the current `impl`
-    /// (`R20-B-C1`). Fails closed (`true`) on step limit overflow.
+    /// field row mentions a rigid skolem belonging to the current `impl`.
+    /// Fails closed (`true`) on step limit overflow.
     fn payload_worklist_mentions_impl_skolems<'a>(
         &'a self,
         ty_stack: Vec<&'a Ty>,
@@ -4834,7 +4730,7 @@ impl Unifier {
     }
 
     /// Marks every type and row variable reachable from a trait constraint
-    /// solved via an escape-sink `impl` (`R20-B-C1`).
+    /// solved via an escape-sink `impl`.
     pub(super) fn note_wanted_escape_sink(
         &mut self,
         wc: &WantedConstraint,
@@ -4857,12 +4753,12 @@ impl Unifier {
     /// decide whether a still-pending `WantedConstraint` in `wanted_stack` may
     /// resolve to an active self-impl, a local given dictionary, a future
     /// not-yet-declared `impl`, or an in-scope `impl` with `has_escape_sink == true`
-    /// (directly or through a sub-constraint) (`R20-B-C1`, `R21-A-C2`, `R21-B-C3`).
+    /// (directly or through a sub-constraint).
     pub(super) fn wanted_may_hit_escape_sink_impl(&self, wc: &WantedConstraint) -> bool {
         // Check for unbound type/field-row vars directly on the DAG-shared
-        // `&wc.ty` BEFORE resolving so huge binary-tuple DAGs (e.g. `R16-C6`
-        // `t13` with 16,384 leaves) return `true` in O(depth) without
-        // exponentially flattening `wc.ty` (`R21-A-C2`, `R21-B-C3`).
+        // `&wc.ty` BEFORE resolving so huge binary-tuple DAGs (e.g. deep shared
+        // tuple chains with thousands of leaves) return `true` in O(depth)
+        // without exponentially flattening `wc.ty`.
         if self.ty_has_unbound_var(&wc.ty) {
             return true;
         }
@@ -4912,8 +4808,7 @@ impl Unifier {
             return true;
         }
         // Any unresolved type/field-row variable can still be instantiated to
-        // a later-declared sink `impl`, so fail closed immediately in O(1)
-        // (`R21-A-C2`, `R21-B-C3`).
+        // a later-declared sink `impl`, so fail closed immediately in O(1).
         if self.ty_has_unbound_var(resolved) {
             return true;
         }
@@ -5257,7 +5152,7 @@ impl Unifier {
 
         // Only return `false` when a finalized non-sink `impl` (and all its
         // sub-constraints) conclusively matches `resolved`; otherwise a future
-        // `impl` declared outside this scope could be a sink (`R21-B-C3`).
+        // `impl` declared outside this scope could be a sink.
         if !matched_conclusive_impl {
             return true;
         }

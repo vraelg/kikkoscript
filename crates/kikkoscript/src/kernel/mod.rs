@@ -958,182 +958,61 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Runs `cmd` capturing `stdout` and `stderr` concurrently on detached threads
-/// with strict `max_bytes` output bounds, optional wall-clock timeout, RAII
-/// child cleanup, and bounded reader drain (preventing hangs when a killed
-/// subprocess leaves a grandchild holding stdout/stderr open).
 #[cfg(feature = "std")]
-pub(crate) fn run_command_bounded_with_timeout(
-    cmd: &mut std::process::Command,
-    label: &str,
-    max_bytes: usize,
-    timeout: Option<std::time::Duration>,
-) -> Result<String, String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    };
-    use std::time::{Duration, Instant};
-
-    const DRAIN_GRACE: Duration = Duration::from_millis(200);
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let child = cmd
-        .spawn()
-        .map_err(|err| format!("{} failed to spawn: {}", label, err))?;
-    let mut guard = ChildGuard(Some(child));
-
-    let stdout_pipe = guard.0.as_mut().unwrap().stdout.take();
-    let stderr_pipe = guard.0.as_mut().unwrap().stderr.take();
-    let limit = max_bytes as u64;
-    let truncated_flag = Arc::new(AtomicBool::new(false));
-    let mut timed_out = false;
-    let mut exit_status = None;
-
-    let (out_tx, out_rx) = mpsc::channel();
-    let trunc_out = Arc::clone(&truncated_flag);
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(Vec<u8>, bool), io::Error> {
-            let mut out_buf = Vec::new();
-            let mut truncated = false;
-            if let Some(p) = stdout_pipe {
-                let mut take = p.take(limit.saturating_add(1));
-                take.read_to_end(&mut out_buf)?;
-                if out_buf.len() as u64 > limit {
-                    truncated = true;
-                    trunc_out.store(true, Ordering::Release);
-                }
-            }
-            Ok((out_buf, truncated))
-        })();
-        let _ = out_tx.send(res);
-    });
-
-    let (err_tx, err_rx) = mpsc::channel();
-    let trunc_err = Arc::clone(&truncated_flag);
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(Vec<u8>, bool), io::Error> {
-            let mut err_buf = Vec::new();
-            let mut truncated = false;
-            if let Some(p) = stderr_pipe {
-                let mut take = p.take(limit.saturating_add(1));
-                take.read_to_end(&mut err_buf)?;
-                if err_buf.len() as u64 > limit {
-                    truncated = true;
-                    trunc_err.store(true, Ordering::Release);
-                }
-            }
-            Ok((err_buf, truncated))
-        })();
-        let _ = err_tx.send(res);
-    });
-
-    let deadline = timeout.map(|d| Instant::now() + d);
-    loop {
-        if truncated_flag.load(Ordering::Acquire) {
-            if let Some(ref mut ch) = guard.0 {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
-            guard.0 = None;
-            break;
+impl ProcError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Denied(s)
+            | Self::SpawnFailed(s)
+            | Self::Timeout(s)
+            | Self::OutputLimit(s)
+            | Self::IoError(s) => s,
         }
-        match guard.0.as_mut().unwrap().try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                guard.0 = None;
-                break;
-            }
-            Ok(None) => {
-                if let Some(dl) = deadline {
-                    let now = Instant::now();
-                    if now >= dl {
-                        timed_out = true;
-                        if let Some(ref mut ch) = guard.0 {
-                            let _ = ch.kill();
-                            let _ = ch.wait();
-                        }
-                        guard.0 = None;
-                        break;
-                    }
-                    let rem = dl.saturating_duration_since(now);
-                    std::thread::sleep(rem.min(Duration::from_millis(5)));
-                } else {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
-            Err(err) => {
-                drop(guard);
-                return Err(format!("{} wait error: {}", label, err));
-            }
-        }
-    }
-
-    if timed_out {
-        let _ = out_rx.recv_timeout(DRAIN_GRACE);
-        let _ = err_rx.recv_timeout(DRAIN_GRACE);
-        let ms = timeout.map(|d| d.as_millis()).unwrap_or(0);
-        return Err(format!("{} timed out after {} ms", label, ms));
-    }
-
-    if truncated_flag.load(Ordering::Acquire) {
-        let _ = out_rx.recv_timeout(DRAIN_GRACE);
-        let _ = err_rx.recv_timeout(DRAIN_GRACE);
-        return Err(format!(
-            "{} output exceeded maximum limit of {} bytes",
-            label, max_bytes
-        ));
-    }
-
-    let (out_buf, out_trunc) = match out_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(r) => r.map_err(|e| format!("{} stdout read error: {}", label, e))?,
-        Err(_) => (Vec::new(), false),
-    };
-    let (err_buf, err_trunc) = match err_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(r) => r.map_err(|e| format!("{} stderr read error: {}", label, e))?,
-        Err(_) => (Vec::new(), false),
-    };
-
-    if out_trunc || err_trunc {
-        return Err(format!(
-            "{} output exceeded maximum limit of {} bytes",
-            label, max_bytes
-        ));
-    }
-
-    let status = exit_status.ok_or_else(|| format!("{} exited unexpectedly", label))?;
-    if status.success() {
-        Ok(String::from_utf8_lossy(&out_buf).into_owned())
-    } else {
-        let code = status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&err_buf).into_owned();
-        Err(format!(
-            "{} exited with status {}: {}",
-            label,
-            code,
-            stderr.trim()
-        ))
     }
 }
 
-/// Runs a structured shell-free subprocess (`Exec-Proc`) with concurrent
-/// deadlock-free `stdin` piping, bounded `stdout`/`stderr` raw byte capture,
-/// RAII child cleanup, bounded pipe-drain joins, and optional wall-clock
-/// timeout. Non-zero exit codes are returned in `Ok(ProcOutput { ... })`.
 #[cfg(feature = "std")]
-pub(crate) fn run_proc_bounded_with_timeout(
+fn spawn_bounded_pipe_reader<R: io::Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: u64,
+    truncated_flag: alloc::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::mpsc::Receiver<Result<(Vec<u8>, bool), io::Error>> {
+    use std::io::Read as _;
+    use std::sync::{atomic::Ordering, mpsc};
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(Vec<u8>, bool), io::Error> {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(p) = pipe {
+                let mut take = p.take(limit.saturating_add(1));
+                take.read_to_end(&mut buf)?;
+                if buf.len() as u64 > limit {
+                    truncated = true;
+                    truncated_flag.store(true, Ordering::Release);
+                }
+            }
+            Ok((buf, truncated))
+        })();
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+/// Spawns `cmd` with optional deadlock-free `stdin` piping, concurrent bounded
+/// `stdout`/`stderr` reader threads capped at `max_bytes`, optional wall-clock
+/// timeout, RAII child cleanup, and bounded pipe-drain joins (preventing hangs
+/// when a killed subprocess leaves a grandchild holding stdio open).
+#[cfg(feature = "std")]
+fn run_child_bounded(
     cmd: &mut std::process::Command,
     label: &str,
-    stdin_bytes: &[u8],
+    stdin_bytes: Option<&[u8]>,
     max_bytes: usize,
     timeout: Option<std::time::Duration>,
-) -> Result<ProcOutput, ProcError> {
-    use std::io::{Read, Write};
+) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus), ProcError> {
+    use std::io::Write;
     use std::process::Stdio;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -1143,13 +1022,10 @@ pub(crate) fn run_proc_bounded_with_timeout(
 
     const DRAIN_GRACE: Duration = Duration::from_millis(200);
 
-    cmd.stdin(if stdin_bytes.is_empty() {
-        Stdio::null()
-    } else {
-        Stdio::piped()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    let has_stdin = stdin_bytes.is_some_and(|b| !b.is_empty());
+    cmd.stdin(if has_stdin { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let child = cmd
         .spawn()
@@ -1164,11 +1040,11 @@ pub(crate) fn run_proc_bounded_with_timeout(
     let mut timed_out = false;
     let mut exit_status = None;
 
-    let stdin_owned = stdin_bytes.to_vec();
-    let (in_tx, in_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(), io::Error> {
-            if let Some(mut p) = stdin_pipe {
+    let in_rx = stdin_pipe.map(|mut p| {
+        let stdin_owned = stdin_bytes.unwrap_or(&[]).to_vec();
+        let (in_tx, in_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(), io::Error> {
                 match p.write_all(&stdin_owned) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
@@ -1176,49 +1052,15 @@ pub(crate) fn run_proc_bounded_with_timeout(
                 }
                 let _ = p.flush();
                 drop(p);
-            }
-            Ok(())
-        })();
-        let _ = in_tx.send(res);
+                Ok(())
+            })();
+            let _ = in_tx.send(res);
+        });
+        in_rx
     });
 
-    let (out_tx, out_rx) = mpsc::channel();
-    let trunc_out = Arc::clone(&truncated_flag);
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(Vec<u8>, bool), io::Error> {
-            let mut out_buf = Vec::new();
-            let mut truncated = false;
-            if let Some(p) = stdout_pipe {
-                let mut take = p.take(limit.saturating_add(1));
-                take.read_to_end(&mut out_buf)?;
-                if out_buf.len() as u64 > limit {
-                    truncated = true;
-                    trunc_out.store(true, Ordering::Release);
-                }
-            }
-            Ok((out_buf, truncated))
-        })();
-        let _ = out_tx.send(res);
-    });
-
-    let (err_tx, err_rx) = mpsc::channel();
-    let trunc_err = Arc::clone(&truncated_flag);
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(Vec<u8>, bool), io::Error> {
-            let mut err_buf = Vec::new();
-            let mut truncated = false;
-            if let Some(p) = stderr_pipe {
-                let mut take = p.take(limit.saturating_add(1));
-                take.read_to_end(&mut err_buf)?;
-                if err_buf.len() as u64 > limit {
-                    truncated = true;
-                    trunc_err.store(true, Ordering::Release);
-                }
-            }
-            Ok((err_buf, truncated))
-        })();
-        let _ = err_tx.send(res);
-    });
+    let out_rx = spawn_bounded_pipe_reader(stdout_pipe, limit, Arc::clone(&truncated_flag));
+    let err_rx = spawn_bounded_pipe_reader(stderr_pipe, limit, Arc::clone(&truncated_flag));
 
     let deadline = timeout.map(|d| Instant::now() + d);
     loop {
@@ -1261,29 +1103,29 @@ pub(crate) fn run_proc_bounded_with_timeout(
         }
     }
 
-    if timed_out {
-        let _ = in_rx.recv_timeout(DRAIN_GRACE);
+    if timed_out || truncated_flag.load(Ordering::Acquire) {
+        if let Some(rx) = in_rx {
+            let _ = rx.recv_timeout(DRAIN_GRACE);
+        }
         let _ = out_rx.recv_timeout(DRAIN_GRACE);
         let _ = err_rx.recv_timeout(DRAIN_GRACE);
-        let ms = timeout.map(|d| d.as_millis()).unwrap_or(0);
-        return Err(ProcError::Timeout(format!(
-            "{} timed out after {} ms",
-            label, ms
-        )));
-    }
-
-    if truncated_flag.load(Ordering::Acquire) {
-        let _ = in_rx.recv_timeout(DRAIN_GRACE);
-        let _ = out_rx.recv_timeout(DRAIN_GRACE);
-        let _ = err_rx.recv_timeout(DRAIN_GRACE);
+        if timed_out {
+            let ms = timeout.map(|d| d.as_millis()).unwrap_or(0);
+            return Err(ProcError::Timeout(format!(
+                "{} timed out after {} ms",
+                label, ms
+            )));
+        }
         return Err(ProcError::OutputLimit(format!(
             "{} output exceeded maximum limit of {} bytes",
             label, max_bytes
         )));
     }
 
-    if let Ok(in_res) = in_rx.recv_timeout(Duration::from_secs(2)) {
-        in_res.map_err(|e| ProcError::IoError(format!("{} stdin write error: {}", label, e)))?;
+    if let Some(rx) = in_rx {
+        if let Ok(in_res) = rx.recv_timeout(Duration::from_secs(2)) {
+            in_res.map_err(|e| ProcError::IoError(format!("{} stdin write error: {}", label, e)))?;
+        }
     }
     let (out_buf, out_trunc) = match out_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(r) => r.map_err(|e| ProcError::IoError(format!("{} stdout read error: {}", label, e)))?,
@@ -1303,12 +1145,132 @@ pub(crate) fn run_proc_bounded_with_timeout(
 
     let status =
         exit_status.ok_or_else(|| ProcError::IoError(format!("{} exited unexpectedly", label)))?;
+    Ok((out_buf, err_buf, status))
+}
+
+/// Runs `cmd` capturing `stdout` and `stderr` concurrently with strict
+/// `max_bytes` output bounds and optional wall-clock timeout, returning
+/// lossy UTF-8 `stdout` on zero exit status.
+#[cfg(feature = "std")]
+pub(crate) fn run_command_bounded_with_timeout(
+    cmd: &mut std::process::Command,
+    label: &str,
+    max_bytes: usize,
+    timeout: Option<std::time::Duration>,
+) -> Result<String, String> {
+    let (out_buf, err_buf, status) =
+        run_child_bounded(cmd, label, None, max_bytes, timeout).map_err(ProcError::into_message)?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out_buf).into_owned())
+    } else {
+        let code = status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&err_buf).into_owned();
+        Err(format!(
+            "{} exited with status {}: {}",
+            label,
+            code,
+            stderr.trim()
+        ))
+    }
+}
+
+/// Runs a structured shell-free subprocess (`Exec-Proc`) with concurrent
+/// deadlock-free `stdin` piping, bounded `stdout`/`stderr` raw byte capture,
+/// RAII child cleanup, bounded pipe-drain joins, and optional wall-clock
+/// timeout. Non-zero exit codes are returned in `Ok(ProcOutput { ... })`.
+#[cfg(feature = "std")]
+pub(crate) fn run_proc_bounded_with_timeout(
+    cmd: &mut std::process::Command,
+    label: &str,
+    stdin_bytes: &[u8],
+    max_bytes: usize,
+    timeout: Option<std::time::Duration>,
+) -> Result<ProcOutput, ProcError> {
+    let (out_buf, err_buf, status) =
+        run_child_bounded(cmd, label, Some(stdin_bytes), max_bytes, timeout)?;
     let exit_code = status.code().unwrap_or(-1) as i64;
     Ok(ProcOutput {
         stdout: Bytes(out_buf),
         stderr: Bytes(err_buf),
         exit_code,
     })
+}
+
+/// Validates a subprocess working directory path without following symlinks,
+/// rejecting NUL bytes, symlinks, non-directories, and (when `allowed_roots`
+/// is `Some`) paths outside canonicalized allowlist roots.
+#[cfg(feature = "std")]
+pub(crate) fn validate_exec_cwd(
+    cwd: &str,
+    op: &str,
+    allowed_roots: Option<&[std::path::PathBuf]>,
+) -> Result<std::path::PathBuf, ProcError> {
+    use std::{fs, path::Path};
+
+    if cwd.bytes().any(|b| b == 0) {
+        return Err(ProcError::Denied(format!("{} cwd contains NUL byte", op)));
+    }
+    let cwd_path = Path::new(cwd);
+    let lmeta = fs::symlink_metadata(cwd_path).map_err(|err| {
+        ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err(ProcError::Denied(format!(
+            "{} cwd '{}' cannot be a symlink",
+            op, cwd
+        )));
+    }
+    if !lmeta.file_type().is_dir() {
+        return Err(ProcError::SpawnFailed(format!(
+            "{} cwd '{}' is not a directory",
+            op, cwd
+        )));
+    }
+    let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
+        ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
+    })?;
+    if let Some(roots) = allowed_roots {
+        let permitted = roots.iter().any(|root| {
+            fs::canonicalize(root)
+                .map(|canon_root| canon_cwd.starts_with(&canon_root))
+                .unwrap_or(false)
+        });
+        if !permitted {
+            return Err(ProcError::Denied(format!(
+                "{} cwd '{}' is outside allowed working directory roots",
+                op, cwd
+            )));
+        }
+    }
+    Ok(canon_cwd)
+}
+
+/// Validates caller-supplied subprocess environment entries, rejecting empty or
+/// NUL/`=`-containing keys/values and security-forbidden environment variables.
+#[cfg(feature = "std")]
+pub(crate) fn validate_exec_env_entries(
+    env_map: &BTreeMap<String, String>,
+    op: &str,
+) -> Result<(), ProcError> {
+    for (k, v) in env_map {
+        if k.is_empty()
+            || k.contains('=')
+            || k.bytes().any(|b| b == 0)
+            || v.bytes().any(|b| b == 0)
+        {
+            return Err(ProcError::Denied(format!(
+                "{} env entry '{}' is invalid",
+                op, k
+            )));
+        }
+        if crate::host::is_forbidden_exec_env_key(k) {
+            return Err(ProcError::Denied(format!(
+                "{} env key '{}' is forbidden by security policy",
+                op, k
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Thin, boxed `Send + Sync` error returned by [`handle_shell`] and
@@ -1361,7 +1323,7 @@ impl From<String> for KernelError {
 pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelError>> {
     use crate::common::effect as eff_ids;
     use crate::common::Inject as _;
-    use std::{fs, path::Path, process::Command, time::Duration};
+    use std::{process::Command, time::Duration};
 
     const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
     const MAX_GUEST_TIMEOUT_MS: u64 = 600_000;
@@ -1428,51 +1390,12 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
             let mut c = Command::new(crate::host::resolve_exec_program(prog));
             c.args(args);
             if let Some(ref cwd) = req.cwd {
-                if cwd.bytes().any(|b| b == 0) {
-                    return Err(ProcError::Denied(
-                        "Exec-Proc cwd contains NUL byte".to_string(),
-                    ));
-                }
-                let cwd_path = Path::new(cwd);
-                let lmeta = fs::symlink_metadata(cwd_path).map_err(|err| {
-                    ProcError::SpawnFailed(format!("Exec-Proc cwd '{}' unavailable: {}", cwd, err))
-                })?;
-                if lmeta.file_type().is_symlink() {
-                    return Err(ProcError::Denied(format!(
-                        "Exec-Proc cwd '{}' cannot be a symlink",
-                        cwd
-                    )));
-                }
-                if !lmeta.file_type().is_dir() {
-                    return Err(ProcError::SpawnFailed(format!(
-                        "Exec-Proc cwd '{}' is not a directory",
-                        cwd
-                    )));
-                }
-                let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
-                    ProcError::SpawnFailed(format!("Exec-Proc cwd '{}' unavailable: {}", cwd, err))
-                })?;
-                c.current_dir(canon_cwd);
+                c.current_dir(validate_exec_cwd(cwd, "Exec-Proc", None)?);
             }
             c.env_clear();
             if let Some(ref env_map) = req.env {
+                validate_exec_env_entries(env_map, "Exec-Proc")?;
                 for (k, v) in env_map {
-                    if k.is_empty()
-                        || k.contains('=')
-                        || k.bytes().any(|b| b == 0)
-                        || v.bytes().any(|b| b == 0)
-                    {
-                        return Err(ProcError::Denied(format!(
-                            "Exec-Proc env entry '{}' is invalid",
-                            k
-                        )));
-                    }
-                    if crate::host::is_forbidden_exec_env_key(k) {
-                        return Err(ProcError::Denied(format!(
-                            "Exec-Proc env key '{}' is forbidden by security policy",
-                            k
-                        )));
-                    }
                     c.env(k, v);
                 }
             }

@@ -3,7 +3,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll},
 };
 
 use kikkoscript::{
@@ -11,10 +11,7 @@ use kikkoscript::{
     MAX_CONSECUTIVE_HOST_RAISES,
 };
 
-struct NoopWaker;
-impl Wake for NoopWaker {
-    fn wake(self: Arc<Self>) {}
-}
+use crate::test_helpers::drive_async;
 
 struct YieldSteps {
     remaining: usize,
@@ -30,20 +27,6 @@ impl Future for YieldSteps {
             self.remaining -= 1;
             cx.waker().wake_by_ref();
             Poll::Pending
-        }
-    }
-}
-
-fn drive_async<F: Future>(fut: F) -> (F::Output, usize) {
-    let waker = Waker::from(Arc::new(NoopWaker));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = Box::pin(fut);
-    let mut polls = 0usize;
-    loop {
-        polls += 1;
-        assert!(polls < 10_000, "async future did not settle");
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return (out, polls);
         }
     }
 }

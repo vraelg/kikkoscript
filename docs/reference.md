@@ -222,7 +222,7 @@ end
 
 assert-eq (describe [0, 7, 8]) "[int:zero, int:7, int:8]"
 
-; Effect-parameterized trait: omitting `can` on an `impl` means pure by default.
+;; Effect-parameterized trait: omitting `can` on an `impl` means pure by default.
 effect Ask-Prefix
 type Tagged = | Tagged String
 

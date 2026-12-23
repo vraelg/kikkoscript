@@ -166,7 +166,7 @@ impl Unifier {
     }
 
     #[inline(never)]
-    fn infer_lit(&mut self, lit: &Lit, span: &Span) -> Ty {
+    pub(super) fn infer_lit(&mut self, lit: &Lit, span: &Span) -> Ty {
         match lit {
             Lit::Unit => Ty::Unit,
             Lit::Integer(_) => Ty::Int,
@@ -384,16 +384,7 @@ impl Unifier {
                 .contract_ascribe_sites
                 .insert(span.key(), checks);
         }
-        if self.ty_needs_bidirectional(&ann_ty) {
-            self.check_expr(expr, &ann_ty, eff)?;
-        } else {
-            let expr_ty = self.infer(expr, eff)?;
-            if self.ty_needs_bidirectional(&expr_ty) {
-                self.check_subtype(&expr_ty, &ann_ty, &ty_expr.span)?;
-            } else {
-                self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
-            }
-        }
+        self.infer_or_check_against(expr, &ann_ty, eff, &ty_expr.span)?;
         self.drain_active_tuple_indices(span)?;
         Ok(ann_ty)
     }
@@ -468,6 +459,100 @@ impl Unifier {
         Ok(Ty::Unit)
     }
 
+    pub(super) fn infer_or_check_against(
+        &mut self,
+        expr: &Spanned<SST>,
+        expected: &Ty,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if self.ty_needs_bidirectional(expected) {
+            self.check_expr(expr, expected, eff)
+        } else {
+            let actual = self.infer(expr, eff)?;
+            if self.ty_needs_bidirectional(&actual) {
+                self.check_subtype(&actual, expected, span)
+            } else {
+                self.unify(&actual, expected, span)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::compiler::unify) fn validate_nominal_record_fields(
+        &mut self,
+        rec_name: &str,
+        expected_fields: &BTreeMap<String, Ty>,
+        fields: &[(String, Spanned<SST>)],
+        checks: Vec<(String, super::DictAccess)>,
+        is_update: bool,
+        check_mode: bool,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut seen = HashSet::new();
+        for (fname, val) in fields {
+            if !seen.insert(fname.as_str()) {
+                let ctx = if is_update {
+                    "update of record"
+                } else {
+                    "record"
+                };
+                return Err(Syntax::error(
+                    &format!("Duplicate field `{}` in {} `{}`", fname, ctx, rec_name),
+                    &val.span,
+                ));
+            }
+            let Some(expected_fty) = expected_fields.get(fname) else {
+                let declared: Vec<&str> = expected_fields.keys().map(|s| s.as_str()).collect();
+                return Err(Syntax::error(
+                    &format!(
+                        "Unknown field `{}` in record `{}` (declared fields: {})",
+                        fname,
+                        rec_name,
+                        declared.join(", ")
+                    ),
+                    &val.span,
+                ));
+            };
+            if check_mode {
+                let pruned_fty = self.prune_ty(expected_fty);
+                self.check_expr(val, &pruned_fty, eff)?;
+            } else {
+                self.infer_or_check_against(val, expected_fty, eff, &val.span)?;
+            }
+        }
+        if !is_update {
+            let missing: Vec<&str> = expected_fields
+                .keys()
+                .filter(|k| !seen.contains(k.as_str()))
+                .map(|s| s.as_str())
+                .collect();
+            if !missing.is_empty() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Missing required field(s) `{}` in record `{}`",
+                        missing.join("`, `"),
+                        rec_name
+                    ),
+                    span,
+                ));
+            }
+        }
+        if !checks.is_empty() {
+            if check_mode {
+                self.add_effect_tag(eff, crate::common::EffectTag::condition(), span)?;
+            } else {
+                self.add_contract_condition_effect(eff, span)?;
+            }
+            self.traits
+                .trait_plan
+                .contract_ascribe_sites
+                .insert(span.key(), checks);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn infer_nominal_record(
         &mut self,
@@ -484,58 +569,16 @@ impl Unifier {
                 .struct_variant_ctors
                 .insert(span.key());
         }
-        let mut seen = HashSet::new();
-        for (fname, val) in fields {
-            if !seen.insert(fname.as_str()) {
-                return Err(Syntax::error(
-                    &format!("Duplicate field `{}` in record `{}`", fname, rec_name),
-                    &val.span,
-                ));
-            }
-            let Some(expected_fty) = expected_fields.get(fname) else {
-                let declared: Vec<&str> = expected_fields.keys().map(|s| s.as_str()).collect();
-                return Err(Syntax::error(
-                    &format!(
-                        "Unknown field `{}` in record `{}` (declared fields: {})",
-                        fname,
-                        rec_name,
-                        declared.join(", ")
-                    ),
-                    &val.span,
-                ));
-            };
-            if self.ty_needs_bidirectional(expected_fty) {
-                self.check_expr(val, expected_fty, eff)?;
-            } else {
-                let val_ty = self.infer(val, eff)?;
-                if self.ty_needs_bidirectional(&val_ty) {
-                    self.check_subtype(&val_ty, expected_fty, &val.span)?;
-                } else {
-                    self.unify(&val_ty, expected_fty, &val.span)?;
-                }
-            }
-        }
-        let missing: Vec<&str> = expected_fields
-            .keys()
-            .filter(|k| !seen.contains(k.as_str()))
-            .map(|s| s.as_str())
-            .collect();
-        if !missing.is_empty() {
-            return Err(Syntax::error(
-                &format!(
-                    "Missing required field(s) `{}` in record `{}`",
-                    missing.join("`, `"),
-                    rec_name
-                ),
-                span,
-            ));
-        }
-        if !checks.is_empty() {
-            self.add_contract_condition_effect(eff, span)?;
-            self.traits.trait_plan
-                .contract_ascribe_sites
-                .insert(span.key(), checks);
-        }
+        self.validate_nominal_record_fields(
+            rec_name,
+            &expected_fields,
+            fields,
+            checks,
+            false,
+            false,
+            eff,
+            span,
+        )?;
         Ok(result_ty)
     }
 
@@ -550,56 +593,17 @@ impl Unifier {
     ) -> Result<Ty, Syntax> {
         let (expected_fields, _struct_ty, result_ty, checks) =
             self.instantiate_record_def(rec_name, span)?;
-        if self.ty_needs_bidirectional(&result_ty) {
-            self.check_expr(base, &result_ty, eff)?;
-        } else {
-            let base_ty = self.infer(base, eff)?;
-            if self.ty_needs_bidirectional(&base_ty) {
-                self.check_subtype(&base_ty, &result_ty, &base.span)?;
-            } else {
-                self.unify(&base_ty, &result_ty, &base.span)?;
-            }
-        }
-        let mut seen = HashSet::new();
-        for (fname, val) in fields {
-            if !seen.insert(fname.as_str()) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Duplicate field `{}` in update of record `{}`",
-                        fname, rec_name
-                    ),
-                    &val.span,
-                ));
-            }
-            let Some(expected_fty) = expected_fields.get(fname) else {
-                let declared: Vec<&str> = expected_fields.keys().map(|s| s.as_str()).collect();
-                return Err(Syntax::error(
-                    &format!(
-                        "Unknown field `{}` in record `{}` (declared fields: {})",
-                        fname,
-                        rec_name,
-                        declared.join(", ")
-                    ),
-                    &val.span,
-                ));
-            };
-            if self.ty_needs_bidirectional(expected_fty) {
-                self.check_expr(val, expected_fty, eff)?;
-            } else {
-                let val_ty = self.infer(val, eff)?;
-                if self.ty_needs_bidirectional(&val_ty) {
-                    self.check_subtype(&val_ty, expected_fty, &val.span)?;
-                } else {
-                    self.unify(&val_ty, expected_fty, &val.span)?;
-                }
-            }
-        }
-        if !checks.is_empty() {
-            self.add_contract_condition_effect(eff, span)?;
-            self.traits.trait_plan
-                .contract_ascribe_sites
-                .insert(span.key(), checks);
-        }
+        self.infer_or_check_against(base, &result_ty, eff, &base.span)?;
+        self.validate_nominal_record_fields(
+            rec_name,
+            &expected_fields,
+            fields,
+            checks,
+            true,
+            false,
+            eff,
+            span,
+        )?;
         Ok(result_ty)
     }
 
@@ -836,7 +840,7 @@ impl Unifier {
     }
 
     /// Installs `tdef` into `trait_defs[key]` with O(1) duplicate skipping (by
-    /// monotonic `origin_id`) and pre-clone `resolve_type_budget` debiting (`R19-A-C3`).
+    /// monotonic `origin_id`) and pre-clone `resolve_type_budget` debiting.
     fn import_trait_def_budgeted(
         &mut self,
         key: String,
@@ -1245,19 +1249,8 @@ impl Unifier {
             let ann_ty = self.resolve_type_expr(ann);
             self.pop_ann_scope();
             let ann_ty = ann_ty?;
-            let ty = if self.ty_needs_bidirectional(&ann_ty) {
-                self.check_expr(expr, &ann_ty, eff)?;
-                ann_ty
-            } else {
-                let inferred = self.infer(expr, eff)?;
-                if self.ty_needs_bidirectional(&inferred) {
-                    self.check_subtype(&inferred, &ann_ty, &ann.span)?;
-                    ann_ty
-                } else {
-                    self.unify(&inferred, &ann_ty, &ann.span)?;
-                    ann_ty
-                }
-            };
+            self.infer_or_check_against(expr, &ann_ty, eff, &ann.span)?;
+            let ty = ann_ty;
             let checks = self.contract_chain_for_type_expr(&ann.item, true);
             if !checks.is_empty() {
                 self.add_contract_condition_effect(eff, &pat.span)?;
@@ -1695,7 +1688,7 @@ impl Unifier {
         }
         // Import lexical `impl` dictionaries exported by the module,
         // deduplicating identical `(ModuleId, dict_field)` diamond origins
-        // BEFORE cloning while debiting `resolve_type_budget` (`R19-A-C3`)
+        // BEFORE cloning while debiting `resolve_type_budget`
         // and rejecting genuinely overlapping impls from distinct modules.
         let _ = &imported_trait_names;
         for imp in &mt.impls {
@@ -2378,7 +2371,7 @@ impl Unifier {
             scheme.trait_bounds = abstracted?;
             // Sync any escape-sink type/row vars newly marked while solving or
             // deferring `rhs_wanted` so persisted schemes (`ModuleInterface` /
-            // `Session`) carry them (`R21-B-C3`).
+            // `Session`) carry them.
             if !self.effects.escape_sink_ty_vars.is_empty() {
                 let existing: HashSet<TyVarId> =
                     scheme.escape_sink_ty_vars.iter().copied().collect();
@@ -2767,7 +2760,7 @@ impl Unifier {
                 }
             }
             // Skip cloning/re-inserting `type_defs[cname]` when it already holds a live
-            // contract path, and debit `resolve_type_budget` before every clone (`R19-A-C3`).
+            // contract path, and debit `resolve_type_budget` before every clone.
             enum TypeDefRebindSource {
                 FromScope(usize),
                 FromExport(usize),
@@ -3739,7 +3732,7 @@ impl Unifier {
     /// `constraints`), exported `types`, exported `traits`, and exported
     /// `effect_aliases` across the module and every reachable submodule in
     /// `nested`, deduplicated by `Arc::as_ptr`, depth-capped at
-    /// `MAX_TY_WALK_DEPTH`, and metered against `MAX_UNIFY_STEPS` (`R18-C2`).
+    /// `MAX_TY_WALK_DEPTH`, and metered against `MAX_UNIFY_STEPS`.
     #[allow(clippy::too_many_arguments)]
     fn collect_module_tree_escaping_eff_tags(
         &self,
@@ -5531,43 +5524,6 @@ impl Unifier {
     }
 }
 
-fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>) {
-    match pat {
-        Pattern::Wildcard | Pattern::Lit(_) => {}
-        Pattern::Symbol(sym) => out.push(*sym),
-        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
-            collect_pattern_syms(&inner.item, out);
-        }
-        Pattern::Tuple(elems) => {
-            for e in elems {
-                collect_pattern_syms(&e.item, out);
-            }
-        }
-        Pattern::List { head, rest } => {
-            for e in head {
-                collect_pattern_syms(&e.item, out);
-            }
-            if let Some(r) = rest {
-                collect_pattern_syms(&r.item, out);
-            }
-        }
-        Pattern::Record { fields, .. } => {
-            for (_, fpat) in fields {
-                collect_pattern_syms(&fpat.item, out);
-            }
-        }
-        Pattern::As(alias, inner) => {
-            out.push(alias.item);
-            collect_pattern_syms(&inner.item, out);
-        }
-        Pattern::Or(alts) => {
-            if let Some(first) = alts.first() {
-                collect_pattern_syms(&first.item, out);
-            }
-        }
-    }
-}
-
 /// Exhaustively collects every symbol bound in the enclosing lexical scope
 /// within `sst`, recursing through all non-scoped subexpressions (`Base::*`)
 /// and stopping only at child lexical scopes (`ScopedLambda`, `ScopedModule`,
@@ -5622,7 +5578,7 @@ fn collect_non_scoped_bound_syms(sst: &SST, out: &mut Vec<UniqueSymbol>) {
             Base::Assign(pat, expr)
             | Base::DeclareMut(pat, expr)
             | Base::MutAssign(pat, expr) => {
-                collect_pattern_syms(&pat.item, out);
+                crate::compiler::elaborate::collect_pattern_syms(&pat.item, out);
                 collect_non_scoped_bound_syms(&expr.item, out);
             }
             Base::Block(stmts) | Base::Tuple(stmts) | Base::List(stmts) => {

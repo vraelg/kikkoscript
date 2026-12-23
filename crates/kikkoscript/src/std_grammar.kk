@@ -87,8 +87,8 @@ record Action-Env-Ctx[e, a] = {
     children-made :: List[(String, a)],
 }
 
-; Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
-; O(N log K) without quadratic list copying.
+;; Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
+;; O(N log K) without quadratic list copying.
 __grammar-group-made = children-made -> do
     go = (acc, remaining) -> match remaining do
         | [] -> acc
@@ -104,8 +104,8 @@ __grammar-group-made = children-made -> do
     go ({}, children-made)
 end
 
-; Internal FBIP helper grouping ordered `(rule, alias, val)` entries into a
-; `Map[String, List[a]]` keyed by both `rule` and optional `$<alias>=<rule>` name.
+;; Internal FBIP helper grouping ordered `(rule, alias, val)` entries into a
+;; `Map[String, List[a]]` keyed by both `rule` and optional `$<alias>=<rule>` name.
 __grammar-group-made-aliased = entries -> do
     push-key = (acc, key, val) -> do
         prev = match map-get key acc do

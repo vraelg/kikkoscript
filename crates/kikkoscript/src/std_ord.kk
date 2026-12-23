@@ -58,7 +58,7 @@ std = mod do
         compare-keyword :: Keyword -> Keyword -> Int
         compare-keyword = a b -> str-compare (to-string a) (to-string b)
 
-        ; --- Comparator Combinators ------------------------------------------
+        ;; --- Comparator Combinators ------------------------------------------
 
         ;;; Derives a comparator by projecting a key (works directly with `.field`
         ;;; sections, e.g. `compare-by .port compare-int`).
@@ -80,7 +80,7 @@ std = mod do
         ;;; Stable O(N log N) sort by projected key and comparator.
         sort-by = key-fn cmp coll -> sort-with (compare-by key-fn cmp) coll
 
-        ; --- Value-Level Functor (`make-ops`) --------------------------------
+        ;; --- Value-Level Functor (`make-ops`) --------------------------------
 
         ;;; Accepts any `{ compare :: a -> a -> Int can e, .. }` (an `Ord-Spec` record
         ;;; or a user `mod do @pub { compare }; compare = ... end`) and returns a first-class `mod` of

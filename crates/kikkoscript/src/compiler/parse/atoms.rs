@@ -96,8 +96,7 @@ impl Parser {
                 ));
             }
             if let Some(keyword) = ResIden::try_new(iden) {
-                // TODO: if there is a keyword left in the tree
-                // during desugaring, that is an error
+                // Any bare keyword that survives to desugaring is rejected there.
                 return Ok(Spanned::new(
                     AST::Sugar(Sugar::Keyword(keyword)),
                     tree.span.clone(),
@@ -154,7 +153,6 @@ impl Parser {
         Ok(Spanned::new(AST::Sugar(Sugar::Form(form)), combined))
     }
 
-    /// TODO: just specify precedence directly?
     /// Parses a binary operation.
     /// Takes the left side of the operation,
     /// whether or not the operation is left-associative,
@@ -302,7 +300,7 @@ impl Parser {
 
     /// Iteratively collects right-associative value lambdas (`x -> y -> ... -> body`,
     /// curried `a b -> c -> body`, and prefix thunks `-> -> ... -> body`) in O(1)
-    /// native stack frames while enforcing `MAX_PARSE_DEPTH` (`R19-A-C1`, `R19-A-H1`).
+    /// native stack frames while enforcing `MAX_PARSE_DEPTH`.
     #[inline(never)]
     pub(super) fn parse_value_lambda_chain(
         &mut self,

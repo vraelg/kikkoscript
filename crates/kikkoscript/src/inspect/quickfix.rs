@@ -422,28 +422,14 @@ fn collect_diag_quick_fixes(
     }
 }
 
-fn is_do_or_end_keyword(toks: &[crate::common::Spanned<Token>], idx: usize, kw: &str) -> bool {
-    if !matches!(&toks[idx].item, Token::Iden(s) if s == kw) {
-        return false;
-    }
-    let prev_is_dot = idx > 0 && matches!(&toks[idx - 1].item, Token::Op(op, _) if op == ".");
-    if prev_is_dot {
-        return false;
-    }
-    let next_is_field_op = toks
-        .get(idx + 1)
-        .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "=" || op == "::"));
-    !next_is_field_op
-}
-
 fn is_do_opener(toks: &[crate::common::Spanned<Token>], idx: usize) -> bool {
     matches!(toks.get(idx).map(|t| &t.item), Some(Token::Open(Delim::DoEnd)))
-        || (idx < toks.len() && is_do_or_end_keyword(toks, idx, "do"))
+        || (idx < toks.len() && super::symbols::is_do_or_end_keyword(toks, idx, "do"))
 }
 
 fn is_end_closer(toks: &[crate::common::Spanned<Token>], idx: usize) -> bool {
     matches!(toks.get(idx).map(|t| &t.item), Some(Token::Close(Delim::DoEnd)))
-        || (idx < toks.len() && is_do_or_end_keyword(toks, idx, "end"))
+        || (idx < toks.len() && super::symbols::is_do_or_end_keyword(toks, idx, "end"))
 }
 
 /// Token-aware lookup for the nearest enclosing immutable binding

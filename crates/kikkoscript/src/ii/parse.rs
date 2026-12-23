@@ -5,9 +5,13 @@ use core::str::FromStr;
 use crate::{
     common::{Data, Rat},
     compat::*,
+    compiler::lex::{
+        compute_multiquote_dedent, decode_escape_at, find_multi_quote_close, matched_indent_len,
+        EscapeError,
+    },
 };
 
-use super::{ii_value_to_data, measure_ii_value, IIError, IIValue, TagRegistry};
+use super::{ii_value_to_data, measure_ii_value, scan_ident_tail, IIBudget, IIError, IIValue, TagRegistry};
 
 /// Validates a canonical `.ii` tag name (without leading `#`), such as
 /// `"inst"`, `"uuid"`, `"db/secret"`, or `"net.tls/cert"`.
@@ -48,28 +52,6 @@ pub fn is_valid_tag_name(name: &str) -> bool {
         }
     }
     pos == bytes.len()
-}
-
-fn scan_ident_tail(s: &str, mut pos: usize) -> usize {
-    let bytes = s.as_bytes();
-    while pos < bytes.len() {
-        let ch = s[pos..].chars().next().unwrap();
-        if ch.is_alphanumeric() || ch == '_' {
-            pos += ch.len_utf8();
-        } else if ch == '-' {
-            let next_pos = pos + 1;
-            if let Some(next_ch) = s[next_pos..].chars().next() {
-                if next_ch.is_alphanumeric() {
-                    pos = next_pos + next_ch.len_utf8();
-                    continue;
-                }
-            }
-            break;
-        } else {
-            break;
-        }
-    }
-    pos
 }
 
 /// Validates a strict RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`),
@@ -241,10 +223,7 @@ struct IIParser<'a> {
     pos: usize,
     tags: Option<&'a TagRegistry>,
     max_depth: usize,
-    max_bytes: usize,
-    max_steps: usize,
-    used_bytes: usize,
-    steps: usize,
+    budget: IIBudget,
 }
 
 impl<'a> IIParser<'a> {
@@ -261,29 +240,18 @@ impl<'a> IIParser<'a> {
             pos: 0,
             tags,
             max_depth,
-            max_bytes,
-            max_steps,
-            used_bytes: 0,
-            steps: 0,
+            budget: IIBudget::new(max_bytes, max_steps, 0),
         }
     }
 
     #[inline]
     fn charge_steps(&mut self, delta: usize) -> Result<(), IIError> {
-        self.steps = self.steps.saturating_add(delta);
-        if self.steps > self.max_steps {
-            return Err(IIError::StepBudget);
-        }
-        Ok(())
+        self.budget.charge_steps(delta)
     }
 
     #[inline]
     fn charge_bytes(&mut self, delta: usize) -> Result<(), IIError> {
-        self.used_bytes = self.used_bytes.saturating_add(delta);
-        if self.used_bytes > self.max_bytes {
-            return Err(IIError::MemoryLimit(self.max_bytes));
-        }
-        Ok(())
+        self.budget.charge_bytes(delta)
     }
 
     fn line_col(&self, offset: usize) -> (usize, usize) {
@@ -846,7 +814,7 @@ impl<'a> IIParser<'a> {
                     self.syntax_at(start, format!("Tag `#{}` rejected value: {}", tag, msg))
                 })?;
                 let rem_depth = self.max_depth.saturating_sub(depth);
-                let rem_bytes = self.max_bytes.saturating_sub(self.used_bytes);
+                let rem_bytes = self.budget.remaining_bytes();
                 let extra_bytes = match measure_ii_value(&res, rem_depth, rem_bytes) {
                     Ok(n) => n,
                     Err(e) => {
@@ -1377,7 +1345,7 @@ impl<'a> IIParser<'a> {
     ) -> Result<String, IIError> {
         let open_end = start + qcount;
         let Some((body_end, close_end)) =
-            find_multi_quote_close(self.src, open_end, b'\'', qcount, false)
+            find_multi_quote_close(self.src, open_end, self.src.len(), b'\'', qcount, false, false)
         else {
             return Err(self.syntax_at(start, "Unterminated multi-quote verbatim string literal"));
         };
@@ -1484,7 +1452,7 @@ impl<'a> IIParser<'a> {
     ) -> Result<String, IIError> {
         let open_end = start + qcount;
         let Some((body_end, close_end)) =
-            find_multi_quote_close(self.src, open_end, b'"', qcount, true)
+            find_multi_quote_close(self.src, open_end, self.src.len(), b'"', qcount, true, false)
         else {
             return Err(self.syntax_at(start, "Unterminated multi-quote string literal"));
         };
@@ -1494,7 +1462,6 @@ impl<'a> IIParser<'a> {
             compute_multiquote_dedent(src, open_end, body_end);
 
         let mut out = String::new();
-        let saved_pos = self.pos;
         self.pos = content_start;
         let mut at_line_start = true;
         while self.pos < content_end {
@@ -1540,7 +1507,6 @@ impl<'a> IIParser<'a> {
             }
             self.pos += clen;
         }
-        let _ = saved_pos;
         self.pos = close_end;
         Ok(out)
     }
@@ -1548,126 +1514,17 @@ impl<'a> IIParser<'a> {
     /// Decodes a backslash escape starting at `self.pos` (`\\`) bounded by `limit`.
     fn decode_escape(&mut self, limit: usize) -> Result<char, IIError> {
         let esc_pos = self.pos;
-        self.pos += 1; // skip '\\'
-        if self.pos >= limit {
-            return Err(self.syntax_at(esc_pos, "Unterminated escape sequence in string literal"));
-        }
-        let esc = self.bytes[self.pos];
-        self.pos += 1;
-        match esc {
-            b'"' => Ok('"'),
-            b'\\' => Ok('\\'),
-            b'/' => Ok('/'),
-            b'$' => Ok('$'),
-            b'n' => Ok('\n'),
-            b'r' => Ok('\r'),
-            b't' => Ok('\t'),
-            b'0' => Ok('\0'),
-            b'b' => Ok('\u{0008}'),
-            b'f' => Ok('\u{000C}'),
-            b'u' => {
-                if self.pos < limit && self.bytes[self.pos] == b'{' {
-                    self.pos += 1;
-                    let hex_start = self.pos;
-                    while self.pos < limit && self.bytes[self.pos] != b'}' {
-                        self.pos += 1;
-                    }
-                    if self.pos >= limit {
-                        return Err(self.syntax_at(esc_pos, "Unterminated `\\u{...}` Unicode escape"));
-                    }
-                    let hex = &self.src[hex_start..self.pos];
-                    self.pos += 1; // '}'
-                    if hex.is_empty()
-                        || hex.len() > 6
-                        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                    {
-                        return Err(self.syntax_at(
-                            esc_pos,
-                            "Unicode escape `\\u{...}` must contain 1 to 6 ASCII hex digits",
-                        ));
-                    }
-                    let cp = u32::from_str_radix(hex, 16).map_err(|_| {
-                        self.syntax_at(esc_pos, format!("Invalid hex in `\\u{{{}}}`", hex))
-                    })?;
-                    char::from_u32(cp).ok_or_else(|| {
-                        self.syntax_at(esc_pos, format!("Invalid Unicode scalar U+{:X}", cp))
-                    })
-                } else {
-                    let first = self.parse_hex4(limit, esc_pos)?;
-                    if (0xD800..=0xDBFF).contains(&first) {
-                        if self.pos + 6 > limit
-                            || self.bytes[self.pos] != b'\\'
-                            || self.bytes[self.pos + 1] != b'u'
-                        {
-                            return Err(self.syntax_at(
-                                esc_pos,
-                                "Unpaired high UTF-16 surrogate in `\\uXXXX` escape",
-                            ));
-                        }
-                        self.pos += 2;
-                        let second = self.parse_hex4(limit, esc_pos)?;
-                        if !(0xDC00..=0xDFFF).contains(&second) {
-                            return Err(self.syntax_at(
-                                esc_pos,
-                                "Invalid low UTF-16 surrogate in `\\uXXXX` escape",
-                            ));
-                        }
-                        let cp = 0x10000
-                            + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00));
-                        char::from_u32(cp).ok_or_else(|| {
-                            self.syntax_at(esc_pos, "Invalid UTF-16 surrogate codepoint")
-                        })
-                    } else if (0xDC00..=0xDFFF).contains(&first) {
-                        Err(self.syntax_at(
-                            esc_pos,
-                            "Unpaired low UTF-16 surrogate in `\\uXXXX` escape",
-                        ))
-                    } else {
-                        char::from_u32(first as u32).ok_or_else(|| {
-                            self.syntax_at(esc_pos, "Invalid Unicode codepoint in `\\uXXXX`")
-                        })
-                    }
-                }
+        match decode_escape_at(self.src, esc_pos, limit, true) {
+            Ok((ch, next_pos)) => {
+                self.pos = next_pos;
+                Ok(ch)
             }
-            _ => {
-                let bad_ch = self.src[esc_pos + 1..limit]
-                    .chars()
-                    .next()
-                    .unwrap_or('\u{FFFD}');
-                Err(self.syntax_at(
-                    esc_pos,
-                    format!("Unknown escape sequence `\\{}` in ii string", bad_ch),
-                ))
-            }
+            Err(EscapeError::Invalid { pos, msg, .. }) => Err(self.syntax_at(pos, msg)),
+            Err(EscapeError::Unknown { ch, .. }) => Err(self.syntax_at(
+                esc_pos,
+                format!("Unknown escape sequence `\\{}` in ii string", ch),
+            )),
         }
-    }
-
-    fn parse_hex4(&mut self, limit: usize, esc_pos: usize) -> Result<u16, IIError> {
-        if self.pos + 4 > limit {
-            return Err(self.syntax_at(esc_pos, "Incomplete `\\uXXXX` Unicode escape"));
-        }
-        let mut val: u16 = 0;
-        for i in 0..4 {
-            let b = self.bytes[self.pos + i];
-            let d = match b {
-                b'0'..=b'9' => (b - b'0') as u16,
-                b'a'..=b'f' => (b - b'a' + 10) as u16,
-                b'A'..=b'F' => (b - b'A' + 10) as u16,
-                _ => {
-                    let bad_ch = self.src[self.pos + i..limit]
-                        .chars()
-                        .next()
-                        .unwrap_or('\u{FFFD}');
-                    return Err(self.syntax_at(
-                        self.pos + i,
-                        format!("Invalid hex digit `{}` in `\\uXXXX` escape", bad_ch),
-                    ));
-                }
-            };
-            val = (val << 4) | d;
-        }
-        self.pos += 4;
-        Ok(val)
     }
 }
 
@@ -1685,88 +1542,6 @@ fn parse_signed_radix_i64(digits: &str, radix: u32, negative: bool) -> Option<i6
     }
 }
 
-pub(super) fn find_multi_quote_close(
-    contents: &str,
-    body_start: usize,
-    quote: u8,
-    qcount: usize,
-    escaped: bool,
-) -> Option<(usize, usize)> {
-    let bytes = contents.as_bytes();
-    let limit = bytes.len();
-    let mut pos = body_start;
-    while pos < limit {
-        if escaped && bytes[pos] == b'\\' {
-            pos = (pos + 1).min(limit);
-            if pos < limit {
-                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
-            }
-            continue;
-        }
-        if bytes[pos] == quote {
-            let run_start = pos;
-            while pos < limit && bytes[pos] == quote {
-                pos += 1;
-            }
-            let run_len = pos - run_start;
-            if run_len >= qcount {
-                let extra = run_len - qcount;
-                return Some((run_start + extra, pos));
-            }
-            continue;
-        }
-        pos += contents[pos..limit].chars().next().unwrap().len_utf8();
-    }
-    None
-}
-
-pub(super) fn compute_multiquote_dedent(
-    contents: &str,
-    open_end: usize,
-    body_end: usize,
-) -> (usize, usize, &str) {
-    let mut content_start = open_end;
-    if content_start < body_end {
-        if contents[content_start..body_end].starts_with("\r\n") {
-            content_start += 2;
-        } else if contents.as_bytes()[content_start] == b'\n' {
-            content_start += 1;
-        }
-    }
-    let mut content_end = body_end;
-    let mut indent = "";
-    if let Some(last_nl_rel) = contents[content_start..body_end].rfind('\n') {
-        let last_line_start = content_start + last_nl_rel + 1;
-        let trailing = &contents[last_line_start..body_end];
-        if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
-            indent = trailing;
-            content_end = content_start + last_nl_rel;
-            if content_end > content_start && contents.as_bytes()[content_end - 1] == b'\r' {
-                content_end -= 1;
-            }
-        }
-    } else if content_start > open_end {
-        let trailing = &contents[content_start..body_end];
-        if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
-            indent = trailing;
-            content_end = content_start;
-        }
-    }
-    (content_start, content_end, indent)
-}
-
-fn matched_indent_len(line: &str, indent: &str) -> usize {
-    let mut matched = 0;
-    for (a, b) in line.bytes().zip(indent.bytes()) {
-        if a == b {
-            matched += 1;
-        } else {
-            break;
-        }
-    }
-    matched
-}
-
 pub(super) fn parse_ii_value(
     input: &str,
     tags: Option<&TagRegistry>,
@@ -1776,7 +1551,7 @@ pub(super) fn parse_ii_value(
 ) -> Result<(IIValue, usize, usize), IIError> {
     let mut parser = IIParser::new(input, tags, max_depth, max_bytes, max_steps);
     let val = parser.parse_document()?;
-    Ok((val, parser.steps, parser.used_bytes))
+    Ok((val, parser.budget.steps, parser.budget.used_bytes))
 }
 
 /// Parses an inert `.ii` document directly into a KikkoScript `II` ADT [`Data`]

@@ -179,7 +179,7 @@ enum Frame {
 impl Desugarer {
     /// Iteratively desugars surface `AST` into core `CST` using an explicit
     /// heap worklist so deeply nested expressions use O(1) native stack frames
-    /// even on 2 MiB debug stacks (`R19-A-C1`, `R19-A-H1`).
+    /// even on 2 MiB debug stacks.
     pub fn desugar(ast: Spanned<AST>) -> Result<Spanned<CST>, Syntax> {
         let mut stack: Vec<Frame> = Vec::new();
         let mut cur: Option<Spanned<AST>> = Some(ast);
@@ -637,7 +637,7 @@ impl Desugarer {
                             assert!(f.len() >= 2);
                             // Enforce call-spine depth BEFORE folding `f` into left-nested
                             // `Base::Call` nodes so huge argument lists cannot blow
-                            // downstream recursion budgets (`R19-A-C1`).
+                            // downstream recursion budgets.
                             if stack.len() + f.len() > MAX_DESUGAR_DEPTH {
                                 return Err(Syntax::error(
                                     &format!(
@@ -1097,31 +1097,25 @@ impl Desugarer {
                         }
                     };
                     if next_arm_idx < arms.len() {
-                        if let Some(g) = arms[next_arm_idx].guard.take() {
-                            stack.push(Frame::Match {
-                                span,
-                                stage: MatchStage::Guard(next_arm_idx),
-                                scrutinee,
-                                arms,
-                                cur_guard,
-                                done_arms,
-                            });
-                            cur = Some(g);
-                        } else {
-                            let body = core::mem::replace(
-                                &mut arms[next_arm_idx].body,
-                                Spanned::new(AST::Base(Base::Wildcard), span.clone()),
-                            );
-                            stack.push(Frame::Match {
-                                span,
-                                stage: MatchStage::Body(next_arm_idx),
-                                scrutinee,
-                                arms,
-                                cur_guard,
-                                done_arms,
-                            });
-                            cur = Some(body);
-                        }
+                        let (next_stage, next_expr) =
+                            if let Some(g) = arms[next_arm_idx].guard.take() {
+                                (MatchStage::Guard(next_arm_idx), g)
+                            } else {
+                                let body = core::mem::replace(
+                                    &mut arms[next_arm_idx].body,
+                                    Spanned::new(AST::Base(Base::Wildcard), span.clone()),
+                                );
+                                (MatchStage::Body(next_arm_idx), body)
+                            };
+                        stack.push(Frame::Match {
+                            span,
+                            stage: next_stage,
+                            scrutinee,
+                            arms,
+                            cur_guard,
+                            done_arms,
+                        });
+                        cur = Some(next_expr);
                     } else {
                         ready = Some(Spanned::new(
                             CST::Base(Base::match_expr(scrutinee.unwrap(), done_arms)),
@@ -1219,43 +1213,16 @@ impl Desugarer {
                     mut cur_guard,
                     mut done_arms,
                 } => {
-                    let next_arm_idx = match stage {
+                    let mut enter_guard_or_body: Option<usize> = None;
+                    let mut next_arm_idx: Option<usize> = None;
+                    match stage {
                         HandleStage::Body => {
                             body = Some(val);
-                            0
+                            next_arm_idx = Some(0);
                         }
                         HandleStage::Effect(idx) => {
                             cur_kind = Some(HandleArmKind::Effect(val));
-                            if let Some(g) = arms[idx].guard.take() {
-                                stack.push(Frame::Handle {
-                                    span,
-                                    stage: HandleStage::Guard(idx),
-                                    body,
-                                    arms,
-                                    cap_binding,
-                                    cur_kind,
-                                    cur_guard,
-                                    done_arms,
-                                });
-                                cur = Some(g);
-                            } else {
-                                let ab = core::mem::replace(
-                                    &mut arms[idx].body,
-                                    Spanned::new(AST::Base(Base::Wildcard), span.clone()),
-                                );
-                                stack.push(Frame::Handle {
-                                    span,
-                                    stage: HandleStage::ArmBody(idx),
-                                    body,
-                                    arms,
-                                    cap_binding,
-                                    cur_kind,
-                                    cur_guard,
-                                    done_arms,
-                                });
-                                cur = Some(ab);
-                            }
-                            continue;
+                            enter_guard_or_body = Some(idx);
                         }
                         HandleStage::Guard(idx) => {
                             cur_guard = Some(val);
@@ -1287,102 +1254,72 @@ impl Desugarer {
                                 guard: cur_guard.take(),
                                 body: val,
                             });
-                            idx + 1
+                            next_arm_idx = Some(idx + 1);
                         }
-                    };
-                    if next_arm_idx < arms.len() {
-                        let arm_kind = core::mem::replace(
-                            &mut arms[next_arm_idx].kind,
-                            HandleArmKind::Raise,
-                        );
-                        match arm_kind {
-                            HandleArmKind::Effect(eff_ast) => {
-                                stack.push(Frame::Handle {
-                                    span,
-                                    stage: HandleStage::Effect(next_arm_idx),
-                                    body,
-                                    arms,
+                    }
+                    if let Some(idx) = next_arm_idx {
+                        if idx < arms.len() {
+                            let arm_kind = core::mem::replace(
+                                &mut arms[idx].kind,
+                                HandleArmKind::Raise,
+                            );
+                            match arm_kind {
+                                HandleArmKind::Effect(eff_ast) => {
+                                    stack.push(Frame::Handle {
+                                        span,
+                                        stage: HandleStage::Effect(idx),
+                                        body,
+                                        arms,
+                                        cap_binding,
+                                        cur_kind,
+                                        cur_guard,
+                                        done_arms,
+                                    });
+                                    cur = Some(eff_ast);
+                                    continue;
+                                }
+                                HandleArmKind::Raise => {
+                                    cur_kind = Some(HandleArmKind::Raise);
+                                    enter_guard_or_body = Some(idx);
+                                }
+                                HandleArmKind::Warn => {
+                                    cur_kind = Some(HandleArmKind::Warn);
+                                    enter_guard_or_body = Some(idx);
+                                }
+                            }
+                        } else {
+                            ready = Some(Spanned::new(
+                                CST::Base(Base::Handle {
+                                    body: Box::new(body.unwrap()),
+                                    arms: done_arms,
                                     cap_binding,
-                                    cur_kind,
-                                    cur_guard,
-                                    done_arms,
-                                });
-                                cur = Some(eff_ast);
-                            }
-                            HandleArmKind::Raise => {
-                                cur_kind = Some(HandleArmKind::Raise);
-                                if let Some(g) = arms[next_arm_idx].guard.take() {
-                                    stack.push(Frame::Handle {
-                                        span,
-                                        stage: HandleStage::Guard(next_arm_idx),
-                                        body,
-                                        arms,
-                                        cap_binding,
-                                        cur_kind,
-                                        cur_guard,
-                                        done_arms,
-                                    });
-                                    cur = Some(g);
-                                } else {
-                                    let ab = core::mem::replace(
-                                        &mut arms[next_arm_idx].body,
-                                        Spanned::new(AST::Base(Base::Wildcard), span.clone()),
-                                    );
-                                    stack.push(Frame::Handle {
-                                        span,
-                                        stage: HandleStage::ArmBody(next_arm_idx),
-                                        body,
-                                        arms,
-                                        cap_binding,
-                                        cur_kind,
-                                        cur_guard,
-                                        done_arms,
-                                    });
-                                    cur = Some(ab);
-                                }
-                            }
-                            HandleArmKind::Warn => {
-                                cur_kind = Some(HandleArmKind::Warn);
-                                if let Some(g) = arms[next_arm_idx].guard.take() {
-                                    stack.push(Frame::Handle {
-                                        span,
-                                        stage: HandleStage::Guard(next_arm_idx),
-                                        body,
-                                        arms,
-                                        cap_binding,
-                                        cur_kind,
-                                        cur_guard,
-                                        done_arms,
-                                    });
-                                    cur = Some(g);
-                                } else {
-                                    let ab = core::mem::replace(
-                                        &mut arms[next_arm_idx].body,
-                                        Spanned::new(AST::Base(Base::Wildcard), span.clone()),
-                                    );
-                                    stack.push(Frame::Handle {
-                                        span,
-                                        stage: HandleStage::ArmBody(next_arm_idx),
-                                        body,
-                                        arms,
-                                        cap_binding,
-                                        cur_kind,
-                                        cur_guard,
-                                        done_arms,
-                                    });
-                                    cur = Some(ab);
-                                }
-                            }
+                                }),
+                                span,
+                            ));
+                            continue;
                         }
-                    } else {
-                        ready = Some(Spanned::new(
-                            CST::Base(Base::Handle {
-                                body: Box::new(body.unwrap()),
-                                arms: done_arms,
-                                cap_binding,
-                            }),
+                    }
+                    if let Some(idx) = enter_guard_or_body {
+                        let (next_stage, next_expr) = if let Some(g) = arms[idx].guard.take() {
+                            (HandleStage::Guard(idx), g)
+                        } else {
+                            let ab = core::mem::replace(
+                                &mut arms[idx].body,
+                                Spanned::new(AST::Base(Base::Wildcard), span.clone()),
+                            );
+                            (HandleStage::ArmBody(idx), ab)
+                        };
+                        stack.push(Frame::Handle {
                             span,
-                        ));
+                            stage: next_stage,
+                            body,
+                            arms,
+                            cap_binding,
+                            cur_kind,
+                            cur_guard,
+                            done_arms,
+                        });
+                        cur = Some(next_expr);
                     }
                 }
             }

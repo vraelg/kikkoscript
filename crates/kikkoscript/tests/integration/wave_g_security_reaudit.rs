@@ -1,13 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
 
 use kikkoscript::{
     common::{
@@ -23,40 +14,9 @@ use kikkoscript::{
     typecheck_with_prelude, Host, HostBytecode, HostError, Source,
 };
 
-static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "kk_wave_g_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[cfg(unix)]
-fn find_program(names: &[&str]) -> Option<String> {
-    for candidate in names {
-        if Path::new(candidate).exists() {
-            return Some((*candidate).to_string());
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for candidate in names {
-                let p = dir.join(candidate);
-                if p.is_file() {
-                    return Some(p.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    None
-}
+use crate::test_helpers::find_program;
+use crate::test_helpers::unique_temp_dir;
 
 fn emit_con(lam: &mut Lambda, data: Data) {
     let idx = lam.index_data(data) as u16;

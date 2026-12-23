@@ -840,22 +840,23 @@ fn emit_arg_from_locals(
 
 fn collect_iface_elab_names(
     iface: &ModuleInterface,
-    target_names: &mut HashSet<String>,
+    top_names: Option<&mut HashSet<String>>,
     module_field_names: &mut HashSet<String>,
     contract_names: &mut HashSet<String>,
     has_contracts: &mut bool,
 ) {
+    let dst = top_names.unwrap_or(module_field_names);
     for method in iface.trait_exports.method_to_trait.keys() {
-        target_names.insert(method.clone());
+        dst.insert(method.clone());
     }
     for def in iface.trait_exports.traits.values() {
         for (method, _) in &def.methods {
-            target_names.insert(method.clone());
+            dst.insert(method.clone());
         }
     }
     for (name, sch) in &iface.value_schemes {
         if !sch.trait_bounds.is_empty() {
-            target_names.insert(name.clone());
+            dst.insert(name.clone());
         }
     }
     for name in iface.trait_exports.contracts.keys() {
@@ -881,53 +882,7 @@ fn collect_iface_elab_names(
         }
     }
     for sub in iface.nested.values() {
-        collect_nested_elab_names(sub, module_field_names, contract_names, has_contracts);
-    }
-}
-
-fn collect_nested_elab_names(
-    iface: &ModuleInterface,
-    module_field_names: &mut HashSet<String>,
-    contract_names: &mut HashSet<String>,
-    has_contracts: &mut bool,
-) {
-    for method in iface.trait_exports.method_to_trait.keys() {
-        module_field_names.insert(method.clone());
-    }
-    for def in iface.trait_exports.traits.values() {
-        for (method, _) in &def.methods {
-            module_field_names.insert(method.clone());
-        }
-    }
-    for (name, sch) in &iface.value_schemes {
-        if !sch.trait_bounds.is_empty() {
-            module_field_names.insert(name.clone());
-        }
-    }
-    for name in iface.trait_exports.contracts.keys() {
-        contract_names.insert(name.clone());
-        *has_contracts = true;
-    }
-    if !iface.internal_contract_defs.is_empty() {
-        *has_contracts = true;
-    }
-    for (name, (td, _)) in &iface.type_exports {
-        match td {
-            crate::compiler::interface::PortableTypeDef::Contract { .. } => {
-                contract_names.insert(name.clone());
-                *has_contracts = true;
-            }
-            crate::compiler::interface::PortableTypeDef::Record(r)
-                if r.contract_field_name.is_some() =>
-            {
-                contract_names.insert(name.clone());
-                *has_contracts = true;
-            }
-            _ => {}
-        }
-    }
-    for sub in iface.nested.values() {
-        collect_nested_elab_names(sub, module_field_names, contract_names, has_contracts);
+        collect_iface_elab_names(sub, None, module_field_names, contract_names, has_contracts);
     }
 }
 
@@ -1368,34 +1323,21 @@ fn sst_references_external_trait_or_contract(
     let mut contract_names = HashSet::new();
     let mut has_contracts = false;
     for dep in deps {
-        match &dep.kind {
-            DepBindingKind::OpenTopLevel { .. } => {
-                collect_iface_elab_names(
-                    dep.interface,
-                    &mut open_names,
-                    &mut module_field_names,
-                    &mut contract_names,
-                    &mut has_contracts,
-                );
-            }
+        let top_names = match &dep.kind {
+            DepBindingKind::OpenTopLevel { .. } => Some(&mut open_names),
             DepBindingKind::BindNestedAs { local_name, .. } => {
                 open_names.insert(local_name.clone());
-                collect_nested_elab_names(
-                    dep.interface,
-                    &mut module_field_names,
-                    &mut contract_names,
-                    &mut has_contracts,
-                );
+                None
             }
-            DepBindingKind::StdRoot { .. } | DepBindingKind::SiblingMod { .. } => {
-                collect_nested_elab_names(
-                    dep.interface,
-                    &mut module_field_names,
-                    &mut contract_names,
-                    &mut has_contracts,
-                );
-            }
-        }
+            DepBindingKind::StdRoot { .. } | DepBindingKind::SiblingMod { .. } => None,
+        };
+        collect_iface_elab_names(
+            dep.interface,
+            top_names,
+            &mut module_field_names,
+            &mut contract_names,
+            &mut has_contracts,
+        );
     }
     if open_names.is_empty()
         && module_field_names.is_empty()
@@ -1717,107 +1659,44 @@ pub(crate) fn compile_unit_with_deps<'a>(
     let ext_needs_traits = !run_typecheck
         && sst_references_external_trait_or_contract(&sst.item, &meta, deps, has_outer, rebind_count);
 
-    let (entry_lambda, inferred) = if run_typecheck {
-        let mut out = Unifier::check_with_external_deps(
-            &sst,
-            &meta,
-            ExternalCheckOptions {
-                module_id: None,
-                global_tys,
-                host_effect_sigs,
-                external_deps: &external_deps,
-                has_synthetic_outer_lambda: has_outer,
-                enable_side_table: false,
-                extract_module: None,
-            },
-        )?;
-        let mut next_sym = out.next_synthetic_sym;
-        let (sst, scope) = if !out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
-            elaborate::elaborate_traits(sst, scope, &mut out.trait_plan, &mut next_sym)
-        } else {
-            (sst, scope)
-        };
-        let field_slots = Arc::new(out.trait_plan.field_slots);
-        let (sst, scope) = prune_unused_pure_deps(
-            sst,
-            scope,
-            &mut active_dep_indices,
-            deps,
-            has_outer,
-            has_globals,
-        );
-        let lam =
-            Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
-        (lam, Some(out.inferred))
-    } else if sst_contains_trait_or_impl(&sst.item) || ext_needs_traits {
-        let mut out = Unifier::check_with_external_deps(
-            &sst,
-            &meta,
-            ExternalCheckOptions {
-                module_id: None,
-                global_tys,
-                host_effect_sigs,
-                external_deps: &external_deps,
-                has_synthetic_outer_lambda: has_outer,
-                enable_side_table: false,
-                extract_module: None,
-            },
-        )?;
-        let mut next_sym = out.next_synthetic_sym;
-        let (sst, scope) = if !out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
-            elaborate::elaborate_traits(sst, scope, &mut out.trait_plan, &mut next_sym)
-        } else {
-            (sst, scope)
-        };
-        let field_slots = Arc::new(out.trait_plan.field_slots);
-        let (sst, scope) = prune_unused_pure_deps(
-            sst,
-            scope,
-            &mut active_dep_indices,
-            deps,
-            has_outer,
-            has_globals,
-        );
-        let lam =
-            Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
-        (lam, None)
-    } else if sst_contains_decimal(&sst.item) {
-        let float_spans = Unifier::check_with_external_deps(
-            &sst,
-            &meta,
-            ExternalCheckOptions {
-                module_id: None,
-                global_tys,
-                host_effect_sigs,
-                external_deps: &external_deps,
-                has_synthetic_outer_lambda: has_outer,
-                enable_side_table: false,
-                extract_module: None,
-            },
-        )
-        .map(|o| o.float_spans)
-        .unwrap_or_default();
-        let (sst, scope) = prune_unused_pure_deps(
-            sst,
-            scope,
-            &mut active_dep_indices,
-            deps,
-            has_outer,
-            has_globals,
-        );
-        let lam = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
-        (lam, None)
-    } else {
-        let (sst, scope) = prune_unused_pure_deps(
-            sst,
-            scope,
-            &mut active_dep_indices,
-            deps,
-            has_outer,
-            has_globals,
-        );
-        (compile_sst(sst, scope)?, None)
+    let check_opts = || ExternalCheckOptions {
+        module_id: None,
+        global_tys,
+        host_effect_sigs,
+        external_deps: &external_deps,
+        has_synthetic_outer_lambda: has_outer,
+        enable_side_table: false,
+        extract_module: None,
     };
+    let prune = |sst, scope, active: &mut Vec<usize>| {
+        prune_unused_pure_deps(sst, scope, active, deps, has_outer, has_globals)
+    };
+
+    let (entry_lambda, inferred) =
+        if run_typecheck || sst_contains_trait_or_impl(&sst.item) || ext_needs_traits {
+            let mut out = Unifier::check_with_external_deps(&sst, &meta, check_opts())?;
+            let mut next_sym = out.next_synthetic_sym;
+            let (sst, scope) = if !out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
+                elaborate::elaborate_traits(sst, scope, &mut out.trait_plan, &mut next_sym)
+            } else {
+                (sst, scope)
+            };
+            let field_slots = Arc::new(out.trait_plan.field_slots);
+            let (sst, scope) = prune(sst, scope, &mut active_dep_indices);
+            let lam =
+                Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
+            (lam, run_typecheck.then_some(out.inferred))
+        } else if sst_contains_decimal(&sst.item) {
+            let float_spans = Unifier::check_with_external_deps(&sst, &meta, check_opts())
+                .map(|o| o.float_spans)
+                .unwrap_or_default();
+            let (sst, scope) = prune(sst, scope, &mut active_dep_indices);
+            let lam = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
+            (lam, None)
+        } else {
+            let (sst, scope) = prune(sst, scope, &mut active_dep_indices);
+            (compile_sst(sst, scope)?, None)
+        };
 
     let (nodes, entry_dep_locals) = dep_link_builder(&active_dep_indices)?;
     let linked = link_module_graph(

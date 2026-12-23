@@ -42,25 +42,29 @@ fn regex_match_to_data(m: RegexMatch) -> Data {
     Data::record(fields)
 }
 
+fn resource_limit_err(op: &str, max_bytes: usize, span: &Span) -> Trace {
+    Trace::error(
+        "Resource",
+        &format!(
+            "`{}` output exceeded memory budget limit ({} bytes)",
+            op, max_bytes
+        ),
+        vec![span.clone()],
+    )
+}
+
 fn span_node_to_summary_data(
     node: &SpanNode,
     input: &str,
     max_bytes: usize,
     op: &str,
-    span: &crate::common::Span,
+    span: &Span,
 ) -> Result<Data, Trace> {
     let mut used = 0usize;
     let mut charge = |n: usize| -> Result<(), Trace> {
         used = used.saturating_add(n);
         if used > max_bytes {
-            Err(Trace::error(
-                "Resource",
-                &format!(
-                    "`{}` output exceeded memory budget limit ({} bytes)",
-                    op, max_bytes
-                ),
-                vec![span.clone()],
-            ))
+            Err(resource_limit_err(op, max_bytes, span))
         } else {
             Ok(())
         }
@@ -96,14 +100,16 @@ fn span_node_to_summary_data(
     Ok(Data::record(fields))
 }
 
-/// Iterative post-order lowering of a zero-copy [`SpanNode`] tree directly into
-/// nested `Span-Node` ADT values (zero substring allocations, zero Rust recursion,
-/// bounded before allocating past `max_bytes`).
-fn span_node_to_adt_data(
+/// Iterative post-order lowering of a [`SpanNode`] tree directly into nested
+/// `Span-Node` (`input == None`, zero substring allocations) or materialized
+/// `Parse-Node` (`input == Some(src)`) ADT values with zero Rust recursion,
+/// enforcing `max_bytes` before allocating.
+fn span_node_to_adt(
     root: SpanNode,
+    input: Option<&str>,
     max_bytes: usize,
     op: &str,
-    span: &crate::common::Span,
+    span: &Span,
 ) -> Result<Data, Trace> {
     struct Frame {
         rule: String,
@@ -139,148 +145,54 @@ fn span_node_to_adt_data(
             continue;
         }
         let frame = stack.pop().unwrap();
-        let all_cap_entries: usize = frame.captures_all.values().map(Vec::len).sum();
-        let node_est = frame
-            .rule
-            .len()
-            .saturating_add(frame.alias.as_ref().map_or(0, String::len))
-            .saturating_add(frame.captures.len().saturating_mul(96))
-            .saturating_add(all_cap_entries.saturating_mul(48))
-            .saturating_add(frame.built_children.len().saturating_mul(24))
-            .saturating_add(256);
-        used = used.saturating_add(node_est);
-        if used > max_bytes {
-            return Err(Trace::error(
-                "Resource",
-                &format!(
-                    "`{}` output exceeded memory budget limit ({} bytes)",
-                    op, max_bytes
-                ),
-                vec![span.clone()],
-            ));
-        }
-        let mut caps = BTreeMap::new();
-        for (k, (s, e)) in frame.captures {
-            caps.insert(
-                Data::string(k),
-                Data::tuple(vec![Data::Integer(s as i64), Data::Integer(e as i64)]),
-            );
-        }
-        let mut caps_all = BTreeMap::new();
-        for (k, spans) in frame.captures_all {
-            let items: Vec<Data> = spans
-                .into_iter()
-                .map(|(s, e)| Data::tuple(vec![Data::Integer(s as i64), Data::Integer(e as i64)]))
-                .collect();
-            caps_all.insert(Data::string(k), Data::list(items));
-        }
-        let alias_val = match frame.alias {
-            Some(a) => Data::label("Some", Data::string(a)),
-            None => Data::label("None", Data::Unit),
-        };
-        let mut fields = BTreeMap::new();
-        fields.insert("rule".into(), Data::string(frame.rule));
-        fields.insert("alias".into(), alias_val);
-        fields.insert("start".into(), Data::Integer(frame.start as i64));
-        fields.insert("end".into(), Data::Integer(frame.end as i64));
-        fields.insert("captures".into(), Data::map(caps));
-        fields.insert("captures-all".into(), Data::map(caps_all));
-        fields.insert("children".into(), Data::list(frame.built_children));
-        let built = Data::label("Span-Node", Data::record(fields));
-        if let Some(parent) = stack.last_mut() {
-            parent.built_children.push(built);
-        } else {
-            return Ok(built);
-        }
-    }
-    unreachable!("span_node_to_adt_data stack always starts with root")
-}
-
-/// Iterative post-order lowering of a [`SpanNode`] tree directly into
-/// materialized `Parse-Node` ADT values without intermediate `ParseNode` trees,
-/// enforcing `max_bytes` before allocating substrings.
-fn span_node_to_parse_adt_data(
-    root: SpanNode,
-    input: &str,
-    max_bytes: usize,
-    op: &str,
-    span: &crate::common::Span,
-) -> Result<Data, Trace> {
-    struct Frame {
-        rule: String,
-        alias: Option<String>,
-        start: usize,
-        end: usize,
-        captures: BTreeMap<String, (usize, usize)>,
-        captures_all: BTreeMap<String, Vec<(usize, usize)>>,
-        pending_children: Vec<SpanNode>,
-        built_children: Vec<Data>,
-    }
-
-    let make_frame = |mut node: SpanNode| {
-        let mut kids = core::mem::take(&mut node.children);
-        kids.reverse();
-        Frame {
-            rule: core::mem::take(&mut node.rule),
-            alias: node.alias.take(),
-            start: node.start,
-            end: node.end,
-            captures: core::mem::take(&mut node.captures),
-            captures_all: core::mem::take(&mut node.captures_all),
-            pending_children: kids,
-            built_children: Vec::new(),
-        }
-    };
-
-    let mut used = 0usize;
-    let mut stack = vec![make_frame(root)];
-    while let Some(top) = stack.last_mut() {
-        if let Some(child) = top.pending_children.pop() {
-            stack.push(make_frame(child));
-            continue;
-        }
-        let frame = stack.pop().unwrap();
-        let text_slice = input.get(frame.start..frame.end).unwrap_or("");
         let mut node_est = frame
             .rule
             .len()
             .saturating_add(frame.alias.as_ref().map_or(0, String::len))
-            .saturating_add(text_slice.len())
             .saturating_add(frame.built_children.len().saturating_mul(24))
             .saturating_add(256);
-        for (k, &(s, e)) in &frame.captures {
-            node_est = node_est
-                .saturating_add(k.len())
-                .saturating_add(e.saturating_sub(s))
-                .saturating_add(64);
-        }
-        for (k, spans) in &frame.captures_all {
-            node_est = node_est.saturating_add(k.len()).saturating_add(32);
-            for &(s, e) in spans {
-                node_est = node_est.saturating_add(e.saturating_sub(s)).saturating_add(24);
+        let text_slice = match input {
+            Some(src) => {
+                let slice = src.get(frame.start..frame.end).unwrap_or("");
+                node_est = node_est.saturating_add(slice.len());
+                for (k, &(s, e)) in &frame.captures {
+                    node_est = node_est
+                        .saturating_add(k.len())
+                        .saturating_add(e.saturating_sub(s))
+                        .saturating_add(64);
+                }
+                for (k, spans) in &frame.captures_all {
+                    node_est = node_est.saturating_add(k.len()).saturating_add(32);
+                    for &(s, e) in spans {
+                        node_est = node_est.saturating_add(e.saturating_sub(s)).saturating_add(24);
+                    }
+                }
+                Some(slice)
             }
-        }
+            None => {
+                let all_cap_entries: usize = frame.captures_all.values().map(Vec::len).sum();
+                node_est = node_est
+                    .saturating_add(frame.captures.len().saturating_mul(96))
+                    .saturating_add(all_cap_entries.saturating_mul(48));
+                None
+            }
+        };
         used = used.saturating_add(node_est);
         if used > max_bytes {
-            return Err(Trace::error(
-                "Resource",
-                &format!(
-                    "`{}` output exceeded memory budget limit ({} bytes)",
-                    op, max_bytes
-                ),
-                vec![span.clone()],
-            ));
+            return Err(resource_limit_err(op, max_bytes, span));
         }
+
+        let encode_span = |s: usize, e: usize| match input {
+            Some(src) => Data::string(src.get(s..e).unwrap_or("")),
+            None => Data::tuple(vec![Data::Integer(s as i64), Data::Integer(e as i64)]),
+        };
         let mut caps = BTreeMap::new();
         for (k, (s, e)) in frame.captures {
-            caps.insert(Data::string(k), Data::string(input.get(s..e).unwrap_or("")));
+            caps.insert(Data::string(k), encode_span(s, e));
         }
         let mut caps_all = BTreeMap::new();
         for (k, spans) in frame.captures_all {
-            let items: Vec<Data> = spans
-                .into_iter()
-                .map(|(s, e)| Data::string(input.get(s..e).unwrap_or("")))
-                .collect();
+            let items: Vec<Data> = spans.into_iter().map(|(s, e)| encode_span(s, e)).collect();
             caps_all.insert(Data::string(k), Data::list(items));
         }
         let alias_val = match frame.alias {
@@ -290,20 +202,27 @@ fn span_node_to_parse_adt_data(
         let mut fields = BTreeMap::new();
         fields.insert("rule".into(), Data::string(frame.rule));
         fields.insert("alias".into(), alias_val);
-        fields.insert("text".into(), Data::string(text_slice));
+        if let Some(text) = text_slice {
+            fields.insert("text".into(), Data::string(text));
+        }
         fields.insert("start".into(), Data::Integer(frame.start as i64));
         fields.insert("end".into(), Data::Integer(frame.end as i64));
         fields.insert("captures".into(), Data::map(caps));
         fields.insert("captures-all".into(), Data::map(caps_all));
         fields.insert("children".into(), Data::list(frame.built_children));
-        let built = Data::label("Parse-Node", Data::record(fields));
+        let label = if input.is_some() {
+            "Parse-Node"
+        } else {
+            "Span-Node"
+        };
+        let built = Data::label(label, Data::record(fields));
         if let Some(parent) = stack.last_mut() {
             parent.built_children.push(built);
         } else {
             return Ok(built);
         }
     }
-    unreachable!("span_node_to_parse_adt_data stack always starts with root")
+    unreachable!("span_node_to_adt stack always starts with root")
 }
 
 fn parse_error_to_data(err: ParseError) -> Data {
@@ -386,14 +305,7 @@ pub(in super::super) fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, s
             &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
             vec![span.clone()],
         )),
-        RegexRuntimeError::OutputLimitExceeded(limit) => Err(Trace::error(
-            "Resource",
-            &format!(
-                "`{}` output exceeded memory budget limit ({} bytes)",
-                op, limit
-            ),
-            vec![span.clone()],
-        )),
+        RegexRuntimeError::OutputLimitExceeded(limit) => Err(resource_limit_err(op, limit, span)),
         RegexRuntimeError::MaxDepthExceeded => Ok(BuiltinOutcome::Condition(simple_condition(
             "std/grammar-error",
             op,
@@ -494,14 +406,7 @@ fn trace_events_to_data(
             .saturating_add(192);
         used = used.saturating_add(est);
         if used > max_bytes {
-            return Err(Trace::error(
-                "Resource",
-                &format!(
-                    "`{}` output exceeded memory budget limit ({} bytes)",
-                    op, max_bytes
-                ),
-                vec![span.clone()],
-            ));
+            return Err(resource_limit_err(op, max_bytes, span));
         }
         list.push(trace_event_to_data(ev));
     }
@@ -844,108 +749,18 @@ impl Fiber {
                     Err(e) => regex_err_to_outcome(e, "regex-replace", span),
                 }
             }
-            Builtin::GrammarParse => {
-                let (g_data, start_data, txt_data) = expect_tuple3(span, arg, "grammar-parse")?;
-                let start_rule = expect_str_ref(span, &start_data, "grammar-parse")?;
-                let text = expect_str_ref(span, &txt_data, "grammar-parse")?;
-                let (_, init_budget) = self.take_op_step_budget(5_000_000);
-                let mut budget = init_budget;
-                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                let opts = GrammarOptions {
-                    max_depth: DEFAULT_MAX_RULE_DEPTH,
-                    max_steps: budget,
-                    max_bytes: usize::MAX,
-                    max_alloc_bytes: max_out,
-                    ..GrammarOptions::default()
-                };
-                let (res, _) = self.parse_grammar_spans_cached(
-                    g_data,
-                    start_rule,
-                    text,
-                    opts,
-                    &mut budget,
-                    false,
-                    "grammar-parse",
-                    &|msg| type_err(span, msg),
-                )?;
-                self.commit_op_step_budget(init_budget, budget);
-                match res {
-                    Ok(node) => {
-                        let summary =
-                            span_node_to_summary_data(&node, text, max_out, "grammar-parse", span)?;
-                        let out = Data::label("Some", summary);
-                        self.charge_host_value(&out)?;
-                        Ok(BuiltinOutcome::Value(out))
-                    }
-                    Err(err) => {
-                        if let Some(res) =
-                            grammar_fatal_err_to_outcome(err, max_out, "grammar-parse", span)
-                        {
-                            res
-                        } else {
-                            Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
-                        }
-                    }
-                }
-            }
-            Builtin::GrammarParseTree => {
-                let (g_data, start_data, txt_data) = expect_tuple3(span, arg, "grammar-parse-tree")?;
-                let start_rule = expect_str_ref(span, &start_data, "grammar-parse-tree")?;
-                let text = expect_str_ref(span, &txt_data, "grammar-parse-tree")?;
-                let (_, init_budget) = self.take_op_step_budget(5_000_000);
-                let mut budget = init_budget;
-                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                let opts = GrammarOptions {
-                    max_depth: DEFAULT_MAX_RULE_DEPTH,
-                    max_steps: budget,
-                    max_bytes: usize::MAX,
-                    max_alloc_bytes: max_out,
-                    ..GrammarOptions::default()
-                };
-                let (res, _) = self.parse_grammar_spans_cached(
-                    g_data,
-                    start_rule,
-                    text,
-                    opts,
-                    &mut budget,
-                    false,
-                    "grammar-parse-tree",
-                    &|msg| type_err(span, msg),
-                )?;
-                self.commit_op_step_budget(init_budget, budget);
-                match res {
-                    Ok(node) => {
-                        let adt = span_node_to_parse_adt_data(
-                            node,
-                            text,
-                            max_out,
-                            "grammar-parse-tree",
-                            span,
-                        )?;
-                        let out = Data::label("Some", adt);
-                        self.charge_host_value(&out)?;
-                        Ok(BuiltinOutcome::Value(out))
-                    }
-                    Err(err) => {
-                        if let Some(res) =
-                            grammar_fatal_err_to_outcome(err, max_out, "grammar-parse-tree", span)
-                        {
-                            res
-                        } else {
-                            Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
-                        }
-                    }
-                }
-            }
-            Builtin::GrammarParseResult | Builtin::GrammarParseSpans => {
+            Builtin::GrammarParse | Builtin::GrammarParseTree => {
                 let op = builtin.name();
                 let (g_data, start_data, txt_data) = expect_tuple3(span, arg, op)?;
                 let start_rule = expect_str_ref(span, &start_data, op)?;
                 let text = expect_str_ref(span, &txt_data, op)?;
-                let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let opts = GrammarOptions {
+                    max_depth: DEFAULT_MAX_RULE_DEPTH,
+                    max_steps: budget,
+                    max_bytes: usize::MAX,
                     max_alloc_bytes: max_out,
                     ..GrammarOptions::default()
                 };
@@ -962,46 +777,49 @@ impl Fiber {
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
-                        let inner = if builtin == Builtin::GrammarParseSpans {
-                            span_node_to_adt_data(node, max_out, op, span)?
+                        let inner = if builtin == Builtin::GrammarParseTree {
+                            span_node_to_adt(node, Some(text), max_out, op, span)?
                         } else {
-                            span_node_to_parse_adt_data(node, text, max_out, op, span)?
+                            span_node_to_summary_data(&node, text, max_out, op, span)?
                         };
-                        let out = Data::label("Ok", inner);
+                        let out = Data::label("Some", inner);
                         self.charge_host_value(&out)?;
                         Ok(BuiltinOutcome::Value(out))
                     }
                     Err(err) => {
-                        if err.kind == crate::common::regex::ParseErrorKind::StepBudget
-                            && outer_cap
-                            && budget == 0
-                        {
-                            return Err(Trace::error(
-                                "Budget",
-                                &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
-                                vec![span.clone()],
-                            ));
+                        if let Some(res) = grammar_fatal_err_to_outcome(err, max_out, op, span) {
+                            res
+                        } else {
+                            Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
                         }
-                        if err.kind == crate::common::regex::ParseErrorKind::OutputLimit {
-                            return Err(Trace::error(
-                                "Resource",
-                                &format!(
-                                    "`{}` output exceeded memory budget limit ({} bytes)",
-                                    op, max_out
-                                ),
-                                vec![span.clone()],
-                            ));
-                        }
-                        let out = Data::label("Err", parse_error_to_data(err));
-                        self.charge_host_value(&out)?;
-                        Ok(BuiltinOutcome::Value(out))
                     }
                 }
             }
-            Builtin::GrammarParseOpts | Builtin::GrammarParseSpansOpts => {
+            Builtin::GrammarParseResult
+            | Builtin::GrammarParseSpans
+            | Builtin::GrammarParseOpts
+            | Builtin::GrammarParseSpansOpts => {
                 let op = builtin.name();
-                let (opts_data, g_data, start_data, txt_data) = expect_tuple4(span, arg, op)?;
-                let mut opts = extract_grammar_opts(opts_data, op, &|msg| type_err(span, msg))?;
+                let has_opts = matches!(
+                    builtin,
+                    Builtin::GrammarParseOpts | Builtin::GrammarParseSpansOpts
+                );
+                let spans_only = matches!(
+                    builtin,
+                    Builtin::GrammarParseSpans | Builtin::GrammarParseSpansOpts
+                );
+                let (mut opts, g_data, start_data, txt_data) = if has_opts {
+                    let (opts_data, g, s, t) = expect_tuple4(span, arg, op)?;
+                    (
+                        extract_grammar_opts(opts_data, op, &|msg| type_err(span, msg))?,
+                        g,
+                        s,
+                        t,
+                    )
+                } else {
+                    let (g, s, t) = expect_tuple3(span, arg, op)?;
+                    (GrammarOptions::default(), g, s, t)
+                };
                 let start_rule = expect_str_ref(span, &start_data, op)?;
                 let text = expect_str_ref(span, &txt_data, op)?;
                 let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
@@ -1021,11 +839,13 @@ impl Fiber {
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
-                        let inner = if builtin == Builtin::GrammarParseSpansOpts {
-                            span_node_to_adt_data(node, max_out, op, span)?
-                        } else {
-                            span_node_to_parse_adt_data(node, text, max_out, op, span)?
-                        };
+                        let inner = span_node_to_adt(
+                            node,
+                            (!spans_only).then_some(text),
+                            max_out,
+                            op,
+                            span,
+                        )?;
                         let out = Data::label("Ok", inner);
                         self.charge_host_value(&out)?;
                         Ok(BuiltinOutcome::Value(out))
@@ -1037,19 +857,15 @@ impl Fiber {
                         {
                             return Err(Trace::error(
                                 "Budget",
-                                &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
+                                &format!(
+                                    "`{}` exceeded Fiber step budget (possible pathological backtracking)",
+                                    op
+                                ),
                                 vec![span.clone()],
                             ));
                         }
                         if err.kind == crate::common::regex::ParseErrorKind::OutputLimit {
-                            return Err(Trace::error(
-                                "Resource",
-                                &format!(
-                                    "`{}` output exceeded memory budget limit ({} bytes)",
-                                    op, max_out
-                                ),
-                                vec![span.clone()],
-                            ));
+                            return Err(resource_limit_err(op, max_out, span));
                         }
                         let out = Data::label("Err", parse_error_to_data(err));
                         self.charge_host_value(&out)?;

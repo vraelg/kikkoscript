@@ -526,8 +526,9 @@ pub fn is_nfc_quick(s: &str) -> NfcQuickCheck {
 
 /// Budgeted 64-byte-chunked ASCII check charging 1 step per full 64-byte chunk
 /// before scanning the chunk.
-fn is_ascii_budgeted(s: &str, step_budget: &mut usize) -> Result<bool, NormError> {
-    for chunk in s.as_bytes().chunks(64) {
+#[inline]
+pub(crate) fn bytes_is_ascii_budgeted(bytes: &[u8], step_budget: &mut usize) -> Result<bool, NormError> {
+    for chunk in bytes.chunks(64) {
         if chunk.len() == 64 {
             if *step_budget == 0 {
                 return Err(NormError::StepBudgetExceeded);
@@ -543,7 +544,8 @@ fn is_ascii_budgeted(s: &str, step_budget: &mut usize) -> Result<bool, NormError
 
 /// Budgeted 64-byte-chunked byte-slice equality check charging 1 step per full
 /// 64-byte chunk before comparing the chunk.
-fn bytes_eq_budgeted(a: &[u8], b: &[u8], step_budget: &mut usize) -> Result<bool, NormError> {
+#[inline]
+pub(crate) fn bytes_eq_budgeted(a: &[u8], b: &[u8], step_budget: &mut usize) -> Result<bool, NormError> {
     if a.len() != b.len() {
         return Ok(false);
     }
@@ -597,7 +599,7 @@ pub fn is_nfc_quick_budgeted(
     s: &str,
     step_budget: &mut usize,
 ) -> Result<NfcQuickCheck, NormError> {
-    if is_ascii_budgeted(s, step_budget)? {
+    if bytes_is_ascii_budgeted(s.as_bytes(), step_budget)? {
         return Ok(NfcQuickCheck::Yes);
     }
     is_nfc_quick_chars_budgeted(s, step_budget)
@@ -631,7 +633,7 @@ fn normalize_core_budgeted(
     step_budget: &mut usize,
     max_bytes: usize,
 ) -> Result<String, NormError> {
-    if is_ascii_budgeted(s, step_budget)? {
+    if bytes_is_ascii_budgeted(s.as_bytes(), step_budget)? {
         if s.len() > max_bytes {
             return Err(NormError::MemoryBudgetExceeded);
         }
@@ -823,7 +825,7 @@ pub fn canonical_casefold_budgeted(
     step_budget: &mut usize,
     max_bytes: usize,
 ) -> Result<String, NormError> {
-    if is_ascii_budgeted(s, step_budget)? {
+    if bytes_is_ascii_budgeted(s.as_bytes(), step_budget)? {
         if s.len() > max_bytes {
             return Err(NormError::MemoryBudgetExceeded);
         }

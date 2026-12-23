@@ -2,13 +2,7 @@
 //! FFI adapter verification, and regression tests for every ergonomic, typing,
 //! and FFI seam uncovered during Wave 7.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 use kikkoscript::{
     common::{Data, Rat},
@@ -18,19 +12,7 @@ use kikkoscript::{
 use kikkoscript_common::{Bytes, EffectType};
 use kikkoscript_derive::Inject as DeriveInject;
 
-fn unique_temp_dir(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "kikkoscript_wave7_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
+use crate::test_helpers::unique_temp_dir;
 
 // =============================================================================
 // Consumer 1: Realistic Kikko NixOS Fleet Policy & Firewall Evaluator

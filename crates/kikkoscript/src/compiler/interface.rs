@@ -446,7 +446,7 @@ pub struct PortableImplDef {
     pub origin: (ModuleId, String),
     /// `true` when any method body in this `impl` executes a dynamic escape
     /// operation (`raise`, `warn`, `k.restart`, `k.try-restart`, or a sink
-    /// call) so call sites propagate local-effect escape tracking (`R20-B-C1`).
+    /// call) so call sites propagate local-effect escape tracking.
     pub has_escape_sink: bool,
 }
 
@@ -525,9 +525,9 @@ pub struct ModuleInterface {
     pub(crate) free_homogeneous_rows: BTreeMap<RowVarId, Ty>,
     /// Lacks constraints for any unquantified module-shared free field row vars.
     pub(crate) free_lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
-    /// Unquantified module-shared free type variables flowing into escape sinks (`R20-B-C1`).
+    /// Unquantified module-shared free type variables flowing into escape sinks.
     pub(crate) free_escape_sink_ty_vars: BTreeSet<TyVarId>,
-    /// Unquantified module-shared free row variables flowing into escape sinks (`R20-B-C1`).
+    /// Unquantified module-shared free row variables flowing into escape sinks.
     pub(crate) free_escape_sink_row_vars: BTreeSet<RowVarId>,
     /// Exported top-level / `@pub` types (opaque types already `sealed: true`
     /// when compiled as a file/`@pub` module).
