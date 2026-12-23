@@ -1,8 +1,6 @@
-//! Flat arena bytecode IR and non-recursive explicit heap-stack VM for
-//! KikkoScript's Raku S05 regex and composable grammar engine.
-//!
-//! Completely independent of the legacy recursive-CPS `matcher/` module so
-//! `matcher/` can serve as a live differential oracle during cutover.
+//! Flat arena bytecode IR, non-recursive explicit heap-stack LPeg-style VM,
+//! and equivalence-class compressed Hybrid LTM-DFA engine for KikkoScript's
+//! Raku S05 regex and composable grammar subsystem.
 
 pub(super) mod atoms;
 pub(super) mod compile;
@@ -534,6 +532,7 @@ impl BytecodeModule {
                 Ok(MatchSignal::Matched(end)) if end > pos => {
                     let (m_start, m_end) = vm.effective_match_bounds(pos, end);
                     if let Err(err) = vm.push_highlight_span(token_rule, 0, m_start, m_end) {
+                        vm.s.span_trail.truncate(mark_len);
                         truncated_by = Some(err);
                         break;
                     }
@@ -710,8 +709,9 @@ mod tests {
     };
     use crate::regex::{
         ast::{BuiltinClass, CharAtom, CharSet, CompositeCharClass},
-        legacy_oracle, CompiledGrammar, GrammarOptions, HighlightSpan, IncrementalHighlighter,
-        ParseErrorKind, RegexFlags, RegexProgram, RegexRuntimeError, RuleId, SliceContext,
+        parse_grammar_spans, scan_grammar_highlights_prechecked, CompiledGrammar, GrammarOptions,
+        HighlightSpan, IncrementalHighlighter, ParseErrorKind, RegexFlags, RegexProgram,
+        RegexRuntimeError, RuleId, SliceContext,
     };
 
     fn make_grammar(defs: &[(&str, &str, RegexFlags)]) -> BTreeMap<String, Arc<RegexProgram>> {
@@ -888,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_differential_parity_against_legacy_matcher_including_traces_and_helpers() {
+    fn vm_differential_parity_dfa_vs_nodfa_and_uncompiled_including_traces_and_helpers() {
         let tok = RegexFlags { ratchet: true, ..RegexFlags::default() };
         let rule = RegexFlags { ratchet: true, sigspace: true, ..RegexFlags::default() };
         let icase = RegexFlags { ignore_case: true, ..RegexFlags::default() };
@@ -909,55 +909,71 @@ mod tests {
         g.insert("tag_body".into(), Arc::new(RegexProgram::compile_with_params(r#"<?eq($tag, 'div')> [ <!before '</' $tag '>'> . ]* '</' $tag '>'"#, RegexFlags::default(), &["tag"]).unwrap()));
 
         let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
         let mut cb = 500_000usize;
         let map_bc = compile_grammar_map(&g, &mut cb).unwrap();
-        let strip_trace = |ev: &[crate::regex::TraceEvent]| -> Vec<_> {
-            ev.iter().map(|e| (e.kind, e.rule.clone(), e.depth, e.offset, e.end, e.detail.clone())).collect()
-        };
 
-        for input in [
-            "let x = 42", "let foo = fnx ; { abc } ; <div>hello</div>", "let p = [Ab:ab]",
-            "let bad = end", "{ 123", "let = 1", "<div>oops</span >", "let y = # comment\n 99 ; { fn }",
+        for (input, expect_ok) in [
+            ("let x = 42", true),
+            ("let foo = fnx ; { abc } ; <div>hello</div>", false),
+            ("let foo = fnx;{ abc };<div>hello</div>", true),
+            ("let p = [Ab:ab]", true),
+            ("let bad = end", false),
+            ("{ 123", false),
+            ("let = 1", false),
+            ("<div>oops</span >", false),
+            ("let y = # comment\n 99 ; { fn }", false),
+            ("let y = # comment\n 99;{ fn }", true),
         ] {
             let opts = GrammarOptions::default();
-            let (mut bl, mut bc, mut bt) = (500_000usize, 500_000usize, 500_000usize);
-            let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, true);
-            let vm_cg = cg.parse_spans("top", input, opts, &mut bc);
+            let (mut bu, mut bc, mut bnd, mut bct, mut bndt, mut bt) =
+                (500_000usize, 500_000usize, 500_000usize, 500_000usize, 500_000usize, 500_000usize);
+            let (unc_res, unc_tr) = parse_grammar_spans(&g, "top", input, opts, &mut bu, true);
+            let vm_cg = cg.parse_spans("top", input, opts, &mut bc).map_err(|b| *b);
+            let vm_nd = cg_nd.parse_spans("top", input, opts, &mut bnd).map_err(|b| *b);
+            let (vm_cgt, vm_cg_tr) = cg.parse_spans_traced("top", input, opts, &mut bct, true);
+            let (vm_ndt, vm_nd_tr) = cg_nd.parse_spans_traced("top", input, opts, &mut bndt, true);
             let (vm_tr, vm_trace) = map_bc.parse_spans_traced::<true>("top", input, opts, &mut bt);
-            assert_eq!(leg_res, vm_cg.map_err(|b| *b), "CompiledGrammar mismatch on `{input}`");
-            assert_eq!(leg_res, vm_tr.map_err(|b| *b), "Traced VM mismatch on `{input}`");
-            assert_eq!(strip_trace(&leg_tr), strip_trace(&vm_trace), "Trace mismatch on `{input}`");
+            assert_eq!(vm_cg.is_ok(), expect_ok, "unexpected match outcome on `{input}`: {vm_cg:?}");
+            assert_eq!(unc_res, vm_cg, "CompiledGrammar(DFA) vs uncompiled mismatch on `{input}`");
+            assert_eq!(vm_cg, vm_nd, "CompiledGrammar(DFA) vs no-DFA mismatch on `{input}`");
+            assert_eq!(vm_cg, vm_cgt.map_err(|b| *b), "CompiledGrammar traced mismatch on `{input}`");
+            assert_eq!(vm_cg, vm_ndt.map_err(|b| *b), "CompiledGrammar(no-DFA) traced mismatch on `{input}`");
+            assert_eq!(unc_res, vm_tr.map_err(|b| *b), "map_bc traced mismatch on `{input}`");
+            assert_eq!(unc_tr, vm_trace, "uncompiled vs map_bc trace mismatch on `{input}`");
+            assert_eq!(vm_cg_tr, vm_nd_tr, "DFA vs no-DFA trace mismatch on `{input}`");
+            assert_eq!(vm_cg_tr, unc_tr, "compiled vs uncompiled trace mismatch on `{input}`");
 
             let (mut b1, mut b2, mut b3, mut b4) = (200_000usize, 200_000usize, 200_000usize, 200_000usize);
             assert_eq!(
-                legacy_oracle::match_grammar_rule_at(&g, "stmt", input, 0, SliceContext::full_document(), opts, &mut b1, false).unwrap(),
+                crate::regex::match_grammar_rule_at(&g, "stmt", input, 0, SliceContext::full_document(), opts, &mut b1, false).unwrap(),
                 map_bc.match_rule_at("stmt", input, 0, SliceContext::full_document(), opts, &mut b2).unwrap(),
             );
             assert_eq!(
-                legacy_oracle::scan_grammar_spans(&g, "stmt", input, 0, input.len(), SliceContext::full_document(), opts, &mut b3).unwrap(),
+                crate::regex::scan_grammar_spans(&g, "stmt", input, 0, input.len(), SliceContext::full_document(), opts, &mut b3).unwrap(),
                 map_bc.scan_spans("stmt", input, 0, input.len(), SliceContext::full_document(), opts, &mut b4).unwrap(),
             );
         }
 
-        for (pat, flags, input) in [
-            (r#"(\w+) '=' $0"#, RegexFlags::default(), "ab=ab"),
-            (r#"(\w+) '=' $0"#, icase, "xx Ab=aB yy"),
-            (r#"'(' ~ ')' [ <alnum>+ | ' ' ]*"#, RegexFlags::default(), "pre (hello world) post"),
-            (r#"['ab' | 'a']+ 'b'"#, RegexFlags::default(), "aaab"),
-            (r#"['a' | 'aa'] & ['a'+]"#, RegexFlags::default(), "aaa"),
+        for (pat, flags, input, expect_at0, expect_first) in [
+            (r#"(\w+) '=' $0"#, RegexFlags::default(), "ab=ab", Some((0, 5)), Some((0, 5))),
+            (r#"(\w+) '=' $0"#, icase, "xx Ab=aB yy", None, Some((3, 8))),
+            (r#"'(' ~ ')' [ <alnum>+ | ' ' ]*"#, RegexFlags::default(), "pre (hello world) post", None, Some((4, 17))),
+            (r#"['ab' | 'a']+ 'b'"#, RegexFlags::default(), "aaab", Some((0, 4)), Some((0, 4))),
+            (r#"['a' | 'aa'] & ['a'+]"#, RegexFlags::default(), "aaa", Some((0, 2)), Some((0, 2))),
         ] {
             let prog = RegexProgram::compile(pat, flags).unwrap();
             let mut cb = 100_000usize;
             let bc = compile_single_program(&prog, "<regex>", &mut cb).unwrap();
             let (mut b1, mut b2, mut b3, mut b4) = (100_000usize, 100_000usize, 100_000usize, 100_000usize);
-            assert_eq!(
-                legacy_oracle::match_at_bounded(&prog, input, 0, &mut b1, 2 * 1024 * 1024).unwrap(),
-                bc.match_standalone_at(input, 0, &mut b2, 2 * 1024 * 1024).unwrap(),
-            );
-            assert_eq!(
-                legacy_oracle::find_first_bounded(&prog, input, &mut b3, 2 * 1024 * 1024).unwrap(),
-                bc.find_standalone_from(input, 0, &mut b4, 2 * 1024 * 1024).unwrap(),
-            );
+            let m_at = prog.match_at_bounded(input, 0, &mut b1, 2 * 1024 * 1024).unwrap();
+            let bc_at = bc.match_standalone_at(input, 0, &mut b2, 2 * 1024 * 1024).unwrap();
+            assert_eq!(m_at, bc_at);
+            assert_eq!(m_at.map(|m| (m.start, m.end)), expect_at0, "match_at mismatch on `{pat}`");
+            let m_ff = prog.find_first_bounded(input, &mut b3, 2 * 1024 * 1024).unwrap();
+            let bc_ff = bc.find_standalone_from(input, 0, &mut b4, 2 * 1024 * 1024).unwrap();
+            assert_eq!(m_ff, bc_ff);
+            assert_eq!(m_ff.map(|m| (m.start, m.end)), expect_first, "find_first mismatch on `{pat}`");
         }
     }
 
@@ -994,10 +1010,18 @@ mod tests {
         g.insert("a".into(), Arc::clone(&proto));
         g.insert("b".into(), proto);
         let cg = CompiledGrammar::compile(g.clone()).unwrap();
-        let (mut b1, mut b2) = (100_000usize, 100_000usize);
-        let (leg, _) = legacy_oracle::parse_grammar_spans(&g, "top", "one-two", GrammarOptions::default(), &mut b1, false);
-        let vm = cg.parse_spans("top", "one-two", GrammarOptions::default(), &mut b2);
-        assert_eq!(leg, vm.map_err(|b| *b));
+        let cg_nd = cg.without_ltm_dfa();
+        let (mut b1, mut b2, mut b3) = (100_000usize, 100_000usize, 100_000usize);
+        let (unc, _) = parse_grammar_spans(&g, "top", "one-two", GrammarOptions::default(), &mut b1, false);
+        let vm = cg.parse_spans("top", "one-two", GrammarOptions::default(), &mut b2).map_err(|b| *b);
+        let vm_nd = cg_nd.parse_spans("top", "one-two", GrammarOptions::default(), &mut b3).map_err(|b| *b);
+        assert_eq!(unc, vm);
+        assert_eq!(vm, vm_nd);
+        let node = vm.expect("shared Arc proto rules must parse `one-two`");
+        assert_eq!((node.start, node.end), (0, 7));
+        assert_eq!(node.children.len(), 2);
+        assert_eq!(node.children[0].children[0].rule, "a:sym<one>");
+        assert_eq!(node.children[1].children[0].rule, "b:sym<two>");
     }
 
     #[test]
@@ -1103,15 +1127,16 @@ mod tests {
         }
         let sample = "fn step_0(x) -> let msg = \"val=${x}\\n ${ab} ${a!} ${ab!} ${}\" + 0x10 + 123.45 + 123. + 0x + fn_id // café 日本語\nreturn true != false == <= >= /* ok */ \"unterminated";
         let opts = GrammarOptions::default();
-        let (mut b_dfa, mut b_nd, mut b_leg) = (5_000_000usize, 5_000_000usize, 5_000_000usize);
+        let (mut b_dfa, mut b_nd, mut b_unc) = (5_000_000usize, 5_000_000usize, 5_000_000usize);
         let r_dfa = cg.scan_highlights(tok_id, sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_dfa).unwrap();
         let r_nd = cg_nd.scan_highlights(tok_id, sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_nd).unwrap();
-        let r_leg = legacy_oracle::scan_grammar_highlights_prechecked(&g, &rule_ids, "tok", sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_leg).unwrap();
+        let r_unc = scan_grammar_highlights_prechecked(&g, &rule_ids, "tok", sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_unc).unwrap();
         assert_eq!(r_dfa, r_nd, "DFA vs no-DFA scan_highlights mismatch on Bench-Highlight");
-        assert_eq!(r_dfa, r_leg, "DFA vs legacy_oracle scan_highlights mismatch on Bench-Highlight");
+        assert_eq!(r_dfa, r_unc, "DFA vs uncompiled scan_highlights mismatch on Bench-Highlight");
+        assert!(!r_dfa.spans.is_empty());
         let steps_dfa = 5_000_000 - b_dfa;
         let steps_nd = 5_000_000 - b_nd;
-        assert!(steps_dfa < steps_nd, "expected LTM-DFA steps ({steps_dfa}) < Phase 1 VM steps ({steps_nd})");
+        assert!(steps_dfa < steps_nd, "expected LTM-DFA steps ({steps_dfa}) < bytecode LTM prober steps ({steps_nd})");
 
         let in_comment_id = cg.rule_id("in-comment").unwrap();
         let bopen_id = cg.rule_id("tok:sym<bopen>").unwrap();
@@ -1179,9 +1204,9 @@ mod tests {
             let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
             let r1 = cg.parse_spans(rule, hay, opts, &mut b1).map_err(|e| *e);
             let r2 = cg_nd.parse_spans(rule, hay, opts, &mut b2).map_err(|e| *e);
-            let (r3, _) = legacy_oracle::parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
+            let (r3, _) = parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
             assert_eq!(r1, r2, "DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
-            assert_eq!(r1, r3, "DFA vs legacy mismatch on `{rule}` / `{hay}`");
+            assert_eq!(r1, r3, "DFA vs uncompiled mismatch on `{rule}` / `{hay}`");
         }
         // Verify fixed-count literal quant won over variable-count on "aaa".
         let mut bq = 50_000usize;
@@ -1240,9 +1265,9 @@ mod tests {
             let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
             let r1 = cg.scan_highlights(tok_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b1).unwrap();
             let r2 = cg_nd.scan_highlights(tok_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b2).unwrap();
-            let r3 = legacy_oracle::scan_grammar_highlights_prechecked(&g, &rule_ids, "tok", hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b3).unwrap();
+            let r3 = scan_grammar_highlights_prechecked(&g, &rule_ids, "tok", hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b3).unwrap();
             assert_eq!(r1, r2, "Unicode DFA vs no-DFA mismatch on `{hay:?}`");
-            assert_eq!(r1, r3, "Unicode DFA vs legacy mismatch on `{hay:?}`");
+            assert_eq!(r1, r3, "Unicode DFA vs uncompiled mismatch on `{hay:?}`");
 
             // Also test non-ASCII SliceContext neighbor boundary.
             let sctx = SliceContext::subslice(2, false, false, Some('\u{00E9}'), Some('\u{00E9}'));
@@ -1263,15 +1288,16 @@ mod tests {
         ]);
         let cg = CompiledGrammar::compile(g.clone()).unwrap();
         let cg_nd = cg.without_ltm_dfa();
-        assert!(cg.bytecode.alt_tables.iter().all(|t| t.dfa_id.is_none()), "blowup NFA must fail closed to Phase 1 VM");
+        assert!(cg.bytecode.alt_tables.iter().all(|t| t.dfa_id.is_none()), "blowup NFA must fail closed to bytecode VM");
         assert!(cg.bytecode.ltm_dfas.is_empty());
 
         let opts = GrammarOptions::default();
-        for hay in ["00001000000000000", "0000000000000", "x"] {
+        for (hay, expect_ok) in [("00001000000000000", true), ("0000000000000", false), ("x", true)] {
             let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
             let r1 = cg.parse_spans("top", hay, opts, &mut b1).map_err(|e| *e);
             let r2 = cg_nd.parse_spans("top", hay, opts, &mut b2).map_err(|e| *e);
-            let (r3, _) = legacy_oracle::parse_grammar_spans(&g, "top", hay, opts, &mut b3, false);
+            let (r3, _) = parse_grammar_spans(&g, "top", hay, opts, &mut b3, false);
+            assert_eq!(r1.is_ok(), expect_ok);
             assert_eq!(r1, r2);
             assert_eq!(r1, r3);
         }
@@ -1317,11 +1343,12 @@ mod tests {
             let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
             let (r1, tr1) = cg.parse_spans_traced("top", hay, opts, &mut b1, true);
             let (r2, tr2) = cg_nd.parse_spans_traced("top", hay, opts, &mut b2, true);
-            let (r3, tr3) = legacy_oracle::parse_grammar_spans(&g, "top", hay, opts, &mut b3, true);
-            assert_eq!(r1.map_err(|e| *e), r2.map_err(|e| *e));
+            let (r3, tr3) = parse_grammar_spans(&g, "top", hay, opts, &mut b3, true);
+            let r1 = r1.map_err(|e| *e);
+            assert_eq!(r1, r2.map_err(|e| *e));
+            assert_eq!(r1, r3);
             assert_eq!(tr1, tr2, "TRACE mode must bypass LTM-DFA with bit-for-bit identical TraceEvents");
-            assert_eq!(tr1, tr3, "TRACE mode must match legacy_oracle TraceEvents");
-            let _ = r3;
+            assert_eq!(tr1, tr3, "TRACE mode must match uncompiled VM TraceEvents");
         }
     }
 
@@ -1525,9 +1552,9 @@ mod tests {
             let (mut b1, mut b2, mut b3) = (200_000, 200_000, 200_000);
             let r1 = cg.parse_spans(rule, hay, opts, &mut b1).map_err(|e| *e);
             let r2 = cg_nd.parse_spans(rule, hay, opts, &mut b2).map_err(|e| *e);
-            let (r3, _) = legacy_oracle::parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
+            let (r3, _) = parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
             assert_eq!(r1, r2, "CST DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
-            assert_eq!(r1, r3, "CST DFA vs legacy mismatch on `{rule}` / `{hay}`");
+            assert_eq!(r1, r3, "CST DFA vs uncompiled mismatch on `{rule}` / `{hay}`");
         }
 
         // 2. FLAT scan_highlights parity across strings, unterminated escapes, comments, and proto dispatch.
@@ -1542,9 +1569,9 @@ mod tests {
             let (mut b1, mut b2, mut b3) = (300_000, 300_000, 300_000);
             let s1 = cg.scan_highlights(rid, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b1).unwrap();
             let s2 = cg_nd.scan_highlights(rid, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b2).unwrap();
-            let s3 = legacy_oracle::scan_grammar_highlights_prechecked(&g, &rule_ids, rule, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b3).unwrap();
+            let s3 = scan_grammar_highlights_prechecked(&g, &rule_ids, rule, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut b3).unwrap();
             assert_eq!(s1, s2, "FLAT DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
-            assert_eq!(s1, s3, "FLAT DFA vs legacy mismatch on `{rule}` / `{hay}`");
+            assert_eq!(s1, s3, "FLAT DFA vs uncompiled mismatch on `{rule}` / `{hay}`");
         }
     }
 }

@@ -451,7 +451,7 @@ end
         },
     ));
 
-    // 5c. Live Helix-style viewport highlighting (uncompiled vs. CompiledGrammar + FirstSet)
+    // 5c. Live Helix-style viewport highlighting (uncompiled vs. CompiledGrammar + LTM-DFA)
     //     and O(1) incremental single-line edit on a 5,000-line file.
     let hl_grammar_src = r#"
 grammar Bench-Highlight do
@@ -529,7 +529,7 @@ Bench-Highlight
         "compiled_grammar_viewport_60l",
         3,
         30,
-        "20-rule proto/multi flat highlight scan of 60-line viewport (CompiledGrammar+FirstSet)",
+        "20-rule proto/multi flat highlight scan of 60-line viewport (CompiledGrammar+LTM-DFA)",
         || {
             let mut b = 5_000_000;
             let res = compiled_hl

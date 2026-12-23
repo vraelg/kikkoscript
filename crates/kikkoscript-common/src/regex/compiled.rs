@@ -89,8 +89,8 @@ impl FirstSet {
     }
 
     /// O(1) check whether the pattern could possibly start matching at `input[pos..]`,
-    /// mirroring [`Matcher::first_set_may_match_at`] (including Unicode NFC combining
-    /// marks following an ASCII base byte and 2-scalar `\r\n` clusters).
+    /// accounting for Unicode NFC combining marks following an ASCII base byte and
+    /// 2-scalar `\r\n` grapheme clusters.
     #[inline]
     pub fn may_match_at(self, input: &str, pos: usize) -> bool {
         if self.nullable {
@@ -128,24 +128,19 @@ pub(super) struct CompiledRule {
     pub(super) proto_candidates: Vec<RuleId>,
 }
 
-/// Pre-indexed, left-recursion-verified, `Send + Sync` compiled grammar ready
+/// Pre-indexed, left-recursion-verified, `Send + Sync` compiled grammar backed
+/// by a flat-arena bytecode module and Hybrid LTM-DFA declarative-prefix tables
 /// for O(1) rule dispatch, zero-scan `proto`/`multi` `:sym<...>` dispatch,
-/// 128-bit ASCII `FirstSet` LTM branch pruning, and zero-allocation flat
+/// 128-bit ASCII `FirstSet` branch pruning, and zero-allocation flat
 /// [`HighlightSpan`] scanning.
 #[derive(Debug, Clone)]
 pub struct CompiledGrammar {
-    /// Original rule map preserved for fallback compatibility with `Matcher`.
+    /// Original immutable rule map.
     rules_map: BTreeMap<String, Arc<RegexProgram>>,
     /// Dense rule array indexed by `RuleId.0`.
     pub(super) rules: Vec<CompiledRule>,
     /// Name -> dense `RuleId` lookup table.
     pub(super) name_to_id: BTreeMap<String, RuleId>,
-    /// Precomputed `RuleId` for custom `"ws"` rule if defined.
-    pub(super) ws_rule: Option<RuleId>,
-    /// Precomputed `FirstSet` slices for `RxNode::AltLongest` nodes, keyed by
-    /// `(owner_rule_id, pinned_slice_ptr)` so rules sharing an `Arc<RegexProgram>`
-    /// never overwrite each other's `<*>`-dependent branch sets.
-    pub(super) alt_first_sets: BTreeMap<(RuleId, usize), Vec<FirstSet>>,
     /// Compiled flat-arena bytecode module executed by the non-recursive VM.
     pub(super) bytecode: BytecodeModule,
     /// Estimated heap footprint (bytes) of this compiled grammar for cache accounting.
@@ -424,8 +419,6 @@ impl CompiledGrammar {
             rules_map,
             rules,
             name_to_id,
-            ws_rule,
-            alt_first_sets,
             bytecode,
             compiled_bytes,
         })
@@ -439,7 +432,7 @@ impl CompiledGrammar {
 
     /// Returns a clone of this compiled grammar with LTM byte-transition DFAs
     /// disabled, forcing all `AltLongest` and `ProtoDispatch` dispatch sites
-    /// onto the Phase 1 bytecode LTM prober for differential verification.
+    /// onto the bytecode LTM prober for differential verification.
     #[doc(hidden)]
     pub fn without_ltm_dfa(&self) -> Self {
         let mut cloned = self.clone();
@@ -494,23 +487,8 @@ impl CompiledGrammar {
     }
 
     #[inline]
-    pub(super) fn rule(&self, id: RuleId) -> &CompiledRule {
-        &self.rules[id.0 as usize]
-    }
-
-    #[inline]
     pub(super) fn get_rule(&self, id: RuleId) -> Option<&CompiledRule> {
         self.rules.get(id.0 as usize)
-    }
-
-    #[inline]
-    pub(super) fn alt_branch_first_sets(
-        &self,
-        owner: RuleId,
-        branches: &[RxNode],
-    ) -> Option<&[FirstSet]> {
-        let key = (owner, branches.as_ptr() as usize);
-        self.alt_first_sets.get(&key).map(Vec::as_slice)
     }
 
     /// Parses `input` starting at byte 0 with `start_rule` using the compiled
@@ -1314,7 +1292,7 @@ fn compute_node_first_set(
                     acc
                 } else {
                     // Sound intersection across mixed `:a` ASCII and Unicode NFC/grapheme
-                    // branches matching `Matcher::first_set_may_match_at`: an ASCII lead byte
+                    // branches matching `FirstSet::may_match_at`: an ASCII lead byte
                     // followed by a combining mark or `\r\n` can match a branch whose
                     // `matches_non_ascii` is true even when its `ascii_mask` bit is 0.
                     let mut acc_set: Option<(u128, bool)> = None;

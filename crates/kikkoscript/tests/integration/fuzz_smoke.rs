@@ -13,7 +13,7 @@ use kikkoscript::{
         lambda::{Captured, Lambda},
         opcode::Opcode,
         regex::{
-            flatten_non_overlapping, legacy_oracle, parse_grammar, parse_grammar_spans,
+            flatten_non_overlapping, parse_grammar, parse_grammar_spans,
             scan_grammar_highlights_prechecked, CompiledGrammar, FlatScanResult, GrammarOptions,
             IncrementalHighlighter, ParseError, ParseErrorKind, RegexFlags, RegexProgram,
             RegexRuntimeError, RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
@@ -53,23 +53,13 @@ type TraceKey<'a> = (
     usize,
     usize,
     &'a str,
-    Option<&'a BTreeMap<String, String>>,
+    &'a BTreeMap<String, String>,
 );
 
-fn is_legacy_unrewound_quant_trace_site(e: &TraceEvent) -> bool {
-    (e.kind == TraceEventKind::Backtrack && e.rule == "<conj>")
-        || (e.kind == TraceEventKind::Goal && e.detail.starts_with("missing closing "))
-}
-
-fn trace_keys(events: &[TraceEvent], mask_legacy_quant_leak: bool) -> Vec<TraceKey<'_>> {
+fn trace_keys(events: &[TraceEvent]) -> Vec<TraceKey<'_>> {
     events
         .iter()
         .map(|e| {
-            let caps = if mask_legacy_quant_leak && is_legacy_unrewound_quant_trace_site(e) {
-                None
-            } else {
-                Some(&e.captures)
-            };
             (
                 e.kind,
                 e.rule.as_str(),
@@ -77,120 +67,65 @@ fn trace_keys(events: &[TraceEvent], mask_legacy_quant_leak: bool) -> Vec<TraceK
                 e.offset,
                 e.end,
                 e.detail.as_str(),
-                caps,
+                &e.captures,
             )
         })
         .collect()
 }
 
-fn assert_rt_oracle_parity<T: PartialEq + core::fmt::Debug>(
-    label: &str,
-    vm: &Result<T, RegexRuntimeError>,
-    legacy: &Result<T, RegexRuntimeError>,
-) {
-    match (vm, legacy) {
-        (Ok(v), Ok(l)) => assert_eq!(v, l, "{label}: VM vs legacy_oracle Ok mismatch"),
-        (Ok(_), Err(le))
-            if is_rt_limit(le) || matches!(le, RegexRuntimeError::MaxDepthExceeded) => {}
-        (Err(ve), Ok(_)) if is_rt_limit(ve) => {}
-        (Err(ve), Err(le)) => {
-            if matches!(ve, RegexRuntimeError::MaxDepthExceeded)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-                && !is_rt_limit(le)
-            {
-                panic!("{label}: VM hit MaxDepth while legacy returned {le:?}");
-            }
-            if !is_rt_limit(ve)
-                && !is_rt_limit(le)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-            {
-                assert_eq!(ve, le, "{label}: VM vs legacy_oracle Err mismatch");
-            }
-        }
-        (v, l) => panic!("{label}: VM vs legacy_oracle diverged: vm={v:?} vs legacy={l:?}"),
-    }
-}
-
 fn assert_parse_spans_oracle_parity(
     label: &str,
-    vm: &Result<SpanNode, ParseError>,
+    lhs: &Result<SpanNode, ParseError>,
     rhs: &Result<SpanNode, ParseError>,
-    vm_trace: Option<&[TraceEvent]>,
+    lhs_trace: Option<&[TraceEvent]>,
     rhs_trace: Option<&[TraceEvent]>,
-    strict_error_details: bool,
-    allow_rhs_max_depth: bool,
 ) {
-    match (vm, rhs) {
+    match (lhs, rhs) {
         (Ok(v), Ok(l)) => {
             assert_eq!(v, l, "{label}: SpanNode mismatch");
-            if let (Some(vt), Some(lt)) = (vm_trace, rhs_trace) {
+            if let (Some(vt), Some(lt)) = (lhs_trace, rhs_trace) {
                 assert_eq!(
-                    trace_keys(vt, allow_rhs_max_depth),
-                    trace_keys(lt, allow_rhs_max_depth),
+                    trace_keys(vt),
+                    trace_keys(lt),
                     "{label}: Match TraceEvent mismatch"
                 );
             }
         }
-        (Ok(_), Err(le))
-            if is_parse_limit(le.kind)
-                || (allow_rhs_max_depth && le.kind == ParseErrorKind::MaxDepth) => {}
+        (Ok(_), Err(le)) if is_parse_limit(le.kind) => {}
         (Err(ve), Ok(_)) if is_parse_limit(ve.kind) => {}
         (Err(ve), Err(le)) => {
-            if ve.kind == ParseErrorKind::MaxDepth
-                && le.kind != ParseErrorKind::MaxDepth
-                && !is_parse_limit(le.kind)
-            {
-                panic!("{label}: VM hit MaxDepth while rhs returned {le:?}");
-            }
-            if !is_parse_limit(ve.kind)
-                && !is_parse_limit(le.kind)
-                && !(allow_rhs_max_depth && le.kind == ParseErrorKind::MaxDepth)
-            {
+            if !is_parse_limit(ve.kind) && !is_parse_limit(le.kind) {
                 assert_eq!(
                     ve.kind, le.kind,
-                    "{label}: ParseErrorKind diverged: vm={ve:?} vs rhs={le:?}"
+                    "{label}: ParseErrorKind diverged: lhs={ve:?} vs rhs={le:?}"
                 );
-                if strict_error_details {
-                    assert_eq!(ve.offset, le.offset, "{label}: ParseError offset diverged");
-                    assert_eq!(ve.rule, le.rule, "{label}: ParseError rule diverged");
-                    assert_eq!(ve.committed, le.committed, "{label}: ParseError committed diverged");
-                    assert_eq!(ve.message, le.message, "{label}: ParseError message diverged");
-                }
-                if let (Some(vt), Some(lt)) = (vm_trace, rhs_trace) {
+                assert_eq!(ve.offset, le.offset, "{label}: ParseError offset diverged");
+                assert_eq!(ve.rule, le.rule, "{label}: ParseError rule diverged");
+                assert_eq!(ve.committed, le.committed, "{label}: ParseError committed diverged");
+                assert_eq!(ve.expected, le.expected, "{label}: ParseError expected diverged");
+                assert_eq!(ve.message, le.message, "{label}: ParseError message diverged");
+                if let (Some(vt), Some(lt)) = (lhs_trace, rhs_trace) {
                     assert_eq!(
-                        trace_keys(vt, allow_rhs_max_depth),
-                        trace_keys(lt, allow_rhs_max_depth),
+                        trace_keys(vt),
+                        trace_keys(lt),
                         "{label}: Fail TraceEvent mismatch"
                     );
                 }
             }
         }
-        (v, l) => panic!("{label}: parse_spans diverged: vm={v:?} vs rhs={l:?}"),
+        (v, l) => panic!("{label}: parse_spans diverged: lhs={v:?} vs rhs={l:?}"),
     }
 }
 
 fn assert_flat_scan_oracle_parity(
     label: &str,
-    vm: &Result<FlatScanResult, RegexRuntimeError>,
+    lhs: &Result<FlatScanResult, RegexRuntimeError>,
     rhs: &Result<FlatScanResult, RegexRuntimeError>,
-    allow_rhs_max_depth: bool,
 ) {
-    match (vm, rhs) {
+    match (lhs, rhs) {
         (Ok(v), Ok(l)) => {
             let v_lim = v.truncated_by.as_ref().is_some_and(is_rt_limit);
-            let l_lim = l.truncated_by.as_ref().is_some_and(|e| {
-                is_rt_limit(e)
-                    || (allow_rhs_max_depth && matches!(e, RegexRuntimeError::MaxDepthExceeded))
-            });
-            if matches!(v.truncated_by, Some(RegexRuntimeError::MaxDepthExceeded))
-                && !l_lim
-                && !matches!(l.truncated_by, Some(RegexRuntimeError::MaxDepthExceeded))
-            {
-                panic!(
-                    "{label}: VM scan truncated by MaxDepth while rhs truncated_by={:?}",
-                    l.truncated_by
-                );
-            }
+            let l_lim = l.truncated_by.as_ref().is_some_and(is_rt_limit);
             if !v_lim && !l_lim {
                 assert_eq!(v.truncated_by, l.truncated_by, "{label}: truncated_by diverged");
             }
@@ -200,25 +135,14 @@ fn assert_flat_scan_oracle_parity(
                 assert_eq!(v.end_offset, l.end_offset, "{label}: end_offset mismatch");
             }
         }
-        (Ok(_), Err(le))
-            if is_rt_limit(le)
-                || (allow_rhs_max_depth && matches!(le, RegexRuntimeError::MaxDepthExceeded)) => {}
+        (Ok(_), Err(le)) if is_rt_limit(le) => {}
         (Err(ve), Ok(_)) if is_rt_limit(ve) => {}
         (Err(ve), Err(le)) => {
-            if matches!(ve, RegexRuntimeError::MaxDepthExceeded)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-                && !is_rt_limit(le)
-            {
-                panic!("{label}: VM scan hit MaxDepth while rhs returned {le:?}");
-            }
-            if !is_rt_limit(ve)
-                && !is_rt_limit(le)
-                && !(allow_rhs_max_depth && matches!(le, RegexRuntimeError::MaxDepthExceeded))
-            {
+            if !is_rt_limit(ve) && !is_rt_limit(le) {
                 assert_eq!(ve, le, "{label}: scan Err diverged");
             }
         }
-        (v, l) => panic!("{label}: scan diverged: vm={v:?} vs rhs={l:?}"),
+        (v, l) => panic!("{label}: scan diverged: lhs={v:?} vs rhs={l:?}"),
     }
 }
 
@@ -402,18 +326,14 @@ proptest! {
         };
         if let Ok(rx) = RegexProgram::compile(&pat, flags) {
             let mut b1 = 10_000usize;
-            let ff_vm = rx.find_first_bounded(&text, &mut b1, 16 * 1024);
-            let mut b1_leg = 10_000usize;
-            let ff_leg = legacy_oracle::find_first_bounded(&rx, &text, &mut b1_leg, 16 * 1024);
-            assert_rt_oracle_parity("proptest find_first_bounded", &ff_vm, &ff_leg);
-
+            if let Ok(Some(m)) = rx.find_first_bounded(&text, &mut b1, 16 * 1024) {
+                prop_assert!(m.start <= m.end && m.end <= text.len());
+                prop_assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+            }
             let mut b2 = 10_000usize;
             let _ = rx.find_all(&text, &mut b2);
             let mut b3 = 10_000usize;
-            let rep_vm = rx.replace_all_bounded(&text, "$0", &mut b3, 16 * 1024);
-            let mut b3_leg = 10_000usize;
-            let rep_leg = legacy_oracle::replace_all_bounded(&rx, &text, "$0", &mut b3_leg, 16 * 1024);
-            assert_rt_oracle_parity("proptest replace_all_bounded", &rep_vm, &rep_leg);
+            let _ = rx.replace_all_bounded(&text, "$0", &mut b3, 16 * 1024);
 
             let mut g = BTreeMap::new();
             g.insert("top".to_string(), Arc::new(rx));
@@ -428,8 +348,8 @@ proptest! {
                 prop_assert_eq!(tn, un);
             }
 
-            // Differential mirror: CompiledGrammar (Phase 2 LTM-DFA) vs CompiledGrammar::without_ltm_dfa
-            // (Phase 1 VM) vs legacy_oracle + uncompiled VM + flatten_non_overlapping
+            // Differential mirror: CompiledGrammar (DFA-enabled) vs CompiledGrammar::without_ltm_dfa
+            // (DFA-disabled VM) vs uncompiled VM + flatten_non_overlapping
             // + IncrementalHighlighter invariants.
             let mut b_compile = 20_000usize;
             if let Ok(cg) = CompiledGrammar::compile_budgeted(g.clone(), &mut b_compile) {
@@ -439,8 +359,6 @@ proptest! {
                     max_alloc_bytes: 32 * 1024,
                     ..GrammarOptions::default()
                 };
-                let mut bl = 10_000usize;
-                let (leg, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", &text, opts, &mut bl, true);
                 let mut bu = 10_000usize;
                 let (unc, unc_tr) = parse_grammar_spans(&g, "top", &text, opts, &mut bu, true);
                 let mut bc = 10_000usize;
@@ -459,8 +377,6 @@ proptest! {
                     &cmp_nd,
                     None,
                     None,
-                    true,
-                    false,
                 );
                 assert_parse_spans_oracle_parity(
                     "proptest CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans_traced",
@@ -468,26 +384,6 @@ proptest! {
                     &cmp_nd_t,
                     Some(&cmp_tr),
                     Some(&cmp_nd_tr),
-                    true,
-                    false,
-                );
-                assert_parse_spans_oracle_parity(
-                    "proptest parse_grammar_spans(traced) vs legacy_oracle",
-                    &unc,
-                    &leg,
-                    Some(&unc_tr),
-                    Some(&leg_tr),
-                    true,
-                    true,
-                );
-                assert_parse_spans_oracle_parity(
-                    "proptest CompiledGrammar::parse_spans vs legacy_oracle",
-                    &cmp,
-                    &leg,
-                    None,
-                    None,
-                    true,
-                    true,
                 );
                 assert_parse_spans_oracle_parity(
                     "proptest CompiledGrammar::parse_spans vs uncompiled VM",
@@ -495,8 +391,6 @@ proptest! {
                     &unc,
                     None,
                     None,
-                    true,
-                    false,
                 );
                 assert_parse_spans_oracle_parity(
                     "proptest CompiledGrammar::parse_spans_traced vs uncompiled VM",
@@ -504,8 +398,6 @@ proptest! {
                     &unc,
                     Some(&cmp_tr),
                     Some(&unc_tr),
-                    true,
-                    false,
                 );
 
                 if let Some(top_id) = cg.rule_id("top") {
@@ -516,18 +408,6 @@ proptest! {
                             rule_ids.insert(name.to_string(), rid);
                         }
                     }
-                    let mut bsl = 10_000usize;
-                    let sl = legacy_oracle::scan_grammar_highlights_prechecked(
-                        &g,
-                        &rule_ids,
-                        "top",
-                        &text,
-                        0,
-                        text.len(),
-                        SliceContext::full_document(),
-                        opts,
-                        &mut bsl,
-                    );
                     let mut bsu = 10_000usize;
                     let su = scan_grammar_highlights_prechecked(
                         &g,
@@ -560,10 +440,8 @@ proptest! {
                         opts,
                         &mut bsnd,
                     );
-                    assert_flat_scan_oracle_parity("proptest full uncompiled vs legacy", &su, &sl, true);
-                    assert_flat_scan_oracle_parity("proptest full compiled vs legacy", &sc, &sl, true);
-                    assert_flat_scan_oracle_parity("proptest full compiled vs uncompiled", &sc, &su, false);
-                    assert_flat_scan_oracle_parity("proptest full compiled(DFA) vs compiled(no-DFA)", &sc, &snd, false);
+                    assert_flat_scan_oracle_parity("proptest full compiled vs uncompiled", &sc, &su);
+                    assert_flat_scan_oracle_parity("proptest full compiled(DFA) vs compiled(no-DFA)", &sc, &snd);
                     if let Ok(ref sc) = sc {
                         let flat = flatten_non_overlapping(&sc.spans, |rid| Some(rid.0));
                         let mut prev: Option<(u32, usize)> = None;
@@ -596,18 +474,6 @@ proptest! {
                             prev_char: text[..win_start].chars().next_back(),
                             next_char: text[win_end..].chars().next(),
                         };
-                        let mut b_pl = 10_000usize;
-                        let pl = legacy_oracle::scan_grammar_highlights_prechecked(
-                            &g,
-                            &rule_ids,
-                            "top",
-                            slice,
-                            0,
-                            slice.len(),
-                            sctx,
-                            opts,
-                            &mut b_pl,
-                        );
                         let mut b_pu = 10_000usize;
                         let pu = scan_grammar_highlights_prechecked(
                             &g,
@@ -640,10 +506,8 @@ proptest! {
                             opts,
                             &mut b_pnd,
                         );
-                        assert_flat_scan_oracle_parity("proptest partial uncompiled vs legacy", &pu, &pl, true);
-                        assert_flat_scan_oracle_parity("proptest partial compiled vs legacy", &pc, &pl, true);
-                        assert_flat_scan_oracle_parity("proptest partial compiled vs uncompiled", &pc, &pu, false);
-                        assert_flat_scan_oracle_parity("proptest partial compiled(DFA) vs compiled(no-DFA)", &pc, &pnd, false);
+                        assert_flat_scan_oracle_parity("proptest partial compiled vs uncompiled", &pc, &pu);
+                        assert_flat_scan_oracle_parity("proptest partial compiled(DFA) vs compiled(no-DFA)", &pc, &pnd);
                     }
 
                     let mut hl = IncrementalHighlighter::new(Arc::new(cg), top_id, opts);
@@ -1096,23 +960,18 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
             let label = format!("seed {:?}", path.file_name().unwrap_or_default());
             let off = (flag_bits as usize) % text.len().saturating_add(1);
 
-            let mut b_ff_vm = 50_000usize;
-            let ff_vm = rx.find_first_bounded(text, &mut b_ff_vm, 64 * 1024);
-            let mut b_ff_leg = 50_000usize;
-            let ff_leg = legacy_oracle::find_first_bounded(&rx, text, &mut b_ff_leg, 64 * 1024);
-            assert_rt_oracle_parity(&format!("{label} find_first_bounded"), &ff_vm, &ff_leg);
-
-            let mut b_at_vm = 50_000usize;
-            let at_vm = rx.match_at_bounded(text, off, &mut b_at_vm, 64 * 1024);
-            let mut b_at_leg = 50_000usize;
-            let at_leg = legacy_oracle::match_at_bounded(&rx, text, off, &mut b_at_leg, 64 * 1024);
-            assert_rt_oracle_parity(&format!("{label} match_at_bounded"), &at_vm, &at_leg);
-
-            let mut b_rep_vm = 50_000usize;
-            let rep_vm = rx.replace_all_bounded(text, rep, &mut b_rep_vm, 64 * 1024);
-            let mut b_rep_leg = 50_000usize;
-            let rep_leg = legacy_oracle::replace_all_bounded(&rx, text, rep, &mut b_rep_leg, 64 * 1024);
-            assert_rt_oracle_parity(&format!("{label} replace_all_bounded"), &rep_vm, &rep_leg);
+            let mut b_ff = 50_000usize;
+            if let Ok(Some(m)) = rx.find_first_bounded(text, &mut b_ff, 64 * 1024) {
+                assert!(m.start <= m.end && m.end <= text.len());
+                assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+            }
+            let mut b_at = 50_000usize;
+            if let Ok(Some(m)) = rx.match_at_bounded(text, off, &mut b_at, 64 * 1024) {
+                assert!(m.start <= m.end && m.end <= text.len());
+                assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+            }
+            let mut b_rep = 50_000usize;
+            let _ = rx.replace_all_bounded(text, rep, &mut b_rep, 64 * 1024);
 
             let mut g = BTreeMap::new();
             g.insert("top".to_string(), Arc::new(rx));
@@ -1146,37 +1005,40 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
             }
             let mut b_compile = 50_000;
             if let Ok(cg) = CompiledGrammar::compile_budgeted(g.clone(), &mut b_compile) {
+                let cg_no_dfa = cg.without_ltm_dfa();
                 let opts = GrammarOptions {
                     max_steps: 50_000,
                     max_alloc_bytes: 128 * 1024,
                     ..GrammarOptions::default()
                 };
-                let mut bl = 50_000;
-                let (leg, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", text, opts, &mut bl, true);
                 let mut bu = 50_000;
                 let (unc, unc_tr) = parse_grammar_spans(&g, "top", text, opts, &mut bu, true);
                 let mut bc = 50_000;
                 let cmp = cg.parse_spans("top", text, opts, &mut bc).map_err(|b| *b);
+                let mut bcn = 50_000;
+                let cmp_nd = cg_no_dfa.parse_spans("top", text, opts, &mut bcn).map_err(|b| *b);
                 let mut bct = 50_000;
                 let (cmp_t, cmp_tr) = cg.parse_spans_traced("top", text, opts, &mut bct, true);
                 let cmp_t = cmp_t.map_err(|b| *b);
+                let mut bcnt = 50_000;
+                let (cmp_nd_t, cmp_nd_tr) =
+                    cg_no_dfa.parse_spans_traced("top", text, opts, &mut bcnt, true);
+                let cmp_nd_t = cmp_nd_t.map_err(|b| *b);
                 assert_parse_spans_oracle_parity(
-                    &format!("{label} parse_grammar_spans(traced) vs legacy"),
-                    &unc,
-                    &leg,
-                    Some(&unc_tr),
-                    Some(&leg_tr),
-                    true,
-                    true,
+                    &format!("{label} CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans"),
+                    &cmp,
+                    &cmp_nd,
+                    None,
+                    None,
                 );
                 assert_parse_spans_oracle_parity(
-                    &format!("{label} CompiledGrammar::parse_spans vs legacy"),
-                    &cmp,
-                    &leg,
-                    None,
-                    None,
-                    true,
-                    true,
+                    &format!(
+                        "{label} CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans_traced"
+                    ),
+                    &cmp_t,
+                    &cmp_nd_t,
+                    Some(&cmp_tr),
+                    Some(&cmp_nd_tr),
                 );
                 assert_parse_spans_oracle_parity(
                     &format!("{label} CompiledGrammar::parse_spans vs uncompiled VM"),
@@ -1184,8 +1046,6 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
                     &unc,
                     None,
                     None,
-                    true,
-                    false,
                 );
                 assert_parse_spans_oracle_parity(
                     &format!("{label} CompiledGrammar::parse_spans_traced vs uncompiled VM"),
@@ -1193,8 +1053,6 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
                     &unc,
                     Some(&cmp_tr),
                     Some(&unc_tr),
-                    true,
-                    false,
                 );
                 if let Some(top_id) = cg.rule_id("top") {
                     let mut rule_ids = BTreeMap::new();
@@ -1204,18 +1062,6 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
                             rule_ids.insert(name.to_string(), rid);
                         }
                     }
-                    let mut bsl = 50_000;
-                    let sl = legacy_oracle::scan_grammar_highlights_prechecked(
-                        &g,
-                        &rule_ids,
-                        "top",
-                        text,
-                        0,
-                        text.len(),
-                        SliceContext::full_document(),
-                        opts,
-                        &mut bsl,
-                    );
                     let mut bsu = 50_000;
                     let su = scan_grammar_highlights_prechecked(
                         &g,
@@ -1238,24 +1084,53 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
                         opts,
                         &mut bsc,
                     );
-                    assert_flat_scan_oracle_parity(
-                        &format!("{label} full uncompiled vs legacy"),
-                        &su,
-                        &sl,
-                        true,
-                    );
-                    assert_flat_scan_oracle_parity(
-                        &format!("{label} full compiled vs legacy"),
-                        &sc,
-                        &sl,
-                        true,
+                    let mut bsnd = 50_000;
+                    let snd = cg_no_dfa.scan_highlights(
+                        top_id,
+                        text,
+                        0,
+                        text.len(),
+                        SliceContext::full_document(),
+                        opts,
+                        &mut bsnd,
                     );
                     assert_flat_scan_oracle_parity(
                         &format!("{label} full compiled vs uncompiled"),
                         &sc,
                         &su,
-                        false,
                     );
+                    assert_flat_scan_oracle_parity(
+                        &format!("{label} full compiled(DFA) vs compiled(no-DFA)"),
+                        &sc,
+                        &snd,
+                    );
+                    if let Some(tok_id) = cg.rule_id("tok") {
+                        let mut btc = 50_000;
+                        let tc = cg.scan_highlights(
+                            tok_id,
+                            text,
+                            0,
+                            text.len(),
+                            SliceContext::full_document(),
+                            opts,
+                            &mut btc,
+                        );
+                        let mut btnd = 50_000;
+                        let tnd = cg_no_dfa.scan_highlights(
+                            tok_id,
+                            text,
+                            0,
+                            text.len(),
+                            SliceContext::full_document(),
+                            opts,
+                            &mut btnd,
+                        );
+                        assert_flat_scan_oracle_parity(
+                            &format!("{label} full proto tok DFA vs no-DFA"),
+                            &tc,
+                            &tnd,
+                        );
+                    }
 
                     // Partial-window SliceContext parity check on every curated seed.
                     let bounds: Vec<usize> = text
@@ -1274,18 +1149,6 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
                             prev_char: text[..win_start].chars().next_back(),
                             next_char: text[win_end..].chars().next(),
                         };
-                        let mut bpl = 50_000;
-                        let pl = legacy_oracle::scan_grammar_highlights_prechecked(
-                            &g,
-                            &rule_ids,
-                            "top",
-                            slice,
-                            0,
-                            slice.len(),
-                            sctx,
-                            opts,
-                            &mut bpl,
-                        );
                         let mut bpu = 50_000;
                         let pu = scan_grammar_highlights_prechecked(
                             &g,
@@ -1308,24 +1171,39 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
                             opts,
                             &mut bpc,
                         );
-                        assert_flat_scan_oracle_parity(
-                            &format!("{label} partial uncompiled vs legacy"),
-                            &pu,
-                            &pl,
-                            true,
-                        );
-                        assert_flat_scan_oracle_parity(
-                            &format!("{label} partial compiled vs legacy"),
-                            &pc,
-                            &pl,
-                            true,
+                        let mut bpnd = 50_000;
+                        let pnd = cg_no_dfa.scan_highlights(
+                            top_id,
+                            slice,
+                            0,
+                            slice.len(),
+                            sctx,
+                            opts,
+                            &mut bpnd,
                         );
                         assert_flat_scan_oracle_parity(
                             &format!("{label} partial compiled vs uncompiled"),
                             &pc,
                             &pu,
-                            false,
                         );
+                        assert_flat_scan_oracle_parity(
+                            &format!("{label} partial compiled(DFA) vs compiled(no-DFA)"),
+                            &pc,
+                            &pnd,
+                        );
+                    }
+
+                    // IncrementalHighlighter DFA vs no-DFA viewport parity on every curated seed.
+                    let mut hl = IncrementalHighlighter::new(Arc::new(cg), top_id, opts);
+                    let mut hl_nd = IncrementalHighlighter::new(Arc::new(cg_no_dfa), top_id, opts);
+                    let lines: Vec<&str> = text.split('\n').collect();
+                    let (mut bhl, mut bhl_nd) = (50_000usize, 50_000usize);
+                    let vp_res = hl.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bhl);
+                    let vp_nd_res = hl_nd.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bhl_nd);
+                    if let (Ok(vp), Ok(vp_nd)) = (vp_res, vp_nd_res) {
+                        if !vp.truncated && !vp_nd.truncated {
+                            assert_eq!(vp.lines, vp_nd.lines, "{label} IncrementalHighlighter DFA vs no-DFA mismatch");
+                        }
                     }
                 }
             }

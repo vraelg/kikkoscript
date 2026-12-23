@@ -6,11 +6,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use kikkoscript_common::{
     regex::{
-        check_grammar_left_recursion_budgeted, flatten_non_overlapping, legacy_oracle,
-        parse_grammar, parse_grammar_spans, scan_grammar_highlights_prechecked, CompiledGrammar,
-        FlatScanResult, GrammarOptions, IncrementalHighlighter, ParseError, ParseErrorKind,
-        ParseNode, RegexFlags, RegexProgram, RegexRuntimeError, RuleId, SliceContext, SpanNode,
-        TraceEvent, TraceEventKind,
+        check_grammar_left_recursion_budgeted, flatten_non_overlapping, parse_grammar,
+        parse_grammar_spans, scan_grammar_highlights_prechecked, CompiledGrammar, FlatScanResult,
+        GrammarOptions, IncrementalHighlighter, ParseError, ParseErrorKind, RegexFlags,
+        RegexProgram, RegexRuntimeError, RuleId, SliceContext, SpanNode, TraceEvent,
+        TraceEventKind,
     },
     unicode::{
         grapheme::{grapheme_len, is_flat_ascii},
@@ -42,27 +42,13 @@ type TraceKey<'a> = (
     usize,
     usize,
     &'a str,
-    Option<&'a BTreeMap<String, String>>,
+    &'a BTreeMap<String, String>,
 );
 
-/// Legacy `matcher/quant.rs` returns `Fail` from iterative `Ratchet`/`Lazy`/`Greedy`
-/// quantifiers without rewinding `start_mark` first, so legacy's `<conj>` backtrack
-/// and `missing closing` goal traces can display stale captures from the failed branch
-/// before the enclosing `rewind(m)` runs. The VM always rewinds cleanly first.
-fn is_legacy_unrewound_quant_trace_site(e: &TraceEvent) -> bool {
-    (e.kind == TraceEventKind::Backtrack && e.rule == "<conj>")
-        || (e.kind == TraceEventKind::Goal && e.detail.starts_with("missing closing "))
-}
-
-fn trace_keys(events: &[TraceEvent], mask_legacy_quant_leak: bool) -> Vec<TraceKey<'_>> {
+fn trace_keys(events: &[TraceEvent]) -> Vec<TraceKey<'_>> {
     events
         .iter()
         .map(|e| {
-            let caps = if mask_legacy_quant_leak && is_legacy_unrewound_quant_trace_site(e) {
-                None
-            } else {
-                Some(&e.captures)
-            };
             (
                 e.kind,
                 e.rule.as_str(),
@@ -70,181 +56,83 @@ fn trace_keys(events: &[TraceEvent], mask_legacy_quant_leak: bool) -> Vec<TraceK
                 e.offset,
                 e.end,
                 e.detail.as_str(),
-                caps,
+                &e.captures,
             )
         })
         .collect()
 }
 
-/// Cross-checks a VM runtime result against the legacy recursive-CPS oracle.
-/// Tolerates mismatches only when either side hits `StepBudget`/`OutputLimit`,
-/// or when the legacy matcher hits `MaxDepth` (due to legacy `MAX_CPS_DEPTH = 128`).
-/// Never tolerates the VM hitting `MaxDepth` when the legacy matcher did not.
-fn assert_rt_oracle_parity<T: PartialEq + core::fmt::Debug>(
-    label: &str,
-    vm: &Result<T, RegexRuntimeError>,
-    legacy: &Result<T, RegexRuntimeError>,
-) {
-    match (vm, legacy) {
-        (Ok(v), Ok(l)) => assert_eq!(v, l, "{label}: VM vs legacy_oracle Ok mismatch"),
-        (Ok(_), Err(le))
-            if is_rt_limit(le) || matches!(le, RegexRuntimeError::MaxDepthExceeded) => {}
-        (Err(ve), Ok(_)) if is_rt_limit(ve) => {}
-        (Err(ve), Err(le)) => {
-            if matches!(ve, RegexRuntimeError::MaxDepthExceeded)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-                && !is_rt_limit(le)
-            {
-                panic!("{label}: VM hit MaxDepth while legacy returned {le:?}");
-            }
-            if !is_rt_limit(ve)
-                && !is_rt_limit(le)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-            {
-                assert_eq!(ve, le, "{label}: VM vs legacy_oracle Err mismatch");
-            }
-        }
-        (v, l) => panic!("{label}: VM vs legacy_oracle diverged: vm={v:?} vs legacy={l:?}"),
-    }
-}
-
-/// Cross-checks `parse_grammar` (materialized `ParseNode` + optional trace) against `legacy_oracle`.
-fn assert_parse_grammar_oracle_parity(
-    label: &str,
-    vm: &Result<(Option<ParseNode>, Vec<TraceEvent>), RegexRuntimeError>,
-    legacy: &Result<(Option<ParseNode>, Vec<TraceEvent>), RegexRuntimeError>,
-    check_trace: bool,
-) {
-    match (vm, legacy) {
-        (Ok((vn, vt)), Ok((ln, lt))) => {
-            assert_eq!(vn, ln, "{label}: ParseNode mismatch");
-            if check_trace {
-                assert_eq!(
-                    trace_keys(vt, true),
-                    trace_keys(lt, true),
-                    "{label}: TraceEvent sequence mismatch"
-                );
-            }
-        }
-        (Ok(_), Err(le))
-            if is_rt_limit(le) || matches!(le, RegexRuntimeError::MaxDepthExceeded) => {}
-        (Err(ve), Ok(_)) if is_rt_limit(ve) => {}
-        (Err(ve), Err(le)) => {
-            if matches!(ve, RegexRuntimeError::MaxDepthExceeded)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-                && !is_rt_limit(le)
-            {
-                panic!("{label}: VM hit MaxDepth while legacy returned {le:?}");
-            }
-            if !is_rt_limit(ve)
-                && !is_rt_limit(le)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-            {
-                assert_eq!(ve, le, "{label}: parse_grammar Err mismatch");
-            }
-        }
-        (v, l) => panic!("{label}: parse_grammar diverged: vm={v:?} vs legacy={l:?}"),
-    }
-}
-
-/// Cross-checks `parse_spans` results (and optional `TraceEvent` logs).
-/// `allow_rhs_max_depth` must be `true` ONLY for VM-vs-legacy comparisons
-/// (where legacy CPS can hit `MAX_CPS_DEPTH = 128`) and `false` for VM-vs-VM.
+/// Cross-checks `parse_spans` results (and optional full unmasked `TraceEvent` logs)
+/// with strict `MaxDepth` parity and strict `ParseError` detail parity.
 fn assert_parse_spans_oracle_parity(
     label: &str,
-    vm: &Result<SpanNode, ParseError>,
+    lhs: &Result<SpanNode, ParseError>,
     rhs: &Result<SpanNode, ParseError>,
-    vm_trace: Option<&[TraceEvent]>,
+    lhs_trace: Option<&[TraceEvent]>,
     rhs_trace: Option<&[TraceEvent]>,
-    strict_error_details: bool,
-    allow_rhs_max_depth: bool,
 ) {
-    match (vm, rhs) {
+    match (lhs, rhs) {
         (Ok(v), Ok(l)) => {
             assert_eq!(v, l, "{label}: SpanNode mismatch");
-            if let (Some(vt), Some(lt)) = (vm_trace, rhs_trace) {
+            if let (Some(vt), Some(lt)) = (lhs_trace, rhs_trace) {
                 assert_eq!(
-                    trace_keys(vt, allow_rhs_max_depth),
-                    trace_keys(lt, allow_rhs_max_depth),
+                    trace_keys(vt),
+                    trace_keys(lt),
                     "{label}: Match TraceEvent mismatch"
                 );
             }
         }
-        (Ok(_), Err(le))
-            if is_parse_limit(le.kind)
-                || (allow_rhs_max_depth && le.kind == ParseErrorKind::MaxDepth) => {}
+        (Ok(_), Err(le)) if is_parse_limit(le.kind) => {}
         (Err(ve), Ok(_)) if is_parse_limit(ve.kind) => {}
         (Err(ve), Err(le)) => {
-            if ve.kind == ParseErrorKind::MaxDepth
-                && le.kind != ParseErrorKind::MaxDepth
-                && !is_parse_limit(le.kind)
-            {
-                panic!("{label}: VM hit MaxDepth while rhs returned {le:?}");
-            }
-            if !is_parse_limit(ve.kind)
-                && !is_parse_limit(le.kind)
-                && !(allow_rhs_max_depth && le.kind == ParseErrorKind::MaxDepth)
-            {
+            if !is_parse_limit(ve.kind) && !is_parse_limit(le.kind) {
                 assert_eq!(
                     ve.kind, le.kind,
-                    "{label}: ParseErrorKind diverged: vm={ve:?} vs rhs={le:?}"
+                    "{label}: ParseErrorKind diverged: lhs={ve:?} vs rhs={le:?}"
                 );
-                if strict_error_details {
+                assert_eq!(
+                    ve.offset, le.offset,
+                    "{label}: ParseError offset diverged: lhs={ve:?} vs rhs={le:?}"
+                );
+                assert_eq!(
+                    ve.rule, le.rule,
+                    "{label}: ParseError rule diverged: lhs={ve:?} vs rhs={le:?}"
+                );
+                assert_eq!(
+                    ve.committed, le.committed,
+                    "{label}: ParseError committed diverged: lhs={ve:?} vs rhs={le:?}"
+                );
+                assert_eq!(
+                    ve.expected, le.expected,
+                    "{label}: ParseError expected diverged: lhs={ve:?} vs rhs={le:?}"
+                );
+                assert_eq!(
+                    ve.message, le.message,
+                    "{label}: ParseError message diverged: lhs={ve:?} vs rhs={le:?}"
+                );
+                if let (Some(vt), Some(lt)) = (lhs_trace, rhs_trace) {
                     assert_eq!(
-                        ve.offset, le.offset,
-                        "{label}: ParseError offset diverged: vm={ve:?} vs rhs={le:?}"
-                    );
-                    assert_eq!(
-                        ve.rule, le.rule,
-                        "{label}: ParseError rule diverged: vm={ve:?} vs rhs={le:?}"
-                    );
-                    assert_eq!(
-                        ve.committed, le.committed,
-                        "{label}: ParseError committed diverged: vm={ve:?} vs rhs={le:?}"
-                    );
-                    assert_eq!(
-                        ve.message, le.message,
-                        "{label}: ParseError message diverged: vm={ve:?} vs rhs={le:?}"
-                    );
-                }
-                if let (Some(vt), Some(lt)) = (vm_trace, rhs_trace) {
-                    assert_eq!(
-                        trace_keys(vt, allow_rhs_max_depth),
-                        trace_keys(lt, allow_rhs_max_depth),
+                        trace_keys(vt),
+                        trace_keys(lt),
                         "{label}: Fail TraceEvent mismatch"
                     );
                 }
             }
         }
-        (v, l) => panic!("{label}: parse_spans diverged: vm={v:?} vs rhs={l:?}"),
+        (v, l) => panic!("{label}: parse_spans diverged: lhs={v:?} vs rhs={l:?}"),
     }
 }
 
-/// Cross-checks `FlatScanResult` highlight scans.
-/// `allow_rhs_max_depth` must be `true` ONLY for VM-vs-legacy comparisons
-/// and `false` for VM-vs-VM comparisons.
+/// Cross-checks `FlatScanResult` highlight scans with strict `MaxDepth` parity.
 fn assert_flat_scan_oracle_parity(
     label: &str,
-    vm: &Result<FlatScanResult, RegexRuntimeError>,
+    lhs: &Result<FlatScanResult, RegexRuntimeError>,
     rhs: &Result<FlatScanResult, RegexRuntimeError>,
-    allow_rhs_max_depth: bool,
 ) {
-    match (vm, rhs) {
+    match (lhs, rhs) {
         (Ok(v), Ok(l)) => {
             let v_lim = v.truncated_by.as_ref().is_some_and(is_rt_limit);
-            let l_lim = l.truncated_by.as_ref().is_some_and(|e| {
-                is_rt_limit(e)
-                    || (allow_rhs_max_depth && matches!(e, RegexRuntimeError::MaxDepthExceeded))
-            });
-            if matches!(v.truncated_by, Some(RegexRuntimeError::MaxDepthExceeded))
-                && !l_lim
-                && !matches!(l.truncated_by, Some(RegexRuntimeError::MaxDepthExceeded))
-            {
-                panic!(
-                    "{label}: VM scan truncated by MaxDepth while rhs truncated_by={:?}",
-                    l.truncated_by
-                );
-            }
+            let l_lim = l.truncated_by.as_ref().is_some_and(is_rt_limit);
             if !v_lim && !l_lim {
                 assert_eq!(
                     v.truncated_by, l.truncated_by,
@@ -257,25 +145,14 @@ fn assert_flat_scan_oracle_parity(
                 assert_eq!(v.end_offset, l.end_offset, "{label}: end_offset mismatch");
             }
         }
-        (Ok(_), Err(le))
-            if is_rt_limit(le)
-                || (allow_rhs_max_depth && matches!(le, RegexRuntimeError::MaxDepthExceeded)) => {}
+        (Ok(_), Err(le)) if is_rt_limit(le) => {}
         (Err(ve), Ok(_)) if is_rt_limit(ve) => {}
         (Err(ve), Err(le)) => {
-            if matches!(ve, RegexRuntimeError::MaxDepthExceeded)
-                && !matches!(le, RegexRuntimeError::MaxDepthExceeded)
-                && !is_rt_limit(le)
-            {
-                panic!("{label}: VM scan hit MaxDepth while rhs returned {le:?}");
-            }
-            if !is_rt_limit(ve)
-                && !is_rt_limit(le)
-                && !(allow_rhs_max_depth && matches!(le, RegexRuntimeError::MaxDepthExceeded))
-            {
+            if !is_rt_limit(ve) && !is_rt_limit(le) {
                 assert_eq!(ve, le, "{label}: scan Err diverged");
             }
         }
-        (v, l) => panic!("{label}: scan diverged: vm={v:?} vs rhs={l:?}"),
+        (v, l) => panic!("{label}: scan diverged: lhs={v:?} vs rhs={l:?}"),
     }
 }
 
@@ -463,39 +340,52 @@ fuzz_target!(|data: &[u8]| {
         ..flags
     };
     if let Ok(rx_alt) = RegexProgram::compile(top_pat, flipped_ascii) {
-        let mut b_alt_vm = 10_000usize;
-        let vm_alt = rx_alt.find_first_bounded(text, &mut b_alt_vm, 64 * 1024);
-        let mut b_alt_leg = 10_000usize;
-        let leg_alt = legacy_oracle::find_first_bounded(&rx_alt, text, &mut b_alt_leg, 64 * 1024);
-        assert_rt_oracle_parity("standalone flipped_ascii find_first", &vm_alt, &leg_alt);
+        let mut b_alt = 10_000usize;
+        if let Ok(Some(m)) = rx_alt.find_first_bounded(text, &mut b_alt, 64 * 1024) {
+            assert!(m.start <= m.end && m.end <= text.len());
+            assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+        }
     }
 
     if let Ok(rx) = RegexProgram::compile(top_pat, flags) {
         let off = (flag_bits as usize) % text.len().saturating_add(1);
 
-        // Differential oracle: standalone RegexProgram VM vs legacy_oracle.
-        let mut b_ff_vm = 20_000usize;
-        let ff_vm = rx.find_first_bounded(text, &mut b_ff_vm, 64 * 1024);
-        let mut b_ff_leg = 20_000usize;
-        let ff_leg = legacy_oracle::find_first_bounded(&rx, text, &mut b_ff_leg, 64 * 1024);
-        assert_rt_oracle_parity("standalone find_first_bounded", &ff_vm, &ff_leg);
+        // Standalone RegexProgram APIs and span/boundary invariants.
+        let mut b_ff = 20_000usize;
+        let ff_res = rx.find_first_bounded(text, &mut b_ff, 64 * 1024);
+        if let Ok(Some(ref m)) = ff_res {
+            assert!(m.start <= m.end && m.end <= text.len());
+            assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+        }
 
-        let mut b_at_vm = 20_000usize;
-        let at_vm = rx.match_at_bounded(text, off, &mut b_at_vm, 64 * 1024);
-        let mut b_at_leg = 20_000usize;
-        let at_leg = legacy_oracle::match_at_bounded(&rx, text, off, &mut b_at_leg, 64 * 1024);
-        assert_rt_oracle_parity("standalone match_at_bounded", &at_vm, &at_leg);
+        let mut b_at = 20_000usize;
+        if let Ok(Some(m)) = rx.match_at_bounded(text, off, &mut b_at, 64 * 1024) {
+            assert!(m.start <= m.end && m.end <= text.len());
+            assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+        }
 
         let mut b_from = 20_000usize;
-        let _ = rx.find_from_bounded(text, off, &mut b_from, 64 * 1024);
-        let mut b_all = 20_000usize;
-        let _ = rx.find_all_bounded(text, &mut b_all, 64 * 1024);
+        let from_res = rx.find_from_bounded(text, off, &mut b_from, 64 * 1024);
+        if let Ok(Some(ref m)) = from_res {
+            assert!(m.start <= m.end && m.end <= text.len());
+            assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+        }
+        if off == 0 {
+            if let (Ok(a), Ok(b)) = (&ff_res, &from_res) {
+                assert_eq!(a, b, "find_first_bounded vs find_from_bounded(0) mismatch");
+            }
+        }
 
-        let mut b_rep_vm = 20_000usize;
-        let rep_vm = rx.replace_all_bounded(text, rep, &mut b_rep_vm, 64 * 1024);
-        let mut b_rep_leg = 20_000usize;
-        let rep_leg = legacy_oracle::replace_all_bounded(&rx, text, rep, &mut b_rep_leg, 64 * 1024);
-        assert_rt_oracle_parity("standalone replace_all_bounded", &rep_vm, &rep_leg);
+        let mut b_all = 20_000usize;
+        if let Ok(all) = rx.find_all_bounded(text, &mut b_all, 64 * 1024) {
+            for m in &all {
+                assert!(m.start <= m.end && m.end <= text.len());
+                assert!(text.is_char_boundary(m.start) && text.is_char_boundary(m.end));
+            }
+        }
+
+        let mut b_rep = 20_000usize;
+        let _ = rx.replace_all_bounded(text, rep, &mut b_rep, 64 * 1024);
 
         let mut g = BTreeMap::new();
         g.insert("top".to_string(), Arc::new(rx));
@@ -522,25 +412,22 @@ fuzz_target!(|data: &[u8]| {
         let mut lr_budget = 20_000usize;
         let _ = check_grammar_left_recursion_budgeted(&g, &mut lr_budget);
 
-        // Differential oracle: `parse_grammar` (traced and untraced) VM vs legacy_oracle.
+        // `parse_grammar` traced vs untraced parity.
         let mut b_pg_tr_vm = 20_000usize;
         let pg_tr_vm = parse_grammar(&g, "top", text, &mut b_pg_tr_vm, true);
         let mut b_pg_un_vm = 20_000usize;
         let pg_un_vm = parse_grammar(&g, "top", text, &mut b_pg_un_vm, false);
-        let mut b_pg_tr_leg = 20_000usize;
-        let pg_tr_leg = legacy_oracle::parse_grammar(&g, "top", text, &mut b_pg_tr_leg, true);
-        let mut b_pg_un_leg = 20_000usize;
-        let pg_un_leg = legacy_oracle::parse_grammar(&g, "top", text, &mut b_pg_un_leg, false);
-
-        assert_parse_grammar_oracle_parity("parse_grammar(traced)", &pg_tr_vm, &pg_tr_leg, true);
-        assert_parse_grammar_oracle_parity("parse_grammar(untraced)", &pg_un_vm, &pg_un_leg, false);
         match (&pg_tr_vm, &pg_un_vm) {
             (Ok((Some(t_node), _)), Ok((Some(u_node), _))) => {
                 assert_eq!(t_node, u_node, "traced vs untraced VM ParseNode mismatch");
             }
             (Ok((None, _)), Ok((None, _))) => {}
-            (Err(_), Err(_)) => {}
-            (Err(e), Ok(_)) if is_rt_limit(e) => {}
+            (Err(te), Err(ue)) => {
+                if !is_rt_limit(te) && !is_rt_limit(ue) {
+                    assert_eq!(te, ue, "traced vs untraced VM parse_grammar Err mismatch");
+                }
+            }
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) if is_rt_limit(e) => {}
             (t, u) => panic!("traced vs untraced VM parse_grammar diverged: {t:?} vs {u:?}"),
         }
 
@@ -550,40 +437,22 @@ fuzz_target!(|data: &[u8]| {
             ..GrammarOptions::default()
         };
 
-        // Differential oracle: `parse_grammar_spans` (traced & untraced) VM vs legacy_oracle.
+        // Uncompiled `parse_grammar_spans` traced vs untraced parity.
         let mut b_ps_tr_vm = 20_000usize;
         let (ps_tr_vm, ps_tr_vm_trace) =
             parse_grammar_spans(&g, "top", text, opts, &mut b_ps_tr_vm, true);
-        let mut b_ps_tr_leg = 20_000usize;
-        let (ps_tr_leg, ps_tr_leg_trace) =
-            legacy_oracle::parse_grammar_spans(&g, "top", text, opts, &mut b_ps_tr_leg, true);
-        assert_parse_spans_oracle_parity(
-            "parse_grammar_spans(traced)",
-            &ps_tr_vm,
-            &ps_tr_leg,
-            Some(&ps_tr_vm_trace),
-            Some(&ps_tr_leg_trace),
-            true,
-            true,
-        );
-
         let mut b_ps_un_vm = 20_000usize;
         let (ps_un_vm, _) = parse_grammar_spans(&g, "top", text, opts, &mut b_ps_un_vm, false);
-        let mut b_ps_un_leg = 20_000usize;
-        let (ps_un_leg, _) =
-            legacy_oracle::parse_grammar_spans(&g, "top", text, opts, &mut b_ps_un_leg, false);
         assert_parse_spans_oracle_parity(
-            "parse_grammar_spans(untraced)",
+            "parse_grammar_spans traced vs untraced",
+            &ps_tr_vm,
             &ps_un_vm,
-            &ps_un_leg,
             None,
             None,
-            true,
-            true,
         );
 
-        // Differential oracle: CompiledGrammar (Phase 2 LTM-DFA) vs CompiledGrammar::without_ltm_dfa
-        // (Phase 1 VM) vs legacy_oracle + uncompiled VM + flatten_non_overlapping
+        // Differential oracle: CompiledGrammar (DFA-enabled) vs CompiledGrammar::without_ltm_dfa
+        // (DFA-disabled VM) vs uncompiled VM + flatten_non_overlapping
         // + partial-window SliceContext + IncrementalHighlighter.
         let mut compile_budget = 50_000usize;
         if let Ok(cg) = CompiledGrammar::compile_budgeted(g.clone(), &mut compile_budget) {
@@ -610,8 +479,6 @@ fuzz_target!(|data: &[u8]| {
                 &cmp_nodfa_res,
                 None,
                 None,
-                true,
-                false,
             );
             assert_parse_spans_oracle_parity(
                 "CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) parse_spans_traced",
@@ -619,17 +486,6 @@ fuzz_target!(|data: &[u8]| {
                 &cmp_nodfa_tr_res,
                 Some(&cmp_tr_trace),
                 Some(&cmp_nodfa_tr_trace),
-                true,
-                false,
-            );
-            assert_parse_spans_oracle_parity(
-                "CompiledGrammar::parse_spans vs legacy_oracle",
-                &cmp_res,
-                &ps_un_leg,
-                None,
-                None,
-                true,
-                true,
             );
             assert_parse_spans_oracle_parity(
                 "CompiledGrammar::parse_spans vs uncompiled VM",
@@ -637,8 +493,6 @@ fuzz_target!(|data: &[u8]| {
                 &ps_un_vm,
                 None,
                 None,
-                true,
-                false,
             );
             assert_parse_spans_oracle_parity(
                 "CompiledGrammar::parse_spans_traced vs uncompiled VM",
@@ -646,8 +500,6 @@ fuzz_target!(|data: &[u8]| {
                 &ps_tr_vm,
                 Some(&cmp_tr_trace),
                 Some(&ps_tr_vm_trace),
-                true,
-                false,
             );
 
             if let Some(top_id) = cg.rule_id("top") {
@@ -658,18 +510,6 @@ fuzz_target!(|data: &[u8]| {
                         rule_ids.insert(name.to_string(), rid);
                     }
                 }
-                let mut b_scan_leg = 20_000usize;
-                let scan_leg = legacy_oracle::scan_grammar_highlights_prechecked(
-                    &g,
-                    &rule_ids,
-                    "top",
-                    text,
-                    0,
-                    text.len(),
-                    SliceContext::full_document(),
-                    opts,
-                    &mut b_scan_leg,
-                );
                 let mut b_scan_u = 20_000usize;
                 let scan_u = scan_grammar_highlights_prechecked(
                     &g,
@@ -703,28 +543,14 @@ fuzz_target!(|data: &[u8]| {
                     &mut b_scan_nd,
                 );
                 assert_flat_scan_oracle_parity(
-                    "full scan_grammar_highlights_prechecked vs legacy_oracle",
-                    &scan_u,
-                    &scan_leg,
-                    true,
-                );
-                assert_flat_scan_oracle_parity(
-                    "full CompiledGrammar::scan_highlights vs legacy_oracle",
-                    &scan_c,
-                    &scan_leg,
-                    true,
-                );
-                assert_flat_scan_oracle_parity(
                     "full CompiledGrammar::scan_highlights vs uncompiled VM",
                     &scan_c,
                     &scan_u,
-                    false,
                 );
                 assert_flat_scan_oracle_parity(
                     "full CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) scan_highlights",
                     &scan_c,
                     &scan_nd,
-                    false,
                 );
                 if let Some(tok_id) = cg.rule_id("tok") {
                     let mut b_tok_c = 20_000usize;
@@ -751,7 +577,6 @@ fuzz_target!(|data: &[u8]| {
                         "full proto tok CompiledGrammar(DFA) vs CompiledGrammar(no-DFA)",
                         &tok_c,
                         &tok_nd,
-                        false,
                     );
                 }
                 if let Ok(ref sc) = scan_c {
@@ -775,7 +600,7 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
 
-                // Non-full partial-window SliceContext parity check against legacy_oracle.
+                // Non-full partial-window SliceContext parity check across DFA, no-DFA, and uncompiled VM.
                 let bounds: Vec<usize> = text
                     .char_indices()
                     .map(|(i, _)| i)
@@ -792,18 +617,6 @@ fuzz_target!(|data: &[u8]| {
                         prev_char: text[..win_start].chars().next_back(),
                         next_char: text[win_end..].chars().next(),
                     };
-                    let mut b_pl = 20_000usize;
-                    let pl = legacy_oracle::scan_grammar_highlights_prechecked(
-                        &g,
-                        &rule_ids,
-                        "top",
-                        slice,
-                        0,
-                        slice.len(),
-                        sctx,
-                        opts,
-                        &mut b_pl,
-                    );
                     let mut b_pu = 20_000usize;
                     let pu = scan_grammar_highlights_prechecked(
                         &g,
@@ -837,28 +650,14 @@ fuzz_target!(|data: &[u8]| {
                         &mut b_pnd,
                     );
                     assert_flat_scan_oracle_parity(
-                        "partial SliceContext uncompiled VM vs legacy_oracle",
-                        &pu,
-                        &pl,
-                        true,
-                    );
-                    assert_flat_scan_oracle_parity(
-                        "partial SliceContext CompiledGrammar vs legacy_oracle",
-                        &pc,
-                        &pl,
-                        true,
-                    );
-                    assert_flat_scan_oracle_parity(
                         "partial SliceContext CompiledGrammar vs uncompiled VM",
                         &pc,
                         &pu,
-                        false,
                     );
                     assert_flat_scan_oracle_parity(
                         "partial SliceContext CompiledGrammar(DFA) vs CompiledGrammar(no-DFA)",
                         &pc,
                         &pnd,
-                        false,
                     );
                 }
 

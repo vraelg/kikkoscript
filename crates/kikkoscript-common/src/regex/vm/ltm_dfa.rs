@@ -8,7 +8,7 @@
 //!
 //! Safety invariants: `#![forbid(unsafe_code)]`, `#![no_std]` + `alloc`, `Send + Sync`.
 //! Every allocation and inner loop is pre-charged and step-metered; overflows
-//! fail closed (`Ok(None)`) cleanly to the Phase 1 bytecode prober.
+//! fail closed (`Ok(None)`) cleanly to the bytecode LTM prober.
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
@@ -111,13 +111,26 @@ impl DfaScratch {
     #[inline] pub(super) fn clear_attempt(&mut self) { self.touched.clear(); }
 
     pub(super) fn trim_for_reuse(&mut self, max_flat_bytes: usize) {
-        fn trim<T>(v: &mut Vec<T>, max_b: usize) {
+        fn trim<T>(v: &mut Vec<T>, max_b: usize) -> bool {
             let e = core::mem::size_of::<T>();
-            if v.capacity().saturating_mul(e) > max_b { v.clear(); v.shrink_to(max_b / e); }
+            if v.capacity().saturating_mul(e) > max_b {
+                v.clear();
+                v.shrink_to(max_b / e);
+                true
+            } else {
+                false
+            }
         }
         self.touched.clear();
-        trim(&mut self.stamp, max_flat_bytes);
-        trim(&mut self.best, max_flat_bytes);
+        let trimmed_stamp = trim(&mut self.stamp, max_flat_bytes);
+        let trimmed_best = trim(&mut self.best, max_flat_bytes);
+        if trimmed_stamp && !trimmed_best {
+            self.best.clear();
+            self.best.shrink_to(self.stamp.capacity());
+        } else if trimmed_best && !trimmed_stamp {
+            self.stamp.clear();
+            self.stamp.shrink_to(self.best.capacity());
+        }
         trim(&mut self.touched, max_flat_bytes);
     }
 
@@ -133,7 +146,10 @@ impl DfaScratch {
     pub(super) fn prepare(&mut self, num_branches: usize, alloc_used: &mut usize, alloc_budget: usize) -> bool {
         use core::mem::size_of;
         self.touched.clear();
-        if self.stamp.len() < num_branches || self.touched.capacity() < num_branches {
+        if self.stamp.len() < num_branches
+            || self.best.len() < num_branches
+            || self.touched.capacity() < num_branches
+        {
             let delta = num_branches.saturating_sub(self.stamp.capacity()).saturating_mul(size_of::<u32>())
                 .saturating_add(num_branches.saturating_sub(self.best.capacity()).saturating_mul(size_of::<(usize, usize)>()))
                 .saturating_add(num_branches.saturating_sub(self.touched.capacity()).saturating_mul(size_of::<u16>()));
@@ -143,7 +159,8 @@ impl DfaScratch {
             if self.stamp.capacity() < num_branches { self.stamp.reserve_exact(num_branches - self.stamp.len()); }
             if self.best.capacity() < num_branches { self.best.reserve_exact(num_branches - self.best.len()); }
             if self.touched.capacity() < num_branches { self.touched.reserve_exact(num_branches); }
-            if self.stamp.len() < num_branches { self.stamp.resize(num_branches, 0); self.best.resize(num_branches, (0, 0)); }
+            if self.stamp.len() < num_branches { self.stamp.resize(num_branches, 0); }
+            if self.best.len() < num_branches { self.best.resize(num_branches, (0, 0)); }
         }
         let next_gen = self.gen.wrapping_add(1);
         if next_gen == 0 { self.stamp.fill(0); self.gen = 1; } else { self.gen = next_gen; }
@@ -254,7 +271,7 @@ fn can_run_dfa(dfa: &LtmDfa, input: &str, match_end: usize, rule_depth: usize, m
 }
 
 /// Shared pre-multiplied byte scan kernel. Returns `Ok(true)` if scanning completed
-/// normally, `Ok(false)` to fall back to the Phase 1 VM prober, or `Err(StepBudgetExceeded)`.
+/// normally, `Ok(false)` to fall back to the bytecode VM prober, or `Err(StepBudgetExceeded)`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
@@ -461,15 +478,15 @@ struct LowerCtx {
 #[derive(Clone, Copy)]
 struct TailInfo {
     is_empty: bool, only_trailing_guards: bool, trailing_guards: u8, immediate_lazy: bool,
-    first_mask: UnitMask, nullable: bool, has_anchor: bool,
+    trailing_cap_bounds: bool, first_mask: UnitMask, nullable: bool, has_anchor: bool,
 }
 
 impl TailInfo {
-    const EMPTY: Self = TailInfo { is_empty: true, only_trailing_guards: false, trailing_guards: GUARD_NONE, immediate_lazy: false, first_mask: UnitMask::EMPTY, nullable: true, has_anchor: false };
-    const IMMEDIATE_LAZY: Self = TailInfo { is_empty: false, only_trailing_guards: false, trailing_guards: GUARD_NONE, immediate_lazy: true, first_mask: UnitMask::EMPTY, nullable: true, has_anchor: false };
-    #[inline] const fn trailing_guard(guards: u8) -> Self { TailInfo { is_empty: false, only_trailing_guards: true, trailing_guards: guards, immediate_lazy: false, first_mask: UnitMask::EMPTY, nullable: true, has_anchor: true } }
+    const EMPTY: Self = TailInfo { is_empty: true, only_trailing_guards: false, trailing_guards: GUARD_NONE, immediate_lazy: false, trailing_cap_bounds: false, first_mask: UnitMask::EMPTY, nullable: true, has_anchor: false };
+    const IMMEDIATE_LAZY: Self = TailInfo { is_empty: false, only_trailing_guards: false, trailing_guards: GUARD_NONE, immediate_lazy: true, trailing_cap_bounds: false, first_mask: UnitMask::EMPTY, nullable: true, has_anchor: false };
+    #[inline] const fn trailing_guard(guards: u8, trailing_cap_bounds: bool) -> Self { TailInfo { is_empty: false, only_trailing_guards: true, trailing_guards: guards, immediate_lazy: false, trailing_cap_bounds, first_mask: UnitMask::EMPTY, nullable: true, has_anchor: true } }
     #[inline] const fn prepend(m: UnitMask, n: bool, a: bool, next: Self) -> Self {
-        TailInfo { is_empty: false, only_trailing_guards: false, trailing_guards: GUARD_NONE, immediate_lazy: false, first_mask: if n { m.union(next.first_mask) } else { m }, nullable: n && next.nullable, has_anchor: a || next.has_anchor }
+        TailInfo { is_empty: false, only_trailing_guards: false, trailing_guards: GUARD_NONE, immediate_lazy: false, trailing_cap_bounds: next.trailing_cap_bounds, first_mask: if n { m.union(next.first_mask) } else { m }, nullable: n && next.nullable, has_anchor: a || next.has_anchor }
     }
 }
 
@@ -516,7 +533,10 @@ fn single_root_subrule(mut node: &RxNode, name_to_id: &BTreeMap<String, RuleId>)
             RxNode::Subrule { name, silent: false, zero_width: false, negated: false, args } if args.is_empty() => {
                 return name_to_id.get(name.as_str()).copied();
             }
-            RxNode::Builtin(cls) => return name_to_id.get(builtin_class_name(*cls)).copied(),
+            RxNode::Builtin(cls) => {
+                if *cls == BuiltinClass::Ws { return None; }
+                return name_to_id.get(builtin_class_name(*cls)).copied();
+            }
             _ => return None,
         }
     }
@@ -649,16 +669,23 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
         Some((mask, na, um))
     }
 
-    fn is_ltm_empty_node(&mut self, node: &RxNode) -> BuildRes<bool> {
+    /// Returns `(is_empty, has_cap_bounds)` for nodes that consume zero input in LTM.
+    fn is_ltm_empty_node(&mut self, node: &RxNode) -> BuildRes<(bool, bool)> {
         self.budget.step()?;
         match node {
-            RxNode::Empty | RxNode::CaptureStart | RxNode::CaptureEnd => Ok(true),
-            RxNode::Literal(s) => Ok(s.is_empty()),
+            RxNode::Empty => Ok((true, false)),
+            RxNode::CaptureStart | RxNode::CaptureEnd => Ok((true, true)),
+            RxNode::Literal(s) => Ok((s.is_empty(), false)),
             RxNode::Seq(xs) => {
-                for x in xs { if !self.is_ltm_empty_node(x)? { return Ok(false); } }
-                Ok(true)
+                let mut has_cap_bounds = false;
+                for x in xs {
+                    let (empty, cap) = self.is_ltm_empty_node(x)?;
+                    if !empty { return Ok((false, false)); }
+                    has_cap_bounds |= cap;
+                }
+                Ok((true, has_cap_bounds))
             }
-            _ => Ok(false),
+            _ => Ok((false, false)),
         }
     }
 
@@ -683,7 +710,9 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
             },
             RxNode::LogicalNewline => Some((UnitMask { ascii: BUILTIN_ASCII_MASK[BuiltinClass::VSpace as usize], non_ascii: true }, false, false)),
             RxNode::Builtin(c) => {
-                if let Some(&rid) = self.name_to_id.get(builtin_class_name(*c)) {
+                if *c == BuiltinClass::Ws {
+                    None
+                } else if let Some(&rid) = self.name_to_id.get(builtin_class_name(*c)) {
                     let fs = self.rules[rid.0 as usize].first_set;
                     Some((UnitMask { ascii: fs.ascii_mask, non_ascii: fs.matches_non_ascii }, fs.nullable, true))
                 } else if *c == BuiltinClass::Ident {
@@ -806,6 +835,7 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
                 self.compact_frontier(out)
             }
             RxNode::Builtin(cls) => {
+                if *cls == BuiltinClass::Ws { return Err(BuildAbort::FailClosed); }
                 if let Some(&rid) = self.name_to_id.get(builtin_class_name(*cls)) {
                     bflags.non_silent_subrules = bflags.non_silent_subrules.saturating_add(1);
                     return self.build_inlined_subrule(rid, frontier, ctx, bflags);
@@ -843,7 +873,10 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
             }
             RxNode::AltLongest(branches) => {
                 if branches.is_empty() { return Ok(Vec::new()); }
-                if branches.len() == 1 { return self.build_node(&branches[0], frontier, LowerCtx { in_seq: false, ..ctx }, bflags); }
+                let forbid_ambiguous = ctx.forbid_ambiguous || !ctx.at_tail;
+                if branches.len() == 1 {
+                    return self.build_node(&branches[0], frontier, LowerCtx { in_seq: false, forbid_ambiguous, ..ctx }, bflags);
+                }
                 if !ctx.flags.ratchet { bflags.has_non_ratchet_alt = true; }
                 if !ctx.at_tail || ctx.forbid_ambiguous {
                     let mut seen_mask = UnitMask::EMPTY;
@@ -853,7 +886,7 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
                         seen_mask = seen_mask.union(m);
                     }
                 }
-                let br_ctx = LowerCtx { in_seq: false, outer_stop_first: None, ..ctx };
+                let br_ctx = LowerCtx { in_seq: false, forbid_ambiguous, outer_stop_first: None, ..ctx };
                 let mut all_exits = Vec::new();
                 for br in branches {
                     let mut br_in = Vec::with_capacity(frontier.len());
@@ -897,7 +930,7 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
 
     /// Precomputes suffix `TailInfo` in a single O(L) backward pass and lowers each item.
     fn build_seq(&mut self, items: &[RxNode], mut frontier: Vec<(u16, LitState)>, ctx: LowerCtx, bflags: &mut BranchFlags) -> BuildRes<Vec<(u16, LitState)>> {
-        if items.is_empty() { return Ok(frontier); }
+        if items.is_empty() || frontier.is_empty() { return Ok(frontier); }
         let eff_len = items.iter().position(|x| matches!(x, RxNode::Quant { mode: QuantMode::Lazy, .. })).map_or(items.len(), |i| i + 1);
         self.budget.charge(eff_len.saturating_mul(core::mem::size_of::<Option<TailInfo>>()), false)?;
         let (mut tails, mut suffix_tail) = (vec![None; eff_len], Some(TailInfo::EMPTY));
@@ -906,25 +939,31 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
             tails[k] = suffix_tail;
             if k == 0 { break; }
             let item = &items[k];
-            if self.is_ltm_empty_node(item)? { continue; }
+            let (empty, cap_bounds) = self.is_ltm_empty_node(item)?;
+            if empty {
+                if cap_bounds {
+                    if let Some(st) = suffix_tail.as_mut() { st.trailing_cap_bounds = true; }
+                }
+                continue;
+            }
             if matches!(item, RxNode::Quant { mode: QuantMode::Lazy, .. }) { suffix_tail = Some(TailInfo::IMMEDIATE_LAZY); continue; }
             if let (RxNode::Anchor(a), Some(nt)) = (item, suffix_tail) {
                 if let Some(g) = trailing_anchor_guard(*a) {
-                    if nt.is_empty || nt.immediate_lazy || nt.only_trailing_guards { suffix_tail = Some(TailInfo::trailing_guard(nt.trailing_guards | g)); continue; }
+                    if nt.is_empty || nt.immediate_lazy || nt.only_trailing_guards { suffix_tail = Some(TailInfo::trailing_guard(nt.trailing_guards | g, nt.trailing_cap_bounds)); continue; }
                 }
             }
             suffix_tail = suffix_tail.and_then(|nt| self.conservative_first_info(item, ctx.flags, 0).transpose().map(|r| r.map(|(m, n, a)| TailInfo::prepend(m, n, a, nt)))).transpose()?;
         }
 
         for idx in 0..eff_len {
-            if frontier.is_empty() { return Ok(frontier); }
             let (item, rest) = (&items[idx], &items[idx + 1..]);
             if let RxNode::Anchor(a) = item {
                 if !ctx.at_tail || !ctx.allow_barriers { return Err(BuildAbort::FailClosed); }
                 let mut guard = trailing_anchor_guard(*a).ok_or(BuildAbort::FailClosed)?;
                 for later in rest {
-                    if self.is_ltm_empty_node(later)? {
-                        if matches!(later, RxNode::CaptureStart | RxNode::CaptureEnd) { bflags.has_cap_bounds = true; }
+                    let (empty, cap_bounds) = self.is_ltm_empty_node(later)?;
+                    if empty {
+                        bflags.has_cap_bounds |= cap_bounds;
                     } else if matches!(later, RxNode::Quant { mode: QuantMode::Lazy, .. }) {
                         bflags.has_tail = true; break;
                     } else if let RxNode::Anchor(a2) = later {
@@ -947,6 +986,18 @@ impl<'a, 'b, 'c> NfaBuilder<'a, 'b, 'c> {
                     && ctx.at_tail && ti.only_trailing_guards && ti.trailing_guards == GUARD_RIGHT_WORD_BOUNDARY;
                 let item_ctx = LowerCtx { at_tail: ident_rwb || item_at_tail, in_seq: true, outer_stop_first: if ident_rwb { None } else { item_outer_stop }, ..ctx };
                 frontier = self.build_node(item, frontier, item_ctx, bflags)?;
+            }
+            if frontier.is_empty() {
+                if idx + 1 < eff_len {
+                    if ti.immediate_lazy {
+                        if !ctx.allow_barriers { return Err(BuildAbort::FailClosed); }
+                        bflags.has_tail = true;
+                    } else if !ti.is_empty {
+                        bflags.has_tail = true;
+                    }
+                    bflags.has_cap_bounds |= ti.trailing_cap_bounds;
+                }
+                return Ok(frontier);
             }
         }
         Ok(frontier)
@@ -1200,12 +1251,15 @@ fn subset_construct(
         let mut acc_work = 0usize;
         for &nid in &worklist[sid] {
             acc_work += 1;
-            if (acc_work & 63) == 0 { budget.step()?; }
             if let Some(acc) = nodes[nid as usize].accept {
                 acc_work += acc_buf.len() >> 3;
                 if let Some(ex) = acc_buf.iter_mut().find(|a| a.branch_idx == acc.branch_idx && a.guard == acc.guard) {
                     if acc.lit_prefix > ex.lit_prefix { ex.lit_prefix = acc.lit_prefix; }
                 } else { acc_buf.push(acc); }
+            }
+            while acc_work >= 64 {
+                acc_work -= 64;
+                budget.step()?;
             }
         }
         if acc_buf.len() > 1 {

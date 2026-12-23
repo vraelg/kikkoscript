@@ -31,10 +31,6 @@ mod ast;
 mod compiled;
 mod grammar;
 mod highlight;
-#[doc(hidden)]
-pub mod legacy_oracle;
-#[allow(dead_code)]
-mod matcher;
 mod parser;
 mod program;
 mod types;
