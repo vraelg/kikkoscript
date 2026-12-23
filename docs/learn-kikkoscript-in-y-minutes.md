@@ -1066,12 +1066,12 @@ record Ini-Actions = {
 }
 
 actions = Ini-Actions {
-    pair = ctx -> (ctx.captures |> map-get 'k' |> unwrap-or '') ~ '=' ~ (ctx.captures |> map-get 'v' |> unwrap-or ''),
-    hdr = ctx -> '[' ~ (ctx.captures |> map-get 'name' |> unwrap-or '') ~ ']',
-    top = ctx -> ctx.children-made |> map ((_, v) -> v) |> str-join ' ',
+    pair = ctx -> (ctx.captures |> map-get 'k' |> option-or '') ~ '=' ~ (ctx.captures |> map-get 'v' |> option-or ''),
+    hdr = ctx -> '[' ~ (ctx.captures |> map-get 'name' |> option-or '') ~ ']',
+    top = ctx -> ctx.children-made |> map .1 |> str-join ' ',
 }
-use std.grammar.{ grammar-parse-with-result }
-parsed = "[net]\nport = 443" |> grammar-parse-with-result Ini 'top' actions (_ -> '')
+use std.grammar.{ parse-with-result }
+parsed = "[net]\nport = 443" |> parse-with-result Ini 'top' actions (_ -> '')
 assert-eq parsed (Ok '[net] port=443')
 ```
 
@@ -1090,7 +1090,7 @@ Once you know the language, if you are already familiar with embedding Lua via
 | Comments | `-- line`, `--[[ block ]]` | `;` / `;;` line (including inside `/regex/` & `grammar`), `;;;` / `;;;;` doc-comment, `#_` discard |
 | Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable), `mut x = 1` and `x := 2` |
 | Blocks | `do ... end`, `function ... end` | `do ... end` everywhere; `-> do ... end` thunks |
-| Indexing | 1-based (`t[1]`) | 0-based (`nth 0 xs`) |
+| Indexing | 1-based (`t[1]`) | 0-based (`list-get 0 xs`, raising `nth 0 xs`) |
 | Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `List[a]`, `record Name = { ... }`, `{ :k v }` / `#:ns{...}` `Map`, `#{...}` `Set`, `:keyword` |
 | Nil / Errors | `nil`, `error()`, `pcall()` (stack unwound) | `Some`/`None`, `Ok`/`Err`, `raise`/`on-restart`/`on-raise` |
 | Sandbox Model | `Lua::new()` then strip `os`/`io`/`debug` | `Host::sandbox(steps)` starts sealed; grant effects explicitly |

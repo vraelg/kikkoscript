@@ -124,9 +124,10 @@ pub struct MacroEntry {
     /// Dotted module path visible at the call site (e.g. `["math"]` or
     /// `["outer", "inner"]`), populated when imported via `use`.
     pub qualify_path: Vec<String>,
-    /// `true` when the macro's definition explicitly accepts zero arguments
-    /// (`[] -> ...`, `[.._] -> ...`, or `_ -> ...`), permitting unparenthesized
-    /// bare-identifier expansion when not shadowed by a lexical binding.
+    /// `true` when the macro's expanded definition accepts zero arguments
+    /// (`[] -> ...`, `[.._] -> ...`, `[..args] -> ...`, `[..] -> ...`, or
+    /// `_ -> ...`), permitting unparenthesized bare-identifier expansion when
+    /// not shadowed by a lexical binding.
     pub accepts_zero_args: bool,
 }
 
@@ -422,8 +423,12 @@ impl Expander {
         let mut exported = if private_by_default || pub_state.is_some() {
             filter_pub_macro_exports(&mut out_lines, raw_macros, raw_submodules, pub_state.as_deref())
         } else {
+            let macros = raw_macros
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with("__"))
+                .collect();
             let mut mm = MacroModule {
-                macros: raw_macros,
+                macros,
                 submodules: raw_submodules,
                 hidden_submodules: HashMap::new(),
             };
@@ -1954,7 +1959,6 @@ impl Expander {
         }
 
         let rhs_tokens = tokens[3..].to_vec();
-        let accepts_zero_args = macro_rhs_accepts_zero_args(&rhs_tokens);
         let rhs_span = Spanned::build(&rhs_tokens).unwrap_or_else(|| line_span.clone());
 
         // Allow a macro body to use previously defined macros.
@@ -1963,6 +1967,7 @@ impl Expander {
             rhs_span.clone(),
         );
         let expanded_rhs = self.walk(rhs_block, depth)?;
+        let accepts_zero_args = macro_tree_accepts_zero_args(&expanded_rhs.item);
 
         self.total_expansions += 1;
         if self.total_expansions > MAX_TOTAL_EXPANSIONS {
@@ -2087,7 +2092,7 @@ impl Expander {
             ));
         }
 
-        let mut span_table: Vec<Span> = Vec::new();
+        let mut span_table: Vec<SpanTableEntry> = Vec::new();
         let encoded_args = Data::list(
             args.iter()
                 .map(|arg| encode_spanned_tree(arg, &mut span_table))
@@ -2190,14 +2195,29 @@ fn stamp_macro_origin(
     }
 }
 
+/// Private span-table entry created during one macro invocation so caller
+/// spans and exact operator spacing round-trip through `{ item, span }`
+/// without adding undeclared fields to `Spanned-Token`.
+struct SpanTableEntry {
+    span: Span,
+    op: Option<(String, i64)>,
+}
+
 /// Encodes a caller [`Spanned<TokenTree>`] into KikkoScript runtime [`Data`]
 /// as `{ item: <TokenTree>, span: <span_id> }`, recording the original [`Span`]
-/// in `span_table` so diagnostics and hygiene survive macro round-trips.
-fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) -> Data {
+/// in `span_table` so diagnostics, hygiene, and operator spacing survive macro
+/// round-trips.
+fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<SpanTableEntry>) -> Data {
     let span_id = span_table.len() as i64;
-    span_table.push(tree.span.clone());
+    let op_meta = match &tree.item {
+        TokenTree::Op(s, spacing) => Some((s.clone(), spacing.to_tag())),
+        _ => None,
+    };
+    span_table.push(SpanTableEntry {
+        span: tree.span.clone(),
+        op: op_meta,
+    });
 
-    let mut op_spacing: Option<OpSpacing> = None;
     let item = match &tree.item {
         TokenTree::Block(lines) => Data::label(
             "Block",
@@ -2280,8 +2300,7 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
         TokenTree::Iden(s) => Data::label("Iden", Data::string(s.clone())),
         TokenTree::Label(s) => Data::label("Label", Data::string(s.clone())),
         TokenTree::Op(s, spacing) => {
-            op_spacing = Some(*spacing);
-            Data::label("Op", Data::string(s.clone()))
+            Data::label(op_variant_tag(s, *spacing), Data::string(s.clone()))
         }
         TokenTree::Lit(lit) => Data::label("Lit", lit_to_data(lit)),
     };
@@ -2289,9 +2308,6 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
     let mut fields = BTreeMap::new();
     fields.insert("item".into(), item);
     fields.insert("span".into(), Data::Integer(span_id));
-    if let Some(sp) = op_spacing {
-        fields.insert("spacing".into(), Data::Integer(sp.to_tag()));
-    }
     Data::record(fields)
 }
 
@@ -2302,7 +2318,7 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
 /// `Err msg` (which raises a compile-time [`Syntax`] error at `call_span`).
 fn decode_raw_tree(
     data: Data,
-    span_table: &[Span],
+    span_table: &[SpanTableEntry],
     call_span: &Span,
     is_caller_origin: bool,
     remaining_nodes: &mut usize,
@@ -2359,15 +2375,12 @@ fn decode_raw_tree(
                     call_span,
                 )
             })?;
-            let (node_span, caller) = match map.get("span") {
+            let (node_span, caller, span_op) = match map.get("span") {
                 Some(Data::Integer(id)) if *id >= 0 && (*id as usize) < span_table.len() => {
-                    (span_table[*id as usize].clone(), true)
+                    let entry = &span_table[*id as usize];
+                    (entry.span.clone(), true, entry.op.as_ref())
                 }
-                _ => (call_span.clone(), false),
-            };
-            let record_spacing = match map.get("spacing") {
-                Some(Data::Integer(tag)) => OpSpacing::from_tag(*tag),
-                _ => None,
+                _ => (call_span.clone(), false, None),
             };
             let mut decoded = decode_raw_tree(
                 item,
@@ -2377,10 +2390,13 @@ fn decode_raw_tree(
                 remaining_nodes,
                 depth + 1,
             )?;
-            if let (Some(sp), RawKind::Op(_, ref mut cur_sp)) = (record_spacing, &mut decoded.kind)
+            if let (Some((orig_op, orig_tag)), RawKind::Op(ref op, ref mut cur_sp)) =
+                (span_op, &mut decoded.kind)
             {
-                if cur_sp.is_synthetic() {
-                    *cur_sp = sp;
+                if cur_sp.is_synthetic() && orig_op == op {
+                    if let Some(orig_sp) = OpSpacing::from_tag(*orig_tag) {
+                        *cur_sp = orig_sp;
+                    }
                 }
             }
             Ok(decoded)
@@ -2662,7 +2678,7 @@ fn decode_raw_tree(
 fn decode_raw_list(
     data: Data,
     tag: &str,
-    span_table: &[Span],
+    span_table: &[SpanTableEntry],
     call_span: &Span,
     remaining_nodes: &mut usize,
     depth: usize,
@@ -3186,9 +3202,44 @@ fn is_fn_equation_lhs_tokens(lhs: &[Spanned<TokenTree>]) -> bool {
     true
 }
 
+/// Returns `true` when an expanded macro RHS tree evaluates to a lambda that
+/// accepts zero arguments, unwrapping single-element `Block` or `Form` wrappers
+/// and inspecting the final non-empty statement of a `Block`.
+fn macro_tree_accepts_zero_args(mut tree: &TokenTree) -> bool {
+    loop {
+        match tree {
+            TokenTree::Block(lines) => {
+                let Some(last_line) = lines.iter().rev().find(|l| !l.item.is_empty()) else {
+                    return false;
+                };
+                if last_line.item.len() == 1
+                    && matches!(last_line.item[0].item, TokenTree::Block(_) | TokenTree::Form(_))
+                {
+                    tree = &last_line.item[0].item;
+                    continue;
+                }
+                return macro_rhs_accepts_zero_args(&last_line.item);
+            }
+            TokenTree::Form(items) => {
+                if items.len() == 1
+                    && matches!(items[0].item, TokenTree::Block(_) | TokenTree::Form(_))
+                {
+                    tree = &items[0].item;
+                    continue;
+                }
+                return macro_rhs_accepts_zero_args(items);
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Returns `true` when `macro name = <rhs>` explicitly accepts zero arguments
-/// (`[] -> ...`, `[.._] -> ...`, or `_ -> ...`).
+/// (`[] -> ...`, `[.._] -> ...`, `[..args] -> ...`, `[..] -> ...`, or `_ -> ...`).
 fn macro_rhs_accepts_zero_args(rhs: &[Spanned<TokenTree>]) -> bool {
+    if rhs.len() == 1 && matches!(rhs[0].item, TokenTree::Block(_) | TokenTree::Form(_)) {
+        return macro_tree_accepts_zero_args(&rhs[0].item);
+    }
     if rhs.len() < 2 || !matches!(&rhs[1].item, TokenTree::Op(op, _) if op == "->") {
         return false;
     }
@@ -3197,7 +3248,7 @@ fn macro_rhs_accepts_zero_args(rhs: &[Spanned<TokenTree>]) -> bool {
             items.is_empty()
                 || (items.len() == 2
                     && matches!(&items[0].item, TokenTree::Op(op, _) if op == "..")
-                    && matches!(&items[1].item, TokenTree::Iden(s) if s == "_"))
+                    && matches!(&items[1].item, TokenTree::Iden(_)))
                 || (items.len() == 1
                     && matches!(&items[0].item, TokenTree::Op(op, _) if op == ".."))
         }
@@ -4257,6 +4308,19 @@ fn is_spacing_sensitive_op(op: &str) -> bool {
     )
 }
 
+fn op_variant_tag(op: &str, spacing: OpSpacing) -> &'static str {
+    if is_spacing_sensitive_op(op) {
+        match spacing {
+            OpSpacing::Prefix => "Op-Prefix",
+            OpSpacing::Tight => "Op-Tight",
+            OpSpacing::Postfix => "Op-Postfix",
+            OpSpacing::Spaced | OpSpacing::Synthetic => "Op",
+        }
+    } else {
+        "Op"
+    }
+}
+
 fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syntax> {
     let sp = &node.span;
     match &node.item {
@@ -4276,16 +4340,7 @@ fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syn
             } else {
                 s.clone()
             };
-            let tag = if is_spacing_sensitive_op(&rendered) {
-                match spacing {
-                    OpSpacing::Prefix => "Op-Prefix",
-                    OpSpacing::Tight => "Op-Tight",
-                    OpSpacing::Postfix => "Op-Postfix",
-                    OpSpacing::Spaced | OpSpacing::Synthetic => "Op",
-                }
-            } else {
-                "Op"
-            };
+            let tag = op_variant_tag(&rendered, *spacing);
             Ok(make_tag_app(
                 tag,
                 Spanned::new(TokenTree::Lit(Lit::String(rendered)), sp.clone()),
@@ -4584,5 +4639,366 @@ fn find_if_cond_macro_end(
                     )
             })
             .map(|rel| arg_start + rel),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::Source,
+        compiler::{Lexer, Parser, Reader},
+    };
+
+    fn read_src(src: &str) -> Spanned<TokenTree> {
+        let tokens = Lexer::lex(Source::source(src)).expect("source should lex");
+        Reader::read(tokens).expect("tokens should read")
+    }
+
+    fn eval_expanded(tree: Spanned<TokenTree>) -> Data {
+        let lambda = compile_token_tree(tree).expect("expanded tree should compile");
+        Fiber::init(Closure::wrap(lambda))
+            .eval()
+            .expect("compiled closure should evaluate")
+    }
+
+    fn assert_two_field_spanned_records(data: &Data) {
+        match data {
+            Data::Record(map) => {
+                let keys: Vec<&str> = map.keys().map(|k| -> &str { k }).collect();
+                assert_eq!(
+                    keys,
+                    vec!["item", "span"],
+                    "encoded Spanned-Token record must have exactly `item` and `span` fields, got {:?}",
+                    keys
+                );
+                assert!(
+                    matches!(map.get("span"), Some(Data::Integer(id)) if *id >= 0),
+                    "encoded span field must be a non-negative integer handle"
+                );
+                assert_two_field_spanned_records(map.get("item").expect("item field present"));
+            }
+            Data::Label(lbl) => match lbl.0.as_str() {
+                "Block" | "Brace" => {
+                    if let Data::List(lines) = &lbl.1 {
+                        for line in lines.iter() {
+                            if let Data::List(toks) = line {
+                                for tok in toks.iter() {
+                                    assert_two_field_spanned_records(tok);
+                                }
+                            }
+                        }
+                    }
+                }
+                "Ns-Brace" => {
+                    if let Data::Tuple(elems) = &lbl.1 {
+                        if let Some(Data::List(lines)) = elems.get(1) {
+                            for line in lines.iter() {
+                                if let Data::List(toks) = line {
+                                    for tok in toks.iter() {
+                                        assert_two_field_spanned_records(tok);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "List" | "Set" | "Form" => {
+                    if let Data::List(items) = &lbl.1 {
+                        for item in items.iter() {
+                            assert_two_field_spanned_records(item);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Data::List(items) => {
+                for item in items.iter() {
+                    assert_two_field_spanned_records(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_encoded_ops(data: &Data, out: &mut Vec<(String, String)>) {
+        match data {
+            Data::Record(map) => {
+                if let Some(item) = map.get("item") {
+                    collect_encoded_ops(item, out);
+                }
+            }
+            Data::Label(lbl) => match lbl.0.as_str() {
+                "Op" | "Op-Prefix" | "Op-Tight" | "Op-Postfix" => {
+                    if let Data::String(op) = &lbl.1 {
+                        out.push((lbl.0.clone(), op.as_str().to_string()));
+                    }
+                }
+                "Block" | "Brace" => {
+                    if let Data::List(lines) = &lbl.1 {
+                        for line in lines.iter() {
+                            if let Data::List(toks) = line {
+                                for tok in toks.iter() {
+                                    collect_encoded_ops(tok, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                "Ns-Brace" => {
+                    if let Data::Tuple(elems) = &lbl.1 {
+                        if let Some(Data::List(lines)) = elems.get(1) {
+                            for line in lines.iter() {
+                                if let Data::List(toks) = line {
+                                    for tok in toks.iter() {
+                                        collect_encoded_ops(tok, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "List" | "Set" | "Form" => {
+                    if let Data::List(items) = &lbl.1 {
+                        for item in items.iter() {
+                            collect_encoded_ops(item, out);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn private_dunder_macros_work_internally_without_leaking_from_open_units() {
+        let unit_src = r#"
+macro __make-variadic = [fallback] -> quote do
+    [..args] -> match args do
+        | [] -> $fallback
+        | [first, .._] -> first
+    end
+end
+
+macro __emit-const = [n] -> quote do Lit $n end
+
+macro pick-or-default = __make-variadic (Lit 99)
+macro direct-var = [..args] -> match args do
+    | [] -> Lit 7
+    | [x, .._] -> x
+end
+macro answer = [] -> __emit-const 42
+macro fixed-one = [x] -> x
+1
+"#;
+        let (_, exported) =
+            Expander::expand_with_env(read_src(unit_src), &MacroModule::default())
+                .expect("open unit with private __* helper macros should expand");
+
+        assert!(
+            !exported.macros.contains_key("__make-variadic"),
+            "private __make-variadic helper macro must not leak into MacroModule"
+        );
+        assert!(
+            !exported.macros.contains_key("__emit-const"),
+            "private __emit-const helper macro must not leak into MacroModule"
+        );
+        assert!(exported.macros.contains_key("pick-or-default"));
+        assert!(exported.macros.contains_key("direct-var"));
+        assert!(exported.macros.contains_key("answer"));
+        assert!(exported.macros.contains_key("fixed-one"));
+
+        assert!(
+            exported.macros["pick-or-default"].accepts_zero_args,
+            "factory-expanded [..args] -> ... macro should record accepts_zero_args = true"
+        );
+        assert!(
+            exported.macros["direct-var"].accepts_zero_args,
+            "direct [..args] -> ... macro should record accepts_zero_args = true"
+        );
+        assert!(exported.macros["answer"].accepts_zero_args);
+        assert!(!exported.macros["fixed-one"].accepts_zero_args);
+
+        // Downstream consumer can invoke the exported macros (including bare zero-arg calls).
+        let user_src = r#"
+a = pick-or-default
+b = pick-or-default 12 34
+c = direct-var
+d = answer
+(a, b, c, d)
+"#;
+        let (expanded_user, _) = Expander::expand_with_env(read_src(user_src), &exported)
+            .expect("downstream code using exported macros should expand");
+        assert_eq!(
+            eval_expanded(expanded_user),
+            Data::tuple(vec![
+                Data::Integer(99),
+                Data::Integer(12),
+                Data::Integer(7),
+                Data::Integer(42),
+            ])
+        );
+
+        // Downstream consumer cannot invoke private __* helpers (they do not expand).
+        let leak_src = "__emit-const 10\n";
+        let (expanded_leak, _) = Expander::expand_with_env(read_src(leak_src), &exported)
+            .expect("unrecognized name stays unexpanded during Expander pass");
+        assert!(
+            compile_token_tree(expanded_leak).is_err(),
+            "private __emit-const macro must not be callable from downstream user code"
+        );
+    }
+
+    #[test]
+    fn encode_spanned_tree_emits_two_field_records_and_matches_quote_op_variants() {
+        let src = r#"
+x = -5 + +3
+y = rec.name
+z = map .name xs
+bad-post = a- b
+pipe-val = a |> f |?> g
+pat-line = [a, ..rest] -> match x do
+    | 1 -> y
+end
+"#;
+        let tree = read_src(src);
+        let mut span_table = Vec::new();
+        let encoded = encode_spanned_tree(&tree, &mut span_table);
+
+        assert_two_field_spanned_records(&encoded);
+
+        let mut ops = Vec::new();
+        collect_encoded_ops(&encoded, &mut ops);
+
+        assert!(ops.contains(&("Op".to_string(), "=".to_string())));
+        assert!(ops.contains(&("Op-Prefix".to_string(), "-".to_string())));
+        assert!(ops.contains(&("Op".to_string(), "+".to_string())));
+        assert!(ops.contains(&("Op-Prefix".to_string(), "+".to_string())));
+        assert!(ops.contains(&("Op-Tight".to_string(), ".".to_string())));
+        assert!(ops.contains(&("Op-Prefix".to_string(), ".".to_string())));
+        assert!(ops.contains(&("Op-Postfix".to_string(), "-".to_string())));
+        assert!(ops.contains(&("Op".to_string(), "|>".to_string())));
+        assert!(ops.contains(&("Op".to_string(), "|?>".to_string())));
+        assert!(ops.contains(&("Op".to_string(), ",".to_string())));
+        assert!(ops.contains(&("Op".to_string(), "..".to_string())));
+        assert!(ops.contains(&("Op".to_string(), "->".to_string())));
+        assert!(ops.contains(&("Op".to_string(), "|".to_string())));
+
+        // Non-spacing-sensitive operators must always encode with `Op`.
+        for (tag, op) in &ops {
+            if matches!(op.as_str(), "," | ".." | "=" | "|" | "->") {
+                assert_eq!(
+                    tag, "Op",
+                    "non-spacing-sensitive op `{}` must encode as `Op`, got `{}`",
+                    op, tag
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encode_decode_round_trip_preserves_operator_spacing_and_rejects_spaced_dot() {
+        // Direct encode -> decode spacing checks for Prefix, Tight, Spaced, Postfix, and Synthetic.
+        let src = Source::source("-5");
+        let call_span = Span::point(&src, 0);
+        let samples = [
+            ("-", OpSpacing::Prefix),
+            (".", OpSpacing::Tight),
+            ("+", OpSpacing::Spaced),
+            (".", OpSpacing::Spaced),
+            ("-", OpSpacing::Postfix),
+            ("-", OpSpacing::Synthetic),
+            (":=", OpSpacing::Prefix),
+        ];
+        for (op_text, expected_spacing) in samples {
+            let mut span_table = Vec::new();
+            let node = Spanned::new(
+                TokenTree::Op(op_text.to_string(), expected_spacing),
+                call_span.clone(),
+            );
+            let encoded = encode_spanned_tree(&node, &mut span_table);
+            assert_two_field_spanned_records(&encoded);
+            let mut remaining = 64usize;
+            let raw = decode_raw_tree(
+                encoded,
+                &span_table,
+                &call_span,
+                false,
+                &mut remaining,
+                0,
+            )
+            .expect("encoded operator should decode cleanly");
+            match raw.kind {
+                RawKind::Op(ref got_op, got_spacing) => {
+                    assert_eq!(got_op, op_text);
+                    assert_eq!(
+                        got_spacing, expected_spacing,
+                        "spacing mismatch for operator `{}`",
+                        op_text
+                    );
+                }
+                other => panic!("expected RawKind::Op, got {:?}", other),
+            }
+        }
+
+        // Borrowing an identifier's span for a newly synthesized `Op "-"` keeps OpSpacing::Synthetic.
+        {
+            let mut span_table = Vec::new();
+            let iden_node = Spanned::new(TokenTree::Iden("x".to_string()), call_span.clone());
+            let _ = encode_spanned_tree(&iden_node, &mut span_table);
+            let mut fields = BTreeMap::new();
+            fields.insert("item".into(), Data::label("Op", Data::string("-")));
+            fields.insert("span".into(), Data::Integer(0));
+            let mut remaining = 64usize;
+            let raw = decode_raw_tree(
+                Data::record(fields),
+                &span_table,
+                &call_span,
+                false,
+                &mut remaining,
+                0,
+            )
+            .expect("borrowed-span Op should decode");
+            assert!(matches!(raw.kind, RawKind::Op(ref s, OpSpacing::Synthetic) if s == "-"));
+        }
+
+        // End-to-end expansion + parse check through an identity macro.
+        let ok_src = r#"
+record Box = { val :: Int }
+macro id-mac = [e] -> e
+macro synth-neg = [x] -> Form [Iden "id-mac", Form [Op "-", x]]
+r = Box { val = 10 }
+a = id-mac (-5)
+b = id-mac (r.val)
+c = id-mac (1 + 2)
+d = synth-neg 4
+(a, b, c, d)
+"#;
+        let expanded_ok = Expander::expand(read_src(ok_src)).expect("valid macro spacing should expand");
+        assert_eq!(
+            eval_expanded(expanded_ok),
+            Data::tuple(vec![
+                Data::Integer(-5),
+                Data::Integer(10),
+                Data::Integer(3),
+                Data::Integer(-4),
+            ])
+        );
+
+        // Invalid spacing inside macro arguments must still be rejected by Parser.
+        for bad_expr in ["id-mac (r . val)", "id-mac (- 5)", "id-mac (1- 2)"] {
+            let bad_src = format!(
+                "record Box = {{ val :: Int }}\nmacro id-mac = [e] -> e\nr = Box {{ val = 1 }}\n{}\n",
+                bad_expr
+            );
+            let expanded_bad = Expander::expand(read_src(&bad_src))
+                .expect("macro expansion itself succeeds before parser spacing check");
+            assert!(
+                Parser::parse(expanded_bad).is_err(),
+                "parser must reject invalid spacing inside macro output for `{}`",
+                bad_expr
+            );
+        }
     }
 }

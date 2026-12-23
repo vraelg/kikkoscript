@@ -256,7 +256,7 @@ std = mod do
             | _ -> None
         end
 
-        ;;; Extracts a `List[II]` list from `II-List`.
+        ;;; Extracts a `List[II]` from `II-List`.
         as-list :: II -> Option[List[II]]
         as-list = val -> match val do
             | II-List xs -> Some xs

@@ -21,11 +21,11 @@ fn wave5_utf8_grapheme_display_width_unicode_and_radix_builtins() {
         r#"
 s = "a\u{0301}👨‍👩‍👧‍👦🇺🇸z"
 b-len = str-byte-len s
-g-len = str-grapheme-len s
+g-len = str-len s
 g1 = str-grapheme-at 1 s
 g-neg = str-grapheme-at (-1) s
 g-oob = str-grapheme-at 99 s
-g-slice = str-grapheme-slice 1 3 s
+g-slice = str-slice 1 3 s
 w-ansi = str-display-width "\x1B[31m日本👨‍👩‍👧‍👦\x1B[0m"
 clean = str-scrub-ansi "\x1B[1;32mhello\x1B[0m\x1B]0;title\x07"
 idx-hit = str-index-of "日" "ab日本"

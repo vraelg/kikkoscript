@@ -793,6 +793,7 @@ impl Fiber {
         let mut seen: Option<BTreeSet<(u8, usize, usize)>> = None;
         let mut seen_cells: BTreeSet<u64> = BTreeSet::new();
         let mut seen_groups: BTreeSet<u64> = BTreeSet::new();
+        let mut seen_list_backings: BTreeSet<usize> = BTreeSet::new();
         while let Some(item) = stack.pop() {
             let node: &Data = match &item {
                 Work::Borrowed(d) => d,
@@ -900,10 +901,19 @@ impl Fiber {
                     }
                 }
                 Data::List(ls) => {
-                    bytes =
-                        bytes.saturating_add(ls.len().saturating_mul(core::mem::size_of::<Data>()));
-                    for item in ls.iter() {
-                        stack.push(Work::Owned(item.clone()));
+                    if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
+                        if seen_list_backings.insert(desc_ptr) {
+                            bytes = bytes.saturating_add(ls.large_descriptor_bytes());
+                        }
+                    }
+                    if seen_list_backings.insert(ls.backing_ptr()) {
+                        let backing = ls.backing_slice();
+                        bytes = bytes.saturating_add(
+                            backing.len().saturating_mul(core::mem::size_of::<Data>()),
+                        );
+                        for item in backing {
+                            stack.push(Work::Owned(item.clone()));
+                        }
                     }
                 }
                 Data::Record(rec) => {
@@ -2416,9 +2426,40 @@ pub(crate) fn reclaim_isolated_upvalue_cycles(weak_cells: Vec<Weak<UpvalueCell>>
                         }
                     }
                     Data::List(ls) => {
+                        let effective_owner =
+                            if let Some((desc_ptr, desc_sc)) = ls.large_descriptor_ref() {
+                                let desc_key = ContainerKey(8, desc_ptr);
+                                match owner {
+                                    Owner::Cell(c) => {
+                                        cell_containers.entry(c).or_default().push(desc_key)
+                                    }
+                                    Owner::Container(p) => {
+                                        if let Some(info) = containers.get_mut(&p) {
+                                            info.child_containers.push(desc_key);
+                                        }
+                                    }
+                                }
+                                if let Some(info) = containers.get_mut(&desc_key) {
+                                    info.seen_refs += 1;
+                                    continue;
+                                }
+                                containers.insert(
+                                    desc_key,
+                                    ContainerInfo {
+                                        strong_count: desc_sc,
+                                        seen_refs: 1,
+                                        direct_cells: Vec::new(),
+                                        child_containers: Vec::new(),
+                                        force_live: false,
+                                    },
+                                );
+                                Owner::Container(desc_key)
+                            } else {
+                                owner
+                            };
                         let key = ContainerKey(2, ls.backing_ptr());
                         let sc = ls.strong_count();
-                        match owner {
+                        match effective_owner {
                             Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
                             Owner::Container(p) => {
                                 if let Some(info) = containers.get_mut(&p) {
@@ -2814,5 +2855,83 @@ mod r2_h1_tests {
             )
             .expect_err("decls = 65535 root must fail tight shared_steps in eval_shared_budget");
         assert_eq!(step_err.kind(), "Budget");
+    }
+}
+
+#[cfg(test)]
+mod list_slice_fiber_tests {
+    use super::*;
+    use crate::common::ListSlice;
+
+    #[test]
+    fn sliced_list_cycle_reclamation_and_host_memory_accounting() {
+        // 1. Isolated cycle through a dual-ended `ListSlice` is reclaimed deterministically.
+        let cell = UpvalueCell::new(None);
+        let weak_cell = Arc::downgrade(&cell);
+        let mut clo = Closure::wrap(Arc::new(Lambda::empty()));
+        clo.captures.push(Upvalue::Strong(Arc::clone(&cell)));
+        let backing = ListSlice::new(vec![
+            Data::Closure(Box::new(clo)),
+            Data::Integer(1),
+            Data::Integer(2),
+        ]);
+        // Visible slice `[1]` hides the cyclic closure at index 0 in the backing vector.
+        let (sliced, _, _) = backing.slice_with_alloc(1, 2);
+        drop(backing);
+        *lock_unpoisoned(&cell.slot) = Some(Data::List(sliced));
+        drop(cell);
+        reclaim_isolated_upvalue_cycles(vec![weak_cell.clone()]);
+        assert_eq!(weak_cell.strong_count(), 0);
+
+        // 2. Externally retained slice sharing the backing keeps hidden cycle cells LIVE.
+        let cell2 = UpvalueCell::new(None);
+        let weak_cell2 = Arc::downgrade(&cell2);
+        let mut clo2 = Closure::wrap(Arc::new(Lambda::empty()));
+        clo2.captures.push(Upvalue::Strong(Arc::clone(&cell2)));
+        let backing2 = ListSlice::new(vec![
+            Data::Closure(Box::new(clo2)),
+            Data::Integer(10),
+            Data::Integer(20),
+        ]);
+        let (internal_slice, _, _) = backing2.slice_with_alloc(1, 2);
+        let external_slice = backing2.slice_with_alloc(2, 3).0;
+        drop(backing2);
+        *lock_unpoisoned(&cell2.slot) = Some(Data::List(internal_slice));
+        drop(cell2);
+        reclaim_isolated_upvalue_cycles(vec![weak_cell2.clone()]);
+        assert!(weak_cell2.strong_count() > 0);
+        // Dropping external slice then reclaiming frees the now-isolated cycle.
+        drop(external_slice);
+        reclaim_isolated_upvalue_cycles(vec![weak_cell2.clone()]);
+        assert_eq!(weak_cell2.strong_count(), 0);
+
+        // 3. `charge_host_value` accounts for hidden backing memory on sliced lists
+        //    and deduplicates multiple slices into the same backing.
+        let payload = Data::string("x".repeat(2048));
+        let host_backing = ListSlice::new(vec![payload, Data::Integer(1), Data::Integer(2)]);
+        let host_slice = host_backing.slice_with_alloc(1, 2).0;
+        drop(host_backing);
+        let mut tight = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(512);
+        let err = tight
+            .charge_host_value(&Data::List(host_slice.clone()))
+            .expect_err("host-injected slice pinning 2 KiB string must exceed 512-byte budget");
+        assert_eq!(err.kind(), "Resource");
+
+        let mut roomy = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(8192);
+        let dup_pair = Data::tuple(vec![
+            Data::List(host_slice.clone()),
+            Data::List(host_slice),
+        ]);
+        roomy
+            .charge_host_value(&dup_pair)
+            .expect("deduplicated shared list slices should fit comfortably in 8 KiB");
+        let used = 8192 - roomy.remaining_memory_budget().unwrap();
+        assert!(
+            used < 3000,
+            "shared list backing must be charged once rather than twice, got {} bytes",
+            used
+        );
     }
 }

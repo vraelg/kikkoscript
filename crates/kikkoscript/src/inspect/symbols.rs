@@ -722,7 +722,9 @@ pub(super) fn extract_raw_macro_symbols(
                 && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
             {
                 if let TokenTree::Iden(name) = &line.item[1].item {
-                    if Arc::ptr_eq(line.item[1].span.source(), user_source) {
+                    if !name.starts_with("__")
+                        && Arc::ptr_eq(line.item[1].span.source(), user_source)
+                    {
                         let sel = span_to_text_range(&line.item[1].span);
                         let full = span_to_text_range(&line.span);
                         let doc = doc_by_target_line.get(&full.start_line).cloned();
@@ -3571,5 +3573,58 @@ pub(super) fn collect_pub_decl_refs(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        compiler::{Lexer, Reader},
+        inspect::analyze_document,
+    };
+
+    #[test]
+    fn extract_raw_macro_symbols_skips_private_dunder_macros() {
+        let src = Source::source(
+            r#";;; Private helper macro that must stay hidden.
+macro __private-helper = [n] -> quote do Lit $n end
+
+;;; Public macro visible in docs and completions.
+macro public-const = [] -> __private-helper 42
+
+res = public-const
+"#,
+        );
+        let (_, docs) = partition_doc_comments(&src.contents);
+        let toks = Lexer::lex(Arc::clone(&src)).expect("source should lex");
+        let tree = Reader::read(toks).expect("tokens should read");
+
+        let (symbols, defs) = extract_raw_macro_symbols(&tree, &src, &docs);
+        let sym_names: Vec<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
+        let def_names: Vec<&str> = defs.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(sym_names, vec!["public-const"]);
+        assert_eq!(def_names, vec!["public-const"]);
+
+        let analysis = analyze_document(src);
+        assert!(
+            analysis.symbols.iter().any(|s| s.name == "public-const"),
+            "public macro should remain present in document symbols"
+        );
+        assert!(
+            !analysis.symbols.iter().any(|s| s.name == "__private-helper"),
+            "private __* macro must not appear in document symbols"
+        );
+        assert!(
+            analysis.completions.iter().any(|c| c.label == "public-const"),
+            "public macro should remain present in completions"
+        );
+        assert!(
+            !analysis
+                .completions
+                .iter()
+                .any(|c| c.label == "__private-helper"),
+            "private __* macro must not appear in completions"
+        );
     }
 }

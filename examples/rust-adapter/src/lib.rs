@@ -356,7 +356,7 @@ meta-ii = match parse '{ :vault/ref #secret-ref "api-token" }' do
     | Ok v -> v
     | Err e -> raise :bridge/ii-err e
 end
-ref-uri = get-kw :vault/ref meta-ii |> option-and-then as-string |> option-or ""
+ref-uri = get-kw :vault/ref meta-ii |?> as-string |> option-or ""
 
 warn :policy/bridge-version toml.version
 

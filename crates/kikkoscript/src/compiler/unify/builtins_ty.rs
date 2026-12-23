@@ -496,6 +496,17 @@ impl Unifier {
                 let opt = self.option_ty(a.clone());
                 curried_fn(self, vec![Ty::Int, Ty::List(Box::new(a))], opt, None)
             }
+            Builtin::ListSlice => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let list = Ty::List(Box::new(a));
+                curried_fn(self, vec![Ty::Int, Ty::Int, list.clone()], list, None)
+            }
+            Builtin::ListSet => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let list = Ty::List(Box::new(a.clone()));
+                let opt = self.option_ty(list.clone());
+                curried_fn(self, vec![Ty::Int, a, list], opt, None)
+            }
             Builtin::ListReverse => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 let list = Ty::List(Box::new(a));

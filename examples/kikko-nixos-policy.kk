@@ -122,18 +122,14 @@ parse-firewall-rule = text -> do
     actions = {
         "action" (ctx -> if ctx.text == "allow" do Ast-Action :fw/allow else Ast-Action :fw/deny end)
         "proto" (ctx -> if ctx.text == "tcp" do Ast-Proto Proto-Tcp else Ast-Proto Proto-Udp end)
-        "port" (ctx -> match parse-int ctx.text do
-            | Ok n -> Ast-Port n
-            | Err _ -> Ast-Port 0
-        end)
+        "port" (ctx -> Ast-Port (parse-int ctx.text |> result-or 0))
         "port-list" (ctx -> do
-            ps = match map-get "port" ctx.made do
-                | Some nodes -> keep (node -> match node do
+            ps = map-get "port" ctx.made
+                |> option-or []
+                |> keep (node -> match node do
                     | Ast-Port n -> Some n
                     | _ -> None
-                end) nodes
-                | None -> []
-            end
+                end)
             Ast-Ports ps
         end)
         "safe-unit" (ctx -> Ast-Unit ctx.text)
@@ -214,8 +210,8 @@ rule-spec = spec-all :kikko/firewall-rule [
 host-spec = spec-all :kikko/host-policy [
     spec-by :host/name .name (matching :host/hostname "DNS host label" /^ <[a..z]> <[a..z0..9-]>+ $/),
     spec-by :host/tier .tier tier-spec,
-    spec-by :host/cpu (h -> h.quota.cpu) (matching :host/cpu-budget "positive CPU budget" (c -> c > 0.0 and c <= 64.0)),
-    spec-by :host/mem (h -> h.quota.mem-mib) (matching :host/mem-budget "memory budget (64..262144 MiB)" (in-range 64 262144)),
+    spec-by :host/cpu .quota.cpu (matching :host/cpu-budget "positive CPU budget" (c -> c > 0.0 and c <= 64.0)),
+    spec-by :host/mem .quota.mem-mib (matching :host/mem-budget "memory budget (64..262144 MiB)" (in-range 64 262144)),
     spec-by :host/rules .rules (coll-bounded :host/rule-list 1 (Some 32) rule-spec),
 ]
 
@@ -238,13 +234,13 @@ decode-host = node -> match as-map node do
         match validate host-ii-keys-spec kw-map do
             | Err _report -> Err (explain-str host-ii-keys-spec kw-map)
             | Ok _ -> do
-                name = get-kw :kikko/name node |> option-and-then as-string |> option-or ""
-                tier = get-kw :kikko/tier node |> option-and-then as-keyword |> option-or :tier/invalid
-                enabled = get-kw :kikko/enabled node |> option-and-then as-bool |> option-or false
-                cpu = get-kw :kikko/cpu node |> option-and-then as-rat |> option-or 0.0
-                mem = get-kw :kikko/mem node |> option-and-then as-int |> option-or 0
-                nix-extra = get-kw :kikko/nix-extra node |> option-and-then as-string |> option-or ""
-                raw-rules = get-kw :kikko/rules node |> option-and-then as-list |> option-or []
+                name = get-kw :kikko/name node |?> as-string |> option-or ""
+                tier = get-kw :kikko/tier node |?> as-keyword |> option-or :tier/invalid
+                enabled = get-kw :kikko/enabled node |?> as-bool |> option-or false
+                cpu = get-kw :kikko/cpu node |?> as-rat |> option-or 0.0
+                mem = get-kw :kikko/mem node |?> as-int |> option-or 0
+                nix-extra = get-kw :kikko/nix-extra node |?> as-string |> option-or ""
+                raw-rules = get-kw :kikko/rules node |?> as-list |> option-or []
                 rule-texts = keep as-string raw-rules
                 parsed = reduce (acc line -> match acc do
                     | Err e -> Err e
@@ -309,8 +305,8 @@ evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
         | Ok v -> v
         | Err e -> raise :kikko/ii-parse-error e
     end
-    fleet-name = get-kw :kikko/fleet doc |> option-and-then as-string |> option-or "unnamed"
-    raw-hosts = get-kw :kikko/hosts doc |> option-and-then as-list |> option-or []
+    fleet-name = get-kw :kikko/fleet doc |?> as-string |> option-or "unnamed"
+    raw-hosts = get-kw :kikko/hosts doc |?> as-list |> option-or []
     hosts = map (entry -> match decode-host entry do
         | Ok h -> assert-spec host-spec h
         | Err msg -> raise :kikko/invalid-host msg

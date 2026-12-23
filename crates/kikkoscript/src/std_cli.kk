@@ -232,11 +232,8 @@ std = mod do
                 step = (rem, flags-set, opt-map, pos-args) -> match rem do
                     | [] -> finalize-parsed (info, cmd-path, flags-set, opt-map, pos-args, [])
                     | ["--", ..tail] -> finalize-parsed (info, cmd-path, flags-set, opt-map, pos-args, tail)
-                    | ["-h", .._] -> Cli-Help (format-help spec)
-                    | ["--help", .._] -> Cli-Help (format-help spec)
-                    | ["-V", .._] if not (str-is-empty info.version) ->
-                        Cli-Version (info.name ~ " " ~ info.version)
-                    | ["--version", .._] if not (str-is-empty info.version) ->
+                    | ["-h" | "--help", .._] -> Cli-Help (format-help spec)
+                    | ["-V" | "--version", .._] if not (str-is-empty info.version) ->
                         Cli-Version (info.name ~ " " ~ info.version)
                     | [tok, ..tail] if str-starts-with "--" tok -> do
                         raw = str-slice 2 (str-len tok) tok
@@ -312,13 +309,7 @@ std = mod do
 
         ;;; Returns the last value supplied for option `name`, or `None`.
         get-opt :: String -> Parsed-Cli -> Option[String]
-        get-opt = name parsed -> match map-get name parsed.opts do
-            | Some vs -> match list-reverse vs do
-                | [last-v, .._] -> Some last-v
-                | [] -> None
-            end
-            | None -> None
-        end
+        get-opt = name parsed -> map-get name parsed.opts |?> list-last
 
         ;;; Returns the last value supplied for option `name`, or `fallback`.
         get-opt-or :: String -> String -> Parsed-Cli -> String

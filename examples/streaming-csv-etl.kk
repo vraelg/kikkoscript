@@ -98,14 +98,8 @@ parse-csv-line = line -> do
     actions = {
         "quoted" (ctx -> [unquote ctx.text])
         "bare" (ctx -> [str-trim ctx.text])
-        "field" (ctx -> match ctx.children-made do
-            | [(_, xs), .._] -> xs
-            | [] -> [""]
-        end)
-        "TOP" (ctx -> match map-get "field" ctx.made do
-            | Some parts -> concat parts
-            | None -> []
-        end)
+        "field" (ctx -> list-get-or 0 ("", [""]) ctx.children-made |> .1)
+        "TOP" (ctx -> map-get "field" ctx.made |> option-or [] |> concat)
     }
     parse-with-result-map Csv-Row-Grammar "TOP" actions (_ -> []) line
 end

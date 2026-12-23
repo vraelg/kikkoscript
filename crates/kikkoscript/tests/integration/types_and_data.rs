@@ -980,7 +980,7 @@ m2 = map-assoc "c" 3 m1
 m3 = map-dissoc "a" m2
 m4 = m3 |> map-merge (map-from [("b", 20), ("d", 4)])
 m5 = m4 |> map-update "b" 0 (n -> n + 5)
-m6 = m5 |> map-select-keys ["b", "d", "missing"]
+m6 = m5 |> select-keys ["b", "d", "missing"]
 m7 = m5 |> map-filter (_ v -> v >= 10)
 
 ; Compound structural keys (tuples & records) with universal structural equality.
@@ -4439,4 +4439,363 @@ end
             );
         }
     }
+}
+
+#[test]
+fn wave11a1_prelude_list_verbs_token_tree_contract_and_macro_dedup() {
+    use kikkoscript::{
+        analyze_document, docgen::extract_module_doc, prelude_source, typecheck_with_prelude,
+        Host, Session,
+    };
+
+    // 1. Orthogonal list verbs: `list-last`, `list-get-or`, and `list-update`
+    //    (in-bounds, negative, OOB, empty, CoW aliasing, pure, and effect-polymorphic).
+    let list_verbs_src = r#"
+; `list-last`
+last-empty = list-last []
+last-one = list-last [42]
+last-many = [10, 20, 30] |> list-last
+last-chained = [[1, 2], [3, 4]] |> list-last |?> list-last |> option-or 0
+
+; `list-get-or`
+get-hit = list-get-or 1 99 [10, 20, 30]
+get-neg = list-get-or (-1) 99 [10, 20, 30]
+get-oob = list-get-or 5 99 [10, 20, 30]
+get-empty = list-get-or 0 99 []
+get-curried = [7, 8, 9] |> list-get-or 2 0
+
+; `list-update` pure, bounds, callback skipped on OOB/negative, CoW aliasing safety
+orig = [1, 2, 3]
+upd-ok = orig |> list-update 1 (n -> n * 10)
+mut oob-calls = 0
+upd-oob = orig |> list-update 3 (n -> do
+    oob-calls := oob-calls + 1
+    n + 1
+end)
+upd-neg = orig |> list-update (-1) (n -> do
+    oob-calls := oob-calls + 1
+    n + 1
+end)
+upd-empty = ([] :: List[Int]) |> list-update 0 inc
+
+; `list-update` effect-polymorphic callback (custom effect + advisory warning)
+effect Delta
+eff-upd = do
+    on-effect k do
+        | Delta () -> k.resume 100
+    end
+    [10, 20, 30] |> list-update 1 (n -> n + Delta ())
+end
+(warn-upd, warnings) = collect-warnings (-> [5, 6] |> list-update 0 (n -> tap (n + 1)))
+
+(
+    last-empty,
+    last-one,
+    last-many,
+    last-chained,
+    get-hit,
+    get-neg,
+    get-oob,
+    get-empty,
+    get-curried,
+    upd-ok,
+    orig,
+    upd-oob,
+    upd-neg,
+    upd-empty,
+    oob-calls,
+    eff-upd,
+    warn-upd,
+    count warnings,
+)
+"#;
+    let out = Host::sandbox(200_000)
+        .eval_str(list_verbs_src)
+        .expect("list-last, list-get-or, and list-update must compile and evaluate cleanly");
+    assert_eq!(
+        out,
+        Data::tuple(vec![
+            Data::label("None", Data::Unit),
+            Data::label("Some", Data::Integer(42)),
+            Data::label("Some", Data::Integer(30)),
+            Data::Integer(4),
+            Data::Integer(20),
+            Data::Integer(99),
+            Data::Integer(99),
+            Data::Integer(99),
+            Data::Integer(9),
+            Data::label(
+                "Some",
+                Data::list(vec![Data::Integer(1), Data::Integer(20), Data::Integer(3)]),
+            ),
+            Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
+            Data::label("None", Data::Unit),
+            Data::label("None", Data::Unit),
+            Data::label("None", Data::Unit),
+            Data::Integer(0),
+            Data::label(
+                "Some",
+                Data::list(vec![Data::Integer(10), Data::Integer(120), Data::Integer(30)]),
+            ),
+            Data::label("Some", Data::list(vec![Data::Integer(6), Data::Integer(6)])),
+            Data::Integer(1),
+        ])
+    );
+
+    // 2. `list-update` FBIP: 1,500 in-place updates on a 1,500-element list fit inside 512 KiB
+    //    (a copying implementation would exceed ~54 MiB).
+    let fbip_src = r#"
+build = (n, acc) -> if n == 0 do acc else build (n - 1, [..acc, 0]) end
+bump-all = (i, xs) -> if i == 0 do xs else
+    match list-update (i - 1) (v -> v + i) xs do
+        | Some next -> bump-all (i - 1, next)
+        | None -> []
+    end
+end
+res = bump-all (1500, build (1500, []))
+(list-len res, list-get-or 0 (-1) res, list-last res)
+"#;
+    let fbip_out = Host::sandbox(3_000_000)
+        .with_memory_budget(512 * 1024)
+        .eval_str(fbip_src)
+        .expect("1500-step FBIP list-update loop must stay inside 512 KiB memory budget");
+    assert_eq!(
+        fbip_out,
+        Data::tuple(vec![
+            Data::Integer(1500),
+            Data::Integer(1),
+            Data::label("Some", Data::Integer(1500)),
+        ])
+    );
+
+    // 3. `Spanned-Token` & `Token-Node` contract alignment + bare `Token-Tree` covariance.
+    let token_tree_src = r#"
+sp :: Spanned-Token = Spanned-Token { item = Lit 7, span = 3 }
+bare :: Token-Tree = Iden "ok"
+mixed :: List[Token-Node] = [bare, sp]
+nested-bare :: List[List[Token-Tree]] = [[Lit 1, Iden "x"]]
+
+b-tree :: Token-Tree = Block [[bare, sp]]
+br-tree :: Token-Tree = Brace [[sp]]
+ns-tree :: Token-Tree = Ns-Brace ("user", [[bare]])
+l-tree :: Token-Tree = List mixed
+s-tree :: Token-Tree = Set [Lit 1, Lit 2]
+f-tree :: Token-Tree = Form [Iden "f", sp]
+
+unwrap-node :: Token-Node -> Token-Tree
+unwrap-node = node -> match node do
+    | Spanned-Token { item, .. } -> item
+    | tree -> tree
+end
+
+count-form :: Token-Tree -> Int
+count-form = t -> match t do
+    | Form elems -> count (map unwrap-node elems)
+    | Set elems -> count elems
+    | Block lines -> count lines
+    | Brace lines -> count lines
+    | Ns-Brace (_, lines) -> count lines
+    | List elems -> count elems
+    | _ -> 0
+end
+
+(
+    sp.span,
+    count nested-bare,
+    count-form b-tree + count-form br-tree + count-form ns-tree + count-form l-tree + count-form s-tree + count-form f-tree,
+)
+"#;
+    let tt_out: (i64, i64, i64) = Host::sandbox(100_000)
+        .eval_str_as(token_tree_src)
+        .expect("Spanned-Token, Token-Node, and Token-Tree containers must typecheck and run");
+    assert_eq!(tt_out, (3, 1, 9));
+
+    // 4. `when-pipe` and `some-pipe` with all 4 `Op*` variants (`Op`, `Op-Tight`, `Op-Prefix`,
+    //    `Op-Postfix`), plus `if-let` / `when-match` edge cases (`rec.else` field, guards, errors).
+    let macro_ops_src = r#"
+; Surface spacing variants on `when-pipe` and `some-pipe`
+r-spaced = when-pipe [1, 2, 3, 4] do
+    | true -> filter is-even
+    | false -> map (x -> x * 100)
+    | true -> map inc
+end
+r-tight = when-pipe [1, 2, 3, 4] do
+    |true->filter is-even
+    |true ->map inc
+    | true-> take 1
+end
+r-some = some-pipe (Some 5) do
+    |n -> Some (n + 1)
+    | n -> Some (n * 2)
+end
+
+; Macro-generated `when-pipe` exercising all four `Op*` constructors directly
+macro emit-all-op-when-pipe = [init] -> Form [
+    Iden "when-pipe",
+    init,
+    Block [
+        [Op "|", Lit true, Op "->", Form [Iden "map", Iden "inc"]],
+        [Op-Tight "|", Lit true, Op-Tight "->", Form [Iden "map", Iden "inc"]],
+        [Op-Prefix "|", Lit true, Op-Prefix "->", Form [Iden "map", Iden "inc"]],
+        [Op-Postfix "|", Lit true, Op-Postfix "->", Form [Iden "map", Iden "inc"]],
+    ],
+]
+macro emit-all-op-some-pipe = [init] -> Form [
+    Iden "some-pipe",
+    init,
+    Block [
+        [Op "|", Form [Iden "x", Op "->", Form [Label "Some", Form [Iden "x", Op "+", Lit 1]]]],
+        [Op-Tight "|", Form [Iden "x", Op "->", Form [Label "Some", Form [Iden "x", Op "+", Lit 1]]]],
+        [Op-Prefix "|", Form [Iden "x", Op "->", Form [Label "Some", Form [Iden "x", Op "+", Lit 1]]]],
+        [Op-Postfix "|", Form [Iden "x", Op "->", Form [Label "Some", Form [Iden "x", Op "+", Lit 1]]]],
+    ],
+]
+r-all-ops-when = emit-all-op-when-pipe [10, 20]
+r-all-ops-some = emit-all-op-some-pipe (Some 1)
+
+; `rec.else` (`Op-Tight "."`) and `.else` (`Op-Prefix "."`) inside `if-let` / `when-match` must not split as `else`
+record Kw-Field = { else :: Int }
+r-dot-if-let = if-let box = Some (Kw-Field { else = 77 }) do box.else else 0 end
+r-prefix-dot-if-let = if-let boxes = Some [Kw-Field { else = 33 }] do map .else boxes else [] end
+r-dot-when-match = when-match Ok box if box.else > 50 = Ok (Kw-Field { else = 88 }) do box.else else 0 end
+r-no-else = when-match Ok _ = Err "skip" do () end
+
+(r-spaced, r-tight, r-some, r-all-ops-when, r-all-ops-some, r-dot-if-let, r-prefix-dot-if-let, r-dot-when-match, r-no-else)
+"#;
+    let macro_out = Host::sandbox(200_000)
+        .eval_str(macro_ops_src)
+        .expect("deduplicated prelude macros and all Op* variants must expand and run cleanly");
+    assert_eq!(
+        macro_out,
+        Data::tuple(vec![
+            Data::list(vec![Data::Integer(3), Data::Integer(5)]),
+            Data::list(vec![Data::Integer(3)]),
+            Data::label("Some", Data::Integer(12)),
+            Data::list(vec![Data::Integer(14), Data::Integer(24)]),
+            Data::label("Some", Data::Integer(5)),
+            Data::Integer(77),
+            Data::list(vec![Data::Integer(33)]),
+            Data::Integer(88),
+            Data::Unit,
+        ])
+    );
+
+    // Deduplicated macro error messages remain exact for malformed forms.
+    for (bad_src, expected_sub) in [
+        (
+            "if-let x = Some 1 do x else 1 else 2 end",
+            "Duplicate `else` branch in `if-let`",
+        ),
+        (
+            "when-match Ok x = Ok 1 do x else 1 else 2 end",
+            "Duplicate `else` branch in `when-match`",
+        ),
+        (
+            "when-pipe [1, 2] do | true -> map inc | end",
+            "Unexpected trailing `|` in `when-pipe`",
+        ),
+        (
+            "when-pipe [1, 2] do | | true -> map inc end",
+            "Unexpected empty clause after `|` in `when-pipe`",
+        ),
+        (
+            "some-pipe (Some 1) do | | Some end",
+            "Unexpected empty step after `|` in `some-pipe`",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("malformed macro call `{}` must fail cleanly", bad_src));
+        assert!(
+            err.to_string().contains(expected_sub),
+            "expected `{}` in error for `{}`, got:\n{}",
+            expected_sub,
+            bad_src,
+            err
+        );
+    }
+
+    // 5. Private `__*` macro helpers in `prelude.kk` must NEVER leak to user code, `kk doc`, or LSP.
+    for leaked in [
+        "__macro-is-op",
+        "__macro-split-last",
+        "__macro-cond-match",
+        "__macro-pipe-block",
+    ] {
+        let err = typecheck_with_prelude(Source::source(&format!("{} 1\n", leaked)))
+            .expect_err(&format!("private helper `{}` must not leak to user code", leaked));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("referenced before assignment"),
+            "expected unbound error for private macro helper `{}`, got:\n{}",
+            leaked,
+            msg
+        );
+    }
+
+    let prelude_doc = extract_module_doc(prelude_source());
+    assert!(
+        prelude_doc.symbols.iter().all(|s| !s.name.starts_with("__")),
+        "`kk doc` on prelude.kk must never list private `__*` helpers, got: {:?}",
+        prelude_doc
+            .symbols
+            .iter()
+            .filter(|s| s.name.starts_with("__"))
+            .map(|s| &s.name)
+            .collect::<Vec<_>>()
+    );
+    for expected_doc in [
+        "Spanned-Token",
+        "Token-Node",
+        "Token-Tree",
+        "if-let",
+        "when-match",
+        "when-pipe",
+        "some-pipe",
+        "list-last",
+        "list-get-or",
+        "list-update",
+    ] {
+        assert!(
+            prelude_doc.symbols.iter().any(|s| s.name == expected_doc),
+            "`kk doc` on prelude.kk must still expose `{}`",
+            expected_doc
+        );
+    }
+
+    let prelude_analysis = analyze_document(prelude_source());
+    assert!(
+        prelude_analysis.diagnostics.is_empty(),
+        "LSP analysis of prelude.kk must report zero diagnostics: {:?}",
+        prelude_analysis.diagnostics
+    );
+    assert!(
+        prelude_analysis
+            .symbols
+            .iter()
+            .all(|s| !s.name.starts_with("__")),
+        "LSP symbols for prelude.kk must never list private `__*` helpers"
+    );
+
+    // 6. Verify inferred prelude signatures for new list verbs (pure + effect-polymorphic).
+    let session = Session::with_prelude().expect("prelude session");
+    assert_eq!(
+        session.type_of("list-last [1, 2]").unwrap().to_string(),
+        "Option[Int]"
+    );
+    assert_eq!(
+        session.type_of("list-get-or 0 9 [1, 2]").unwrap().to_string(),
+        "Int"
+    );
+    assert_eq!(
+        session
+            .type_of("list-update 0 inc [1, 2]")
+            .unwrap()
+            .to_string(),
+        "Option[List[Int]]"
+    );
+    let eff_ty = typecheck_with_prelude(Source::source(
+        "effect Tick\nlist-update 0 (n -> n + Tick ()) [1, 2]\n",
+    ))
+    .expect("effectful list-update must typecheck with effect row");
+    assert_eq!(eff_ty.to_string(), "Option[List[Int]] can Tick");
 }

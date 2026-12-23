@@ -7,26 +7,13 @@ std = mod do
     @pub { path }
     path = mod do
         @pub {
-            is-abs, path-is-abs,
-            normalize, path-normalize,
-            join, path-join,
-            join-all, path-join-all,
-            split, path-split,
-            dirname, path-dirname,
-            basename, path-basename,
-            ext, path-ext,
-            stem, path-stem,
-            with-ext, path-with-ext,
-            relative, path-relative,
+            is-abs, normalize, join, join-all, split,
+            dirname, basename, ext, stem, with-ext, relative,
         }
 
         ;;; Returns `true` when `p` begins with `/` (an absolute POSIX path).
         is-abs :: String -> Bool
         is-abs = p -> str-starts-with "/" p
-
-        ;;; Alias for `is-abs`.
-        path-is-abs :: String -> Bool
-        path-is-abs = is-abs
 
         ; Internal O(N) helper collapsing `.` and `..` segments cleanly via
         ; right-to-left parent-skip cancellation and O(1) amortized CoW append.
@@ -34,8 +21,7 @@ std = mod do
             push-ups = (n, acc) -> if n <= 0 do acc else push-ups (n - 1, [..acc, ".."]) end
             step = (remaining, skip, acc) -> match remaining do
                 | [] -> list-reverse (if abs do acc else push-ups (skip, acc) end)
-                | ["", ..rest] -> step (rest, skip, acc)
-                | [".", ..rest] -> step (rest, skip, acc)
+                | ["" | ".", ..rest] -> step (rest, skip, acc)
                 | ["..", ..rest] -> step (rest, skip + 1, acc)
                 | [seg, ..rest] -> if skip > 0 do
                     step (rest, skip - 1, acc)
@@ -64,10 +50,6 @@ std = mod do
             end
         end
 
-        ;;; Alias for `normalize`.
-        path-normalize :: String -> String
-        path-normalize = normalize
-
         ;;; Joins two POSIX path segments (`a` and `b`) and normalizes the result.
         ;;; If `b` is absolute, returns `normalize b`.
         join :: String -> String -> String
@@ -81,20 +63,12 @@ std = mod do
             normalize (a ~ "/" ~ b)
         end
 
-        ;;; Alias for `join`.
-        path-join :: String -> String -> String
-        path-join = join
-
         ;;; Joins a list of POSIX path segments left-to-right and normalizes the result.
         join-all :: List[String] -> String
         join-all = parts -> match parts do
             | [] -> "."
             | [first, ..rest] -> reduce (acc seg -> join acc seg) (normalize first) rest
         end
-
-        ;;; Alias for `join-all`.
-        path-join-all :: List[String] -> String
-        path-join-all = join-all
 
         ; Internal helper finding the last `/` scalar index in `p`.
         last-slash-index = p -> do
@@ -137,31 +111,13 @@ std = mod do
             end
         end
 
-        ;;; Alias for `split`.
-        path-split :: String -> (String, String)
-        path-split = split
-
         ;;; Returns the parent directory component of `p`.
         dirname :: String -> String
-        dirname = p -> do
-            (d, _) = split p
-            d
-        end
-
-        ;;; Alias for `dirname`.
-        path-dirname :: String -> String
-        path-dirname = dirname
+        dirname = p -> (split p).0
 
         ;;; Returns the final file or directory name component of `p`.
         basename :: String -> String
-        basename = p -> do
-            (_, b) = split p
-            b
-        end
-
-        ;;; Alias for `basename`.
-        path-basename :: String -> String
-        path-basename = basename
+        basename = p -> (split p).1
 
         ; Internal helper finding the last `.` scalar index in a basename (`> 0`).
         last-dot-index = name -> do
@@ -188,10 +144,6 @@ std = mod do
             end
         end
 
-        ;;; Alias for `ext`.
-        path-ext :: String -> Option[String]
-        path-ext = ext
-
         ;;; Returns the basename of `p` without its final extension.
         stem :: String -> String
         stem = p -> do
@@ -201,10 +153,6 @@ std = mod do
                 | None -> b
             end
         end
-
-        ;;; Alias for `stem`.
-        path-stem :: String -> String
-        path-stem = stem
 
         ;;; Replaces or appends extension `new-ext` on `p` (automatically adds a
         ;;; leading `.` when `new-ext` is non-empty and omits it).
@@ -228,10 +176,6 @@ std = mod do
                 d ~ "/" ~ file
             end
         end
-
-        ;;; Alias for `with-ext`.
-        path-with-ext :: String -> String -> String
-        path-with-ext = with-ext
 
         ; Drops common leading segments from two normalized segment lists.
         drop-common-prefix = (xs, ys) -> match (xs, ys) do
@@ -259,9 +203,5 @@ std = mod do
                 if is-empty all-segs do "." else str-join "/" all-segs end
             end
         end
-
-        ;;; Alias for `relative`.
-        path-relative :: String -> String -> String
-        path-relative = relative
     end
 end

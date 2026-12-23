@@ -414,8 +414,8 @@ ident-hit = match regex-match Config-Grammar.ident "hello-world 123" do
 end
 
 ; Parse full document with custom `Grammar-Opts`
-use std.grammar.{ default-grammar-opts }
-opts = Grammar-Opts { ..default-grammar-opts, max-depth = 48 }
+use std.grammar.{ default-opts }
+opts = Grammar-Opts { ..default-opts, max-depth = 48 }
 parsed-count = match grammar-parse-spans-opts opts Config-Grammar "top" "port = 8080; # comment\nworkers = 4;\nEND" do
     | Ok (Span-Node info) -> count info.children
     | Err _ -> -1
@@ -1205,7 +1205,7 @@ use std.map.{ map-get-in }
     let multi_std_src = r#"
 use std.net.{ Tcp-Open, Tcp-Close, tcp-open }
 use std.os.{ exec-shell }
-use std.grammar.{ default-grammar-opts, span-text, grammar-reduce-spans }
+use std.grammar.{ default-opts, span-text, reduce-spans }
 
 net-res = do
     on-effect k do
@@ -1233,9 +1233,9 @@ record Word-Actions = {
 }
 
 input = "alpha:beta"
-opts = Grammar-Opts { ..default-grammar-opts, max-depth = 32 }
+opts = Grammar-Opts { ..default-opts, max-depth = 32 }
 g-res = match grammar-parse-spans-opts opts Pair-G "top" input do
-    | Ok root -> grammar-reduce-spans (Word-Actions {
+    | Ok root -> reduce-spans (Word-Actions {
         word = ctx -> [option-or "" (str-byte-slice-opt ctx.start ctx.end input)],
         top  = ctx -> ctx.made |> map-get "word" |> unwrap-or [] |> reduce (a b -> a ++ b) [],
     }) (_ -> []) root
@@ -1274,6 +1274,22 @@ end
             kikkoscript::compile_with_prelude_checked(Source::source(removed)).is_err(),
             "`{}` must live in its `std.*` module, not ambient prelude",
             removed
+        );
+    }
+
+    // 3b. Retired long twin exports in `std.path` and `std.grammar` must not resolve.
+    for retired in [
+        "std.path.path-join",
+        "use std.path.{ path-join }\npath-join",
+        "std.grammar.grammar-parse-with",
+        "use std.grammar.{ grammar-parse-with }\ngrammar-parse-with",
+        "std.grammar.default-grammar-opts",
+        "use std.grammar.{ default-grammar-opts }\ndefault-grammar-opts",
+    ] {
+        assert!(
+            kikkoscript::compile_with_prelude_checked(Source::source(retired)).is_err(),
+            "retired twin export `{}` must fail to resolve",
+            retired
         );
     }
 

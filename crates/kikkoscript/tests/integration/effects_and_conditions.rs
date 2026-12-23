@@ -2055,7 +2055,7 @@ stable = pairs |> list-sort-by (p q -> do
     (k2, _) = q
     k1 <= k2
 end)
-mapped = map-from [("a", 1), ("b", 2)] |> map-map (v -> v * 10)
+mapped = map-from [("a", 1), ("b", 2)] |> update-vals (v -> v * 10)
 (opt-ok, opt-none, res-ok, res-err, sorted, stable, map-get "b" mapped)
 "#;
     let (closure, _ty) =
@@ -2093,7 +2093,7 @@ mapped = map-from [("a", 1), ("b", 2)] |> map-map (v -> v * 10)
 fn canonical_prelude_dedup_and_curried_data_last_pipelines() {
     use kikkoscript::{compile_with_prelude_checked, run, typecheck_with_prelude, Source};
 
-    // 1. All 11 removed duplicate aliases / tuple-era helpers must no longer be bound in prelude.
+    // 1. All removed duplicate aliases / retired compat shims must no longer be bound in prelude.
     //    (Note: Wave 3 defines `some :: (a -> Option b) -> [a] -> Option b`, distinct from `any`/`find`.)
     for removed in [
         "head",
@@ -2107,6 +2107,10 @@ fn canonical_prelude_dedup_and_curried_data_last_pipelines() {
         "comp",
         "const",
         "partial",
+        "map-map",
+        "map-select-keys",
+        "str-grapheme-len",
+        "str-grapheme-slice",
     ] {
         let err = typecheck_with_prelude(Source::source(removed))
             .expect_err(&format!("removed alias `{}` must not be bound in prelude", removed));
@@ -2160,7 +2164,7 @@ schema = Map-Select-Spec {
 }
 map-res = map-from [("host", "kikko.local"), ("drop", "no")]
     |> map-filter (k _ -> k != "drop")
-    |> map-map str-upper
+    |> update-vals str-upper
     |> select-map schema
     |> (r -> r.selected)
     |> map-get "host"

@@ -45,6 +45,11 @@ record Supervisor-Report[a] = {
 std = mod do
     @pub { supervisor }
     supervisor = mod do
+        use concurrency.protocol.{
+            Coop-Protocol, Coop-Yield, Coop-Fork, Coop-Wait, Coop-Cancel, Coop-Park, Coop-Wake,
+            Coop-Check,
+        }
+
         @pub {
             default-supervisor-opts, child-spec, supervise, supervise-strict,
         }
@@ -54,7 +59,7 @@ std = mod do
 
         type Child-Slot[h, a] =
             | Slot-Running (Int, h)
-        | Slot-Finished (Child-Outcome[a])
+            | Slot-Finished Child-Outcome[a]
 
         ;;; Default supervisor configuration: `One-For-One` strategy, up to 3
         ;;; restarts within a sliding window of 10 supervisor ticks.
@@ -67,31 +72,18 @@ std = mod do
 
         ;;; Constructs a `Child-Spec` with identifier `id`, restart `policy`,
         ;;; and scoped worker entry point `start`.
+        child-spec :: String -> Child-Policy -> f -> Child-Spec[f]
         child-spec = id policy start -> Child-Spec {
             id = id,
             policy = policy,
             start = start,
         }
 
-        list-set-at = (idx, val, xs) -> do
-            go = (i, rem, acc) -> match rem do
-                | [] -> list-reverse acc
-                | [x, ..more] -> if i == idx do
-                    go (i + 1, more, [val] ++ acc)
-                else
-                    go (i + 1, more, [x] ++ acc)
-                end
-            end
-            go (0, xs, [])
-        end
-
         should-restart = (policy, outcome) -> match (policy, outcome) do
-            | (Permanent, Child-Ok _) -> true
-            | (Permanent, Child-Failed _) -> true
-            | (Permanent, Child-Cancelled) -> false
+            | (Permanent, Child-Ok _ | Child-Failed _)
             | (Transient, Child-Failed _) -> true
-            | (Transient, _) -> false
-            | (Temporary, _) -> false
+            | (Permanent, Child-Cancelled)
+            | (Transient | Temporary, _) -> false
         end
 
         all-finished = slots -> match slots do
@@ -115,6 +107,7 @@ std = mod do
         ;;; `std.concurrency.scope`. Returns a `Supervisor-Report` once all
         ;;; children complete cleanly or when the sliding-window restart
         ;;; intensity breaker trips (`intensity-exceeded = true`).
+        supervise :: Supervisor-Opts -> List[Child-Spec[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)]] -> Supervisor-Report[a] can (Condition, ..e)
         supervise = opts specs -> if is-empty specs do
             Supervisor-Report {
                 restarts = 0,
@@ -222,7 +215,7 @@ std = mod do
                             match list-get idx slots do
                                 | Some (Slot-Running (cur-gen, _)) if cur-gen == ev-gen -> do
                                     next-tick = tick + 1
-                                    updated-slots = list-set-at (idx, Slot-Finished outcome, slots)
+                                    updated-slots = list-set idx (Slot-Finished outcome) slots |> option-or slots
                                     match list-get idx specs do
                                         | Some sp if should-restart (sp.policy, outcome) -> do
                                             recent = filter (t -> next-tick - t < win) restart-ticks
@@ -239,7 +232,7 @@ std = mod do
                                                 match opts.strategy do
                                                     | One-For-One -> do
                                                         restarted = spawn-one (idx, next-gen, sp)
-                                                        next-slots = list-set-at (idx, restarted, updated-slots)
+                                                        next-slots = list-set idx restarted updated-slots |> option-or updated-slots
                                                         loop (next-slots, next-gen + 1, next-tick, next-restarts, total-restarts + 1)
                                                     end
                                                     | One-For-All -> do
@@ -270,6 +263,7 @@ std = mod do
 
         ;;; Like `supervise`, but raises `:std/supervisor-intensity-exceeded` if
         ;;; the sliding-window restart limit is exceeded.
+        supervise-strict :: Supervisor-Opts -> List[Child-Spec[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)]] -> Supervisor-Report[a] can (Condition, ..e)
         supervise-strict = opts specs -> do
             report = supervise opts specs
             when (report.intensity-exceeded) do

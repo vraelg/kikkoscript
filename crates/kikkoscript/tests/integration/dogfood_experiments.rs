@@ -1024,8 +1024,8 @@ ini-input = '''
     pool = 16
     '''
 
-use std.grammar.{ grammar-parse-with }
-parsed-ast = ini-input |> grammar-parse-with ini-grammar "top" ini-actions (ctx -> A-Text ctx.text)
+use std.grammar.{ parse-with }
+parsed-ast = ini-input |> parse-with ini-grammar "top" ini-actions (ctx -> A-Text ctx.text)
 sec-summary = match parsed-ast do
     | Some (A-Doc [A-Section (s1, p1), A-Section (s2, p2)]) -> (s1, count p1, s2, count p2)
     | _ -> ("err", 0, "err", 0)
@@ -1646,7 +1646,7 @@ validate-kikko-options :: String -> Sem-Res = src ->
                 end,
             }
             fallback = ctx -> first-err (map ((_, v) -> v) ctx.children-made)
-            std.grammar.grammar-walk-with env0 enter actions fallback root
+            std.grammar.walk-with env0 enter actions fallback root
         end
     end
 
@@ -1711,22 +1711,22 @@ end
 mk-deep = (n, pre, post) ->
     if n <= 0 do pre ~ post else mk-deep (n - 1, pre ~ "[", post ~ "]") end
 deep-src = mk-deep (80, "", "")
-use std.grammar.{ default-grammar-opts, grammar-reduce-spans }
-depth-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-depth = 24 }) deep-g "list" deep-src do
+use std.grammar.{ default-opts, reduce-spans }
+depth-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-opts, max-depth = 24 }) deep-g "list" deep-src do
     | Err e -> e.kind
     | Ok _  -> "ok"
 end
-bytes-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-bytes = 64 }) kikko-opts-grammar "top" valid-opts do
+bytes-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-opts, max-bytes = 64 }) kikko-opts-grammar "top" valid-opts do
     | Err e -> e.kind
     | Ok _  -> "ok"
 end
 
-; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `grammar-reduce-spans`
+; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `reduce-spans`
 mk-big = (i, acc) ->
     if i >= 1000 do acc ~ "}\n" else mk-big (i + 1, acc ~ "  k_${i} = ${i};\n") end
 big-nix = mk-big (0, "{\n")
 big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix do
-    | Ok root -> grammar-reduce-spans (Count-Actions {
+    | Ok root -> reduce-spans (Count-Actions {
         attr-assign = _ -> 1,
         top = ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
         attrset = ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
@@ -1746,7 +1746,7 @@ grammar brick-grammar do
 end
 brick-src = "# --- config.h ---\n#define KIKKO 1\n# --- kikko-bricks.nix ---\n{ enable = true; }\n"
 brick-names = match grammar-parse-spans brick-grammar "top" brick-src do
-    | Ok root -> grammar-reduce-spans (Brick-Actions {
+    | Ok root -> reduce-spans (Brick-Actions {
         header = ctx -> match map-get "name" ctx.captures do
             | Some (s, e) -> [option-or "" (str-byte-slice-opt s e brick-src)]
             | None        -> []
@@ -1813,11 +1813,11 @@ merge-open = (a, b) -> record-merge a b
     let redos_opts_err = kikkoscript::Host::sandbox(5_000)
         .eval_str(
             r#"
-use std.grammar.{ default-grammar-opts }
+use std.grammar.{ default-opts }
 grammar g do
     regex top { ^ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' $ }
 end
-grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-steps = 999999999 }) g "top" "aaaaaaaaaaaaaaaaaaaaaaaaaac"
+grammar-parse-spans-opts (Grammar-Opts { ..default-opts, max-steps = 999999999 }) g "top" "aaaaaaaaaaaaaaaaaaaaaaaaaac"
 "#,
         )
         .expect_err("sandbox step budget exhaustion must remain uncatchable Budget error");

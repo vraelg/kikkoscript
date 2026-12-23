@@ -137,7 +137,7 @@ std = mod do
             | None -> "Success"
             | Some report ->
                 "Spec " ~ to-string report.spec ~ " failed for " ~ report.value ~ ":\n"
-            ~ str-join "\n" (map fmt-problem report.problems)
+                ~ str-join "\n" (map fmt-problem report.problems)
         end
 
         ;;; Validates `val` against `spec`, returning `Ok val` or `Err Spec-Report`.
@@ -420,8 +420,8 @@ std = mod do
             check = path via (a, b, c) -> do
                 next-via = [..via, tag]
                 s0.check (push-idx 0 path) next-via a
-                ++ s1.check (push-idx 1 path) next-via b
-                ++ s2.check (push-idx 2 path) next-via c
+                    ++ s1.check (push-idx 1 path) next-via b
+                    ++ s2.check (push-idx 2 path) next-via c
             end,
         }
 

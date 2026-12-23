@@ -73,13 +73,64 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 | Trailing `?` predicates (`empty?`, `some?`, `even?`, `contains?`) | `is-*` / `has-*` prefixes (`is-empty`, `is-some`, `is-even`, `is-keyword`, `has-restart`) and `all` / `any` | Keeps `?` and `!` free for ML operator syntax (`!=`, future `?` operators) while reading naturally in prefix application (`if is-empty items do ... else ... end`) and avoiding any collision between `some` and the `Some` constructor. |
 | Trailing `!` for mutation / side effects (`swap!`, `reset!`) | Grammar-level `mut` / `:=` for local mutation; uppercase `Effect` tags for host IO (`Write`, `State-Put`, `Exec-Proc`) | Mutability and effects are enforced by the compiler and effect-row type system rather than relying only on naming discipline. |
 | `*earmuffs*` for dynamic variables (`*out*`, `*state*`) | Algebraic effects (`Write`, `State-Get`, `State-Put`) and `on-effect` / `handle` / `on-restart` scopes | Delimited effect handlers give lexically composable dynamic context with static effect rows and zero hidden global state. |
-| Single canonical vocabulary (zero duplicate aliases) | `first`, `rest`, `nth`, `count`, `reduce`, `reduce-right`, `map`, `filter`, `remove`, `keep`, `some`, `flat-map`, `concat`, `interpose`, `any`, `all`, `find`, `take`, `drop`, `partition`, `partition-all`, `dedupe`, `distinct`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `select-keys`, `dissoc`, `rename-keys`, `merge-with`, `update-keys`, `update-vals`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `into`, `tap`, `identity`, `constantly`, `flip`, `compose`, `complement`, `inc`, `dec` in [prelude.kk](../crates/kikkoscript/src/prelude.kk), plus data-driven `std.spec` validation | One canonical name per concept eliminates alias drift across libraries, docs, and AI-assisted code while combining domain-neutral sequence verbs (`first`/`rest`/`count`/`nth`/`reduce`) with idiomatic Clojure value/data helpers (`frequencies`/`group-by`/`select-keys`/`deep-merge`/`into`/`std.spec`) and clear ML names (`flat-map`, `any`/`all`, `compose`, `flip`). |
-| ML-Style Currying & Curried Data-Last ("Operation First, Subject Last") | `map f xs`, `filter p xs`, `reduce step init xs`, `take n xs`, `nth i xs`, `unwrap-or fb opt`, `map-option f opt`, `select-map spec m`, `str-join sep parts`, `f64-scale k arr`, `p0 p1 -> body` | Every multi-argument builtin and prelude function is natively curried with its operation/config first and data subject last. Pipelines obey one pure ML law (`x |> f` === `f x`) with zero placeholders (`xs |> filter is-even |> map inc |> take 2`), using `flip` or explicit lambdas for non-last slots and inline updates. |
+| Single canonical vocabulary (zero duplicate aliases) | `first`, `rest`, `list-get`, `list-last`, `list-get-or`, `list-slice`, `list-set`, `list-update`, `nth`, `count`, `reduce`, `reduce-right`, `map`, `filter`, `remove`, `keep`, `some`, `flat-map`, `concat`, `interpose`, `any`, `all`, `find`, `take`, `drop`, `partition`, `partition-all`, `dedupe`, `distinct`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `select-keys`, `dissoc`, `rename-keys`, `merge-with`, `update-keys`, `update-vals`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `into`, `tap`, `identity`, `constantly`, `flip`, `compose`, `complement`, `inc`, `dec` in [prelude.kk](../crates/kikkoscript/src/prelude.kk), plus data-driven `std.spec` validation | One canonical name per concept eliminates alias drift across libraries, docs, and AI-assisted code while combining domain-neutral sequence verbs (`first`/`rest`/`list-get`/`list-last`/`list-slice`/`list-set`/`list-update`/`count`/`nth`/`reduce`) with idiomatic Clojure value/data helpers (`frequencies`/`group-by`/`select-keys`/`deep-merge`/`into`/`std.spec`) and clear ML names (`flat-map`, `any`/`all`, `compose`, `flip`). |
+| ML-Style Currying & Curried Data-Last ("Operation First, Subject Last") | `map f xs`, `filter p xs`, `reduce step init xs`, `take n xs`, `list-get i xs`, `nth i xs`, `unwrap-or fb opt`, `map-option f opt`, `select-map spec m`, `str-join sep parts`, `f64-scale k arr`, `p0 p1 -> body` | Every multi-argument builtin and prelude function is natively curried with its operation/config first and data subject last. Pipelines obey one pure ML law (`x |> f` === `f x`) with zero placeholders (`xs |> filter is-even |> map inc |> take 2`), using `flip` or explicit lambdas for non-last slots and inline updates. |
 | Persistent updates `(assoc user :age (inc (:age user)))` | Map spread `{ ..cfg, :port 8443 }` and nominal record FBIP update `User { ..user, age = inc user.age }` | Same immutable value semantics, compiled via static last-use Vaporization (`Opcode::Move` + `Arc::make_mut`) to mutate in place whenever uniquely owned. |
 
 ---
 
-## 4. Immutability, Conditions, and Readability
+## 4. Canonical Post-Wave-11a Syntax & Full-Holm Idioms
+
+All new `.kk` code, stdlib modules, examples, and documentation follow these locked syntax and idiom rules:
+
+- **Bracket generics (`C2`), `List[a]`, and mandatory `impl ... for`**: Parameterize types and traits with square brackets — `Option[a]`, `Result[a, e]`, `List[a]`, `Set[a]`, `Map[k, v]`, `trait Into[target, source]` — and always write `for` in trait implementations (`impl To-String for List[a] where To-String[a] do ... end`, `impl Into for [List[a], Set[a]] do ... end`). Never use retired `Option a`, `[a]` list type syntax, or `impl` without `for`. Omit redundant parentheses around bracketed generic ADT payloads (`| Slot-Finished Child-Outcome[a]`, not `| Slot-Finished (Child-Outcome[a])`).
+- **Unified `do ... [else ...] end` conditionals**: Use Option I `do ... [else ...] end` across `if`, `if-let`, and `when-match` (`if cond do a else b end`, `if-let port = :port cfg do port else 8080 end`, `when-match Ok v = res do v else fallback end`); `then` is retired.
+- **Explicit-constructor `opaque type` and `opaque record`**: Seal nominal abstractions with an explicit constructor or field schema — `opaque type Box[a] = | Box a` or `opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535`. Constructorless `opaque type T = Base` is retired.
+- **Full Holm lookup, optional chaining, and ascriptions**: Prefer pure total O(1) `list-get`, `list-last`, `list-get-or`, `list-slice`, FBIP `list-set` / `list-update`, `map-get`, and callable `:keyword` lookups chained with `|?>` (some-pipe) and closed with `option-or` / `result-or` over `|> option-and-then` or raising `nth` (reserve `nth` for recoverable `:std/index-out-of-bounds` contracts). Keep inline `:: Type` ascriptions and `_` wildcards idiomatic throughout; never introduce `?.`, `xs.[i]`, or `parse@[T]`.
+- **Open structural records (`has` / `..`)**: Write structural record constraints with `r has { field :: T } => ...` or open `{ field :: T, .. }` annotations (never retired `{ field :: T | r }` row syntax).
+- **Unannotated tuple accessor sections**: Use `.0`, `.0.1`, `.coords.1`, and `.0.name` sections directly in pipelines and higher-order calls identically to `.field` sections (`pairs |> map .0`, `xs |> filter .1 |> map .0`) without wrapper lambdas or extra type annotations.
+- **Or-patterns (`|`) over duplicated refutable match arms**: Collapse identical arms with Option 2 `|` or-patterns — inline (`| A | B -> ...`), nested (`| Ev-Key (Key-Down | Key-Char "j") -> ...`), or stacked across lines (`| A\n| B -> ...`). Follow Rust-style `as` precedence (`(A | B) as x` binds the whole value across both alternatives) and parenthesize typed alternatives (`(x :: Int) | (x :: String)`).
+
+```kk
+opaque type Box[a] =
+    | Box a
+
+type Child-Outcome[a] =
+    | Child-Ok a
+    | Child-Cancelled
+
+type Slot[a] =
+    | Slot-Empty
+    | Slot-Finished Child-Outcome[a]
+
+impl To-String for Box[a] where To-String[a] do
+    to-string = b -> match b do
+        | Box x -> "Box(" ~ to-string x ~ ")"
+    end
+end
+
+describe-port :: r has { port :: Int } => r -> String
+describe-port = r -> "port=" ~ to-string r.port
+
+record Endpoint = { host :: String, port :: Int }
+cfg = { :servers [Endpoint { host = "a", port = 80 }, Endpoint { host = "b", port = 443 }] }
+last-port = cfg |> :servers |?> list-last |> map-option describe-port |> option-or "none"
+
+pairs = [("alpha", true), ("beta", false), ("gamma", true)]
+active-names = pairs |> filter .1 |> map .0
+
+classify = match do
+    | Slot-Empty | Slot-Finished Child-Cancelled -> :inactive
+    | Slot-Finished (Child-Ok _)                 -> :ok
+end
+
+assert-eq (to-string (Box 42), last-port, active-names) ("Box(42)", "port=443", ["alpha", "gamma"])
+assert-eq (classify Slot-Empty, classify (Slot-Finished Child-Cancelled), classify (Slot-Finished (Child-Ok 1))) (:inactive, :inactive, :ok)
+```
+
+---
+
+## 5. Immutability, Conditions, and Readability
 
 - **Prefer immutable `=` bindings and pure transforms**: Reach for `mut` / `:=` only for small, well-contained local accumulators (or use `run-state` / tail-recursive Vaporized loops).
 - **Prefer `do ... end` blocks and top-of-block phasers**: Declare recovery mechanisms with `on-restart do ... end` and policies with `on-raise [err] do ... end` / `on-effect [k] do ... end` flat at the top of a `do ... end` block, or compose reusable `handler [k] do ... end` values with `then-handle` and `(-> ...) |> with-default fallback`.
@@ -91,7 +142,7 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 
 ---
 
-## 5. Prose, Documentation, and Code Comments: Zero Exclamation Marks
+## 6. Prose, Documentation, and Code Comments: Zero Exclamation Marks
 
 - **Never use exclamation marks in prose, documentation, or code comments.** This is a repository-wide invariant enforced by automated tests.
 - Following the Men With Pens principle on writing clarity, clear statements carry their own weight without artificial punctuation emphasis. Use periods, colons, or concrete wording instead.
@@ -99,7 +150,7 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 
 ---
 
-## 6. Core Grammar Integrity Invariant
+## 7. Core Grammar Integrity Invariant
 
 - **Warn proactively against grammar proposals that clash with KikkoScript's infix Pratt parser or lexer.** Any proposed surface syntax must fit cleanly into the existing lexer, delimiter reader, macro expander, and Pratt parser without introducing whitespace-sensitive type/value bifurcations (such as Clojure-style `1/10` clashing with infix `/` division), context-dependent keyword ambiguities, or delimiter collisions.
 - Before adding syntax, verify whether an orthogonal library constructor (like `rat num den`), a declared `record` or `{ :k v }` map idiom, or a hygienic `macro` solves the problem without mutating core grammar rules.

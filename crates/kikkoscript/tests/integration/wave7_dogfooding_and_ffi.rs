@@ -557,7 +557,7 @@ p1 and p2 and p3 and p4 and p5 and p6 and p7 and e1 and e2 and e3 and e4 and e5
         .eval_str_as(
             r#"
 use std.grammar.{
-    default-grammar-opts, parse-with-map, parse-with-result-map,
+    default-opts, parse-with-map, parse-with-result-map,
     parse-with-opts-map, reduce-spans-map, walk-with-map,
 }
 
@@ -578,7 +578,7 @@ acts = {
 v-hex = result-or (-1) (parse-with-result-map Expr-G "TOP" acts (_ -> 0) "0x2a")
 v-dec = result-or (-1) (parse-with-result-map Expr-G "TOP" acts (_ -> 0) "17")
 v-opt = option-or (-1) (parse-with-map Expr-G "TOP" acts (_ -> 0) "0x10")
-v-opts = result-or (-1) (parse-with-opts-map default-grammar-opts Expr-G "TOP" acts (_ -> 0) "99")
+v-opts = result-or (-1) (parse-with-opts-map default-opts Expr-G "TOP" acts (_ -> 0) "99")
 
 span-ok = match grammar-parse-spans Expr-G "TOP" "0x10" do
     | Ok root -> reduce-spans-map {

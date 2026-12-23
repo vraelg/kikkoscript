@@ -1595,128 +1595,460 @@ impl Debug for KkBytes {
     }
 }
 
-/// O(1)-sliceable, copy-on-write list view (`16` bytes inline).
-///
-/// `[head, ..tail]` (`Opcode::UnListSlice`) advances `offset` in O(1) time with
-/// zero heap allocation, turning all recursive list traversals from `O(N^2)`
-/// into true `O(N)`. Uniquely owned zero-offset lists still mutate in-place via
-/// `Arc::make_mut` during Vaporized appends and reversals.
+/// Maximum slice length encodable in the 24-bit inline `(len_hi, len_lo)` field
+/// of [`ListSliceRepr::SliceSmall`] (16,777,215 elements).
+const LISTSLICE_SMALL_MAX_LEN: usize = 0x00FF_FFFF;
+
+/// Retention-bomb threshold for [`ListSlice`]: slicing a window representing
+/// `<= 1/4` of a backing vector with `>= 128` elements materializes a fresh
+/// owned copy so tiny slices never pin huge parent lists indefinitely.
+const LISTSLICE_RETENTION_BACKING_THRESHOLD: usize = 128;
+const LISTSLICE_RETENTION_RATIO: usize = 4;
+
 #[derive(Clone)]
-pub struct ListSlice {
-    data: Arc<Vec<Data>>,
-    offset: usize,
+struct LargeListSlice {
+    backing: Arc<Vec<Data>>,
+    start: usize,
+    len: usize,
 }
+
+#[derive(Clone)]
+enum ListSliceRepr {
+    /// Whole owned shared list (`start == 0, len == backing.len()`).
+    /// Supports Vaporized in-place mutation (`++`, `list-reverse`, `list-set`)
+    /// when uniquely owned.
+    /// Layout: tag(1B) + pad(7B) + Arc<Vec<Data>>(8B) = 16 bytes, align 8.
+    Owned(Arc<Vec<Data>>),
+    /// Zero-allocation O(1) dual-ended list slice into a shared backing
+    /// (`start <= u32::MAX`, `len <= 0x00FF_FFFF`).
+    /// Layout: tag(1B) + len_hi(1B) + len_lo(2B) + start(4B) + Arc<Vec<Data>>(8B) = 16 bytes.
+    SliceSmall {
+        len_hi: u8,
+        len_lo: u16,
+        start: u32,
+        backing: Arc<Vec<Data>>,
+    },
+    /// Fallback for slices with `start > u32::MAX` or `len >= 16,777,216`.
+    /// Layout: tag(1B) + pad(7B) + Arc<LargeListSlice>(8B) = 16 bytes, align 8.
+    SliceLarge(Arc<LargeListSlice>),
+}
+
+/// 16-byte, `#![forbid(unsafe_code)]`, `#![no_std] + alloc` O(1)-sliceable,
+/// copy-on-write list view with Vaporized in-place updates and retention-bomb
+/// compaction.
+///
+/// `[head, ..tail]` (`Opcode::UnListSlice`) advances `start` in O(1) time with
+/// zero heap allocation and no compaction, keeping recursive list traversals
+/// strictly `O(N)`. Explicit `list-slice` (`slice_with_alloc`) supports
+/// dual-ended O(1) slicing with retention-bomb compaction. Uniquely owned,
+/// non-sliced lists mutate in-place during Vaporized appends, reversals, and
+/// `list-set` updates.
+#[derive(Clone)]
+pub struct ListSlice(ListSliceRepr);
+
+const _: () = assert!(core::mem::size_of::<ListSlice>() == 16);
 
 impl ListSlice {
     #[inline]
     pub fn new(items: Vec<Data>) -> Self {
-        ListSlice {
-            data: Arc::new(items),
-            offset: 0,
+        ListSlice(ListSliceRepr::Owned(Arc::new(items)))
+    }
+
+    #[inline]
+    fn backing_and_start(&self) -> (&Arc<Vec<Data>>, usize) {
+        match &self.0 {
+            ListSliceRepr::Owned(b) => (b, 0usize),
+            ListSliceRepr::SliceSmall { start, backing, .. } => (backing, *start as usize),
+            ListSliceRepr::SliceLarge(sl) => (&sl.backing, sl.start),
         }
+    }
+
+    /// Constructs a zero-copy view `abs_start..abs_start + new_len` into
+    /// `backing`, returning `(view, newly_allocated_descriptor_bytes)`.
+    #[inline]
+    fn from_backing_window(
+        backing: &Arc<Vec<Data>>,
+        abs_start: usize,
+        new_len: usize,
+    ) -> (Self, usize) {
+        debug_assert!(abs_start.saturating_add(new_len) <= backing.len());
+        if abs_start == 0 && new_len == backing.len() {
+            return (ListSlice(ListSliceRepr::Owned(Arc::clone(backing))), 0);
+        }
+        if abs_start <= u32::MAX as usize && new_len <= LISTSLICE_SMALL_MAX_LEN {
+            (
+                ListSlice(ListSliceRepr::SliceSmall {
+                    len_hi: (new_len >> 16) as u8,
+                    len_lo: (new_len & 0xFFFF) as u16,
+                    start: abs_start as u32,
+                    backing: Arc::clone(backing),
+                }),
+                0,
+            )
+        } else {
+            (
+                ListSlice(ListSliceRepr::SliceLarge(Arc::new(LargeListSlice {
+                    backing: Arc::clone(backing),
+                    start: abs_start,
+                    len: new_len,
+                }))),
+                core::mem::size_of::<LargeListSlice>(),
+            )
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            ListSliceRepr::Owned(v) => v.len(),
+            ListSliceRepr::SliceSmall { len_hi, len_lo, .. } => {
+                ((*len_hi as usize) << 16) | (*len_lo as usize)
+            }
+            ListSliceRepr::SliceLarge(sl) => sl.len,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[Data] {
-        &self.data[self.offset..]
-    }
-
-    #[inline]
-    pub fn slice_from(&self, start: usize) -> Self {
-        let new_offset = self.offset.saturating_add(start).min(self.data.len());
-        ListSlice {
-            data: Arc::clone(&self.data),
-            offset: new_offset,
+        match &self.0 {
+            ListSliceRepr::Owned(v) => v.as_slice(),
+            ListSliceRepr::SliceSmall {
+                len_hi,
+                len_lo,
+                start,
+                backing,
+            } => {
+                let start = *start as usize;
+                let len = ((*len_hi as usize) << 16) | (*len_lo as usize);
+                &backing.as_slice()[start..start + len]
+            }
+            ListSliceRepr::SliceLarge(sl) => &sl.backing.as_slice()[sl.start..sl.start + sl.len],
         }
     }
 
     #[inline]
+    pub fn iter(&self) -> core::slice::Iter<'_, Data> {
+        self.as_slice().iter()
+    }
+
+    /// O(1) zero-copy suffix slice used by `[h, ..t]` pattern matching
+    /// (`Opcode::UnListSlice`). Intentionally avoids retention compaction so
+    /// recursive list traversals stay strictly `O(N)`.
+    #[inline]
+    pub fn slice_from(&self, start: usize) -> Self {
+        if start == 0 {
+            return self.clone();
+        }
+        let cur_len = self.len();
+        if start >= cur_len {
+            return if matches!(&self.0, ListSliceRepr::Owned(v) if v.is_empty()) {
+                self.clone()
+            } else {
+                ListSlice::new(Vec::new())
+            };
+        }
+        let (backing, base_start) = self.backing_and_start();
+        let abs_start = base_start + start;
+        let new_len = cur_len - start;
+        Self::from_backing_window(backing, abs_start, new_len).0
+    }
+
+    /// Zero-copy O(1) dual-ended clamped slice `[start..end)` with
+    /// retention-bomb compaction.
+    ///
+    /// Returns `(sliced, copied_elems, newly_allocated_heap_bytes)`:
+    /// - Empty slices (`s == e`) return an empty owned list with `(0, 0)`.
+    /// - Windows representing `<= 1/4` of a backing vector with `>= 128`
+    ///   elements materialize into a fresh owned `Vec<Data>` with
+    ///   `(new_len, new_len * size_of::<Data>())`.
+    /// - All other slices share the parent `Arc<Vec<Data>>` in O(1) with `0`
+    ///   copied elements (and `size_of::<LargeListSlice>()` bytes only when a
+    ///   new `SliceLarge` descriptor is allocated).
+    pub fn slice_with_alloc(&self, start: usize, end: usize) -> (Self, usize, usize) {
+        let cur_len = self.len();
+        let s = start.min(cur_len);
+        let e = end.min(cur_len).max(s);
+        let new_len = e - s;
+        if new_len == 0 {
+            let empty = if matches!(&self.0, ListSliceRepr::Owned(v) if v.is_empty()) {
+                self.clone()
+            } else {
+                ListSlice::new(Vec::new())
+            };
+            return (empty, 0, 0);
+        }
+        let (backing, base_start) = self.backing_and_start();
+        if backing.len() >= LISTSLICE_RETENTION_BACKING_THRESHOLD
+            && new_len.saturating_mul(LISTSLICE_RETENTION_RATIO) <= backing.len()
+        {
+            let copied = self.as_slice()[s..e].to_vec();
+            let alloc_bytes = new_len.saturating_mul(core::mem::size_of::<Data>());
+            return (ListSlice::new(copied), new_len, alloc_bytes);
+        }
+        if s == 0 && e == cur_len {
+            return (self.clone(), 0, 0);
+        }
+        let abs_start = base_start + s;
+        let (sliced, desc_bytes) = Self::from_backing_window(backing, abs_start, new_len);
+        (sliced, 0, desc_bytes)
+    }
+
+    /// Returns the strong reference count of the underlying `Arc<Vec<Data>>`.
+    #[inline]
     pub fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.data)
+        match &self.0 {
+            ListSliceRepr::Owned(b) | ListSliceRepr::SliceSmall { backing: b, .. } => {
+                Arc::strong_count(b)
+            }
+            ListSliceRepr::SliceLarge(sl) => Arc::strong_count(&sl.backing),
+        }
+    }
+
+    /// Returns `true` iff this list is a uniquely owned, non-sliced `Vec<Data>`
+    /// eligible for O(1) in-place CoW mutation.
+    #[inline]
+    pub fn is_unique_owned(&self) -> bool {
+        matches!(&self.0, ListSliceRepr::Owned(b) if Arc::strong_count(b) == 1)
     }
 
     /// Raw pointer identity of the underlying `Arc<Vec<Data>>` allocation.
     #[inline]
     pub fn backing_ptr(&self) -> usize {
-        Arc::as_ptr(&self.data) as usize
+        match &self.0 {
+            ListSliceRepr::Owned(b) | ListSliceRepr::SliceSmall { backing: b, .. } => {
+                Arc::as_ptr(b) as usize
+            }
+            ListSliceRepr::SliceLarge(sl) => Arc::as_ptr(&sl.backing) as usize,
+        }
     }
 
-    /// Full backing slice (including prefix elements before `offset`) for exact
-    /// cycle-collector reachability accounting.
+    /// Full backing slice (including elements outside the visible slice window)
+    /// for exact cycle-collector reachability and host memory accounting.
     #[inline]
     pub fn backing_slice(&self) -> &[Data] {
-        self.data.as_slice()
+        match &self.0 {
+            ListSliceRepr::Owned(b) | ListSliceRepr::SliceSmall { backing: b, .. } => b.as_slice(),
+            ListSliceRepr::SliceLarge(sl) => sl.backing.as_slice(),
+        }
     }
 
+    /// Returns `(descriptor_ptr, descriptor_strong_count)` when backed by an
+    /// out-of-line `Arc<LargeListSlice>` descriptor, or `None` for `Owned` and
+    /// `SliceSmall`.
     #[inline]
-    pub fn offset(&self) -> usize {
-        self.offset
+    pub fn large_descriptor_ref(&self) -> Option<(usize, usize)> {
+        match &self.0 {
+            ListSliceRepr::SliceLarge(sl) => {
+                Some((Arc::as_ptr(sl) as usize, Arc::strong_count(sl)))
+            }
+            ListSliceRepr::Owned(_) | ListSliceRepr::SliceSmall { .. } => None,
+        }
     }
 
+    /// Returns the heap footprint of an out-of-line `LargeListSlice` descriptor
+    /// (`0` for `Owned` and `SliceSmall`).
+    #[inline]
+    pub fn large_descriptor_bytes(&self) -> usize {
+        match &self.0 {
+            ListSliceRepr::SliceLarge(_) => core::mem::size_of::<LargeListSlice>(),
+            ListSliceRepr::Owned(_) | ListSliceRepr::SliceSmall { .. } => 0,
+        }
+    }
+
+    /// Fast O(1) identity equality check: returns `true` only when both values
+    /// refer to the exact same `(backing, start, len)` window.
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data) && self.offset == other.offset
+        match (&self.0, &other.0) {
+            (ListSliceRepr::Owned(a), ListSliceRepr::Owned(b)) => Arc::ptr_eq(a, b),
+            (
+                ListSliceRepr::SliceSmall {
+                    len_hi: h1,
+                    len_lo: l1,
+                    start: s1,
+                    backing: b1,
+                },
+                ListSliceRepr::SliceSmall {
+                    len_hi: h2,
+                    len_lo: l2,
+                    start: s2,
+                    backing: b2,
+                },
+            ) => h1 == h2 && l1 == l2 && s1 == s2 && Arc::ptr_eq(b1, b2),
+            (ListSliceRepr::SliceLarge(a), ListSliceRepr::SliceLarge(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (Arc::ptr_eq(&a.backing, &b.backing) && a.start == b.start && a.len == b.len)
+            }
+            _ => false,
+        }
     }
 
     /// Consumes `self` into an owned `Vec<Data>` (zero-copy when uniquely owned
-    /// at offset `0`, with zero dummy `Arc` allocation).
+    /// and non-sliced, or draining in-place when this slice holds the sole
+    /// reference to its backing vector).
     pub fn into_vec(mut self) -> Vec<Data> {
-        let off = self.offset;
-        if Arc::strong_count(&self.data) == 1 {
-            let mut v = core::mem::take(Arc::make_mut(&mut self.data));
-            self.offset = 0;
-            if off > 0 {
-                v.drain(..off);
+        match &mut self.0 {
+            ListSliceRepr::Owned(backing) => {
+                if let Some(vec) = Arc::get_mut(backing) {
+                    core::mem::take(vec)
+                } else {
+                    (**backing).clone()
+                }
             }
-            v
-        } else {
-            self.data[off..].to_vec()
+            ListSliceRepr::SliceSmall {
+                len_hi,
+                len_lo,
+                start,
+                backing,
+            } => {
+                let s = *start as usize;
+                let len = ((*len_hi as usize) << 16) | (*len_lo as usize);
+                if let Some(vec) = Arc::get_mut(backing) {
+                    let mut v = core::mem::take(vec);
+                    *len_hi = 0;
+                    *len_lo = 0;
+                    *start = 0;
+                    v.truncate(s + len);
+                    if s > 0 {
+                        v.drain(..s);
+                    }
+                    v
+                } else {
+                    backing[s..s + len].to_vec()
+                }
+            }
+            ListSliceRepr::SliceLarge(sl) => {
+                let s = sl.start;
+                let len = sl.len;
+                if let Some(inner) = Arc::get_mut(sl) {
+                    if let Some(vec) = Arc::get_mut(&mut inner.backing) {
+                        let mut v = core::mem::take(vec);
+                        inner.start = 0;
+                        inner.len = 0;
+                        v.truncate(s + len);
+                        if s > 0 {
+                            v.drain(..s);
+                        }
+                        return v;
+                    }
+                }
+                sl.backing[s..s + len].to_vec()
+            }
         }
     }
 
     /// Functional-but-in-place list concatenation: reuses `self`'s buffer when
-    /// uniquely owned at offset `0` and moves `rhs` elements when uniquely owned.
+    /// uniquely owned and non-sliced, and moves `rhs` elements when uniquely owned.
     pub fn extend_owned(&mut self, rhs: ListSlice) {
-        if self.offset == 0 && Arc::strong_count(&self.data) == 1 {
-            let target = Arc::make_mut(&mut self.data);
-            if rhs.offset == 0 && Arc::strong_count(&rhs.data) == 1 {
-                target.extend(rhs.into_vec());
-            } else {
-                target.extend_from_slice(rhs.as_slice());
+        if let ListSliceRepr::Owned(backing) = &mut self.0 {
+            if let Some(target) = Arc::get_mut(backing) {
+                if rhs.is_unique_owned() {
+                    target.extend(rhs.into_vec());
+                } else {
+                    target.extend_from_slice(rhs.as_slice());
+                }
+                return;
             }
-        } else {
-            let mut out = Vec::with_capacity(self.len().saturating_add(rhs.len()));
-            out.extend_from_slice(self.as_slice());
-            if rhs.offset == 0 && Arc::strong_count(&rhs.data) == 1 {
-                out.extend(rhs.into_vec());
-            } else {
-                out.extend_from_slice(rhs.as_slice());
-            }
-            self.data = Arc::new(out);
-            self.offset = 0;
         }
+        let mut out = Vec::with_capacity(self.len().saturating_add(rhs.len()));
+        out.extend_from_slice(self.as_slice());
+        if rhs.is_unique_owned() {
+            out.extend(rhs.into_vec());
+        } else {
+            out.extend_from_slice(rhs.as_slice());
+        }
+        *self = ListSlice::new(out);
     }
 
-    /// Reverses the list in O(N) time (in-place when uniquely owned at offset `0`).
+    /// Reverses the list in O(N) time (in-place when uniquely owned and non-sliced).
     pub fn reverse_in_place(&mut self) {
-        if self.offset == 0 && Arc::strong_count(&self.data) == 1 {
-            Arc::make_mut(&mut self.data).reverse();
-        } else {
-            let mut v = self.as_slice().to_vec();
-            v.reverse();
-            self.data = Arc::new(v);
-            self.offset = 0;
+        if let ListSliceRepr::Owned(backing) = &mut self.0 {
+            if let Some(vec) = Arc::get_mut(backing) {
+                vec.reverse();
+                return;
+            }
         }
+        let mut v = self.as_slice().to_vec();
+        v.reverse();
+        *self = ListSlice::new(v);
     }
 
-    /// Returns a mutable slice view when this list is uniquely owned at offset
-    /// `0`, allowing in-place element updates without cloning.
+    /// Returns a mutable slice view when this list is uniquely owned and
+    /// non-sliced, allowing in-place element updates without cloning.
     #[inline]
     pub fn as_mut_slice_if_unique(&mut self) -> Option<&mut [Data]> {
-        if self.offset == 0 && Arc::strong_count(&self.data) == 1 {
-            Some(Arc::make_mut(&mut self.data).as_mut_slice())
-        } else {
-            None
+        match &mut self.0 {
+            ListSliceRepr::Owned(backing) => Arc::get_mut(backing).map(Vec::as_mut_slice),
+            ListSliceRepr::SliceSmall { .. } | ListSliceRepr::SliceLarge(_) => None,
+        }
+    }
+
+    /// Replaces element `idx` in place in O(1) when this list is uniquely owned
+    /// and non-sliced and `idx < self.len()`, returning `Ok(())`.
+    /// Otherwise leaves `self` unchanged and returns `Err(val)`.
+    #[inline]
+    pub fn set_at_if_unique(&mut self, idx: usize, val: Data) -> core::result::Result<(), Data> {
+        if let Some(slice) = self.as_mut_slice_if_unique() {
+            if let Some(slot) = slice.get_mut(idx) {
+                *slot = val;
+                return Ok(());
+            }
+        }
+        Err(val)
+    }
+
+    /// Detaches and returns the underlying `Vec<Data>` when dropping `self`
+    /// would release the last strong reference to the backing vector (handling
+    /// `Owned`, `SliceSmall`, and `SliceLarge`). Resets slice bounds to `0..0`.
+    fn take_unique_backing(&mut self, only_if_nested: bool) -> Option<Vec<Data>> {
+        match &mut self.0 {
+            ListSliceRepr::Owned(backing) => {
+                if let Some(vec) = Arc::get_mut(backing) {
+                    if !vec.is_empty()
+                        && (!only_if_nested || vec.iter().any(Data::may_nest_containers))
+                    {
+                        return Some(core::mem::take(vec));
+                    }
+                }
+                None
+            }
+            ListSliceRepr::SliceSmall {
+                len_hi,
+                len_lo,
+                start,
+                backing,
+            } => {
+                if let Some(vec) = Arc::get_mut(backing) {
+                    if !vec.is_empty()
+                        && (!only_if_nested || vec.iter().any(Data::may_nest_containers))
+                    {
+                        *len_hi = 0;
+                        *len_lo = 0;
+                        *start = 0;
+                        return Some(core::mem::take(vec));
+                    }
+                }
+                None
+            }
+            ListSliceRepr::SliceLarge(sl) => {
+                if let Some(inner) = Arc::get_mut(sl) {
+                    if let Some(vec) = Arc::get_mut(&mut inner.backing) {
+                        if !vec.is_empty()
+                            && (!only_if_nested || vec.iter().any(Data::may_nest_containers))
+                        {
+                            inner.start = 0;
+                            inner.len = 0;
+                            return Some(core::mem::take(vec));
+                        }
+                    }
+                }
+                None
+            }
         }
     }
 }
@@ -1777,12 +2109,7 @@ impl Debug for ListSlice {
 
 impl Drop for ListSlice {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.data) == 1
-            && !self.data.is_empty()
-            && self.data.iter().any(Data::may_nest_containers)
-        {
-            let elems = core::mem::take(Arc::make_mut(&mut self.data));
-            self.offset = 0;
+        if let Some(elems) = self.take_unique_backing(true) {
             drain_drop_stack(elems);
         }
     }
@@ -2106,9 +2433,8 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
                 }
             }
             Data::List(ls) => {
-                if Arc::strong_count(&ls.data) == 1 && !ls.data.is_empty() {
-                    stack.extend(core::mem::take(Arc::make_mut(&mut ls.data)));
-                    ls.offset = 0;
+                if let Some(elems) = ls.take_unique_backing(false) {
+                    stack.extend(elems);
                 }
             }
             Data::Record(rec) => {
@@ -4047,5 +4373,236 @@ mod tests {
         let (nest_ord, _) = Data::cmp_bounded_with_work(&nest_a, &nest_b, Some(50_000))
             .expect("deeply nested Lambda constants must compare iteratively");
         assert_eq!(nest_ord, Ordering::Less);
+    }
+
+    #[test]
+    fn list_slice_dual_ended_layout_compaction_and_cow_invariants() {
+        assert_eq!(core::mem::size_of::<ListSlice>(), 16);
+        assert!(core::mem::size_of::<Data>() <= 24);
+
+        let orig = ListSlice::new((0..20i64).map(Data::Integer).collect());
+        assert_eq!(orig.len(), 20);
+        assert!(!orig.is_empty());
+        assert!(orig.is_unique_owned());
+        assert_eq!(orig.strong_count(), 1);
+
+        // Dual-ended O(1) slice_with_alloc and chained slicing with slice_from.
+        let (sl1, copied1, bytes1) = orig.slice_with_alloc(3, 15);
+        assert_eq!(copied1, 0);
+        assert_eq!(bytes1, 0);
+        assert_eq!(sl1.len(), 12);
+        assert_eq!(sl1.backing_ptr(), orig.backing_ptr());
+        assert_eq!(orig.strong_count(), 2);
+        assert!(!orig.is_unique_owned());
+        assert!(!sl1.is_unique_owned());
+        assert_eq!(
+            sl1.iter().cloned().collect::<Vec<_>>(),
+            (3..15i64).map(Data::Integer).collect::<Vec<_>>()
+        );
+
+        let sl2 = sl1.slice_from(2);
+        assert_eq!(sl2.len(), 10);
+        assert_eq!(sl2.backing_ptr(), orig.backing_ptr());
+        assert_eq!(
+            sl2.as_slice(),
+            &(5..15i64).map(Data::Integer).collect::<Vec<_>>()[..]
+        );
+
+        let (sl3, copied3, bytes3) = sl2.slice_with_alloc(1, 7);
+        assert_eq!(copied3, 0);
+        assert_eq!(bytes3, 0);
+        assert_eq!(sl3.backing_ptr(), orig.backing_ptr());
+        assert_eq!(
+            sl3.as_slice(),
+            &(6..12i64).map(Data::Integer).collect::<Vec<_>>()[..]
+        );
+        assert!(sl3.ptr_eq(&orig.slice_with_alloc(6, 12).0));
+        assert!(!sl3.ptr_eq(&sl2));
+
+        // Clamping: start > end, start > len, end > len.
+        let (empty_inv, c_inv, b_inv) = sl3.slice_with_alloc(5, 2);
+        assert!(empty_inv.is_empty());
+        assert_eq!((c_inv, b_inv), (0, 0));
+        let (empty_oob, c_oob, b_oob) = sl3.slice_with_alloc(100, 200);
+        assert!(empty_oob.is_empty());
+        assert_eq!((c_oob, b_oob), (0, 0));
+        let (clamped_end, c_end, b_end) = sl3.slice_with_alloc(2, 999);
+        assert_eq!((c_end, b_end), (0, 0));
+        assert_eq!(
+            clamped_end.as_slice(),
+            &(8..12i64).map(Data::Integer).collect::<Vec<_>>()[..]
+        );
+
+        // `slice_from(len)` returns empty and releases the parent backing.
+        let empty_tail = sl3.slice_from(sl3.len());
+        assert!(empty_tail.is_empty());
+        assert_ne!(empty_tail.backing_ptr(), orig.backing_ptr());
+
+        // Sliced view MUST report `is_unique_owned() == false` even when `strong_count() == 1`.
+        let mut sole_slice = {
+            let temp = ListSlice::new((0..10i64).map(Data::Integer).collect());
+            temp.slice_with_alloc(2, 7).0
+        };
+        assert_eq!(sole_slice.strong_count(), 1);
+        assert!(!sole_slice.is_unique_owned());
+        assert!(sole_slice.as_mut_slice_if_unique().is_none());
+        assert!(sole_slice.set_at_if_unique(0, Data::Integer(99)).is_err());
+
+        // `reverse_in_place` and `extend_owned` on a sliced view must NOT corrupt shared backing
+        // or expose hidden prefix/suffix elements.
+        let parent = ListSlice::new((0..8i64).map(Data::Integer).collect());
+        let mut rev_view = parent.slice_with_alloc(1, 5).0;
+        rev_view.reverse_in_place();
+        assert_eq!(
+            rev_view.as_slice(),
+            &[
+                Data::Integer(4),
+                Data::Integer(3),
+                Data::Integer(2),
+                Data::Integer(1),
+            ]
+        );
+        assert_eq!(
+            parent.as_slice(),
+            &(0..8i64).map(Data::Integer).collect::<Vec<_>>()[..]
+        );
+
+        let mut ext_view = parent.slice_with_alloc(2, 5).0;
+        ext_view.extend_owned(ListSlice::new(vec![Data::Integer(99)]));
+        assert_eq!(
+            ext_view.as_slice(),
+            &[
+                Data::Integer(2),
+                Data::Integer(3),
+                Data::Integer(4),
+                Data::Integer(99),
+            ]
+        );
+        assert_eq!(
+            parent.as_slice(),
+            &(0..8i64).map(Data::Integer).collect::<Vec<_>>()[..]
+        );
+
+        // Sole-owner `into_vec` on a dual-ended slice trims both prefix and suffix.
+        assert_eq!(
+            sole_slice.into_vec(),
+            (2..7i64).map(Data::Integer).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn list_slice_retention_compaction_small_packing_large_fallback_and_iterative_drop() {
+        // 1. Retention-bomb compaction boundary: backing >= 128 and new_len * 4 <= backing.len().
+        let big = ListSlice::new((0..128i64).map(Data::Integer).collect());
+        let (compacted, c_elems, c_bytes) = big.slice_with_alloc(10, 42);
+        assert_eq!(compacted.len(), 32);
+        assert_eq!(c_elems, 32);
+        assert_eq!(c_bytes, 32 * core::mem::size_of::<Data>());
+        assert_ne!(compacted.backing_ptr(), big.backing_ptr());
+        assert!(compacted.is_unique_owned());
+        assert_eq!(big.strong_count(), 1);
+        assert_eq!(
+            compacted.as_slice(),
+            &(10..42i64).map(Data::Integer).collect::<Vec<_>>()[..]
+        );
+
+        // Just above 1/4 threshold (33 * 4 = 132 > 128) stays zero-copy O(1).
+        let (shared, s_elems, s_bytes) = big.slice_with_alloc(10, 43);
+        assert_eq!(shared.len(), 33);
+        assert_eq!((s_elems, s_bytes), (0, 0));
+        assert_eq!(shared.backing_ptr(), big.backing_ptr());
+        assert_eq!(big.strong_count(), 2);
+
+        // Backing below 128 (127 elements) stays zero-copy even for 1-element slice.
+        let below = ListSlice::new((0..127i64).map(Data::Integer).collect());
+        let (tiny_ok, t_elems, t_bytes) = below.slice_with_alloc(5, 6);
+        assert_eq!((t_elems, t_bytes), (0, 0));
+        assert_eq!(tiny_ok.backing_ptr(), below.backing_ptr());
+        assert_eq!(tiny_ok.as_slice(), &[Data::Integer(5)]);
+
+        // `slice_from` MUST NOT compact even when remaining length <= 1/4 of >= 128 backing.
+        let tail_no_compact = big.slice_from(120);
+        assert_eq!(tail_no_compact.len(), 8);
+        assert_eq!(tail_no_compact.backing_ptr(), big.backing_ptr());
+        assert_eq!(tail_no_compact.backing_slice().len(), 128);
+
+        // 2. `SliceSmall` 24-bit `(len_hi, len_lo)` packing/unpacking across 16-bit boundary.
+        let wide = ListSlice::new((0..70_000i64).map(Data::Integer).collect());
+        let (hi_slice, hi_elems, hi_bytes) = wide.slice_with_alloc(100, 66_000);
+        assert_eq!((hi_elems, hi_bytes), (0, 0));
+        assert_eq!(hi_slice.len(), 65_900);
+        assert_eq!(hi_slice.as_slice()[0], Data::Integer(100));
+        assert_eq!(hi_slice.as_slice()[65_899], Data::Integer(65_999));
+        assert!(matches!(
+            hi_slice.0,
+            ListSliceRepr::SliceSmall {
+                len_hi: 1,
+                len_lo: 364,
+                start: 100,
+                ..
+            }
+        ));
+
+        // 3. Direct `SliceLarge` variant semantics (operations, descriptor ref, ptr_eq, CoW).
+        let backing = Arc::new((0..16i64).map(Data::Integer).collect::<Vec<_>>());
+        let large_a = ListSlice(ListSliceRepr::SliceLarge(Arc::new(LargeListSlice {
+            backing: Arc::clone(&backing),
+            start: 4,
+            len: 8,
+        })));
+        let large_b = ListSlice(ListSliceRepr::SliceLarge(Arc::new(LargeListSlice {
+            backing: Arc::clone(&backing),
+            start: 4,
+            len: 8,
+        })));
+        assert_eq!(large_a.len(), 8);
+        assert!(!large_a.is_unique_owned());
+        assert_eq!(large_a.backing_ptr(), Arc::as_ptr(&backing) as usize);
+        assert_eq!(large_a.backing_slice().len(), 16);
+        assert_eq!(large_a.strong_count(), 3);
+        assert!(large_a.large_descriptor_ref().is_some());
+        assert_eq!(
+            large_a.large_descriptor_bytes(),
+            core::mem::size_of::<LargeListSlice>()
+        );
+        assert!(large_a.ptr_eq(&large_b));
+        assert_eq!(
+            large_a.as_slice(),
+            &(4..12i64).map(Data::Integer).collect::<Vec<_>>()[..]
+        );
+        // Full-window slice_with_alloc on SliceLarge reuses descriptor with 0 alloc bytes.
+        let (same_large, sl_elems, sl_bytes) = large_a.slice_with_alloc(0, 8);
+        assert_eq!((sl_elems, sl_bytes), (0, 0));
+        assert_eq!(same_large.large_descriptor_ref().unwrap().1, 2);
+        drop(same_large);
+        drop(large_b);
+        drop(backing);
+        assert_eq!(large_a.strong_count(), 1);
+        assert!(!large_a.is_unique_owned());
+        assert_eq!(
+            large_a.into_vec(),
+            (4..12i64).map(Data::Integer).collect::<Vec<_>>()
+        );
+
+        // 4. Deeply nested `SliceSmall` and `SliceLarge` iterative Drop must not overflow stack.
+        let mut deep_small = Data::Integer(1);
+        for _ in 0..25_000 {
+            let parent = ListSlice::new(vec![Data::Integer(0), deep_small, Data::Integer(2)]);
+            deep_small = Data::List(parent.slice_with_alloc(1, 2).0);
+        }
+        drop(deep_small);
+
+        let mut deep_large = Data::Integer(2);
+        for _ in 0..25_000 {
+            let backing = Arc::new(vec![Data::Integer(0), deep_large, Data::Integer(2)]);
+            deep_large = Data::List(ListSlice(ListSliceRepr::SliceLarge(Arc::new(
+                LargeListSlice {
+                    backing,
+                    start: 1,
+                    len: 1,
+                },
+            ))));
+        }
+        drop(deep_large);
     }
 }

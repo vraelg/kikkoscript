@@ -68,26 +68,28 @@ std = mod do
 
         opaque type Coop-Sig =
             | Coop-Continue
-        | Coop-Abort
-        | Coop-Foreign
+            | Coop-Abort
+            | Coop-Foreign
 
         opaque type Coop-Fork-Res =
             | Coop-Fork-Ok Int
-        | Coop-Fork-Abort
-        | Coop-Fork-Foreign
+            | Coop-Fork-Abort
+            | Coop-Fork-Foreign
 
         type Task-State[a, e] =
             | Task-Pending
-        | Task-Done a
-        | Task-Cancelled-State
-        | Task-Failed e
+            | Task-Done a
+            | Task-Cancelled-State
+            | Task-Failed e
 
         ;;; Yields control to sibling tasks inside `s` (also a cancellation checkpoint
         ;;; that unwinds nested `defer` cleanups in LIFO order when cancelled).
+        yield :: { yield :: () -> a can e, .. } -> a can e
         yield = s -> s.yield ()
 
         ;;; Spawns a typed concurrent task inside lexical nursery `s`. Different tasks in
         ;;; the same `scope` may return completely different types.
+        fork :: { spawn :: (() -> () can e, () -> (), err -> ()) -> Int can e1, .. } -> (() -> a can e) -> Task-Handle[() -> Task-State[a, err]] can e1
         fork = s thunk -> do
             mut slot = Task-Pending ()
             tid = s.spawn (
@@ -109,6 +111,7 @@ std = mod do
         end
 
         ;;; Cooperatively waits for `task` to finish and returns its typed value.
+        await :: { wait :: id -> r can (Condition, ..e), .. } -> { id :: id, read :: () -> Task-State[a, err] can (Condition, ..e), .. } -> a can (Condition, ..e)
         await = s task -> do
             go = -> match task.read () do
                 | Task-Done val -> val
@@ -126,24 +129,26 @@ std = mod do
         end
 
         ;;; Awaits a list of homogeneous task handles in order and returns their values.
+        await-all :: { wait :: id -> r can (Condition, ..e), .. } -> List[{ id :: id, read :: () -> Task-State[a, err] can (Condition, ..e), .. }] -> List[a] can (Condition, ..e)
         await-all = s tasks -> map (t -> await s t) tasks
 
         ;;; Cooperatively cancels a running, queued, or waiting task inside `s`, firing
         ;;; its `defer` cleanups in LIFO order. Calling `cancel-task` on the currently
         ;;; executing task immediately aborts it via `:std/task-cancelled`.
+        cancel-task :: { cancel :: id -> r can e, .. } -> { id :: id, .. } -> r can e
         cancel-task = s task -> s.cancel task.id
 
         scope-core = (is-sub, on-tick, body) -> do
             type Coop-Step[t, e] =
                 | Coop-Step-Done
-            | Coop-Step-Aborted
-            | Coop-Step-Fail e
-            | Coop-Step-Yield (Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-            | Coop-Step-Fork (t, Coop-Fork-Res -> Coop-Step[t, e] can Coop-Protocol)
-            | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-            | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-            | Coop-Step-Park (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-            | Coop-Step-Wake (Int, Bool, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+                | Coop-Step-Aborted
+                | Coop-Step-Fail e
+                | Coop-Step-Yield (Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+                | Coop-Step-Fork (t, Coop-Fork-Res -> Coop-Step[t, e] can Coop-Protocol)
+                | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+                | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+                | Coop-Step-Park (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+                | Coop-Step-Wake (Int, Bool, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
 
             ; Call-local unspoofable write-to-private-cell scope identity probe
             ; (zero module-level `mut` so `Host::par_call` remains pure and
@@ -687,6 +692,7 @@ std = mod do
         ;;; - If any task raises an unhandled condition, all remaining siblings are
         ;;;   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
         ;;; - Mutual `await` or empty-queue cycles raise `:std/scope-deadlock` after running all `defer`s.
+        scope :: (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e1)) -> a can (Condition, ..e1)
         scope = body -> handle (scope-core (false, -> (), body)) with do
             | protocol.Coop-Yield _ -> raise :std/scope-closed (Cond-Msg {
                 message = "Cannot use a foreign or closed `std.concurrency` scope handle",
@@ -714,11 +720,13 @@ std = mod do
         ;;; Nested child nursery inside `parent-s`: interleaves cooperatively with
         ;;; sibling tasks in `parent-s` and cancels its entire child subtree LIFO
         ;;; if the enclosing task in `parent-s` is cancelled.
+        sub-scope :: { yield :: () -> () can (Condition, Coop-Protocol, ..e), .. } -> (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e1), () -> () can (Coop-Protocol, ..e1), err -> () can (Coop-Protocol, ..e1)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, Coop-Protocol, ..e)
         sub-scope = parent-s body -> scope-core (true, -> yield parent-s, body)
 
         ;;; Runs a list of concurrent branches in isolated nested `sub-scope`s,
         ;;; returning the first result produced and cleanly cancelling all losing
         ;;; branches (together with any child tasks they spawned, firing all `defer`s LIFO).
+        race-all :: List[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)] -> a can (Condition, ..e)
         race-all = branches -> if is-empty branches do
             raise :std/race-empty (Cond-Msg {
                 message = "`race-all` requires at least one branch",
@@ -806,12 +814,14 @@ std = mod do
         ;;; Runs two scoped tasks concurrently in isolated nested `sub-scope`s,
         ;;; returning the first value produced and cleanly cancelling the slower task
         ;;; along with any child tasks it spawned.
+        race :: (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)) -> (Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, ..e)
         race = fn-a fn-b -> race-all [fn-a, fn-b]
 
         ;;; Bounded cooperative backpressure queue scoped to nursery `s`, using real
         ;;; parked waiter lists, waiter-count fast paths (zero wake overhead when no
         ;;; peer is parked), cancel-wakeup guards preventing lost wakeups, and a
         ;;; two-slice Perceus FIFO buffer for O(1) amortized `send` and `recv`.
+        make-queue :: { check :: () -> () can e, new-signal :: () -> sig can e1, park :: sig -> r can e, wake :: sig -> () can e, wake-all :: sig -> () can e, .. } -> Int -> Queue[a -> () can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> Option[a] can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> () can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), a -> Bool can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> Option[a] can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e)] can e1
         make-queue = s capacity -> do
             cap = max 1 capacity
             not-full = s.new-signal ()
@@ -1016,9 +1026,11 @@ std = mod do
         end
 
         ;;; Non-blocking send on queue `q`: returns `true` if enqueued, `false` if full or closed.
+        try-send :: { try-send :: a -> r can e, .. } -> a -> r can e
         try-send = q item -> q.try-send item
 
         ;;; Non-blocking receive on queue `q`: returns `Some item` if ready, `None` if empty.
+        try-recv :: { try-recv :: () -> r can e, .. } -> r can e
         try-recv = q -> q.try-recv ()
     end
 end

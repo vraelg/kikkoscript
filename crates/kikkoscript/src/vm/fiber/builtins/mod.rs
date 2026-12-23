@@ -128,6 +128,8 @@ impl Fiber {
             | Builtin::RecordToMap
             | Builtin::RecordMerge
             | Builtin::ListGet
+            | Builtin::ListSlice
+            | Builtin::ListSet
             | Builtin::ListReverse
             | Builtin::ListLen => self
                 .call_builtin_collections(builtin, arg, &span)

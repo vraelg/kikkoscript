@@ -489,8 +489,10 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 let mut indent = delim_stack.last().map_or(0, |d| d.inner_indent);
                 if should_continuation_indent(
                     prev_line_last_tok,
+                    prev_tok_was_do_open,
                     tok,
                     tokens.get(idx + 1),
+                    type_mode,
                     &delim_stack,
                 ) {
                     indent += 1;
@@ -1551,14 +1553,39 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
     ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "with"))
 }
 
+fn is_continuation_lead_op(tok: &RawToken<'_>) -> bool {
+    match &tok.token {
+        Token::Op(op, spacing) => match op.as_str() {
+            "~" | "++" | "*" | "/" | "%" | "**" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "~~" => {
+                true
+            }
+            "+" | "-" => !spacing.is_prefix(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn should_continuation_indent(
     prev_line_last: Option<&RawToken<'_>>,
+    prev_line_last_was_do_open: bool,
     curr: &RawToken<'_>,
     next: Option<&RawToken<'_>>,
+    type_mode: TypeMode,
     delim_stack: &[OpenDelim],
 ) -> bool {
     if let Some(prev) = prev_line_last {
         if is_continuation_tail_op(prev) {
+            return true;
+        }
+        // Multi-line leading infix binary operators (`~`, `++`, `+`, `-`, comparisons, etc.),
+        // excluding prefix unary signs (`-5`, `+3`) and lines directly after an opening
+        // delimiter, `do`, `,`, `else`, or blank line.
+        let prev_allows_binary_cont = !prev_line_last_was_do_open
+            && !matches!(prev.token, Token::Open(_))
+            && !matches!(&prev.token, Token::Op(op, _) if op == ",")
+            && !matches!(&prev.token, Token::Iden(kw) if kw == "else");
+        if prev_allows_binary_cont && is_continuation_lead_op(curr) {
             return true;
         }
     }
@@ -1571,8 +1598,15 @@ fn should_continuation_indent(
     {
         return true;
     }
-    // Multi-line ADT variants outside `{ ... }` (`type Tree a =\n    | Leaf a\n    | Branch ...`).
-    if delim_stack.is_empty() && matches!(&curr.token, Token::Op(op, _) if op == "|") {
+    // Multi-line ADT variants (`type Tree[a] =\n    | Leaf a\n    | Branch ...`),
+    // both at top-level and inside `mod do ... end` or function `do ... end` blocks,
+    // without affecting `match`/`handle`/`restart` arms or stacked `|` or-patterns.
+    if type_mode == TypeMode::TypeDeclBody
+        && !delim_stack
+            .last()
+            .is_some_and(|d| d.is_type_delim || d.block_kind == BlockKind::Match)
+        && matches!(&curr.token, Token::Op(op, _) if op == "|")
+    {
         return true;
     }
     false
@@ -2807,6 +2841,229 @@ end
             t0.elapsed().as_secs() < 5,
             "R3-B-M1 chained barless match lookahead took too long: {:?}",
             t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn wave11a1_formats_nested_adts_in_modules_and_functions_without_breaking_arms() {
+        let messy = "\
+type Top-Tree[a] =
+| Top-Leaf a
+| Top-Node List[Top-Tree[a]]
+
+outer = mod do
+    @pub { inner, run }
+    inner = mod do
+        opaque type Coop-Sig =
+            | Coop-Continue
+        | Coop-Abort
+        | Coop-Foreign
+
+        type Task-State[a, e] =
+            | Task-Pending
+        | Task-Done a
+        | Task-Failed e
+
+        type Shape =
+            | Circle {
+                radius :: Float,
+            }
+        | Rect {
+            w :: Float,
+            h :: Float,
+        }
+
+        type Wrapped =
+            | Wrapped (
+                Int
+                | String
+            )
+        | Empty
+    end
+
+    run = x -> do
+        type Local-Step[t] =
+            | Step-Done
+        | Step-Yield (t -> Local-Step[t])
+        | Step-Fail String
+
+        handle (match x do
+            | 1
+            | 2 -> Step-Done
+            | _ -> Step-Fail \"other\"
+        end) with do
+            | raise :std/cancel -> Step-Done
+            | raise _ -> Step-Fail \"err\"
+        end
+    end
+end
+";
+        let expected = "\
+type Top-Tree[a] =
+    | Top-Leaf a
+    | Top-Node List[Top-Tree[a]]
+
+outer = mod do
+    @pub { inner, run }
+    inner = mod do
+        opaque type Coop-Sig =
+            | Coop-Continue
+            | Coop-Abort
+            | Coop-Foreign
+
+        type Task-State[a, e] =
+            | Task-Pending
+            | Task-Done a
+            | Task-Failed e
+
+        type Shape =
+            | Circle {
+                radius :: Float,
+            }
+            | Rect {
+                w :: Float,
+                h :: Float,
+            }
+
+        type Wrapped =
+            | Wrapped (
+                Int
+                | String
+            )
+            | Empty
+    end
+
+    run = x -> do
+        type Local-Step[t] =
+            | Step-Done
+            | Step-Yield (t -> Local-Step[t])
+            | Step-Fail String
+
+        handle (match x do
+            | 1
+            | 2 -> Step-Done
+            | _ -> Step-Fail \"other\"
+        end) with do
+            | raise :std/cancel -> Step-Done
+            | raise _ -> Step-Fail \"err\"
+        end
+    end
+end
+";
+        let once = format_source(messy).expect("format nested ADTs and match/handle arms");
+        assert_eq!(once, expected);
+        let twice = format_source(&once).expect("reformat nested ADTs and match/handle arms");
+        assert_eq!(once, twice, "nested ADT formatting must be idempotent");
+    }
+
+    #[test]
+    fn wave11a1_formats_binary_continuation_ops_and_preserves_unary_signs() {
+        let messy = "\
+explain-str :: Option[String] -> String
+explain-str = res -> match res do
+    | None -> \"Success\"
+    | Some report ->
+        \"Spec failed for \" ~ report ~ \":\\n\"
+    ~ \"details\"
+end
+
+combine = a b c -> do
+    head = if a do
+        \"yes\"
+    else
+        \"no\"
+    end
+    ~ \": \" ~ b
+    items = [head]
+    ++ [c]
+    total = 10
+    + 20
+    - 5
+    -5
+end
+
+ops = [
+    +,
+    -,
+    *,
+    ~,
+]
+";
+        let expected = "\
+explain-str :: Option[String] -> String
+explain-str = res -> match res do
+    | None -> \"Success\"
+    | Some report ->
+        \"Spec failed for \" ~ report ~ \":\\n\"
+        ~ \"details\"
+end
+
+combine = a b c -> do
+    head = if a do
+        \"yes\"
+    else
+        \"no\"
+    end
+        ~ \": \" ~ b
+    items = [head]
+        ++ [c]
+    total = 10
+        + 20
+        - 5
+    -5
+end
+
+ops = [
+    +,
+    -,
+    *,
+    ~,
+]
+";
+        let once = format_source(messy).expect("format binary continuations");
+        assert_eq!(once, expected);
+        let twice = format_source(&once).expect("reformat binary continuations");
+        assert_eq!(once, twice, "binary continuation formatting must be idempotent");
+    }
+
+    #[test]
+    fn wave11a1_std_concurrency_supervisor_and_spec_format_cleanly_and_idempotently() {
+        use crate::prelude::{STD_CONCURRENCY_SOURCE, STD_SPEC_SOURCE, STD_SUPERVISOR_SOURCE};
+
+        let conc1 = format_source(STD_CONCURRENCY_SOURCE).expect("format std_concurrency.kk");
+        let conc2 = format_source(&conc1).expect("reformat std_concurrency.kk");
+        assert_eq!(conc1, conc2, "std_concurrency.kk formatting must be idempotent");
+        assert!(
+            conc1.contains(
+                "        opaque type Coop-Sig =\n            | Coop-Continue\n            | Coop-Abort\n            | Coop-Foreign\n"
+            ),
+            "Coop-Sig variants must align cleanly under opaque type"
+        );
+        assert!(
+            conc1.contains(
+                "            type Coop-Step[t, e] =\n                | Coop-Step-Done\n                | Coop-Step-Aborted\n                | Coop-Step-Fail e\n"
+            ),
+            "Coop-Step variants inside scope-core must align cleanly"
+        );
+
+        let sup1 = format_source(STD_SUPERVISOR_SOURCE).expect("format std_supervisor.kk");
+        let sup2 = format_source(&sup1).expect("reformat std_supervisor.kk");
+        assert_eq!(sup1, sup2, "std_supervisor.kk formatting must be idempotent");
+        assert!(
+            sup1.contains(
+                "        type Child-Slot[h, a] =\n            | Slot-Running (Int, h)\n            | Slot-Finished Child-Outcome[a]\n"
+            ),
+            "Child-Slot variants must align cleanly"
+        );
+
+        let spec1 = format_source(STD_SPEC_SOURCE).expect("format std_spec.kk");
+        let spec2 = format_source(&spec1).expect("reformat std_spec.kk");
+        assert_eq!(spec1, spec2, "std_spec.kk formatting must be idempotent");
+        assert!(
+            spec1.contains(
+                "            | Some report ->\n                \"Spec \" ~ to-string report.spec ~ \" failed for \" ~ report.value ~ \":\\n\"\n                ~ str-join \"\\n\" (map fmt-problem report.problems)\n"
+            ),
+            "explain-str binary ~ continuation must align with arm body"
         );
     }
 }

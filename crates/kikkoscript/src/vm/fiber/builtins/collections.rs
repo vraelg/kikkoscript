@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        Builtin, Data, SharedMap,
+        Builtin, Data, ListSlice, SharedMap,
         Span,
     },
     compat::*,
@@ -9,6 +9,20 @@ use crate::{
 
 use super::helpers::{expect_int, expect_map, expect_set, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
 use crate::vm::fiber::Fiber;
+
+fn expect_list(span: &Span, d: Data, op: &str) -> Result<ListSlice, Trace> {
+    match d {
+        Data::List(xs) => Ok(xs),
+        other => Err(type_err(
+            span,
+            &format!(
+                "`{}` expects a List, found '{}'",
+                op,
+                other.format_preview(256)
+            ),
+        )),
+    }
+}
 
 impl Fiber {
     /// Pre-charges worst-case `Ord for Data` structural comparison work for a
@@ -619,26 +633,58 @@ impl Fiber {
             Builtin::ListGet => {
                 let (idx_data, list_data) = expect_tuple2(span, arg, "list-get")?;
                 let idx = expect_int(span, idx_data, "list-get")?;
-                match list_data {
-                    Data::List(items) => {
-                        match usize::try_from(idx)
-                            .ok()
-                            .and_then(|i| items.as_slice().get(i))
-                        {
-                            Some(val) => Ok(Data::label("Some", val.clone())),
-                            None => Ok(Data::label("None", Data::Unit)),
-                        }
+                let items = expect_list(span, list_data, "list-get")?;
+                match usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| items.as_slice().get(i))
+                {
+                    Some(val) => Ok(Data::label("Some", val.clone())),
+                    None => Ok(Data::label("None", Data::Unit)),
+                }
+            }
+            Builtin::ListSlice => {
+                let (start_data, end_data, list_data) = expect_tuple3(span, arg, "list-slice")?;
+                let start = usize::try_from(expect_int(span, start_data, "list-slice")?.max(0))
+                    .unwrap_or(usize::MAX);
+                let end = usize::try_from(expect_int(span, end_data, "list-slice")?.max(0))
+                    .unwrap_or(usize::MAX);
+                let xs = expect_list(span, list_data, "list-slice")?;
+                let (sliced, copied_elems, alloc_bytes) = xs.slice_with_alloc(start, end);
+                if copied_elems > 0 {
+                    self.charge_work_steps(copied_elems)?;
+                }
+                if alloc_bytes > 0 {
+                    self.charge_bytes(alloc_bytes)?;
+                }
+                Ok(Data::List(sliced))
+            }
+            Builtin::ListSet => {
+                let (idx_data, val, list_data) = expect_tuple3(span, arg, "list-set")?;
+                let idx = expect_int(span, idx_data, "list-set")?;
+                let mut xs = expect_list(span, list_data, "list-set")?;
+                let Ok(i) = usize::try_from(idx) else {
+                    return Ok(Data::label("None", Data::Unit));
+                };
+                if i >= xs.len() {
+                    return Ok(Data::label("None", Data::Unit));
+                }
+                match xs.set_at_if_unique(i, val) {
+                    Ok(()) => Ok(Data::label("Some", Data::List(xs))),
+                    Err(val) => {
+                        self.charge_work_steps(xs.len())?;
+                        self.charge_bytes(
+                            xs.len().saturating_mul(core::mem::size_of::<Data>()),
+                        )?;
+                        let mut v = xs.as_slice().to_vec();
+                        v[i] = val;
+                        Ok(Data::label("Some", Data::list(v)))
                     }
-                    other => Err(type_err(span, &format!(
-                        "`list-get` expects a List, found '{}'",
-                        other.format_preview(256)
-                    ))),
                 }
             }
             Builtin::ListReverse => match arg {
                 Data::List(mut list) => {
                     self.charge_work_steps(list.len())?;
-                    if list.offset() > 0 || list.strong_count() > 1 {
+                    if !list.is_unique_owned() {
                         self.charge_bytes(list.len().saturating_mul(core::mem::size_of::<Data>()))?;
                     }
                     list.reverse_in_place();
@@ -658,5 +704,285 @@ impl Fiber {
             },
             _ => unreachable!("non-collection builtin routed to collections"),
         }
+    }
+}
+
+#[cfg(test)]
+mod list_slice_and_set_tests {
+    use super::*;
+    use crate::{
+        common::{lambda::Lambda, Closure, Source},
+        compile_with_prelude_checked, Host,
+    };
+
+    fn eval_checked(src: &str) -> Data {
+        let (closure, _) = compile_with_prelude_checked(Source::source(src))
+            .expect("source should typecheck and compile");
+        Fiber::init(closure).eval().expect("program should evaluate")
+    }
+
+    #[test]
+    fn list_slice_semantics_clamping_chaining_and_zero_copy_step_budget() {
+        let src = r#"
+xs = [10, 20, 30, 40, 50, 60]
+a = list-slice 1 4 xs
+b = list-slice (-5) 2 xs
+c = list-slice 4 2 xs
+d = list-slice 2 99 xs
+e = list-slice 10 20 xs
+f = list-slice 1 3 a
+; Pattern matching `[h, ..t]` on a dual-ended slice must respect the end bound
+p = match a do
+    | [h, ..t] -> (h, t, list-len t)
+    | _ -> (0, [], 0)
+end
+; Reversing and concatenating a slice must not corrupt the parent list
+rev-a = list-reverse a
+cat-a = a ++ [99]
+(a, b, c, d, e, f, p, rev-a, cat-a, xs)
+"#;
+        let out = eval_checked(src);
+        assert_eq!(
+            out,
+            Data::tuple(vec![
+                Data::list(vec![Data::Integer(20), Data::Integer(30), Data::Integer(40)]),
+                Data::list(vec![Data::Integer(10), Data::Integer(20)]),
+                Data::list(vec![]),
+                Data::list(vec![
+                    Data::Integer(30),
+                    Data::Integer(40),
+                    Data::Integer(50),
+                    Data::Integer(60),
+                ]),
+                Data::list(vec![]),
+                Data::list(vec![Data::Integer(30), Data::Integer(40)]),
+                Data::tuple(vec![
+                    Data::Integer(20),
+                    Data::list(vec![Data::Integer(30), Data::Integer(40)]),
+                    Data::Integer(2),
+                ]),
+                Data::list(vec![Data::Integer(40), Data::Integer(30), Data::Integer(20)]),
+                Data::list(vec![
+                    Data::Integer(20),
+                    Data::Integer(30),
+                    Data::Integer(40),
+                    Data::Integer(99),
+                ]),
+                Data::list(vec![
+                    Data::Integer(10),
+                    Data::Integer(20),
+                    Data::Integer(30),
+                    Data::Integer(40),
+                    Data::Integer(50),
+                    Data::Integer(60),
+                ]),
+            ])
+        );
+
+        // Zero-copy O(1) `list-slice` charges 0 element work steps and 0 bytes.
+        let mut fiber = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(10)
+            .with_memory_budget(64);
+        let big = Data::list((0..10_000i64).map(Data::Integer).collect());
+        let span = Span::point(&Source::source(""), 0);
+        let sliced = fiber
+            .call_builtin_collections(
+                Builtin::ListSlice,
+                Data::tuple(vec![Data::Integer(1000), Data::Integer(6000), big.clone()]),
+                &span,
+            )
+            .expect("zero-copy O(1) list-slice should consume zero steps and bytes");
+        assert_eq!(fiber.remaining_step_budget(), Some(10));
+        assert_eq!(fiber.remaining_memory_budget(), Some(64));
+        if let (Data::List(orig_ls), Data::List(sl_ls)) = (&big, &sliced) {
+            assert_eq!(sl_ls.len(), 5000);
+            assert_eq!(sl_ls.backing_ptr(), orig_ls.backing_ptr());
+        } else {
+            panic!("expected Data::List");
+        }
+
+        // Compaction slice (<= 1/4 of >= 128 backing) trips a tight memory budget cleanly.
+        let mut tight_mem = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(512);
+        let err = tight_mem
+            .call_builtin_collections(
+                Builtin::ListSlice,
+                Data::tuple(vec![Data::Integer(0), Data::Integer(500), big.clone()]),
+                &span,
+            )
+            .expect_err("compacting 500 elements must exceed 512-byte memory budget");
+        assert!(err.to_string().contains("Memory budget") || err.to_string().contains("Resource"));
+
+        // Compaction slice with sufficient budget materializes fresh owned backing.
+        let mut ok_mem = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(10_000)
+            .with_memory_budget(64 * 1024);
+        let compacted = ok_mem
+            .call_builtin_collections(
+                Builtin::ListSlice,
+                Data::tuple(vec![Data::Integer(10), Data::Integer(110), big.clone()]),
+                &span,
+            )
+            .expect("compaction slice should fit inside 64 KiB budget");
+        if let (Data::List(orig_ls), Data::List(comp_ls)) = (&big, &compacted) {
+            assert_eq!(comp_ls.len(), 100);
+            assert_ne!(comp_ls.backing_ptr(), orig_ls.backing_ptr());
+            assert!(comp_ls.is_unique_owned());
+        } else {
+            panic!("expected Data::List");
+        }
+    }
+
+    #[test]
+    fn list_set_fbip_cow_bounds_slices_and_budget() {
+        let src = r#"
+xs = [1, 2, 3, 4]
+ok1 = list-set 1 20 xs
+neg = list-set (-1) 99 xs
+oob = list-set 4 99 xs
+empty-set = list-set 0 1 []
+; `list-set` on a `list-slice` view detaches cleanly without mutating parent
+view = list-slice 1 3 xs
+view-upd = list-set 0 77 view
+(ok1, neg, oob, empty-set, view, view-upd, xs)
+"#;
+        let out = eval_checked(src);
+        assert_eq!(
+            out,
+            Data::tuple(vec![
+                Data::label(
+                    "Some",
+                    Data::list(vec![
+                        Data::Integer(1),
+                        Data::Integer(20),
+                        Data::Integer(3),
+                        Data::Integer(4),
+                    ]),
+                ),
+                Data::label("None", Data::Unit),
+                Data::label("None", Data::Unit),
+                Data::label("None", Data::Unit),
+                Data::list(vec![Data::Integer(2), Data::Integer(3)]),
+                Data::label("Some", Data::list(vec![Data::Integer(77), Data::Integer(3)])),
+                Data::list(vec![
+                    Data::Integer(1),
+                    Data::Integer(2),
+                    Data::Integer(3),
+                    Data::Integer(4),
+                ]),
+            ])
+        );
+
+        let span = Span::point(&Source::source(""), 0);
+
+        // 1. Unique owned list mutates in-place in O(1) with 0 step and 0 byte charge.
+        let mut fbip_fiber = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(5)
+            .with_memory_budget(16);
+        let unique = ListSlice::new((0..4096i64).map(Data::Integer).collect());
+        let orig_ptr = unique.backing_ptr();
+        let res = fbip_fiber
+            .call_builtin_collections(
+                Builtin::ListSet,
+                Data::tuple(vec![Data::Integer(100), Data::Integer(-7), Data::List(unique)]),
+                &span,
+            )
+            .expect("unique FBIP list-set must succeed in O(1) under tiny budget");
+        assert_eq!(fbip_fiber.remaining_step_budget(), Some(5));
+        assert_eq!(fbip_fiber.remaining_memory_budget(), Some(16));
+        match res {
+            Data::Label(lbl) if lbl.0 == "Some" => match &lbl.1 {
+                Data::List(ls) => {
+                    assert_eq!(ls.backing_ptr(), orig_ptr);
+                    assert_eq!(ls.as_slice()[100], Data::Integer(-7));
+                }
+                other => panic!("expected List inside Some, got {:?}", other),
+            },
+            other => panic!("expected Some(List), got {:?}", other),
+        }
+
+        // 2. Shared list (`strong_count > 1`) charges memory/step budget before copying.
+        let shared = Data::list((0..4096i64).map(Data::Integer).collect());
+        let mut cow_tight = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(1024);
+        let cow_err = cow_tight
+            .call_builtin_collections(
+                Builtin::ListSet,
+                Data::tuple(vec![Data::Integer(5), Data::Integer(99), shared.clone()]),
+                &span,
+            )
+            .expect_err("shared 4096-element list-set must trip 1 KiB memory budget");
+        assert!(
+            cow_err.to_string().contains("Memory budget")
+                || cow_err.to_string().contains("Resource")
+        );
+
+        // Out-of-bounds on a shared large list returns `None` with 0 budget charge.
+        let mut oob_tight = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(1)
+            .with_memory_budget(1);
+        let oob_res = oob_tight
+            .call_builtin_collections(
+                Builtin::ListSet,
+                Data::tuple(vec![Data::Integer(4096), Data::Integer(99), shared.clone()]),
+                &span,
+            )
+            .expect("OOB list-set must return None without charging copy budget");
+        assert_eq!(oob_res, Data::label("None", Data::Unit));
+        assert_eq!(oob_tight.remaining_step_budget(), Some(1));
+        assert_eq!(oob_tight.remaining_memory_budget(), Some(1));
+
+        // 3. End-to-end FBIP loop mutating a 1,500-element list 1,500 times fits in a tight
+        //    512 KiB budget (a copying implementation would require ~54 MiB).
+        let fbip_loop = r#"
+build = (n, acc) -> if n == 0 do acc else build (n - 1, [..acc, 0]) end
+fill = (i, xs) -> if i == 0 do xs else
+    match list-set (i - 1) (i * 2) xs do
+        | Some next -> fill (i - 1, next)
+        | None -> []
+    end
+end
+res = fill (1500, build (1500, []))
+(list-len res, list-get 0 res, list-get 1499 res)
+"#;
+        let mut host = Host::sandbox(2_000_000).with_memory_budget(512 * 1024);
+        let loop_val = host
+            .eval_str(fbip_loop)
+            .expect("1500-step FBIP list-set loop should stay well inside 512 KiB budget");
+        assert_eq!(
+            loop_val,
+            Data::tuple(vec![
+                Data::Integer(1500),
+                Data::label("Some", Data::Integer(2)),
+                Data::label("Some", Data::Integer(3000)),
+            ])
+        );
+    }
+
+    #[test]
+    fn list_builtins_hm_type_inference_and_currying() {
+        let src = r#"
+slice-mid :: List[Int] -> List[Int]
+slice-mid = list-slice 1 3
+set-head :: Int -> List[Int] -> Option[List[Int]]
+set-head = list-set 0
+a = slice-mid [10, 20, 30, 40]
+b = set-head 99 a
+(a, b)
+"#;
+        let (closure, inferred) = compile_with_prelude_checked(Source::source(src))
+            .expect("list-slice and list-set annotations and currying must typecheck");
+        assert_eq!(inferred.to_string(), "(List[Int], Option[List[Int]])");
+        let val = Fiber::init(closure).eval().expect("program should run");
+        assert_eq!(
+            val,
+            Data::tuple(vec![
+                Data::list(vec![Data::Integer(20), Data::Integer(30)]),
+                Data::label(
+                    "Some",
+                    Data::list(vec![Data::Integer(99), Data::Integer(30)]),
+                ),
+            ])
+        );
     }
 }

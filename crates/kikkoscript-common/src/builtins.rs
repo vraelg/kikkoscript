@@ -338,6 +338,10 @@ define_builtins! {
     IsFinite => ("is-finite", 1, Public),
     /// O(1) indexed list lookup (`list-get index list -> Option a`, returning `None` out of bounds).
     ListGet => ("list-get", 2, Public),
+    /// O(1) dual-ended list slice (`list-slice start end list -> List[a]`, clamped with retention compaction).
+    ListSlice => ("list-slice", 3, Public),
+    /// Functional-but-in-place indexed list update (`list-set index val list -> Option[List[a]]`, returning `None` out of bounds).
+    ListSet => ("list-set", 3, Public),
     /// Returns the local name of a `:keyword` atom as a `String`
     /// (`keyword-name :host` -> `"host"`, `keyword-name :db/host` -> `"host"`).
     KeywordName => ("keyword-name", 1, Public),

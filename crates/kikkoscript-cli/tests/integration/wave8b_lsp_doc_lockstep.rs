@@ -902,6 +902,11 @@ safe-slice "hello"
 
     for expected in [
         "list-get",
+        "list-last",
+        "list-get-or",
+        "list-slice",
+        "list-set",
+        "list-update",
         "div-euclid",
         "rem-euclid",
         "is-nan",
@@ -937,6 +942,27 @@ safe-slice "hello"
         );
     }
 
+    for retired in [
+        "map-map",
+        "map-select-keys",
+        "str-grapheme-len",
+        "str-grapheme-slice",
+        "default-grammar-opts",
+        "grammar-default-opts",
+        "grammar-parse-with",
+        "grammar-parse-with-result",
+        "grammar-reduce-spans",
+        "grammar-walk-with",
+        "path-join",
+        "path-is-abs",
+    ] {
+        assert!(
+            !labels.contains_key(retired),
+            "retired alias `{}` must not appear in LSP completion items",
+            retired
+        );
+    }
+
     let cond_hover = response_by_id(&msgs, 2)
         .get("result")
         .and_then(|r| r.get("contents"))
@@ -948,6 +974,81 @@ safe-slice "hello"
         "expected rich condition hover for :std/invalid-utf8-boundary, got:\n{}",
         cond_hover
     );
+
+    // Also confirm `use std.path.{..}` and `use std.grammar.{..}` completions
+    // expose canonical short exports and exclude retired `path-*` / `grammar-*` twins.
+    let std_uri = "file:///mem/std_alias_lockstep.kk";
+    let std_src = r#"use std.path.{..}
+use std.grammar.{..}
+
+p = join "/a" "b"
+opts = default-opts
+(p, opts)
+"#;
+    let std_msgs = run_lsp_requests(&[
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"text":{}}}}}}}"#,
+            json_str(std_uri),
+            json_str(std_src)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"textDocument/completion","params":{{"textDocument":{{"uri":{}}},"position":{{"line":0,"character":0}}}}}}"#,
+            json_str(std_uri)
+        ),
+    ]);
+    let std_diags = diagnostics_for_uri(&std_msgs, std_uri);
+    assert!(
+        std_diags.is_empty(),
+        "expected zero diagnostics for std.path/std.grammar wildcard import, got {:?}",
+        std_diags
+    );
+    let std_labels: Vec<&str> = response_by_id(&std_msgs, 1)
+        .get("result")
+        .and_then(Json::as_array)
+        .expect("std wildcard completion array must exist")
+        .iter()
+        .filter_map(|it| it.get("label").and_then(Json::as_str))
+        .collect();
+    for expected in [
+        "join",
+        "is-abs",
+        "dirname",
+        "basename",
+        "relative",
+        "default-opts",
+        "parse-with",
+        "parse-with-result",
+        "parse-with-opts",
+        "reduce-spans",
+        "walk-with",
+    ] {
+        assert!(
+            std_labels.contains(&expected),
+            "expected canonical `{}` in std.path/std.grammar completions, got {:?}",
+            expected,
+            std_labels
+        );
+    }
+    for retired in [
+        "path-join",
+        "path-is-abs",
+        "path-dirname",
+        "path-basename",
+        "path-relative",
+        "default-grammar-opts",
+        "grammar-default-opts",
+        "grammar-parse-with",
+        "grammar-parse-with-result",
+        "grammar-parse-with-opts",
+        "grammar-reduce-spans",
+        "grammar-walk-with",
+    ] {
+        assert!(
+            !std_labels.contains(&retired),
+            "retired twin `{}` must not appear in std.path/std.grammar completions",
+            retired
+        );
+    }
 }
 
 #[test]

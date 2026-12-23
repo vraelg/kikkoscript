@@ -368,7 +368,7 @@ pub struct GrammarOptions {
     pub max_depth: usize,
     /// Maximum matcher step budget (default `5_000_000`).
     pub max_steps: usize,
-    /// Maximum input length in bytes (default `16 MiB`, matching `grammar-default-opts`).
+    /// Maximum input length in bytes (default `16 MiB`, matching `std.grammar.default-opts`).
     pub max_bytes: usize,
     /// Maximum internal matcher trail & CST allocation budget in bytes (default `64 MiB`).
     pub max_alloc_bytes: usize,

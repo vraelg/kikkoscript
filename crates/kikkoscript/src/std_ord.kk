@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Import with `use std.ord.{..}` or `use std.ord.{ compare-int, compare-str, compare-by, then-ord, reverse-ord, make-ops, sort-by }`.
 ;;;; Composable total-order comparators (`a -> a -> Int`, returning `-1`, `0`, `1`)
-;;;; and the value-level `make-ops` functor taking any `{ compare :: a -> a -> Int can e | r }`
+;;;; and the value-level `make-ops` functor taking any `{ compare :: a -> a -> Int can e, .. }`
 ;;;; record or `mod` and producing `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`.
 
 ;;; Comparator specification record accepted by `make-ops`.
@@ -82,7 +82,7 @@ std = mod do
 
         ; --- Value-Level Functor (`make-ops`) --------------------------------
 
-        ;;; Accepts any `{ compare :: a -> a -> Int can e | r }` (an `Ord-Spec` record
+        ;;; Accepts any `{ compare :: a -> a -> Int can e, .. }` (an `Ord-Spec` record
         ;;; or a user `mod do @pub { compare }; compare = ... end`) and returns a first-class `mod` of
         ;;; ordering operations, propagating any `can e` effect automatically.
         make-ops = spec -> mod do

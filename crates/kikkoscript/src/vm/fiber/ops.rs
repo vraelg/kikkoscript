@@ -289,9 +289,9 @@ impl Fiber {
             }
             (Data::List(mut l), Data::List(r)) => {
                 // Functional-but-in-place CoW: appends in-place when `l` is
-                // uniquely owned at offset 0 (enabled by static `Opcode::Move`)
+                // uniquely owned and non-sliced (enabled by static `Opcode::Move`)
                 // and moves RHS elements without cloning when `r` is also uniquely owned.
-                let needed_elems = if l.offset() == 0 && l.strong_count() == 1 {
+                let needed_elems = if l.is_unique_owned() {
                     r.len()
                 } else {
                     l.len().saturating_add(r.len())

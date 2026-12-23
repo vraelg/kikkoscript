@@ -100,7 +100,7 @@ impl RecGroup {
                 .iter()
                 .any(|item| Self::contains_closure(item, depth + 1, budget)),
             Data::List(items) => items
-                .as_slice()
+                .backing_slice()
                 .iter()
                 .any(|item| Self::contains_closure(item, depth + 1, budget)),
             Data::Record(rec) => rec
@@ -159,7 +159,7 @@ impl RecGroup {
             Data::List(items) => {
                 let mut scan = *budget;
                 if items
-                    .as_slice()
+                    .backing_slice()
                     .iter()
                     .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
                 {
@@ -636,5 +636,27 @@ mod tests {
         drop(external);
         assert_eq!(w1.strong_count(), 0);
         assert_eq!(w2.strong_count(), 0);
+    }
+
+    #[test]
+    fn rec_group_store_stripped_detaches_sliced_list_with_hidden_closure() {
+        use crate::data::ListSlice;
+
+        let l1 = Arc::new(Lambda::empty());
+        let w1 = Arc::downgrade(&l1);
+        let group = RecGroup::new(2);
+        let mut c1 = Closure::wrap(l1);
+        c1.retain_rec_group(Arc::clone(&group));
+
+        // Build a sliced list whose visible window `[42]` hides `c1` in its backing.
+        let backing = ListSlice::new(vec![Data::Closure(Box::new(c1)), Data::Integer(42)]);
+        let (sliced, _, _) = backing.slice_with_alloc(1, 2);
+        drop(backing);
+
+        RecGroup::store_stripped(&group, 0, Data::List(sliced));
+        drop(group);
+
+        // Detaching the sliced view releases the hidden closure and avoids a RecGroup cycle.
+        assert_eq!(w1.strong_count(), 0);
     }
 }

@@ -83,6 +83,59 @@ end
 }
 
 #[test]
+fn std_json_get_in_supports_mixed_object_and_array_union_paths() {
+    let src = r#"
+use std.json.{ parse-exact, get-in, as-string, as-int }
+
+raw = "{\"hosts\":[{\"name\":\"alpha\",\"port\":8080},{\"name\":\"beta\",\"port\":9090}],\"nested\":{\"rev\":\"deadbeef\"}}"
+doc = match parse-exact raw do
+    | Ok j -> j
+    | Err e -> raise :json/parse-fail e
+end
+
+; 1. Mixed object + array path: ["hosts", 0, "port"] and ["hosts", 1, "name"]
+port0 = get-in ["hosts", 0, "port"] doc |?> as-int |> option-or (-1)
+name1 = get-in ["hosts", 1, "name"] doc |?> as-string |> option-or ""
+
+; 2. Empty path returns `Some doc`
+root-same = match get-in [] doc do
+    | Some v -> v == doc
+    | None -> false
+end
+
+; 3. Negative and out-of-bounds array indices return `None`
+neg-idx = get-in ["hosts", -1, "port"] doc |> is-none
+oob-idx = get-in ["hosts", 5, "port"] doc |> is-none
+
+; 4. Wrong-kind segments (`Int` on object, `String` on array, segment past scalar) return `None`
+int-on-obj = get-in [0] doc |> is-none
+str-on-arr = get-in ["hosts", "port"] doc |> is-none
+past-scalar = get-in ["hosts", 0, "port", 0] doc |> is-none
+
+; 5. Backwards-compatible `List[String]` paths (inline and explicitly typed)
+str-path :: List[String] = ["nested", "rev"]
+rev-inline = get-in ["nested", "rev"] doc |?> as-string |> option-or ""
+rev-typed = get-in str-path doc |?> as-string |> option-or ""
+
+(
+    (port0, name1, root-same),
+    [neg-idx, oob-idx, int-on-obj, str-on-arr, past-scalar],
+    (rev-inline, rev-typed),
+)
+"#;
+    let out: ((i64, String, bool), Vec<bool>, (String, String)) =
+        Host::sandbox(1_000_000).eval_str_as(src).unwrap();
+    assert_eq!(
+        out,
+        (
+            (8080, "beta".to_string(), true),
+            vec![true, true, true, true, true],
+            ("deadbeef".to_string(), "deadbeef".to_string()),
+        )
+    );
+}
+
+#[test]
 fn clock_capabilities_are_opt_in_and_support_deterministic_fixed_replay() {
     let src = r#"
 use std.os.{ clock-now, clock-monotonic }

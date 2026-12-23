@@ -147,10 +147,8 @@ run-fleet-tui-with-queue = no-color initial-hosts queue on-tick -> with-tui (-> 
         shown = visible-hosts model
         max-idx = max 0 (count shown - 1)
         match ev do
-            | Ev-Key Key-Down -> Some (Tui-Model { ..model, selected = min max-idx (model.selected + 1) })
-            | Ev-Key (Key-Char "j") -> Some (Tui-Model { ..model, selected = min max-idx (model.selected + 1) })
-            | Ev-Key Key-Up -> Some (Tui-Model { ..model, selected = max 0 (model.selected - 1) })
-            | Ev-Key (Key-Char "k") -> Some (Tui-Model { ..model, selected = max 0 (model.selected - 1) })
+            | Ev-Key (Key-Down | Key-Char "j") -> Some (Tui-Model { ..model, selected = min max-idx (model.selected + 1) })
+            | Ev-Key (Key-Up | Key-Char "k") -> Some (Tui-Model { ..model, selected = max 0 (model.selected - 1) })
             | Ev-Key Key-Home -> Some (Tui-Model { ..model, selected = 0 })
             | Ev-Key Key-End -> Some (Tui-Model { ..model, selected = max-idx })
             | Ev-Key (Key-Char "f") -> Some (Tui-Model { ..model, filter-mode = next-filter model.filter-mode, selected = 0 })
@@ -165,9 +163,7 @@ run-fleet-tui-with-queue = no-color initial-hosts queue on-tick -> with-tui (-> 
                     ingested = model.ingested + added,
                 })
             end
-            | Ev-Key (Key-Char "q") -> None
-            | Ev-Key Key-Esc -> None
-            | Ev-Eof -> None
+            | Ev-Key (Key-Char "q" | Key-Esc) | Ev-Eof -> None
             | _ -> Some model
         end
     end
@@ -257,10 +253,7 @@ run-headless-demo = () -> do
         sink-both (mapping .cpu-load to-sum) (sink-both (mapping .mem-mib to-sum) (filtering .healthy to-count))
     ) identity final-model.hosts
 
-    last-frame = match reverse frames do
-        | [f, .._] -> f
-        | [] -> ""
-    end
+    last-frame = list-last frames |> option-or ""
 
     Tui-Run-Summary {
         final-selected = final-model.selected,

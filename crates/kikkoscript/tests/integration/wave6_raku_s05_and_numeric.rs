@@ -14,7 +14,7 @@ fn rat_data(num: i128, den: i128) -> Data {
 #[test]
 fn wave6_raku_s05_conjunction_and_goal_matching_end_to_end() {
     let src = r#"
-use std.grammar.{ grammar-parse-with-result }
+use std.grammar.{ parse-with-result }
 
 ; 1. Ad-hoc `/regex/` declarative `&` vs sequential `&&` conjunction
 pw-ok = "abc12" ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/

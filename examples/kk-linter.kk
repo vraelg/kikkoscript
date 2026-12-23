@@ -112,11 +112,11 @@ parse-lint-config = raw-ii -> match parse raw-ii do
     | Err e -> Err e
     | Ok doc -> do
         cfg = Lint-Config {
-            max-line-len = get-kw :lint/max-line-len doc |> option-and-then as-int |> option-or 100,
-            forbid-mut = get-kw :lint/forbid-mut doc |> option-and-then as-bool |> option-or true,
-            forbid-shell = get-kw :lint/forbid-shell doc |> option-and-then as-bool |> option-or true,
-            forbid-comment-bang = get-kw :lint/forbid-comment-bang doc |> option-and-then as-bool |> option-or true,
-            check-naming = get-kw :lint/check-naming doc |> option-and-then as-bool |> option-or true,
+            max-line-len = get-kw :lint/max-line-len doc |?> as-int |> option-or 100,
+            forbid-mut = get-kw :lint/forbid-mut doc |?> as-bool |> option-or true,
+            forbid-shell = get-kw :lint/forbid-shell doc |?> as-bool |> option-or true,
+            forbid-comment-bang = get-kw :lint/forbid-comment-bang doc |?> as-bool |> option-or true,
+            check-naming = get-kw :lint/check-naming doc |?> as-bool |> option-or true,
         }
         match validate config-spec cfg do
             | Ok valid -> Ok valid
@@ -126,10 +126,8 @@ parse-lint-config = raw-ii -> match parse raw-ii do
 end
 
 ; Extracts the `;` comment portion of a line (outside quotes), if any.
-line-comment-part = line -> match regex-match /^ <-[;"]>* ';' $<body>=(.*) $/ line do
-    | Some m -> map-get "body" m.captures
-    | None -> None
-end
+line-comment-part = line ->
+    regex-match /^ <-[;"]>* ';' $<body>=(.*) $/ line |?> (m -> map-get "body" m.captures)
 
 lint-line :: Lint-Config -> (Int, String) -> List[Lint-Finding]
 lint-line = cfg (line-no, raw-line) -> do

@@ -32,6 +32,7 @@ std = mod do
         ;;; missing / excess). Retains only keys in `spec.required` or
         ;;; `spec.defaults`, fills absent defaults, and reports missing keys and
         ;;; excess keys separately.
+        select-map :: { required :: List[k], defaults :: Map[k, v], .. } -> Map[k, v] -> Map-Selected[k, v]
         select-map = spec coll -> do
             default-keys = map-keys spec.defaults
             allowed = set-union (set-from default-keys) (set-from spec.required)
@@ -48,6 +49,7 @@ std = mod do
 
         ;;; Data-driven open map selector retaining all input keys while filling
         ;;; absent defaults from `spec.defaults` and listing missing required keys.
+        select-all-map :: { required :: List[k], defaults :: Map[k, v], .. } -> Map[k, v] -> Map-Selected-All[k, v]
         select-all-map = spec coll -> do
             merged = map-merge coll spec.defaults
             missing = filter (key -> not (map-has key merged)) spec.required
@@ -56,33 +58,40 @@ std = mod do
 
         ;;; Looks up a nested key path `path` inside nested persistent maps `coll`,
         ;;; returning `Some value` or `None` if any segment is missing or not a map.
+        map-get-in :: List[k] -> Map[k, v] -> Option[v]
         map-get-in = path coll -> __map-get-in path coll
 
         ;;; Persistently associates `val` at nested key path `path` inside `coll`,
         ;;; creating intermediate maps for missing path segments.
+        map-assoc-in :: List[k] -> v -> Map[k, w] -> Map[k, Map[k, v] | v | w]
         map-assoc-in = path val coll -> __map-assoc-in path val coll
 
         ;;; Persistently updates the value at nested key path `path` inside `coll`,
         ;;; falling back to `fallback` when the path is absent and applying
         ;;; `transform` to produce the replacement value.
+        map-update-in :: List[k] -> v -> (v -> w can e) -> Map[k, v] -> Map[k, Map[k, w] | w | v] can e
         map-update-in = path fallback transform coll -> do
             cur = option-or fallback (__map-get-in path coll)
             __map-assoc-in path (transform cur) coll
         end
 
         ;;; Short alias for `map-get-in` (also available directly in the prelude).
+        get-in :: List[k] -> Map[k, v] -> Option[v]
         get-in = path coll -> __map-get-in path coll
 
         ;;; Short alias for `map-assoc-in` (also available directly in the prelude).
+        assoc-in :: List[k] -> v -> Map[k, w] -> Map[k, Map[k, v] | v | w]
         assoc-in = path val coll -> __map-assoc-in path val coll
 
         ;;; Short alias for `map-update-in` (also available directly in the prelude).
+        update-in :: List[k] -> v -> (v -> w can e) -> Map[k, v] -> Map[k, Map[k, w] | w | v] can e
         update-in = path fallback transform coll -> do
             cur = option-or fallback (__map-get-in path coll)
             __map-assoc-in path (transform cur) coll
         end
 
         ;;; Recursively merges nested persistent maps (`base |> deep-merge override`).
+        deep-merge :: Map[k, v] -> Map[k, v] -> Map[k, v]
         deep-merge = override base -> __map-deep-merge override base
     end
 end

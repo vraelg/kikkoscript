@@ -23,9 +23,7 @@ std = mod do
         par-filter :: (a -> Bool) -> List[a] -> List[a] can Par-Map
         par-filter = pred xs -> do
             flags = Par-Map (pred, xs)
-            zip xs flags
-                |> filter (pair -> match pair do | (_, keep) -> keep end)
-                |> map (pair -> match pair do | (item, _) -> item end)
+            zip xs flags |> filter .1 |> map .0
         end
 
         ;;; Applies pure `f` across `xs` in parallel and flattens the resulting

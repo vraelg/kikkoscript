@@ -1,0 +1,56 @@
+@pub { Key, Ev, ev-dir, patch-tail, extract-host }
+
+use std.json.{ parse-exact, get-in, as-string, as-int }
+
+type Key =
+    | Key-Down
+    | Key-Char String
+    | Key-Esc
+
+type Ev =
+    | Ev-Key Key
+    | Ev-Eof
+
+ev-dir = ev -> match ev do
+    | Ev-Key (Key-Down | Key-Char "j") -> :down
+    | Ev-Key (Key-Char "q" | Key-Esc)
+    | Ev-Eof -> :quit
+    | _ -> :stay
+end
+
+patch-tail = xs -> xs
+    |> list-slice 1 5
+    |> list-slice 0 3
+    |> list-set 1 99
+    |?> list-update 2 (n -> n + 5)
+    |?> list-last
+    |> option-or 0
+
+extract-host = raw -> do
+    doc-opt = match parse-exact raw do
+        | Ok j -> Some j
+        | Err _ -> None
+    end
+    (
+        doc-opt |?> get-in ["hosts", 0, "port"] |?> as-int |> option-or (-1),
+        doc-opt |?> get-in ["hosts", 1, "name"] |?> as-string |> option-or "",
+    )
+end
+use a.{ Key, Ev, ev-dir, patch-tail, extract-host }
+
+shared = [4, 5, 6]
+cow-set = list-set 0 40 shared
+oob-set = (list-set 9 0 shared, list-set (-1) 0 shared)
+neg-slice = (list-slice (-2) 99 [10, 20, 30], list-slice 4 2 [10, 20, 30])
+get-checks = (list-get-or 1 0 [10, 20, 30], list-get-or (-1) (-3) [10, 20, 30], list-last [])
+pairs = [((1, "a"), 10), ((2, "b"), 20)]
+proj = (pairs |> map .0 |> map .0, pairs |> map .0.1, pairs |> map .1)
+raw-json = '{"hosts":[{"name":"alpha","port":8080},{"name":"beta","port":9090}]}'
+
+(
+    patch-tail [10, 20, 30, 40, 50, 60],
+    (shared, cow-set, oob-set),
+    (neg-slice, get-checks, proj),
+    (ev-dir (Ev-Key (Key-Char "j")), ev-dir Ev-Eof),
+    extract-host raw-json,
+)

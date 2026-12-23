@@ -2,7 +2,7 @@ use crate::{
     common::{
         Lit,
         Span, Spanned,
-        EffectRow, FieldRow, RowVarId, Scheme, Ty, TyVarId, VarKind,
+        EffectRow, FieldRow, RowVarId, Scheme, SingletonTy, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
@@ -4916,9 +4916,15 @@ impl Unifier {
         {
             let rem_for_pat =
                 self.prune_ty_for_pattern(&st.remaining, &arm.pattern.item, &arm.pattern.span)?;
-            if let Some(pat_dom) =
-                self.pattern_domain_against(&arm.pattern.item, rem_for_pat.as_ref())
-            {
+            let (pat_dom_opt, domain_steps) =
+                self.pattern_domain_against(&arm.pattern.item, rem_for_pat.as_ref());
+            crate::compiler::unify::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                domain_steps,
+                "Type inference exceeded unification complexity limit while narrowing match pattern",
+                &arm.pattern.span,
+            )?;
+            if let Some(pat_dom) = pat_dom_opt {
                 if matches!(pat_dom, Ty::Never) {
                     if st.in_inter {
                         return Ok(None);
@@ -5236,14 +5242,11 @@ impl Unifier {
     /// field subpatterns that require `resolve_named_record_fields`.
     fn is_irrefutable_for_ty_ref(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> Option<bool> {
         let pruned = self.prune_ty_ref(ty);
-        if let Some(exact) = pattern_exact_ty(pat) {
-            if &exact == pruned {
-                return Some(true);
-            }
+        if let Some(exact) = pattern_exact_lit(pat) {
+            return Some(exact_lit_matches_ty(exact, pruned));
         }
         match pat {
             Pattern::Wildcard | Pattern::Symbol(_) => Some(true),
-            Pattern::Lit(Lit::Unit) => Some(matches!(pruned, Ty::Unit)),
             Pattern::Tuple(elems) => match pruned {
                 Ty::Tuple(ts) if ts.len() == elems.len() => {
                     for (e, t) in elems.iter().zip(ts.iter()) {
@@ -5497,14 +5500,16 @@ impl Unifier {
 
     /// Computes the exact set-theoretic domain matched by `pat` against `ty` for
     /// arbitrary-arity tuples and or-patterns built from literals, wildcards,
-    /// symbols, and nested tuples.
+    /// symbols, and nested tuples, returning `(domain, consumed_steps)`.
     ///
-    /// Returns `None` whenever a named alias/contract or type variable overlaps
-    /// `pat` at runtime, or when the step budget is exceeded, so callers safely
-    /// fall through to conservative structural pattern narrowing (Case 6).
-    fn pattern_domain_against(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> Option<Ty> {
-        let mut budget = PATTERN_DOMAIN_BUDGET;
-        self.pattern_domain_against_inner(pat, ty, 0, &mut budget)
+    /// Returns `None` for the domain whenever a named alias/contract or type
+    /// variable overlaps `pat` at runtime, or when the step budget is exceeded,
+    /// so callers charge `consumed_steps` and safely fall through to
+    /// conservative structural pattern narrowing (Case 6).
+    fn pattern_domain_against(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> (Option<Ty>, usize) {
+        let mut ctx = PatternDomainCtx::new(PATTERN_DOMAIN_BUDGET);
+        let dom = self.pattern_domain_against_inner(pat, ty, 0, &mut ctx);
+        (dom, ctx.consumed)
     }
 
     fn pattern_domain_against_inner(
@@ -5512,22 +5517,22 @@ impl Unifier {
         pat: &Pattern<UniqueSymbol>,
         ty: &Ty,
         depth: usize,
-        budget: &mut usize,
+        ctx: &mut PatternDomainCtx,
     ) -> Option<Ty> {
-        if depth > 64 || *budget == 0 {
+        ctx.charge(1)?;
+        if depth > 64 {
             return None;
         }
-        *budget -= 1;
         let pruned = self.prune_ty_ref(ty);
         if let Ty::Union(members) = pruned {
             let mut slices = Vec::new();
             for m in members {
-                let sub = self.pattern_domain_against_inner(pat, m, depth + 1, budget)?;
+                let sub = self.pattern_domain_against_inner(pat, m, depth + 1, ctx)?;
                 if matches!(sub, Ty::Never) {
                     continue;
                 }
-                let m_cost = crate::common::ty_node_count_capped(m, (*budget).saturating_add(1));
-                crate::compiler::unify::cost::debit_budget(budget, m_cost).ok()?;
+                let m_cost = crate::common::ty_node_count_capped(m, ctx.budget.saturating_add(1));
+                ctx.charge(m_cost)?;
                 if self.ty_contains_named_or_var(m) && m != &sub {
                     return None;
                 }
@@ -5541,29 +5546,36 @@ impl Unifier {
         match pat {
             Pattern::Wildcard | Pattern::Symbol(_) => {
                 let cost =
-                    crate::common::ty_node_count_capped(pruned, (*budget).saturating_add(1));
-                crate::compiler::unify::cost::debit_budget(budget, cost).ok()?;
+                    crate::common::ty_node_count_capped(pruned, ctx.budget.saturating_add(1));
+                ctx.charge(cost)?;
                 Some(ty.clone())
             }
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.pattern_domain_against_inner(&inner.item, ty, depth + 1, budget)
+                self.pattern_domain_against_inner(&inner.item, ty, depth + 1, ctx)
             }
             Pattern::Or(alts) => {
-                if alts
-                    .iter()
-                    .any(|a| crate::compiler::unify::infer_effects::is_unconditional_wildcard(&a.item))
-                {
+                let mut wildcard_scan = 0usize;
+                let mut has_wildcard = false;
+                for alt in alts {
+                    wildcard_scan += 1;
+                    if crate::compiler::unify::infer_effects::is_unconditional_wildcard(&alt.item) {
+                        has_wildcard = true;
+                        break;
+                    }
+                }
+                if has_wildcard {
+                    ctx.charge(wildcard_scan)?;
                     return self.pattern_domain_against_inner(
                         &Pattern::Wildcard,
                         ty,
                         depth + 1,
-                        budget,
+                        ctx,
                     );
                 }
-                let mut domains = Vec::with_capacity(alts.len().min(*budget));
+                let mut domains = Vec::with_capacity(alts.len().min(ctx.budget));
                 for alt in alts {
                     let sub =
-                        self.pattern_domain_against_inner(&alt.item, pruned, depth + 1, budget)?;
+                        self.pattern_domain_against_inner(&alt.item, pruned, depth + 1, ctx)?;
                     if !matches!(sub, Ty::Never) {
                         domains.push(sub);
                     }
@@ -5572,24 +5584,24 @@ impl Unifier {
             }
             Pattern::Tuple(elems) => match pruned {
                 Ty::Tuple(ts) if ts.len() == elems.len() => {
-                    let mut slots = Vec::with_capacity(elems.len().min(*budget));
+                    let mut slots = Vec::with_capacity(elems.len().min(ctx.budget));
                     for (e, t) in elems.iter().zip(ts.iter()) {
                         let slot_dom =
-                            self.pattern_domain_against_inner(&e.item, t, depth + 1, budget)?;
+                            self.pattern_domain_against_inner(&e.item, t, depth + 1, ctx)?;
                         if matches!(slot_dom, Ty::Never) {
                             return Some(Ty::Never);
                         }
                         if !ty_has_direct_var(t) && !self.ty_contains_named_or_var(t) {
                             let t_cost = crate::common::ty_node_count_capped(
                                 t,
-                                (*budget).saturating_add(1),
+                                ctx.budget.saturating_add(1),
                             );
-                            crate::compiler::unify::cost::debit_budget(budget, t_cost).ok()?;
+                            ctx.charge(t_cost)?;
                             let dom_cost = crate::common::ty_node_count_capped(
                                 &slot_dom,
-                                (*budget).saturating_add(1),
+                                ctx.budget.saturating_add(1),
                             );
-                            crate::compiler::unify::cost::debit_budget(budget, dom_cost).ok()?;
+                            ctx.charge(dom_cost)?;
                             if matches!(
                                 Ty::intersection(vec![t.clone(), slot_dom.clone()]),
                                 Ty::Never
@@ -5603,7 +5615,11 @@ impl Unifier {
                 }
                 Ty::Tuple(_) => Some(Ty::Never),
                 _ => {
-                    if self.pat_can_match_ty_conservative(pat, pruned) {
+                    let (can_match, ticks) =
+                        self.pat_can_match_ty_conservative_metered(pat, pruned);
+                    // Entry already charged 1 step; debit any additional ticks.
+                    ctx.charge(ticks.saturating_sub(1))?;
+                    if can_match {
                         None
                     } else {
                         Some(Ty::Never)
@@ -5611,21 +5627,25 @@ impl Unifier {
                 }
             },
             other => {
-                let ex = pattern_exact_ty(other)?;
-                let extra_cost = crate::common::ty_node_count_capped(
-                    &ex,
-                    (*budget).saturating_add(2),
-                )
-                .saturating_sub(1);
-                if extra_cost > 0 {
-                    crate::compiler::unify::cost::debit_budget(budget, extra_cost).ok()?;
-                }
+                let ex = pattern_exact_lit(other)?;
                 if !ty_has_direct_var(pruned) && !self.ty_contains_named_or_var(pruned) {
-                    Some(ex)
-                } else if self.ty_exact_lit_outcome(pruned, &ex).0 {
-                    None
+                    let extra_cost = match ex {
+                        ExactLitRef::String(s) | ExactLitRef::Keyword(s) => s.len() / 64,
+                        ExactLitRef::Unit | ExactLitRef::Bool(_) | ExactLitRef::Int(_) => 0,
+                    };
+                    if extra_cost > 0 {
+                        ctx.charge(extra_cost.min(ctx.budget.saturating_add(1)))?;
+                    }
+                    Some(exact_lit_to_ty(ex))
                 } else {
-                    Some(Ty::Never)
+                    let (may_match, ticks) = self.ty_exact_lit_outcome_metered(pruned, ex);
+                    // Entry already charged 1 step; debit any additional ticks.
+                    ctx.charge(ticks.saturating_sub(1))?;
+                    if may_match {
+                        None
+                    } else {
+                        Some(Ty::Never)
+                    }
                 }
             }
         }
@@ -5633,6 +5653,26 @@ impl Unifier {
 }
 
 const PATTERN_DOMAIN_BUDGET: usize = 1024;
+
+struct PatternDomainCtx {
+    budget: usize,
+    consumed: usize,
+}
+
+impl PatternDomainCtx {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            consumed: 0,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, cost: usize) -> Option<()> {
+        self.consumed = self.consumed.saturating_add(cost);
+        crate::compiler::unify::cost::debit_budget(&mut self.budget, cost).ok()
+    }
+}
 
 /// Returns `true` if `pat` contains any `Pattern::Record` node anywhere inside
 /// its tree (iteratively, avoiding deep recursion).
@@ -5749,16 +5789,29 @@ fn pattern_exact_lit(pat: &Pattern<UniqueSymbol>) -> Option<ExactLitRef<'_>> {
     }
 }
 
-fn pattern_exact_ty(pat: &Pattern<UniqueSymbol>) -> Option<Ty> {
-    match pat {
-        Pattern::Lit(Lit::Unit) => Some(Ty::Unit),
-        Pattern::Lit(Lit::Boolean(b)) => Some(Ty::singleton_bool(*b)),
-        Pattern::Lit(Lit::Integer(n)) => Some(Ty::singleton_int(*n)),
-        Pattern::Lit(Lit::String(s)) => Some(Ty::singleton_str(s.clone())),
-        Pattern::Lit(Lit::Keyword(k)) => Some(Ty::singleton_keyword(k.clone())),
-        Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_exact_ty(&inner.item),
-        _ => None,
+fn exact_lit_matches_ty(lit: ExactLitRef<'_>, ty: &Ty) -> bool {
+    match (lit, ty) {
+        (ExactLitRef::Unit, Ty::Unit) => true,
+        (ExactLitRef::Bool(a), Ty::Singleton(SingletonTy::Bool(b))) => a == *b,
+        (ExactLitRef::Int(a), Ty::Singleton(SingletonTy::Int(b))) => a == *b,
+        (ExactLitRef::String(a), Ty::Singleton(SingletonTy::String(b))) => a == b.as_ref(),
+        (ExactLitRef::Keyword(a), Ty::Singleton(SingletonTy::Keyword(b))) => a == b.as_ref(),
+        _ => false,
     }
+}
+
+fn exact_lit_to_ty(lit: ExactLitRef<'_>) -> Ty {
+    match lit {
+        ExactLitRef::Unit => Ty::Unit,
+        ExactLitRef::Bool(b) => Ty::singleton_bool(b),
+        ExactLitRef::Int(n) => Ty::singleton_int(n),
+        ExactLitRef::String(s) => Ty::singleton_str(s),
+        ExactLitRef::Keyword(k) => Ty::singleton_keyword(k),
+    }
+}
+
+fn pattern_exact_ty(pat: &Pattern<UniqueSymbol>) -> Option<Ty> {
+    pattern_exact_lit(pat).map(exact_lit_to_ty)
 }
 
 fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
@@ -5776,5 +5829,430 @@ fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
         Pattern::Record { .. } => Some(TypePred::Record),
         Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_type_pred(&inner.item),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod r18_narrow_tests {
+    use super::*;
+    use crate::common::Source;
+    use crate::compiler::hoist::HoistMeta;
+    use crate::compiler::unify::AdtDef;
+    use crate::construct::tree::TypeExpr;
+
+    fn sp<T>(item: T, span: &Span) -> Spanned<T> {
+        Spanned::new(item, span.clone())
+    }
+
+    #[test]
+    fn r18_a_m1_case5_tuple_fallback_meters_steps_and_fails_closed() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let u = Unifier::new(&meta);
+
+        // 1. Disjoint tuple fallback against non-tuple intersection charges
+        //    string-weighted RepWalkCtx ticks and preserves exact Ty::Never.
+        let s_pat = "a".repeat(64 * 120);
+        let mut s_ty = "a".repeat(64 * 120 - 1);
+        s_ty.push('b');
+        let pat = Pattern::Tuple(vec![
+            sp(Pattern::Lit(Lit::String(s_pat)), &span),
+            sp(Pattern::Wildcard, &span),
+        ]);
+        let ty = Ty::Intersection(vec![
+            Ty::Tuple(vec![Ty::singleton_str(s_ty.as_str()), Ty::Int]),
+            Ty::Neg(Box::new(Ty::Unit)),
+        ]);
+        let (dom, steps) = u.pattern_domain_against(&pat, &ty);
+        assert_eq!(dom, Some(Ty::Never));
+        assert!(
+            steps >= 120,
+            "expected Case 5 tuple fallback to report string-weighted ticks, got {}",
+            steps
+        );
+
+        // 2. Over-budget tuple fallback fails closed with None while returning
+        //    all consumed steps for enter_set_match_arm accounting.
+        let huge_chunks = PATTERN_DOMAIN_BUDGET + 100;
+        let s_huge_pat = "a".repeat(64 * huge_chunks);
+        let mut s_huge_ty = "a".repeat(64 * huge_chunks - 1);
+        s_huge_ty.push('b');
+        let huge_pat = Pattern::Tuple(vec![
+            sp(Pattern::Lit(Lit::String(s_huge_pat)), &span),
+            sp(Pattern::Wildcard, &span),
+        ]);
+        let huge_ty = Ty::Intersection(vec![
+            Ty::Tuple(vec![Ty::singleton_str(s_huge_ty.as_str()), Ty::Int]),
+            Ty::Neg(Box::new(Ty::Unit)),
+        ]);
+        let (huge_dom, huge_steps) = u.pattern_domain_against(&huge_pat, &huge_ty);
+        assert_eq!(huge_dom, None);
+        assert!(
+            huge_steps >= huge_chunks,
+            "expected over-budget tuple fallback to report all consumed steps, got {}",
+            huge_steps
+        );
+
+        // 3. Exact tuple narrowing on concrete union preserves exact domain.
+        let mix_pat = Pattern::Tuple(vec![
+            sp(Pattern::Lit(Lit::Integer(1)), &span),
+            sp(Pattern::Wildcard, &span),
+        ]);
+        let mix_ty = Ty::union(vec![Ty::Tuple(vec![Ty::Int, Ty::String]), Ty::Int]);
+        let (mix_dom, mix_steps) = u.pattern_domain_against(&mix_pat, &mix_ty);
+        assert_eq!(
+            mix_dom,
+            Some(Ty::Tuple(vec![Ty::singleton_int(1), Ty::String]))
+        );
+        assert!(mix_steps > 0);
+    }
+
+    #[test]
+    fn r18_a_m1_case5_exact_lit_fallback_meters_steps_and_fails_closed() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // 1. Disjoint exact-literal or-pattern against named intersection
+        //    charges ty_exact_lit_outcome_metered ticks and returns Some(Never).
+        let s_a = "k".repeat(64 * 150);
+        let mut s_b = "k".repeat(64 * 150 - 1);
+        s_b.push('x');
+        let mut s_c = "k".repeat(64 * 150 - 1);
+        s_c.push('y');
+        let or_pat = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::String(s_a.clone())), &span),
+            sp(Pattern::Lit(Lit::String(s_b.clone())), &span),
+        ]);
+        let inter_ty = Ty::Intersection(vec![
+            Ty::Named("OpaqueTag".to_string(), Vec::new()),
+            Ty::singleton_str(s_c.as_str()),
+        ]);
+        let (dom, steps) = u.pattern_domain_against(&or_pat, &inter_ty);
+        assert_eq!(dom, Some(Ty::Never));
+        assert!(
+            steps >= 300,
+            "expected exact-lit fallback to accumulate string-weighted steps, got {}",
+            steps
+        );
+
+        // 2. Wide or-pattern exceeding PATTERN_DOMAIN_BUDGET via exact-lit
+        //    fallback fails closed with None and reports full consumed steps.
+        let wide_alts: Vec<Spanned<Pattern<UniqueSymbol>>> = (0..8usize)
+            .map(|i| {
+                let mut s = "k".repeat(64 * 150 - 1);
+                s.push(char::from(b'a' + (i as u8)));
+                sp(Pattern::Lit(Lit::String(s)), &span)
+            })
+            .collect();
+        let wide_pat = Pattern::Or(wide_alts);
+        let (wide_dom, wide_steps) = u.pattern_domain_against(&wide_pat, &inter_ty);
+        assert_eq!(wide_dom, None);
+        assert!(
+            wide_steps >= PATTERN_DOMAIN_BUDGET,
+            "expected wide exact-lit fallback to exhaust local budget, got {}",
+            wide_steps
+        );
+
+        // 3. Registered nominal ADT member is provably disjoint from integer
+        //    literals while concrete Int member narrows to exact singletons.
+        let adt = AdtDef {
+            name: "BoxedAdt".to_string(),
+            qualified_name: "BoxedAdt".to_string(),
+            param_count: 0,
+            constructors: BTreeMap::new(),
+            ctor_order: Vec::new(),
+            is_opaque: false,
+            sealed: false,
+        };
+        u.scopes
+            .canonical_type_defs
+            .insert("BoxedAdt".to_string(), TypeDef::Adt(adt.clone()));
+        u.scopes
+            .type_defs
+            .insert("BoxedAdt".to_string(), TypeDef::Adt(adt));
+        let int_or_pat = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::Integer(1)), &span),
+            sp(Pattern::Lit(Lit::Integer(2)), &span),
+        ]);
+        let union_ty = Ty::union(vec![Ty::Int, Ty::Named("BoxedAdt".to_string(), Vec::new())]);
+        let (union_dom, _) = u.pattern_domain_against(&int_or_pat, &union_ty);
+        assert_eq!(
+            union_dom,
+            Some(Ty::union(vec![Ty::singleton_int(1), Ty::singleton_int(2)]))
+        );
+
+        // 4. Unknown opaque alias may overlap literal, so fallback returns None
+        //    conservatively while still metering consumed steps.
+        let alias_or_pat = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::String("ok".to_string())), &span),
+            sp(Pattern::Lit(Lit::String("err".to_string())), &span),
+        ]);
+        let alias_ty = Ty::Named("OpaqueAlias".to_string(), Vec::new());
+        let (alias_dom, alias_steps) = u.pattern_domain_against(&alias_or_pat, &alias_ty);
+        assert_eq!(alias_dom, None);
+        assert!(alias_steps >= 2);
+    }
+
+    #[test]
+    fn r18_a_m1_enter_set_match_arm_charges_case5_steps_and_trips_budget() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        let s_a = "m".repeat(64 * 150);
+        let mut s_b = "m".repeat(64 * 150 - 1);
+        s_b.push('x');
+        let mut s_c = "m".repeat(64 * 150 - 1);
+        s_c.push('y');
+        let arm = MatchArm {
+            pattern: sp(
+                Pattern::Or(vec![
+                    sp(Pattern::Lit(Lit::String(s_a)), &span),
+                    sp(Pattern::Lit(Lit::String(s_b)), &span),
+                ]),
+                &span,
+            ),
+            guard: None,
+            body: sp(SST::Base(Base::Lit(Lit::Unit)), &span),
+        };
+        let inter_ty = Ty::Intersection(vec![
+            Ty::Named("OpaqueTag".to_string(), Vec::new()),
+            Ty::singleton_str(s_c.as_str()),
+        ]);
+
+        // 1. Dead-arm skip inside intersection arm still charges Case 5 steps
+        //    to self.limits.unify_steps.
+        let mut u = Unifier::new(&meta);
+        let mut st = SetMatchState {
+            remaining: inter_ty.clone(),
+            result_ty: None,
+            inter_inferred_outputs: Vec::new(),
+            covered_structural: Vec::new(),
+            in_inter: true,
+        };
+        let before = u.limits.unify_steps;
+        let exec = u
+            .enter_set_match_arm(&mut st, &arm, &EffectRow::Empty)
+            .expect("single Case 5 arm fits within MAX_UNIFY_STEPS");
+        assert!(exec.is_none());
+        let delta = u.limits.unify_steps - before;
+        assert!(
+            delta >= 300,
+            "expected enter_set_match_arm to charge Case 5 fallback steps, got {}",
+            delta
+        );
+
+        // 2. Repeated Case 5 arms trip MAX_UNIFY_STEPS cleanly.
+        let mut u_exhaust = Unifier::new(&meta);
+        let mut hit_limit = false;
+        for _ in 0..(MAX_UNIFY_STEPS / delta + 5) {
+            let mut st_loop = SetMatchState {
+                remaining: inter_ty.clone(),
+                result_ty: None,
+                inter_inferred_outputs: Vec::new(),
+                covered_structural: Vec::new(),
+                in_inter: true,
+            };
+            if u_exhaust
+                .enter_set_match_arm(&mut st_loop, &arm, &EffectRow::Empty)
+                .is_err()
+            {
+                hit_limit = true;
+                break;
+            }
+        }
+        assert!(
+            hit_limit,
+            "repeated Case 5 fallback narrowing must trip MAX_UNIFY_STEPS"
+        );
+
+        // 3. Case 5 None fallback near MAX_UNIFY_STEPS fails closed before
+        //    falling through to Case 6.
+        let wide_arm = MatchArm {
+            pattern: sp(
+                Pattern::Or(
+                    (0..8usize)
+                        .map(|i| {
+                            let mut s = "m".repeat(64 * 150 - 1);
+                            s.push(char::from(b'a' + (i as u8)));
+                            sp(Pattern::Lit(Lit::String(s)), &span)
+                        })
+                        .collect(),
+                ),
+                &span,
+            ),
+            guard: None,
+            body: sp(SST::Base(Base::Lit(Lit::Unit)), &span),
+        };
+        let mut u_near = Unifier::new(&meta);
+        u_near.limits.unify_steps = MAX_UNIFY_STEPS - 20;
+        let mut st_near = SetMatchState {
+            remaining: inter_ty,
+            result_ty: None,
+            inter_inferred_outputs: Vec::new(),
+            covered_structural: Vec::new(),
+            in_inter: true,
+        };
+        let err = u_near
+            .enter_set_match_arm(&mut st_near, &wide_arm, &EffectRow::Empty)
+            .err()
+            .expect("Case 5 None fallback near MAX_UNIFY_STEPS must fail closed");
+        assert!(
+            err.reason().contains("complexity limit"),
+            "unexpected error reason: {}",
+            err.reason()
+        );
+    }
+
+    #[test]
+    fn r18_a_l1_is_irrefutable_for_ty_ref_literal_singletons() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Unit literal.
+        let p_unit = Pattern::Lit(Lit::Unit);
+        assert_eq!(u.is_irrefutable_for_ty_ref(&p_unit, &Ty::Unit), Some(true));
+        assert_eq!(u.is_irrefutable_for_ty_ref(&p_unit, &Ty::Int), Some(false));
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_unit, &Ty::union(vec![Ty::Int, Ty::Unit])),
+            Some(false)
+        );
+
+        // Integer singleton.
+        let p_int = Pattern::Lit(Lit::Integer(42));
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_int, &Ty::singleton_int(42)),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_int, &Ty::singleton_int(7)),
+            Some(false)
+        );
+        assert_eq!(u.is_irrefutable_for_ty_ref(&p_int, &Ty::Int), Some(false));
+
+        // String singleton.
+        let p_str = Pattern::Lit(Lit::String("alpha".to_string()));
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_str, &Ty::singleton_str("alpha")),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_str, &Ty::singleton_str("beta")),
+            Some(false)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_str, &Ty::String),
+            Some(false)
+        );
+
+        // Boolean singleton.
+        let p_bool = Pattern::Lit(Lit::Boolean(true));
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_bool, &Ty::singleton_bool(true)),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_bool, &Ty::singleton_bool(false)),
+            Some(false)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_bool, &Ty::Bool),
+            Some(false)
+        );
+
+        // Keyword singleton.
+        let p_kw = Pattern::Lit(Lit::Keyword("ready".to_string()));
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_kw, &Ty::singleton_keyword("ready")),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_kw, &Ty::singleton_keyword("busy")),
+            Some(false)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_kw, &Ty::Keyword),
+            Some(false)
+        );
+
+        // Wrapped As and Typed patterns unwrap zero-copy via pattern_exact_lit.
+        let p_as = Pattern::As(
+            sp(UniqueSymbol(1), &span),
+            Box::new(sp(Pattern::Lit(Lit::String("alpha".to_string())), &span)),
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_as, &Ty::singleton_str("alpha")),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_as, &Ty::singleton_str("gamma")),
+            Some(false)
+        );
+
+        let p_typed = Pattern::Typed(
+            Box::new(sp(Pattern::Lit(Lit::Keyword("ready".to_string())), &span)),
+            Box::new(sp(TypeExpr::Wildcard, &span)),
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_typed, &Ty::singleton_keyword("ready")),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_typed, &Ty::singleton_keyword("idle")),
+            Some(false)
+        );
+
+        // Linked Ty::Var dereferences to exact singleton cleanly.
+        let v = u.fresh_ty_var(VarKind::Any);
+        let Ty::Var(vid) = v else {
+            panic!("expected fresh type variable");
+        };
+        u.arena.ty_vars[vid.0] = TyVarState::Link(Ty::singleton_str("linked"));
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&Pattern::Lit(Lit::String("linked".to_string())), &v),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&Pattern::Lit(Lit::String("other".to_string())), &v),
+            Some(false)
+        );
+
+        // Nested tuple and or-patterns containing exact singletons.
+        let p_tup = Pattern::Tuple(vec![
+            sp(Pattern::Lit(Lit::Integer(42)), &span),
+            sp(Pattern::Lit(Lit::Keyword("ready".to_string())), &span),
+        ]);
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(
+                &p_tup,
+                &Ty::Tuple(vec![Ty::singleton_int(42), Ty::singleton_keyword("ready")]),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(
+                &p_tup,
+                &Ty::Tuple(vec![Ty::singleton_int(42), Ty::singleton_keyword("busy")]),
+            ),
+            Some(false)
+        );
+
+        let p_or = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::String("a".to_string())), &span),
+            sp(Pattern::Lit(Lit::String("b".to_string())), &span),
+        ]);
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_or, &Ty::singleton_str("b")),
+            Some(true)
+        );
+        assert_eq!(
+            u.is_irrefutable_for_ty_ref(&p_or, &Ty::singleton_str("c")),
+            Some(false)
+        );
     }
 }

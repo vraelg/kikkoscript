@@ -57,15 +57,18 @@ std = mod do
             | _ -> None
         end
 
-        ;;; Navigates a nested path of object keys inside a `Json` value.
-        get-in :: List[String] -> Json -> Option[Json]
+        ;;; Navigates a nested path of object keys (`String`) and array indices
+        ;;; (`Int`) inside a `Json` value, returning `None` if any segment is
+        ;;; missing, out of bounds, or mismatched with the node kind.
+        get-in :: List[String | Int] -> Json -> Option[Json]
         get-in = path val -> do
+            step = (seg :: String | Int) cur -> match seg do
+                | k if is-string k -> get-field k cur
+                | i -> get-index i cur
+            end
             go = (rem, cur) -> match rem do
                 | [] -> Some cur
-                | [k, ..rest] -> match get-field k cur do
-                    | Some next -> go (rest, next)
-                    | None -> None
-                end
+                | [seg, ..rest] -> step seg cur |?> (next -> go (rest, next))
             end
             go (path, val)
         end
@@ -111,7 +114,7 @@ std = mod do
             | _ -> None
         end
 
-        ;;; Extracts a `List[Json]` list from `Json-Arr`.
+        ;;; Extracts a `List[Json]` from `Json-Arr`.
         as-array :: Json -> Option[List[Json]]
         as-array = val -> match val do
             | Json-Arr xs -> Some xs

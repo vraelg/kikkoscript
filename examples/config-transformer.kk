@@ -69,10 +69,7 @@ render-config = raw-csv base-json -> do
         | Ok j -> j
         | Err e -> raise :config/bad-base-json e
     end
-    env-name = match get-field "env" base |> option-and-then as-string do
-        | Some s -> s
-        | None -> "dev"
-    end
+    env-name = get-field "env" base |?> as-string |> option-or "dev"
     replicas :: Int = match env-name do
         | 'prod' -> tier-replicas 'prod'
         | 'staging' -> tier-replicas 'staging'
