@@ -1668,15 +1668,6 @@ impl ListSlice {
     /// Constructs a zero-copy view `abs_start..abs_start + new_len` into
     /// `backing`, returning `(view, newly_allocated_descriptor_bytes)`.
     #[inline]
-    fn from_backing_window(
-        backing: &Arc<Vec<Data>>,
-        abs_start: usize,
-        new_len: usize,
-    ) -> (Self, usize) {
-        Self::from_backing_window_with_limit(backing, abs_start, new_len, LISTSLICE_SMALL_MAX_LEN)
-    }
-
-    #[inline]
     fn from_backing_window_with_limit(
         backing: &Arc<Vec<Data>>,
         abs_start: usize,
@@ -1748,26 +1739,89 @@ impl ListSlice {
         self.as_slice().iter()
     }
 
+    /// Computes the exact newly allocated heap descriptor bytes
+    /// (`size_of::<LargeListSlice>()` or `0`) that [`Self::slice_from_with_alloc`]
+    /// will incur for `start`, without performing any heap allocation.
+    #[inline]
+    pub fn slice_from_alloc_cost(&self, start: usize) -> usize {
+        self.slice_from_alloc_cost_with_limit(start, LISTSLICE_SMALL_MAX_LEN)
+    }
+
+    #[inline]
+    fn slice_from_alloc_cost_with_limit(&self, start: usize, small_max_len: usize) -> usize {
+        if start == 0 {
+            return 0;
+        }
+        let cur_len = self.len();
+        if start >= cur_len {
+            return 0;
+        }
+        let (backing, base_start) = self.backing_and_start();
+        let abs_start = base_start + start;
+        let new_len = cur_len - start;
+        if (abs_start == 0 && new_len == backing.len())
+            || (abs_start <= u32::MAX as usize && new_len <= small_max_len)
+        {
+            0
+        } else {
+            core::mem::size_of::<LargeListSlice>()
+        }
+    }
+
+    /// O(1) zero-copy suffix slice used by `[h, ..t]` pattern matching
+    /// (`Opcode::UnListSlice`), returning `(sliced, newly_allocated_descriptor_bytes)`.
+    /// Intentionally avoids retention compaction so recursive list traversals
+    /// stay strictly `O(N)`.
+    #[inline]
+    pub fn slice_from_with_alloc(&self, start: usize) -> (Self, usize) {
+        self.slice_from_with_alloc_with_limit(start, LISTSLICE_SMALL_MAX_LEN)
+    }
+
+    #[inline]
+    fn slice_from_with_alloc_with_limit(
+        &self,
+        start: usize,
+        small_max_len: usize,
+    ) -> (Self, usize) {
+        if start == 0 {
+            return (self.clone(), 0);
+        }
+        let cur_len = self.len();
+        if start >= cur_len {
+            let empty = if matches!(&self.0, ListSliceRepr::Owned(v) if v.is_empty()) {
+                self.clone()
+            } else {
+                ListSlice::new(Vec::new())
+            };
+            return (empty, 0);
+        }
+        let (backing, base_start) = self.backing_and_start();
+        let abs_start = base_start + start;
+        let new_len = cur_len - start;
+        Self::from_backing_window_with_limit(backing, abs_start, new_len, small_max_len)
+    }
+
     /// O(1) zero-copy suffix slice used by `[h, ..t]` pattern matching
     /// (`Opcode::UnListSlice`). Intentionally avoids retention compaction so
     /// recursive list traversals stay strictly `O(N)`.
     #[inline]
     pub fn slice_from(&self, start: usize) -> Self {
-        if start == 0 {
-            return self.clone();
-        }
+        self.slice_from_with_alloc(start).0
+    }
+
+    /// Internal test helper constructing a `SliceLarge` view of `[start..end)`
+    /// into `self`'s backing with a fresh `Arc<LargeListSlice>` descriptor.
+    #[doc(hidden)]
+    pub fn slice_large_for_test(&self, start: usize, end: usize) -> Self {
         let cur_len = self.len();
-        if start >= cur_len {
-            return if matches!(&self.0, ListSliceRepr::Owned(v) if v.is_empty()) {
-                self.clone()
-            } else {
-                ListSlice::new(Vec::new())
-            };
-        }
+        let s = start.min(cur_len);
+        let e = end.min(cur_len).max(s);
         let (backing, base_start) = self.backing_and_start();
-        let abs_start = base_start + start;
-        let new_len = cur_len - start;
-        Self::from_backing_window(backing, abs_start, new_len).0
+        ListSlice(ListSliceRepr::SliceLarge(Arc::new(LargeListSlice {
+            backing: Arc::clone(backing),
+            start: base_start + s,
+            len: e - s,
+        })))
     }
 
     /// Computes the exact `(copied_elems, newly_allocated_heap_bytes)` cost
@@ -4773,6 +4827,85 @@ mod tests {
         assert_eq!(
             synth_large_len.slice_alloc_cost(1, LISTSLICE_SMALL_MAX_LEN + 2),
             (0, core::mem::size_of::<LargeListSlice>())
+        );
+    }
+
+    #[test]
+    fn list_slice_from_alloc_cost_matches_slice_from_with_alloc_across_all_branches() {
+        let assert_matches = |ls: &ListSlice, start: usize| -> ListSlice {
+            let pred = ls.slice_from_alloc_cost(start);
+            let (sliced, actual) = ls.slice_from_with_alloc(start);
+            assert_eq!(
+                pred, actual,
+                "slice_from_alloc_cost({}) must match slice_from_with_alloc",
+                start
+            );
+            assert_eq!(ls.slice_from(start).as_slice(), sliced.as_slice());
+            sliced
+        };
+
+        // 1. Owned (empty, start == 0, mid-slice to SliceSmall, start >= len).
+        let empty = ListSlice::new(Vec::new());
+        assert_eq!(empty.slice_from_alloc_cost(0), 0);
+        assert_matches(&empty, 0);
+        assert_eq!(empty.slice_from_alloc_cost(3), 0);
+        assert_matches(&empty, 3);
+
+        let owned = ListSlice::new((0..16i64).map(Data::Integer).collect());
+        assert_eq!(owned.slice_from_alloc_cost(0), 0);
+        assert_matches(&owned, 0);
+        assert_eq!(owned.slice_from_alloc_cost(4), 0);
+        let small = assert_matches(&owned, 4);
+        assert!(matches!(small.0, ListSliceRepr::SliceSmall { .. }));
+        assert_eq!(owned.slice_from_alloc_cost(16), 0);
+        assert_matches(&owned, 16);
+        assert_eq!(owned.slice_from_alloc_cost(99), 0);
+        assert_matches(&owned, 99);
+
+        // 2. SliceSmall (start == 0, suffix SliceSmall, start >= len).
+        assert_eq!(small.slice_from_alloc_cost(0), 0);
+        assert_matches(&small, 0);
+        assert_eq!(small.slice_from_alloc_cost(3), 0);
+        let small_sub = assert_matches(&small, 3);
+        assert!(matches!(small_sub.0, ListSliceRepr::SliceSmall { .. }));
+        assert_eq!(small.slice_from_alloc_cost(12), 0);
+        assert_matches(&small, 12);
+
+        // 3. Existing SliceLarge (start == 0 reuses descriptor; sub-window fitting in SliceSmall charges 0; start >= len charges 0).
+        let large_backing = Arc::new((0..32i64).map(Data::Integer).collect::<Vec<_>>());
+        let existing_large = ListSlice(ListSliceRepr::SliceLarge(Arc::new(LargeListSlice {
+            backing: Arc::clone(&large_backing),
+            start: 4,
+            len: 16,
+        })));
+        assert_eq!(existing_large.slice_from_alloc_cost(0), 0);
+        let reused_large = assert_matches(&existing_large, 0);
+        assert_eq!(reused_large.large_descriptor_ref().unwrap().1, 2);
+        drop(reused_large);
+        assert_eq!(existing_large.slice_from_alloc_cost(2), 0);
+        let narrowed_small = assert_matches(&existing_large, 2);
+        assert!(matches!(narrowed_small.0, ListSliceRepr::SliceSmall { .. }));
+        assert_eq!(existing_large.slice_from_alloc_cost(16), 0);
+        assert_matches(&existing_large, 16);
+
+        // 4. Newly allocated SliceLarge via *_with_limit helper (Owned, SliceSmall, and existing SliceLarge).
+        for base in [&owned, &small, &existing_large] {
+            let pred = base.slice_from_alloc_cost_with_limit(1, 4);
+            let (new_large, actual) = base.slice_from_with_alloc_with_limit(1, 4);
+            assert!(matches!(new_large.0, ListSliceRepr::SliceLarge(_)));
+            assert_eq!(pred, core::mem::size_of::<LargeListSlice>());
+            assert_eq!(pred, actual);
+        }
+
+        // Direct `slice_from_alloc_cost` also predicts `SliceLarge` when `new_len > LISTSLICE_SMALL_MAX_LEN`.
+        let synth_large_len = ListSlice(ListSliceRepr::SliceLarge(Arc::new(LargeListSlice {
+            backing: Arc::new((0..16i64).map(Data::Integer).collect()),
+            start: 0,
+            len: LISTSLICE_SMALL_MAX_LEN + 2,
+        })));
+        assert_eq!(
+            synth_large_len.slice_from_alloc_cost(1),
+            core::mem::size_of::<LargeListSlice>()
         );
     }
 }

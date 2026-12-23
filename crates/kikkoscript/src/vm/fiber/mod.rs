@@ -810,6 +810,31 @@ impl Fiber {
                     vec![self.current_span()],
                 ));
             }
+            if let Data::List(ls) = node {
+                // Inspect `Data::List` via `seen_list_backings` before the
+                // `visited > 256` `seen` short-circuit so distinct
+                // `Arc<LargeListSlice>` descriptors sharing the same window
+                // remain individually accounted while still deduplicating
+                // both descriptor and backing pointers in O(1).
+                if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
+                    if seen_list_backings.insert(desc_ptr) {
+                        bytes = bytes.saturating_add(ls.large_descriptor_bytes());
+                    }
+                }
+                if seen_list_backings.insert(ls.backing_ptr()) {
+                    let backing = ls.backing_slice();
+                    bytes = bytes.saturating_add(
+                        backing.len().saturating_mul(core::mem::size_of::<Data>()),
+                    );
+                    for item in backing {
+                        stack.push(Work::Owned(item.clone()));
+                    }
+                }
+                if self.budgets.allocated_bytes.saturating_add(bytes) > limit {
+                    return self.charge_bytes(bytes);
+                }
+                continue;
+            }
             if visited > 256 {
                 if let Some(id) = node.heap_identity() {
                     if !seen.get_or_insert_with(BTreeSet::new).insert(id) {
@@ -900,22 +925,7 @@ impl Fiber {
                         stack.push(Work::Owned(item.clone()));
                     }
                 }
-                Data::List(ls) => {
-                    if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
-                        if seen_list_backings.insert(desc_ptr) {
-                            bytes = bytes.saturating_add(ls.large_descriptor_bytes());
-                        }
-                    }
-                    if seen_list_backings.insert(ls.backing_ptr()) {
-                        let backing = ls.backing_slice();
-                        bytes = bytes.saturating_add(
-                            backing.len().saturating_mul(core::mem::size_of::<Data>()),
-                        );
-                        for item in backing {
-                            stack.push(Work::Owned(item.clone()));
-                        }
-                    }
-                }
+                Data::List(_) => unreachable!("Data::List handled above"),
                 Data::Record(rec) => {
                     bytes = bytes.saturating_add(
                         rec.len().saturating_mul(core::mem::size_of::<Data>() + 24),
@@ -2933,5 +2943,75 @@ mod list_slice_fiber_tests {
             "shared list backing must be charged once rather than twice, got {} bytes",
             used
         );
+    }
+
+    #[test]
+    fn charge_host_value_accounts_for_distinct_large_list_descriptors_after_256_nodes() {
+        let backing = ListSlice::new(vec![
+            Data::Integer(10),
+            Data::Integer(20),
+            Data::Integer(30),
+            Data::Integer(40),
+        ]);
+        let distinct_count = 16usize;
+        let large_views: Vec<Data> = (0..distinct_count)
+            .map(|_| Data::List(backing.slice_large_for_test(1, 3)))
+            .collect();
+        drop(backing);
+
+        // Verify every distinct `SliceLarge` shares the same `(backing, start, len)`
+        // `heap_identity` while owning a unique descriptor allocation.
+        let shared_id = large_views[0].heap_identity().expect("list heap_identity");
+        let desc_bytes = match &large_views[0] {
+            Data::List(ls) => ls.large_descriptor_bytes(),
+            _ => unreachable!(),
+        };
+        assert!(desc_bytes > 0);
+        let mut unique_descs = BTreeSet::new();
+        for view in &large_views {
+            assert_eq!(view.heap_identity(), Some(shared_id));
+            let Data::List(ls) = view else {
+                unreachable!();
+            };
+            let (ptr, _) = ls
+                .large_descriptor_ref()
+                .expect("SliceLarge must report descriptor pointer");
+            assert!(unique_descs.insert(ptr));
+        }
+
+        // Build a tuple whose trailing 300 filler ints pop first (LIFO), pushing
+        // `visited` past 256 before any `SliceLarge` node is inspected, followed
+        // by all 16 distinct descriptors plus one duplicate reference to view 0.
+        let mut elems = Vec::with_capacity(distinct_count + 1 + 300);
+        elems.extend(large_views.iter().cloned());
+        elems.push(large_views[0].clone());
+        for i in 0..300i64 {
+            elems.push(Data::Integer(i));
+        }
+        let tuple_bytes = elems.len().saturating_mul(core::mem::size_of::<Data>());
+        let backing_bytes = 4usize.saturating_mul(core::mem::size_of::<Data>());
+        let expected_bytes = tuple_bytes + backing_bytes + distinct_count * desc_bytes;
+        let host_val = Data::tuple(elems);
+
+        let mut roomy = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(expected_bytes + 4096);
+        roomy
+            .charge_host_value(&host_val)
+            .expect("host value with 16 distinct SliceLarge descriptors fits in roomy budget");
+        let used = (expected_bytes + 4096) - roomy.remaining_memory_budget().unwrap();
+        assert_eq!(
+            used, expected_bytes,
+            "every distinct SliceLarge descriptor after 256 nodes must be charged once while deduplicating both shared backing and cloned descriptor"
+        );
+
+        // A budget allowing only 1 descriptor (what the buggy `seen` short-circuit
+        // charged) must fail closed with a Resource error.
+        let too_small = tuple_bytes + backing_bytes + desc_bytes * 4;
+        let mut tight = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(too_small);
+        let err = tight
+            .charge_host_value(&host_val)
+            .expect_err("distinct SliceLarge descriptors after 256 nodes must trip tight budget");
+        assert_eq!(err.kind(), "Resource");
     }
 }

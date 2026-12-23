@@ -892,8 +892,8 @@ impl Fiber {
 
     pub(super) fn un_list_slice(&mut self) -> Result<(), Trace> {
         let start = self.read_u16(self.ip + 1)? as usize;
-        // O(1) zero-copy slice advance via `ListSlice::slice_from`
-        let tail = match self.stack.peek_data() {
+        // O(1) zero-copy slice advance via `ListSlice::slice_from_with_alloc`
+        let desc_bytes = match self.stack.peek_data() {
             Data::List(list) => {
                 if start > list.len() {
                     return Err(Trace::error(
@@ -907,7 +907,7 @@ impl Fiber {
                         vec![self.current_span()],
                     ));
                 }
-                list.slice_from(start)
+                list.slice_from_alloc_cost(start)
             }
             other => {
                 return Err(Trace::error(
@@ -917,6 +917,14 @@ impl Fiber {
                 ))
             }
         };
+        if desc_bytes > 0 {
+            self.charge_bytes(desc_bytes)?;
+        }
+        let Data::List(list) = self.stack.peek_data() else {
+            unreachable!("checked Data::List above");
+        };
+        let (tail, actual_bytes) = list.slice_from_with_alloc(start);
+        debug_assert_eq!(desc_bytes, actual_bytes);
         self.stack.push_data(Data::List(tail));
         self.ip += 3;
         Ok(())

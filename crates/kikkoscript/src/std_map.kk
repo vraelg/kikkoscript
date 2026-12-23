@@ -56,35 +56,32 @@ std = mod do
             Map-Selected-All { selected = merged, missing = missing }
         end
 
+        ;; Nested-path combinators below remain unannotated (matching `prelude.kk`)
+        ;; so direct calls use literal-path peeling without fixing a 2-level scheme.
+
         ;;; Looks up a nested key path `path` inside nested persistent maps `coll`,
         ;;; returning `Some value` or `None` if any segment is missing or not a map.
-        map-get-in :: List[k] -> Map[k, v] -> Option[v]
         map-get-in = path coll -> __map-get-in path coll
 
         ;;; Persistently associates `val` at nested key path `path` inside `coll`,
         ;;; creating intermediate maps for missing path segments.
-        map-assoc-in :: List[k] -> v -> Map[k, w] -> Map[k, Map[k, v] | v | w]
         map-assoc-in = path val coll -> __map-assoc-in path val coll
 
         ;;; Persistently updates the value at nested key path `path` inside `coll`,
         ;;; falling back to `fallback` when the path is absent and applying
         ;;; `transform` to produce the replacement value.
-        map-update-in :: List[k] -> v -> (v -> w can e) -> Map[k, v] -> Map[k, Map[k, w] | w | v] can e
         map-update-in = path fallback transform coll -> do
             cur = option-or fallback (__map-get-in path coll)
             __map-assoc-in path (transform cur) coll
         end
 
         ;;; Short alias for `map-get-in` (also available directly in the prelude).
-        get-in :: List[k] -> Map[k, v] -> Option[v]
         get-in = path coll -> __map-get-in path coll
 
         ;;; Short alias for `map-assoc-in` (also available directly in the prelude).
-        assoc-in :: List[k] -> v -> Map[k, w] -> Map[k, Map[k, v] | v | w]
         assoc-in = path val coll -> __map-assoc-in path val coll
 
         ;;; Short alias for `map-update-in` (also available directly in the prelude).
-        update-in :: List[k] -> v -> (v -> w can e) -> Map[k, v] -> Map[k, Map[k, w] | w | v] can e
         update-in = path fallback transform coll -> do
             cur = option-or fallback (__map-get-in path coll)
             __map-assoc-in path (transform cur) coll

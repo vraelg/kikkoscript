@@ -4799,3 +4799,78 @@ r-no-else = when-match Ok _ = Err "skip" do () end
     .expect("effectful list-update must typecheck with effect row");
     assert_eq!(eff_ty.to_string(), "Option[List[Int]] can Tick");
 }
+
+#[test]
+fn std_map_nested_path_direct_calls_and_annotated_selectors() {
+    let src = r#"
+use std.map.{ select-map, select-all-map, map-get-in, get-in, map-assoc-in, assoc-in, map-update-in, update-in, deep-merge }
+
+nested = { :db { :port 5432, :replicas 3 } }
+cfgs = [
+    { :db { :port 5432 } },
+    { :db { :port 6432 } },
+]
+
+p1 = Some nested |?> (c -> map-get-in [:db, :port] c) |> option-or 0
+p2 = Some nested |?> (c -> get-in [:db, :port] c) |> option-or 0
+p3 = Some nested |?> (c -> map-get-in [:db, :missing] c) |> option-or 99
+
+updated-1 = cfgs |> map (c -> map-update-in [:db, :port] 0 inc c)
+updated-2 = cfgs |> map (c -> update-in [:db, :port] 0 (n -> n + 10) c)
+assoced-1 = cfgs |> map (c -> map-assoc-in [:db, :port] 9000 c)
+assoced-2 = cfgs |> map (c -> assoc-in [:db, :replicas] 5 c)
+
+ports-u1 = updated-1 |> map (c -> map-get-in [:db, :port] c |> option-or 0)
+ports-u2 = updated-2 |> map (c -> get-in [:db, :port] c |> option-or 0)
+ports-a1 = assoced-1 |> map (c -> map-get-in [:db, :port] c |> option-or 0)
+reps-a2 = assoced-2 |> map (c -> get-in [:db, :replicas] c |> option-or 0)
+
+spec = Map-Select-Spec { required = [:a], defaults = { :b 2 } }
+sel = select-map spec { :a 1, :c 3 }
+sel-all = select-all-map spec { :a 1, :c 3 }
+merged = deep-merge { :db { :port 6000 } } nested
+merged-port = get-in [:db, :port] merged |> option-or 0
+
+(p1, p2, p3, ports-u1, ports-u2, ports-a1, reps-a2, sel.selected, sel-all.missing, merged-port)
+"#;
+    let ty = typecheck_with_prelude(Source::source(src))
+        .expect("std.map nested paths and annotated selectors must typecheck");
+    assert_eq!(
+        ty.to_string(),
+        "(Int, Int, Int, List[Int], List[Int], List[Int], List[Int], Map[Keyword, Int], List[Keyword], Int)"
+    );
+    let closure = compile_with_prelude(Source::source(src))
+        .expect("std.map nested paths and annotated selectors must compile");
+    assert!(closure.lambda.verify());
+    let mut expected_sel = std::collections::BTreeMap::new();
+    expected_sel.insert(Data::Keyword("a".into()), Data::Integer(1));
+    expected_sel.insert(Data::Keyword("b".into()), Data::Integer(2));
+    assert_eq!(
+        run(closure).expect("std.map nested paths and annotated selectors must evaluate"),
+        Data::tuple(vec![
+            Data::Integer(5432),
+            Data::Integer(5432),
+            Data::Integer(99),
+            Data::list(vec![Data::Integer(5433), Data::Integer(6433)]),
+            Data::list(vec![Data::Integer(5442), Data::Integer(6442)]),
+            Data::list(vec![Data::Integer(9000), Data::Integer(9000)]),
+            Data::list(vec![Data::Integer(5), Data::Integer(5)]),
+            Data::map(expected_sel),
+            Data::list(vec![]),
+            Data::Integer(6000),
+        ])
+    );
+
+    // Effect-polymorphic `std.map.map-update-in` / `update-in` in direct calls.
+    let eff_src = r#"
+use std.map.{ map-update-in, update-in }
+effect Step
+cfgs = [{ :db { :port 10 } }]
+u1 = cfgs |> map (c -> map-update-in [:db, :port] 0 (n -> n + Step ()) c)
+u2 = u1 |> map (c -> update-in [:db, :port] 0 (n -> n + Step ()) c)
+u2 |> map (c -> get-in [:db, :port] c |> option-or 0)
+"#;
+    let eff_ty = typecheck_with_prelude(Source::source(eff_src))
+        .expect("effectful std.map update-in must typecheck");
+    assert_eq!(eff_ty.to_string(), "List[Int] can Step");
+}

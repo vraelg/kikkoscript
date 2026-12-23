@@ -79,17 +79,17 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 
 ---
 
-## 4. Canonical Post-Wave-11a Syntax & Full-Holm Idioms
+## 4. Canonical Type, Control-Flow, Lookup & Pattern Idioms
 
-All new `.kk` code, stdlib modules, examples, and documentation follow these locked syntax and idiom rules:
+All `.kk` code, stdlib modules, examples, and documentation follow these canonical syntax and idiom conventions:
 
-- **Bracket generics (`C2`), `List[a]`, and mandatory `impl ... for`**: Parameterize types and traits with square brackets — `Option[a]`, `Result[a, e]`, `List[a]`, `Set[a]`, `Map[k, v]`, `trait Into[target, source]` — and always write `for` in trait implementations (`impl To-String for List[a] where To-String[a] do ... end`, `impl Into for [List[a], Set[a]] do ... end`). Never use retired `Option a`, `[a]` list type syntax, or `impl` without `for`. Omit redundant parentheses around bracketed generic ADT payloads (`| Slot-Finished Child-Outcome[a]`, not `| Slot-Finished (Child-Outcome[a])`).
-- **Unified `do ... [else ...] end` conditionals**: Use Option I `do ... [else ...] end` across `if`, `if-let`, and `when-match` (`if cond do a else b end`, `if-let port = :port cfg do port else 8080 end`, `when-match Ok v = res do v else fallback end`); `then` is retired.
-- **Explicit-constructor `opaque type` and `opaque record`**: Seal nominal abstractions with an explicit constructor or field schema — `opaque type Box[a] = | Box a` or `opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535`. Constructorless `opaque type T = Base` is retired.
-- **Full Holm lookup, optional chaining, and ascriptions**: Prefer pure total O(1) `list-get`, `list-last`, `list-get-or`, `list-slice`, FBIP `list-set` / `list-update`, `map-get`, and callable `:keyword` lookups chained with `|?>` (some-pipe) and closed with `option-or` / `result-or` over `|> option-and-then` or raising `nth` (reserve `nth` for recoverable `:std/index-out-of-bounds` contracts). Keep inline `:: Type` ascriptions and `_` wildcards idiomatic throughout; never introduce `?.`, `xs.[i]`, or `parse@[T]`.
-- **Open structural records (`has` / `..`)**: Write structural record constraints with `r has { field :: T } => ...` or open `{ field :: T, .. }` annotations (never retired `{ field :: T | r }` row syntax).
+- **Bracket generics, `List[a]`, and `impl ... for`**: Parameterize types and traits with square brackets — `Option[a]`, `Result[a, e]`, `List[a]`, `Set[a]`, `Map[k, v]`, `trait Into[target, source]` — and write trait implementations with `impl Trait for Type` (`impl To-String for List[a] where To-String[a] do ... end`, `impl Into for [List[a], Set[a]] do ... end`). Omit redundant parentheses around bracketed generic ADT payloads (`| Slot-Finished Child-Outcome[a]`).
+- **Unified `do ... [else ...] end` conditionals**: Use `do ... [else ...] end` across `if`, `if-let`, and `when-match` (`if cond do a else b end`, `if-let port = :port cfg do port else 8080 end`, `when-match Ok v = res do v else fallback end`).
+- **Explicit-constructor `opaque type` and `opaque record`**: Seal nominal abstractions with an explicit constructor or field schema — `opaque type Box[a] = | Box a` or `opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535`.
+- **Total lookup, optional chaining, and ascriptions**: Prefer pure total O(1) `list-get`, `list-last`, `list-get-or`, `list-slice`, FBIP `list-set` / `list-update`, `map-get`, and callable `:keyword` lookups chained with `|?>` (some-pipe) and closed with `option-or` / `result-or` over `|> option-and-then` or raising `nth` (reserve `nth` for recoverable `:std/index-out-of-bounds` contracts). Use inline `:: Type` ascriptions and `_` wildcards whenever explicit type guidance improves clarity.
+- **Open structural records (`has` / `..`)**: Express structural record constraints with `r has { field :: T } => ...` or open `{ field :: T, .. }` annotations.
 - **Unannotated tuple accessor sections**: Use `.0`, `.0.1`, `.coords.1`, and `.0.name` sections directly in pipelines and higher-order calls identically to `.field` sections (`pairs |> map .0`, `xs |> filter .1 |> map .0`) without wrapper lambdas or extra type annotations.
-- **Or-patterns (`|`) over duplicated refutable match arms**: Collapse identical arms with Option 2 `|` or-patterns — inline (`| A | B -> ...`), nested (`| Ev-Key (Key-Down | Key-Char "j") -> ...`), or stacked across lines (`| A\n| B -> ...`). Follow Rust-style `as` precedence (`(A | B) as x` binds the whole value across both alternatives) and parenthesize typed alternatives (`(x :: Int) | (x :: String)`).
+- **Or-patterns (`|`) over duplicated refutable match arms**: Collapse identical arms with `|` or-patterns — inline (`| A | B -> ...`), nested (`| Ev-Key (Key-Down | Key-Char "j") -> ...`), or stacked across lines (`| A\n| B -> ...`). Follow Rust-style `as` precedence (`(A | B) as x` binds the whole value across both alternatives) and parenthesize typed alternatives (`(x :: Int) | (x :: String)`).
 
 ```kk
 opaque type Box[a] =

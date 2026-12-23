@@ -5508,7 +5508,9 @@ impl Unifier {
     /// conservative structural pattern narrowing (Case 6).
     fn pattern_domain_against(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> (Option<Ty>, usize) {
         let mut ctx = PatternDomainCtx::new(PATTERN_DOMAIN_BUDGET);
-        let dom = self.pattern_domain_against_inner(pat, ty, 0, &mut ctx);
+        let dom = self
+            .pattern_domain_against_inner(pat, ty, 0, &mut ctx)
+            .map(|(d, _)| d);
         (dom, ctx.consumed)
     }
 
@@ -5518,7 +5520,7 @@ impl Unifier {
         ty: &Ty,
         depth: usize,
         ctx: &mut PatternDomainCtx,
-    ) -> Option<Ty> {
+    ) -> Option<(Ty, bool)> {
         ctx.charge(1)?;
         if depth > 64 {
             return None;
@@ -5526,8 +5528,11 @@ impl Unifier {
         let pruned = self.prune_ty_ref(ty);
         if let Ty::Union(members) = pruned {
             let mut slices = Vec::new();
+            let mut all_covered = !members.is_empty();
             for m in members {
-                let sub = self.pattern_domain_against_inner(pat, m, depth + 1, ctx)?;
+                let (sub, covered) =
+                    self.pattern_domain_against_inner(pat, m, depth + 1, ctx)?;
+                all_covered &= covered;
                 if matches!(sub, Ty::Never) {
                     continue;
                 }
@@ -5541,55 +5546,54 @@ impl Unifier {
                     slices.push(inter);
                 }
             }
-            return Some(Ty::union(slices));
+            return Some((Ty::union(slices), all_covered));
         }
         match pat {
             Pattern::Wildcard | Pattern::Symbol(_) => {
                 let cost =
                     crate::common::ty_node_count_capped(pruned, ctx.budget.saturating_add(1));
                 ctx.charge(cost)?;
-                Some(ty.clone())
+                Some((ty.clone(), true))
             }
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
                 self.pattern_domain_against_inner(&inner.item, ty, depth + 1, ctx)
             }
             Pattern::Or(alts) => {
-                let mut wildcard_scan = 0usize;
-                let mut has_wildcard = false;
-                for alt in alts {
-                    wildcard_scan += 1;
-                    if crate::compiler::unify::infer_effects::is_unconditional_wildcard(&alt.item) {
-                        has_wildcard = true;
-                        break;
-                    }
-                }
-                if has_wildcard {
-                    ctx.charge(wildcard_scan)?;
-                    return self.pattern_domain_against_inner(
-                        &Pattern::Wildcard,
-                        ty,
-                        depth + 1,
-                        ctx,
-                    );
-                }
                 let mut domains = Vec::with_capacity(alts.len().min(ctx.budget));
-                for alt in alts {
-                    let sub =
-                        self.pattern_domain_against_inner(&alt.item, pruned, depth + 1, ctx)?;
-                    if !matches!(sub, Ty::Never) {
-                        domains.push(sub);
+                for (idx, alt) in alts.iter().enumerate() {
+                    match self.pattern_domain_against_inner(&alt.item, pruned, depth + 1, ctx) {
+                        Some((_, true)) => return Some((ty.clone(), true)),
+                        Some((sub, false)) => {
+                            if !matches!(sub, Ty::Never) {
+                                domains.push(sub);
+                            }
+                        }
+                        None => {
+                            if ctx.budget == 0 {
+                                return None;
+                            }
+                            if has_unconditional_wildcard_metered(&alts[idx + 1..], ctx)? {
+                                return self.pattern_domain_against_inner(
+                                    &Pattern::Wildcard,
+                                    ty,
+                                    depth + 1,
+                                    ctx,
+                                );
+                            }
+                            return None;
+                        }
                     }
                 }
-                Some(Ty::union(domains))
+                Some((Ty::union(domains), false))
             }
             Pattern::Tuple(elems) => match pruned {
                 Ty::Tuple(ts) if ts.len() == elems.len() => {
                     let mut slots = Vec::with_capacity(elems.len().min(ctx.budget));
                     for (e, t) in elems.iter().zip(ts.iter()) {
-                        let slot_dom =
+                        let (slot_dom, _) =
                             self.pattern_domain_against_inner(&e.item, t, depth + 1, ctx)?;
                         if matches!(slot_dom, Ty::Never) {
-                            return Some(Ty::Never);
+                            return Some((Ty::Never, false));
                         }
                         if !ty_has_direct_var(t) && !self.ty_contains_named_or_var(t) {
                             let t_cost = crate::common::ty_node_count_capped(
@@ -5606,14 +5610,14 @@ impl Unifier {
                                 Ty::intersection(vec![t.clone(), slot_dom.clone()]),
                                 Ty::Never
                             ) {
-                                return Some(Ty::Never);
+                                return Some((Ty::Never, false));
                             }
                         }
                         slots.push(slot_dom);
                     }
-                    Some(Ty::Tuple(slots))
+                    Some((Ty::Tuple(slots), false))
                 }
-                Ty::Tuple(_) => Some(Ty::Never),
+                Ty::Tuple(_) => Some((Ty::Never, false)),
                 _ => {
                     let (can_match, ticks) =
                         self.pat_can_match_ty_conservative_metered(pat, pruned);
@@ -5622,7 +5626,7 @@ impl Unifier {
                     if can_match {
                         None
                     } else {
-                        Some(Ty::Never)
+                        Some((Ty::Never, false))
                     }
                 }
             },
@@ -5636,7 +5640,7 @@ impl Unifier {
                     if extra_cost > 0 {
                         ctx.charge(extra_cost.min(ctx.budget.saturating_add(1)))?;
                     }
-                    Some(exact_lit_to_ty(ex))
+                    Some((exact_lit_to_ty(ex), false))
                 } else {
                     let (may_match, ticks) = self.ty_exact_lit_outcome_metered(pruned, ex);
                     // Entry already charged 1 step; debit any additional ticks.
@@ -5644,7 +5648,7 @@ impl Unifier {
                     if may_match {
                         None
                     } else {
-                        Some(Ty::Never)
+                        Some((Ty::Never, false))
                     }
                 }
             }
@@ -5672,6 +5676,44 @@ impl PatternDomainCtx {
         self.consumed = self.consumed.saturating_add(cost);
         crate::compiler::unify::cost::debit_budget(&mut self.budget, cost).ok()
     }
+}
+
+/// Iteratively checks whether any alternative in `alts` is an unconditional
+/// wildcard (`Pattern::Wildcard` or `Pattern::Symbol`, possibly nested under
+/// `Pattern::Or`, `Pattern::Typed`, or `Pattern::As`), charging `1` step to
+/// `ctx` for every visited pattern node and failing closed with `None` on
+/// budget exhaustion.
+fn has_unconditional_wildcard_metered(
+    alts: &[Spanned<Pattern<UniqueSymbol>>],
+    ctx: &mut PatternDomainCtx,
+) -> Option<bool> {
+    let mut stack: Vec<&[Spanned<Pattern<UniqueSymbol>>]> = vec![alts];
+    while let Some(slice) = stack.pop() {
+        let Some((first, rest)) = slice.split_first() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            stack.push(rest);
+        }
+        let mut cur = &first.item;
+        loop {
+            ctx.charge(1)?;
+            match cur {
+                Pattern::Wildcard | Pattern::Symbol(_) => return Some(true),
+                Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                    cur = &inner.item;
+                }
+                Pattern::Or(nested) => {
+                    if !nested.is_empty() {
+                        stack.push(nested);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Returns `true` if `pat` contains any `Pattern::Record` node anywhere inside
@@ -6254,5 +6296,152 @@ mod r18_narrow_tests {
             u.is_irrefutable_for_ty_ref(&p_or, &Ty::singleton_str("c")),
             Some(false)
         );
+    }
+
+    #[test]
+    fn r1_a_m1_or_wildcard_prescan_is_metered_with_and_without_wildcard() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let u = Unifier::new(&meta);
+
+        // Helper: wrap `leaf` inside `depth` layers of nested `Or` + `As` + `Typed`.
+        let wrap_nested = |mut pat: Pattern<UniqueSymbol>, depth: usize| -> Pattern<UniqueSymbol> {
+            for i in 0..depth {
+                pat = match i % 3 {
+                    0 => Pattern::Or(vec![
+                        sp(Pattern::Lit(Lit::Integer(i as i64)), &span),
+                        sp(pat, &span),
+                    ]),
+                    1 => Pattern::As(sp(UniqueSymbol(i + 1), &span), Box::new(sp(pat, &span))),
+                    _ => Pattern::Typed(
+                        Box::new(sp(pat, &span)),
+                        Box::new(sp(TypeExpr::Wildcard, &span)),
+                    ),
+                };
+            }
+            pat
+        };
+
+        // 1. Nested `Pattern::Or` WITHOUT wildcard inside a tuple/union charges
+        //    all scanned nodes to `ctx.consumed` even when the first alternative
+        //    returns `None` on an opaque alias, and exhausts cleanly when over budget.
+        let inner_non_wc = Pattern::Or(
+            (0..200i64)
+                .map(|i| sp(Pattern::Lit(Lit::Integer(i)), &span))
+                .collect(),
+        );
+        let nested_non_wc = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::String("stop".to_string())), &span),
+            sp(wrap_nested(inner_non_wc, 18), &span),
+        ]);
+        let tuple_non_wc = Pattern::Tuple(vec![
+            sp(nested_non_wc, &span),
+            sp(Pattern::Lit(Lit::Integer(1)), &span),
+        ]);
+        let union_ty = Ty::union(vec![
+            Ty::Tuple(vec![Ty::Named("OpaqueAlias".to_string(), Vec::new()), Ty::Int]),
+            Ty::String,
+        ]);
+        let (dom_non_wc, steps_non_wc) = u.pattern_domain_against(&tuple_non_wc, &union_ty);
+        assert_eq!(dom_non_wc, None);
+        assert!(
+            steps_non_wc >= 200,
+            "non-wildcard pre-scan must charge every visited node, got {} steps",
+            steps_non_wc
+        );
+
+        let huge_non_wc_or = Pattern::Or(
+            (0..(PATTERN_DOMAIN_BUDGET + 250) as i64)
+                .map(|i| sp(Pattern::Lit(Lit::Integer(i)), &span))
+                .collect(),
+        );
+        let huge_tuple_non_wc = Pattern::Tuple(vec![
+            sp(huge_non_wc_or, &span),
+            sp(Pattern::Lit(Lit::Integer(1)), &span),
+        ]);
+        let (huge_dom_non_wc, huge_steps_non_wc) =
+            u.pattern_domain_against(&huge_tuple_non_wc, &union_ty);
+        assert_eq!(huge_dom_non_wc, None);
+        assert!(
+            huge_steps_non_wc >= PATTERN_DOMAIN_BUDGET,
+            "over-budget non-wildcard pre-scan must fail closed at budget, got {}",
+            huge_steps_non_wc
+        );
+        assert!(
+            huge_steps_non_wc <= PATTERN_DOMAIN_BUDGET + 16,
+            "over-budget non-wildcard pre-scan must stop immediately upon exhaustion, got {}",
+            huge_steps_non_wc
+        );
+
+        // Deeply nested `Or`/`As`/`Typed` without wildcard fails closed iteratively without recursion overflow.
+        let opaque_ty = Ty::Named("OpaqueAlias".to_string(), Vec::new());
+        let deep_non_wc = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::String("stop".to_string())), &span),
+            sp(
+                wrap_nested(Pattern::Lit(Lit::Integer(0)), PATTERN_DOMAIN_BUDGET * 2),
+                &span,
+            ),
+        ]);
+        let (deep_dom, deep_steps) = u.pattern_domain_against(&deep_non_wc, &opaque_ty);
+        assert_eq!(deep_dom, None);
+        assert!(deep_steps >= PATTERN_DOMAIN_BUDGET);
+        assert!(deep_steps <= PATTERN_DOMAIN_BUDGET + 16);
+
+        // 2. Nested `Pattern::Or` WITH wildcard within budget returns exact `Some(ty)`
+        //    and charges every visited node along the way (both concrete and opaque).
+        let within_wc = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::Integer(1)), &span),
+            sp(wrap_nested(Pattern::Wildcard, 12), &span),
+            sp(Pattern::Lit(Lit::Integer(99)), &span),
+        ]);
+        let concrete_ty = Ty::Tuple(vec![Ty::Int, Ty::String]);
+        let (ok_dom, ok_steps) = u.pattern_domain_against(&within_wc, &concrete_ty);
+        assert_eq!(ok_dom, Some(concrete_ty.clone()));
+        assert!(
+            ok_steps >= 14,
+            "within-budget wildcard scan must charge traversed wrapper nodes, got {}",
+            ok_steps
+        );
+
+        let opaque_wc = Pattern::Or(vec![
+            sp(Pattern::Lit(Lit::String("stop".to_string())), &span),
+            sp(wrap_nested(Pattern::Wildcard, 18), &span),
+            sp(Pattern::Lit(Lit::Integer(99)), &span),
+        ]);
+        let (opaque_ok_dom, opaque_ok_steps) = u.pattern_domain_against(&opaque_wc, &opaque_ty);
+        assert_eq!(opaque_ok_dom, Some(opaque_ty.clone()));
+        assert!(
+            opaque_ok_steps >= 20,
+            "within-budget wildcard fallback on opaque type must charge traversed nodes, got {}",
+            opaque_ok_steps
+        );
+
+        // 3. Wide `Pattern::Or` WITH trailing wildcard beyond `PATTERN_DOMAIN_BUDGET`
+        //    cuts off before scanning to the wildcard and fails closed with `None`.
+        let mut wide_with_wc: Vec<Spanned<Pattern<UniqueSymbol>>> =
+            (0..(PATTERN_DOMAIN_BUDGET + 400) as i64)
+                .map(|i| sp(Pattern::Lit(Lit::Integer(i)), &span))
+                .collect();
+        wide_with_wc.push(sp(Pattern::Wildcard, &span));
+        let wide_wc_pat = Pattern::Or(wide_with_wc.clone());
+        let (cut_dom, cut_steps) = u.pattern_domain_against(&wide_wc_pat, &Ty::Int);
+        assert_eq!(cut_dom, None);
+        assert!(
+            cut_steps >= PATTERN_DOMAIN_BUDGET,
+            "over-budget wildcard scan must reach budget before failing closed, got {}",
+            cut_steps
+        );
+        assert!(
+            cut_steps <= PATTERN_DOMAIN_BUDGET + 16,
+            "over-budget wildcard scan must stop before scanning trailing alternatives, got {}",
+            cut_steps
+        );
+
+        let (cut_opaque_dom, cut_opaque_steps) =
+            u.pattern_domain_against(&Pattern::Or(wide_with_wc), &opaque_ty);
+        assert_eq!(cut_opaque_dom, None);
+        assert!(cut_opaque_steps >= PATTERN_DOMAIN_BUDGET);
+        assert!(cut_opaque_steps <= PATTERN_DOMAIN_BUDGET + 16);
     }
 }

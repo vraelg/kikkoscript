@@ -427,9 +427,13 @@ impl Expander {
                 .into_iter()
                 .filter(|(name, _)| !name.starts_with("__"))
                 .collect();
+            let submodules = raw_submodules
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with("__"))
+                .collect();
             let mut mm = MacroModule {
                 macros,
-                submodules: raw_submodules,
+                submodules,
                 hidden_submodules: HashMap::new(),
             };
             if !self.module_stack.is_empty() {
@@ -2384,10 +2388,13 @@ fn decode_raw_tree(
                 )
             })?;
             let (node_span, caller, span_op) = match map.get("span") {
-                Some(Data::Integer(id)) if *id >= 0 && (*id as usize) < span_table.len() => {
-                    let entry = &span_table[*id as usize];
-                    (entry.span.clone(), true, entry.op)
-                }
+                Some(Data::Integer(id)) => usize::try_from(*id)
+                    .ok()
+                    .and_then(|idx| span_table.get(idx))
+                    .map_or_else(
+                        || (call_span.clone(), false, None),
+                        |entry| (entry.span.clone(), true, entry.op),
+                    ),
                 _ => (call_span.clone(), false, None),
             };
             let mut decoded = decode_raw_tree(
@@ -3243,9 +3250,6 @@ fn macro_tree_accepts_zero_args(mut tree: &TokenTree) -> bool {
 /// Returns `true` when `macro name = <rhs>` explicitly accepts zero arguments
 /// (`[] -> ...`, `[.._] -> ...`, `[..args] -> ...`, `[..] -> ...`, or `_ -> ...`).
 fn macro_rhs_accepts_zero_args(rhs: &[Spanned<TokenTree>]) -> bool {
-    if rhs.len() == 1 && matches!(rhs[0].item, TokenTree::Block(_) | TokenTree::Form(_)) {
-        return macro_tree_accepts_zero_args(&rhs[0].item);
-    }
     if rhs.len() < 2 || !matches!(&rhs[1].item, TokenTree::Op(op, _) if op == "->") {
         return false;
     }
@@ -5015,5 +5019,50 @@ d = synth-neg 4
                 bad_expr
             );
         }
+    }
+
+    #[test]
+    fn private_dunder_submodules_do_not_leak_from_open_units() {
+        let unit_src = r#"
+__internal = mod do
+    @pub { secret-mac }
+    macro secret-mac = [x] -> quote do ($x) + 1 end
+end
+
+visible = mod do
+    @pub { bump }
+    macro bump = [x] -> quote do ($x) + 2 end
+end
+
+__internal.secret-mac 41
+"#;
+        let (expanded_unit, exported) =
+            Expander::expand_with_env(read_src(unit_src), &MacroModule::default())
+                .expect("open unit with private __* submodule should expand");
+
+        assert_eq!(eval_expanded(expanded_unit), Data::Integer(42));
+        assert!(
+            !exported.submodules.contains_key("__internal"),
+            "private __internal submodule must not leak into MacroModule"
+        );
+        assert!(
+            exported.submodules.contains_key("visible"),
+            "public submodule must remain exported from open unit"
+        );
+        assert!(exported.submodules["visible"].macros.contains_key("bump"));
+
+        // Downstream consumer can invoke `visible.bump`, but not `__internal.secret-mac`.
+        let ok_user = "visible.bump 40\n";
+        let (expanded_ok, _) = Expander::expand_with_env(read_src(ok_user), &exported)
+            .expect("downstream call to exported submodule macro should expand");
+        assert_eq!(eval_expanded(expanded_ok), Data::Integer(42));
+
+        let leak_user = "__internal.secret-mac 1\n";
+        let (expanded_leak, _) = Expander::expand_with_env(read_src(leak_user), &exported)
+            .expect("unrecognized submodule macro stays unexpanded during Expander pass");
+        assert!(
+            compile_token_tree(expanded_leak).is_err(),
+            "private __internal submodule macro must not be callable downstream"
+        );
     }
 }
