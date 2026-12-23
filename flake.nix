@@ -55,7 +55,7 @@
             cargoBuildFlags = [ "-p" "kikkoscript-cli" ];
             # Run workspace tests in debug profile (enabling overflow/debug assertions
             # across consolidated integration binaries; `buildPhase` still builds the
-            # ThinLTO stripped release `kk` binary).
+            # `lto = "fat"` stripped release `kk` binary).
             checkType = "debug";
             cargoTestFlags = [ "--workspace" ];
 

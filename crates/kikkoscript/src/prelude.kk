@@ -430,9 +430,11 @@ is-empty = coll -> match coll do
     | _ -> false
 end
 
+;; TODO: Duplicated alias (`count` / `list-len`) subject to removal pending real-world testing.
 ;;; Returns the length of list `coll` in O(1) time.
 count = coll -> list-len coll
 
+;; TODO: Duplicated alias (`reverse` / `list-reverse`) subject to removal pending real-world testing.
 ;;; Reverses list `coll` in O(N) time.
 reverse = coll -> list-reverse coll
 
@@ -1066,6 +1068,7 @@ select-keys = keys coll -> reduce (
     end
 ) {} keys
 
+;; TODO: Duplicated alias (`dissoc` / `map-dissoc`) subject to removal pending real-world testing.
 ;;; Returns a new map with `key` removed (`cfg |> dissoc :debug`).
 dissoc = key coll -> map-dissoc key coll
 
@@ -1119,6 +1122,7 @@ update-in = path fallback transform coll -> do
     __map-assoc-in path (transform cur) coll
 end
 
+;; TODO: Duplicated alias (`set-inter` / `set-intersect`) subject to removal pending real-world testing.
 ;;; Returns the intersection of two persistent sets (`a |> set-inter b`).
 set-inter = left right -> set-intersect left right
 
@@ -1185,9 +1189,11 @@ str-byte-slice = start stop text -> do
     end
 end
 
+;; TODO: Duplicated alias (`str-at` / `str-grapheme-at`) subject to removal pending real-world testing.
 ;;; Returns the `idx`-th UAX #29 Extended Grapheme Cluster of `text` (`Option[String]`).
 str-at = str-grapheme-at
 
+;; TODO: Duplicated alias (`str-to-bytes` / `bytes-from-str`) subject to removal pending real-world testing.
 ;;; Zero-blowup UTF-8 byte-buffer view of `text` (`String -> Bytes`).
 str-to-bytes = bytes-from-str
 
@@ -1375,4 +1381,5 @@ end
 ;; Domain-specific effects and helpers live in lazy `std.*` modules:
 ;; `std.net`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`,
 ;; `std.grammar`, `std.map`, `std.pred`, `std.spec`, `std.fmt`, `std.stream`,
-;; `std.ord`, `std.json`, `std.concurrency`, `std.supervisor`, and `std.par`.
+;; `std.ord`, `std.ii`, `std.json`, `std.concurrency`, `std.supervisor`, and
+;; `std.par`.

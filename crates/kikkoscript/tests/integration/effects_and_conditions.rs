@@ -1094,7 +1094,7 @@ fn defer_cleanup_on_normal_return_errors_restarts_and_aborted_continuations() {
     //    + effectful `defer` emitting `Write` to the Rust Host.
     let mut out = Vec::new();
     let val: (i64, String, i64, String) = {
-        let mut host = Host::new().with_io(&mut out);
+        let mut host = Host::new().with_stdout(&mut out);
         let src = r#"
 effect Write
 
@@ -1182,7 +1182,7 @@ defer (Write "root-defer")
     // 2. Runtime error unwind still runs registered `defer` cleanups LIFO.
     let mut err_out = Vec::new();
     let err_res = {
-        let mut host = Host::new().with_io(&mut err_out);
+        let mut host = Host::new().with_stdout(&mut err_out);
         host.eval_str(
             r#"
 effect Write
@@ -1402,7 +1402,7 @@ end
 
     let mut out = Vec::new();
     let val = {
-        let mut host = Host::sandbox(500_000).with_io(&mut out);
+        let mut host = Host::sandbox(500_000).with_stdout(&mut out);
         host.eval_str(src)
             .expect("structured concurrency program must execute cleanly")
     };
@@ -1848,7 +1848,7 @@ res
     //    `defer` cleanups registered inside the suspended continuation segment.
     let mut log = Vec::new();
     let err = {
-        let mut io_host = Host::new().with_io(&mut log);
+        let mut io_host = Host::new().with_stdout(&mut log);
         io_host.eval_str(
             r#"
 effect Write
@@ -1939,7 +1939,7 @@ fn round_15_concurrency_race_suppression_root_self_cancel_and_two_slice_queues()
     //    poison the race result with a late condition.
     let mut race_log = Vec::new();
     let race_val = {
-        let mut host = Host::new().with_io(&mut race_log);
+        let mut host = Host::new().with_stdout(&mut race_log);
         host.eval_str(
             r#"
 effect Write
@@ -1966,7 +1966,7 @@ winner
     //    rather than `:std/scope-aborted`.
     let mut cancel_log = Vec::new();
     let cancel_outcome = {
-        let mut host = Host::new().with_io(&mut cancel_log);
+        let mut host = Host::new().with_stdout(&mut cancel_log);
         host.eval_str(
             r#"
 effect Write

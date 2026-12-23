@@ -337,7 +337,13 @@ impl Unifier {
             (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
 
             (Ty::Never, Ty::Never) => Ok(()),
-            (Ty::Singleton(s1), Ty::Singleton(s2)) if s1 == s2 => Ok(()),
+            (Ty::Singleton(s1), Ty::Singleton(s2)) => {
+                if self.singleton_eq_metered(&s1, &s2, span)? {
+                    Ok(())
+                } else {
+                    self.unify_mismatch_err(Ty::Singleton(s1), Ty::Singleton(s2), span)
+                }
+            }
             (Ty::Neg(a), Ty::Neg(b)) => self.unify(&a, &b, span),
             (Ty::Intersection(i1), Ty::Intersection(i2)) => {
                 self.unify_intersections(i1, i2, span)
@@ -518,9 +524,13 @@ impl Unifier {
 
     pub(super) fn is_bare_label_ctor(&self, row: &FieldRow) -> bool {
         let (fields, tail) = self.flatten_field_row(row);
-        tail.is_some()
-            && fields.len() == 1
-            && matches!(self.prune_ty(fields.values().next().unwrap()), Ty::Unit)
+        if tail.is_none() || fields.len() != 1 {
+            return false;
+        }
+        let Some(payload) = fields.values().next() else {
+            return false;
+        };
+        matches!(self.prune_ty_ref(payload), Ty::Unit)
     }
 
     /// Bridges a structural host `Ty::Variant` row (emitted by `#[derive(Inject)]`
@@ -1342,6 +1352,19 @@ impl Unifier {
             let mut pending_unifies: Vec<(Ty, Ty)> = Vec::new();
             let mut clamp_new_tys: Vec<Ty> = Vec::new();
 
+            const REC_LIMIT_MSG: &str =
+                "Type inference exceeded unification complexity limit (record constraint too large)";
+            let charge_ty_clones =
+                |ty: &Ty, count: usize, unify_steps: &mut usize| -> Result<(), Syntax> {
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    let rem = MAX_UNIFY_STEPS.saturating_sub(*unify_steps);
+                    let unit_cost = super::cost::ty_cost_capped(ty, rem.saturating_add(1));
+                    let total = unit_cost.saturating_mul(count);
+                    super::cost::charge_unify_steps(unify_steps, total, REC_LIMIT_MSG, span)
+                };
+
             let merge_rcs = |keep_rc: &mut RecordConstraint,
                              link_rc: RecordConstraint,
                              pending_unifies: &mut Vec<(Ty, Ty)>,
@@ -1353,12 +1376,15 @@ impl Unifier {
                 let mut inserted_for_hom: Vec<Ty> = Vec::new();
                 for (k, t2) in link_rc.fields {
                     if need_clamp_link {
+                        charge_ty_clones(&t2, 1, unify_steps)?;
                         clamp_new_tys.push(t2.clone());
                     }
                     if let Some(t1) = keep_rc.fields.get(&k) {
+                        charge_ty_clones(t1, 1, unify_steps)?;
                         pending_unifies.push((t1.clone(), t2));
                     } else {
                         if keep_had_hom {
+                            charge_ty_clones(&t2, 1, unify_steps)?;
                             inserted_for_hom.push(t2.clone());
                         }
                         keep_rc.fields.insert(k, t2);
@@ -1366,23 +1392,44 @@ impl Unifier {
                 }
                 if let Some(h2) = link_rc.homogeneous {
                     if need_clamp_link {
+                        charge_ty_clones(&h2, 1, unify_steps)?;
                         clamp_new_tys.push(h2.clone());
                     }
                     match &keep_rc.homogeneous {
                         Some(h1) => {
+                            charge_ty_clones(
+                                h1,
+                                1usize.saturating_add(inserted_for_hom.len()),
+                                unify_steps,
+                            )?;
                             pending_unifies.push((h1.clone(), h2));
                             for fty in inserted_for_hom {
                                 pending_unifies.push((fty, h1.clone()));
                             }
                         }
                         None => {
-                            *unify_steps = unify_steps.saturating_add(keep_rc.fields.len());
-                            if *unify_steps > MAX_UNIFY_STEPS {
-                                return Err(Syntax::error(
-                                    "Type inference exceeded unification complexity limit (record constraint too large)",
-                                    span,
-                                ));
+                            let fanout = keep_rc.fields.len();
+                            charge_ty_clones(&h2, fanout, unify_steps)?;
+                            let rem = MAX_UNIFY_STEPS.saturating_sub(*unify_steps);
+                            let cap = rem.saturating_add(1);
+                            let mut fields_cost = 0usize;
+                            for fty in keep_rc.fields.values() {
+                                fields_cost = fields_cost.saturating_add(
+                                    super::cost::ty_cost_capped(
+                                        fty,
+                                        cap.saturating_sub(fields_cost),
+                                    ),
+                                );
+                                if fields_cost >= cap {
+                                    break;
+                                }
                             }
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                fields_cost,
+                                REC_LIMIT_MSG,
+                                span,
+                            )?;
                             for fty in keep_rc.fields.values() {
                                 pending_unifies.push((fty.clone(), h2.clone()));
                             }
@@ -1390,6 +1437,7 @@ impl Unifier {
                         }
                     }
                 } else if let Some(ref h1) = keep_rc.homogeneous {
+                    charge_ty_clones(h1, inserted_for_hom.len(), unify_steps)?;
                     for fty in inserted_for_hom {
                         pending_unifies.push((fty, h1.clone()));
                     }
@@ -1422,9 +1470,13 @@ impl Unifier {
                         match (record.as_deref_mut(), link_record) {
                             (_, None) => Ok(()),
                             (None, Some(rc2)) => {
-                                if link_level_lowered {
-                                    clamp_new_tys.extend(rc2.fields.values().cloned());
+                                if link_level_lowered && !keep_level_lowered {
+                                    for fty in rc2.fields.values() {
+                                        charge_ty_clones(fty, 1, &mut self.limits.unify_steps)?;
+                                        clamp_new_tys.push(fty.clone());
+                                    }
                                     if let Some(ref h) = rc2.homogeneous {
+                                        charge_ty_clones(h, 1, &mut self.limits.unify_steps)?;
                                         clamp_new_tys.push(h.clone());
                                     }
                                 }
@@ -1460,9 +1512,13 @@ impl Unifier {
                     (None, None) => None,
                     (Some(rc), None) => Some(rc),
                     (None, Some(rc2)) => {
-                        if link_level_lowered {
-                            clamp_new_tys.extend(rc2.fields.values().cloned());
+                        if link_level_lowered && !keep_level_lowered {
+                            for fty in rc2.fields.values() {
+                                charge_ty_clones(fty, 1, &mut self.limits.unify_steps)?;
+                                clamp_new_tys.push(fty.clone());
+                            }
                             if let Some(ref h) = rc2.homogeneous {
+                                charge_ty_clones(h, 1, &mut self.limits.unify_steps)?;
                                 clamp_new_tys.push(h.clone());
                             }
                         }
@@ -1703,23 +1759,186 @@ impl Unifier {
         depth: usize,
         span: &Span,
     ) -> Result<(), Syntax> {
+        let mut visited: HashMap<TyVarId, usize> = HashMap::new();
+        self.enforce_deep_merge_closed_inner(ty, depth, &mut visited, span)
+    }
+
+    fn enforce_deep_merge_closed_inner(
+        &mut self,
+        ty: &Ty,
+        depth: usize,
+        visited: &mut HashMap<TyVarId, usize>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while checking `deep-merge` closure";
         if depth > 32 {
             return Err(Syntax::error(
                 "Nested map type depth in `deep-merge` exceeded static depth limit (32)",
                 span,
             ));
         }
-        let resolved = self.resolve_ty(ty);
-        match resolved {
-            Ty::Map(_, v) => self.enforce_deep_merge_closed(&v, depth + 1, span),
-            Ty::Var(id) => {
-                if let TyVarState::Unbound {
-                    level,
-                    kind,
-                    record,
-                } = self.arena.ty_vars[id.0].clone()
-                {
-                    let joined = kind.try_join(VarKind::DeepMergeClosed).unwrap_or(kind);
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, 1, LIMIT_MSG, span)?;
+        if let Some(root_id) = self.follow_ty_var_link_chain(ty) {
+            if visited
+                .get(&root_id)
+                .is_some_and(|&prev_depth| prev_depth <= depth)
+            {
+                return Ok(());
+            }
+            visited.insert(root_id, depth);
+        }
+
+        enum Step {
+            MapVal(Ty),
+            Var(TyVarId),
+            Union(Vec<Ty>),
+            Intersection(Vec<Ty>),
+            Opaque,
+            Ok,
+        }
+
+        let step = match ty {
+            Ty::Map(_, _)
+            | Ty::Union(_)
+            | Ty::Intersection(_)
+            | Ty::Neg(_)
+            | Ty::Skolem(_, _) => None,
+            Ty::Var(_) => {
+                let pruned = self.prune_ty_ref(ty);
+                match pruned {
+                    Ty::Map(_, v) => {
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let cost = super::cost::ty_cost_capped(v, rem.saturating_add(1));
+                        let v_owned = if cost > rem { None } else { Some((**v).clone()) };
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            cost,
+                            LIMIT_MSG,
+                            span,
+                        )?;
+                        Some(Step::MapVal(v_owned.unwrap_or(Ty::Unit)))
+                    }
+                    Ty::Var(id) => Some(Step::Var(*id)),
+                    Ty::Union(ms) | Ty::Intersection(ms) => {
+                        let is_union = matches!(pruned, Ty::Union(_));
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let cost = super::cost::ty_cost_capped(pruned, rem.saturating_add(1));
+                        let owned = if cost > rem { None } else { Some(ms.clone()) };
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            cost,
+                            LIMIT_MSG,
+                            span,
+                        )?;
+                        let ms_owned = owned.unwrap_or_default();
+                        Some(if is_union {
+                            Step::Union(ms_owned)
+                        } else {
+                            Step::Intersection(ms_owned)
+                        })
+                    }
+                    Ty::Neg(_) | Ty::Skolem(_, _) => Some(Step::Opaque),
+                    _ => Some(Step::Ok),
+                }
+            }
+            _ => Some(Step::Ok),
+        };
+
+        let check_union_members =
+            |u: &mut Self, members: &[Ty], visited: &mut HashMap<TyVarId, usize>| -> Result<(), Syntax> {
+                let mut map_count = 0usize;
+                for m in members {
+                    super::cost::charge_unify_steps(&mut u.limits.unify_steps, 1, LIMIT_MSG, span)?;
+                    match u.prune_ty_ref(m) {
+                        Ty::Map(_, _) => {
+                            map_count += 1;
+                            if map_count > 1 {
+                                if u.limits.silent_mismatch_depth > 0 {
+                                    return Err(Syntax::error("Type mismatch", span));
+                                }
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Type `{}` is not closed under polymorphic `deep-merge` (union contains multiple distinct `Map` types); unify into a single `Map` value type or call `deep-merge` directly on both maps",
+                                        u.resolve_ty(ty)
+                                    ),
+                                    span,
+                                ));
+                            }
+                            u.enforce_deep_merge_closed_inner(m, depth + 1, visited, span)?;
+                        }
+                        Ty::Var(_) | Ty::Skolem(_, _) | Ty::Neg(_) => {
+                            if u.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
+                                    u.resolve_ty(ty)
+                                ),
+                                span,
+                            ));
+                        }
+                        _ => {
+                            let (has_map, has_var) =
+                                u.ty_contains_map_or_var_metered(m, depth + 1, span)?;
+                            if has_map || has_var {
+                                map_count += 1;
+                                if map_count > 1 {
+                                    if u.limits.silent_mismatch_depth > 0 {
+                                        return Err(Syntax::error("Type mismatch", span));
+                                    }
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Type `{}` is not closed under polymorphic `deep-merge`",
+                                            u.resolve_ty(ty)
+                                        ),
+                                        span,
+                                    ));
+                                }
+                                u.enforce_deep_merge_closed_inner(m, depth + 1, visited, span)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+        match step {
+            Some(Step::MapVal(v)) => {
+                self.enforce_deep_merge_closed_inner(&v, depth + 1, visited, span)
+            }
+            Some(Step::Var(id)) => {
+                let update_info = match self.arena.ty_vars.get(id.0) {
+                    Some(TyVarState::Unbound {
+                        level,
+                        kind,
+                        record,
+                    }) => {
+                        let joined = kind.try_join(VarKind::DeepMergeClosed).unwrap_or(*kind);
+                        if joined == *kind {
+                            None
+                        } else {
+                            Some((*level, joined, record.is_some()))
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((level, joined, has_rec)) = update_info {
+                    if has_rec {
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let cost = self.ty_dag_cost_capped(&Ty::Var(id), rem.saturating_add(1));
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            cost,
+                            LIMIT_MSG,
+                            span,
+                        )?;
+                    }
+                    let record = match &self.arena.ty_vars[id.0] {
+                        TyVarState::Unbound { record, .. } => record.clone(),
+                        TyVarState::Link(_) => None,
+                    };
                     self.set_ty_var_checked(
                         id,
                         TyVarState::Unbound {
@@ -1732,69 +1951,14 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::Union(members) => {
-                let mut map_count = 0usize;
+            Some(Step::Union(members)) => check_union_members(self, &members, visited),
+            Some(Step::Intersection(members)) => {
                 for m in &members {
-                    let rm = self.resolve_ty(m);
-                    match rm {
-                        Ty::Map(_, _) => {
-                            map_count += 1;
-                            if map_count > 1 {
-                                if self.limits.silent_mismatch_depth > 0 {
-                                    return Err(Syntax::error("Type mismatch", span));
-                                }
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Type `{}` is not closed under polymorphic `deep-merge` (union contains multiple distinct `Map` types); unify into a single `Map` value type or call `deep-merge` directly on both maps",
-                                        self.resolve_ty(ty)
-                                    ),
-                                    span,
-                                ));
-                            }
-                            self.enforce_deep_merge_closed(&rm, depth + 1, span)?;
-                        }
-                        Ty::Var(_) | Ty::Skolem(_, _) | Ty::Neg(_) => {
-                            if self.limits.silent_mismatch_depth > 0 {
-                                return Err(Syntax::error("Type mismatch", span));
-                            }
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
-                                    self.resolve_ty(ty)
-                                ),
-                                span,
-                            ));
-                        }
-                        _ => {
-                            let (has_map, has_var) = self.ty_contains_map_or_var(&rm, depth + 1);
-                            if has_map || has_var {
-                                map_count += 1;
-                                if map_count > 1 {
-                                    if self.limits.silent_mismatch_depth > 0 {
-                                        return Err(Syntax::error("Type mismatch", span));
-                                    }
-                                    return Err(Syntax::error(
-                                        &format!(
-                                            "Type `{}` is not closed under polymorphic `deep-merge`",
-                                            self.resolve_ty(ty)
-                                        ),
-                                        span,
-                                    ));
-                                }
-                                self.enforce_deep_merge_closed(&rm, depth + 1, span)?;
-                            }
-                        }
-                    }
+                    self.enforce_deep_merge_closed_inner(m, depth + 1, visited, span)?;
                 }
                 Ok(())
             }
-            Ty::Intersection(members) => {
-                for m in &members {
-                    self.enforce_deep_merge_closed(m, depth + 1, span)?;
-                }
-                Ok(())
-            }
-            Ty::Neg(_) | Ty::Skolem(_, _) => {
+            Some(Step::Opaque) => {
                 if self.limits.silent_mismatch_depth > 0 {
                     return Err(Syntax::error("Type mismatch", span));
                 }
@@ -1806,7 +1970,32 @@ impl Unifier {
                     span,
                 ))
             }
-            _ => Ok(()),
+            Some(Step::Ok) => Ok(()),
+            None => match ty {
+                Ty::Map(_, v) => {
+                    self.enforce_deep_merge_closed_inner(v, depth + 1, visited, span)
+                }
+                Ty::Union(members) => check_union_members(self, members, visited),
+                Ty::Intersection(members) => {
+                    for m in members {
+                        self.enforce_deep_merge_closed_inner(m, depth + 1, visited, span)?;
+                    }
+                    Ok(())
+                }
+                Ty::Neg(_) | Ty::Skolem(_, _) => {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
+                    Err(Syntax::error(
+                        &format!(
+                            "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
+                            self.resolve_ty(ty)
+                        ),
+                        span,
+                    ))
+                }
+                _ => Ok(()),
+            },
         }
     }
 
@@ -2993,5 +3182,144 @@ mod r22_r23_effect_tag_metering_tests {
             hit_limit,
             "repeated add_effect_tag calls with long/subsumed tags must trip MAX_UNIFY_STEPS"
         );
+    }
+
+    #[test]
+    fn w12a_bind_ty_var_merge_rcs_precharges_homogeneous_fanout_clones() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = crate::compiler::hoist::HoistMeta::default();
+
+        // Build a large homogeneous element type (~80 nodes).
+        let inner = Ty::Tuple(vec![Ty::Int; 16]);
+        let big_elem = Ty::Tuple(vec![inner.clone(), inner.clone(), inner.clone(), inner]);
+
+        let make_rc_var = |u: &mut Unifier, prefix: &str, hom: Ty| -> Ty {
+            let mut fields = BTreeMap::new();
+            for i in 0..8usize {
+                fields.insert(format!("{}{}", prefix, i), hom.clone());
+            }
+            let rc = RecordConstraint {
+                fields,
+                homogeneous: Some(hom),
+            };
+            let var = u.fresh_ty_var(VarKind::Any);
+            if let Ty::Var(id) = var {
+                if let Some(TyVarState::Unbound { record, .. }) = u.arena.ty_vars.get_mut(id.0) {
+                    *record = Some(Box::new(rc));
+                }
+            }
+            var
+        };
+
+        // 1. Merging two RecordConstraints with homogeneous fan-out meters clones.
+        let mut u = Unifier::new(&meta);
+        let v1 = make_rc_var(&mut u, "a", big_elem.clone());
+        let v2 = make_rc_var(&mut u, "b", big_elem.clone());
+        let before = u.limits.unify_steps;
+        u.unify(&v1, &v2, &span)
+            .expect("merging homogeneous RecordConstraints within budget must succeed");
+        let delta = u.limits.unify_steps - before;
+        assert!(
+            delta >= 800,
+            "bind_ty_var merge_rcs must charge homogeneous fan-out clone cost, got {}",
+            delta
+        );
+
+        // 2. Near MAX_UNIFY_STEPS, merge_rcs fails closed before cloning/pushing.
+        let mut u_near = Unifier::new(&meta);
+        let n1 = make_rc_var(&mut u_near, "a", big_elem.clone());
+        let n2 = make_rc_var(&mut u_near, "b", big_elem);
+        u_near.limits.unify_steps = MAX_UNIFY_STEPS - 25;
+        let err = u_near
+            .unify(&n1, &n2, &span)
+            .expect_err("merge_rcs homogeneous fan-out near MAX_UNIFY_STEPS must fail closed");
+        assert!(err.reason().contains("complexity limit"));
+    }
+
+    #[test]
+    fn w12a_enforce_deep_merge_closed_meters_dag_and_fails_closed() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = crate::compiler::hoist::HoistMeta::default();
+
+        // 1. Unbound `VarKind::Any` transitions to `VarKind::DeepMergeClosed` and is idempotent.
+        let mut u = Unifier::new(&meta);
+        let v = u.fresh_ty_var(VarKind::Any);
+        u.enforce_deep_merge_closed(&v, 0, &span)
+            .expect("marking Any var as DeepMergeClosed must succeed");
+        let Ty::Var(vid) = v else { unreachable!() };
+        assert!(matches!(
+            u.arena.ty_vars.get(vid.0),
+            Some(TyVarState::Unbound {
+                kind: VarKind::DeepMergeClosed,
+                ..
+            })
+        ));
+        u.enforce_deep_merge_closed(&v, 0, &span)
+            .expect("re-checking DeepMergeClosed var must succeed");
+
+        // 2. Shared boxed DAG map/union meters cleanly and fails closed near MAX_UNIFY_STEPS.
+        let mut cur = Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Int));
+        for _ in 0..8 {
+            cur = u.box_mono_ty(Ty::Union(vec![
+                Ty::Map(Box::new(Ty::Keyword), Box::new(cur.clone())),
+                Ty::Int,
+            ]));
+        }
+        let before = u.limits.unify_steps;
+        u.enforce_deep_merge_closed(&cur, 0, &span)
+            .expect("enforce_deep_merge_closed on shared DAG must succeed within budget");
+        assert!(
+            u.limits.unify_steps > before,
+            "enforce_deep_merge_closed must charge unify_steps"
+        );
+
+        u.limits.unify_steps = MAX_UNIFY_STEPS - 2;
+        let err = u
+            .enforce_deep_merge_closed(&cur, 0, &span)
+            .expect_err("enforce_deep_merge_closed near MAX_UNIFY_STEPS must fail closed");
+        assert!(err.reason().contains("complexity limit"));
+    }
+
+    #[test]
+    fn w12a_is_bare_label_ctor_never_panics_on_edge_rows() {
+        let meta = crate::compiler::hoist::HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Open single-Unit row -> true (bare label constructor form).
+        let mut open_unit = BTreeMap::new();
+        open_unit.insert("None".to_string(), Ty::Unit);
+        let rv_open = u.fresh_field_row_var();
+        let row_open_unit = FieldRow::from_fields(open_unit, Some(rv_open));
+        assert!(u.is_bare_label_ctor(&row_open_unit));
+
+        // Open single non-Unit field -> false.
+        let mut single_int = BTreeMap::new();
+        single_int.insert("Some".to_string(), Ty::Int);
+        let rv_int = u.fresh_field_row_var();
+        let row_int = FieldRow::from_fields(single_int, Some(rv_int));
+        assert!(!u.is_bare_label_ctor(&row_int));
+
+        // Closed single-Unit row -> false (missing open row tail).
+        let mut closed_unit = BTreeMap::new();
+        closed_unit.insert("None".to_string(), Ty::Unit);
+        let row_closed_unit = FieldRow::from_fields(closed_unit, None);
+        assert!(!u.is_bare_label_ctor(&row_closed_unit));
+
+        // Empty closed row -> false (no unwrap panic).
+        assert!(!u.is_bare_label_ctor(&FieldRow::Empty));
+
+        // Empty open row -> false (no unwrap panic).
+        let rv = u.fresh_field_row_var();
+        assert!(!u.is_bare_label_ctor(&FieldRow::Var(rv)));
+
+        // Multi-field open row -> false.
+        let mut multi = BTreeMap::new();
+        multi.insert("A".to_string(), Ty::Unit);
+        multi.insert("B".to_string(), Ty::Unit);
+        let rv_multi = u.fresh_field_row_var();
+        let row_multi = FieldRow::from_fields(multi, Some(rv_multi));
+        assert!(!u.is_bare_label_ctor(&row_multi));
     }
 }

@@ -365,7 +365,7 @@ fn wave1_prelude_to_string_interpolation_std_io_std_fmt_and_inspect() {
     let mut err_out = Vec::new();
     let val = {
         let mut host = Host::sandbox(1_000_000)
-            .with_io(&mut io_out)
+            .with_stdout(&mut io_out)
             .with_stderr(&mut err_out);
         host.eval_str(
             r#"
@@ -778,7 +778,7 @@ fn wave1_adversarial_audit_regressions() {
         let res = {
             let mut host = Host::sandbox(500_000)
                 .with_typecheck(false)
-                .with_io(&mut out);
+                .with_stdout(&mut out);
             host.eval_str("use std.io.{ println as say }\nsay 42")
                 .expect("aliased std.io.println must elaborate even with typecheck(false)")
         };

@@ -266,7 +266,7 @@ end)
     let mut stderr_buf = Vec::new();
     let mut stdin_cur = Cursor::new(b"first-line\r\nsecond-line\nrest-bytes".to_vec());
     let (line1, rest, ttys): (Option<String>, String, (bool, bool, bool)) = Host::sandbox(500_000)
-        .with_io(&mut stdout_buf)
+        .with_stdout(&mut stdout_buf)
         .with_stderr(&mut stderr_buf)
         .with_stdin(&mut stdin_cur)
         .with_is_tty(false, true, false)
@@ -301,7 +301,7 @@ flush ()
     //    returns `HostError::Exit(code)` (normalizing negative/out-of-range codes to 1).
     let mut exit_out = Vec::new();
     let exit_err = Host::sandbox(500_000)
-        .with_io(&mut exit_out)
+        .with_stdout(&mut exit_out)
         .with_exit()
         .eval_str(
             r#"

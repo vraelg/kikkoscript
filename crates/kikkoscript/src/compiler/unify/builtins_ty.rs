@@ -52,10 +52,12 @@ impl Unifier {
                 curried_fn(self, vec![k, map_ty], opt, None)
             }
             Builtin::MapGetIn => {
+                // Sound 1-level HM fallback scheme (`List[k] -> Map[k, v] -> Option[v]`)
+                // for built-in stdlib definitions; user-code call sites use static
+                // literal-path peeling in `try_infer_std_map_path_call`.
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);
-                let r = self.fresh_ty_var(VarKind::Any);
-                let opt = self.option_ty(r);
+                let opt = self.option_ty(v.clone());
                 let path_ty = Ty::List(Box::new(k.clone()));
                 let map_ty = Ty::Map(Box::new(k), Box::new(v));
                 curried_fn(self, vec![path_ty, map_ty], opt, None)
@@ -67,14 +69,14 @@ impl Unifier {
                 curried_fn(self, vec![k, v, map_ty.clone()], map_ty, None)
             }
             Builtin::MapAssocIn => {
+                // Sound 1-level HM fallback scheme (`List[k] -> v -> Map[k, v] -> Map[k, v]`)
+                // for built-in stdlib definitions; user-code call sites use static
+                // literal-path widening in `try_infer_std_map_path_call`.
                 let k = self.fresh_ty_var(VarKind::Any);
-                let v_in = self.fresh_ty_var(VarKind::Any);
-                let v_val = self.fresh_ty_var(VarKind::Any);
-                let v_out = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
                 let path_ty = Ty::List(Box::new(k.clone()));
-                let in_map = Ty::Map(Box::new(k.clone()), Box::new(v_in));
-                let out_map = Ty::Map(Box::new(k), Box::new(v_out));
-                curried_fn(self, vec![path_ty, v_val, in_map], out_map, None)
+                let map_ty = Ty::Map(Box::new(k), Box::new(v.clone()));
+                curried_fn(self, vec![path_ty, v, map_ty.clone()], map_ty, None)
             }
             Builtin::MapDissoc => {
                 let k = self.fresh_ty_var(VarKind::Any);

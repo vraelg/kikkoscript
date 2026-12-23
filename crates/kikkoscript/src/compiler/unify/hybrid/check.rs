@@ -236,7 +236,7 @@ impl Unifier {
                     &fun.item,
                     SST::Base(Base::Call(inner, _))
                         if matches!(&inner.item, SST::Base(Base::Builtin(Builtin::RecordMerge)))
-                ) =>
+                ) && !self.is_std_map_path_call_spine(fun) =>
             {
                 self.check_expr_call_spine(fun, arg, &exp, eff, &expr.span)
             }
@@ -1570,11 +1570,44 @@ impl Unifier {
         expr: &Spanned<SST>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit during expression refinement";
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1,
+            LIMIT_MSG,
+            &expr.span,
+        )?;
+        if self.limits.infer_depth >= crate::compiler::unify::MAX_INFER_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum expression nesting depth",
+                &expr.span,
+            ));
+        }
+        self.limits.infer_depth += 1;
+        let res = self.refine_expr_ty_shallow_inner(expr, eff);
+        self.limits.infer_depth -= 1;
+        res
+    }
+
+    fn refine_expr_ty_shallow_inner(
+        &mut self,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit during expression refinement";
         match &expr.item {
             SST::Base(Base::Lit(Lit::Boolean(b))) => Ok(Ty::singleton_bool(*b)),
             SST::Base(Base::Lit(Lit::Integer(n))) => Ok(Ty::singleton_int(*n)),
-            SST::Base(Base::Lit(Lit::String(s))) => Ok(Ty::singleton_str(s.as_str())),
-            SST::Base(Base::Lit(Lit::Keyword(k))) => Ok(Ty::singleton_keyword(k.as_str())),
+            SST::Base(Base::Lit(Lit::String(s))) => {
+                self.charge_ty_str_unify_steps(s.as_str(), &expr.span)?;
+                Ok(Ty::singleton_str(s.as_str()))
+            }
+            SST::Base(Base::Lit(Lit::Keyword(k))) => {
+                self.charge_ty_str_unify_steps(k.as_str(), &expr.span)?;
+                Ok(Ty::singleton_keyword(k.as_str()))
+            }
             SST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => {
                 if let SST::Base(Base::Lit(Lit::Integer(n))) = &inner.item {
                     if let Some(neg) = n.checked_neg() {
@@ -1595,17 +1628,25 @@ impl Unifier {
             SST::Base(Base::BinOp(op @ (BinOp::Equal | BinOp::NotEqual), left, right)) => {
                 let lt = self.refine_expr_ty_shallow(left, eff)?;
                 let rt = self.refine_expr_ty_shallow(right, eff)?;
-                let w_lt = self.widen_singleton_or_refinement(&lt);
-                let w_rt = self.widen_singleton_or_refinement(&rt);
+                let w_lt = self.widen_singleton_or_refinement_metered(&lt, &expr.span)?;
+                let w_rt = self.widen_singleton_or_refinement_metered(&rt, &expr.span)?;
                 self.unify(&w_lt, &w_rt, &expr.span)?;
-                let r_lt = self.resolve_ty(&lt);
-                let r_rt = self.resolve_ty(&rt);
+                let r_lt = self.resolve_ty_metered_subtype(&lt, &expr.span)?;
+                let r_rt = self.resolve_ty_metered_subtype(&rt, &expr.span)?;
                 let is_eq = matches!(op, BinOp::Equal);
                 if let (Ty::Singleton(s1), Ty::Singleton(s2)) = (&r_lt, &r_rt) {
-                    let holds = if is_eq { s1 == s2 } else { s1 != s2 };
+                    let eq = self.singleton_eq_metered(s1, s2, &expr.span)?;
+                    let holds = if is_eq { eq } else { !eq };
                     return Ok(Ty::singleton_bool(holds));
                 }
-                if !self.types_may_overlap(&r_lt, &r_rt) {
+                let (may_overlap, ticks) = self.types_may_overlap_metered(&r_lt, &r_rt);
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    1usize.saturating_add(ticks),
+                    LIMIT_MSG,
+                    &expr.span,
+                )?;
+                if !may_overlap {
                     return Ok(Ty::singleton_bool(!is_eq));
                 }
                 Ok(Ty::Bool)
@@ -1614,14 +1655,20 @@ impl Unifier {
                 if matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.scopes.prelude_not_sym == Some(*s)) =>
             {
                 let arg_ty = self.refine_expr_ty_shallow(arg, eff)?;
-                let w_arg = self.widen_singleton_or_refinement(&arg_ty);
+                let w_arg = self.widen_singleton_or_refinement_metered(&arg_ty, &arg.span)?;
                 self.unify(&w_arg, &Ty::Bool, &arg.span)?;
-                if let Ty::Singleton(SingletonTy::Bool(b)) = self.resolve_ty(&arg_ty) {
-                    return Ok(Ty::singleton_bool(!b));
+                if let Ty::Singleton(SingletonTy::Bool(b)) = self.prune_ty_ref(&arg_ty) {
+                    return Ok(Ty::singleton_bool(!*b));
                 }
                 Ok(Ty::Bool)
             }
             SST::Base(Base::Tuple(elems)) => {
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    elems.len(),
+                    LIMIT_MSG,
+                    &expr.span,
+                )?;
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
                     out.push(self.refine_expr_ty_shallow(e, eff)?);
@@ -1644,19 +1691,119 @@ impl Unifier {
         call_span: &Span,
         arg_span: &Span,
     ) -> Result<Ty, Syntax> {
-        let resolved_arg = self.resolve_ty(arg_ty);
-        let mut arm_specs: Vec<(Ty, Ty, EffectRow)> = Vec::with_capacity(arms.len());
-        for arm in arms {
-            if let Ty::Function { arg, ret, effect } = self.prune_ty(arm) {
-                arm_specs.push((*arg, *ret, effect));
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while applying intersection function";
+        #[inline]
+        fn is_o1_subtype_disjoint(sub: &Ty, sup: &Ty) -> bool {
+            let is_scalar = |t: &Ty| {
+                matches!(
+                    t,
+                    Ty::Unit
+                        | Ty::Int
+                        | Ty::Float
+                        | Ty::Rat
+                        | Ty::Bool
+                        | Ty::String
+                        | Ty::Keyword
+                        | Ty::Bytes
+                        | Ty::FloatArray
+                        | Ty::Regex
+                        | Ty::Singleton(_)
+                )
+            };
+            let is_compound = |t: &Ty| {
+                matches!(
+                    t,
+                    Ty::Tuple(_)
+                        | Ty::List(_)
+                        | Ty::Set(_)
+                        | Ty::Map(_, _)
+                        | Ty::Record(_)
+                        | Ty::Variant(_)
+                        | Ty::Function { .. }
+                )
+            };
+            if (is_scalar(sub) && is_compound(sup)) || (is_compound(sub) && is_scalar(sup)) {
+                return true;
             }
+            matches!((sub, sup), (Ty::Tuple(ls), Ty::Tuple(rs)) if ls.len() != rs.len())
         }
-        if arm_specs.is_empty() {
+
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1usize.saturating_add(arms.len()),
+            LIMIT_MSG,
+            call_span,
+        )?;
+        let fn_indices: Vec<usize> = arms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arm)| {
+                matches!(self.prune_ty_ref(arm), Ty::Function { .. }).then_some(i)
+            })
+            .collect();
+        if fn_indices.is_empty() {
             return Err(Syntax::error(
                 "Intersection type contains no callable function arms",
                 call_span,
             ));
         }
+        let resolved_arg = self.resolve_ty_metered_subtype(arg_ty, arg_span)?;
+
+        // Resolve one arm's parameter type on demand, avoiding upfront cloning
+        // of every arm's parameter and return types.
+        let resolve_arm_arg = |u: &mut Self, arm: &Ty| -> Result<Ty, Syntax> {
+            if let Ty::Function { arg, .. } = arm {
+                return u.resolve_ty_metered_subtype(arg, arg_span);
+            }
+            let cost = {
+                let Ty::Function { arg, .. } = u.prune_ty_ref(arm) else {
+                    unreachable!();
+                };
+                let rem = MAX_UNIFY_STEPS.saturating_sub(u.limits.unify_steps);
+                crate::compiler::unify::cost::ty_cost_capped(arg, rem.saturating_add(1))
+            };
+            crate::compiler::unify::cost::charge_unify_steps(
+                &mut u.limits.unify_steps,
+                cost,
+                LIMIT_MSG,
+                arg_span,
+            )?;
+            let arg_cloned = match u.prune_ty_ref(arm) {
+                Ty::Function { arg, .. } => arg.as_ref().clone(),
+                _ => unreachable!(),
+            };
+            u.resolve_ty_metered_subtype(&arg_cloned, arg_span)
+        };
+        let resolve_arm_ret = |u: &mut Self, arm: &Ty| -> Result<Ty, Syntax> {
+            if let Ty::Function { ret, .. } = arm {
+                return u.resolve_ty_metered_subtype(ret, call_span);
+            }
+            let cost = {
+                let Ty::Function { ret, .. } = u.prune_ty_ref(arm) else {
+                    unreachable!();
+                };
+                let rem = MAX_UNIFY_STEPS.saturating_sub(u.limits.unify_steps);
+                crate::compiler::unify::cost::ty_cost_capped(ret, rem.saturating_add(1))
+            };
+            crate::compiler::unify::cost::charge_unify_steps(
+                &mut u.limits.unify_steps,
+                cost,
+                LIMIT_MSG,
+                call_span,
+            )?;
+            let ret_cloned = match u.prune_ty_ref(arm) {
+                Ty::Function { ret, .. } => ret.as_ref().clone(),
+                _ => unreachable!(),
+            };
+            u.resolve_ty_metered_subtype(&ret_cloned, call_span)
+        };
+        let clone_arm_eff = |u: &Self, arm: &Ty| -> EffectRow {
+            let Ty::Function { effect, .. } = u.prune_ty_ref(arm) else {
+                unreachable!();
+            };
+            effect.clone()
+        };
 
         // Case 1: One or more arms contain `arg_ty` outright (`arg_ty <: arm_arg`).
         // Skip Case 1 when `arg_ty` is an unconstrained type variable so multi-arm
@@ -1664,26 +1811,70 @@ impl Unifier {
         if !matches!(resolved_arg, Ty::Var(_)) {
             let case1_mark = self.begin_trail();
             let mut containing_indices: Vec<usize> = Vec::new();
-            for (idx, (a_arg, _, _)) in arm_specs.iter().enumerate() {
-                let a_arg_res = self.resolve_ty(a_arg);
-                let fast_contained = !self.ty_contains_named_or_var(&resolved_arg)
+            for &idx in &fn_indices {
+                let head_disjoint = {
+                    let Ty::Function { arg: a_arg, .. } = self.prune_ty_ref(&arms[idx]) else {
+                        unreachable!();
+                    };
+                    is_o1_subtype_disjoint(&resolved_arg, self.prune_ty_ref(a_arg))
+                };
+                if head_disjoint {
+                    continue;
+                }
+                let a_arg_res = match resolve_arm_arg(self, &arms[idx]) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.rollback_trail(case1_mark);
+                        return Err(err);
+                    }
+                };
+                let can_fast_sub = !self.ty_contains_named_or_var(&resolved_arg)
                     && !self.ty_contains_named_or_var(&a_arg_res)
                     && !super::subtype::ty_contains_neg(&a_arg_res)
-                    && !super::subtype::ty_contains_intersection(&resolved_arg)
-                    && matches!(Ty::subtract(&resolved_arg, &a_arg_res), Ty::Never);
+                    && !super::subtype::ty_contains_intersection(&resolved_arg);
+                let fast_contained = if can_fast_sub {
+                    let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let cap = rem.saturating_add(1);
+                    let arg_cost = crate::compiler::unify::cost::ty_cost_capped(&resolved_arg, cap);
+                    let arm_arg_cost = crate::compiler::unify::cost::ty_cost_capped(
+                        &a_arg_res,
+                        cap.saturating_sub(arg_cost),
+                    );
+                    if let Err(err) = crate::compiler::unify::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        arg_cost.saturating_add(arm_arg_cost),
+                        LIMIT_MSG,
+                        arg_span,
+                    ) {
+                        self.rollback_trail(case1_mark);
+                        return Err(err);
+                    }
+                    matches!(Ty::subtract(&resolved_arg, &a_arg_res), Ty::Never)
+                } else {
+                    false
+                };
                 if fast_contained {
                     containing_indices.push(idx);
                 } else {
                     let arm_mark = self.begin_trail();
-                    if self.check_subtype(&resolved_arg, &a_arg_res, arg_span).is_ok()
-                        && self.drain_active_tuple_indices(arg_span).is_ok()
-                    {
-                        // Commit winning arm unification bindings (e.g. `?a := Int`
-                        // when matching `Option Int` against `Option ?a -> ?a`).
-                        self.commit_trail(arm_mark);
-                        containing_indices.push(idx);
-                    } else {
-                        self.rollback_trail(arm_mark);
+                    let sub_res = self.with_silent_mismatch(|u| {
+                        u.check_subtype(&resolved_arg, &a_arg_res, arg_span)
+                            .and_then(|()| u.drain_active_tuple_indices(arg_span))
+                    });
+                    match sub_res {
+                        Ok(()) => {
+                            // Commit winning arm unification bindings (e.g. `?a := Int`
+                            // when matching `Option Int` against `Option ?a -> ?a`).
+                            self.commit_trail(arm_mark);
+                            containing_indices.push(idx);
+                        }
+                        Err(err) => {
+                            self.rollback_trail(arm_mark);
+                            if err.reason().contains("exceeded") {
+                                self.rollback_trail(case1_mark);
+                                return Err(err);
+                            }
+                        }
                     }
                 }
             }
@@ -1694,9 +1885,9 @@ impl Unifier {
                 let mut eff_ok = false;
                 let mut first_eff_err: Option<Syntax> = None;
                 for &idx in &containing_indices {
-                    let eff = &arm_specs[idx].2;
+                    let eff = clone_arm_eff(self, &arms[idx]);
                     let mark = self.begin_trail();
-                    match self.check_effect_subtype(eff, call_eff, call_span) {
+                    match self.check_effect_subtype(&eff, call_eff, call_span) {
                         Ok(()) => {
                             self.commit_trail(mark);
                             eff_ok = true;
@@ -1704,6 +1895,10 @@ impl Unifier {
                         }
                         Err(err) => {
                             self.rollback_trail(mark);
+                            if err.reason().contains("exceeded") {
+                                self.rollback_trail(case1_mark);
+                                return Err(err);
+                            }
                             if first_eff_err.is_none() {
                                 first_eff_err = Some(err);
                             }
@@ -1717,10 +1912,10 @@ impl Unifier {
                     }
                 }
                 self.commit_trail(case1_mark);
-                let containing_rets: Vec<Ty> = containing_indices
-                    .iter()
-                    .map(|&idx| self.resolve_ty(&arm_specs[idx].1))
-                    .collect();
+                let mut containing_rets = Vec::with_capacity(containing_indices.len());
+                for &idx in &containing_indices {
+                    containing_rets.push(resolve_arm_ret(self, &arms[idx])?);
+                }
                 return Ok(Ty::intersection(containing_rets));
             }
             self.rollback_trail(case1_mark);
@@ -1730,12 +1925,24 @@ impl Unifier {
         // `"a"` and `String & not "a"`, or `Option Int | Result Int String`
         // across polymorphic `Option ?a` and `Result ?a ?e`). Verify full domain
         // coverage first and preserve polymorphic domain bindings on success.
-        let total_domain = Ty::union(
-            arm_specs
-                .iter()
-                .map(|(a, _, _)| self.resolve_ty(a))
-                .collect(),
+        let mut resolved_arm_args = Vec::with_capacity(fn_indices.len());
+        for &idx in &fn_indices {
+            resolved_arm_args.push(resolve_arm_arg(self, &arms[idx])?);
+        }
+        let total_domain = Ty::union(resolved_arm_args);
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let cap = rem.saturating_add(1);
+        let arg_cost = crate::compiler::unify::cost::ty_cost_capped(&resolved_arg, cap);
+        let dom_cost = crate::compiler::unify::cost::ty_cost_capped(
+            &total_domain,
+            cap.saturating_sub(arg_cost),
         );
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            arg_cost.saturating_add(dom_cost),
+            LIMIT_MSG,
+            arg_span,
+        )?;
         let safe_raw_sub = !self.ty_contains_named_or_var(&resolved_arg)
             && !self.ty_contains_named_or_var(&total_domain);
         let uncovered = if safe_raw_sub {
@@ -1752,35 +1959,47 @@ impl Unifier {
             }
         } else {
             let mark = self.begin_trail();
-            let covered_by_subtype = self
-                .check_subtype(&resolved_arg, &total_domain, arg_span)
-                .is_ok();
-            if covered_by_subtype {
-                self.commit_trail(mark);
-            } else {
-                self.rollback_trail(mark);
-                let detail = if uncovered != resolved_arg {
-                    format!(" (uncovered slice: `{}`)", uncovered)
-                } else {
-                    String::new()
-                };
-                return Err(Syntax::error(
-                    &format!(
-                        "Argument type `{}` is outside intersection function domain `{}`{}",
-                        resolved_arg, total_domain, detail
-                    ),
-                    arg_span,
-                ));
+            let sub_res = self.check_subtype(&resolved_arg, &total_domain, arg_span);
+            match sub_res {
+                Ok(()) => {
+                    self.commit_trail(mark);
+                }
+                Err(err) => {
+                    self.rollback_trail(mark);
+                    if err.reason().contains("exceeded") {
+                        return Err(err);
+                    }
+                    let detail = if uncovered != resolved_arg {
+                        format!(" (uncovered slice: `{}`)", uncovered)
+                    } else {
+                        String::new()
+                    };
+                    return Err(Syntax::error(
+                        &format!(
+                            "Argument type `{}` is outside intersection function domain `{}`{}",
+                            resolved_arg, total_domain, detail
+                        ),
+                        arg_span,
+                    ));
+                }
             }
         }
 
-        let resolved_arg = self.resolve_ty(arg_ty);
+        let resolved_arg = self.resolve_ty_metered_subtype(arg_ty, arg_span)?;
         let mut overlap_rets: Vec<Ty> = Vec::new();
-        for (a_arg, a_ret, a_eff) in &arm_specs {
-            let a_arg_res = self.resolve_ty(a_arg);
-            if self.types_may_overlap(&resolved_arg, &a_arg_res) {
-                self.check_effect_subtype(a_eff, call_eff, call_span)?;
-                overlap_rets.push(self.resolve_ty(a_ret));
+        for &idx in &fn_indices {
+            let a_arg_res = resolve_arm_arg(self, &arms[idx])?;
+            let (may_overlap, ticks) = self.types_may_overlap_metered(&resolved_arg, &a_arg_res);
+            crate::compiler::unify::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                1usize.saturating_add(ticks),
+                LIMIT_MSG,
+                arg_span,
+            )?;
+            if may_overlap {
+                let a_eff = clone_arm_eff(self, &arms[idx]);
+                self.check_effect_subtype(&a_eff, call_eff, call_span)?;
+                overlap_rets.push(resolve_arm_ret(self, &arms[idx])?);
             }
         }
         if overlap_rets.is_empty() {
@@ -1825,5 +2044,140 @@ impl Unifier {
         };
         self.resolve_portable_type_expr(&payload_expr, args, None, span)
             .map(Some)
+    }
+}
+
+#[cfg(test)]
+mod w12a_check_tests {
+    use super::*;
+    use crate::common::{Source, Span, Spanned};
+    use crate::compiler::hoist::HoistMeta;
+
+    #[test]
+    fn w12a_refine_expr_ty_shallow_meters_strings_equality_and_depth() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // 1. Long string literal charges str_cost and fails closed near MAX_UNIFY_STEPS.
+        let long_a = "x".repeat(64 * 120);
+        let str_expr = Spanned::new(
+            SST::Base(Base::Lit(Lit::String(long_a.clone()))),
+            span.clone(),
+        );
+        let mut u = Unifier::new(&meta);
+        let before = u.limits.unify_steps;
+        let ty = u
+            .refine_expr_ty_shallow(&str_expr, &EffectRow::Empty)
+            .expect("long string literal within budget must succeed");
+        assert_eq!(ty, Ty::singleton_str(long_a.as_str()));
+        assert!(
+            u.limits.unify_steps - before >= 120,
+            "refine_expr_ty_shallow must charge str_cost for long string literal"
+        );
+
+        let mut u_near = Unifier::new(&meta);
+        u_near.limits.unify_steps = MAX_UNIFY_STEPS - 10;
+        let err = u_near
+            .refine_expr_ty_shallow(&str_expr, &EffectRow::Empty)
+            .expect_err("long string literal near MAX_UNIFY_STEPS must fail closed");
+        assert!(err.reason().contains("complexity limit"));
+
+        // 2. Equality comparison on long string singletons refines to exact bool and meters cost.
+        let eq_expr = Spanned::new(
+            SST::Base(Base::BinOp(
+                BinOp::Equal,
+                Box::new(str_expr.clone()),
+                Box::new(Spanned::new(
+                    SST::Base(Base::Lit(Lit::String(long_a))),
+                    span.clone(),
+                )),
+            )),
+            span.clone(),
+        );
+        let mut u_eq = Unifier::new(&meta);
+        let before_eq = u_eq.limits.unify_steps;
+        let eq_ty = u_eq
+            .refine_expr_ty_shallow(&eq_expr, &EffectRow::Empty)
+            .expect("singleton equality within budget must succeed");
+        assert_eq!(eq_ty, Ty::singleton_bool(true));
+        assert!(
+            u_eq.limits.unify_steps - before_eq >= 300,
+            "singleton equality must meter both literals and comparison"
+        );
+
+        // 3. Respects MAX_INFER_DEPTH cleanly.
+        let mut u_depth = Unifier::new(&meta);
+        u_depth.limits.infer_depth = crate::compiler::unify::MAX_INFER_DEPTH;
+        let depth_err = u_depth
+            .refine_expr_ty_shallow(&str_expr, &EffectRow::Empty)
+            .expect_err("refine_expr_ty_shallow at MAX_INFER_DEPTH must fail closed");
+        assert!(depth_err.reason().contains("depth"));
+    }
+
+    #[test]
+    fn w12a_apply_intersection_arrows_meters_and_propagates_budget_errors() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // Build an intersection with a large compound arm and a small scalar arm.
+        let inner = Ty::Tuple(vec![Ty::Int; 16]);
+        let big_tup = Ty::Tuple(vec![inner.clone(), inner.clone(), inner.clone(), inner]);
+        let arms = vec![
+            Ty::Function {
+                arg: Box::new(big_tup.clone()),
+                ret: Box::new(Ty::String),
+                effect: EffectRow::Empty,
+            },
+            Ty::Function {
+                arg: Box::new(Ty::singleton_int(0)),
+                ret: Box::new(Ty::Bool),
+                effect: EffectRow::Empty,
+            },
+        ];
+
+        // 1. Applying scalar `0` skips the disjoint compound arm in O(1) and returns `Bool`.
+        let mut u_fast = Unifier::new(&meta);
+        let before_fast = u_fast.limits.unify_steps;
+        let ret_fast = u_fast
+            .apply_intersection_arrows(
+                &arms,
+                &Ty::singleton_int(0),
+                &EffectRow::Empty,
+                &span,
+                &span,
+            )
+            .expect("scalar application against intersection must succeed");
+        assert_eq!(ret_fast, Ty::Bool);
+        assert!(
+            u_fast.limits.unify_steps - before_fast < 40,
+            "disjoint compound arm must be skipped without full traversal, got {}",
+            u_fast.limits.unify_steps - before_fast
+        );
+
+        // 2. Applying the large compound argument meters traversal and propagates
+        //    budget exhaustion rather than swallowing it inside speculative Case 1 trails.
+        let mut u_big = Unifier::new(&meta);
+        let before_big = u_big.limits.unify_steps;
+        let ret_big = u_big
+            .apply_intersection_arrows(&arms, &big_tup, &EffectRow::Empty, &span, &span)
+            .expect("compound application within budget must succeed");
+        assert_eq!(ret_big, Ty::String);
+        assert!(
+            u_big.limits.unify_steps - before_big >= 100,
+            "compound arm application must meter argument resolution and subtyping"
+        );
+
+        let mut u_near = Unifier::new(&meta);
+        u_near.limits.unify_steps = MAX_UNIFY_STEPS - 20;
+        let err = u_near
+            .apply_intersection_arrows(&arms, &big_tup, &EffectRow::Empty, &span, &span)
+            .expect_err("apply_intersection_arrows near MAX_UNIFY_STEPS must propagate budget error");
+        assert!(
+            err.reason().contains("exceeded"),
+            "budget exhaustion must not be swallowed into domain mismatch, got: {}",
+            err.reason()
+        );
     }
 }

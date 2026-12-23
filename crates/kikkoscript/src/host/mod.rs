@@ -16,7 +16,7 @@
 //!   functions/modules and call them repeatedly via [`Host::call_fn`] and
 //!   [`Host::call_method`].
 //! - **O(1) capability-based effects & runtime-agnostic async**: Register typed
-//!   `#[derive(Effect)]` handlers ([`Host::on_effect`], [`Host::with_io`],
+//!   `#[derive(Effect)]` handlers ([`Host::on_effect`], [`Host::with_stdout`],
 //!   [`Host::with_env_map`], [`Host::with_read_root`]) or drive async effects
 //!   via [`Host::eval_str_async`] / [`Host::run_closure_async`] on any executor
 //!   (Tokio, async-std, smol, or a custom poll loop) with zero runtime deps.
@@ -358,7 +358,7 @@ impl<'a> Host<'a> {
 
     /// When enabled, rejects scripts at compile time if they leave any
     /// algebraic `effect` unhandled at top level that is not registered on this
-    /// [`Host`] (via `with_io`, `with_clock`, `on_effect`, etc.).
+    /// [`Host`] (via `with_stdout`, `with_clock`, `on_effect`, etc.).
     pub fn with_strict_effects(mut self, enabled: bool) -> Self {
         self.compile.strict_effects = enabled;
         self

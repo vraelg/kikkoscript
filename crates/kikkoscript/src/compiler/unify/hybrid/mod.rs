@@ -308,6 +308,48 @@ impl Unifier {
         }
     }
 
+    /// Metered variant of [`Self::widen_singleton_or_refinement`] that bounds
+    /// work and clones by remaining `unify_steps`, debits consumed steps, and
+    /// fails closed on budget exhaustion instead of cloning unbounded trees.
+    pub(super) fn widen_singleton_or_refinement_metered(
+        &mut self,
+        ty: &Ty,
+        span: &Span,
+    ) -> Result<Ty, crate::compiler::syntax::Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while widening refinement type";
+        let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let start_budget = 20_000usize.min(rem.saturating_add(1));
+        let mut budget = start_budget;
+        let mut memo: HashMap<crate::common::TyVarId, Option<Ty>> = HashMap::new();
+        let res = match self.widen_singleton_or_refinement_inner(ty, &mut memo, &mut budget, 0) {
+            Ok(Some(widened)) => Ok(widened),
+            Ok(None) => self.prune_ty_or_err(ty, &mut budget),
+            Err(()) => Err(()),
+        };
+        let consumed = start_budget.saturating_sub(budget).max(1);
+        match res {
+            Ok(widened) => {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    consumed,
+                    LIMIT_MSG,
+                    span,
+                )?;
+                Ok(widened)
+            }
+            Err(()) => {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    rem.saturating_add(1),
+                    LIMIT_MSG,
+                    span,
+                )?;
+                Ok(Ty::Never)
+            }
+        }
+    }
+
     fn widen_singleton_or_refinement_inner(
         &self,
         ty: &Ty,

@@ -323,6 +323,11 @@ fn parse_error_to_data(err: ParseError) -> Data {
     Data::record(fields)
 }
 
+/// Maximum caller-supplied grammar rule nesting depth permitted by
+/// `grammar-parse-opts` and `grammar-parse-spans-opts` (backed by the explicit
+/// heap-stack regex VM).
+const MAX_GRAMMAR_OPT_DEPTH: i64 = 4096;
+
 fn extract_grammar_opts(
     val: Data,
     op: &str,
@@ -340,7 +345,8 @@ fn extract_grammar_opts(
         let Data::Integer(n) = v else {
             return Err(type_err(&format!("`{}` option `max-depth` must be Int", op)));
         };
-        opts.max_depth = usize::try_from((*n).clamp(1, 256)).unwrap_or(DEFAULT_MAX_RULE_DEPTH);
+        opts.max_depth =
+            usize::try_from((*n).clamp(1, MAX_GRAMMAR_OPT_DEPTH)).unwrap_or(DEFAULT_MAX_RULE_DEPTH);
     }
     if let Some(v) = rec.get("max-steps") {
         let Data::Integer(n) = v else {
@@ -1224,5 +1230,127 @@ mod tests {
             .expect("small grammar-parse must succeed");
         assert_eq!(fiber.grammar_lr_cache.len(), 1);
         assert_eq!(fiber.grammar_lr_cache_bytes, small_bytes);
+    }
+
+    #[test]
+    fn wave12a_extract_grammar_opts_lifts_max_depth_cap_to_4096() {
+        let span = Span::point(&crate::common::Source::source("<test>"), 0);
+        let mk_opts = |depth: i64| {
+            let mut m = BTreeMap::new();
+            m.insert("max-depth".to_string(), Data::Integer(depth));
+            Data::record(m)
+        };
+        let make_err = |msg: &str| Trace::error("Type", msg, vec![span.clone()]);
+
+        // Default when omitted stays DEFAULT_MAX_RULE_DEPTH (96).
+        let def_opts = extract_grammar_opts(Data::record(BTreeMap::new()), "test", &make_err)
+            .expect("empty opts record succeeds");
+        assert_eq!(def_opts.max_depth, DEFAULT_MAX_RULE_DEPTH);
+
+        // Values > 256 up to 4096 are accepted accurately.
+        assert_eq!(
+            extract_grammar_opts(mk_opts(512), "test", &make_err)
+                .unwrap()
+                .max_depth,
+            512
+        );
+        assert_eq!(
+            extract_grammar_opts(mk_opts(4096), "test", &make_err)
+                .unwrap()
+                .max_depth,
+            4096
+        );
+
+        // Values > 4096 clamp to 4096; non-positive / i64::MIN clamp to 1.
+        assert_eq!(
+            extract_grammar_opts(mk_opts(4097), "test", &make_err)
+                .unwrap()
+                .max_depth,
+            4096
+        );
+        assert_eq!(
+            extract_grammar_opts(mk_opts(i64::MAX), "test", &make_err)
+                .unwrap()
+                .max_depth,
+            4096
+        );
+        assert_eq!(
+            extract_grammar_opts(mk_opts(0), "test", &make_err)
+                .unwrap()
+                .max_depth,
+            1
+        );
+        assert_eq!(
+            extract_grammar_opts(mk_opts(-42), "test", &make_err)
+                .unwrap()
+                .max_depth,
+            1
+        );
+        assert_eq!(
+            extract_grammar_opts(mk_opts(i64::MIN), "test", &make_err)
+                .unwrap()
+                .max_depth,
+            1
+        );
+
+        // Non-Int max-depth still raises a clean Type error.
+        let mut bad = BTreeMap::new();
+        bad.insert("max-depth".to_string(), Data::string("512"));
+        let err = extract_grammar_opts(Data::record(bad), "test", &make_err)
+            .expect_err("non-Int max-depth must be rejected");
+        assert_eq!(err.kind(), "Type");
+
+        // End-to-end check: a 300-deep recursive grammar succeeds under max-depth = 512
+        // (would have failed under the legacy 256 clamp) and fails cleanly with Max-Depth
+        // when nesting exceeds max-depth.
+        let mut rec_fields = BTreeMap::new();
+        rec_fields.insert(
+            "top".to_string(),
+            Data::Regex(Arc::new(
+                RegexProgram::compile("'(' <top> ')' | 'x'", RegexFlags::default()).unwrap(),
+            )),
+        );
+        let rec_grammar = Data::record(rec_fields);
+        let input_300 = format!("{}x{}", "(".repeat(300), ")".repeat(300));
+        let mut fiber = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(16 * 1024 * 1024)
+            .with_step_budget(5_000_000);
+        let ok_arg = Data::tuple(vec![
+            mk_opts(512),
+            rec_grammar.clone(),
+            Data::string("top"),
+            Data::string(input_300),
+        ]);
+        let ok_outcome = fiber
+            .call_builtin_regex_grammar(Builtin::GrammarParseSpansOpts, ok_arg, &span)
+            .expect("depth 300 with max-depth = 512 must succeed");
+        match ok_outcome {
+            BuiltinOutcome::Value(Data::Label(lbl)) => {
+                assert_eq!(lbl.0.as_str(), "Ok", "expected Ok for depth 300 under max-depth = 512");
+            }
+            _ => panic!("expected Value(Ok(...)) outcome for depth 300"),
+        }
+
+        let input_520 = format!("{}x{}", "(".repeat(520), ")".repeat(520));
+        let err_arg = Data::tuple(vec![
+            mk_opts(512),
+            rec_grammar,
+            Data::string("top"),
+            Data::string(input_520),
+        ]);
+        let err_outcome = fiber
+            .call_builtin_regex_grammar(Builtin::GrammarParseSpansOpts, err_arg, &span)
+            .expect("depth 520 with max-depth = 512 must return Err(Parse-Error)");
+        match err_outcome {
+            BuiltinOutcome::Value(Data::Label(lbl)) => {
+                assert_eq!(lbl.0.as_str(), "Err");
+                if let Data::Record(rec) = &lbl.1 {
+                    assert_eq!(rec.get("kind"), Some(&Data::string("Max-Depth")));
+                } else {
+                    panic!("expected Parse-Error record");
+                }
+            }
+            _ => panic!("expected Value(Err(Parse-Error)) outcome for depth 520"),
+        }
     }
 }

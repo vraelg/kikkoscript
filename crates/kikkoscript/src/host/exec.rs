@@ -453,7 +453,7 @@ fn exec_interactive_with_policy(
 impl<'a> Host<'a> {
     /// Explicitly forbids `Exec-Shell`, failing closed even if
     /// another builder previously enabled shell execution.
-    pub fn with_forbid_shell(self) -> Self {
+    pub fn forbid_shell(self) -> Self {
         self.on_builtin_effect::<ExecShell, String, _>(
             crate::common::effect::EXEC_SHELL_EFFECT_ID,
             |_| Err("Exec-Shell is explicitly forbidden by host policy".to_string()),
@@ -587,7 +587,7 @@ impl<'a> Host<'a> {
     /// Grants structured shell-free subprocess execution (`Exec` and `Exec-Proc`)
     /// strictly restricted to executable names in `allowed_programs` (zero
     /// `/bin/sh -c`; explicitly revokes `Exec-Shell` via
-    /// [`Host::with_forbid_shell`]). `Exec-Interactive` requires explicit
+    /// [`Host::forbid_shell`]). `Exec-Interactive` requires explicit
     /// opt-in via [`Host::with_exec_interactive_allowlist`].
     ///
     /// Environments are cleared (`env_clear`) by default and script `env`
@@ -612,7 +612,7 @@ impl<'a> Host<'a> {
         let allow_proc = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);
-        self.with_forbid_shell()
+        self.forbid_shell()
             .on_builtin_effect::<Exec, String, _>(
                 crate::common::effect::EXEC_EFFECT_ID,
                 move |Exec(argv)| {

@@ -12,7 +12,7 @@ impl<'a> Host<'a> {
     /// Explicitly forbids all TCP network effects (`Tcp-Open`, `Tcp-Write`,
     /// `Tcp-Try-Read`, `Tcp-Close`), failing closed even if another builder
     /// previously enabled TCP access.
-    pub fn with_forbid_net(self) -> Self {
+    pub fn forbid_net(self) -> Self {
         use crate::common::effect as eff_ids;
         self.on_builtin_effect::<TcpOpen, Result<crate::common::UserDataHandle, String>, _>(
             eff_ids::TCP_OPEN_EFFECT_ID,

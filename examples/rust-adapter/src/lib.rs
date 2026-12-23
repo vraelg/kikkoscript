@@ -309,7 +309,7 @@ Audit-Envelope {
 mod tests {
     use std::collections::BTreeMap;
 
-    use kikkoscript::{Host, HostError};
+    use kikkoscript::{Data, Host, HostError, KkBytes, KkStr, Session};
     use kikkoscript_common::Rat;
 
     use crate::{
@@ -527,5 +527,27 @@ Async-Add (20, 22)
         ))
         .expect("async eval must succeed");
         assert_eq!(async_val, 42);
+    }
+
+    #[test]
+    fn crate_root_kkstr_kkbytes_and_renamed_builders_are_accessible() {
+        let s: KkStr = KkStr::from("kikko");
+        let b: KkBytes = KkBytes::new(vec![1, 2, 3]);
+        assert!(matches!(Data::String(s.clone()), Data::String(ref v) if v.as_str() == "kikko"));
+        assert!(matches!(Data::Bytes(b.clone()), Data::Bytes(ref v) if v.as_slice() == [1, 2, 3]));
+
+        let mut stdout = Vec::new();
+        let mut host = Host::sandbox(100_000)
+            .with_stdout(&mut stdout)
+            .forbid_shell()
+            .forbid_net();
+        let _: () = host
+            .eval_str_as("use std.io.{ print }\nprint \"ok\"")
+            .expect("with_stdout must route Write");
+        drop(host);
+        assert_eq!(String::from_utf8(stdout).unwrap(), "ok");
+
+        let mut session = Session::new().with_macros(false);
+        assert!(session.eval_str("macro bad = [x] -> x").is_err());
     }
 }

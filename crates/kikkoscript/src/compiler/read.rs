@@ -196,7 +196,7 @@ impl Reader {
                 Token::Label(_) if matches!(self.peek_token(), Some(Token::Open(Delim::Curly))) => {
                     if let Some(brace) = self.next_token() {
                         if let Token::Open(delim) = brace.item {
-                            let _ = self.enter_group(Spanned::new(delim, brace.span))?;
+                            let _ = self.enter_group_with(Spanned::new(delim, brace.span), true, true)?;
                         }
                     }
                     self.discard_tight_field_chain()?;
@@ -414,8 +414,9 @@ impl Reader {
                 other => {
                     let item = match other {
                         Token::Open(delim) => {
-                            let is_nom =
-                                delim == Delim::Curly && matches!(prev, Some(TokenTree::Label(_)));
+                            let is_nom = !after_sep
+                                && delim == Delim::Curly
+                                && matches!(prev, Some(TokenTree::Label(_)));
                             self.enter_group_with(Spanned::new(delim, span.clone()), is_nom, true)?
                         }
                         Token::Iden(ref s) if s == "do" && self.is_do_opener(prev) => {
@@ -497,7 +498,9 @@ impl Reader {
             let item = match token.item {
                 Token::Open(delim) => {
                     let is_do = delim == Delim::DoEnd;
-                    let is_nom = delim == Delim::Curly && matches!(prev, Some(TokenTree::Label(_)));
+                    let is_nom = !after_sep
+                        && delim == Delim::Curly
+                        && matches!(prev, Some(TokenTree::Label(_)));
                     let tree =
                         self.enter_group_with(Spanned::new(delim, span.clone()), is_nom, true)?;
                     if in_do_end {
@@ -908,5 +911,39 @@ mod test {
         let tokens = Lexer::lex(source).unwrap();
         let token_tree = Reader::read(tokens);
         assert!(token_tree.is_ok());
+    }
+
+    #[test]
+    fn newline_separated_label_and_curly_not_nominal() {
+        // Same-line nominal record punning succeeds.
+        let same_line_do = Lexer::lex(Source::source("Rec { do }")).unwrap();
+        assert!(Reader::read(same_line_do).is_ok());
+        let same_line_end = Lexer::lex(Source::source("Rec { end }")).unwrap();
+        assert!(Reader::read(same_line_end).is_ok());
+
+        // Inside `(...)`, newlines are ignored so `(Rec\n{ do })` stays nominal.
+        let paren_nom = Lexer::lex(Source::source("(Rec\n{ do })")).unwrap();
+        assert!(Reader::read(paren_nom).is_ok());
+
+        // Discarding a same-line nominal record with `do`/`end` punning succeeds.
+        let discard_nom = Lexer::lex(Source::source("#_ Rec { do }\n#_ Rec { end }\n42")).unwrap();
+        assert!(Reader::read(discard_nom).is_ok());
+
+        // Across a line break in blocks or lists, a preceding `Label` does not
+        // turn `{ ... }` on the next line into a nominal record constructor.
+        for bad in [
+            "x = None\n{ do }",
+            "x = None\n{ end }",
+            "Rec\n{ do }",
+            "do\n    x = None\n    { end }\nend",
+            "[None\n{ do }]",
+        ] {
+            let tokens = Lexer::lex(Source::source(bad)).unwrap();
+            assert!(
+                Reader::read(tokens).is_err(),
+                "expected newline-separated label + curly not to be nominal for: {}",
+                bad
+            );
+        }
     }
 }

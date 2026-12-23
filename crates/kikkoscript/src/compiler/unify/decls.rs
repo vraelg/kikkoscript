@@ -5987,36 +5987,64 @@ impl Unifier {
     /// Instantiates a declared ADT constructor with fresh type parameters,
     /// returning `Some((payload_ty, adt_ty, is_nullary))` or `None` if `tag` is
     /// an unbound open nominal label. Rejects sealed `opaque type` constructors
-    /// outside their defining module.
+    /// outside their defining module and pre-checks total clone/resolution cost
+    /// against `resolve_type_budget` before cloning or allocating constructor
+    /// payloads, debiting header cost once while letting
+    /// `resolve_portable_type_expr` debit payload resolution cost once.
     pub(super) fn instantiate_adt_ctor(
         &mut self,
         tag: &str,
         span: &Span,
     ) -> Result<Option<(Ty, Ty, bool)>, Syntax> {
-        let adt_name = match self.scopes.ctor_to_adt.get(tag) {
-            Some(name) => name.clone(),
-            None => return Ok(None),
-        };
-        let (param_count, qualified_name, payload_opt) = match self.scopes.type_defs.get(&adt_name)
-        {
-            Some(TypeDef::Adt(def)) => {
-                if def.is_opaque && def.sealed {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Cannot construct or pattern-match opaque type `{}` outside its defining module",
-                            def.name
-                        ),
-                        span,
-                    ));
-                }
+        let (debit_cost, param_count, qualified_name, payload_opt) = {
+            let Some(adt_name) = self.scopes.ctor_to_adt.get(tag) else {
+                return Ok(None);
+            };
+            let Some(TypeDef::Adt(def)) = self.scopes.type_defs.get(adt_name) else {
+                return Ok(None);
+            };
+            if def.is_opaque && def.sealed {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot construct or pattern-match opaque type `{}` outside its defining module",
+                        def.name
+                    ),
+                    span,
+                ));
+            }
+            let budget = self.limits.resolve_type_budget;
+            let cap = budget.saturating_add(1);
+            let payload_ref = def.constructors.get(tag).and_then(|opt| opt.as_ref());
+            let header_cost = super::cost::str_cost(&def.qualified_name)
+                .saturating_sub(1)
+                .saturating_add(def.param_count)
+                .saturating_add(usize::from(payload_ref.is_none()));
+            let payload_cost = match payload_ref {
+                Some(te) => super::cost::portable_type_expr_cost_capped(
+                    te,
+                    cap.saturating_sub(header_cost),
+                ),
+                None => 0,
+            };
+            let total_needed = header_cost.saturating_add(payload_cost);
+            if total_needed > budget {
+                (total_needed, 0, String::new(), None)
+            } else {
                 (
+                    header_cost,
                     def.param_count,
                     def.qualified_name.clone(),
-                    def.constructors.get(tag).cloned().flatten(),
+                    payload_ref.cloned(),
                 )
             }
-            _ => return Ok(None),
         };
+        if debit_cost > 0 {
+            Self::debit_resolve_type_budget(
+                &mut self.limits.resolve_type_budget,
+                debit_cost,
+                span,
+            )?;
+        }
         let mut param_tys = Vec::with_capacity(param_count);
         for _ in 0..param_count {
             param_tys.push(self.fresh_ty_var(VarKind::Any));
@@ -6398,5 +6426,81 @@ impl crate::compiler::exhaust::ExhaustLookup for UnifierExhaustLookup<'_> {
             self.budget_hit = true;
         }
         info
+    }
+}
+
+#[cfg(test)]
+mod w12a_decls_tests {
+    use super::*;
+    use crate::common::{Source, Span};
+    use crate::compiler::hoist::HoistMeta;
+    use crate::compiler::interface::PortableTypeExpr;
+
+    #[test]
+    fn w12a_instantiate_adt_ctor_predebits_budget_before_cloning_payload() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Register a polymorphic ADT whose constructor payload has a wide tuple of long singletons.
+        let wide_payload = PortableTypeExpr::Tuple(
+            (0..32usize)
+                .map(|i| PortableTypeExpr::LitString(format!("{}{}", "p".repeat(128), i)))
+                .collect(),
+        );
+        let mut constructors = BTreeMap::new();
+        constructors.insert("Wide".to_string(), Some(wide_payload));
+        let adt_def = AdtDef {
+            name: "WideAdt".to_string(),
+            qualified_name: "root.WideAdt".to_string(),
+            param_count: 2,
+            is_opaque: false,
+            sealed: false,
+            constructors,
+            ctor_order: vec!["Wide".to_string()],
+        };
+        u.scopes
+            .type_defs
+            .insert("WideAdt".to_string(), TypeDef::Adt(adt_def.clone()));
+        u.scopes
+            .canonical_type_defs
+            .insert("root.WideAdt".to_string(), TypeDef::Adt(adt_def));
+        u.scopes
+            .ctor_to_adt
+            .insert("Wide".to_string(), "WideAdt".to_string());
+
+        // 1. Within budget, `instantiate_adt_ctor` succeeds and debits pre-clone + resolution cost.
+        let before = u.limits.resolve_type_budget;
+        let (payload_ty, ret_ty, is_nullary) = u
+            .instantiate_adt_ctor("Wide", &span)
+            .expect("instantiate_adt_ctor within budget must succeed")
+            .expect("Wide must resolve as ADT constructor");
+        assert!(matches!(payload_ty, Ty::Tuple(_)));
+        assert!(matches!(ret_ty, Ty::Named(_, _)));
+        assert!(!is_nullary);
+        let debited = before - u.limits.resolve_type_budget;
+        assert!(
+            debited >= 100,
+            "instantiate_adt_ctor must pre-debit payload cost from resolve_type_budget, got {}",
+            debited
+        );
+
+        // 2. When remaining `resolve_type_budget` is smaller than the payload cost,
+        //    `instantiate_adt_ctor` fails closed before allocating/cloning the payload.
+        let mut u_low = Unifier::new(&meta);
+        u_low.scopes.type_defs = u.scopes.type_defs.clone();
+        u_low.scopes.canonical_type_defs = u.scopes.canonical_type_defs.clone();
+        u_low.scopes.ctor_to_adt = u.scopes.ctor_to_adt.clone();
+        u_low.limits.resolve_type_budget = 10;
+        let err = u_low
+            .instantiate_adt_ctor("Wide", &span)
+            .expect_err("instantiate_adt_ctor with insufficient budget must fail closed");
+        assert!(
+            err.reason().contains("expansion") || err.reason().contains("budget") || err.reason().contains("complexity"),
+            "unexpected error reason: {}",
+            err.reason()
+        );
+        assert_eq!(u_low.limits.resolve_type_budget, 0);
     }
 }

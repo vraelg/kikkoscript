@@ -189,6 +189,18 @@ enum ParSafetyCheck {
     BudgetExceeded,
 }
 
+/// Returns the canonical heap deduplication identity for parallel safety scans.
+/// Uses the backing vector pointer for `Data::List` so distinct slice windows
+/// over the same backing buffer deduplicate in O(1) after scanning the full
+/// retained backing slice once.
+#[inline]
+fn par_heap_identity(d: &Data) -> Option<(u8, usize, usize)> {
+    match d {
+        Data::List(ls) => Some((3, ls.backing_ptr(), ls.backing_slice().len())),
+        _ => d.heap_identity(),
+    }
+}
+
 /// Returns `true` when `d` is guaranteed to contain only primitive scalars
 /// (never a closure, impure host function, continuation, or mutable upvalue)
 /// within a small bounded depth and width. Deduplicates shared 2-level
@@ -212,7 +224,7 @@ fn is_shallow_primitive_only(
     if depth == 0 {
         return false;
     }
-    let heap_id = d.heap_identity();
+    let heap_id = par_heap_identity(d);
     if let Some(id) = heap_id {
         if verified_clean.contains(&id) {
             return true;
@@ -259,7 +271,7 @@ fn is_shallow_primitive_only(
                 max_verified,
             )
         }),
-        Data::List(xs) if xs.len() <= 16 => xs.iter().all(|x| {
+        Data::List(xs) if xs.backing_slice().len() <= 16 => xs.backing_slice().iter().all(|x| {
             if !is_primitive_scalar(x) {
                 any_compound_child = true;
             }
@@ -403,7 +415,7 @@ fn check_par_safety(
         if scan_ops > max_scan_ops {
             return (ParSafetyCheck::BudgetExceeded, step_budget.unwrap_or(1).max(1));
         }
-        if let Some(id) = item.heap_identity() {
+        if let Some(id) = par_heap_identity(item) {
             if !visited_heaps.insert(id) {
                 continue;
             }
@@ -611,7 +623,7 @@ fn check_par_safety(
                 }
             }
             Data::List(xs) => {
-                for x in xs.iter() {
+                for x in xs.backing_slice() {
                     if !is_shallow_primitive_only(
                         x,
                         2,
@@ -724,7 +736,8 @@ fn check_par_safety(
 
 /// Estimates heap footprint of a parallel worker return value against a shared
 /// atomic memory budget before retaining it in output vectors, deduplicating
-/// shared DAG subgraphs via `heap_identity`.
+/// shared DAG subgraphs via `heap_identity` and `ListSlice` backing/descriptor
+/// pointers while failing closed before pushing children onto the worklist.
 fn charge_shared_data_bytes(
     val: &Data,
     shared_mem: &std::sync::atomic::AtomicUsize,
@@ -734,60 +747,139 @@ fn charge_shared_data_bytes(
         sync::lock_unpoisoned,
     };
     use std::sync::atomic::Ordering;
+    const MAX_PAR_OUTPUT_NODES: usize = 250_000;
     enum Work<'a> {
         Borrowed(&'a Data),
         Owned(Data),
     }
+    let remaining = shared_mem.load(Ordering::Acquire);
     let mut visited: HashSet<(u8, usize, usize)> = HashSet::new();
     let mut visited_cells: HashSet<u64> = HashSet::new();
     let mut visited_groups: HashSet<u64> = HashSet::new();
-    let mut bytes = 0usize;
+    let mut seen_list_backings: HashSet<usize> = HashSet::new();
+    let mut bytes = core::mem::size_of::<Data>();
+    if bytes > remaining {
+        return Err(HostError::Runtime(Trace::error(
+            "Resource",
+            &format!(
+                "Parallel memory budget exceeded ({} bytes requested, {} bytes remaining)",
+                bytes, remaining
+            ),
+            vec![],
+        )));
+    }
     let mut visits = 0usize;
     let mut stack: Vec<Work<'_>> = vec![Work::Borrowed(val)];
+
+    macro_rules! charge_or_fail {
+        ($delta:expr) => {{
+            let delta: usize = $delta;
+            match bytes.checked_add(delta) {
+                Some(next) if next <= remaining => {
+                    bytes = next;
+                }
+                other => {
+                    let req = other.unwrap_or(usize::MAX);
+                    return Err(HostError::Runtime(Trace::error(
+                        "Resource",
+                        &format!(
+                            "Parallel memory budget exceeded ({} bytes requested, {} bytes remaining)",
+                            req, remaining
+                        ),
+                        vec![],
+                    )));
+                }
+            }
+        }};
+    }
+
+    macro_rules! check_node_cap {
+        ($adding:expr) => {{
+            let adding: usize = $adding;
+            if visits
+                .saturating_add(stack.len())
+                .saturating_add(adding)
+                > MAX_PAR_OUTPUT_NODES
+            {
+                return Err(HostError::Runtime(Trace::error(
+                    "Resource",
+                    "Parallel output exceeded value node budget",
+                    vec![],
+                )));
+            }
+        }};
+    }
+
     while let Some(item) = stack.pop() {
         let d: &Data = match &item {
             Work::Borrowed(x) => x,
             Work::Owned(x) => x,
         };
-        bytes = bytes.saturating_add(core::mem::size_of::<Data>());
-        if let Some(id) = d.heap_identity() {
-            if !visited.insert(id) {
-                continue;
-            }
-        }
         visits += 1;
-        if visits > 250_000 {
+        if visits > MAX_PAR_OUTPUT_NODES {
             return Err(HostError::Runtime(Trace::error(
                 "Resource",
                 "Parallel output exceeded value node budget",
                 vec![],
             )));
         }
-        match d {
-            Data::String(s) => bytes = bytes.saturating_add(s.heap_backing_bytes()),
-            Data::Keyword(k) => bytes = bytes.saturating_add(k.heap_backing_bytes()),
-            Data::Bytes(b) => bytes = bytes.saturating_add(b.heap_backing_bytes()),
-            Data::FloatArray(f) => bytes = bytes.saturating_add(f.len().saturating_mul(8)),
-            Data::Regex(rx) => bytes = bytes.saturating_add(rx.source.len()),
-            Data::Kind(k) => bytes = bytes.saturating_add(k.heap_backing_bytes()),
-            Data::Rat(_) => {
-                bytes = bytes.saturating_add(core::mem::size_of::<crate::common::Rat>())
+        if let Data::List(ls) = d {
+            // Inspect `Data::List` via `seen_list_backings` before `heap_identity`
+            // deduplication so distinct `Arc<LargeListSlice>` descriptors sharing
+            // the same visible window remain individually accounted while still
+            // deduplicating both descriptor and backing pointers in O(1).
+            if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
+                if seen_list_backings.insert(desc_ptr) {
+                    charge_or_fail!(ls.large_descriptor_bytes());
+                }
             }
-            Data::UserData(_) | Data::HostFn(_) => bytes = bytes.saturating_add(64),
+            if seen_list_backings.insert(ls.backing_ptr()) {
+                let backing = ls.backing_slice();
+                charge_or_fail!(backing.len().saturating_mul(core::mem::size_of::<Data>()));
+                check_node_cap!(backing.len());
+                for x in backing {
+                    stack.push(Work::Owned(x.clone()));
+                }
+            }
+            continue;
+        }
+        if let Some(id) = d.heap_identity() {
+            if !visited.insert(id) {
+                continue;
+            }
+        }
+        match d {
+            Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
+                charge_or_fail!(s.heap_backing_bytes());
+            }
+            Data::Bytes(b) => {
+                charge_or_fail!(b.heap_backing_bytes());
+            }
+            Data::FloatArray(f) => {
+                charge_or_fail!(f.len().saturating_mul(core::mem::size_of::<f64>()));
+            }
+            Data::Regex(rx) => {
+                charge_or_fail!(rx.source.len().saturating_add(core::mem::size_of::<Data>()));
+            }
+            Data::Rat(_) => {
+                charge_or_fail!(core::mem::size_of::<crate::common::Rat>());
+            }
+            Data::UserData(_) | Data::HostFn(_) => {
+                charge_or_fail!(64);
+            }
             Data::Closure(c) => {
-                bytes = bytes.saturating_add(
-                    core::mem::size_of::<Closure>()
-                        .saturating_add(
-                            c.captures
-                                .len()
-                                .saturating_mul(core::mem::size_of::<Upvalue>()),
-                        )
-                        .saturating_add(
-                            c.partial_args
-                                .len()
-                                .saturating_mul(core::mem::size_of::<Data>()),
-                        ),
-                );
+                charge_or_fail!(core::mem::size_of::<Closure>()
+                    .saturating_add(
+                        c.captures
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Upvalue>()),
+                    )
+                    .saturating_add(
+                        c.partial_args
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Data>()),
+                    ));
+                check_node_cap!(c.partial_args.len());
                 for arg in &c.partial_args {
                     stack.push(Work::Owned(arg.clone()));
                 }
@@ -795,8 +887,9 @@ fn charge_shared_data_bytes(
                     match up {
                         Upvalue::Strong(cell) => {
                             if visited_cells.insert(cell.id()) {
-                                bytes = bytes.saturating_add(core::mem::size_of::<UpvalueCell>());
+                                charge_or_fail!(core::mem::size_of::<UpvalueCell>());
                                 if let Some(v) = lock_unpoisoned(&cell.slot).clone() {
+                                    check_node_cap!(1);
                                     stack.push(Work::Owned(v));
                                 }
                             }
@@ -804,13 +897,24 @@ fn charge_shared_data_bytes(
                         Upvalue::WeakGroup { group, .. } => {
                             if let Some(strong) = group.upgrade() {
                                 if visited_groups.insert(strong.id()) {
-                                    let vals: Vec<Data> = lock_unpoisoned(&strong.slots)
-                                        .iter()
-                                        .filter_map(|o| o.clone())
-                                        .collect();
-                                    for v in vals {
-                                        stack.push(Work::Owned(v));
+                                    let guard = lock_unpoisoned(&strong.slots);
+                                    let non_empty = guard.iter().filter(|o| o.is_some()).count();
+                                    if visits
+                                        .saturating_add(stack.len())
+                                        .saturating_add(non_empty)
+                                        > MAX_PAR_OUTPUT_NODES
+                                    {
+                                        drop(guard);
+                                        return Err(HostError::Runtime(Trace::error(
+                                            "Resource",
+                                            "Parallel output exceeded value node budget",
+                                            vec![],
+                                        )));
                                     }
+                                    for v in guard.iter().flatten() {
+                                        stack.push(Work::Owned(v.clone()));
+                                    }
+                                    drop(guard);
                                 }
                             }
                         }
@@ -818,50 +922,74 @@ fn charge_shared_data_bytes(
                 }
                 for grp in &c.rec_groups {
                     if visited_groups.insert(grp.id()) {
-                        let vals: Vec<Data> = lock_unpoisoned(&grp.slots)
-                            .iter()
-                            .filter_map(|o| o.clone())
-                            .collect();
-                        for v in vals {
-                            stack.push(Work::Owned(v));
+                        let guard = lock_unpoisoned(&grp.slots);
+                        let non_empty = guard.iter().filter(|o| o.is_some()).count();
+                        if visits
+                            .saturating_add(stack.len())
+                            .saturating_add(non_empty)
+                            > MAX_PAR_OUTPUT_NODES
+                        {
+                            drop(guard);
+                            return Err(HostError::Runtime(Trace::error(
+                                "Resource",
+                                "Parallel output exceeded value node budget",
+                                vec![],
+                            )));
                         }
+                        for v in guard.iter().flatten() {
+                            stack.push(Work::Owned(v.clone()));
+                        }
+                        drop(guard);
                     }
                 }
             }
             Data::PartialBuiltin(pb) => {
+                charge_or_fail!(pb
+                    .args()
+                    .len()
+                    .saturating_add(2)
+                    .saturating_mul(core::mem::size_of::<Data>()));
+                check_node_cap!(pb.args().len());
                 for arg in pb.args() {
                     stack.push(Work::Owned(arg.clone()));
                 }
             }
-            Data::List(xs) => {
-                for x in xs.iter() {
-                    stack.push(Work::Owned(x.clone()));
-                }
-            }
+            Data::List(_) => unreachable!("Data::List handled above"),
             Data::Tuple(xs) => {
+                charge_or_fail!(xs.len().saturating_mul(core::mem::size_of::<Data>()));
+                check_node_cap!(xs.len());
                 for x in xs.iter() {
                     stack.push(Work::Owned(x.clone()));
                 }
             }
             Data::Record(r) => {
+                charge_or_fail!(r.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                check_node_cap!(r.len());
                 for (k, v) in r.iter() {
-                    bytes = bytes.saturating_add(k.len());
+                    charge_or_fail!(k.len());
                     stack.push(Work::Owned(v.clone()));
                 }
             }
             Data::Map(m) => {
+                charge_or_fail!(m
+                    .len()
+                    .saturating_mul(core::mem::size_of::<Data>() * 2 + 24));
+                check_node_cap!(m.len().saturating_mul(2));
                 for (k, v) in m.iter() {
                     stack.push(Work::Owned(k.clone()));
                     stack.push(Work::Owned(v.clone()));
                 }
             }
             Data::Set(s) => {
+                charge_or_fail!(s.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                check_node_cap!(s.len());
                 for x in s.iter() {
                     stack.push(Work::Owned(x.clone()));
                 }
             }
             Data::Label(l) => {
-                bytes = bytes.saturating_add(l.0.len());
+                charge_or_fail!(l.0.len().saturating_add(core::mem::size_of::<Data>()));
+                check_node_cap!(1);
                 stack.push(Work::Owned(l.1.clone()));
             }
             _ => {}
@@ -1564,6 +1692,136 @@ mod r2_h5_tests {
         let (chk_mut, _) =
             check_par_safety(&Data::Closure(Box::new(holder)), &[Data::Unit], Some(10_000));
         assert!(matches!(chk_mut, ParSafetyCheck::SharedMutOrCont));
+    }
+
+    #[test]
+    fn wave12a_par_list_slice_accounting_and_safety_alignment() {
+        use crate::common::{HostFnHandle, ListSlice};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. `charge_shared_data_bytes` on `Owned`: charges elements + heap backing.
+        let owned = Data::List(ListSlice::new(vec![
+            Data::string("x".repeat(1024)),
+            Data::Integer(1),
+        ]));
+        let mem_owned = AtomicUsize::new(8192);
+        charge_shared_data_bytes(&owned, &mem_owned).expect("owned list fits in 8 KiB");
+        let used_owned = 8192 - mem_owned.load(Ordering::Acquire);
+        assert_eq!(
+            used_owned,
+            core::mem::size_of::<Data>() + 2 * core::mem::size_of::<Data>() + 1024
+        );
+
+        // 2. `charge_shared_data_bytes` on `SliceSmall`: must charge hidden backing
+        //    bytes outside the visible slice window and deduplicate multiple views.
+        let backing = ListSlice::new(vec![
+            Data::string("y".repeat(2048)),
+            Data::Integer(10),
+            Data::Integer(20),
+        ]);
+        let small_slice = backing.slice_with_alloc(1, 2).0;
+        drop(backing);
+        let tight_small = AtomicUsize::new(512);
+        let err_small = charge_shared_data_bytes(&Data::List(small_slice.clone()), &tight_small)
+            .expect_err("SliceSmall pinning hidden 2 KiB string must trip 512-byte budget");
+        assert!(matches!(err_small, HostError::Runtime(t) if t.kind() == "Resource"));
+        assert_eq!(tight_small.load(Ordering::Acquire), 512);
+
+        let roomy_small = AtomicUsize::new(8192);
+        let dup_slices = Data::tuple(vec![
+            Data::List(small_slice.clone()),
+            Data::List(small_slice),
+        ]);
+        charge_shared_data_bytes(&dup_slices, &roomy_small)
+            .expect("two slices sharing one backing fit in 8 KiB");
+        let used_dup = 8192 - roomy_small.load(Ordering::Acquire);
+        let expected_dup = core::mem::size_of::<Data>()
+            + 2 * core::mem::size_of::<Data>()
+            + 3 * core::mem::size_of::<Data>()
+            + 2048;
+        assert_eq!(
+            used_dup, expected_dup,
+            "shared SliceSmall backing must be billed once rather than twice"
+        );
+
+        // 3. `charge_shared_data_bytes` on `SliceLarge` (`LargeListSlice`):
+        //    distinct descriptors over the same window are each billed once while
+        //    cloned descriptors and the shared backing are deduplicated.
+        let large_backing = ListSlice::new(vec![
+            Data::Integer(1),
+            Data::Integer(2),
+            Data::Integer(3),
+            Data::Integer(4),
+        ]);
+        let distinct_count = 12usize;
+        let large_views: Vec<Data> = (0..distinct_count)
+            .map(|_| Data::List(large_backing.slice_large_for_test(1, 3)))
+            .collect();
+        drop(large_backing);
+        let desc_bytes = match &large_views[0] {
+            Data::List(ls) => ls.large_descriptor_bytes(),
+            _ => unreachable!(),
+        };
+        assert!(desc_bytes > 0);
+        let mut tuple_elems = Vec::with_capacity(distinct_count + 1);
+        tuple_elems.extend(large_views.iter().cloned());
+        tuple_elems.push(large_views[0].clone());
+        let large_tuple = Data::tuple(tuple_elems);
+
+        let expected_large = core::mem::size_of::<Data>()
+            + (distinct_count + 1) * core::mem::size_of::<Data>()
+            + 4 * core::mem::size_of::<Data>()
+            + distinct_count * desc_bytes;
+        let roomy_large = AtomicUsize::new(expected_large + 4096);
+        charge_shared_data_bytes(&large_tuple, &roomy_large)
+            .expect("SliceLarge views fit in roomy budget");
+        let used_large = (expected_large + 4096) - roomy_large.load(Ordering::Acquire);
+        assert_eq!(used_large, expected_large);
+
+        let tight_large = AtomicUsize::new(expected_large - desc_bytes);
+        let err_large = charge_shared_data_bytes(&large_tuple, &tight_large)
+            .expect_err("tight budget missing one LargeListSlice descriptor must fail");
+        assert!(matches!(err_large, HostError::Runtime(t) if t.kind() == "Resource"));
+        assert_eq!(tight_large.load(Ordering::Acquire), expected_large - desc_bytes);
+
+        // 4. `check_par_safety` walks `backing_slice()` for `Owned`, `SliceSmall`
+        //    (both shallow <= 16 and wide > 16), and `SliceLarge`, catching hidden
+        //    impure handles outside the visible slice window.
+        let impure = Data::HostFn(HostFnHandle::new_impure("impure", Ok));
+        let owned_unsafe = Data::List(ListSlice::new(vec![impure.clone(), Data::Integer(1)]));
+        let (chk_owned, _) = check_par_safety(&Data::Unit, &[owned_unsafe], Some(10_000));
+        assert_eq!(chk_owned, ParSafetyCheck::SharedMutOrCont);
+
+        // Shallow backing (len 3 <= 16): visible slice `[1]` hides `impure` at index 0.
+        let shallow_backing = ListSlice::new(vec![impure.clone(), Data::Integer(1), Data::Integer(2)]);
+        let shallow_small = Data::List(shallow_backing.slice_with_alloc(1, 2).0);
+        let (chk_shallow_small, _) = check_par_safety(&Data::Unit, &[shallow_small], Some(10_000));
+        assert_eq!(chk_shallow_small, ParSafetyCheck::SharedMutOrCont);
+
+        // Wide backing (len 32 > 16): visible slice `[1..30]` hides `impure` at index 0.
+        let mut wide_elems = vec![Data::Integer(7); 32];
+        wide_elems[0] = impure;
+        let wide_backing = ListSlice::new(wide_elems);
+        let wide_small = Data::List(wide_backing.slice_with_alloc(1, 30).0);
+        let wide_large = Data::List(wide_backing.slice_large_for_test(1, 5));
+        let (chk_wide_small, _) = check_par_safety(&Data::Unit, &[wide_small], Some(10_000));
+        assert_eq!(chk_wide_small, ParSafetyCheck::SharedMutOrCont);
+        let (chk_wide_large, _) = check_par_safety(&Data::Unit, &[wide_large], Some(10_000));
+        assert_eq!(chk_wide_large, ParSafetyCheck::SharedMutOrCont);
+
+        // 5. Many overlapping clean slices over one 2,000-element backing deduplicate
+        //    by `backing_ptr()` in O(N) instead of O(slices * N).
+        let clean_backing = ListSlice::new((0..2_000i64).map(Data::Integer).collect());
+        let overlapping: Vec<Data> = (0..500)
+            .map(|i| Data::List(clean_backing.slice_with_alloc(i, 1_500 + i).0))
+            .collect();
+        let (chk_clean, steps_clean) = check_par_safety(&Data::Unit, &overlapping, Some(10_000));
+        assert_eq!(chk_clean, ParSafetyCheck::Clean);
+        assert!(
+            steps_clean < 200,
+            "overlapping slices over one backing must deduplicate in O(N), used {} steps",
+            steps_clean
+        );
     }
 }
 

@@ -985,7 +985,7 @@ fn vm_and_par_redteam_round_2_all_p0_p1_p2_regressions() {
         let mut h = Host::sandbox(20_000)
             .with_max_parallel_threads(4)
             .with_par()
-            .with_io(&mut defer_log);
+            .with_stdout(&mut defer_log);
         h.eval_str(
             r#"
 use std.par.{ par-map }
@@ -1015,7 +1015,7 @@ par-map (_ -> spin 4000) (range 0 200)
             .with_memory_budget(256 * 1024)
             .with_max_parallel_threads(4)
             .with_par()
-            .with_io(&mut mem_defer_log);
+            .with_stdout(&mut mem_defer_log);
         h.eval_str(
             r#"
 use std.par.{ par-map }
@@ -1149,7 +1149,7 @@ end
     // P1-6: Exact LIFO defer order when inner `dispatch_restart` cleanup raises unhandled error.
     let mut lifo_log: Vec<u8> = Vec::new();
     let lifo_res = {
-        let mut h = Host::new().with_io(&mut lifo_log);
+        let mut h = Host::new().with_stdout(&mut lifo_log);
         h.eval_str(
             r#"
 effect Write
@@ -1194,7 +1194,7 @@ handle do f () end with k do | raise "go" -> k.restart :recover () end
     // P1-8: Aborted handler continuation `defer` runs even when handler's own `defer` captures `k`.
     let mut abort_k_log: Vec<u8> = Vec::new();
     let abort_val = {
-        let mut h = Host::new().with_io(&mut abort_k_log);
+        let mut h = Host::new().with_stdout(&mut abort_k_log);
         h.eval_str(
             r#"
 effect Write
@@ -1223,7 +1223,7 @@ end
     // P2-9: Both `d2` and `d1` run on StackOverflow at exact `max_frames - 1` (neither dropped).
     let mut so_log: Vec<u8> = Vec::new();
     let so_res = {
-        let mut h = Host::new().with_max_frames(12).with_io(&mut so_log);
+        let mut h = Host::new().with_max_frames(12).with_stdout(&mut so_log);
         h.eval_str(
             r#"
 effect Write
@@ -1322,7 +1322,7 @@ loop-d 500
     // to parent, and suppresses untrusted parent defer on parallel Budget exhaustion.
     let mut async_defer_log: Vec<u8> = Vec::new();
     let async_err = {
-        let mut h = Host::sandbox(12_000).with_par().with_io(&mut async_defer_log);
+        let mut h = Host::sandbox(12_000).with_par().with_stdout(&mut async_defer_log);
         drive_ready(h.eval_str_async(
             r#"
 use std.par.{ par-map }
@@ -1368,7 +1368,7 @@ par-map (_ -> spin 5000) [1, 2, 3, 4]
     let mut spoof_log: Vec<u8> = Vec::new();
     let spoof_err = {
         let mut h = Host::sandbox(100_000)
-            .with_io(&mut spoof_log)
+            .with_stdout(&mut spoof_log)
             .on_effect::<GuestFail, (), _>(|GuestFail(msg)| Err(msg));
         h.eval_str(
             r#"
@@ -1468,7 +1468,7 @@ x
     // R3-8 (P1): Nested aborted handlers run innermost deferred cleanups.
     let mut nested_log: Vec<u8> = Vec::new();
     let nested_val = {
-        let mut h = Host::new().with_io(&mut nested_log);
+        let mut h = Host::new().with_stdout(&mut nested_log);
         h.eval_str(
             r#"
 effect Write
@@ -1500,7 +1500,7 @@ end
     // the handler's own defer captured `k`.
     let mut restart_k_log: Vec<u8> = Vec::new();
     let restart_k_val = {
-        let mut h = Host::new().with_io(&mut restart_k_log);
+        let mut h = Host::new().with_stdout(&mut restart_k_log);
         h.eval_str(
             r#"
 effect Write
@@ -1535,7 +1535,7 @@ end
     // in their defers during error unwinding.
     let mut lifo2_log: Vec<u8> = Vec::new();
     let lifo2_err = {
-        let mut h = Host::new().with_io(&mut lifo2_log);
+        let mut h = Host::new().with_stdout(&mut lifo2_log);
         h.eval_str(
             r#"
 effect Write
@@ -2076,10 +2076,10 @@ end
     let mut sess = Session::with_prelude()
         .unwrap()
         .with_memory_budget(64 * 1024)
-        .with_allow_macros(false);
+        .with_macros(false);
     assert!(
         sess.eval_str("macro bad = [x] -> x").is_err(),
-        "Session::with_allow_macros(false) must reject user macros"
+        "Session::with_macros(false) must reject user macros"
     );
     let mem_err = sess
         .eval_str("grow = n s -> if n == 0 do s else grow (n - 1) (s ~ s) end\ngrow 18 \"x\"")

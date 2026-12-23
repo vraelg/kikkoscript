@@ -24,13 +24,17 @@ pub const MAX_CAPTURE_PARAM_BYTES: usize = 4096;
 /// `rule` selects the active line-token grammar rule (e.g., `ground`,
 /// `in_block_comment`, `in_heredoc`), `params` carries optional dynamic
 /// delimiter parameters (`$0`, `$1`, ...) for parameterized Raku grammar rules,
-/// and `stack` stores enclosing parent states for nested modes. Empty `params`
-/// and `stack` allocate zero heap bytes in the common ground state.
+/// `stack` stores up to [`MAX_LEXER_STATE_STACK`] enclosing parent states for
+/// nested modes, and `overflow_depth` tracks saturating additional nesting
+/// depth beyond `MAX_LEXER_STATE_STACK` so deep nested delimiters balance
+/// accurately without unbounded stack growth. Empty `params` and `stack`
+/// allocate zero heap bytes in the common ground state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LexerState {
     pub rule: RuleId,
     pub params: Vec<String>,
     pub stack: Vec<(RuleId, Vec<String>)>,
+    pub overflow_depth: u32,
 }
 
 impl LexerState {
@@ -40,6 +44,7 @@ impl LexerState {
             rule,
             params: Vec::new(),
             stack: Vec::new(),
+            overflow_depth: 0,
         }
     }
 
@@ -49,23 +54,32 @@ impl LexerState {
             rule,
             params,
             stack: Vec::new(),
+            overflow_depth: 0,
         }
     }
 
-    /// Pushes the current `(rule, params)` onto `stack` (up to `MAX_LEXER_STATE_STACK`)
-    /// and enters `(next_rule, next_params)`.
+    /// Pushes the current `(rule, params)` onto `stack` (up to
+    /// [`MAX_LEXER_STATE_STACK`]), incrementing saturating `overflow_depth`
+    /// once `stack` is full, and enters `(next_rule, next_params)`.
     pub fn push_mode(&mut self, next_rule: RuleId, next_params: Vec<String>) {
-        if self.stack.len() < MAX_LEXER_STATE_STACK {
+        if self.overflow_depth == 0 && self.stack.len() < MAX_LEXER_STATE_STACK {
             let prev_rule = self.rule;
             let prev_params = core::mem::take(&mut self.params);
             self.stack.push((prev_rule, prev_params));
+        } else {
+            self.overflow_depth = self.overflow_depth.saturating_add(1);
         }
         self.rule = next_rule;
         self.params = next_params;
     }
 
-    /// Pops the enclosing `(rule, params)` from `stack`, or resets to `fallback_ground`.
+    /// Decrements `overflow_depth` if non-zero; otherwise pops the enclosing
+    /// `(rule, params)` from `stack`, or resets to `fallback_ground`.
     pub fn pop_mode(&mut self, fallback_ground: RuleId) {
+        if self.overflow_depth > 0 {
+            self.overflow_depth -= 1;
+            return;
+        }
         if let Some((prev_rule, prev_params)) = self.stack.pop() {
             self.rule = prev_rule;
             self.params = prev_params;
@@ -80,7 +94,8 @@ impl LexerState {
 /// incremental line lexing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransitionTarget {
-    /// Switch directly to `target_rule` with optional fixed `params`, clearing `stack`.
+    /// Switch directly to `target_rule` with optional fixed `params`, clearing
+    /// `stack` and resetting `overflow_depth` to `0`.
     Fixed {
         target_rule: RuleId,
         params: Vec<String>,
@@ -760,6 +775,7 @@ impl IncrementalHighlighter {
                 params,
             } => {
                 state.stack.clear();
+                state.overflow_depth = 0;
                 state.rule = *target_rule;
                 state.params = params.clone();
             }

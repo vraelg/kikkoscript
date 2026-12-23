@@ -2024,16 +2024,8 @@ impl Unifier {
     }
 
     /// Returns `(may_match, may_fail)` describing whether a runtime value of
-    /// type `ty` can equal the exact singleton/unit literal `lit_ty` and/or
-    /// differ from it.
-    pub(in crate::compiler::unify) fn ty_exact_lit_outcome(&self, ty: &Ty, lit_ty: &Ty) -> (bool, bool) {
-        let Some(lit) = ExactLitRef::from_ty(lit_ty) else {
-            return (true, true);
-        };
-        let mut ctx = RepWalkCtx::new();
-        self.ty_exact_lit_outcome_inner(ty, lit, 0, &mut ctx)
-    }
-
+    /// type `ty` can equal the exact singleton/unit literal `lit` and/or
+    /// differ from it, metering traversal and string comparisons in `ctx`.
     pub(super) fn ty_exact_lit_outcome_inner(
         &self,
         ty: &Ty,
@@ -2339,17 +2331,17 @@ impl Unifier {
         }
     }
 
-    /// Returns `true` when runtime values of types `a` and `b` may overlap,
-    /// inspecting underlying `TypeDef::Alias`, `TypeDef::Contract`, and
-    /// `TypeDef::Record` representations (including sealed `opaque` defs) under
-    /// a strict shared step budget and active-alias cycle guard, failing closed
-    /// (`true`) on ambiguity, cycle, or budget exhaustion.
-    pub(in crate::compiler::unify) fn types_may_overlap(&self, a: &Ty, b: &Ty) -> bool {
-        let mut ctx = RepWalkCtx::new();
-        self.rep_view_may_overlap(RepView::Ty(a), RepView::Ty(b), 0, &mut ctx)
-    }
-
-    fn types_may_overlap_metered(&self, a: &Ty, b: &Ty) -> (bool, usize) {
+    /// Returns `(may_overlap, consumed_steps)` describing whether runtime values
+    /// of types `a` and `b` may overlap, inspecting underlying `TypeDef::Alias`,
+    /// `TypeDef::Contract`, and `TypeDef::Record` representations (including
+    /// sealed `opaque` defs) under a strict shared step budget and active-alias
+    /// cycle guard, failing closed (`true`) on ambiguity, cycle, or budget
+    /// exhaustion.
+    pub(in crate::compiler::unify) fn types_may_overlap_metered(
+        &self,
+        a: &Ty,
+        b: &Ty,
+    ) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
         let hit = self.rep_view_may_overlap(RepView::Ty(a), RepView::Ty(b), 0, &mut ctx);
         (hit, ctx.consumed_steps(REP_WALK_BUDGET))
@@ -3723,7 +3715,22 @@ impl Unifier {
                 if let Ty::Intersection(lhs_members) = lhs {
                     return self.check_subtype_inter_inter(&lhs_members, &rhs_members, span);
                 }
+                const LIMIT_MSG: &str =
+                    "Type inference exceeded unification complexity limit while checking intersection subtype";
                 for m in &rhs_members {
+                    if !self.is_o1_subtype_fast_path(&lhs, m, self.limits.silent_mismatch_depth > 0)
+                    {
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let cap = rem.saturating_add(1);
+                        let lhs_cost = self.ty_dag_cost_capped(&lhs, cap);
+                        let m_cost = self.ty_dag_cost_capped(m, cap.saturating_sub(lhs_cost));
+                        crate::compiler::unify::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            lhs_cost.saturating_add(m_cost),
+                            LIMIT_MSG,
+                            span,
+                        )?;
+                    }
                     self.check_subtype(&lhs, m, span)?;
                 }
                 Ok(())
@@ -3740,7 +3747,7 @@ impl Unifier {
 
             // Literal singletons: `"a" <: "a"`, `"a" <: String`, `0 <: Int`, `True <: Bool`.
             (Ty::Singleton(s1), Ty::Singleton(s2)) => {
-                if s1 == s2 {
+                if self.singleton_eq_metered(&s1, &s2, span)? {
                     Ok(())
                 } else {
                     Err(self.format_set_mismatch(
@@ -3936,7 +3943,11 @@ impl Unifier {
         self.check_effect_subtype(&EffectRow::Empty, effect, span)
     }
 
-    fn resolve_ty_metered_subtype(&mut self, ty: &Ty, span: &Span) -> Result<Ty, Syntax> {
+    pub(in crate::compiler::unify) fn resolve_ty_metered_subtype(
+        &mut self,
+        ty: &Ty,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
         let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
         let start = crate::compiler::unify::MAX_RESOLVE_NODES.min(rem.saturating_add(1));
         let mut budget = start;
@@ -4025,12 +4036,29 @@ impl Unifier {
         rhs_members: &[Ty],
         span: &Span,
     ) -> Result<(), Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while checking intersection subtype";
         let mut used = vec![false; lhs_members.len()];
         for rm in rhs_members {
             let mut matched_single = false;
             let mut budget_err: Option<Syntax> = None;
             self.with_silent_mismatch(|u| {
                 for (idx, lm) in lhs_members.iter().enumerate() {
+                    if !u.is_o1_subtype_fast_path(lm, rm, true) {
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(u.limits.unify_steps);
+                        let cap = rem.saturating_add(1);
+                        let lm_cost = u.ty_dag_cost_capped(lm, cap);
+                        let rm_cost = u.ty_dag_cost_capped(rm, cap.saturating_sub(lm_cost));
+                        if let Err(err) = crate::compiler::unify::cost::charge_unify_steps(
+                            &mut u.limits.unify_steps,
+                            lm_cost.saturating_add(rm_cost),
+                            LIMIT_MSG,
+                            span,
+                        ) {
+                            budget_err = Some(err);
+                            break;
+                        }
+                    }
                     let mark = u.begin_trail();
                     match u.check_subtype(lm, rm, span) {
                         Ok(()) => {
@@ -4053,6 +4081,23 @@ impl Unifier {
                 return Err(err);
             }
             if !matched_single {
+                let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let cap = rem.saturating_add(1);
+                let mut fallback_cost = self.ty_dag_cost_capped(rm, cap);
+                for lm in lhs_members {
+                    if fallback_cost >= cap {
+                        break;
+                    }
+                    fallback_cost = fallback_cost.saturating_add(
+                        self.ty_dag_cost_capped(lm, cap.saturating_sub(fallback_cost)),
+                    );
+                }
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    fallback_cost,
+                    LIMIT_MSG,
+                    span,
+                )?;
                 self.check_subtype(&Ty::Intersection(lhs_members.to_vec()), rm, span)?;
             }
         }
@@ -4074,6 +4119,8 @@ impl Unifier {
         rhs: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while checking intersection subtype";
         let mut resolved_lhs_members = Vec::with_capacity(lhs_members.len());
         for m in lhs_members {
             resolved_lhs_members.push(self.resolve_ty_metered_subtype(m, span)?);
@@ -4099,6 +4146,21 @@ impl Unifier {
         let mut budget_err: Option<Syntax> = None;
         self.with_silent_mismatch(|u| {
             for (idx, m) in lhs_members.iter().enumerate() {
+                if !u.is_o1_subtype_fast_path(m, rhs, true) {
+                    let rem = MAX_UNIFY_STEPS.saturating_sub(u.limits.unify_steps);
+                    let cap = rem.saturating_add(1);
+                    let m_cost = u.ty_dag_cost_capped(m, cap);
+                    let rhs_cost = u.ty_dag_cost_capped(rhs, cap.saturating_sub(m_cost));
+                    if let Err(err) = crate::compiler::unify::cost::charge_unify_steps(
+                        &mut u.limits.unify_steps,
+                        m_cost.saturating_add(rhs_cost),
+                        LIMIT_MSG,
+                        span,
+                    ) {
+                        budget_err = Some(err);
+                        break;
+                    }
+                }
                 let mark = u.begin_trail();
                 match u.check_subtype(m, rhs, span) {
                     Ok(()) => {
@@ -5427,5 +5489,155 @@ mod r22_r23_subtype_metering_tests {
             u_var.limits.unify_steps - before_var >= 200,
             "expected variant subtyping to charge f1.len() + f2.len() steps"
         );
+    }
+
+    #[test]
+    fn w12a_singleton_eq_charges_str_cost_in_subtype_and_unify() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = crate::compiler::hoist::HoistMeta::default();
+
+        // Two distinct allocations with identical long content force byte comparison.
+        let s1 = Ty::singleton_str("s".repeat(64 * 120));
+        let s2 = Ty::singleton_str("s".repeat(64 * 120));
+        let k1 = Ty::singleton_keyword("k".repeat(64 * 120));
+        let k2 = Ty::singleton_keyword("k".repeat(64 * 120));
+
+        // 1. `check_subtype` charges `str_cost` on direct singleton equality.
+        let mut u_sub = Unifier::new(&meta);
+        let before_sub = u_sub.limits.unify_steps;
+        u_sub
+            .check_subtype(&s1, &s2, &span)
+            .expect("equal long string singletons fit within MAX_UNIFY_STEPS");
+        assert!(
+            u_sub.limits.unify_steps - before_sub >= 110,
+            "check_subtype must charge str_cost on direct string singleton equality, got {}",
+            u_sub.limits.unify_steps - before_sub
+        );
+        let before_kw = u_sub.limits.unify_steps;
+        u_sub
+            .check_subtype(&k1, &k2, &span)
+            .expect("equal long keyword singletons fit within MAX_UNIFY_STEPS");
+        assert!(
+            u_sub.limits.unify_steps - before_kw >= 110,
+            "check_subtype must charge str_cost on direct keyword singleton equality"
+        );
+
+        let mut u_sub_near = Unifier::new(&meta);
+        u_sub_near.limits.unify_steps = MAX_UNIFY_STEPS - 20;
+        let sub_err = u_sub_near
+            .check_subtype(&s1, &s2, &span)
+            .expect_err("check_subtype on long string singletons near limit must fail closed");
+        assert!(sub_err.reason().contains("complexity limit"));
+
+        // 2. `unify` (`unify_inner`) also charges `str_cost` on direct singleton equality.
+        let mut u_uni = Unifier::new(&meta);
+        let before_uni = u_uni.limits.unify_steps;
+        u_uni
+            .unify(&s1, &s2, &span)
+            .expect("unifying equal long string singletons fits within MAX_UNIFY_STEPS");
+        assert!(
+            u_uni.limits.unify_steps - before_uni >= 110,
+            "unify_inner must charge str_cost on direct string singleton equality, got {}",
+            u_uni.limits.unify_steps - before_uni
+        );
+
+        let mut u_uni_near = Unifier::new(&meta);
+        u_uni_near.limits.unify_steps = MAX_UNIFY_STEPS - 20;
+        let uni_err = u_uni_near
+            .unify(&k1, &k2, &span)
+            .expect_err("unify on long keyword singletons near limit must fail closed");
+        assert!(uni_err.reason().contains("complexity limit"));
+
+        // 3. Different-length singletons reject in O(1) without scanning bytes.
+        let short_s = Ty::singleton_str("short");
+        let mut u_diff = Unifier::new(&meta);
+        let before_diff = u_diff.limits.unify_steps;
+        assert!(u_diff.unify(&s1, &short_s, &span).is_err());
+        assert!(
+            u_diff.limits.unify_steps - before_diff < 10,
+            "mismatched-length singleton comparison must stay O(1)"
+        );
+    }
+
+    #[test]
+    fn w12a_right_intersection_and_inter_inter_meter_per_pair_dag_cost() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = crate::compiler::hoist::HoistMeta::default();
+
+        // Build a nontrivial tuple type with ~80 nodes.
+        let inner = Ty::Tuple(vec![Ty::Int; 16]);
+        let big = Ty::Tuple(vec![inner.clone(), inner.clone(), inner.clone(), inner]);
+
+        // 1. Right-intersection `(lhs, Ty::Intersection([r1, r2]))` meters per-pair DAG cost.
+        let rhs_inter = Ty::Intersection(vec![big.clone(), big.clone()]);
+        let mut u_rhs = Unifier::new(&meta);
+        let before_rhs = u_rhs.limits.unify_steps;
+        u_rhs
+            .check_subtype(&big, &rhs_inter, &span)
+            .expect("right-intersection check within budget must succeed");
+        assert!(
+            u_rhs.limits.unify_steps - before_rhs >= 200,
+            "right-intersection must charge per-pair DAG cost, got {}",
+            u_rhs.limits.unify_steps - before_rhs
+        );
+
+        let mut u_rhs_near = Unifier::new(&meta);
+        u_rhs_near.limits.unify_steps = MAX_UNIFY_STEPS - 15;
+        let rhs_err = u_rhs_near
+            .check_subtype(&big, &rhs_inter, &span)
+            .expect_err("right-intersection near MAX_UNIFY_STEPS must fail closed");
+        assert!(rhs_err.reason().contains("complexity limit"));
+
+        // 2. Intersection-intersection `(Ty::Intersection, Ty::Intersection)` meters per-pair DAG cost.
+        let lhs_inter = Ty::Intersection(vec![
+            Ty::Named("OpaqueLeft".to_string(), vec![big.clone()]),
+            big.clone(),
+        ]);
+        let mut u_ii = Unifier::new(&meta);
+        let before_ii = u_ii.limits.unify_steps;
+        u_ii
+            .check_subtype(&lhs_inter, &rhs_inter, &span)
+            .expect("inter-inter check within budget must succeed");
+        assert!(
+            u_ii.limits.unify_steps - before_ii >= 200,
+            "check_subtype_inter_inter must charge per-pair DAG cost, got {}",
+            u_ii.limits.unify_steps - before_ii
+        );
+
+        let mut u_ii_near = Unifier::new(&meta);
+        u_ii_near.limits.unify_steps = MAX_UNIFY_STEPS - 15;
+        let ii_err = u_ii_near
+            .check_subtype(&lhs_inter, &rhs_inter, &span)
+            .expect_err("check_subtype_inter_inter near MAX_UNIFY_STEPS must fail closed");
+        assert!(ii_err.reason().contains("complexity limit"));
+    }
+
+    #[test]
+    fn w12a_box_mono_ty_caps_skolem_name_length_and_charges_str_cost() {
+        let meta = crate::compiler::hoist::HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Short skolem (<= 256 bytes) stays unboxed.
+        let short_sk = Ty::Skolem(1, "alpha".to_string());
+        let boxed_short = u.box_mono_ty(short_sk.clone());
+        assert_eq!(boxed_short, short_sk);
+
+        // Long skolem (> 256 bytes) is boxed behind a `Ty::Var` link and charges `str_cost`.
+        let long_name = "s".repeat(64 * 20);
+        let before = u.limits.unify_steps;
+        let boxed_long = u.box_mono_ty(Ty::Skolem(2, long_name.clone()));
+        assert!(
+            matches!(boxed_long, Ty::Var(_)),
+            "long Ty::Skolem (>256 bytes) must be boxed behind Ty::Var, got {:?}",
+            boxed_long
+        );
+        assert!(
+            u.limits.unify_steps - before >= 18,
+            "box_mono_ty must charge str_cost for long Ty::Skolem, got {}",
+            u.limits.unify_steps - before
+        );
+        assert_eq!(u.prune_ty_ref(&boxed_long), &Ty::Skolem(2, long_name));
     }
 }

@@ -48,10 +48,11 @@
 //! 5. **Desugaring & Hoisting**: resolves lexical scopes, captures, and module
 //!    exports into a scoped syntax tree (`SST`).
 //! 6. **Static Type Checking, Trait Elaboration & Exhaustiveness**: checks
-//!    Dotty-style Hybrid B types (strict Hindley-Milner + Leijen Scoped Labels +
-//!    explicit opt-in `A | B` unions + flow-sensitive occurrence typing),
-//!    closed/open Koka effect rows, static traits elaborated to pure records of
-//!    functions, and Maranget pattern exhaustiveness.
+//!    Dotty-style Hybrid B types (strict Hindley-Milner + strictly nominal
+//!    `record`/`opaque record` types with unified `HasFields` structural
+//!    constraints + explicit opt-in `A | B` unions + flow-sensitive occurrence
+//!    typing), closed/open Koka effect rows, static traits elaborated to pure
+//!    records of functions, and Maranget pattern exhaustiveness.
 //! 7. **Vaporization & Bytecode Generation**: performs backward last-use
 //!    liveness analysis (`Opcode::Move`), peephole superinstruction fusion, and
 //!    emits a verified [`Lambda`].
@@ -112,9 +113,9 @@ pub use common::{
         TraceEvent, TraceEventKind, TransitionTarget, ViewportHighlights,
     },
     BytecodeError, Bytes, Closure, Data, EffectRow, EffectTag, EffectType, FieldRow, FloatArray,
-    HostFnHandle, InferredType, Inject, InvalidOpcodeError, MacroOrigin, Module, ModuleLoadError,
-    PackageEntry, Rat, RecordData, RegexCompileError, Scheme, Source, Span, SpanKey, Ty,
-    UserDataHandle, VarKind, VerifyError,
+    HostFnHandle, InferredType, Inject, InvalidOpcodeError, KkBytes, KkStr, MacroOrigin, Module,
+    ModuleLoadError, PackageEntry, Rat, RecordData, RegexCompileError, Scheme, Source, Span,
+    SpanKey, Ty, UserDataHandle, VarKind, VerifyError,
 };
 pub use compiler::{
     compile_module_tree,
@@ -276,6 +277,8 @@ const _: () = {
     assert_send_sync::<CompiledModule>();
     assert_send_sync::<CompiledGrammar>();
     assert_send_sync::<IncrementalHighlighter>();
+    assert_send_sync::<KkStr>();
+    assert_send_sync::<KkBytes>();
     assert_send_sync::<json::JsonValue>();
 
     assert_error::<Syntax>();

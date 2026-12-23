@@ -1094,7 +1094,7 @@ end
     //    with trace kind `"Budget"` (skipping untrusted user `defer` cleanups).
     let mut redos_log = Vec::new();
     let redos_err = {
-        let mut sandbox = kikkoscript::Host::sandbox(5_000).with_io(&mut redos_log);
+        let mut sandbox = kikkoscript::Host::sandbox(5_000).with_stdout(&mut redos_log);
         sandbox.eval_str(
             r#"
 effect Write

@@ -202,7 +202,7 @@ fn host_sandbox_typed_effects_kebab_records_and_restarts() {
 
     let result: (String, Option<String>, Option<String>, String, bool, bool, i64) = {
         let mut host = Host::new()
-            .with_io(&mut io_out)
+            .with_stdout(&mut io_out)
             .with_env_map(env)
             .with_read_root(&jailed_root)
             .on_effect::<Log, (), _>(|entry| {
@@ -611,7 +611,7 @@ Write (env-tag ~ ":" ~ to-string recovered)
         let mut live_host = Host::sandbox(100_000)
             .with_env_map(env)
             .with_seed(1337)
-            .with_io(&mut out)
+            .with_stdout(&mut out)
             .on_condition(|eff| {
                 if eff.restarts().iter().any(|r| r == "use-value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
@@ -1970,7 +1970,7 @@ t1 = clock-monotonic ()
             .with_env_map(env_map)
             .with_read_root(&tmp_dir)
             .with_seed(4242)
-            .with_io(&mut io_buf)
+            .with_stdout(&mut io_buf)
             .with_tcp_allowlist(["127.0.0.1"])
             .on_effect::<LogFloat, (), _>(|_lf| Ok(()))
             .on_warning(|_| Ok(ResumeSignal::Value(Data::Unit)))
@@ -2009,7 +2009,7 @@ t1 = clock-monotonic ()
     let mut tiny_out = Vec::new();
     let (tiny_val, tiny_trace) = Host::sandbox(100_000)
         .with_env_map(tiny_env)
-        .with_io(&mut tiny_out)
+        .with_stdout(&mut tiny_out)
         .eval_str_recorded(tiny_script)
         .unwrap();
     assert_eq!(bare.replay_str(tiny_script, &tiny_trace).unwrap(), tiny_val);

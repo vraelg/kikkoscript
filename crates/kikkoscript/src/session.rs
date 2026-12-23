@@ -89,6 +89,7 @@ pub fn is_balanced_input(input: &str) -> bool {
     };
 
     enum BalanceFrame {
+        Paren,
         Other,
         Curly {
             is_nominal: bool,
@@ -96,6 +97,15 @@ pub fn is_balanced_input(input: &str) -> bool {
             after_comma: bool,
         },
         DoEnd(DoEndElseTracker),
+    }
+
+    struct DiscardState<'a> {
+        base_depth: usize,
+        remaining: usize,
+        saved_prev_op: Option<&'a str>,
+        saved_prev_was_label: bool,
+        saved_prev_word: Option<&'a str>,
+        saved_expect_grammar_body: bool,
     }
 
     fn is_op_byte(b: u8) -> bool {
@@ -124,7 +134,7 @@ pub fn is_balanced_input(input: &str) -> bool {
     fn skip_ws_and_comments(mut s: &str) -> &str {
         loop {
             s = s.trim_start_matches([' ', '\t', '\r', '\n']);
-            if s.starts_with(';') {
+            if s.starts_with(';') || s.starts_with("#;") {
                 if let Some(nl) = s.find('\n') {
                     s = &s[nl + 1..];
                 } else {
@@ -134,6 +144,19 @@ pub fn is_balanced_input(input: &str) -> bool {
                 return s;
             }
         }
+    }
+
+    fn starts_with_tight_field(s: &str) -> bool {
+        let Some(after_dot) = s.strip_prefix('.') else {
+            return false;
+        };
+        if after_dot.starts_with('.') {
+            return false;
+        }
+        after_dot
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c.is_ascii_digit())
     }
 
     fn mark_curly_entry_non_start(delim_stack: &mut [BalanceFrame]) {
@@ -148,8 +171,40 @@ pub fn is_balanced_input(input: &str) -> bool {
         }
     }
 
+    fn complete_discard_at_base<'a>(
+        discard_stack: &mut Vec<DiscardState<'a>>,
+        delim_len: usize,
+        rest_after: &str,
+        prev_op: &mut Option<&'a str>,
+        prev_was_label: &mut bool,
+        prev_word: &mut Option<&'a str>,
+        expect_grammar_body: &mut bool,
+    ) {
+        if starts_with_tight_field(rest_after) {
+            return;
+        }
+        if let Some(top) = discard_stack.last_mut() {
+            if top.base_depth == delim_len {
+                top.remaining = top.remaining.saturating_sub(1);
+                if top.remaining == 0 {
+                    let done = discard_stack.pop().unwrap();
+                    *prev_op = done.saved_prev_op;
+                    *prev_was_label = done.saved_prev_was_label;
+                    *prev_word = done.saved_prev_word;
+                    *expect_grammar_body = done.saved_expect_grammar_body;
+                } else {
+                    *prev_op = None;
+                    *prev_was_label = false;
+                    *prev_word = None;
+                    *expect_grammar_body = false;
+                }
+            }
+        }
+    }
+
     let bytes = input.as_bytes();
     let mut delim_stack: Vec<BalanceFrame> = Vec::new();
+    let mut discard_stack: Vec<DiscardState<'_>> = Vec::new();
     let mut overall_depth: isize = 0;
     let mut i = 0usize;
     let mut prev_op: Option<&str> = None;
@@ -157,14 +212,28 @@ pub fn is_balanced_input(input: &str) -> bool {
     let mut prev_word: Option<&str> = None;
     let mut expect_grammar_body = false;
 
+    // Skip a POSIX `#!...` executable script shebang on line 1.
+    if input.starts_with("#!") {
+        if let Some(nl_off) = input.find('\n') {
+            i = nl_off + 1;
+        } else {
+            return true;
+        }
+    }
+
     while let Some(ch) = input[i..].chars().next() {
         let cl = ch.len_utf8();
+        let at_discard_base = discard_stack
+            .last()
+            .is_some_and(|d| d.base_depth == delim_stack.len());
 
         if ch == '\n' {
             expect_grammar_body = false;
-            prev_op = None;
-            prev_was_label = false;
-            prev_word = None;
+            if !at_discard_base && !matches!(delim_stack.last(), Some(BalanceFrame::Paren)) {
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+            }
             if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                 tracker.on_sep();
             }
@@ -173,9 +242,11 @@ pub fn is_balanced_input(input: &str) -> bool {
         }
         if ch == ';' {
             expect_grammar_body = false;
-            prev_op = None;
-            prev_was_label = false;
-            prev_word = None;
+            if !at_discard_base && !matches!(delim_stack.last(), Some(BalanceFrame::Paren)) {
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+            }
             if let Some(nl_off) = input[i..].find('\n') {
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                     tracker.on_sep();
@@ -186,7 +257,7 @@ pub fn is_balanced_input(input: &str) -> bool {
             }
             continue;
         }
-        if ch == '{' && expect_grammar_body {
+        if ch == '{' && expect_grammar_body && !at_discard_base {
             match scan_grammar_rule_body_end(input, i) {
                 Some(end_off) => {
                     i = end_off;
@@ -203,7 +274,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                 None => return false,
             }
         }
-        if expect_grammar_body && input[i..].starts_with(":sym<") {
+        if expect_grammar_body && !at_discard_base && input[i..].starts_with(":sym<") {
             let mut sym_end = i + 5;
             while sym_end < bytes.len() && bytes[sym_end] != b'>' && bytes[sym_end] != b'\n' {
                 sym_end += 1;
@@ -218,8 +289,58 @@ pub fn is_balanced_input(input: &str) -> bool {
             }
         }
         if ch == '#' {
+            if input[i..].starts_with("#;") {
+                expect_grammar_body = false;
+                if !at_discard_base && !matches!(delim_stack.last(), Some(BalanceFrame::Paren)) {
+                    prev_op = None;
+                    prev_was_label = false;
+                    prev_word = None;
+                }
+                if let Some(nl_off) = input[i..].find('\n') {
+                    if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        tracker.on_sep();
+                    }
+                    i += nl_off + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if input[i..].starts_with("#_") {
+                if let Some(top) = discard_stack.last_mut() {
+                    if top.base_depth == delim_stack.len() {
+                        top.remaining = top.remaining.saturating_add(1);
+                    } else {
+                        discard_stack.push(DiscardState {
+                            base_depth: delim_stack.len(),
+                            remaining: 1,
+                            saved_prev_op: prev_op,
+                            saved_prev_was_label: prev_was_label,
+                            saved_prev_word: prev_word,
+                            saved_expect_grammar_body: expect_grammar_body,
+                        });
+                    }
+                } else {
+                    discard_stack.push(DiscardState {
+                        base_depth: delim_stack.len(),
+                        remaining: 1,
+                        saved_prev_op: prev_op,
+                        saved_prev_was_label: prev_was_label,
+                        saved_prev_word: prev_word,
+                        saved_expect_grammar_body: expect_grammar_body,
+                    });
+                }
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+                expect_grammar_body = false;
+                i += 2;
+                continue;
+            }
             if input[i..].starts_with("#{") {
-                mark_curly_entry_non_start(&mut delim_stack);
+                if !at_discard_base {
+                    mark_curly_entry_non_start(&mut delim_stack);
+                }
                 delim_stack.push(BalanceFrame::Other);
                 overall_depth += 1;
                 prev_op = None;
@@ -241,7 +362,9 @@ pub fn is_balanced_input(input: &str) -> bool {
                             }
                         }
                         if input[j..].starts_with('{') {
-                            mark_curly_entry_non_start(&mut delim_stack);
+                            if !at_discard_base {
+                                mark_curly_entry_non_start(&mut delim_stack);
+                            }
                             delim_stack.push(BalanceFrame::Other);
                             overall_depth += 1;
                             prev_op = None;
@@ -258,12 +381,24 @@ pub fn is_balanced_input(input: &str) -> bool {
             match scan_double_quoted_string_end(input, i, bytes.len()) {
                 Some(end_off) => {
                     i = end_off;
-                    prev_op = None;
-                    prev_was_label = false;
-                    prev_word = None;
-                    mark_curly_entry_non_start(&mut delim_stack);
-                    if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                        tracker.on_atom();
+                    if at_discard_base {
+                        complete_discard_at_base(
+                            &mut discard_stack,
+                            delim_stack.len(),
+                            &input[i..],
+                            &mut prev_op,
+                            &mut prev_was_label,
+                            &mut prev_word,
+                            &mut expect_grammar_body,
+                        );
+                    } else {
+                        prev_op = None;
+                        prev_was_label = false;
+                        prev_word = None;
+                        mark_curly_entry_non_start(&mut delim_stack);
+                        if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                            tracker.on_atom();
+                        }
                     }
                     continue;
                 }
@@ -274,12 +409,24 @@ pub fn is_balanced_input(input: &str) -> bool {
             match scan_single_quoted_string_end(input, i, bytes.len()) {
                 Some(end_off) => {
                     i = end_off;
-                    prev_op = None;
-                    prev_was_label = false;
-                    prev_word = None;
-                    mark_curly_entry_non_start(&mut delim_stack);
-                    if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                        tracker.on_atom();
+                    if at_discard_base {
+                        complete_discard_at_base(
+                            &mut discard_stack,
+                            delim_stack.len(),
+                            &input[i..],
+                            &mut prev_op,
+                            &mut prev_was_label,
+                            &mut prev_word,
+                            &mut expect_grammar_body,
+                        );
+                    } else {
+                        prev_op = None;
+                        prev_was_label = false;
+                        prev_word = None;
+                        mark_curly_entry_non_start(&mut delim_stack);
+                        if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                            tracker.on_atom();
+                        }
                     }
                     continue;
                 }
@@ -291,12 +438,24 @@ pub fn is_balanced_input(input: &str) -> bool {
                 match end_opt {
                     Some(end_off) => {
                         i = end_off;
-                        prev_op = None;
-                        prev_was_label = false;
-                        prev_word = None;
-                        mark_curly_entry_non_start(&mut delim_stack);
-                        if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                            tracker.on_atom();
+                        if at_discard_base {
+                            complete_discard_at_base(
+                                &mut discard_stack,
+                                delim_stack.len(),
+                                &input[i..],
+                                &mut prev_op,
+                                &mut prev_was_label,
+                                &mut prev_word,
+                                &mut expect_grammar_body,
+                            );
+                        } else {
+                            prev_op = None;
+                            prev_was_label = false;
+                            prev_word = None;
+                            mark_curly_entry_non_start(&mut delim_stack);
+                            if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                                tracker.on_atom();
+                            }
                         }
                         continue;
                     }
@@ -318,12 +477,24 @@ pub fn is_balanced_input(input: &str) -> bool {
                     break;
                 }
             }
-            prev_op = None;
-            prev_was_label = false;
-            prev_word = None;
-            mark_curly_entry_non_start(&mut delim_stack);
-            if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                tracker.on_atom();
+            if at_discard_base {
+                complete_discard_at_base(
+                    &mut discard_stack,
+                    delim_stack.len(),
+                    &input[i..],
+                    &mut prev_op,
+                    &mut prev_was_label,
+                    &mut prev_word,
+                    &mut expect_grammar_body,
+                );
+            } else {
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+                mark_curly_entry_non_start(&mut delim_stack);
+                if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_atom();
+                }
             }
             continue;
         }
@@ -334,12 +505,24 @@ pub fn is_balanced_input(input: &str) -> bool {
             {
                 i += 1;
             }
-            prev_op = None;
-            prev_was_label = false;
-            prev_word = None;
-            mark_curly_entry_non_start(&mut delim_stack);
-            if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                tracker.on_atom();
+            if at_discard_base {
+                complete_discard_at_base(
+                    &mut discard_stack,
+                    delim_stack.len(),
+                    &input[i..],
+                    &mut prev_op,
+                    &mut prev_was_label,
+                    &mut prev_word,
+                    &mut expect_grammar_body,
+                );
+            } else {
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+                mark_curly_entry_non_start(&mut delim_stack);
+                if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_atom();
+                }
             }
             continue;
         }
@@ -355,7 +538,102 @@ pub fn is_balanced_input(input: &str) -> bool {
             }
             let word = &input[start..i];
             let after_dot = prev_op == Some(".");
-            if !after_dot && matches!(word, "token" | "rule" | "regex") {
+            if !after_dot && word == "rx" {
+                let mut j = i;
+                while input[j..].starts_with(':') {
+                    let mut k = j + 1;
+                    while let Some(c) = input[k..].chars().next() {
+                        if c.is_ascii_alphabetic() {
+                            k += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if k == j + 1 {
+                        break;
+                    }
+                    j = k;
+                }
+                if input[j..].starts_with('{') {
+                    match scan_grammar_rule_body_end(input, j) {
+                        Some(end_off) => {
+                            i = end_off;
+                            if at_discard_base {
+                                complete_discard_at_base(
+                                    &mut discard_stack,
+                                    delim_stack.len(),
+                                    &input[i..],
+                                    &mut prev_op,
+                                    &mut prev_was_label,
+                                    &mut prev_word,
+                                    &mut expect_grammar_body,
+                                );
+                            } else {
+                                prev_op = None;
+                                prev_was_label = false;
+                                prev_word = None;
+                                mark_curly_entry_non_start(&mut delim_stack);
+                                if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                                    tracker.on_atom();
+                                }
+                            }
+                            continue;
+                        }
+                        None => return false,
+                    }
+                }
+            }
+            let rest = input[i..].trim_start_matches([' ', '\t', '\r']);
+            let next_is_eq =
+                rest.starts_with('=') && !rest.as_bytes().get(1).is_some_and(|&b| is_op_byte(b));
+            let next_is_colon = rest.starts_with("::")
+                && !rest.as_bytes().get(2).is_some_and(|&b| is_op_byte(b));
+            let next_is_field_op = next_is_eq || next_is_colon;
+            if at_discard_base {
+                if word == "do" && !after_dot {
+                    delim_stack.push(BalanceFrame::DoEnd(DoEndElseTracker::default()));
+                    overall_depth += 1;
+                    prev_op = None;
+                    prev_was_label = false;
+                    prev_word = None;
+                    continue;
+                }
+                if word == "end" && !after_dot {
+                    // Malformed `#_ end`: cancel discard so `end` still decrements balance.
+                    let done = discard_stack.pop().unwrap();
+                    prev_op = done.saved_prev_op;
+                    prev_was_label = done.saved_prev_was_label;
+                    prev_word = done.saved_prev_word;
+                    expect_grammar_body = done.saved_expect_grammar_body;
+                } else if word == "pub" && prev_op == Some("@") && rest.starts_with('{') {
+                    prev_op = None;
+                    prev_was_label = false;
+                    prev_word = Some(word);
+                    continue;
+                } else if ch.is_uppercase() && rest.starts_with('{') {
+                    // `#_ Name { ... }` discards both the label and its same-line record body.
+                    prev_op = None;
+                    prev_was_label = true;
+                    prev_word = Some(word);
+                    continue;
+                } else {
+                    complete_discard_at_base(
+                        &mut discard_stack,
+                        delim_stack.len(),
+                        &input[i..],
+                        &mut prev_op,
+                        &mut prev_was_label,
+                        &mut prev_word,
+                        &mut expect_grammar_body,
+                    );
+                    continue;
+                }
+            }
+            if !after_dot
+                && matches!(word, "token" | "rule" | "regex")
+                && !next_is_field_op
+                && !rest.starts_with("->")
+            {
                 expect_grammar_body = true;
                 while input[i..].starts_with(':') && !input[i..].starts_with(":sym") {
                     let mut j = i + 1;
@@ -379,7 +657,8 @@ pub fn is_balanced_input(input: &str) -> bool {
                 && !rest.as_bytes().get(2).is_some_and(|&b| is_op_byte(b));
             let next_is_comma = rest.starts_with(',');
             let next_is_close_curly = rest.starts_with('}');
-            let next_is_sep = rest.starts_with('\n') || rest.starts_with(';');
+            let next_is_sep =
+                rest.starts_with('\n') || rest.starts_with(';') || rest.starts_with("#;");
             let next_is_sep_or_eof = rest.is_empty() || next_is_sep;
             let next_is_field_op = next_is_eq || next_is_colon;
             if word == "do" || word == "end" {
@@ -430,6 +709,21 @@ pub fn is_balanced_input(input: &str) -> bool {
                             _ => false,
                         };
                         overall_depth -= 1;
+                        let closed_discard = discard_stack
+                            .last()
+                            .is_some_and(|d| d.base_depth == delim_stack.len());
+                        if closed_discard {
+                            complete_discard_at_base(
+                                &mut discard_stack,
+                                delim_stack.len(),
+                                &input[i..],
+                                &mut prev_op,
+                                &mut prev_was_label,
+                                &mut prev_word,
+                                &mut expect_grammar_body,
+                            );
+                            continue;
+                        }
                         if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                             tracker.on_nested_do_end_complete(started_with_bar);
                         }
@@ -458,7 +752,9 @@ pub fn is_balanced_input(input: &str) -> bool {
         match ch {
             '{' => {
                 let is_nominal = prev_was_label;
-                mark_curly_entry_non_start(&mut delim_stack);
+                if !at_discard_base {
+                    mark_curly_entry_non_start(&mut delim_stack);
+                }
                 delim_stack.push(BalanceFrame::Curly {
                     is_nominal,
                     at_entry_start: true,
@@ -469,8 +765,20 @@ pub fn is_balanced_input(input: &str) -> bool {
                 prev_was_label = false;
                 prev_word = None;
             }
-            '(' | '[' => {
-                mark_curly_entry_non_start(&mut delim_stack);
+            '(' => {
+                if !at_discard_base {
+                    mark_curly_entry_non_start(&mut delim_stack);
+                }
+                delim_stack.push(BalanceFrame::Paren);
+                overall_depth += 1;
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+            }
+            '[' => {
+                if !at_discard_base {
+                    mark_curly_entry_non_start(&mut delim_stack);
+                }
                 delim_stack.push(BalanceFrame::Other);
                 overall_depth += 1;
                 prev_op = None;
@@ -478,31 +786,66 @@ pub fn is_balanced_input(input: &str) -> bool {
                 prev_word = None;
             }
             ')' | '}' | ']' => {
+                if at_discard_base {
+                    // Malformed closing delimiter directly after `#_`: cancel discard.
+                    let done = discard_stack.pop().unwrap();
+                    prev_op = done.saved_prev_op;
+                    prev_was_label = done.saved_prev_was_label;
+                    prev_word = done.saved_prev_word;
+                    expect_grammar_body = done.saved_expect_grammar_body;
+                }
                 delim_stack.pop();
                 overall_depth -= 1;
-                if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_nested_group_complete();
+                let closed_discard = discard_stack
+                    .last()
+                    .is_some_and(|d| d.base_depth == delim_stack.len());
+                if closed_discard {
+                    complete_discard_at_base(
+                        &mut discard_stack,
+                        delim_stack.len(),
+                        &input[i + cl..],
+                        &mut prev_op,
+                        &mut prev_was_label,
+                        &mut prev_word,
+                        &mut expect_grammar_body,
+                    );
+                } else {
+                    if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        tracker.on_nested_group_complete();
+                    }
+                    prev_op = None;
+                    prev_was_label = false;
+                    prev_word = None;
                 }
-                prev_op = None;
-                prev_was_label = false;
-                prev_word = None;
             }
             ',' => {
-                if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_op(",");
+                if at_discard_base {
+                    complete_discard_at_base(
+                        &mut discard_stack,
+                        delim_stack.len(),
+                        &input[i + cl..],
+                        &mut prev_op,
+                        &mut prev_was_label,
+                        &mut prev_word,
+                        &mut expect_grammar_body,
+                    );
+                } else {
+                    if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        tracker.on_op(",");
+                    }
+                    if let Some(BalanceFrame::Curly {
+                        at_entry_start,
+                        after_comma,
+                        ..
+                    }) = delim_stack.last_mut()
+                    {
+                        *at_entry_start = true;
+                        *after_comma = true;
+                    }
+                    prev_op = Some(",");
+                    prev_was_label = false;
+                    prev_word = None;
                 }
-                if let Some(BalanceFrame::Curly {
-                    at_entry_start,
-                    after_comma,
-                    ..
-                }) = delim_stack.last_mut()
-                {
-                    *at_entry_start = true;
-                    *after_comma = true;
-                }
-                prev_op = Some(",");
-                prev_was_label = false;
-                prev_word = None;
             }
             _ if ch.is_ascii() && is_op_byte(ch as u8) => {
                 let start = i;
@@ -511,6 +854,34 @@ pub fn is_balanced_input(input: &str) -> bool {
                     i += 1;
                 }
                 let op = &input[start..i];
+                if at_discard_base {
+                    let is_attached_prefix = matches!(op, "-" | "+" | "." | "..")
+                        && input[i..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !c.is_whitespace() && c != ';');
+                    let is_at_prefix = op == "@"
+                        && input[i..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !c.is_whitespace() && c != ';');
+                    if is_attached_prefix || is_at_prefix {
+                        prev_op = Some(op);
+                        prev_was_label = false;
+                        prev_word = None;
+                    } else {
+                        complete_discard_at_base(
+                            &mut discard_stack,
+                            delim_stack.len(),
+                            &input[i..],
+                            &mut prev_op,
+                            &mut prev_was_label,
+                            &mut prev_word,
+                            &mut expect_grammar_body,
+                        );
+                    }
+                    continue;
+                }
                 mark_curly_entry_non_start(&mut delim_stack);
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                     tracker.on_op(op);
@@ -522,10 +893,22 @@ pub fn is_balanced_input(input: &str) -> bool {
             }
             _ => {
                 if !ch.is_whitespace() {
-                    mark_curly_entry_non_start(&mut delim_stack);
-                    prev_op = None;
-                    prev_was_label = false;
-                    prev_word = None;
+                    if at_discard_base {
+                        complete_discard_at_base(
+                            &mut discard_stack,
+                            delim_stack.len(),
+                            &input[i + cl..],
+                            &mut prev_op,
+                            &mut prev_was_label,
+                            &mut prev_word,
+                            &mut expect_grammar_body,
+                        );
+                    } else {
+                        mark_curly_entry_non_start(&mut delim_stack);
+                        prev_op = None;
+                        prev_was_label = false;
+                        prev_word = None;
+                    }
                 }
             }
         }
@@ -633,7 +1016,7 @@ impl Session {
             .with_step_budget(SESSION_SANDBOX_STEPS)
             .with_max_frames(crate::host::SANDBOX_MAX_FRAMES)
             .with_memory_budget(crate::host::SANDBOX_MEMORY_BUDGET)
-            .with_allow_macros(false))
+            .with_macros(false))
     }
 
     /// Caps VM instruction steps executed per prompt evaluation.
@@ -656,7 +1039,7 @@ impl Session {
 
     /// Controls whether user-defined compile-time `macro` declarations are
     /// allowed in subsequent prompts (built-in prelude macros remain usable).
-    pub fn with_allow_macros(mut self, allow: bool) -> Self {
+    pub fn with_macros(mut self, allow: bool) -> Self {
         self.allow_user_macros = allow;
         self
     }
@@ -2067,5 +2450,113 @@ mod tests {
         // does not exempt `do` on the next line from opening a block.
         assert!(!is_balanced_input("r.\ndo 1\n"));
         assert!(!is_balanced_input("r. ; comment\ndo 1\n"));
+
+        // Inside `(...)`, newlines are ignored (matching `Reader::form`), while
+        // `[...]` list newlines insert a synthetic comma (matching `Reader::list`).
+        assert!(is_balanced_input("(Rec\n{ do })"));
+        assert!(!is_balanced_input("[None\n{ do }]"));
+        assert!(!is_balanced_input("Rec\n{ do }"));
+    }
+
+    #[test]
+    fn is_balanced_input_handles_rx_blocks_and_hash_comments_and_discards() {
+        // Attached `rx{...}` and `rx:adverbs{...}` regex blocks handle escapes,
+        // embedded `;` comments, literal `do`, and multiline spans cleanly.
+        let balanced_rx_cases = [
+            "rx{ a | b }",
+            "rx{ \\{ }",
+            "rx{ '[' ~ ']' }",
+            "rx{ do }",
+            "rx{ ; }\n}",
+            "rx{ a\n    b\n}",
+            "rx:i{ cat | dog }",
+            "rx{={ a } b }=}",
+            "do\n    p = rx{ a\n        b\n    }\nend",
+            "rx { :a 1 }",
+        ];
+        for case in balanced_rx_cases {
+            assert!(
+                is_balanced_input(case),
+                "expected balanced rx input for: {}",
+                case
+            );
+        }
+
+        let unclosed_rx_cases = [
+            "rx{ a\n    b",
+            "rx{ ; }\n",
+            "rx:i{ cat | dog",
+            "do\n    p = rx{ a\n        b\n    }\n",
+            "rx { :a do\n    1",
+        ];
+        for case in unclosed_rx_cases {
+            assert!(
+                !is_balanced_input(case),
+                "expected unbalanced rx input for: {}",
+                case
+            );
+        }
+
+        // `#;` comments skip to end of line without miscounting delimiters or
+        // breaking record field punning.
+        assert!(is_balanced_input("#; (unclosed"));
+        assert!(is_balanced_input("do\n    #; (unclosed {\n    1\nend"));
+        assert!(is_balanced_input("Record {\n    #; comment\n    do\n}"));
+        assert!(is_balanced_input("(Rec #; comment\n{ do })"));
+        assert!(!is_balanced_input("do\n    #; end\n    1\n"));
+
+        // `#_` structural discards preserve surrounding record punning, nominal
+        // label adjacency, and `if ... else if` chaining while keeping unclosed
+        // discarded forms unbalanced.
+        let balanced_discard_cases = [
+            "Record { #_ 1 do }",
+            "Record {\n    #_ :ignored\n    do\n}",
+            "Record { a = 1, #_ 2 end }",
+            "Record { #_ (1 + 2) do }",
+            "Record { #_ user.do end }",
+            "Record { #_ (f x).end do }",
+            "Record { #_ -5 do }",
+            "Record { #_ ..r do }",
+            "Record { #_ @pub { a, b } do }",
+            "Record { #_ #_ 1 2 do }",
+            "Rec #_ 1 { do }",
+            "Rec #_ Rec2 { do } { end }",
+            "#_ Rec { do }",
+            "#_ Rec { end }",
+            "#_ (Record { #_ 1 do })",
+            "#_ do\n    1\nend",
+            "#_ #_ (1) (2)",
+            "if a do\n    #_ else\n    1\nelse if b do\n    2\nend",
+            "if a do\n    #_ do\n        1\n    end\n    2\nelse if b do\n    3\nend",
+            "do\n    #_ end\n",
+            "(#_ )",
+            "token = { a = do 1 end }",
+        ];
+        for case in balanced_discard_cases {
+            assert!(
+                is_balanced_input(case),
+                "expected balanced `#_` input for: {}",
+                case
+            );
+        }
+
+        let unclosed_discard_cases = [
+            "#_ (1 + 2",
+            "#_ #_ (1) (2",
+            "#_ do\n    1\n",
+            "#_ \"unclosed",
+            "#_ ; comment\n(1 + 2",
+            "Rec #_ 1\n{ do }",
+            "#_ token { do }",
+            "token = { a = do 1 }",
+            "do\n    #_ (1 + 2)\n",
+        ];
+        for case in unclosed_discard_cases {
+            assert!(
+                !is_balanced_input(case),
+                "expected unbalanced `#_` input for: {}",
+                case
+            );
+        }
     }
 }

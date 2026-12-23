@@ -165,7 +165,7 @@ pub fn run_with_streams<'a>(
         host = host.with_max_frames(frames);
     }
     host = host
-        .with_io(writer)
+        .with_stdout(writer)
         .with_stderr(err_writer)
         .with_real_tty()
         .with_exit()
@@ -259,7 +259,7 @@ pub fn run_with_streams<'a>(
             host = host.with_exec_proc_allowlist(opts.allow_exec.iter().cloned());
         } else {
             host = host
-                .with_forbid_shell()
+                .forbid_shell()
                 .on_effect::<Exec, String, _>(|_| {
                     Err("Subprocess effect `Exec` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
                 })
@@ -275,7 +275,7 @@ pub fn run_with_streams<'a>(
             });
         }
     } else if opts.forbid_shell {
-        host = host.with_forbid_shell();
+        host = host.forbid_shell();
     } else {
         host = host
             .on_effect::<ExecShell, String, _>(|_| {
@@ -293,7 +293,7 @@ pub fn run_with_streams<'a>(
     }
 
     if opts.forbid_net {
-        host = host.with_forbid_net();
+        host = host.forbid_net();
     } else if !opts.allow_tcp.is_empty() {
         host = host.with_tcp_host_port_allowlist(opts.allow_tcp.iter().cloned());
     }

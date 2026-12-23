@@ -869,6 +869,7 @@ impl Unifier {
             is_pure_init: iface.is_pure_init,
             expose_types_to_outer: false,
             has_contracts_in_subtree,
+            std_map_path_exports: HashMap::new(),
         })
     }
 

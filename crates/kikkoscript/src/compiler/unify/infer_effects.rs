@@ -949,7 +949,8 @@ impl Unifier {
                                 span,
                             ));
                         }
-                        let narrowed = self.synthesize_pattern_target_ty(&matched, &pat.item);
+                        let narrowed =
+                            self.synthesize_pattern_target_ty(&matched, &pat.item, span)?;
                         if !matches!(self.prune_ty_ref(&narrowed), Ty::Union(_)) {
                             return self.bind_pattern(pat, &narrowed, out, allow_open_label);
                         }

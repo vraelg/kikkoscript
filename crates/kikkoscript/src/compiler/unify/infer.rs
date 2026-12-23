@@ -27,7 +27,7 @@ struct ForwardBlockState {
     pending_syms: HashSet<UniqueSymbol>,
     clamped_syms: Vec<UniqueSymbol>,
     remaining_defs: usize,
-    wanted_len: (usize, usize, usize),
+    constraint_start_id: usize,
 }
 
 struct SingleSymAssignPrep<'a> {
@@ -82,7 +82,11 @@ impl Unifier {
                 Base::Label(_, name) => self.infer_label(name, span),
                 Base::Tuple(elems) => self.infer_tuple(elems, eff),
                 Base::List(items) => self.infer_list(items, eff),
-                Base::Record(fields) => self.infer_record(fields, eff),
+                Base::Record(fields) => {
+                    let is_session_export = self.scopes.session_export_record_ptr
+                        == Some(sst as *const Spanned<SST> as usize);
+                    self.infer_record(fields, eff, is_session_export)
+                }
                 Base::NominalRecord(rec_name, fields) => {
                     self.infer_nominal_record(rec_name, fields, eff, span)
                 }
@@ -111,6 +115,12 @@ impl Unifier {
                     "`record-merge` must be applied directly to two records (`record-merge override base`)",
                     span,
                 )),
+                Base::Builtin(Builtin::MapGetIn) if !span.source().is_builtin_std() => {
+                    Err(Self::bare_std_map_path_fn_err(1, span))
+                }
+                Base::Builtin(Builtin::MapAssocIn) if !span.source().is_builtin_std() => {
+                    Err(Self::bare_std_map_path_fn_err(2, span))
+                }
                 Base::Builtin(b) => Ok(self.infer_builtin(*b)),
                 Base::TypeDecl(td) => self.infer_type_decl_stmt(td, eff, span),
                 Base::Trait(decl) => {
@@ -178,6 +188,13 @@ impl Unifier {
 
     #[inline(never)]
     fn infer_symbol(&mut self, sym: UniqueSymbol, span: &Span) -> Result<Ty, Syntax> {
+        if !span.source().is_builtin_std() && !self.scopes.allow_bare_std_map_path_sym {
+            if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
+                if matches!(kind, 1..=3) {
+                    return Err(Self::bare_std_map_path_fn_err(kind, span));
+                }
+            }
+        }
         let scheme = self.scopes.env.get(&sym).cloned().ok_or_else(|| {
             let name = self
                 .scopes
@@ -296,10 +313,17 @@ impl Unifier {
         &mut self,
         fields: &[(String, Spanned<SST>)],
         eff: &EffectRow,
+        allow_bare_std_map_syms: bool,
     ) -> Result<Ty, Syntax> {
         let mut map = BTreeMap::new();
         for (name, val) in fields {
-            let val_ty = self.infer(val, eff)?;
+            let prev = self.scopes.allow_bare_std_map_path_sym;
+            if allow_bare_std_map_syms && matches!(&val.item, SST::Base(Base::Symbol(_))) {
+                self.scopes.allow_bare_std_map_path_sym = true;
+            }
+            let res = self.infer(val, eff);
+            self.scopes.allow_bare_std_map_path_sym = prev;
+            let val_ty = res?;
             map.insert(name.clone(), val_ty);
         }
         Ok(Ty::Record(FieldRow::from_fields(map, None)))
@@ -587,6 +611,13 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
+        if !span.source().is_builtin_std() {
+            if let Some(kind) = self.classify_std_map_path_field(rec, field) {
+                if matches!(kind, 1..=3) {
+                    return Err(Self::bare_std_map_path_fn_err(kind, span));
+                }
+            }
+        }
         // Preserve polymorphic schemes (and trait constraints) when projecting
         // directly from a statically known module (e.g. `m.id 1`, `m.describe 42`).
         if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
@@ -1270,7 +1301,7 @@ impl Unifier {
         if fg.remaining_defs == 0 {
             self.arena.level -= 1;
             fg.active = false;
-            self.clamp_wanted_from(fg.wanted_len, stmt_span)?;
+            self.clamp_wanted_from(fg.constraint_start_id, stmt_span)?;
             for csym in fg.clamped_syms.drain(..) {
                 if !fg.pending_syms.contains(&csym) {
                     if let Some(sch) = self.scopes.env.get(&csym).cloned() {
@@ -1332,7 +1363,7 @@ impl Unifier {
         fallback_span: &Span,
     ) -> Result<(), Syntax> {
         self.arena.level -= 1;
-        self.clamp_wanted_from(fg.wanted_len, fallback_span)?;
+        self.clamp_wanted_from(fg.constraint_start_id, fallback_span)?;
         for csym in fg.clamped_syms.drain(..) {
             if let Some(sch) = self.scopes.env.get(&csym).cloned() {
                 self.clamp_scheme_free_levels(&sch, self.arena.level, fallback_span)?;
@@ -1353,11 +1384,7 @@ impl Unifier {
 
         let (block_type_qnames, forward_syms) = self.infer_block_pass1(stmts)?;
         let mut fg: Option<Box<ForwardBlockState>> = if !forward_syms.is_empty() {
-            let wanted_len = (
-                self.traits.wanted_stack.last().map_or(0, Vec::len),
-                self.traits.smartmatch_stack.last().map_or(0, Vec::len),
-                self.traits.next_constraint_id,
-            );
+            let constraint_start_id = self.traits.next_constraint_id;
             self.arena.level += 1;
             for &sym in &forward_syms {
                 let placeholder = self.fresh_ty_var(VarKind::Any);
@@ -1371,7 +1398,7 @@ impl Unifier {
                 pending_syms: HashSet::new(),
                 clamped_syms: Vec::new(),
                 remaining_defs,
-                wanted_len,
+                constraint_start_id,
             }))
         } else {
             None
@@ -1445,9 +1472,13 @@ impl Unifier {
         Ok(last_ty)
     }
 
-    /// Clamps type and effect variables referenced by wanted trait constraints
-    /// and deferred smartmatch sites pushed since `prev_lens` down to
-    /// `self.arena.level`.
+    /// Clamps type and effect variables referenced by wanted trait constraints,
+    /// deferred smartmatch sites, and deferred tuple-index sites pushed since
+    /// `prev_constraint_id` down to `self.arena.level`.
+    ///
+    /// Filtering by monotonic constraint IDs rather than vector lengths keeps
+    /// clamping exact even if earlier constraints in the active frame were
+    /// solved and compacted during expression inference.
     ///
     /// Used before generalization on binding forms that cannot attach per-symbol
     /// dictionary parameters (compound pattern destructuring and forward-referenced
@@ -1455,15 +1486,19 @@ impl Unifier {
     /// unify cleanly at downstream call sites.
     fn clamp_wanted_from(
         &mut self,
-        prev_lens: (usize, usize, usize),
+        prev_constraint_id: usize,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let (prev_wanted_len, prev_sm_len, prev_ti_id) = prev_lens;
         let new_constraints: Vec<super::traits::WantedConstraint> = self
             .traits
             .wanted_stack
             .last()
-            .map(|w| w.get(prev_wanted_len..).unwrap_or(&[]).to_vec())
+            .map(|w| {
+                w.iter()
+                    .filter(|wc| wc.id >= prev_constraint_id)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         for wc in new_constraints {
             if self.wanted_may_hit_escape_sink_impl(&wc) {
@@ -1483,9 +1518,8 @@ impl Unifier {
             .smartmatch_stack
             .last()
             .map(|s| {
-                s.get(prev_sm_len..)
-                    .unwrap_or(&[])
-                    .iter()
+                s.iter()
+                    .filter(|sm| sm.id >= prev_constraint_id)
                     .map(|sm| (sm.lhs_ty.clone(), sm.rhs_ty.clone(), sm.eff.clone()))
                     .collect()
             })
@@ -1505,7 +1539,7 @@ impl Unifier {
             .map(|s| {
                 s.iter()
                     .filter(|ti| {
-                        ti.id >= prev_ti_id
+                        ti.id >= prev_constraint_id
                             && !self.traits.solved_tuple_indices.contains_key(&ti.id)
                     })
                     .map(|ti| (ti.target_ty.clone(), ti.elem_ty.clone()))
@@ -1609,6 +1643,8 @@ impl Unifier {
                         }
                         _ => {}
                     }
+                } else if let Some(&kind) = mod_exports.std_map_path_exports.get(field) {
+                    self.scopes.std_map_path_fns.insert(local_sym, kind);
                 }
                 if let Some(tdef) = mt.traits.get(field) {
                     let local_trait_name = self
@@ -1876,11 +1912,18 @@ impl Unifier {
         expr: &Spanned<SST>,
     ) -> bool {
         if let SST::Base(Base::Field(rec, field)) = &expr.item {
+            if let Some(kind) = self.classify_std_map_path_field(rec, field) {
+                if matches!(kind, 1..=3) && !pat.span.source().is_builtin_std() {
+                    return false;
+                }
+            }
             if let Some(mod_exports) = self.lookup_module_exports(rec).cloned() {
                 if let Some(field_scheme) = mod_exports.schemes.get(field).cloned() {
                     if field_scheme.trait_bounds.is_empty() || pat.span.source().is_builtin_std() {
                         if pat.span.source().is_builtin_std() {
                             self.register_builtin_std_binding(sym, pat.span.source().path_str());
+                        } else if self.classify_std_map_path_field(rec, field) == Some(4) {
+                            self.scopes.std_map_path_fns.insert(sym, 4);
                         }
                         if let Some((tname, mname)) = mod_exports.traits.method_to_trait.get(field)
                         {
@@ -2482,11 +2525,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let non_exp = is_non_expansive(expr, &self.scopes.mutable_symbols)
             && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols);
-        let prev_wanted_len = (
-            self.traits.wanted_stack.last().map_or(0, Vec::len),
-            self.traits.smartmatch_stack.last().map_or(0, Vec::len),
-            self.traits.next_constraint_id,
-        );
+        let prev_constraint_id = self.traits.next_constraint_id;
         if non_exp {
             self.arena.level += 1;
         }
@@ -2517,7 +2556,7 @@ impl Unifier {
         };
         if non_exp {
             self.arena.level -= 1;
-            self.clamp_wanted_from(prev_wanted_len, &pat.span)?;
+            self.clamp_wanted_from(prev_constraint_id, &pat.span)?;
             for (sym, ty) in bound {
                 let scheme = self.generalize_checked(&ty, &pat.span)?;
                 self.env_insert(sym, scheme);
@@ -2989,6 +3028,7 @@ impl Unifier {
         let mut record_fields = BTreeMap::new();
         let mut export_schemes = HashMap::new();
         let mut nested_modules = HashMap::new();
+        let mut std_map_path_exports = HashMap::new();
 
         for (name, unique) in &sm.exports {
             let scheme = self
@@ -3013,6 +3053,9 @@ impl Unifier {
                 record_fields.insert(name.clone(), field_ty);
             }
             export_schemes.insert(name.clone(), scheme);
+            if let Some(&kind) = self.scopes.std_map_path_fns.get(unique) {
+                std_map_path_exports.insert(name.clone(), kind);
+            }
             if let Some((tname, mname)) = self.traits.trait_method_syms.get(unique) {
                 mod_traits
                     .method_to_trait
@@ -3686,6 +3729,7 @@ impl Unifier {
                 is_pure_init,
                 expose_types_to_outer: sm.type_exports.is_none(),
                 has_contracts_in_subtree,
+                std_map_path_exports,
             }),
         ))
     }
@@ -3852,63 +3896,136 @@ impl Unifier {
         }
     }
 
+    fn bare_std_map_path_fn_err(kind: u8, span: &Span) -> Syntax {
+        match kind {
+            1 => Syntax::error(
+                "`get-in` must be applied to a key path (`get-in [:k1, :k2] m` or `get-in [:k1, :k2]`); for dynamic single-key lookup use `map-get`",
+                span,
+            ),
+            2 => Syntax::error(
+                "`assoc-in` must be applied to a static key path list literal (`assoc-in [:k1, :k2] val m` or `assoc-in [:k1, :k2]`); for dynamic single-key updates use `map-assoc`",
+                span,
+            ),
+            _ => Syntax::error(
+                "`update-in` must be applied to a static key path list literal (`update-in [:k1, :k2] fallback f m` or `update-in [:k1, :k2]`); for dynamic single-key updates use `map-update`",
+                span,
+            ),
+        }
+    }
+
+    fn classify_std_map_path_field(&self, outer: &Spanned<SST>, field: &str) -> Option<u8> {
+        if self.is_std_map_module_expr(outer) {
+            return match field {
+                "map-get-in" | "get-in" => Some(1),
+                "map-assoc-in" | "assoc-in" => Some(2),
+                "map-update-in" | "update-in" => Some(3),
+                "deep-merge" => Some(4),
+                _ => None,
+            };
+        }
+        self.lookup_module_exports(outer)?
+            .std_map_path_exports
+            .get(field)
+            .copied()
+    }
+
     fn classify_std_map_path_callee(&self, expr: &Spanned<SST>) -> Option<u8> {
         match &expr.item {
             SST::Base(Base::Builtin(Builtin::MapGetIn)) => Some(1),
             SST::Base(Base::Builtin(Builtin::MapAssocIn)) => Some(2),
             SST::Base(Base::Builtin(Builtin::MapDeepMerge)) => Some(4),
             SST::Base(Base::Symbol(sym)) => self.scopes.std_map_path_fns.get(sym).copied(),
-            SST::Base(Base::Field(outer, field)) if self.is_std_map_module_expr(outer) => {
-                match field.as_str() {
-                    "map-get-in" | "get-in" => Some(1),
-                    "map-assoc-in" | "assoc-in" => Some(2),
-                    "map-update-in" | "update-in" => Some(3),
-                    "deep-merge" => Some(4),
-                    _ => None,
-                }
-            }
+            SST::Base(Base::Field(outer, field)) => self.classify_std_map_path_field(outer, field),
             _ => None,
         }
     }
 
-    fn extract_map_members(&self, ty: &Ty) -> Vec<(Ty, Ty)> {
-        let resolved = self.resolve_ty(ty);
-        match resolved {
-            Ty::Map(k, v) => vec![(*k, *v)],
-            Ty::Union(members) => {
-                let mut out = Vec::new();
-                for m in members {
-                    if let Ty::Map(k, v) = self.resolve_ty(&m) {
-                        out.push((*k, *v));
-                    }
-                }
-                out
-            }
-            _ => Vec::new(),
+    pub(super) fn is_std_map_path_call_spine(&self, mut fun: &Spanned<SST>) -> bool {
+        while let SST::Base(Base::Call(inner, _)) = &fun.item {
+            fun = inner;
         }
+        matches!(self.classify_std_map_path_callee(fun), Some(1..=3))
     }
 
-    fn collect_reachable_map_values(&self, ty: &Ty, depth: usize, out: &mut Vec<Ty>) {
-        if depth > 16 {
-            return;
+    fn ty_may_be_map_metered(&mut self, ty: &Ty, span: &Span) -> Result<bool, Syntax> {
+        let (may_be_map, ticks) = self.ty_pred_outcome_metered(ty, super::hybrid::TypePred::Map);
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1usize.saturating_add(ticks),
+            "Type inference exceeded unification complexity limit while checking nested map path",
+            span,
+        )?;
+        Ok(may_be_map)
+    }
+
+    fn build_nested_map_ty(key_ty: &Ty, leaf_ty: Ty, depth: usize) -> Ty {
+        let mut cur = leaf_ty;
+        for _ in 0..depth {
+            cur = Ty::Map(Box::new(key_ty.clone()), Box::new(cur));
         }
-        let resolved = self.resolve_ty(ty);
+        cur
+    }
+
+    fn collect_reachable_map_values_checked(
+        &mut self,
+        ty: &Ty,
+        key_ty: &Ty,
+        depth: usize,
+        out: &mut Vec<Ty>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        const MAX_DYNAMIC_GET_IN_DEPTH: usize = 16;
+        if depth > MAX_DYNAMIC_GET_IN_DEPTH {
+            return Err(Syntax::error(
+                "Dynamic path in `get-in` exceeded static nested-map depth limit (16); use a static key path list literal (`[:k1, :k2, ...]`) instead",
+                span,
+            ));
+        }
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1,
+            "Type inference exceeded unification complexity limit while analyzing dynamic map path",
+            span,
+        )?;
+        let resolved = self.resolve_ty_metered_subtype(ty, span)?;
         match resolved {
-            Ty::Map(_, v) => {
-                out.push(self.resolve_ty(&v));
-                self.collect_reachable_map_values(&v, depth + 1, out);
+            Ty::Map(k, v) => {
+                out.push(Ty::Map(k.clone(), v.clone()));
+                let should_descend = if depth == 0 {
+                    true
+                } else {
+                    let (overlaps, ticks) = self.types_may_overlap_metered(&k, key_ty);
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1usize.saturating_add(ticks),
+                        "Type inference exceeded unification complexity limit while analyzing dynamic map path",
+                        span,
+                    )?;
+                    overlaps
+                };
+                if should_descend {
+                    self.collect_reachable_map_values_checked(&v, key_ty, depth + 1, out, span)?;
+                }
+                Ok(())
             }
             Ty::Union(members) => {
                 for m in members {
-                    let rm = self.resolve_ty(&m);
-                    out.push(rm.clone());
-                    if matches!(rm, Ty::Map(_, _)) {
-                        self.collect_reachable_map_values(&rm, depth + 1, out);
-                    }
+                    self.collect_reachable_map_values_checked(&m, key_ty, depth + 1, out, span)?;
                 }
+                Ok(())
             }
             other => {
+                if self.ty_may_be_map_metered(&other, span)? {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Dynamic path in `get-in` cannot traverse opaque or polymorphic value type `{}`; use a static key path list literal (`[:k1, :k2, ...]`) or `map-get`",
+                            other
+                        ),
+                        span,
+                    ));
+                }
                 out.push(other);
+                Ok(())
             }
         }
     }
@@ -3918,57 +4035,128 @@ impl Unifier {
         &mut self,
         map_ty: &Ty,
         path_len: Option<usize>,
+        path_key_ty: &Ty,
+        path_span: &Span,
         span: &Span,
-    ) -> Result<(Ty, Ty), Syntax> {
+    ) -> Result<Ty, Syntax> {
+        const MAX_MAP_PATH_DEPTH: usize = 256;
         let k0 = self.fresh_ty_var(VarKind::Any);
         let v0 = self.fresh_ty_var(VarKind::Any);
-        self.unify(map_ty, &Ty::Map(Box::new(k0.clone()), Box::new(v0.clone())), span)?;
-        let mut key_ty = self.resolve_ty(&k0);
-        let mut cur = self.resolve_ty(&v0);
+        self.unify(
+            map_ty,
+            &Ty::Map(Box::new(k0.clone()), Box::new(v0.clone())),
+            span,
+        )?;
+        let resolved_k0 = self.resolve_ty_metered_subtype(&k0, span)?;
+        if path_len != Some(0) {
+            self.check_subtype(path_key_ty, &resolved_k0, path_span)?;
+        }
+        let mut cur = self.resolve_ty_metered_subtype(&v0, span)?;
         match path_len {
-            Some(0) => Ok((key_ty, self.resolve_ty(map_ty))),
+            Some(0) => self.resolve_ty_metered_subtype(map_ty, span),
             Some(n) => {
+                if n > MAX_MAP_PATH_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Nested map path depth {} exceeds maximum {}",
+                            n, MAX_MAP_PATH_DEPTH
+                        ),
+                        span,
+                    ));
+                }
                 for _ in 1..n {
-                    let maps = self.extract_map_members(&cur);
-                    if !maps.is_empty() {
-                        let mut next_vals = Vec::with_capacity(maps.len());
-                        for (ki, vi) in maps {
-                            self.unify(&key_ty, &ki, span)?;
-                            key_ty = self.resolve_ty(&key_ty);
-                            next_vals.push(self.resolve_ty(&vi));
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1,
+                        "Type inference exceeded unification complexity limit while peeling nested map path",
+                        span,
+                    )?;
+                    let resolved_cur = self.resolve_ty_metered_subtype(&cur, span)?;
+                    match resolved_cur {
+                        Ty::Map(ki, vi) => {
+                            self.check_subtype(path_key_ty, &ki, path_span)?;
+                            cur = *vi;
                         }
-                        cur = if next_vals.len() == 1 {
-                            next_vals.into_iter().next().unwrap()
-                        } else {
-                            Ty::union(next_vals)
-                        };
-                    } else if matches!(self.resolve_ty(&cur), Ty::Var(_)) {
-                        let next_v = self.fresh_ty_var(VarKind::Any);
-                        self.unify(
-                            &cur,
-                            &Ty::Map(Box::new(key_ty.clone()), Box::new(next_v.clone())),
-                            span,
-                        )?;
-                        cur = next_v;
-                    } else {
-                        // Path traverses past leaf values; runtime `map-get-in` returns `None`.
-                        cur = self.fresh_ty_var(VarKind::Any);
-                        break;
+                        Ty::Union(members) => {
+                            let mut maps: Vec<(Ty, Ty)> = Vec::new();
+                            for m in members {
+                                let rm = self.resolve_ty_metered_subtype(&m, span)?;
+                                if let Ty::Map(ki, vi) = rm {
+                                    maps.push((*ki, *vi));
+                                } else if self.ty_may_be_map_metered(&rm, span)? {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Cannot soundly peel nested map path through union member `{}` which may be a `Map` at runtime",
+                                            rm
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                            if !maps.is_empty() {
+                                let mut next_vals = Vec::with_capacity(maps.len());
+                                for (ki, vi) in maps {
+                                    self.check_subtype(path_key_ty, &ki, path_span)?;
+                                    next_vals.push(self.resolve_ty_metered_subtype(&vi, span)?);
+                                }
+                                cur = if next_vals.len() == 1 {
+                                    next_vals.into_iter().next().unwrap_or(Ty::Never)
+                                } else {
+                                    Ty::union(next_vals)
+                                };
+                            } else {
+                                // Every member of `cur` is provably non-Map, so runtime
+                                // `map-get-in` is guaranteed to return `None`.
+                                cur = self.fresh_ty_var(VarKind::Any);
+                                break;
+                            }
+                        }
+                        Ty::Var(_) => {
+                            let next_v = self.fresh_ty_var(VarKind::Any);
+                            let resolved_pk =
+                                self.resolve_ty_metered_subtype(path_key_ty, path_span)?;
+                            self.unify(
+                                &cur,
+                                &Ty::Map(Box::new(resolved_pk), Box::new(next_v.clone())),
+                                span,
+                            )?;
+                            cur = next_v;
+                        }
+                        other => {
+                            if self.ty_may_be_map_metered(&other, span)? {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Cannot soundly peel nested map path through opaque or polymorphic type `{}` which may be a `Map` at runtime",
+                                        other
+                                    ),
+                                    span,
+                                ));
+                            }
+                            // `other` is provably non-Map, so runtime `map-get-in` is
+                            // guaranteed to return `None`.
+                            cur = self.fresh_ty_var(VarKind::Any);
+                            break;
+                        }
                     }
                 }
-                Ok((key_ty, self.resolve_ty(&cur)))
+                self.resolve_ty_metered_subtype(&cur, span)
             }
             None => {
+                let resolved_pk = self.resolve_ty_metered_subtype(path_key_ty, path_span)?;
                 let mut reachable = Vec::new();
-                self.collect_reachable_map_values(&cur, 0, &mut reachable);
-                let leaf = if reachable.is_empty() {
-                    cur
-                } else if reachable.len() == 1 {
-                    reachable.into_iter().next().unwrap()
+                self.collect_reachable_map_values_checked(
+                    map_ty,
+                    &resolved_pk,
+                    0,
+                    &mut reachable,
+                    span,
+                )?;
+                let leaf = if reachable.len() == 1 {
+                    reachable.into_iter().next().unwrap_or(Ty::Never)
                 } else {
                     Ty::union(reachable)
                 };
-                Ok((key_ty, leaf))
+                Ok(leaf)
             }
         }
     }
@@ -3988,72 +4176,114 @@ impl Unifier {
     }
 
     fn widen_nested_map_ty(
-        &self,
+        &mut self,
         map_ty: &Ty,
-        depth: Option<usize>,
+        depth: usize,
         key_ty: &Ty,
         val_ty: &Ty,
-    ) -> Ty {
-        let resolved = self.resolve_ty(map_ty);
-        let Ty::Map(k, v) = resolved else {
-            return resolved;
-        };
-        let k = self.resolve_ty(&k);
-        let v = self.resolve_ty(&v);
-        match depth {
-            Some(0) => Ty::Map(Box::new(k), Box::new(v)),
-            Some(1) => Ty::Map(Box::new(k), Box::new(self.widen_ty_with(v, val_ty.clone()))),
-            Some(n) => {
-                let next_v = match v {
-                    Ty::Map(_, _) => {
-                        self.widen_nested_map_ty(&v, Some(n - 1), key_ty, val_ty)
-                    }
-                    Ty::Union(members) => {
-                        let mut found_map = false;
-                        let mut out_members = Vec::with_capacity(members.len() + 1);
-                        for m in members {
-                            let rm = self.resolve_ty(&m);
-                            if matches!(rm, Ty::Map(_, _)) {
-                                found_map = true;
-                                out_members.push(self.widen_nested_map_ty(
-                                    &rm,
-                                    Some(n - 1),
-                                    key_ty,
-                                    val_ty,
-                                ));
-                            } else {
-                                out_members.push(rm);
-                            }
-                        }
-                        if !found_map {
-                            let mut nested = self.resolve_ty(val_ty);
-                            for _ in 1..n {
-                                nested = Ty::Map(Box::new(self.resolve_ty(key_ty)), Box::new(nested));
-                            }
-                            out_members.push(nested);
-                        }
-                        Ty::union(out_members)
-                    }
-                    other => {
-                        let mut nested = self.resolve_ty(val_ty);
-                        for _ in 1..n {
-                            nested = Ty::Map(Box::new(self.resolve_ty(key_ty)), Box::new(nested));
-                        }
-                        self.widen_ty_with(other, nested)
-                    }
-                };
-                Ty::Map(Box::new(k), Box::new(next_v))
-            }
-            None => {
-                // Dynamic path may update at level 1 or any nested map level.
-                let nested_val = Ty::Map(
-                    Box::new(self.resolve_ty(key_ty)),
-                    Box::new(self.resolve_ty(val_ty)),
-                );
-                let widened = self.widen_ty_with(v, val_ty.clone());
-                Ty::Map(Box::new(k), Box::new(self.widen_ty_with(widened, nested_val)))
-            }
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        const MAX_MAP_PATH_DEPTH: usize = 256;
+        if depth > MAX_MAP_PATH_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Nested map path depth {} exceeds maximum {}",
+                    depth, MAX_MAP_PATH_DEPTH
+                ),
+                span,
+            ));
         }
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1,
+            "Type inference exceeded unification complexity limit while widening nested map type",
+            span,
+        )?;
+        let resolved = self.resolve_ty_metered_subtype(map_ty, span)?;
+        let Ty::Map(k, v) = resolved else {
+            return Ok(resolved);
+        };
+        let k = self.resolve_ty_metered_subtype(&k, span)?;
+        let v = self.resolve_ty_metered_subtype(&v, span)?;
+        if depth == 0 {
+            return Ok(Ty::Map(Box::new(k), Box::new(v)));
+        }
+        let k_out = if matches!(k, Ty::Var(_)) {
+            self.unify(&k, key_ty, span)?;
+            self.resolve_ty_metered_subtype(&k, span)?
+        } else {
+            let rk = self.resolve_ty_metered_subtype(key_ty, span)?;
+            self.widen_ty_with(k, rk)
+        };
+        if depth == 1 {
+            let v_out = if matches!(v, Ty::Var(_)) {
+                self.unify(&v, val_ty, span)?;
+                self.resolve_ty_metered_subtype(&v, span)?
+            } else {
+                let rv = self.resolve_ty_metered_subtype(val_ty, span)?;
+                self.widen_ty_with(v, rv)
+            };
+            return Ok(Ty::Map(Box::new(k_out), Box::new(v_out)));
+        }
+        let next_v = match v {
+            Ty::Map(_, _) => self.widen_nested_map_ty(&v, depth - 1, key_ty, val_ty, span)?,
+            Ty::Var(_) => {
+                let next_v_var = self.fresh_ty_var(VarKind::Any);
+                let rk = self.resolve_ty_metered_subtype(key_ty, span)?;
+                let inner_map = Ty::Map(Box::new(rk), Box::new(next_v_var));
+                self.unify(&v, &inner_map, span)?;
+                self.widen_nested_map_ty(&v, depth - 1, key_ty, val_ty, span)?
+            }
+            Ty::Union(members) => {
+                let mut found_map = false;
+                let mut out_members = Vec::with_capacity(members.len() + 1);
+                for m in members {
+                    let rm = self.resolve_ty_metered_subtype(&m, span)?;
+                    if matches!(rm, Ty::Map(_, _)) {
+                        found_map = true;
+                        out_members.push(self.widen_nested_map_ty(
+                            &rm,
+                            depth - 1,
+                            key_ty,
+                            val_ty,
+                            span,
+                        )?);
+                    } else if self.ty_may_be_map_metered(&rm, span)? {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot soundly update nested map path through union member `{}` which may be a `Map` at runtime",
+                                rm
+                            ),
+                            span,
+                        ));
+                    } else {
+                        out_members.push(rm);
+                    }
+                }
+                if !found_map {
+                    let rk = self.resolve_ty_metered_subtype(key_ty, span)?;
+                    let rv = self.resolve_ty_metered_subtype(val_ty, span)?;
+                    out_members.push(Self::build_nested_map_ty(&rk, rv, depth - 1));
+                }
+                Ty::union(out_members)
+            }
+            other => {
+                if self.ty_may_be_map_metered(&other, span)? {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot soundly update nested map path through opaque or polymorphic type `{}` which may be a `Map` at runtime",
+                            other
+                        ),
+                        span,
+                    ));
+                }
+                let rk = self.resolve_ty_metered_subtype(key_ty, span)?;
+                let rv = self.resolve_ty_metered_subtype(val_ty, span)?;
+                let nested = Self::build_nested_map_ty(&rk, rv, depth - 1);
+                self.widen_ty_with(other, nested)
+            }
+        };
+        Ok(Ty::Map(Box::new(k_out), Box::new(next_v)))
     }
 
     fn ty_contains_map_or_var_inner(
@@ -4179,6 +4409,35 @@ impl Unifier {
         )
     }
 
+    pub(super) fn ty_contains_map_or_var_metered(
+        &mut self,
+        ty: &Ty,
+        depth: usize,
+        span: &Span,
+    ) -> Result<(bool, bool), Syntax> {
+        const MAX_MAP_OR_VAR_BUDGET: usize = 4_096;
+        let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let start_budget = MAX_MAP_OR_VAR_BUDGET.min(rem.saturating_add(1));
+        let mut visited_ty: HashMap<TyVarId, Option<(bool, bool)>> = HashMap::new();
+        let mut budget = start_budget;
+        let mut hit_limit = false;
+        let res = self.ty_contains_map_or_var_inner(
+            ty,
+            depth,
+            &mut visited_ty,
+            &mut budget,
+            &mut hit_limit,
+        );
+        let consumed = start_budget.saturating_sub(budget).max(1);
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            consumed,
+            "Type inference exceeded unification complexity limit while checking `deep-merge` closure",
+            span,
+        )?;
+        Ok(res)
+    }
+
     fn deep_merge_val_ty(
         &self,
         base_v: &Ty,
@@ -4267,9 +4526,16 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Option<Ty>, Syntax> {
+        const MAX_MAP_PATH_DEPTH: usize = 256;
+
         // 1. `map-get-in` / `get-in` path coll
         if let SST::Base(Base::Call(callee, path_expr)) = &fun.item {
             if self.classify_std_map_path_callee(callee) == Some(1) {
+                if span.source().is_builtin_std()
+                    && matches!(callee.item, SST::Base(Base::Builtin(Builtin::MapGetIn)))
+                {
+                    return Ok(None);
+                }
                 let path_ty = self.infer(path_expr, eff)?;
                 let key_elem = self.fresh_ty_var(VarKind::Any);
                 self.unify(
@@ -4282,8 +4548,13 @@ impl Unifier {
                     SST::Base(Base::List(xs)) => Some(xs.len()),
                     _ => None,
                 };
-                let (map_key, leaf_ty) = self.peel_nested_map_value(&coll_ty, path_len, &arg.span)?;
-                self.unify(&key_elem, &map_key, &path_expr.span)?;
+                let leaf_ty = self.peel_nested_map_value(
+                    &coll_ty,
+                    path_len,
+                    &key_elem,
+                    &path_expr.span,
+                    &arg.span,
+                )?;
                 return Ok(Some(self.option_ty(leaf_ty)));
             }
 
@@ -4338,6 +4609,11 @@ impl Unifier {
         if let SST::Base(Base::Call(f1, val_expr)) = &fun.item {
             if let SST::Base(Base::Call(callee, path_expr)) = &f1.item {
                 if self.classify_std_map_path_callee(callee) == Some(2) {
+                    if span.source().is_builtin_std()
+                        && matches!(callee.item, SST::Base(Base::Builtin(Builtin::MapAssocIn)))
+                    {
+                        return Ok(None);
+                    }
                     let path_ty = self.infer(path_expr, eff)?;
                     let key_elem = self.fresh_ty_var(VarKind::Any);
                     self.unify(
@@ -4345,6 +4621,13 @@ impl Unifier {
                         &Ty::List(Box::new(key_elem.clone())),
                         &path_expr.span,
                     )?;
+                    let SST::Base(Base::List(xs)) = &path_expr.item else {
+                        return Err(Syntax::error(
+                            "`assoc-in` requires a static key path list literal (`[:k1, :k2, ...]`) so nested map value types remain sound; for dynamic single-key updates use `map-assoc`",
+                            &path_expr.span,
+                        ));
+                    };
+                    let path_len = xs.len();
                     let val_ty = self.infer(val_expr, eff)?;
                     let coll_ty = self.infer(arg, eff)?;
                     let map_k = self.fresh_ty_var(VarKind::Any);
@@ -4354,17 +4637,16 @@ impl Unifier {
                         &Ty::Map(Box::new(map_k.clone()), Box::new(map_v)),
                         &arg.span,
                     )?;
-                    self.unify(&key_elem, &map_k, &path_expr.span)?;
-                    let path_len = match &path_expr.item {
-                        SST::Base(Base::List(xs)) => Some(xs.len()),
-                        _ => None,
-                    };
+                    if path_len > 0 {
+                        self.check_subtype(&key_elem, &map_k, &path_expr.span)?;
+                    }
                     return Ok(Some(self.widen_nested_map_ty(
                         &coll_ty,
                         path_len,
                         &key_elem,
                         &val_ty,
-                    )));
+                        span,
+                    )?));
                 }
             }
         }
@@ -4381,24 +4663,34 @@ impl Unifier {
                             &Ty::List(Box::new(key_elem.clone())),
                             &path_expr.span,
                         )?;
+                        let SST::Base(Base::List(xs)) = &path_expr.item else {
+                            return Err(Syntax::error(
+                                "`update-in` requires a static key path list literal (`[:k1, :k2, ...]`) so nested map value types remain sound; for dynamic single-key updates use `map-update`",
+                                &path_expr.span,
+                            ));
+                        };
+                        let path_len = xs.len();
                         let fallback_ty = self.infer(fallback_expr, eff)?;
                         let coll_ty = self.infer(arg, eff)?;
-                        let path_len = match &path_expr.item {
-                            SST::Base(Base::List(xs)) => Some(xs.len()),
-                            _ => None,
-                        };
-                        let (map_key, leaf_ty) =
-                            self.peel_nested_map_value(&coll_ty, path_len, &arg.span)?;
-                        self.unify(&key_elem, &map_key, &path_expr.span)?;
-                        let resolved_leaf = self.resolve_ty(&leaf_ty);
-                        let resolved_fb = self.resolve_ty(&fallback_ty);
-                        let in_ty = if matches!(resolved_leaf, Ty::Union(_))
-                            || matches!(resolved_fb, Ty::Union(_))
+                        let leaf_ty = self.peel_nested_map_value(
+                            &coll_ty,
+                            Some(path_len),
+                            &key_elem,
+                            &path_expr.span,
+                            &arg.span,
+                        )?;
+                        let resolved_leaf = self.resolve_ty_metered_subtype(&leaf_ty, &arg.span)?;
+                        let resolved_fb =
+                            self.resolve_ty_metered_subtype(&fallback_ty, &fallback_expr.span)?;
+                        let in_ty = if matches!(resolved_leaf, Ty::Var(_))
+                            || matches!(resolved_fb, Ty::Var(_))
+                            || (!matches!(resolved_leaf, Ty::Union(_))
+                                && !matches!(resolved_fb, Ty::Union(_)))
                         {
-                            self.widen_ty_with(resolved_leaf, resolved_fb)
-                        } else {
                             self.unify(&resolved_fb, &resolved_leaf, &fallback_expr.span)?;
-                            self.resolve_ty(&resolved_leaf)
+                            self.resolve_ty_metered_subtype(&resolved_leaf, &fallback_expr.span)?
+                        } else {
+                            self.widen_ty_with(resolved_leaf, resolved_fb)
                         };
                         let (out_leaf, fn_eff) = if matches!(in_ty, Ty::Union(_)) {
                             let fn_eff = self.fresh_effect_row();
@@ -4430,8 +4722,144 @@ impl Unifier {
                             path_len,
                             &key_elem,
                             &out_leaf,
-                        )));
+                            span,
+                        )?));
                     }
+                }
+            }
+        }
+
+        // 5. Partial 1-argument application on a literal path:
+        //    `get-in [:a]`, `assoc-in [:a]`, `update-in [:a]`, and empty / N-segment
+        //    variants (`[]`, `[:a, :b, :c]`). Multi-argument partial applications
+        //    such as `assoc-in [:a] 1` or `update-in [:a] 0 inc` compose cleanly
+        //    through standard curried call inference over these exact types.
+        if let Some(kind @ (1..=3)) = self.classify_std_map_path_callee(fun) {
+            if span.source().is_builtin_std()
+                && matches!(
+                    fun.item,
+                    SST::Base(Base::Builtin(Builtin::MapGetIn | Builtin::MapAssocIn))
+                )
+            {
+                return Ok(None);
+            }
+            let path_ty = self.infer(arg, eff)?;
+            let key_elem = self.fresh_ty_var(VarKind::Any);
+            self.unify(&path_ty, &Ty::List(Box::new(key_elem.clone())), &arg.span)?;
+            let SST::Base(Base::List(xs)) = &arg.item else {
+                return Err(Self::bare_std_map_path_fn_err(kind, &arg.span));
+            };
+            let n = xs.len();
+            if n > MAX_MAP_PATH_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Nested map path depth {} exceeds maximum {}",
+                        n, MAX_MAP_PATH_DEPTH
+                    ),
+                    &arg.span,
+                ));
+            }
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                n.max(1),
+                "Type inference exceeded unification complexity limit while building nested map path type",
+                span,
+            )?;
+            let v = self.fresh_ty_var(VarKind::Any);
+            match kind {
+                1 => {
+                    if n == 0 {
+                        let m = Ty::Map(Box::new(key_elem), Box::new(v));
+                        let opt = self.option_ty(m.clone());
+                        return Ok(Some(Ty::Function {
+                            arg: Box::new(m),
+                            ret: Box::new(opt),
+                            effect: self.fresh_effect_row(),
+                        }));
+                    }
+                    let m = Self::build_nested_map_ty(&key_elem, v.clone(), n);
+                    let opt = self.option_ty(v);
+                    return Ok(Some(Ty::Function {
+                        arg: Box::new(m),
+                        ret: Box::new(opt),
+                        effect: self.fresh_effect_row(),
+                    }));
+                }
+                2 => {
+                    if n == 0 {
+                        let ignored_val = self.fresh_ty_var(VarKind::Any);
+                        let m = Ty::Map(Box::new(key_elem), Box::new(v));
+                        let inner = Ty::Function {
+                            arg: Box::new(m.clone()),
+                            ret: Box::new(m),
+                            effect: self.fresh_effect_row(),
+                        };
+                        return Ok(Some(Ty::Function {
+                            arg: Box::new(ignored_val),
+                            ret: Box::new(inner),
+                            effect: self.fresh_effect_row(),
+                        }));
+                    }
+                    let m = Self::build_nested_map_ty(&key_elem, v.clone(), n);
+                    let inner = Ty::Function {
+                        arg: Box::new(m.clone()),
+                        ret: Box::new(m),
+                        effect: self.fresh_effect_row(),
+                    };
+                    return Ok(Some(Ty::Function {
+                        arg: Box::new(v),
+                        ret: Box::new(inner),
+                        effect: self.fresh_effect_row(),
+                    }));
+                }
+                _ => {
+                    if n == 0 {
+                        let ret_ignored = self.fresh_ty_var(VarKind::Any);
+                        let m = Ty::Map(Box::new(key_elem), Box::new(v));
+                        let fn_eff = self.fresh_effect_row();
+                        let transform_ty = Ty::Function {
+                            arg: Box::new(m.clone()),
+                            ret: Box::new(ret_ignored),
+                            effect: fn_eff.clone(),
+                        };
+                        let f3 = Ty::Function {
+                            arg: Box::new(m.clone()),
+                            ret: Box::new(m.clone()),
+                            effect: fn_eff,
+                        };
+                        let f2 = Ty::Function {
+                            arg: Box::new(transform_ty),
+                            ret: Box::new(f3),
+                            effect: self.fresh_effect_row(),
+                        };
+                        return Ok(Some(Ty::Function {
+                            arg: Box::new(m),
+                            ret: Box::new(f2),
+                            effect: self.fresh_effect_row(),
+                        }));
+                    }
+                    let m = Self::build_nested_map_ty(&key_elem, v.clone(), n);
+                    let fn_eff = self.fresh_effect_row();
+                    let transform_ty = Ty::Function {
+                        arg: Box::new(v.clone()),
+                        ret: Box::new(v.clone()),
+                        effect: fn_eff.clone(),
+                    };
+                    let f3 = Ty::Function {
+                        arg: Box::new(m.clone()),
+                        ret: Box::new(m),
+                        effect: fn_eff,
+                    };
+                    let f2 = Ty::Function {
+                        arg: Box::new(transform_ty),
+                        ret: Box::new(f3),
+                        effect: self.fresh_effect_row(),
+                    };
+                    return Ok(Some(Ty::Function {
+                        arg: Box::new(v),
+                        ret: Box::new(f2),
+                        effect: self.fresh_effect_row(),
+                    }));
                 }
             }
         }
@@ -5082,7 +5510,9 @@ impl Unifier {
                 Ok(Ty::Bool)
             }
             BinOp::SmartMatch => {
+                let id = self.alloc_constraint_id();
                 let sm = super::DeferredSmartMatch {
+                    id,
                     lhs_ty: lt,
                     rhs_ty: rt,
                     eff: eff.clone(),
@@ -5240,5 +5670,351 @@ fn collect_non_scoped_bound_syms(sst: &SST, out: &mut Vec<UniqueSymbol>) {
                 collect_non_scoped_bound_syms(&body.item, out);
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod w12a_infer_tests {
+    use super::*;
+    use crate::common::{Source, Span};
+    use crate::compiler::hoist::HoistMeta;
+    use crate::compiler::unify::traits::DeferredSmartMatch;
+    use crate::compiler::unify::TyVarState;
+
+    #[test]
+    fn w12a_clamp_wanted_from_compaction_safe_smartmatch_id_filtering() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Push two earlier DeferredSmartMatch entries at outer level 0.
+        for _ in 0..2 {
+            let id = u.alloc_constraint_id();
+            let lhs_ty = u.fresh_ty_var(VarKind::Any);
+            let rhs_ty = u.fresh_ty_var(VarKind::Any);
+            if let Some(frame) = u.traits.smartmatch_stack.last_mut() {
+                frame.push(DeferredSmartMatch {
+                    id,
+                    lhs_ty,
+                    rhs_ty,
+                    eff: EffectRow::Empty,
+                    span: span.clone(),
+                    lhs_span: span.clone(),
+                    rhs_span: span.clone(),
+                });
+            }
+        }
+
+        // Snapshot monotonic constraint id before inner scope work.
+        let prev_constraint_id = u.traits.next_constraint_id;
+
+        // Simulate compaction removing the two earlier entries from the stack.
+        if let Some(frame) = u.traits.smartmatch_stack.last_mut() {
+            frame.clear();
+        }
+
+        // Push a newly created DeferredSmartMatch at inner level 1.
+        u.arena.level += 1;
+        let inner_var = u.fresh_ty_var(VarKind::Any);
+        let inner_rhs = u.fresh_ty_var(VarKind::Any);
+        let new_id = u.alloc_constraint_id();
+        if let Some(frame) = u.traits.smartmatch_stack.last_mut() {
+            frame.push(DeferredSmartMatch {
+                id: new_id,
+                lhs_ty: inner_var.clone(),
+                rhs_ty: inner_rhs.clone(),
+                eff: EffectRow::Empty,
+                span: span.clone(),
+                lhs_span: span.clone(),
+                rhs_span: span.clone(),
+            });
+        }
+        u.arena.level -= 1;
+
+        // `clamp_wanted_from` must filter by monotonic `id >= prev_constraint_id`,
+        // not by stale slice index `prev_sm_len == 2`, so `inner_var` is clamped to 0.
+        u.clamp_wanted_from(prev_constraint_id, &span)
+            .expect("clamp_wanted_from must succeed");
+
+        let Ty::Var(lhs_id) = inner_var else { unreachable!() };
+        let Ty::Var(rhs_id) = inner_rhs else { unreachable!() };
+        let level_of = |id: TyVarId| match u.arena.ty_vars.get(id.0) {
+            Some(TyVarState::Unbound { level, .. }) => *level,
+            other => panic!("expected Unbound var, got {:?}", other),
+        };
+        assert_eq!(
+            level_of(lhs_id),
+            0,
+            "newly added DeferredSmartMatch lhs var must be clamped even after earlier compaction"
+        );
+        assert_eq!(
+            level_of(rhs_id),
+            0,
+            "newly added DeferredSmartMatch rhs var must be clamped even after earlier compaction"
+        );
+    }
+
+    #[test]
+    fn w12a_builtin_map_get_in_and_assoc_in_have_no_unconstrained_output_vars() {
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // `Builtin::MapGetIn` must be `List[k] -> Map[k, v] -> Option[v]`.
+        let get_in_ty = u.infer_builtin(Builtin::MapGetIn);
+        let Ty::Function { arg: p1, ret: r1, .. } = get_in_ty else {
+            panic!("expected function type for MapGetIn, got {:?}", get_in_ty);
+        };
+        let Ty::List(k_list) = *p1 else {
+            panic!("expected List[k] first arg for MapGetIn, got {:?}", p1);
+        };
+        let Ty::Function { arg: p2, ret: r2, .. } = *r1 else {
+            panic!("expected second arrow for MapGetIn, got {:?}", r1);
+        };
+        let Ty::Map(k_map, v_map) = *p2 else {
+            panic!("expected Map[k, v] second arg for MapGetIn, got {:?}", p2);
+        };
+        let opt_val_ty = match *r2 {
+            Ty::Named(ref opt_name, ref opt_args) => {
+                assert_eq!(opt_name, "Option");
+                assert_eq!(opt_args.len(), 1);
+                opt_args[0].clone()
+            }
+            Ty::Variant(ref row) => {
+                let (fields, _) = u.flatten_field_row(row);
+                fields
+                    .get("Some")
+                    .cloned()
+                    .expect("Variant Option must contain Some constructor")
+            }
+            other => panic!("expected Option[v] return for MapGetIn, got {:?}", other),
+        };
+        assert_eq!(*k_list, *k_map, "MapGetIn path key must match map key");
+        assert_eq!(
+            opt_val_ty, *v_map,
+            "MapGetIn return must be Option[v], not an unconstrained output variable"
+        );
+
+        // `Builtin::MapAssocIn` must be `List[k] -> v -> Map[k, v] -> Map[k, v]`.
+        let assoc_in_ty = u.infer_builtin(Builtin::MapAssocIn);
+        let Ty::Function { arg: ap1, ret: ar1, .. } = assoc_in_ty else {
+            panic!("expected function type for MapAssocIn");
+        };
+        let Ty::List(ak_list) = *ap1 else {
+            panic!("expected List[k] first arg for MapAssocIn");
+        };
+        let Ty::Function { arg: ap2, ret: ar2, .. } = *ar1 else {
+            panic!("expected second arrow for MapAssocIn");
+        };
+        let Ty::Function { arg: ap3, ret: ar3, .. } = *ar2 else {
+            panic!("expected third arrow for MapAssocIn");
+        };
+        let Ty::Map(ak_in, av_in) = *ap3 else {
+            panic!("expected Map[k, v] third arg for MapAssocIn");
+        };
+        let Ty::Map(ak_out, av_out) = *ar3 else {
+            panic!("expected Map[k, v] return for MapAssocIn");
+        };
+        assert_eq!(*ak_list, *ak_in);
+        assert_eq!(*ak_in, *ak_out);
+        assert_eq!(*ap2, *av_in);
+        assert_eq!(
+            *av_in, *av_out,
+            "MapAssocIn return map value must match input value variable"
+        );
+    }
+
+    #[test]
+    fn w12a_nested_map_path_typing_positive_and_negative_cases() {
+        let eval_ok = |code: &str| -> String {
+            let mut host = crate::Host::sandbox(2_000_000);
+            let bc = host
+                .compile_bytecode(Source::source(code))
+                .unwrap_or_else(|e| panic!("expected snippet to compile:\n{}\nerror: {}", code, e));
+            let val = host
+                .run_bytecode(bc)
+                .unwrap_or_else(|e| panic!("expected snippet to run:\n{}\nerror: {}", code, e));
+            format!("{}", val)
+        };
+        let must_fail = |code: &str, label: &str| {
+            let host = crate::Host::sandbox(2_000_000);
+            let res = host.compile_bytecode(Source::source(code));
+            assert!(
+                res.is_err(),
+                "{} must be rejected at compile time:\n{}",
+                label,
+                code
+            );
+        };
+
+        // 1. Empty path `[]`: sound root-map return for get-in, identity map for assoc-in/update-in.
+        assert_eq!(
+            eval_ok("x :: Option[Map[Keyword, Int]] = get-in [] { :a 1 }\nx"),
+            "Some { :a: 1 }"
+        );
+        assert_eq!(
+            eval_ok("x :: Map[Keyword, Int] = assoc-in [] 99 { :a 1 }\nx"),
+            "{ :a: 1 }"
+        );
+        assert_eq!(
+            eval_ok("x :: Map[Keyword, Int] = update-in [] { :z 0 } (m -> m) { :a 1 }\nx"),
+            "{ :a: 1 }"
+        );
+        must_fail(
+            "x :: Option[Int] = get-in [] { :a 1 }\nx",
+            "empty-path get-in returning Option[Int]",
+        );
+
+        // 2. 3-segment literal paths `[:a, :b, :c]`: sound peeling, widening, and rejection of mismatches.
+        assert_eq!(
+            eval_ok("get-in [:a, :b, :c] { :a { :b { :c 42 } } } |> map-option inc"),
+            "Some 43"
+        );
+        assert_eq!(
+            eval_ok("assoc-in [:a, :b, :c] 99 { :a { :b { :c 1 } } } |> get-in [:a, :b, :c]"),
+            "Some 99"
+        );
+        assert_eq!(
+            eval_ok("update-in [:a, :b, :c] 0 inc { :a { :b { :c 41 } } } |> get-in [:a, :b, :c]"),
+            "Some 42"
+        );
+        assert_eq!(
+            eval_ok("assoc-in [:a, :b, :c] 99 { :a { :b { 1 2 } } } |> get-in [:a, :b, :c]"),
+            "Some 99"
+        );
+        must_fail(
+            "x :: Option[String] = get-in [:a, :b, :c] { :a { :b { :c 42 } } }\nx",
+            "3-segment get-in type mismatch",
+        );
+        must_fail(
+            "f :: Map[Keyword, not Int] -> Option[String]\nf = m -> get-in [:a, :b, :c] m\nf",
+            "3-segment get-in unsafeCoerce through negated value that may be a Map",
+        );
+        must_fail(
+            "f :: Map[Keyword, not Int] -> Map[Keyword, not Int]\nf = m -> assoc-in [:a, :b, :c] 1 m\nf",
+            "3-segment assoc-in through negated value that may be a Map",
+        );
+        must_fail(
+            "f :: Map[Keyword, a] -> Option[String]\nf = m -> get-in [:a, :b, :c] m\nf { :a { :b { :c 42 } } }",
+            "3-segment get-in specialization rejecting Int leaf",
+        );
+
+        // Direct unit check: rigid `Ty::Skolem` inside a Map value is rejected by
+        // `peel_nested_map_value` (3-segment and dynamic) and `widen_nested_map_ty`.
+        {
+            let src = Source::source("");
+            let span = Span::point(&src, 0);
+            let meta = HoistMeta::default();
+            let mut u = Unifier::new(&meta);
+            let sk_map = Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Skolem(1, "a".to_string())));
+            assert!(
+                u.peel_nested_map_value(&sk_map, Some(3), &Ty::Keyword, &span, &span)
+                    .is_err(),
+                "3-segment peel_nested_map_value must reject rigid Ty::Skolem value"
+            );
+            assert!(
+                u.peel_nested_map_value(&sk_map, None, &Ty::Keyword, &span, &span)
+                    .is_err(),
+                "dynamic peel_nested_map_value must reject rigid Ty::Skolem value"
+            );
+            assert!(
+                u.widen_nested_map_ty(&sk_map, 3, &Ty::Keyword, &Ty::Int, &span)
+                    .is_err(),
+                "3-segment widen_nested_map_ty must reject rigid Ty::Skolem value"
+            );
+        }
+
+        // 3. Dynamic paths: get-in on concrete closed maps includes root map for `[]`;
+        //    polymorphic/negated dynamic get-in and all dynamic assoc-in/update-in are rejected.
+        assert_eq!(
+            eval_ok(
+                "f :: List[Keyword] -> Map[Keyword, Map[Keyword, Int]] -> Option[Map[Keyword, Map[Keyword, Int]] | Map[Keyword, Int] | Int]\n\
+                 f = p m -> get-in p m\n\
+                 f [:a, :b] { :a { :b 42 } }"
+            ),
+            "Some 42"
+        );
+        must_fail(
+            "f :: List[Keyword] -> Map[Keyword, Int] -> Option[Int]\nf = p m -> get-in p m\nf",
+            "dynamic get-in omitting root map for empty runtime path",
+        );
+        must_fail(
+            "f :: List[Keyword] -> Map[Keyword, not Int] -> Option[String]\nf = p m -> get-in p m\nf",
+            "dynamic get-in on negated map value that may be a Map",
+        );
+        must_fail(
+            "p = [:a, :b]\nassoc-in p 1 { :a { :b 2 } }",
+            "dynamic assoc-in",
+        );
+        must_fail(
+            "p = [:a, :b]\nupdate-in p 0 inc { :a { :b 2 } }",
+            "dynamic update-in",
+        );
+
+        // 4. Partial application on static literal paths works soundly; partial dynamic
+        //    and bare unapplied references are rejected.
+        assert_eq!(
+            eval_ok("g1 = get-in [:a]\ng1 { :a 10 } |> map-option inc"),
+            "Some 11"
+        );
+        assert_eq!(
+            eval_ok("g0 = get-in []\ng0 { :a 10 }"),
+            "Some { :a: 10 }"
+        );
+        assert_eq!(
+            eval_ok("g3 = get-in [:a, :b, :c]\ng3 { :a { :b { :c 7 } } } |> map-option inc"),
+            "Some 8"
+        );
+        assert_eq!(
+            eval_ok("a1 = assoc-in [:a]\na1 99 { :a 1 } |> get-in [:a]"),
+            "Some 99"
+        );
+        assert_eq!(
+            eval_ok("a2 = assoc-in [:a, :b] 55\na2 { :a { :b 1 } } |> get-in [:a, :b]"),
+            "Some 55"
+        );
+        assert_eq!(
+            eval_ok("u1 = update-in [:a]\nu1 0 inc { :a 4 } |> get-in [:a]"),
+            "Some 5"
+        );
+        assert_eq!(
+            eval_ok("u2 = update-in [:a, :b] 0 inc\nu2 { :a { :b 4 } } |> get-in [:a, :b]"),
+            "Some 5"
+        );
+        must_fail(
+            "g = get-in [:a]\nx :: Option[String] = g { :a 10 }\nx",
+            "partial get-in [:a] type mismatch",
+        );
+        must_fail(
+            "p = [:a]\nget-in p",
+            "1-arg partial dynamic get-in",
+        );
+        must_fail(
+            "p = [:a]\nassoc-in p",
+            "1-arg partial dynamic assoc-in",
+        );
+        must_fail("f = get-in\nf", "bare unapplied get-in");
+        must_fail("f = std.map.get-in\nf", "bare unapplied std.map.get-in");
+        must_fail("f = assoc-in\nf", "bare unapplied assoc-in");
+        must_fail("f = update-in\nf", "bare unapplied update-in");
+
+        // 5. Module re-export preserves static literal-path typing and blocks bare escape.
+        assert_eq!(
+            eval_ok(
+                "m = mod do\n\
+                     @pub use std.map.{ get-in, assoc-in, update-in }\n\
+                 end\n\
+                 m.get-in [:a, :b] { :a { :b 5 } } |> map-option inc"
+            ),
+            "Some 6"
+        );
+        must_fail(
+            "m = mod do\n\
+                 @pub use std.map.{ get-in }\n\
+             end\n\
+             x = m.get-in\n\
+             x",
+            "bare unapplied re-exported m.get-in",
+        );
     }
 }

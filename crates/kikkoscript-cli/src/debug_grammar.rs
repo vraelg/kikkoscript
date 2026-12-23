@@ -22,18 +22,26 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     io::{self, BufRead, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use kikkoscript::{
     common::regex::{parse_grammar_spans, GrammarOptions, RegexProgram},
+    extract_referenced_modules,
     json::escape_string as json_escape,
-    Data, Host, ParseError, Source, TraceEvent, TraceEventKind,
+    Data, Host, Module, ParseError, Source, TraceEvent, TraceEventKind,
 };
 
-use crate::{cli::DebugGrammarOpts, status};
+use crate::{
+    cli::DebugGrammarOpts,
+    deps::ResolveOptions,
+    doc::load_workspace_member_candidates,
+    manifest::WorkspaceContext,
+    status,
+};
 
 /// Aggregated per-rule profile statistics with LTM, backtrack, conjunction,
 /// goal-matching, and cut attribution charged to the enclosing grammar rule on
@@ -95,6 +103,32 @@ pub enum BreakCond {
     Capture { name: String, value: String },
 }
 
+/// Returns `true` for synthetic VM-emitted operator event names attributed to
+/// their enclosing grammar rule on the call stack.
+#[inline]
+fn is_synthetic_event_rule(rule: &str) -> bool {
+    matches!(rule, "<ltm>" | "<quant>" | "<conj>" | "<cut>")
+}
+
+/// Precomputes sorted 0-based byte start offsets for every 1-indexed line in
+/// `input` (`line_starts[0] == 0`, followed by `nl_idx + 1` for each `\n`).
+pub fn compute_line_starts(input: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, b) in input.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+/// Returns the 1-indexed line number for `offset` in `O(log lines)` time using
+/// the precomputed `line_starts` table from [`compute_line_starts`].
+pub fn line_number_at(input: &str, line_starts: &[usize], offset: usize) -> usize {
+    let safe_off = clamp_char_boundary(input, offset);
+    line_starts.partition_point(|&start| start <= safe_off).max(1)
+}
+
 /// Rule breakpoint with optional condition (`@jnthn` `Grammar::Debugger` parity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Breakpoint {
@@ -124,31 +158,38 @@ impl Breakpoint {
         }
     }
 
-    pub fn matches(&self, input: &str, ev: &TraceEvent) -> bool {
-        if ev.rule != self.rule {
+    pub fn matches(
+        &self,
+        input: &str,
+        line_starts: &[usize],
+        ev: &TraceEvent,
+        stack_owner: Option<&str>,
+    ) -> bool {
+        let is_synthetic = is_synthetic_event_rule(&ev.rule);
+        let rule_matches =
+            ev.rule == self.rule || (is_synthetic && stack_owner == Some(self.rule.as_str()));
+        if !rule_matches {
             return false;
         }
+        let is_entry_or_synthetic = ev.kind == TraceEventKind::Enter || is_synthetic;
         match &self.cond {
-            BreakCond::Always => ev.kind == TraceEventKind::Enter,
+            BreakCond::Always => is_entry_or_synthetic,
             BreakCond::OnFail => {
                 ev.kind == TraceEventKind::Fail
                     || (ev.kind == TraceEventKind::Goal && ev.detail.starts_with("missing "))
             }
             BreakCond::OnMatch => ev.kind == TraceEventKind::Match,
-            BreakCond::Offset(cmp, n) => {
-                ev.kind == TraceEventKind::Enter && cmp.eval(ev.offset, *n)
-            }
-            BreakCond::Depth(cmp, n) => ev.kind == TraceEventKind::Enter && cmp.eval(ev.depth, *n),
+            BreakCond::Offset(cmp, n) => is_entry_or_synthetic && cmp.eval(ev.offset, *n),
+            BreakCond::Depth(cmp, n) => is_entry_or_synthetic && cmp.eval(ev.depth, *n),
             BreakCond::Line(cmp, n) => {
-                if ev.kind != TraceEventKind::Enter {
+                if !is_entry_or_synthetic {
                     return false;
                 }
-                let safe_off = clamp_char_boundary(input, ev.offset);
-                let line_no = input[..safe_off].bytes().filter(|&b| b == b'\n').count() + 1;
+                let line_no = line_number_at(input, line_starts, ev.offset);
                 cmp.eval(line_no, *n)
             }
             BreakCond::Prefix(pfx) => {
-                if ev.kind != TraceEventKind::Enter {
+                if !is_entry_or_synthetic {
                     return false;
                 }
                 let safe_off = clamp_char_boundary(input, ev.offset);
@@ -1036,6 +1077,7 @@ pub fn run_debugger_loop_with_options<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> io::Result<()> {
     let stacks = compute_event_stacks(events);
+    let line_starts = compute_line_starts(input);
     let mut breakpoints: Vec<Breakpoint> = config.breakpoints;
     let mut ignored: BTreeSet<String> = config.ignored;
     let mut break_on_fail = config.break_on_fail;
@@ -1053,7 +1095,10 @@ pub fn run_debugger_loop_with_options<R: BufRead, W: Write>(
     let mut idx = 0usize;
     while idx < events.len() {
         let ev = &events[idx];
-        let hit_bp = breakpoints.iter().any(|bp| bp.matches(input, ev));
+        let owner = stacks[idx].last().map(String::as_str);
+        let hit_bp = breakpoints
+            .iter()
+            .any(|bp| bp.matches(input, &line_starts, ev, owner));
         let hit_fail = break_on_fail && is_fail_event(ev);
         let hit_bt = break_on_backtrack && ev.kind == TraceEventKind::Backtrack;
         let hit_goal = break_on_goal && ev.kind == TraceEventKind::Goal;
@@ -1131,8 +1176,11 @@ pub fn run_debugger_loop_with_options<R: BufRead, W: Write>(
                 } else {
                     let prev_visible = (0..idx).rev().find(|&j| {
                         let pev = &events[j];
+                        let powner = stacks[j].last().map(String::as_str);
                         !ignored.contains(&pev.rule)
-                            || breakpoints.iter().any(|bp| bp.matches(input, pev))
+                            || breakpoints
+                                .iter()
+                                .any(|bp| bp.matches(input, &line_starts, pev, powner))
                             || (break_on_fail && is_fail_event(pev))
                             || (break_on_backtrack && pev.kind == TraceEventKind::Backtrack)
                             || (break_on_goal && pev.kind == TraceEventKind::Goal)
@@ -1444,6 +1492,341 @@ pub fn escape_kk_string(s: &str) -> String {
 }
 
 const MAX_DEBUG_GRAMMAR_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DEBUG_GRAMMAR_SIBLING_FILES: usize = 64;
+const MAX_DEBUG_GRAMMAR_MODULE_DEPTH: usize = 16;
+
+struct ModuleLoadBudget {
+    files_loaded: usize,
+    bytes_remaining: usize,
+}
+
+fn is_safe_module_segment(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+fn inspect_no_symlink(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Security error: symlink `{}` is forbidden while loading grammar modules",
+                    path.display()
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("Could not inspect `{}`: {}", path.display(), err)),
+    }
+}
+
+fn read_module_source_bounded(
+    path: &Path,
+    budget: &mut ModuleLoadBudget,
+) -> Result<Arc<Source>, String> {
+    if budget.files_loaded >= MAX_DEBUG_GRAMMAR_SIBLING_FILES {
+        return Err(format!(
+            "Grammar module tree exceeded maximum sibling file limit ({} files)",
+            MAX_DEBUG_GRAMMAR_SIBLING_FILES
+        ));
+    }
+    let contents = crate::manifest::read_regular_utf8_nofollow_bounded(path, budget.bytes_remaining)?;
+    budget.files_loaded += 1;
+    budget.bytes_remaining = budget.bytes_remaining.saturating_sub(contents.len());
+    Ok(Source::named(&contents, &path.display().to_string()))
+}
+
+fn find_dir_entry_point(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let mod_path = dir.join("mod.kk");
+    let main_path = dir.join("main.kk");
+    let mod_meta = inspect_no_symlink(&mod_path)?;
+    let main_meta = inspect_no_symlink(&main_path)?;
+    let has_mod = mod_meta.as_ref().is_some_and(fs::Metadata::is_file);
+    let has_main = main_meta.as_ref().is_some_and(fs::Metadata::is_file);
+    if has_mod && has_main {
+        return Err(format!(
+            "Two potential entry points (`{}` and `{}`) for module directory `{}`",
+            mod_path.display(),
+            main_path.display(),
+            dir.display()
+        ));
+    }
+    if has_mod {
+        Ok(Some(mod_path))
+    } else if has_main {
+        Ok(Some(main_path))
+    } else {
+        Ok(None)
+    }
+}
+
+fn load_subdir_children(
+    dir: &Path,
+    skip_entry_files: bool,
+    depth: usize,
+    budget: &mut ModuleLoadBudget,
+) -> Result<Vec<Module>, String> {
+    if depth > MAX_DEBUG_GRAMMAR_MODULE_DEPTH {
+        return Err(format!(
+            "Grammar module directory nesting exceeded maximum depth ({}) at `{}`",
+            MAX_DEBUG_GRAMMAR_MODULE_DEPTH,
+            dir.display()
+        ));
+    }
+    let rd = fs::read_dir(dir)
+        .map_err(|err| format!("Could not read module directory `{}`: {}", dir.display(), err))?;
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    let mut file_children: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut subdirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    for p in paths {
+        let Some(meta) = inspect_no_symlink(&p)? else {
+            continue;
+        };
+        if meta.is_dir() {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || matches!(name, "target" | "result") {
+                continue;
+            }
+            subdirs.insert(name.to_string(), p);
+        } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("kk") {
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if (skip_entry_files && matches!(stem, "mod" | "main"))
+                || stem.ends_with("-test")
+                || stem.ends_with("_test")
+            {
+                continue;
+            }
+            file_children.insert(stem.to_string(), p);
+        }
+    }
+
+    let mut children = Vec::new();
+    for (name, file_path) in file_children {
+        let src = read_module_source_bounded(&file_path, budget)?;
+        let nested = if let Some(sub_dir) = subdirs.remove(&name) {
+            if let Some(dup_entry) = find_dir_entry_point(&sub_dir)? {
+                return Err(format!(
+                    "Duplicate child module `{}` (found both `{}` and `{}`)",
+                    name,
+                    file_path.display(),
+                    dup_entry.display()
+                ));
+            }
+            load_subdir_children(&sub_dir, false, depth + 1, budget)?
+        } else {
+            Vec::new()
+        };
+        children.push(Module::from_parts(src, nested).with_name(name));
+    }
+
+    for (name, sub_dir) in subdirs {
+        if let Some(entry_path) = find_dir_entry_point(&sub_dir)? {
+            let src = read_module_source_bounded(&entry_path, budget)?;
+            let nested = load_subdir_children(&sub_dir, true, depth + 1, budget)?;
+            children.push(Module::from_parts(src, nested).with_name(name));
+        }
+    }
+
+    children.sort_by_key(Module::name);
+    Ok(children)
+}
+
+fn load_named_child_module(
+    dir: &Path,
+    name: &str,
+    depth: usize,
+    budget: &mut ModuleLoadBudget,
+) -> Result<Option<Module>, String> {
+    if !is_safe_module_segment(name) {
+        return Ok(None);
+    }
+    if depth > MAX_DEBUG_GRAMMAR_MODULE_DEPTH {
+        return Err(format!(
+            "Grammar module directory nesting exceeded maximum depth ({}) at `{}`",
+            MAX_DEBUG_GRAMMAR_MODULE_DEPTH,
+            dir.display()
+        ));
+    }
+
+    let file_candidate = dir.join(format!("{}.kk", name));
+    let dir_candidate = dir.join(name);
+    let file_meta = inspect_no_symlink(&file_candidate)?;
+    let dir_meta = inspect_no_symlink(&dir_candidate)?;
+
+    if let Some(fm) = file_meta {
+        if !fm.is_file() {
+            return Err(format!(
+                "Refusing to read `{}` because it is not a regular file",
+                file_candidate.display()
+            ));
+        }
+        let src = read_module_source_bounded(&file_candidate, budget)?;
+        let nested = if dir_meta.as_ref().is_some_and(fs::Metadata::is_dir) {
+            if let Some(dup_entry) = find_dir_entry_point(&dir_candidate)? {
+                return Err(format!(
+                    "Duplicate child module `{}` (found both `{}` and `{}`)",
+                    name,
+                    file_candidate.display(),
+                    dup_entry.display()
+                ));
+            }
+            load_subdir_children(&dir_candidate, false, depth + 1, budget)?
+        } else {
+            Vec::new()
+        };
+        return Ok(Some(Module::from_parts(src, nested).with_name(name)));
+    }
+
+    if dir_meta.as_ref().is_some_and(fs::Metadata::is_dir) {
+        if let Some(entry_path) = find_dir_entry_point(&dir_candidate)? {
+            let src = read_module_source_bounded(&entry_path, budget)?;
+            let nested = load_subdir_children(&dir_candidate, true, depth + 1, budget)?;
+            return Ok(Some(Module::from_parts(src, nested).with_name(name)));
+        }
+    }
+
+    Ok(None)
+}
+
+fn collect_module_tree_refs(module: &Module, out: &mut BTreeSet<String>) {
+    out.extend(extract_referenced_modules(module.source()));
+    for child in module.children() {
+        collect_module_tree_refs(child, out);
+    }
+}
+
+/// Loads `path` together with any referenced sibling modules (transitively,
+/// including companion directories and enclosing Umibudo package modules when
+/// applicable) into a single [`Module`] tree ready for `Host::compile_module_bytecode`.
+/// Preserves standalone single-file `.kk` scripts without `@pub` or `use`, while
+/// enforcing `O_NOFOLLOW` symlink rejection and cumulative byte/file/depth caps.
+pub(crate) fn load_debug_grammar_module(path: &Path, grammar_expr: &str) -> Result<Module, String> {
+    let clean_path = crate::manifest::strip_trailing_slashes(path);
+    let file_src = crate::manifest::read_regular_utf8_nofollow_bounded(
+        &clean_path,
+        MAX_DEBUG_GRAMMAR_BYTES as usize,
+    )?;
+    let driver = format!("{}\n({})\n", file_src, grammar_expr);
+    if driver.len() > MAX_DEBUG_GRAMMAR_BYTES as usize {
+        return Err(format!(
+            "Grammar driver source for `{}` exceeds maximum size limit ({} bytes)",
+            path.display(),
+            MAX_DEBUG_GRAMMAR_BYTES
+        ));
+    }
+    let driver_source = Source::named(&driver, &path.display().to_string());
+    let initial_refs = extract_referenced_modules(&driver_source);
+    if initial_refs.is_empty() {
+        return Ok(Module::from_parts(driver_source, Vec::new()));
+    }
+
+    let parent_dir = clean_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let self_stem = clean_path.file_stem().and_then(|s| s.to_str());
+    let companion_dir = self_stem
+        .filter(|s| is_safe_module_segment(s))
+        .map(|s| parent_dir.join(s))
+        .filter(|d| fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()));
+
+    let mut budget = ModuleLoadBudget {
+        files_loaded: 0,
+        bytes_remaining: (MAX_DEBUG_GRAMMAR_BYTES as usize).saturating_sub(driver.len()),
+    };
+
+    let mut loaded: BTreeMap<String, Module> = BTreeMap::new();
+    let mut visited_names: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = initial_refs.into_iter().collect();
+
+    while let Some(name) = queue.pop() {
+        if self_stem == Some(name.as_str()) || !visited_names.insert(name.clone()) {
+            continue;
+        }
+        let mut found = load_named_child_module(parent_dir, &name, 1, &mut budget)?;
+        if found.is_none() {
+            if let Some(ref cdir) = companion_dir {
+                found = load_named_child_module(cdir, &name, 1, &mut budget)?;
+            }
+        }
+        if let Some(child_mod) = found {
+            let mut nested_refs = BTreeSet::new();
+            collect_module_tree_refs(&child_mod, &mut nested_refs);
+            for dep in nested_refs {
+                if self_stem != Some(dep.as_str()) && !visited_names.contains(&dep) {
+                    queue.push(dep);
+                }
+            }
+            loaded.insert(name, child_mod);
+        }
+    }
+
+    // If any referenced module was not found as a local sibling, check whether
+    // `parent_dir` lives inside an Umibudo package and resolve `lib`, package
+    // name, or offline `[dependencies]` candidates.
+    let unresolved: Vec<String> = visited_names
+        .iter()
+        .filter(|n| !loaded.contains_key(*n))
+        .cloned()
+        .collect();
+    if !unresolved.is_empty() {
+        match WorkspaceContext::discover(parent_dir) {
+            Ok(ws_ctx) => {
+                if let Ok(member) = ws_ctx.select_single_package(None, "kk debug-grammar") {
+                    let resolve_opts = ResolveOptions {
+                        lock_root: ws_ctx.lock_root.clone(),
+                        allow_fetch: false,
+                        locked: false,
+                        verify_lock_if_present: true,
+                        include_dev: false,
+                    };
+                    let pkg_candidates =
+                        load_workspace_member_candidates(&ws_ctx, &member, &resolve_opts)?;
+                    let mut pkg_queue: Vec<String> = unresolved;
+                    let mut pkg_seen: BTreeSet<String> = loaded.keys().cloned().collect();
+                    while let Some(name) = pkg_queue.pop() {
+                        if self_stem == Some(name.as_str()) || !pkg_seen.insert(name.clone()) {
+                            continue;
+                        }
+                        if let Some(cand) = pkg_candidates.get(&name) {
+                            if budget.files_loaded >= MAX_DEBUG_GRAMMAR_SIBLING_FILES {
+                                return Err(format!(
+                                    "Grammar module tree exceeded maximum sibling file limit ({} files)",
+                                    MAX_DEBUG_GRAMMAR_SIBLING_FILES
+                                ));
+                            }
+                            budget.files_loaded += 1;
+                            if !cand.is_isolated_scope() {
+                                let mut dep_refs = BTreeSet::new();
+                                collect_module_tree_refs(cand, &mut dep_refs);
+                                for dep in dep_refs {
+                                    if self_stem != Some(dep.as_str()) && !pkg_seen.contains(&dep) {
+                                        pkg_queue.push(dep);
+                                    }
+                                }
+                            }
+                            loaded.insert(name, cand.clone());
+                        }
+                    }
+                }
+            }
+            Err(err) if err == "The manifest file could not be found" => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(Module::from_parts(
+        driver_source,
+        loaded.into_values().collect(),
+    ))
+}
 
 fn read_bounded_utf8<R: io::Read>(
     reader: R,
@@ -1553,19 +1936,16 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
         break_on_goal: false,
     };
 
-    let file_src = crate::manifest::read_regular_utf8_nofollow_bounded(
-        &opts.path,
-        MAX_DEBUG_GRAMMAR_BYTES as usize,
-    )?;
+    let module = load_debug_grammar_module(&opts.path, &opts.grammar_expr)?;
     let input = load_input_text(&opts)?;
-    let driver = format!("{}\n({})\n", file_src, opts.grammar_expr);
 
     let mut host = Host::sandbox(10_000_000)
         .with_memory_budget(64 * 1024 * 1024)
         .with_max_frames(1024);
-    let grammar_val = host
-        .eval_source(Source::named(&driver, &opts.path.display().to_string()))
+    let bytecode = host
+        .compile_module_bytecode(&module)
         .map_err(|e| e.to_string())?;
+    let grammar_val = host.run_bytecode(bytecode).map_err(|e| e.to_string())?;
     let max_steps = opts.max_steps.unwrap_or(10_000_000);
     let (matched, parse_err, events) =
         trace_grammar_data(&grammar_val, &opts.start_rule, &input, max_steps)?;
@@ -1992,5 +2372,240 @@ Lang
             ctx
         );
         assert!(ctx.contains("\\tfoo"), "expected sanitized tab, got:\n{}", ctx);
+    }
+
+    #[test]
+    fn wave12a_breakpoint_matches_synthetic_events_by_enclosing_stack_owner() {
+        let input = "0123456789abc";
+        let line_starts = compute_line_starts(input);
+
+        let bp_always = parse_breakpoint_spec("expr").unwrap();
+        let bp_off = parse_breakpoint_spec("expr @ 10").unwrap();
+        let bp_fail = parse_breakpoint_spec("expr if fail").unwrap();
+
+        for (kind, synth_rule) in [
+            (TraceEventKind::Ltm, "<ltm>"),
+            (TraceEventKind::Backtrack, "<quant>"),
+            (TraceEventKind::Conj, "<conj>"),
+            (TraceEventKind::Cut, "<cut>"),
+        ] {
+            let ev_at_10 = TraceEvent {
+                kind,
+                rule: synth_rule.into(),
+                depth: 2,
+                offset: 10,
+                end: 11,
+                detail: "synthetic".into(),
+                captures: BTreeMap::new(),
+            };
+            // Matches when enclosed by `expr`.
+            assert!(
+                bp_always.matches(input, &line_starts, &ev_at_10, Some("expr")),
+                "b expr must hit synthetic {} inside expr",
+                synth_rule
+            );
+            assert!(
+                bp_off.matches(input, &line_starts, &ev_at_10, Some("expr")),
+                "b expr @ 10 must hit synthetic {} at offset 10 inside expr",
+                synth_rule
+            );
+            // Must NOT match inside a different rule or with no owner.
+            assert!(
+                !bp_always.matches(input, &line_starts, &ev_at_10, Some("other")),
+                "b expr must not hit synthetic {} inside other",
+                synth_rule
+            );
+            assert!(
+                !bp_off.matches(input, &line_starts, &ev_at_10, Some("other")),
+                "b expr @ 10 must not hit synthetic {} inside other",
+                synth_rule
+            );
+            assert!(
+                !bp_always.matches(input, &line_starts, &ev_at_10, None),
+                "b expr must not hit synthetic {} with no stack owner",
+                synth_rule
+            );
+            // `if fail` does not trigger on non-fail synthetic events.
+            assert!(
+                !bp_fail.matches(input, &line_starts, &ev_at_10, Some("expr")),
+                "b expr if fail must not fire on synthetic {}",
+                synth_rule
+            );
+
+            // Offset condition still respected on synthetic events.
+            let ev_at_4 = TraceEvent {
+                offset: 4,
+                end: 5,
+                ..ev_at_10
+            };
+            assert!(
+                !bp_off.matches(input, &line_starts, &ev_at_4, Some("expr")),
+                "b expr @ 10 must not hit synthetic {} at offset 4",
+                synth_rule
+            );
+        }
+
+        // End-to-end trace loop: `b expr` stops on synthetic `<ltm>` / `<conj>` / `<cut>`
+        // inside `expr` while skipping synthetic events inside `other`.
+        let src = r#"
+grammar G do
+    rule top { <other> <expr> }
+    rule other { [ <ident> & 'ab' ] :: }
+    rule expr { [ <ident> & 'let' ] :: [ 'x' | 'xy' ] }
+end
+G
+"#;
+        let text = "ab let xy";
+        let (matched, events) = run_trace(src, "top", text);
+        assert!(matched);
+        let stacks = compute_event_stacks(&events);
+        assert!(
+            events.iter().enumerate().any(|(i, ev)| {
+                is_synthetic_event_rule(&ev.rule)
+                    && stacks[i].last().map(String::as_str) == Some("expr")
+            }),
+            "expected synthetic events inside `expr`"
+        );
+        assert!(
+            events.iter().enumerate().any(|(i, ev)| {
+                is_synthetic_event_rule(&ev.rule)
+                    && stacks[i].last().map(String::as_str) == Some("other")
+            }),
+            "expected synthetic events inside `other`"
+        );
+
+        let mut cfg = DebuggerConfig::default();
+        cfg.breakpoints.push(parse_breakpoint_spec("expr").unwrap());
+        let mut reader = io::Cursor::new(b"c\nc\nc\nc\nc\nc\nc\nc\n");
+        let mut out = Vec::new();
+        run_debugger_loop_with_options(text, &events, matched, None, cfg, &mut reader, &mut out)
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.contains("CONJ <conj>") || rendered.contains("CUT <cut>") || rendered.contains("LTM <ltm>"),
+            "b expr must stop on synthetic events inside expr, got:\n{}",
+            rendered
+        );
+        // None of the stopped frames should have `stack:    top > other` on a synthetic event.
+        for block in rendered.split('[').skip(1) {
+            if block.contains("LTM <ltm>")
+                || block.contains("CUT <cut>")
+                || block.contains("CONJ <conj>")
+                || block.contains("BACKTRACK <quant>")
+            {
+                assert!(
+                    !block.contains("top > other\n"),
+                    "b expr must not break on synthetic events inside `other`, got:\n{}",
+                    block
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave12a_line_starts_binary_search_parity_and_multiline_breakpoints() {
+        let linear_line = |s: &str, off: usize| -> usize {
+            let safe = clamp_char_boundary(s, off);
+            s[..safe].bytes().filter(|&b| b == b'\n').count() + 1
+        };
+
+        let samples = [
+            "",
+            "single",
+            "\n",
+            "\n\n",
+            "a\nb\nc",
+            "a\nb\n",
+            "a\r\nb\r\nc",
+            "a\r\nb\r\n",
+            "é\nλ\r\n🦀end",
+        ];
+        for s in samples {
+            let starts = compute_line_starts(s);
+            for off in 0..=s.len() + 3 {
+                assert_eq!(
+                    line_number_at(s, &starts, off),
+                    linear_line(s, off),
+                    "line mismatch on {:?} at offset {}",
+                    s,
+                    off
+                );
+            }
+        }
+
+        // Verify explicit coordinates on CRLF and multi-byte UTF-8 input.
+        let crlf = "first\r\nsecond\r\nthird";
+        let crlf_starts = compute_line_starts(crlf);
+        assert_eq!(crlf_starts, vec![0, 7, 15]);
+        assert_eq!(line_number_at(crlf, &crlf_starts, 0), 1);
+        assert_eq!(line_number_at(crlf, &crlf_starts, 5), 1); // `\r`
+        assert_eq!(line_number_at(crlf, &crlf_starts, 6), 1); // `\n`
+        assert_eq!(line_number_at(crlf, &crlf_starts, 7), 2); // `s`
+        assert_eq!(line_number_at(crlf, &crlf_starts, 15), 3); // `t`
+        assert_eq!(line_number_at(crlf, &crlf_starts, crlf.len()), 3); // EOF
+
+        // Multi-line breakpoint trigger (`b item if line == 3`) in debugger loop.
+        let src = r#"
+grammar Lines do
+    rule top { <item>+ }
+    rule item { <ident> }
+end
+Lines
+"#;
+        let text = "alpha\nbeta\r\ngamma\ndelta";
+        let (matched, events) = run_trace(src, "top", text);
+        assert!(matched);
+        let mut cfg = DebuggerConfig::default();
+        cfg.breakpoints
+            .push(parse_breakpoint_spec("item if line == 3").unwrap());
+        let mut reader = io::Cursor::new(b"c\nq\n");
+        let mut out = Vec::new();
+        run_debugger_loop_with_options(text, &events, matched, None, cfg, &mut reader, &mut out)
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.contains("(L3:C1)"),
+            "expected breakpoint to land on line 3 col 1 (`gamma`), got:\n{}",
+            rendered
+        );
+        assert!(
+            !rendered.contains("(L2:C1)"),
+            "must skip line 2 (`beta`) when breaking on line == 3, got:\n{}",
+            rendered
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12a_load_debug_grammar_module_rejects_symlink_sibling() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kk_dbg_symlink_sib_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let real_tok = dir.join("real_tokens.kk");
+        fs::write(&real_tok, "@pub { T }\ngrammar T do\n    token a { 'a' }\nend\n").unwrap();
+        symlink(&real_tok, dir.join("tokens.kk")).unwrap();
+
+        let main_kk = dir.join("main.kk");
+        fs::write(
+            &main_kk,
+            "use tokens.{ T }\ngrammar G do\n    ..T\n    rule top { <a> }\nend\n",
+        )
+        .unwrap();
+
+        let err = load_debug_grammar_module(&main_kk, "G")
+            .expect_err("symlinked sibling module must be rejected");
+        assert!(
+            err.contains("Security error") && err.contains("symlink"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

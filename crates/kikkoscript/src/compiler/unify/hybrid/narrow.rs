@@ -89,15 +89,35 @@ enum UnionArmPost {
 
 struct SetMatchState {
     remaining: Ty,
+    /// Lazily boxed `Ty::Var` handle to `remaining` so repeated arms sharing
+    /// the same `remaining` avoid redundant deep clones.
+    remaining_boxed: Option<Ty>,
     result_ty: Option<Ty>,
     inter_inferred_outputs: Vec<Ty>,
     covered_structural: Vec<usize>,
     in_inter: bool,
 }
 
+impl SetMatchState {
+    #[inline]
+    fn set_remaining(&mut self, next: Ty) {
+        self.remaining = next;
+        self.remaining_boxed = None;
+    }
+}
+
 struct SetArmExec {
     scope: BranchScopeFrame,
     post: SetArmPost,
+}
+
+enum SetArmTarget {
+    /// Target is `&st.remaining` itself without cloning.
+    Whole,
+    /// Target is member `idx` of `Ty::Union(ms)` in `st.remaining` without cloning.
+    UnionMember(usize),
+    /// Synthesized target type produced from multiple matching union members.
+    Synthesized(Ty),
 }
 
 enum SetArmPost {
@@ -108,8 +128,8 @@ enum SetArmPost {
     ExactLit(Ty),
     Tuple(Ty, Ty),
     Structural {
-        target_ty: Ty,
-        matched_members: Option<Vec<Ty>>,
+        target: SetArmTarget,
+        matched_indices: Option<Vec<usize>>,
     },
 }
 
@@ -290,7 +310,8 @@ impl Unifier {
                 let set_mode =
                     self.trackers.intersection_arm_ctx.is_some() || self.ty_contains_union(&orig_ty);
                 if set_mode {
-                    let narrowed = self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, negated);
+                    let narrowed =
+                        self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, negated, &guard.span)?;
                     if !matches!(narrowed, Ty::Never) {
                         let boxed = self.box_mono_ty(narrowed);
                         if let Some(old) = self.scopes.env.insert(sym, Scheme::mono(boxed)) {
@@ -524,13 +545,13 @@ impl Unifier {
                     if set_mode {
                         let (then_sym, else_sym) = if negated {
                             (
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true, &cond.span)?,
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false, &cond.span)?,
                             )
                         } else {
                             (
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false, &cond.span)?,
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true, &cond.span)?,
                             )
                         };
                         let then_ty = (!in_inter || !matches!(then_sym, Ty::Never)).then_some(then_sym);
@@ -910,7 +931,7 @@ impl Unifier {
                     &arm.pattern.span,
                 ));
             }
-            self.synthesize_pattern_target_ty(&matched, &arm.pattern.item)
+            self.synthesize_pattern_target_ty(&matched, &arm.pattern.item, &arm.pattern.span)?
         } else {
             Ty::union(st.remaining.clone())
         };
@@ -1488,6 +1509,9 @@ impl Unifier {
                     format!("({})", parts.join(", "))
                 }
                 PortableTypeExpr::Record { fields, open } => {
+                    if fields.is_empty() && !*open {
+                        return "{}".to_string();
+                    }
                     let mut parts: Vec<String> = fields
                         .iter()
                         .map(|(k, v)| format!("{} :: {}", k, fmt_portable(v, depth + 1)))
@@ -3030,7 +3054,11 @@ impl Unifier {
         (hit, ctx.consumed_steps(REP_WALK_BUDGET))
     }
 
-    fn ty_pred_outcome_metered(&self, ty: &Ty, pred: TypePred) -> (bool, usize) {
+    pub(in crate::compiler::unify) fn ty_pred_outcome_metered(
+        &self,
+        ty: &Ty,
+        pred: TypePred,
+    ) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
         let hit = self.ty_pred_outcome_inner(ty, pred, 0, &mut ctx).0;
         (hit, ctx.consumed_steps(REP_WALK_BUDGET))
@@ -3298,17 +3326,17 @@ impl Unifier {
         }
     }
 
-    /// Filters `remaining` union members to those structurally compatible with
-    /// `pat`, returning `Ok(None)` only for wildcard/symbol/unclassified
-    /// patterns. Maintains a compact `unmatched` index list across `Pattern::Or`
-    /// alternatives and meters every visited `(pat, member)` pair plus its
-    /// `RepWalkCtx` ticks against `MAX_UNIFY_STEPS`.
-    pub(in crate::compiler::unify) fn filter_union_for_pattern(
+    /// Returns the sorted indices into `remaining` of members structurally
+    /// compatible with `pat`, returning `Ok(None)` only for wildcard, symbol,
+    /// or unclassified patterns. Performs zero `Ty` clones and meters every
+    /// visited `(pat, member)` pair plus its `RepWalkCtx` ticks against
+    /// `MAX_UNIFY_STEPS`.
+    pub(in crate::compiler::unify) fn filter_union_indices_for_pattern(
         &mut self,
         remaining: &[Ty],
         pat: &Pattern<UniqueSymbol>,
         span: &Span,
-    ) -> Result<Option<Vec<Ty>>, Syntax> {
+    ) -> Result<Option<Vec<usize>>, Syntax> {
         if crate::compiler::unify::infer_effects::is_unconditional_wildcard(pat) {
             crate::compiler::unify::cost::charge_unify_steps(
                 &mut self.limits.unify_steps,
@@ -3331,11 +3359,50 @@ impl Unifier {
             return Ok(None);
         }
         let matched_count = remaining.len().saturating_sub(unmatched.len());
-        let mut out = Vec::with_capacity(matched_count);
-        for (idx, m) in remaining.iter().enumerate() {
-            if matched[idx] {
-                out.push(m.clone());
+        let mut indices = Vec::with_capacity(matched_count);
+        for (idx, is_hit) in matched.into_iter().enumerate() {
+            if is_hit {
+                indices.push(idx);
             }
+        }
+        Ok(Some(indices))
+    }
+
+    /// Filters `remaining` union members to those structurally compatible with
+    /// `pat`, returning `Ok(None)` only for wildcard/symbol/unclassified
+    /// patterns. Pre-charges cloned `Ty` nodes before allocating the result.
+    pub(in crate::compiler::unify) fn filter_union_for_pattern(
+        &mut self,
+        remaining: &[Ty],
+        pat: &Pattern<UniqueSymbol>,
+        span: &Span,
+    ) -> Result<Option<Vec<Ty>>, Syntax> {
+        let Some(indices) = self.filter_union_indices_for_pattern(remaining, pat, span)? else {
+            return Ok(None);
+        };
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let cap = rem.saturating_add(1);
+        let mut clone_cost = 0usize;
+        for &idx in &indices {
+            clone_cost = clone_cost.saturating_add(
+                crate::compiler::unify::cost::ty_cost_capped(
+                    &remaining[idx],
+                    cap.saturating_sub(clone_cost),
+                ),
+            );
+            if clone_cost >= cap {
+                break;
+            }
+        }
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            clone_cost,
+            "Type inference exceeded unification complexity limit while filtering union pattern",
+            span,
+        )?;
+        let mut out = Vec::with_capacity(indices.len());
+        for idx in indices {
+            out.push(remaining[idx].clone());
         }
         Ok(Some(out))
     }
@@ -3514,6 +3581,77 @@ impl Unifier {
         }
     }
 
+    fn charge_ty_refs_clone_cost(
+        &mut self,
+        tys: &[&Ty],
+        limit_msg: &str,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let cap = rem.saturating_add(1);
+        let mut cost = 0usize;
+        for t in tys {
+            cost = cost.saturating_add(crate::compiler::unify::cost::ty_cost_capped(
+                t,
+                cap.saturating_sub(cost),
+            ));
+            if cost >= cap {
+                break;
+            }
+        }
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            cost,
+            limit_msg,
+            span,
+        )
+    }
+
+    fn clone_ty_refs_union(
+        &mut self,
+        tys: &[&Ty],
+        limit_msg: &str,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        self.charge_ty_refs_clone_cost(tys, limit_msg, span)?;
+        Ok(Ty::union(tys.iter().map(|t| (*t).clone()).collect()))
+    }
+
+    fn collect_record_row_wanted_fields<'a>(
+        &'a self,
+        mut row: &'a FieldRow,
+        wanted: &HashSet<&str>,
+        steps: &mut usize,
+        cap: usize,
+    ) -> Result<BTreeMap<&'a str, &'a Ty>, ()> {
+        let mut out: BTreeMap<&'a str, &'a Ty> = BTreeMap::new();
+        loop {
+            *steps = steps.saturating_add(1);
+            if *steps >= cap {
+                return Err(());
+            }
+            match row {
+                FieldRow::Empty => return Ok(out),
+                FieldRow::Extend { label, ty, tail } => {
+                    *steps = steps.saturating_add(
+                        crate::compiler::unify::cost::str_cost(label).saturating_sub(1),
+                    );
+                    if *steps >= cap {
+                        return Err(());
+                    }
+                    if wanted.contains(label.as_str()) {
+                        out.entry(label.as_str()).or_insert(ty.as_ref());
+                    }
+                    row = tail;
+                }
+                FieldRow::Var(rv) => match self.arena.row_vars.get(rv.0) {
+                    Some(crate::compiler::unify::RowVarState::LinkField(next)) => row = next,
+                    _ => return Ok(out),
+                },
+            }
+        }
+    }
+
     /// Synthesizes a structural target type when multiple union members match a
     /// structural pattern (e.g., `(Int, Int) | (Int, String)` matched by `(a, b)`
     /// yields `(Int, Int | String)`; `{ a: Int } | { a: String }` matched by `{ a }`
@@ -3522,15 +3660,36 @@ impl Unifier {
     ///
     /// Only synthesizes a structural target when EVERY member in `matched` is
     /// transparently projected; if any member is an unprojected or sealed
-    /// `Ty::Named`, returns `Ty::union(matched.to_vec())` so `bind_pattern`
+    /// `Ty::Named`, returns `Ty::union(...)` so `bind_pattern`
     /// cleanly rejects unsound destructuring instead of erasing the opaque member.
+    /// Pre-charges every cloned `Ty` node against `self.limits.unify_steps`.
     pub(in crate::compiler::unify) fn synthesize_pattern_target_ty(
         &mut self,
         matched: &[Ty],
         pat: &Pattern<UniqueSymbol>,
-    ) -> Ty {
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let refs: Vec<&Ty> = matched.iter().collect();
+        self.synthesize_pattern_target_ty_refs(&refs, pat, span)
+    }
+
+    pub(in crate::compiler::unify) fn synthesize_pattern_target_ty_refs(
+        &mut self,
+        matched: &[&Ty],
+        pat: &Pattern<UniqueSymbol>,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while synthesizing match target type";
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1,
+            LIMIT_MSG,
+            span,
+        )?;
         if matched.len() == 1 {
-            return matched[0].clone();
+            self.charge_ty_refs_clone_cost(matched, LIMIT_MSG, span)?;
+            return Ok(matched[0].clone());
         }
         match pat {
             Pattern::Record {
@@ -3539,33 +3698,144 @@ impl Unifier {
                 ..
             } => {
                 if pat_rec_name.is_some() {
-                    return Ty::union(matched.to_vec());
+                    return self.clone_ty_refs_union(matched, LIMIT_MSG, span);
                 }
-                let dummy_span = Span::point(&crate::common::Source::source(""), 0);
+                let wanted: HashSet<&str> = pat_fields.iter().map(|(k, _)| k.as_str()).collect();
                 let mut projected: Vec<BTreeMap<String, Ty>> = Vec::with_capacity(matched.len());
-                for m in matched {
-                    match self.prune_ty(m) {
-                        Ty::Record(row) => {
-                            let (rec_fields, _) = self.flatten_field_row(&row);
-                            projected.push(rec_fields);
-                        }
+                for &m in matched {
+                    enum RecMember {
+                        Structural,
+                        Named(usize, Option<(String, Vec<Ty>)>),
+                        Other,
+                    }
+                    let member_kind = match self.prune_ty_ref(m) {
+                        Ty::Record(_) => RecMember::Structural,
                         Ty::Named(n, args) => {
+                            let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                            let cap = rem.saturating_add(1);
+                            let mut cost = crate::compiler::unify::cost::str_cost(n);
+                            for a in args {
+                                if cost >= cap {
+                                    break;
+                                }
+                                cost = cost.saturating_add(
+                                    crate::compiler::unify::cost::ty_cost_capped(
+                                        a,
+                                        cap.saturating_sub(cost),
+                                    ),
+                                );
+                            }
+                            let owned = if cost > rem {
+                                None
+                            } else {
+                                Some((n.clone(), args.clone()))
+                            };
+                            RecMember::Named(cost, owned)
+                        }
+                        _ => RecMember::Other,
+                    };
+                    match member_kind {
+                        RecMember::Structural => {
+                            let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                            let cap = rem.saturating_add(1);
+                            let mut steps = 0usize;
+                            let extracted: Result<BTreeMap<String, Ty>, ()> = (|| {
+                                let Ty::Record(row) = self.prune_ty_ref(m) else {
+                                    return Ok(BTreeMap::new());
+                                };
+                                let refs = self.collect_record_row_wanted_fields(
+                                    row, &wanted, &mut steps, cap,
+                                )?;
+                                let mut owned = BTreeMap::new();
+                                for (k, fty) in refs {
+                                    let fcost = crate::compiler::unify::cost::str_cost(k)
+                                        .saturating_add(
+                                            crate::compiler::unify::cost::ty_cost_capped(
+                                                fty,
+                                                cap.saturating_sub(steps),
+                                            ),
+                                        );
+                                    steps = steps.saturating_add(fcost);
+                                    if steps >= cap {
+                                        return Err(());
+                                    }
+                                    owned.insert(k.to_string(), fty.clone());
+                                }
+                                Ok(owned)
+                            })();
+                            match extracted {
+                                Ok(rec_fields) => {
+                                    crate::compiler::unify::cost::charge_unify_steps(
+                                        &mut self.limits.unify_steps,
+                                        steps,
+                                        LIMIT_MSG,
+                                        span,
+                                    )?;
+                                    projected.push(rec_fields);
+                                }
+                                Err(()) => {
+                                    return crate::compiler::unify::cost::charge_unify_steps(
+                                        &mut self.limits.unify_steps,
+                                        cap,
+                                        LIMIT_MSG,
+                                        span,
+                                    )
+                                    .map(|()| Ty::Never);
+                                }
+                            }
+                        }
+                        RecMember::Named(cost, owned_opt) => {
+                            crate::compiler::unify::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                cost,
+                                LIMIT_MSG,
+                                span,
+                            )?;
+                            let Some((n, args)) = owned_opt else {
+                                return Ok(Ty::Never);
+                            };
                             if self.limits.resolve_type_budget == 0 {
-                                return Ty::union(matched.to_vec());
+                                return self.clone_ty_refs_union(matched, LIMIT_MSG, span);
                             }
                             if let Ok(Some((rec_fields, false))) =
-                                self.resolve_named_record_fields(&n, &args, &dummy_span)
+                                self.resolve_named_record_fields(&n, &args, span)
                             {
                                 projected.push(rec_fields);
                             } else {
-                                return Ty::union(matched.to_vec());
+                                return self.clone_ty_refs_union(matched, LIMIT_MSG, span);
                             }
                         }
-                        _ => return Ty::union(matched.to_vec()),
+                        RecMember::Other => {
+                            return self.clone_ty_refs_union(matched, LIMIT_MSG, span);
+                        }
                     }
                 }
                 let mut combined_fields = BTreeMap::new();
                 for (k, _) in pat_fields {
+                    let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let cap = rem.saturating_add(1);
+                    let mut col_cost = crate::compiler::unify::cost::str_cost(k);
+                    for rec_fields in &projected {
+                        if col_cost >= cap {
+                            break;
+                        }
+                        if let Some(ft) = rec_fields.get(k) {
+                            col_cost = col_cost.saturating_add(
+                                crate::compiler::unify::cost::ty_cost_capped(
+                                    ft,
+                                    cap.saturating_sub(col_cost),
+                                ),
+                            );
+                        } else {
+                            col_cost = col_cost.saturating_add(1);
+                        }
+                    }
+                    crate::compiler::unify::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        col_cost,
+                        LIMIT_MSG,
+                        span,
+                    )?;
                     let mut vals = Vec::with_capacity(projected.len());
                     for rec_fields in &projected {
                         if let Some(ft) = rec_fields.get(k) {
@@ -3579,38 +3849,105 @@ impl Unifier {
                     }
                 }
                 let tail = Some(self.fresh_field_row_var());
-                Ty::Record(FieldRow::from_fields(combined_fields, tail))
+                Ok(Ty::Record(FieldRow::from_fields(combined_fields, tail)))
             }
             Pattern::Tuple(elems) => {
-                let mut projected: Vec<Vec<Ty>> = Vec::with_capacity(matched.len());
-                for m in matched {
-                    match self.prune_ty(m) {
-                        Ty::Tuple(ts) if ts.len() == elems.len() => projected.push(ts),
-                        _ => return Ty::union(matched.to_vec()),
+                let arity = elems.len();
+                let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let cap = rem.saturating_add(1);
+                let mut all_tuples = true;
+                let mut clone_cost = 0usize;
+                for &m in matched {
+                    match self.prune_ty_ref(m) {
+                        Ty::Tuple(ts) if ts.len() == arity => {
+                            for elem in ts {
+                                clone_cost = clone_cost.saturating_add(
+                                    crate::compiler::unify::cost::ty_cost_capped(
+                                        elem,
+                                        cap.saturating_sub(clone_cost),
+                                    ),
+                                );
+                                if clone_cost >= cap {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            all_tuples = false;
+                            break;
+                        }
+                    }
+                    if clone_cost >= cap {
+                        break;
                     }
                 }
-                let mut slots = Vec::with_capacity(elems.len());
-                for i in 0..elems.len() {
-                    let col: Vec<Ty> = projected.iter().map(|ts| ts[i].clone()).collect();
+                if !all_tuples {
+                    return self.clone_ty_refs_union(matched, LIMIT_MSG, span);
+                }
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    clone_cost.max(1),
+                    LIMIT_MSG,
+                    span,
+                )?;
+                let mut slots = Vec::with_capacity(arity);
+                for i in 0..arity {
+                    let mut col = Vec::with_capacity(matched.len());
+                    for &m in matched {
+                        if let Ty::Tuple(ts) = self.prune_ty_ref(m) {
+                            col.push(ts[i].clone());
+                        }
+                    }
                     slots.push(Ty::union(col));
                 }
-                Ty::Tuple(slots)
+                Ok(Ty::Tuple(slots))
             }
             Pattern::List { .. } => {
-                let mut elem_tys = Vec::with_capacity(matched.len());
-                for m in matched {
-                    match self.prune_ty(m) {
-                        Ty::List(e) => elem_tys.push(*e),
-                        _ => return Ty::union(matched.to_vec()),
+                let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let cap = rem.saturating_add(1);
+                let mut all_lists = true;
+                let mut clone_cost = 0usize;
+                for &m in matched {
+                    match self.prune_ty_ref(m) {
+                        Ty::List(e) => {
+                            clone_cost = clone_cost.saturating_add(
+                                crate::compiler::unify::cost::ty_cost_capped(
+                                    e,
+                                    cap.saturating_sub(clone_cost),
+                                ),
+                            );
+                        }
+                        _ => {
+                            all_lists = false;
+                            break;
+                        }
+                    }
+                    if clone_cost >= cap {
+                        break;
                     }
                 }
-                Ty::List(Box::new(Ty::union(elem_tys)))
+                if !all_lists {
+                    return self.clone_ty_refs_union(matched, LIMIT_MSG, span);
+                }
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    clone_cost.max(1),
+                    LIMIT_MSG,
+                    span,
+                )?;
+                let mut elem_tys = Vec::with_capacity(matched.len());
+                for &m in matched {
+                    if let Ty::List(e) = self.prune_ty_ref(m) {
+                        elem_tys.push((**e).clone());
+                    }
+                }
+                Ok(Ty::List(Box::new(Ty::union(elem_tys))))
             }
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.synthesize_pattern_target_ty(matched, &inner.item)
+                self.synthesize_pattern_target_ty_refs(matched, &inner.item, span)
             }
-            Pattern::Or(_) => Ty::union(matched.to_vec()),
-            _ => Ty::union(matched.to_vec()),
+            Pattern::Or(_) => self.clone_ty_refs_union(matched, LIMIT_MSG, span),
+            _ => self.clone_ty_refs_union(matched, LIMIT_MSG, span),
         }
     }
 
@@ -4630,38 +4967,98 @@ impl Unifier {
         }
     }
 
-    /// Unifier-aware narrowing of `ty` by an exact singleton/unit literal
-    /// equality (`negated == false`) or inequality (`negated == true`),
-    /// inspecting underlying alias and contract representations (including
-    /// sealed `opaque` ones) before concluding a slice is disjoint (`Ty::Never`).
-    fn narrow_ty_by_exact_lit(&self, ty: &Ty, lit_ty: &Ty, negated: bool) -> Ty {
-        let members = match self.prune_ty(ty) {
-            Ty::Union(ms) => ms,
-            other => vec![other],
+    fn narrow_ty_by_exact_lit_budgeted(
+        &self,
+        ty: &Ty,
+        lit_ty: &Ty,
+        negated: bool,
+        initial_budget: usize,
+    ) -> Result<(Ty, usize), ()> {
+        let mut budget = initial_budget;
+        let lit_cost =
+            crate::compiler::unify::cost::ty_cost_capped(lit_ty, budget.saturating_add(1));
+        crate::compiler::unify::cost::debit_budget(&mut budget, lit_cost)?;
+        let exact_lit = ExactLitRef::from_ty(lit_ty);
+        let root = self.prune_ty_ref(ty);
+        let members: &[Ty] = match root {
+            Ty::Union(ms) => ms.as_slice(),
+            other => core::slice::from_ref(other),
         };
         let mut kept = Vec::new();
-        for m in &members {
-            let pruned = self.prune_ty(m);
-            if !ty_has_direct_var(&pruned) && !self.ty_contains_named_or_var(&pruned) {
+        for m in members {
+            crate::compiler::unify::cost::debit_budget(&mut budget, 1)?;
+            let pm = self.prune_ty_ref(m);
+            let pm_cost = self.ty_dag_cost_capped(pm, budget.saturating_add(1));
+            crate::compiler::unify::cost::debit_budget(&mut budget, pm_cost)?;
+            if !ty_has_direct_var(pm) && !self.ty_contains_named_or_var(pm) {
                 let narrowed = if negated {
-                    Ty::subtract(&pruned, lit_ty)
+                    Ty::subtract(pm, lit_ty)
                 } else {
-                    Ty::intersection(vec![pruned, lit_ty.clone()])
+                    Ty::intersection(vec![pm.clone(), lit_ty.clone()])
                 };
                 if !matches!(narrowed, Ty::Never) {
                     kept.push(narrowed);
                 }
                 continue;
             }
-            let (may_match, may_fail) = self.ty_exact_lit_outcome(&pruned, lit_ty);
+            let (may_match, may_fail) = if let Some(lit) = exact_lit {
+                let walk_start = REP_WALK_BUDGET.min(budget);
+                let mut ctx = RepWalkCtx::with_budget(walk_start);
+                let outcome = self.ty_exact_lit_outcome_inner(pm, lit, 0, &mut ctx);
+                let walk_steps = ctx.consumed_steps(walk_start);
+                crate::compiler::unify::cost::debit_budget(&mut budget, walk_steps)?;
+                outcome
+            } else {
+                (true, true)
+            };
             if if negated { may_fail } else { may_match } {
-                kept.push(pruned);
+                kept.push(pm.clone());
             }
         }
-        if kept.is_empty() {
+        let consumed = initial_budget.saturating_sub(budget);
+        let result = if kept.is_empty() {
             Ty::Never
         } else {
             Ty::union(kept)
+        };
+        Ok((result, consumed))
+    }
+
+    /// Unifier-aware narrowing of `ty` by an exact singleton/unit literal
+    /// equality (`negated == false`) or inequality (`negated == true`),
+    /// inspecting underlying alias and contract representations (including
+    /// sealed `opaque` ones) before concluding a slice is disjoint (`Ty::Never`),
+    /// and charging all traversal, string-comparison, and clone steps against
+    /// `self.limits.unify_steps`.
+    fn narrow_ty_by_exact_lit(
+        &mut self,
+        ty: &Ty,
+        lit_ty: &Ty,
+        negated: bool,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while narrowing exact literal";
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        match self.narrow_ty_by_exact_lit_budgeted(ty, lit_ty, negated, rem) {
+            Ok((narrowed, consumed)) => {
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    consumed,
+                    LIMIT_MSG,
+                    span,
+                )?;
+                Ok(narrowed)
+            }
+            Err(()) => {
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    rem.saturating_add(1),
+                    LIMIT_MSG,
+                    span,
+                )?;
+                Ok(Ty::Never)
+            }
         }
     }
 
@@ -4703,11 +5100,35 @@ impl Unifier {
     fn init_set_match_state(&self, scrut_ty: Ty, expected: Option<&Ty>) -> Box<SetMatchState> {
         Box::new(SetMatchState {
             remaining: self.prune_ty(&scrut_ty),
+            remaining_boxed: None,
             result_ty: expected.cloned(),
             inter_inferred_outputs: Vec::new(),
             covered_structural: Vec::new(),
             in_inter: self.trackers.intersection_arm_ctx.is_some(),
         })
+    }
+
+    /// Returns a lazily boxed handle to `st.remaining`, charging and cloning
+    /// at most once until `st.remaining` changes so repeated arms share the
+    /// same `Ty::Var` in O(1).
+    fn boxed_set_remaining(&mut self, st: &mut SetMatchState, span: &Span) -> Result<Ty, Syntax> {
+        if let Some(ref boxed) = st.remaining_boxed {
+            return Ok(boxed.clone());
+        }
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let cost = crate::compiler::unify::cost::ty_cost_capped(
+            &st.remaining,
+            rem.saturating_add(1),
+        );
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            cost,
+            "Type inference exceeded unification complexity limit while narrowing match pattern",
+            span,
+        )?;
+        let boxed = self.box_mono_ty(st.remaining.clone());
+        st.remaining_boxed = Some(boxed.clone());
+        Ok(boxed)
     }
 
     #[inline(never)]
@@ -4795,7 +5216,7 @@ impl Unifier {
                             &guard.span,
                         ));
                     }
-                    let boxed_rem = self.box_mono_ty(st.remaining.clone());
+                    let boxed_rem = self.boxed_set_remaining(st, &arm.pattern.span)?;
                     let boxed_matched = self.box_mono_ty(matched);
                     let scope = self.enter_guarded_scope(
                         *sym,
@@ -4814,7 +5235,8 @@ impl Unifier {
             }
             if let Some((g_sym, lit_ty, negated)) = self.extract_eq_literal_guard(guard) {
                 if g_sym == *sym {
-                    let matched = self.narrow_ty_by_exact_lit(&st.remaining, &lit_ty, negated);
+                    let matched =
+                        self.narrow_ty_by_exact_lit(&st.remaining, &lit_ty, negated, &guard.span)?;
                     if matches!(matched, Ty::Never) {
                         if st.in_inter {
                             return Ok(None);
@@ -4824,7 +5246,7 @@ impl Unifier {
                             &guard.span,
                         ));
                     }
-                    let boxed_rem = self.box_mono_ty(st.remaining.clone());
+                    let boxed_rem = self.boxed_set_remaining(st, &arm.pattern.span)?;
                     let boxed_matched = self.box_mono_ty(matched);
                     let scope = self.enter_guarded_scope(
                         *sym,
@@ -4846,17 +5268,25 @@ impl Unifier {
         if arm.guard.is_none()
             && matches!(&arm.pattern.item, Pattern::Wildcard | Pattern::Symbol(_))
         {
-            let boxed_rem = self.box_mono_ty(st.remaining.clone());
+            let needs_boxed =
+                matches!(&arm.pattern.item, Pattern::Symbol(_)) || st.in_inter;
+            let boxed_rem = if needs_boxed {
+                Some(self.boxed_set_remaining(st, &arm.pattern.span)?)
+            } else {
+                None
+            };
             let saved_env = match &arm.pattern.item {
                 Pattern::Wildcard => Vec::new(),
                 Pattern::Symbol(sym) => {
-                    vec![(*sym, self.scopes.env.insert(*sym, Scheme::mono(boxed_rem.clone())))]
+                    let sym_ty = boxed_rem.clone().unwrap_or(Ty::Unit);
+                    vec![(*sym, self.scopes.env.insert(*sym, Scheme::mono(sym_ty)))]
                 }
                 _ => unreachable!(),
             };
             let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                 (
-                    c.active_input.replace(boxed_rem),
+                    c.active_input
+                        .replace(boxed_rem.unwrap_or(Ty::Unit)),
                     c.catchall_pat_span.replace(arm.pattern.span.clone()),
                 )
             });
@@ -4878,8 +5308,22 @@ impl Unifier {
         }
 
         // Case 4: Exact singleton / unit literal pattern.
-        if let Some(pat_ty) = pattern_exact_ty(&arm.pattern.item) {
-            let matched = self.narrow_ty_by_exact_lit(&st.remaining, &pat_ty, false);
+        if let Some(ex) = pattern_exact_lit(&arm.pattern.item) {
+            let lit_alloc_cost = match ex {
+                ExactLitRef::String(s) | ExactLitRef::Keyword(s) => {
+                    crate::compiler::unify::cost::str_cost(s)
+                }
+                _ => 1,
+            };
+            crate::compiler::unify::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                lit_alloc_cost,
+                "Type inference exceeded unification complexity limit while narrowing match pattern",
+                &arm.pattern.span,
+            )?;
+            let pat_ty = exact_lit_to_ty(ex);
+            let matched =
+                self.narrow_ty_by_exact_lit(&st.remaining, &pat_ty, false, &arm.pattern.span)?;
             if matches!(matched, Ty::Never) {
                 if st.in_inter {
                     return Ok(None);
@@ -4992,12 +5436,16 @@ impl Unifier {
                         &arm.pattern.span,
                     ));
                 }
-                let bind_target = match &matched {
-                    Ty::Union(ms) => self.synthesize_pattern_target_ty(ms, &arm.pattern.item),
-                    other => other.clone(),
+                let bind_target: alloc::borrow::Cow<'_, Ty> = match &matched {
+                    Ty::Union(ms) => alloc::borrow::Cow::Owned(self.synthesize_pattern_target_ty(
+                        ms,
+                        &arm.pattern.item,
+                        &arm.pattern.span,
+                    )?),
+                    other => alloc::borrow::Cow::Borrowed(other),
                 };
                 let mut bound = Vec::new();
-                self.bind_pattern(&arm.pattern, &bind_target, &mut bound, true)?;
+                self.bind_pattern(&arm.pattern, bind_target.as_ref(), &mut bound, true)?;
                 let boxed_matched = self.box_mono_ty(matched);
                 let scope = self.enter_bound_scope(
                     bound,
@@ -5014,19 +5462,20 @@ impl Unifier {
         }
 
         // Case 6: General structural pattern or general guarded binder.
-        let cands = match &st.remaining {
-            Ty::Union(ms) => ms.clone(),
-            other => vec![other.clone()],
+        let cands: &[Ty] = match &st.remaining {
+            Ty::Union(ms) => ms.as_slice(),
+            other => core::slice::from_ref(other),
         };
         self.check_untagged_record_union_overlap_for_pat(
             &arm.pattern.item,
-            &cands,
+            cands,
             &arm.pattern.span,
         )?;
-        let matched_members =
-            self.filter_union_for_pattern(&cands, &arm.pattern.item, &arm.pattern.span)?;
-        let target_ty = if let Some(ref matched) = matched_members {
-            if matched.is_empty() {
+        let matched_indices =
+            self.filter_union_indices_for_pattern(cands, &arm.pattern.item, &arm.pattern.span)?;
+        let target: SetArmTarget = match matched_indices.as_deref() {
+            None => SetArmTarget::Whole,
+            Some([]) => {
                 if st.in_inter {
                     return Ok(None);
                 }
@@ -5035,28 +5484,125 @@ impl Unifier {
                     &arm.pattern.span,
                 ));
             }
-            self.synthesize_pattern_target_ty(matched, &arm.pattern.item)
-        } else {
-            st.remaining.clone()
+            Some([idx]) => {
+                if matches!(st.remaining, Ty::Union(_)) {
+                    if cands.len() == 1 {
+                        SetArmTarget::Whole
+                    } else {
+                        SetArmTarget::UnionMember(*idx)
+                    }
+                } else {
+                    SetArmTarget::Whole
+                }
+            }
+            Some(indices) => {
+                let matched_refs: Vec<&Ty> = indices.iter().map(|&i| &cands[i]).collect();
+                let synth = self.synthesize_pattern_target_ty_refs(
+                    &matched_refs,
+                    &arm.pattern.item,
+                    &arm.pattern.span,
+                )?;
+                SetArmTarget::Synthesized(synth)
+            }
         };
 
         let mut bound = Vec::new();
-        self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
-        let boxed_target = self.box_mono_ty(target_ty.clone());
-        let scope = self.enter_bound_scope(
-            bound,
-            Some(boxed_target),
-            arm.guard.as_ref(),
-            eff,
-        )?;
-        let post = if arm.guard.is_none() {
-            SetArmPost::Structural {
-                target_ty,
-                matched_members,
-            }
+        {
+            let bind_ty: &Ty = match &target {
+                SetArmTarget::Whole => &st.remaining,
+                SetArmTarget::UnionMember(idx) => match &st.remaining {
+                    Ty::Union(ms) => &ms[*idx],
+                    other => other,
+                },
+                SetArmTarget::Synthesized(t) => t,
+            };
+            self.bind_pattern(&arm.pattern, bind_ty, &mut bound, true)?;
+        }
+        const CASE6_LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while narrowing match pattern";
+        let (inter_input, post) = if arm.guard.is_none() {
+            let inter_input = if st.in_inter {
+                match &target {
+                    SetArmTarget::Whole => {
+                        Some(self.boxed_set_remaining(st, &arm.pattern.span)?)
+                    }
+                    SetArmTarget::UnionMember(idx) => {
+                        let member_ref = match &st.remaining {
+                            Ty::Union(ms) => &ms[*idx],
+                            other => other,
+                        };
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let cost = crate::compiler::unify::cost::ty_cost_capped(
+                            member_ref,
+                            rem.saturating_add(1),
+                        );
+                        crate::compiler::unify::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            cost,
+                            CASE6_LIMIT_MSG,
+                            &arm.pattern.span,
+                        )?;
+                        Some(self.box_mono_ty(member_ref.clone()))
+                    }
+                    SetArmTarget::Synthesized(owned_target) => {
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let cost = crate::compiler::unify::cost::ty_cost_capped(
+                            owned_target,
+                            rem.saturating_add(1),
+                        );
+                        crate::compiler::unify::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            cost,
+                            CASE6_LIMIT_MSG,
+                            &arm.pattern.span,
+                        )?;
+                        Some(self.box_mono_ty(owned_target.clone()))
+                    }
+                }
+            } else {
+                None
+            };
+            (
+                inter_input,
+                SetArmPost::Structural {
+                    target,
+                    matched_indices,
+                },
+            )
         } else {
-            SetArmPost::None
+            let inter_input = if st.in_inter {
+                match target {
+                    SetArmTarget::Whole => {
+                        Some(self.boxed_set_remaining(st, &arm.pattern.span)?)
+                    }
+                    SetArmTarget::UnionMember(idx) => {
+                        let member_ref = match &st.remaining {
+                            Ty::Union(ms) => &ms[idx],
+                            other => other,
+                        };
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let cost = crate::compiler::unify::cost::ty_cost_capped(
+                            member_ref,
+                            rem.saturating_add(1),
+                        );
+                        crate::compiler::unify::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            cost,
+                            CASE6_LIMIT_MSG,
+                            &arm.pattern.span,
+                        )?;
+                        Some(self.box_mono_ty(member_ref.clone()))
+                    }
+                    SetArmTarget::Synthesized(owned_target) => {
+                        Some(self.box_mono_ty(owned_target))
+                    }
+                }
+            } else {
+                None
+            };
+            (inter_input, SetArmPost::None)
         };
+        let scope = self.enter_bound_scope(bound, inter_input, arm.guard.as_ref(), eff)?;
         Ok(Some(Box::new(SetArmExec { scope, post })))
     }
 
@@ -5079,57 +5625,130 @@ impl Unifier {
         match post {
             SetArmPost::None => {}
             SetArmPost::PredElse(eg) => {
-                st.remaining = self.narrow_set_by_pred(&st.remaining, eg.pred, eg.negated);
+                let next = self.narrow_set_by_pred(&st.remaining, eg.pred, eg.negated);
+                st.set_remaining(next);
             }
             SetArmPost::EqLit(lit_ty, negated) => {
-                st.remaining = self.narrow_ty_by_exact_lit(&st.remaining, &lit_ty, negated);
+                let next = self.narrow_ty_by_exact_lit(
+                    &st.remaining,
+                    &lit_ty,
+                    negated,
+                    &arm.pattern.span,
+                )?;
+                st.set_remaining(next);
             }
             SetArmPost::Catchall => {
-                st.remaining = Ty::Never;
+                st.set_remaining(Ty::Never);
             }
             SetArmPost::ExactLit(pat_ty) => {
-                st.remaining = self.narrow_ty_by_exact_lit(&st.remaining, &pat_ty, true);
+                let next = self.narrow_ty_by_exact_lit(
+                    &st.remaining,
+                    &pat_ty,
+                    true,
+                    &arm.pattern.span,
+                )?;
+                st.set_remaining(next);
             }
             SetArmPost::Tuple(rem_for_pat, pat_dom) => {
-                st.remaining = Ty::subtract(&rem_for_pat, &pat_dom);
+                st.set_remaining(Ty::subtract(&rem_for_pat, &pat_dom));
             }
             SetArmPost::Structural {
-                target_ty,
-                matched_members,
+                target,
+                matched_indices,
             } => {
-                if self.is_irrefutable_for_ty(&arm.pattern.item, &target_ty) {
-                    if !ty_has_direct_var(&st.remaining)
-                        && !ty_has_direct_var(&target_ty)
-                        && !self.ty_contains_named_or_var(&st.remaining)
-                        && !self.ty_contains_named_or_var(&target_ty)
-                    {
-                        st.remaining = Ty::subtract(&st.remaining, &target_ty);
-                    } else if let Ty::Union(ms) = st.remaining.clone() {
-                        let kept: Vec<Ty> = ms
-                            .into_iter()
-                            .filter(|m| {
-                                let in_matched =
-                                    matched_members.as_ref().is_none_or(|mm| mm.contains(m));
-                                !(in_matched
-                                    && (m == &target_ty
-                                        || self.is_irrefutable_for_ty(&arm.pattern.item, m)))
-                            })
-                            .collect();
-                        st.remaining = if kept.is_empty() {
-                            Ty::Never
-                        } else {
-                            Ty::union(kept)
-                        };
-                    } else if st.remaining == target_ty
-                        || self.is_irrefutable_for_ty(&arm.pattern.item, &st.remaining)
-                    {
-                        st.remaining = Ty::Never;
+                let is_irref = match &target {
+                    SetArmTarget::Whole => {
+                        self.is_irrefutable_for_ty(&arm.pattern.item, &st.remaining)
+                    }
+                    SetArmTarget::UnionMember(m_idx) => match &st.remaining {
+                        Ty::Union(ms) => ms
+                            .get(*m_idx)
+                            .is_some_and(|m| self.is_irrefutable_for_ty(&arm.pattern.item, m)),
+                        other => self.is_irrefutable_for_ty(&arm.pattern.item, other),
+                    },
+                    SetArmTarget::Synthesized(t) => {
+                        self.is_irrefutable_for_ty(&arm.pattern.item, t)
+                    }
+                };
+                if is_irref {
+                    match target {
+                        SetArmTarget::Whole => {
+                            st.set_remaining(Ty::Never);
+                        }
+                        SetArmTarget::UnionMember(m_idx) => {
+                            if let Ty::Union(ref ms) = st.remaining {
+                                if let Some(member) = ms.get(m_idx) {
+                                    if !ty_has_direct_var(&st.remaining)
+                                        && !self.ty_contains_named_or_var(&st.remaining)
+                                    {
+                                        let next = Ty::subtract(&st.remaining, member);
+                                        st.set_remaining(next);
+                                    } else {
+                                        let Ty::Union(mut owned_ms) =
+                                            core::mem::replace(&mut st.remaining, Ty::Never)
+                                        else {
+                                            unreachable!();
+                                        };
+                                        owned_ms.remove(m_idx);
+                                        let next = if owned_ms.is_empty() {
+                                            Ty::Never
+                                        } else {
+                                            Ty::union(owned_ms)
+                                        };
+                                        st.set_remaining(next);
+                                    }
+                                }
+                            } else {
+                                st.set_remaining(Ty::Never);
+                            }
+                        }
+                        SetArmTarget::Synthesized(target_ty) => {
+                            if !ty_has_direct_var(&st.remaining)
+                                && !ty_has_direct_var(&target_ty)
+                                && !self.ty_contains_named_or_var(&st.remaining)
+                                && !self.ty_contains_named_or_var(&target_ty)
+                            {
+                                st.set_remaining(Ty::subtract(&st.remaining, &target_ty));
+                            } else if matches!(st.remaining, Ty::Union(_)) {
+                                let Ty::Union(ms) =
+                                    core::mem::replace(&mut st.remaining, Ty::Never)
+                                else {
+                                    unreachable!();
+                                };
+                                let kept: Vec<Ty> = ms
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter(|(idx, m)| {
+                                        let in_matched = matched_indices
+                                            .as_ref()
+                                            .is_none_or(|mi| mi.binary_search(idx).is_ok());
+                                        !(in_matched
+                                            && (m == &target_ty
+                                                || self.is_irrefutable_for_ty(
+                                                    &arm.pattern.item,
+                                                    m,
+                                                )))
+                                    })
+                                    .map(|(_, m)| m)
+                                    .collect();
+                                let next = if kept.is_empty() {
+                                    Ty::Never
+                                } else {
+                                    Ty::union(kept)
+                                };
+                                st.set_remaining(next);
+                            } else if st.remaining == target_ty
+                                || self.is_irrefutable_for_ty(&arm.pattern.item, &st.remaining)
+                            {
+                                st.set_remaining(Ty::Never);
+                            }
+                        }
                     }
                 } else {
                     st.covered_structural.push(arm_idx);
-                    let rem_members = match &st.remaining {
-                        Ty::Union(ms) => ms.clone(),
-                        other => vec![other.clone()],
+                    let rem_members: &[Ty] = match &st.remaining {
+                        Ty::Union(ms) => ms.as_slice(),
+                        other => core::slice::from_ref(other),
                     };
                     let cov_pats: Vec<&Pattern<UniqueSymbol>> = st
                         .covered_structural
@@ -5137,7 +5756,7 @@ impl Unifier {
                         .map(|&idx| &arms[idx].pattern.item)
                         .collect();
                     let mut pruned_rem_members = Vec::with_capacity(rem_members.len());
-                    for m in &rem_members {
+                    for m in rem_members {
                         let pm = self.prune_ty_for_exhaust_patterns(m, &cov_pats, span)?;
                         Self::push_flattened_union_members(&mut pruned_rem_members, pm);
                     }
@@ -5160,11 +5779,12 @@ impl Unifier {
                         ));
                     }
                     if let Ok(uncovered) = uncovered_res {
-                        st.remaining = if uncovered.is_empty() {
+                        let next = if uncovered.is_empty() {
                             Ty::Never
                         } else {
                             Ty::union(uncovered)
                         };
+                        st.set_remaining(next);
                     }
                 }
             }
@@ -5852,10 +6472,6 @@ fn exact_lit_to_ty(lit: ExactLitRef<'_>) -> Ty {
     }
 }
 
-fn pattern_exact_ty(pat: &Pattern<UniqueSymbol>) -> Option<Ty> {
-    pattern_exact_lit(pat).map(exact_lit_to_ty)
-}
-
 fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
     match pat {
         Pattern::Lit(Lit::Unit) => Some(TypePred::Unit),
@@ -6070,6 +6686,7 @@ mod r18_narrow_tests {
         let mut u = Unifier::new(&meta);
         let mut st = SetMatchState {
             remaining: inter_ty.clone(),
+            remaining_boxed: None,
             result_ty: None,
             inter_inferred_outputs: Vec::new(),
             covered_structural: Vec::new(),
@@ -6093,6 +6710,7 @@ mod r18_narrow_tests {
         for _ in 0..(MAX_UNIFY_STEPS / delta + 5) {
             let mut st_loop = SetMatchState {
                 remaining: inter_ty.clone(),
+                remaining_boxed: None,
                 result_ty: None,
                 inter_inferred_outputs: Vec::new(),
                 covered_structural: Vec::new(),
@@ -6133,6 +6751,7 @@ mod r18_narrow_tests {
         u_near.limits.unify_steps = MAX_UNIFY_STEPS - 20;
         let mut st_near = SetMatchState {
             remaining: inter_ty,
+            remaining_boxed: None,
             result_ty: None,
             inter_inferred_outputs: Vec::new(),
             covered_structural: Vec::new(),
@@ -6443,5 +7062,172 @@ mod r18_narrow_tests {
         assert_eq!(cut_opaque_dom, None);
         assert!(cut_opaque_steps >= PATTERN_DOMAIN_BUDGET);
         assert!(cut_opaque_steps <= PATTERN_DOMAIN_BUDGET + 16);
+    }
+
+    #[test]
+    fn w12a_narrow_ty_by_exact_lit_meters_steps_and_fails_closed() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // 1. Direct `narrow_ty_by_exact_lit` charges string and union member work.
+        let long_a = "a".repeat(64 * 80);
+        let long_b = "b".repeat(64 * 80);
+        let lit_ty = Ty::singleton_str(long_a.as_str());
+        let scrut = Ty::Union(vec![
+            Ty::singleton_str(long_a.as_str()),
+            Ty::singleton_str(long_b.as_str()),
+            Ty::Named("OpaqueAlias".to_string(), Vec::new()),
+        ]);
+        let mut u = Unifier::new(&meta);
+        let before = u.limits.unify_steps;
+        let narrowed = u
+            .narrow_ty_by_exact_lit(&scrut, &lit_ty, false, &span)
+            .expect("narrow_ty_by_exact_lit within budget must succeed");
+        assert!(!matches!(narrowed, Ty::Never));
+        let delta = u.limits.unify_steps - before;
+        assert!(
+            delta >= 200,
+            "narrow_ty_by_exact_lit must charge string and union cost, got {}",
+            delta
+        );
+
+        // 2. Near `MAX_UNIFY_STEPS`, `narrow_ty_by_exact_lit` fails closed cleanly.
+        let mut u_near = Unifier::new(&meta);
+        u_near.limits.unify_steps = MAX_UNIFY_STEPS - 10;
+        let err = u_near
+            .narrow_ty_by_exact_lit(&scrut, &lit_ty, true, &span)
+            .expect_err("narrow_ty_by_exact_lit near MAX_UNIFY_STEPS must fail closed");
+        assert!(
+            err.reason().contains("complexity limit"),
+            "unexpected error reason: {}",
+            err.reason()
+        );
+
+        // 3. Case 4 literal arm pre-charges long string literal cost before allocation.
+        let huge_lit = "z".repeat(64 * 120);
+        let arm = MatchArm {
+            pattern: sp(Pattern::Lit(Lit::String(huge_lit)), &span),
+            guard: None,
+            body: sp(SST::Base(Base::Lit(Lit::Unit)), &span),
+        };
+        let mut u_case4 = Unifier::new(&meta);
+        u_case4.limits.unify_steps = MAX_UNIFY_STEPS - 15;
+        let mut st = SetMatchState {
+            remaining: Ty::String,
+            remaining_boxed: None,
+            result_ty: None,
+            inter_inferred_outputs: Vec::new(),
+            covered_structural: Vec::new(),
+            in_inter: false,
+        };
+        let err_case4 = u_case4
+            .enter_set_match_arm(&mut st, &arm, &EffectRow::Empty)
+            .err()
+            .expect("Case 4 long string pattern near MAX_UNIFY_STEPS must fail closed");
+        assert!(
+            err_case4.reason().contains("complexity limit"),
+            "unexpected Case 4 error: {}",
+            err_case4.reason()
+        );
+    }
+
+    #[test]
+    fn w12a_case6_reuses_boxed_remaining_and_meters_synthesize_pattern_target_ty() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // Build a 128-leaf tuple type to verify Case 6 caches `remaining_boxed`.
+        let mut big = Ty::Tuple(vec![Ty::Int; 16]);
+        big = Ty::Tuple(vec![big.clone(), big.clone(), big.clone(), big]);
+        let pair_ty = Ty::Tuple(vec![big, Ty::singleton_int(1)]);
+
+        let arm = MatchArm {
+            pattern: sp(Pattern::Wildcard, &span),
+            guard: Some(sp(SST::Base(Base::Lit(Lit::Boolean(true))), &span)),
+            body: sp(SST::Base(Base::Lit(Lit::Unit)), &span),
+        };
+
+        let mut u = Unifier::new(&meta);
+        let mut st = SetMatchState {
+            remaining: pair_ty.clone(),
+            remaining_boxed: None,
+            result_ty: None,
+            inter_inferred_outputs: Vec::new(),
+            covered_structural: Vec::new(),
+            in_inter: true,
+        };
+        let s0 = u.limits.unify_steps;
+        let _ = u
+            .enter_set_match_arm(&mut st, &arm, &EffectRow::Empty)
+            .expect("first guarded Case 6 arm must succeed");
+        let first_delta = u.limits.unify_steps - s0;
+        assert!(
+            matches!(st.remaining_boxed, Some(Ty::Var(_))),
+            "first guarded Case 6 arm must populate cached remaining_boxed handle"
+        );
+        let s1 = u.limits.unify_steps;
+        let _ = u
+            .enter_set_match_arm(&mut st, &arm, &EffectRow::Empty)
+            .expect("second guarded Case 6 arm must reuse cached remaining_boxed");
+        let second_delta = u.limits.unify_steps - s1;
+        assert!(
+            second_delta < first_delta,
+            "second guarded Case 6 arm must avoid re-cloning remaining: first={}, second={}",
+            first_delta,
+            second_delta
+        );
+
+        // `synthesize_pattern_target_ty` pre-charges clone cost and fails closed near limit.
+        let matched = vec![
+            Ty::Tuple(vec![pair_ty.clone(), Ty::Int]),
+            Ty::Tuple(vec![pair_ty, Ty::String]),
+        ];
+        let pat = Pattern::Tuple(vec![
+            sp(Pattern::Wildcard, &span),
+            sp(Pattern::Wildcard, &span),
+        ]);
+        let mut u_syn = Unifier::new(&meta);
+        let syn_before = u_syn.limits.unify_steps;
+        let syn_ty = u_syn
+            .synthesize_pattern_target_ty(&matched, &pat, &span)
+            .expect("tuple target synthesis within budget must succeed");
+        assert!(matches!(syn_ty, Ty::Tuple(ref xs) if xs.len() == 2));
+        assert!(
+            u_syn.limits.unify_steps - syn_before >= 100,
+            "synthesize_pattern_target_ty must charge cloned tuple elements"
+        );
+
+        let mut u_syn_near = Unifier::new(&meta);
+        u_syn_near.limits.unify_steps = MAX_UNIFY_STEPS - 5;
+        let err = u_syn_near
+            .synthesize_pattern_target_ty(&matched, &pat, &span)
+            .expect_err("synthesize_pattern_target_ty near MAX_UNIFY_STEPS must fail closed");
+        assert!(err.reason().contains("complexity limit"));
+    }
+
+    #[test]
+    fn w12a_fmt_portable_renders_empty_closed_record_as_braces() {
+        let meta = HoistMeta::default();
+        let u = Unifier::new(&meta);
+
+        let empty_closed = PortableRepArg::Portable(PortableTypeExpr::Record {
+            fields: Vec::new(),
+            open: false,
+        });
+        assert_eq!(u.display_rep_arg(&empty_closed), "{}");
+
+        let empty_open = PortableRepArg::Portable(PortableTypeExpr::Record {
+            fields: Vec::new(),
+            open: true,
+        });
+        assert_eq!(u.display_rep_arg(&empty_open), "{ .. }");
+
+        let single_closed = PortableRepArg::Portable(PortableTypeExpr::Record {
+            fields: vec![("x".to_string(), PortableTypeExpr::Int)],
+            open: false,
+        });
+        assert_eq!(u.display_rep_arg(&single_closed), "{ x :: Int }");
     }
 }

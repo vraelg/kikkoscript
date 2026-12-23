@@ -761,17 +761,20 @@ impl Fiber {
             }
         }
         if let Some(limit) = self.budgets.memory_budget {
-            let next = self.budgets.allocated_bytes.saturating_add(bytes);
-            if next > limit {
-                return Err(Trace::error(
-                    "Resource",
-                    &format!(
-                        "Memory budget exceeded ({} bytes requested, limit {} bytes)",
-                        next, limit
-                    ),
-                    vec![self.current_span()],
-                ));
-            }
+            let next = match self.budgets.allocated_bytes.checked_add(bytes) {
+                Some(n) if n <= limit => n,
+                other => {
+                    let req = other.unwrap_or(usize::MAX);
+                    return Err(Trace::error(
+                        "Resource",
+                        &format!(
+                            "Memory budget exceeded ({} bytes requested, limit {} bytes)",
+                            req, limit
+                        ),
+                        vec![self.current_span()],
+                    ));
+                }
+            };
             self.budgets.allocated_bytes = next;
         }
         Ok(())
@@ -780,11 +783,13 @@ impl Fiber {
     /// Charges the approximate heap footprint of a host-injected [`Data`] value
     /// (such as a `ReadFile` response string or `HostFn` return value) against
     /// this fiber's memory budget. Deduplicates shared `Arc` DAG nodes and fails
-    /// closed with a `Resource` error if inspection exceeds `MAX_HOST_VALUE_NODES`.
+    /// closed with a `Resource` error before expanding traversal worklists if
+    /// inspection exceeds the configured memory budget or `MAX_HOST_VALUE_NODES`.
     pub fn charge_host_value(&mut self, val: &Data) -> Result<(), Trace> {
         let Some(limit) = self.budgets.memory_budget else {
             return Ok(());
         };
+        let remaining = self.remaining_memory_budget().unwrap_or(0);
         const MAX_HOST_VALUE_NODES: usize = 250_000;
         enum Work<'a> {
             Borrowed(&'a Data),
@@ -797,6 +802,52 @@ impl Fiber {
         let mut seen_cells: BTreeSet<u64> = BTreeSet::new();
         let mut seen_groups: BTreeSet<u64> = BTreeSet::new();
         let mut seen_list_backings: BTreeSet<usize> = BTreeSet::new();
+
+        macro_rules! charge_or_fail {
+            ($delta:expr) => {{
+                let delta: usize = $delta;
+                match bytes.checked_add(delta) {
+                    Some(next) if next <= remaining => {
+                        bytes = next;
+                    }
+                    other => {
+                        let req = other.unwrap_or(usize::MAX);
+                        if req > remaining {
+                            return self.charge_bytes(req);
+                        }
+                        return Err(Trace::error(
+                            "Resource",
+                            &format!(
+                                "Memory budget exceeded (allocation accounting overflow, limit {} bytes)",
+                                limit
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    }
+                }
+            }};
+        }
+
+        macro_rules! check_node_cap {
+            ($adding:expr) => {{
+                let adding: usize = $adding;
+                if visited
+                    .saturating_add(stack.len())
+                    .saturating_add(adding)
+                    > MAX_HOST_VALUE_NODES
+                {
+                    return Err(Trace::error(
+                        "Resource",
+                        &format!(
+                            "Host value exceeded maximum node inspection limit ({} nodes)",
+                            MAX_HOST_VALUE_NODES
+                        ),
+                        vec![self.current_span()],
+                    ));
+                }
+            }};
+        }
+
         while let Some(item) = stack.pop() {
             let node: &Data = match &item {
                 Work::Borrowed(d) => d,
@@ -821,20 +872,16 @@ impl Fiber {
                 // both descriptor and backing pointers in O(1).
                 if let Some((desc_ptr, _)) = ls.large_descriptor_ref() {
                     if seen_list_backings.insert(desc_ptr) {
-                        bytes = bytes.saturating_add(ls.large_descriptor_bytes());
+                        charge_or_fail!(ls.large_descriptor_bytes());
                     }
                 }
                 if seen_list_backings.insert(ls.backing_ptr()) {
                     let backing = ls.backing_slice();
-                    bytes = bytes.saturating_add(
-                        backing.len().saturating_mul(core::mem::size_of::<Data>()),
-                    );
+                    charge_or_fail!(backing.len().saturating_mul(core::mem::size_of::<Data>()));
+                    check_node_cap!(backing.len());
                     for item in backing {
                         stack.push(Work::Owned(item.clone()));
                     }
-                }
-                if self.budgets.allocated_bytes.saturating_add(bytes) > limit {
-                    return self.charge_bytes(bytes);
                 }
                 continue;
             }
@@ -847,36 +894,36 @@ impl Fiber {
             }
             match node {
                 Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
-                    bytes = bytes.saturating_add(s.heap_backing_bytes())
+                    charge_or_fail!(s.heap_backing_bytes());
                 }
-                Data::Bytes(b) => bytes = bytes.saturating_add(b.heap_backing_bytes()),
+                Data::Bytes(b) => {
+                    charge_or_fail!(b.heap_backing_bytes());
+                }
                 Data::FloatArray(v) => {
-                    bytes =
-                        bytes.saturating_add(v.len().saturating_mul(core::mem::size_of::<f64>()))
+                    charge_or_fail!(v.len().saturating_mul(core::mem::size_of::<f64>()));
                 }
                 Data::Regex(rx) => {
-                    bytes = bytes.saturating_add(rx.source.len() + core::mem::size_of::<Data>())
+                    charge_or_fail!(rx.source.len().saturating_add(core::mem::size_of::<Data>()));
                 }
                 Data::Rat(_) => {
-                    bytes = bytes.saturating_add(core::mem::size_of::<crate::common::Rat>())
+                    charge_or_fail!(core::mem::size_of::<crate::common::Rat>());
                 }
                 Data::UserData(_) | Data::HostFn(_) => {
-                    bytes = bytes.saturating_add(64);
+                    charge_or_fail!(64);
                 }
                 Data::Closure(c) => {
-                    bytes = bytes.saturating_add(
-                        core::mem::size_of::<Closure>()
-                            .saturating_add(
-                                c.captures
-                                    .len()
-                                    .saturating_mul(core::mem::size_of::<Upvalue>()),
-                            )
-                            .saturating_add(
-                                c.partial_args
-                                    .len()
-                                    .saturating_mul(core::mem::size_of::<Data>()),
-                            ),
-                    );
+                    charge_or_fail!(core::mem::size_of::<Closure>()
+                        .saturating_add(
+                            c.captures
+                                .len()
+                                .saturating_mul(core::mem::size_of::<Upvalue>()),
+                        )
+                        .saturating_add(
+                            c.partial_args
+                                .len()
+                                .saturating_mul(core::mem::size_of::<Data>()),
+                        ));
+                    check_node_cap!(c.partial_args.len());
                     for arg in &c.partial_args {
                         stack.push(Work::Owned(arg.clone()));
                     }
@@ -884,8 +931,9 @@ impl Fiber {
                         match up {
                             Upvalue::Strong(cell) => {
                                 if seen_cells.insert(cell.id()) {
-                                    bytes = bytes.saturating_add(core::mem::size_of::<UpvalueCell>());
+                                    charge_or_fail!(core::mem::size_of::<UpvalueCell>());
                                     if let Some(v) = lock_unpoisoned(&cell.slot).clone() {
+                                        check_node_cap!(1);
                                         stack.push(Work::Owned(v));
                                     }
                                 }
@@ -893,13 +941,28 @@ impl Fiber {
                             Upvalue::WeakGroup { group, .. } => {
                                 if let Some(strong) = group.upgrade() {
                                     if seen_groups.insert(strong.id()) {
-                                        let vals: Vec<Data> = lock_unpoisoned(&strong.slots)
-                                            .iter()
-                                            .filter_map(|o| o.clone())
-                                            .collect();
-                                        for v in vals {
-                                            stack.push(Work::Owned(v));
+                                        let guard = lock_unpoisoned(&strong.slots);
+                                        let non_empty =
+                                            guard.iter().filter(|o| o.is_some()).count();
+                                        if visited
+                                            .saturating_add(stack.len())
+                                            .saturating_add(non_empty)
+                                            > MAX_HOST_VALUE_NODES
+                                        {
+                                            drop(guard);
+                                            return Err(Trace::error(
+                                                "Resource",
+                                                &format!(
+                                                    "Host value exceeded maximum node inspection limit ({} nodes)",
+                                                    MAX_HOST_VALUE_NODES
+                                                ),
+                                                vec![self.current_span()],
+                                            ));
                                         }
+                                        for v in guard.iter().flatten() {
+                                            stack.push(Work::Owned(v.clone()));
+                                        }
+                                        drop(guard);
                                     }
                                 }
                             }
@@ -907,70 +970,80 @@ impl Fiber {
                     }
                     for grp in &c.rec_groups {
                         if seen_groups.insert(grp.id()) {
-                            let vals: Vec<Data> = lock_unpoisoned(&grp.slots)
-                                .iter()
-                                .filter_map(|o| o.clone())
-                                .collect();
-                            for v in vals {
-                                stack.push(Work::Owned(v));
+                            let guard = lock_unpoisoned(&grp.slots);
+                            let non_empty = guard.iter().filter(|o| o.is_some()).count();
+                            if visited
+                                .saturating_add(stack.len())
+                                .saturating_add(non_empty)
+                                > MAX_HOST_VALUE_NODES
+                            {
+                                drop(guard);
+                                return Err(Trace::error(
+                                    "Resource",
+                                    &format!(
+                                        "Host value exceeded maximum node inspection limit ({} nodes)",
+                                        MAX_HOST_VALUE_NODES
+                                    ),
+                                    vec![self.current_span()],
+                                ));
                             }
+                            for v in guard.iter().flatten() {
+                                stack.push(Work::Owned(v.clone()));
+                            }
+                            drop(guard);
                         }
                     }
                 }
                 Data::Label(lbl) => {
-                    bytes = bytes.saturating_add(lbl.0.len() + core::mem::size_of::<Data>());
+                    charge_or_fail!(lbl.0.len().saturating_add(core::mem::size_of::<Data>()));
+                    check_node_cap!(1);
                     stack.push(Work::Owned(lbl.1.clone()));
                 }
                 Data::Tuple(t) => {
-                    bytes =
-                        bytes.saturating_add(t.len().saturating_mul(core::mem::size_of::<Data>()));
+                    charge_or_fail!(t.len().saturating_mul(core::mem::size_of::<Data>()));
+                    check_node_cap!(t.len());
                     for item in t.iter() {
                         stack.push(Work::Owned(item.clone()));
                     }
                 }
                 Data::List(_) => unreachable!("Data::List handled above"),
                 Data::Record(rec) => {
-                    bytes = bytes.saturating_add(
-                        rec.len().saturating_mul(core::mem::size_of::<Data>() + 24),
-                    );
+                    charge_or_fail!(rec.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                    check_node_cap!(rec.len());
                     for (k, v) in rec.iter() {
-                        bytes = bytes.saturating_add(k.len());
+                        charge_or_fail!(k.len());
                         stack.push(Work::Owned(v.clone()));
                     }
                 }
                 Data::Map(m) => {
-                    bytes = bytes.saturating_add(
-                        m.len()
-                            .saturating_mul(core::mem::size_of::<Data>() * 2 + 24),
-                    );
+                    charge_or_fail!(m
+                        .len()
+                        .saturating_mul(core::mem::size_of::<Data>() * 2 + 24));
+                    check_node_cap!(m.len().saturating_mul(2));
                     for (k, v) in m.iter() {
                         stack.push(Work::Owned(k.clone()));
                         stack.push(Work::Owned(v.clone()));
                     }
                 }
                 Data::Set(s) => {
-                    bytes = bytes.saturating_add(
-                        s.len().saturating_mul(core::mem::size_of::<Data>() + 24),
-                    );
+                    charge_or_fail!(s.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                    check_node_cap!(s.len());
                     for item in s.iter() {
                         stack.push(Work::Owned(item.clone()));
                     }
                 }
                 Data::PartialBuiltin(pb) => {
-                    bytes = bytes.saturating_add(
-                        pb.args()
-                            .len()
-                            .saturating_add(2)
-                            .saturating_mul(core::mem::size_of::<Data>()),
-                    );
+                    charge_or_fail!(pb
+                        .args()
+                        .len()
+                        .saturating_add(2)
+                        .saturating_mul(core::mem::size_of::<Data>()));
+                    check_node_cap!(pb.args().len());
                     for item in pb.args() {
                         stack.push(Work::Owned(item.clone()));
                     }
                 }
                 _ => {}
-            }
-            if self.budgets.allocated_bytes.saturating_add(bytes) > limit {
-                return self.charge_bytes(bytes);
             }
         }
         self.charge_bytes(bytes)
@@ -3016,5 +3089,97 @@ mod list_slice_fiber_tests {
             .charge_host_value(&host_val)
             .expect_err("distinct SliceLarge descriptors after 256 nodes must trip tight budget");
         assert_eq!(err.kind(), "Resource");
+    }
+
+    #[test]
+    fn wave12a_charge_host_value_rejects_budget_before_pushing_children() {
+        // 1. Wide `List` and `Tuple` exceeding both tight budget (512 bytes) and
+        //    `MAX_HOST_VALUE_NODES` (300_000 > 250_000) must trip the memory budget
+        //    immediately before expanding children onto the traversal stack, and
+        //    must leave remaining_memory_budget untouched on rejection.
+        let wide_list = Data::list(vec![Data::Integer(1); 300_000]);
+        let mut tight_list = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(512);
+        let err = tight_list
+            .charge_host_value(&wide_list)
+            .expect_err("wide list must fail closed on tight budget before pushing children");
+        assert_eq!(err.kind(), "Resource");
+        assert!(
+            err.to_string().contains("Memory budget exceeded"),
+            "expected memory budget error before node cap, got: {}",
+            err
+        );
+        assert_eq!(tight_list.remaining_memory_budget(), Some(512));
+
+        let wide_tuple = Data::tuple(vec![Data::Integer(2); 300_000]);
+        let mut tight_tuple = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(512);
+        let err = tight_tuple
+            .charge_host_value(&wide_tuple)
+            .expect_err("wide tuple must fail closed on tight budget before pushing children");
+        assert_eq!(err.kind(), "Resource");
+        assert!(err.to_string().contains("Memory budget exceeded"));
+        assert_eq!(tight_tuple.remaining_memory_budget(), Some(512));
+
+        // 2. Wide `Map`, `Record`, and `Set` also fail closed before pushing children.
+        let mut wide_map = BTreeMap::new();
+        let mut wide_rec = BTreeMap::new();
+        let mut wide_set = BTreeSet::new();
+        for i in 0..512i64 {
+            wide_map.insert(Data::Integer(i), Data::Integer(i));
+            wide_rec.insert(format!("f_{}", i), Data::Integer(i));
+            wide_set.insert(Data::Integer(i));
+        }
+        for val in [Data::map(wide_map), Data::record(wide_rec), Data::set(wide_set)] {
+            let mut f = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+                .with_memory_budget(256);
+            let e = f
+                .charge_host_value(&val)
+                .expect_err("wide container must fail closed on tight budget");
+            assert_eq!(e.kind(), "Resource");
+            assert!(e.to_string().contains("Memory budget exceeded"));
+            assert_eq!(f.remaining_memory_budget(), Some(256));
+        }
+
+        // 3. Wide `List` that fits in a generous memory budget (64 MiB) still fails
+        //    closed immediately on `MAX_HOST_VALUE_NODES` before pushing 300,000 items.
+        let mut roomy = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(64 * 1024 * 1024);
+        let err_nodes = roomy
+            .charge_host_value(&wide_list)
+            .expect_err("300,000-item list must fail closed on MAX_HOST_VALUE_NODES pre-push check");
+        assert_eq!(err_nodes.kind(), "Resource");
+        assert!(
+            err_nodes.to_string().contains("maximum node inspection limit"),
+            "unexpected error: {}",
+            err_nodes
+        );
+        assert_eq!(roomy.remaining_memory_budget(), Some(64 * 1024 * 1024));
+
+        // 4. `SliceLarge` whose descriptor alone exceeds remaining budget fails
+        //    before inspecting or pushing its backing slice.
+        let backing = ListSlice::new(vec![Data::Integer(1); 10_000]);
+        let large_view = Data::List(backing.slice_large_for_test(1, 5));
+        let mut tiny_desc = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(8);
+        let err_desc = tiny_desc
+            .charge_host_value(&large_view)
+            .expect_err("SliceLarge descriptor exceeding tiny budget must fail closed");
+        assert_eq!(err_desc.kind(), "Resource");
+        assert_eq!(tiny_desc.remaining_memory_budget(), Some(8));
+
+        // 5. Exponential shared DAG (2^30 logical leaves) under tight budget fails
+        //    promptly before worklist amplification.
+        let mut dag = Data::string("a".repeat(256));
+        for _ in 0..30 {
+            dag = Data::tuple(vec![dag.clone(), dag]);
+        }
+        let mut tight_dag = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(512);
+        let err_dag = tight_dag
+            .charge_host_value(&dag)
+            .expect_err("deep shared DAG must trip tight budget immediately");
+        assert_eq!(err_dag.kind(), "Resource");
+        assert_eq!(tight_dag.remaining_memory_budget(), Some(512));
     }
 }

@@ -532,7 +532,7 @@ fn configure_host_for_caps<'a>(
     }
 
     host = host
-        .with_io(stdout)
+        .with_stdout(stdout)
         .with_stderr(stderr)
         .with_exit()
         .with_args(argv);
@@ -576,7 +576,7 @@ fn configure_host_for_caps<'a>(
             Vec::new()
         };
         host = host
-            .with_forbid_shell()
+            .forbid_shell()
             .with_exec_cwd_roots(cwd_roots)
             .with_exec_proc_allowlist(caps.allow_exec.iter().cloned())
             .on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
@@ -584,7 +584,7 @@ fn configure_host_for_caps<'a>(
             });
     } else {
         host = host
-            .with_forbid_shell()
+            .forbid_shell()
             .on_effect::<ExecShell, String, _>(|_| {
                 Err("Subprocess effect `Exec-Shell` is disabled by this binary's least-privilege build profile (rebuild with `--allow-shell` to opt in)".to_string())
             })
@@ -602,7 +602,7 @@ fn configure_host_for_caps<'a>(
     if !caps.allow_tcp.is_empty() {
         host = host.with_tcp_host_port_allowlist(caps.allow_tcp.iter().cloned());
     } else {
-        host = host.with_forbid_net();
+        host = host.forbid_net();
     }
 
     host
@@ -919,7 +919,7 @@ fn render_rust_wrapper(kkb_bytes: &[u8], caps: &BuildCapabilities) -> String {
     if let Some(mem) = caps.memory_budget {
         out.push_str(&format!("        .with_memory_budget({})\n", mem));
     }
-    out.push_str("        .with_io(&mut stdout)\n");
+    out.push_str("        .with_stdout(&mut stdout)\n");
     out.push_str("        .with_stderr(&mut stderr)\n");
     out.push_str("        .with_exit()\n");
     out.push_str("        .with_args(args)\n");
@@ -947,7 +947,7 @@ fn render_rust_wrapper(kkb_bytes: &[u8], caps: &BuildCapabilities) -> String {
         out.push_str("        .with_shell()\n");
     } else if !caps.allow_exec.is_empty() {
         let items: Vec<String> = caps.allow_exec.iter().map(|s| rust_string_literal(s)).collect();
-        out.push_str("        .with_forbid_shell()\n");
+        out.push_str("        .forbid_shell()\n");
         if caps.allow_mktemp {
             out.push_str("        .with_exec_cwd_roots([std::env::temp_dir()])\n");
         } else {
@@ -958,7 +958,7 @@ fn render_rust_wrapper(kkb_bytes: &[u8], caps: &BuildCapabilities) -> String {
             items.join(", ")
         ));
     } else {
-        out.push_str("        .with_forbid_shell()\n");
+        out.push_str("        .forbid_shell()\n");
     }
     if !caps.allow_tcp.is_empty() {
         let items: Vec<String> = caps
@@ -971,7 +971,7 @@ fn render_rust_wrapper(kkb_bytes: &[u8], caps: &BuildCapabilities) -> String {
             items.join(", ")
         ));
     } else {
-        out.push_str("        .with_forbid_net();\n");
+        out.push_str("        .forbid_net();\n");
     }
     out.push_str("    match host.run_bytecode(bytecode) {\n");
     out.push_str("        Ok(val) => {\n");
@@ -1124,8 +1124,8 @@ exit 5
             "default --emit-rust must NOT emit ambient env collection:\n{}",
             rs_text
         );
-        assert!(rs_text.contains(".with_forbid_shell()"));
-        assert!(rs_text.contains(".with_forbid_net()"));
+        assert!(rs_text.contains(".forbid_shell()"));
+        assert!(rs_text.contains(".forbid_net()"));
 
         // 3. Standalone binary embeds an authenticated `KKBEXEC2` trailer that decodes identically
         // and rejects any 1-byte tamper of capability metadata.

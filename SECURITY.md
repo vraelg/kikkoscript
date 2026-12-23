@@ -23,7 +23,7 @@ runtimes).
    - Neither `Host::new()` nor `Host::sandbox()` grants filesystem, network,
      subprocess, clock, randomness, or environment-variable access.
    - Every host capability must be explicitly opted into via typed capability
-     builders (`with_io`, `with_env_map`, `with_read_root`, `with_tcp_allowlist`,
+     builders (`with_stdout`, `with_env_map`, `with_read_root`, `with_tcp_allowlist`,
      `with_exec_allowlist`, `with_shell`, `with_seed`, `with_clock`, `on_effect`).
    - The CLI (`kk run`, `kk repl`) disables `Exec-Shell` and `Exec` by default
      unless `--allow-shell` is explicitly passed, offers `--sandbox` for

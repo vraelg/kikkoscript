@@ -52,7 +52,7 @@ impl<'a> Host<'a> {
 
     /// Grants the standard kernel IO effects (`Write`, `Show`, `Choice`,
     /// `Flush`), routing `Write` payloads into `writer`.
-    pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
+    pub fn with_stdout(mut self, writer: &'a mut dyn io::Write) -> Self {
         self.caps.io = true;
         self.streams_mut().stdout_writer = Some(writer);
         self.effect_sigs

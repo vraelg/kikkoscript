@@ -58,15 +58,20 @@ std = mod do
 
         ;; Nested-path combinators below remain unannotated (matching `prelude.kk`)
         ;; so direct calls use literal-path peeling without fixing a 2-level scheme.
+        ;; TODO: Duplicated alias twins (`map-get-in`/`get-in`, `map-assoc-in`/`assoc-in`,
+        ;; `map-update-in`/`update-in`) are subject to removal pending real-world testing.
 
+        ;; TODO: Duplicated alias twin (`map-get-in` / `get-in`) subject to removal pending real-world testing.
         ;;; Looks up a nested key path `path` inside nested persistent maps `coll`,
         ;;; returning `Some value` or `None` if any segment is missing or not a map.
         map-get-in = path coll -> __map-get-in path coll
 
+        ;; TODO: Duplicated alias twin (`map-assoc-in` / `assoc-in`) subject to removal pending real-world testing.
         ;;; Persistently associates `val` at nested key path `path` inside `coll`,
         ;;; creating intermediate maps for missing path segments.
         map-assoc-in = path val coll -> __map-assoc-in path val coll
 
+        ;; TODO: Duplicated alias twin (`map-update-in` / `update-in`) subject to removal pending real-world testing.
         ;;; Persistently updates the value at nested key path `path` inside `coll`,
         ;;; falling back to `fallback` when the path is absent and applying
         ;;; `transform` to produce the replacement value.
@@ -75,12 +80,15 @@ std = mod do
             __map-assoc-in path (transform cur) coll
         end
 
+        ;; TODO: Duplicated alias twin (`get-in` / `map-get-in`) subject to removal pending real-world testing.
         ;;; Short alias for `map-get-in` (also available directly in the prelude).
         get-in = path coll -> __map-get-in path coll
 
+        ;; TODO: Duplicated alias twin (`assoc-in` / `map-assoc-in`) subject to removal pending real-world testing.
         ;;; Short alias for `map-assoc-in` (also available directly in the prelude).
         assoc-in = path val coll -> __map-assoc-in path val coll
 
+        ;; TODO: Duplicated alias twin (`update-in` / `map-update-in`) subject to removal pending real-world testing.
         ;;; Short alias for `map-update-in` (also available directly in the prelude).
         update-in = path fallback transform coll -> do
             cur = option-or fallback (__map-get-in path coll)

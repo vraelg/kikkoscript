@@ -829,6 +829,34 @@ impl Unifier {
         Ok(())
     }
 
+    /// Compares two [`SingletonTy`] values for equality, charging string-weighted
+    /// unification steps strictly before scanning non-pointer-equal string or
+    /// keyword payloads.
+    #[inline]
+    pub(in crate::compiler::unify) fn singleton_eq_metered(
+        &mut self,
+        s1: &SingletonTy,
+        s2: &SingletonTy,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        match (s1, s2) {
+            (SingletonTy::Bool(a), SingletonTy::Bool(b)) => Ok(a == b),
+            (SingletonTy::Int(a), SingletonTy::Int(b)) => Ok(a == b),
+            (SingletonTy::String(a), SingletonTy::String(b))
+            | (SingletonTy::Keyword(a), SingletonTy::Keyword(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                if Arc::ptr_eq(a, b) {
+                    return Ok(true);
+                }
+                self.charge_ty_str_unify_steps(a.as_ref(), span)?;
+                Ok(a.as_ref() == b.as_ref())
+            }
+            _ => Ok(false),
+        }
+    }
+
     #[inline]
     pub(super) fn effect_tags_clone_cost_capped(tags: &[EffectTag], cap: usize) -> usize {
         effect_tags_cost_capped(tags, cap)

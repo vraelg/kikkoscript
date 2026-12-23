@@ -325,6 +325,7 @@ pub(super) struct WantedConstraint {
 /// resolves `rhs`.
 #[derive(Debug, Clone)]
 pub(super) struct DeferredSmartMatch {
+    pub id: usize,
     pub lhs_ty: Ty,
     pub rhs_ty: Ty,
     pub eff: EffectRow,

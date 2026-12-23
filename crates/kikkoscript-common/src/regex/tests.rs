@@ -4917,3 +4917,367 @@ fn ltm_dfa_nested_trailing_anchor_before_lazy_or_cap_bounds_parity() {
         }
     }
 }
+
+#[test]
+fn wave12a_lexer_state_overflow_depth_nesting_and_fixed_reset() {
+    use alloc::vec::Vec;
+    use core::hash::{Hash, Hasher};
+
+    struct SimpleHasher(u64);
+    impl Hasher for SimpleHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(0x1000_0000_01b3).wrapping_add(b as u64);
+            }
+        }
+    }
+    let hash_state = |st: &LexerState| -> u64 {
+        let mut h = SimpleHasher(0xcbf2_9ce4_8422_2325);
+        st.hash(&mut h);
+        h.finish()
+    };
+
+    let ground_r = RuleId(0);
+    let comment_r = RuleId(1);
+
+    // 1. Unit test: 75 nested pushes exceed MAX_LEXER_STATE_STACK (64) by 11,
+    //    incrementing overflow_depth instead of dropping pushes, and balance
+    //    precisely after 75 pops.
+    let mut st = LexerState::ground(ground_r);
+    for i in 0..75usize {
+        st.push_mode(comment_r, Vec::new());
+        if i < MAX_LEXER_STATE_STACK {
+            assert_eq!(st.stack.len(), i + 1);
+            assert_eq!(st.overflow_depth, 0);
+        } else {
+            assert_eq!(st.stack.len(), MAX_LEXER_STATE_STACK);
+            assert_eq!(st.overflow_depth as usize, i + 1 - MAX_LEXER_STATE_STACK);
+        }
+        assert_eq!(st.rule, comment_r);
+    }
+    assert_eq!(st.stack.len(), MAX_LEXER_STATE_STACK);
+    assert_eq!(st.overflow_depth, 11);
+
+    // Eq and Hash distinguish states differing only in overflow_depth.
+    let mut st_other = st.clone();
+    st_other.push_mode(comment_r, Vec::new());
+    assert_eq!(st_other.overflow_depth, 12);
+    assert_ne!(st, st_other);
+    assert_ne!(hash_state(&st), hash_state(&st_other));
+
+    // Saturating increment at u32::MAX must never wrap or panic.
+    let mut sat = st.clone();
+    sat.overflow_depth = u32::MAX;
+    sat.push_mode(comment_r, Vec::new());
+    assert_eq!(sat.overflow_depth, u32::MAX);
+
+    // 74 pops must remain in comment mode; the 75th returns cleanly to ground.
+    for remaining in (1..75usize).rev() {
+        st.pop_mode(ground_r);
+        assert_eq!(st.rule, comment_r);
+        let expected_depth = remaining;
+        assert_eq!(
+            st.stack.len() + st.overflow_depth as usize,
+            expected_depth
+        );
+    }
+    st.pop_mode(ground_r);
+    assert_eq!(st, LexerState::ground(ground_r));
+
+    // 2. End-to-end IncrementalHighlighter: 72 nested `/* ... */` lines plus
+    //    incremental edit propagation across overflow_depth and TransitionTarget::Fixed reset.
+    let mut g = BTreeMap::new();
+    g.insert(
+        "open".to_string(),
+        Arc::new(RegexProgram::compile("'/*'", RegexFlags::default()).unwrap()),
+    );
+    g.insert(
+        "close".to_string(),
+        Arc::new(RegexProgram::compile("'*/'", RegexFlags::default()).unwrap()),
+    );
+    g.insert(
+        "reset".to_string(),
+        Arc::new(RegexProgram::compile("'RESET'", RegexFlags::default()).unwrap()),
+    );
+    g.insert(
+        "ground".to_string(),
+        Arc::new(
+            RegexProgram::compile("<open> | <alpha>+ | ' '", RegexFlags::default()).unwrap(),
+        ),
+    );
+    g.insert(
+        "comment".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                "<open> | <close> | <reset> | <-[\\n]>",
+                RegexFlags::default(),
+            )
+            .unwrap(),
+        ),
+    );
+    let cg = Arc::new(CompiledGrammar::compile(g).unwrap());
+    let ground_id = cg.rule_id("ground").unwrap();
+    let comment_id = cg.rule_id("comment").unwrap();
+    let open_id = cg.rule_id("open").unwrap();
+    let close_id = cg.rule_id("close").unwrap();
+    let reset_id = cg.rule_id("reset").unwrap();
+
+    let mut hl = IncrementalHighlighter::new(Arc::clone(&cg), ground_id, GrammarOptions::default())
+        .with_transition(
+            open_id,
+            TransitionTarget::Push {
+                target_rule: comment_id,
+                params: Vec::new(),
+            },
+        )
+        .with_transition(close_id, TransitionTarget::Pop)
+        .with_transition(
+            reset_id,
+            TransitionTarget::Fixed {
+                target_rule: ground_id,
+                params: Vec::new(),
+            },
+        );
+
+    let mut lines: Vec<String> = Vec::new();
+    for _ in 0..72 {
+        lines.push("/*".to_string());
+    }
+    for _ in 0..72 {
+        lines.push("*/".to_string());
+    }
+    lines.push("after".to_string());
+
+    let mut budget = 10_000_000usize;
+    let vp = hl
+        .highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i].as_str(), &mut budget)
+        .expect("72-deep nested comment highlight must succeed");
+    assert!(!vp.truncated);
+    assert_eq!(vp.lines[63].exit_state.stack.len(), MAX_LEXER_STATE_STACK);
+    assert_eq!(vp.lines[63].exit_state.overflow_depth, 0);
+    assert_eq!(vp.lines[71].exit_state.stack.len(), MAX_LEXER_STATE_STACK);
+    assert_eq!(vp.lines[71].exit_state.overflow_depth, 8);
+    // After 71 closes (line index 72 + 70 = 142), we are still inside 1 comment.
+    assert_eq!(vp.lines[142].exit_state.rule, comment_id);
+    assert_eq!(vp.lines[142].exit_state.stack.len(), 1);
+    assert_eq!(vp.lines[142].exit_state.overflow_depth, 0);
+    // After the 72nd close (line index 143), we return cleanly to ground.
+    assert_eq!(vp.lines[143].exit_state, LexerState::ground(ground_id));
+    assert_eq!(vp.lines[144].entry_state, LexerState::ground(ground_id));
+
+    // Edit line 66 (inside overflow region) to open one extra `/*`: incremental
+    // update must NOT converge early because overflow_depth changed, so line 144
+    // stays in comment mode.
+    lines[66] = "/* /*".to_string();
+    hl.apply_line_edit(66, 1, 1);
+    let mut edit_budget = 10_000_000usize;
+    let patch = hl
+        .update_from_edit(
+            lines.len(),
+            66,
+            lines.len(),
+            |i| lines[i].as_str(),
+            &mut edit_budget,
+        )
+        .expect("incremental update across overflow_depth must succeed");
+    assert!(!patch.converged_early);
+    assert_eq!(
+        patch.lines.last().unwrap().entry_state.rule,
+        comment_id,
+        "extra push in overflow region must keep final line in comment mode"
+    );
+
+    // Trigger TransitionTarget::Fixed (`RESET`) while deep in overflow_depth > 0:
+    // must clear stack AND reset overflow_depth to 0.
+    lines[72] = "RESET".to_string();
+    hl.apply_line_edit(72, 1, 1);
+    let mut reset_budget = 10_000_000usize;
+    let reset_patch = hl
+        .update_from_edit(
+            lines.len(),
+            72,
+            74,
+            |i| lines[i].as_str(),
+            &mut reset_budget,
+        )
+        .expect("fixed transition reset from overflow depth must succeed");
+    assert_eq!(reset_patch.lines[0].entry_state.overflow_depth, 9);
+    assert_eq!(
+        reset_patch.lines[0].exit_state,
+        LexerState::ground(ground_id)
+    );
+    assert_eq!(reset_patch.lines[0].exit_state.overflow_depth, 0);
+}
+
+#[test]
+fn wave12a_flatten_non_overlapping_tier3_differential_and_deep_overlap_stress() {
+    use alloc::vec::Vec;
+
+    // Independent point-by-point reference oracle over integer unit intervals `[x, x+1)`.
+    fn oracle_pointwise<F>(
+        spans: &[HighlightSpan],
+        mut resolve_scope: F,
+    ) -> Vec<(u32, core::ops::Range<usize>)>
+    where
+        F: FnMut(RuleId) -> Option<u32>,
+    {
+        let mut mapped: Vec<(usize, usize, u16, usize, u32)> = Vec::new();
+        let mut max_end = 0usize;
+        for (order, sp) in spans.iter().enumerate() {
+            if sp.start >= sp.end {
+                continue;
+            }
+            if let Some(scope) = resolve_scope(sp.rule_id) {
+                max_end = max_end.max(sp.end);
+                mapped.push((sp.start, sp.end, sp.depth, order, scope));
+            }
+        }
+        let mut out: Vec<(u32, core::ops::Range<usize>)> = Vec::new();
+        for x in 0..max_end {
+            let mut best: Option<(u16, usize, usize, u32)> = None;
+            for &(s, e, d, ord, sc) in &mapped {
+                if s <= x && x < e {
+                    let w = e - s;
+                    let wins = match best {
+                        None => true,
+                        Some((bd, bw, bord, _)) => {
+                            d > bd || (d == bd && (w < bw || (w == bw && ord > bord)))
+                        }
+                    };
+                    if wins {
+                        best = Some((d, w, ord, sc));
+                    }
+                }
+            }
+            if let Some((_, _, _, sc)) = best {
+                if let Some(last) = out.last_mut() {
+                    if last.0 == sc && last.1.end == x {
+                        last.1.end = x + 1;
+                        continue;
+                    }
+                }
+                out.push((sc, x..(x + 1)));
+            }
+        }
+        out
+    }
+
+    let mk = |rule: u32, depth: u16, start: usize, end: usize| HighlightSpan {
+        rule_id: RuleId(rule),
+        depth,
+        start,
+        end,
+    };
+
+    // 1. Targeted Tier 3 edge cases: partial overlap, non-consecutive identical
+    //    ranges, width/depth/order tie-breaks, zero-width, reversed, gaps, None scopes.
+    let targeted: &[(&str, &[HighlightSpan])] = &[
+        (
+            "partial_overlap_width_tiebreak",
+            &[
+                mk(1, 1, 0, 6),
+                mk(2, 1, 3, 8),
+                mk(3, 1, 5, 11),
+                mk(4, 2, 4, 7),
+            ],
+        ),
+        (
+            "non_consecutive_identical_and_order_ties",
+            &[
+                mk(1, 2, 2, 6),
+                mk(2, 1, 0, 10),
+                mk(3, 2, 2, 6),
+                mk(4, 1, 2, 6),
+                mk(5, 2, 4, 8),
+            ],
+        ),
+        (
+            "adjacent_same_scope_coalescing_and_gaps",
+            &[
+                mk(7, 1, 0, 5),
+                mk(7, 1, 2, 7),
+                mk(99, 5, 3, 4),
+                mk(7, 2, 10, 10),
+                mk(7, 2, 12, 9),
+                mk(7, 1, 7, 9),
+                mk(8, 1, 12, 16),
+                mk(7, 2, 13, 15),
+            ],
+        ),
+        (
+            "reverse_order_with_deep_overlap",
+            &[
+                mk(1, 1, 10, 20),
+                mk(2, 1, 5, 15),
+                mk(3, 1, 0, 10),
+                mk(4, 3, 8, 12),
+                mk(5, 2, 6, 14),
+            ],
+        ),
+    ];
+    for &(label, spans) in targeted {
+        let actual = flatten_non_overlapping(spans, |r| if r.0 == 99 { None } else { Some(r.0) });
+        let expected = oracle_pointwise(spans, |r| if r.0 == 99 { None } else { Some(r.0) });
+        assert_eq!(actual, expected, "targeted parity mismatch on `{label}`");
+    }
+
+    // 2. Deterministic pseudo-random differential fuzzing across 200 cases forcing Tier 3.
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    for case_idx in 0..200usize {
+        let count = (next_u64() as usize % 36) + 4;
+        let mut spans = Vec::with_capacity(count);
+        for _ in 0..count {
+            let a = (next_u64() as usize) % 40;
+            let b = (next_u64() as usize) % 40;
+            let depth = (next_u64() as u16) % 5;
+            let rule = match (next_u64() as u32) % 9 {
+                0 => 99, // transparent (None)
+                k => k,
+            };
+            spans.push(mk(rule, depth, a, b));
+        }
+        let actual =
+            flatten_non_overlapping(&spans, |r| if r.0 == 99 { None } else { Some(r.0) });
+        let expected = oracle_pointwise(&spans, |r| if r.0 == 99 { None } else { Some(r.0) });
+        assert_eq!(actual, expected, "differential parity mismatch on seed case {case_idx}");
+    }
+
+    // 3. Deep-partial-overlap stress test: 8,000 mutually overlapping spans
+    //    forcing Tier 3 (`O(N log N)` lazy-deletion BinaryHeap).
+    let n = 8_000usize;
+    let width = 4_000usize;
+    let mut stress_spans = Vec::with_capacity(n);
+    for i in 0..n {
+        // Equal depth and equal width -> later index `i` strictly beats earlier `j < i`
+        // wherever both overlap, creating O(N) simultaneously active spans across the middle.
+        stress_spans.push(mk((i % 7 + 1) as u32, 1, i, i + width));
+    }
+    let flat = flatten_non_overlapping(&stress_spans, |r| Some(r.0));
+    assert!(!flat.is_empty());
+    assert_eq!(flat.first().unwrap().1.start, 0);
+    assert_eq!(flat.last().unwrap().1.end, n - 1 + width);
+    for w in flat.windows(2) {
+        assert_eq!(
+            w[0].1.end, w[1].1.start,
+            "contiguous overlap stress must have zero gaps and zero overlaps"
+        );
+        assert_ne!(w[0].0, w[1].0, "adjacent identical scopes must coalesce");
+    }
+    // At coordinate `x` in `0..n`, span `x` is the latest span starting <= x, so scope is `(x % 7 + 1)`.
+    for (i, item) in flat.iter().enumerate().take(20) {
+        assert_eq!(*item, ((i % 7 + 1) as u32, i..(i + 1)));
+    }
+    // Tail `[n-1 .. n-1+width)` is dominated exclusively by the final span `n - 1`.
+    let last_expected_scope = ((n - 1) % 7 + 1) as u32;
+    assert_eq!(
+        flat.last().unwrap(),
+        &(last_expected_scope, (n - 1)..(n - 1 + width))
+    );
+}

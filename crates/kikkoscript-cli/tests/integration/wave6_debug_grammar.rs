@@ -149,3 +149,146 @@ end
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_debug_grammar_supports_multifile_sibling_use_and_pub_exports() {
+    let dir = temp_dir("multifile");
+
+    // Transitive sibling leaf module exporting base lexer rules via `@pub`.
+    fs::write(
+        dir.join("atoms.kk"),
+        r#"
+@pub { Atom-Tokens }
+
+secret-token = /'private'/
+
+grammar Atom-Tokens do
+    token:a ws { \s* }
+    token:a ident { <alpha + [_]> <alnum + [_ -]>* }
+    token:a num { <digit>+ }
+end
+"#,
+    )
+    .unwrap();
+
+    // Intermediate sibling module importing from `atoms` and exporting a composed grammar.
+    fs::write(
+        dir.join("tokens.kk"),
+        r#"
+use atoms.{ Atom-Tokens }
+
+@pub { Base-Tokens }
+
+grammar Base-Tokens do
+    ..Atom-Tokens
+    token:a semi { ';' }
+end
+"#,
+    )
+    .unwrap();
+
+    // Target grammar file importing sibling `tokens` and also declaring `@pub`.
+    let main_path = dir.join("config.kk");
+    fs::write(
+        &main_path,
+        r#"
+use tokens.{ Base-Tokens }
+
+@pub { Config-Lang }
+
+grammar Config-Lang do
+    ..Base-Tokens
+    rule:a top { ^ <pair>+ $ }
+    rule:a pair { $<k>=<ident> '=' :: $<v>=<num> <semi> }
+end
+"#,
+    )
+    .unwrap();
+
+    // 1. Multi-file grammar with sibling `use` and `@pub` exports succeeds cleanly.
+    let out_ok = Command::new(kk_bin())
+        .args([
+            "debug-grammar",
+            "--json",
+            main_path.to_str().unwrap(),
+            "Config-Lang",
+            "top",
+            "port = 8080; workers = 4;",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let ok_json = String::from_utf8(out_ok.stdout).unwrap();
+    assert!(ok_json.contains("\"matched\": true"), "got:\n{}", ok_json);
+    assert!(ok_json.contains("\"rule\": \"pair\""), "got:\n{}", ok_json);
+    assert!(ok_json.contains("\"cuts\": 2"), "got:\n{}", ok_json);
+
+    // 2. Private binding not listed in `@pub { ... }` is still rejected by module compilation.
+    let private_path = dir.join("bad_private.kk");
+    fs::write(
+        &private_path,
+        r#"
+use atoms.{ secret-token }
+
+grammar Bad do
+    rule top { 'x' }
+end
+"#,
+    )
+    .unwrap();
+    let out_priv = Command::new(kk_bin())
+        .args([
+            "debug-grammar",
+            "--json",
+            private_path.to_str().unwrap(),
+            "Bad",
+            "top",
+            "x",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_priv.status.success(),
+        "importing private sibling binding must fail"
+    );
+
+    // 3. Standalone single-file script without `@pub` or `use` continues to work identically.
+    let single_path = dir.join("standalone.kk");
+    fs::write(
+        &single_path,
+        r#"
+grammar Standalone do
+    rule top { <ident> '=' <digit>+ }
+end
+"#,
+    )
+    .unwrap();
+    let out_single = Command::new(kk_bin())
+        .args([
+            "debug-grammar",
+            "--json",
+            single_path.to_str().unwrap(),
+            "Standalone",
+            "top",
+            "x = 42",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_single.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_single.stderr)
+    );
+    let single_json = String::from_utf8(out_single.stdout).unwrap();
+    assert!(
+        single_json.contains("\"matched\": true"),
+        "got:\n{}",
+        single_json
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

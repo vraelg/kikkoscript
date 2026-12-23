@@ -64,8 +64,8 @@ use traits::{
 use crate::construct::tree::Pattern;
 
 /// Returns `true` when `ty` is a compound (non-scalar, non-variable, non-short
-/// zero-arg nominal) type that should be wrapped behind an arena
-/// `TyVarState::Link` by [`Unifier::box_mono_ty`] for `O(1)` DAG sharing.
+/// zero-arg nominal, non-short skolem) type that should be wrapped behind an
+/// arena `TyVarState::Link` by [`Unifier::box_mono_ty`] for `O(1)` DAG sharing.
 pub(super) fn is_compound_unboxed_ty(ty: &Ty) -> bool {
     !matches!(
         ty,
@@ -81,9 +81,9 @@ pub(super) fn is_compound_unboxed_ty(ty: &Ty) -> bool {
             | Ty::Regex
             | Ty::Never
             | Ty::Var(_)
-            | Ty::Skolem(_, _)
             | Ty::Singleton(_)
     ) && !matches!(ty, Ty::Named(name, args) if args.is_empty() && name.len() <= 256)
+        && !matches!(ty, Ty::Skolem(_, name) if name.len() <= 256)
 }
 
 fn collect_wrapper_param_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>) {
@@ -218,6 +218,10 @@ struct ModuleExports {
     /// submodule declares or forwards a boundary contract that may need path
     /// rebinding.
     pub has_contracts_in_subtree: bool,
+    /// Re-exported `std.map` nested-path combinators (`1 = map-get-in`,
+    /// `2 = map-assoc-in`, `3 = map-update-in`, `4 = deep-merge`) tracked so
+    /// module re-exports preserve static literal-path typing and soundness.
+    pub std_map_path_exports: HashMap<String, u8>,
 }
 
 /// Per-imported-module substitution context preserving sharing of unquantified
@@ -912,9 +916,7 @@ struct DeclUndoRecord {
 pub(in crate::compiler::unify) struct DeclScopeMark {
     undo_len: usize,
     impls_len: usize,
-    wanted_len: usize,
-    sm_len: usize,
-    ti_start_id: usize,
+    constraint_start_id: usize,
     prev_scope_id: usize,
     live_mut_syms_len: usize,
     live_mod_syms_len: usize,
@@ -943,6 +945,13 @@ struct TypeEnv {
     std_root_sym: Option<UniqueSymbol>,
     /// Exact `UniqueSymbol`s aliased directly to built-in `std.map`.
     std_map_mod_syms: HashSet<UniqueSymbol>,
+    /// Pointer address of the synthetic REPL session export record node
+    /// (`compile_session_wrapper` Pass 2) whose direct symbol fields may
+    /// reference `std.map` nested-path combinators for session persistence.
+    session_export_record_ptr: Option<usize>,
+    /// True only while evaluating direct symbol entries of the synthetic
+    /// REPL session export record.
+    allow_bare_std_map_path_sym: bool,
     /// Symbols explicitly declared mutable with `mut` (never generalized).
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Stack of `(sym, deferred_closed)` `mut` symbols tracked for O(1)
@@ -1192,6 +1201,8 @@ impl Unifier {
                 prelude_not_sym: None,
                 std_root_sym: None,
                 std_map_mod_syms: HashSet::new(),
+                session_export_record_ptr: None,
+                allow_bare_std_map_path_sym: false,
                 mutable_symbols: meta.mutable_symbols.clone(),
                 live_mut_syms: Vec::new(),
                 symbol_names: meta.symbol_names.clone(),
@@ -1353,9 +1364,7 @@ impl Unifier {
         DeclScopeMark {
             undo_len: self.scopes.decl_undo_stack.len(),
             impls_len: self.traits.impl_defs.len(),
-            wanted_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
-            sm_len: self.traits.smartmatch_stack.last().map_or(0, Vec::len),
-            ti_start_id: self.traits.next_constraint_id,
+            constraint_start_id: self.traits.next_constraint_id,
             prev_scope_id,
             live_mut_syms_len: self.scopes.live_mut_syms.len(),
             live_mod_syms_len: self.scopes.live_mod_syms.len(),
@@ -1614,11 +1623,11 @@ impl Unifier {
             if has_impls || has_local_trait {
                 resolve_res = (|| {
                     let new_tis = if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
-                        if top_ti.iter().any(|ti| ti.id >= mark.ti_start_id) {
+                        if top_ti.iter().any(|ti| ti.id >= mark.constraint_start_id) {
                             let mut kept = Vec::with_capacity(top_ti.len());
                             let mut extracted = Vec::new();
                             for ti in core::mem::take(top_ti) {
-                                if ti.id >= mark.ti_start_id {
+                                if ti.id >= mark.constraint_start_id {
                                     if self.traits.solved_tuple_indices.remove(&ti.id).is_none() {
                                         extracted.push(ti);
                                     }
@@ -1640,23 +1649,49 @@ impl Unifier {
                             top_ti.extend(pending_ti);
                         }
                     }
-                    if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
-                        if top_sm.len() > mark.sm_len {
-                            let new_sms = top_sm.split_off(mark.sm_len);
-                            let mut extra_wanted = Vec::new();
-                            let pending =
-                                self.drain_resolved_smartmatches(new_sms, &mut extra_wanted, false)?;
-                            if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
-                                top_sm.extend(pending);
+                    let new_sms = if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
+                        if top_sm.iter().any(|sm| sm.id >= mark.constraint_start_id) {
+                            let mut kept = Vec::with_capacity(top_sm.len());
+                            let mut extracted = Vec::new();
+                            for sm in core::mem::take(top_sm) {
+                                if sm.id >= mark.constraint_start_id {
+                                    extracted.push(sm);
+                                } else {
+                                    kept.push(sm);
+                                }
                             }
-                            if let Some(top_w) = self.traits.wanted_stack.last_mut() {
-                                top_w.extend(extra_wanted);
-                            }
+                            *top_sm = kept;
+                            extracted
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if !new_sms.is_empty() {
+                        let mut extra_wanted = Vec::new();
+                        let pending =
+                            self.drain_resolved_smartmatches(new_sms, &mut extra_wanted, false)?;
+                        if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
+                            top_sm.extend(pending);
+                        }
+                        if let Some(top_w) = self.traits.wanted_stack.last_mut() {
+                            top_w.extend(extra_wanted);
                         }
                     }
                     let new_wanted = if let Some(top_w) = self.traits.wanted_stack.last_mut() {
-                        if top_w.len() > mark.wanted_len {
-                            top_w.split_off(mark.wanted_len)
+                        if top_w.iter().any(|wc| wc.id >= mark.constraint_start_id) {
+                            let mut kept = Vec::with_capacity(top_w.len());
+                            let mut extracted = Vec::new();
+                            for wc in core::mem::take(top_w) {
+                                if wc.id >= mark.constraint_start_id {
+                                    extracted.push(wc);
+                                } else {
+                                    kept.push(wc);
+                                }
+                            }
+                            *top_w = kept;
+                            extracted
                         } else {
                             Vec::new()
                         }
@@ -1675,7 +1710,7 @@ impl Unifier {
                     }
                     if has_local_trait {
                         if let Some(top_w) = self.traits.wanted_stack.last() {
-                            for wc in top_w.get(mark.wanted_len..).unwrap_or(&[]) {
+                            for wc in top_w.iter().filter(|wc| wc.id >= mark.constraint_start_id) {
                                 if local_trait_names.contains(&wc.trait_name) {
                                     return Err(Syntax::error(
                                         &format!(
@@ -1692,7 +1727,8 @@ impl Unifier {
                         }
                         if local_trait_names.contains("Accepts") {
                             if let Some(top_sm) = self.traits.smartmatch_stack.last() {
-                                if let Some(sm) = top_sm.get(mark.sm_len..).and_then(|s| s.first())
+                                if let Some(sm) =
+                                    top_sm.iter().find(|sm| sm.id >= mark.constraint_start_id)
                                 {
                                     return Err(Syntax::error(
                                         "Local trait `Accepts` smartmatch constraint cannot escape its lexical scope",
@@ -2809,6 +2845,30 @@ impl Unifier {
         } else {
             sst
         };
+
+        if extract_names.is_none()
+            && env_schemes.is_some_and(|(name, _, _, _)| name == "__repl_env")
+        {
+            use crate::construct::tree::Base;
+            if let SST::Base(Base::Block(stmts)) = &target.item {
+                if let Some(last) = stmts.last() {
+                    if let SST::Base(Base::Tuple(elems)) = &last.item {
+                        if elems.len() == 2
+                            && matches!(
+                                &elems[0].item,
+                                SST::Base(Base::Symbol(rs))
+                                    if meta.symbol_names.get(rs).map(String::as_str)
+                                        == Some("__repl_result")
+                            )
+                            && matches!(&elems[1].item, SST::Base(Base::Record(_)))
+                        {
+                            unifier.scopes.session_export_record_ptr =
+                                Some(&elems[1] as *const Spanned<SST> as usize);
+                        }
+                    }
+                }
+            }
+        }
 
         unifier.arena.level += 1;
         let ty = unifier.infer(target, &root_eff)?;
@@ -4258,9 +4318,15 @@ impl Unifier {
 
     /// Wraps compound monomorphic types behind a fresh arena `TyVarState::Link`
     /// so repeated references to a monomorphic binding share a DAG node in O(1)
-    /// instead of cloning full subtrees. Scalar, variable, and short zero-arg
-    /// nominal types stay unboxed.
+    /// instead of cloning full subtrees. Scalar, variable, short zero-arg
+    /// nominal, and short skolem types stay unboxed.
     pub(super) fn box_mono_ty(&mut self, ty: Ty) -> Ty {
+        if let Ty::Skolem(_, ref name) | Ty::Named(ref name, _) = ty {
+            let extra = cost::str_cost(name).saturating_sub(1);
+            if extra > 0 {
+                self.limits.unify_steps = self.limits.unify_steps.saturating_add(extra);
+            }
+        }
         if !is_compound_unboxed_ty(&ty) {
             return ty;
         }

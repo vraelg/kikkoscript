@@ -1325,7 +1325,7 @@ tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
     // 2. Mini Integrant-style `Lifecycle` trait paired with `defer` and `Write`
     let mut out = Vec::new();
     let port = {
-        let mut host = Host::new().with_io(&mut out);
+        let mut host = Host::new().with_stdout(&mut out);
         let lifecycle_src = r#"
 effect Write
 
@@ -2803,7 +2803,7 @@ step "first" |> (x -> pair (step "second", x))
 "#;
     let mut out = Vec::new();
     let val = {
-        let mut h = Host::sandbox(50_000).with_io(&mut out);
+        let mut h = Host::sandbox(50_000).with_stdout(&mut out);
         h.eval_str(order_src).expect("effect-order pipe must succeed")
     };
     assert_eq!(

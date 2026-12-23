@@ -1,5 +1,5 @@
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BinaryHeap},
     format,
     string::{String, ToString},
     vec,
@@ -398,58 +398,90 @@ where
         return out;
     }
 
-    // Tier 3: general event-sweep fallback reusing already-resolved `mapped`.
-    out.clear();
-    let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(mapped.len() * 2);
-    for (idx, m) in mapped.iter().enumerate() {
-        events.push((m.start, true, idx));
-        events.push((m.end, false, idx));
-    }
-    events.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
+    // Tier 3: O(N log N) lazy-deletion BinaryHeap event-sweep fallback reusing
+    // already-resolved `mapped`.
+    const END_SENTINEL: usize = usize::MAX;
 
-    let mut active: Vec<usize> = Vec::new();
+    #[derive(Clone, Copy)]
+    struct ActiveSpan {
+        depth: u16,
+        width: usize,
+        idx: usize,
+        end: usize,
+    }
+
+    impl PartialEq for ActiveSpan {
+        #[inline]
+        fn eq(&self, other: &Self) -> bool {
+            self.depth == other.depth && self.width == other.width && self.idx == other.idx
+        }
+    }
+
+    impl Eq for ActiveSpan {}
+
+    impl Ord for ActiveSpan {
+        #[inline]
+        fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+            self.depth
+                .cmp(&other.depth)
+                .then_with(|| other.width.cmp(&self.width))
+                .then_with(|| self.idx.cmp(&other.idx))
+        }
+    }
+
+    impl PartialOrd for ActiveSpan {
+        #[inline]
+        fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    out.clear();
+    let mut events: Vec<(usize, usize)> = Vec::with_capacity(mapped.len().saturating_mul(2));
+    for (idx, m) in mapped.iter().enumerate() {
+        events.push((m.start, idx));
+        events.push((m.end, END_SENTINEL));
+    }
+    events.sort_unstable_by_key(|&(pos, _)| pos);
+
+    let mut heap: BinaryHeap<ActiveSpan> = BinaryHeap::with_capacity(mapped.len().min(1024));
     let mut prev_pos = events[0].0;
     let mut ev_idx = 0usize;
 
     while ev_idx < events.len() {
         let cur_pos = events[ev_idx].0;
-        if cur_pos > prev_pos && !active.is_empty() {
-            let mut best_idx = active[0];
-            let mut best = &mapped[best_idx];
-            for &cand_idx in &active[1..] {
-                let cand = &mapped[cand_idx];
-                let better = cand.depth > best.depth
-                    || (cand.depth == best.depth
-                        && ((cand.end - cand.start) < (best.end - best.start)
-                            || ((cand.end - cand.start) == (best.end - best.start)
-                                && cand_idx > best_idx)));
-                if better {
-                    best_idx = cand_idx;
-                    best = cand;
+        if cur_pos > prev_pos {
+            while let Some(top) = heap.peek() {
+                if top.end <= prev_pos {
+                    heap.pop();
+                } else {
+                    break;
                 }
             }
-            let scope = mapped[best_idx].scope;
-            if let Some(last) = out.last_mut() {
-                if last.0 == scope && last.1.end == prev_pos {
-                    last.1.end = cur_pos;
+            if let Some(best) = heap.peek() {
+                let scope = mapped[best.idx].scope;
+                if let Some(last) = out.last_mut() {
+                    if last.0 == scope && last.1.end == prev_pos {
+                        last.1.end = cur_pos;
+                    } else {
+                        out.push((scope, prev_pos..cur_pos));
+                    }
                 } else {
                     out.push((scope, prev_pos..cur_pos));
                 }
-            } else {
-                out.push((scope, prev_pos..cur_pos));
             }
         }
 
         while ev_idx < events.len() && events[ev_idx].0 == cur_pos {
-            let (_, is_start, idx) = events[ev_idx];
-            if is_start {
-                active.push(idx);
-            } else if let Some(pos) = active.iter().position(|&x| x == idx) {
-                active.swap_remove(pos);
+            let idx = events[ev_idx].1;
+            if idx != END_SENTINEL {
+                let m = &mapped[idx];
+                heap.push(ActiveSpan {
+                    depth: m.depth,
+                    width: m.end - m.start,
+                    idx,
+                    end: m.end,
+                });
             }
             ev_idx += 1;
         }

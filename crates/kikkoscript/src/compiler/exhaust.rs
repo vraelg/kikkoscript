@@ -498,6 +498,28 @@ fn flatten_field_row_refs_metered<'a>(
     }
 }
 
+/// Iteratively walks a [`FieldRow`] collecting borrowed labels directly into a
+/// [`BTreeSet`] without allocating an intermediate `BTreeMap`, charging
+/// `str_exhaust_cost(label)` before each insertion.
+fn collect_field_row_keys_metered<'a>(
+    row: &'a FieldRow,
+    steps: &mut usize,
+) -> Result<(BTreeSet<&'a str>, bool), ()> {
+    let mut keys: BTreeSet<&'a str> = BTreeSet::new();
+    let mut cur = row;
+    loop {
+        match cur {
+            FieldRow::Empty => return Ok((keys, false)),
+            FieldRow::Var(_) => return Ok((keys, true)),
+            FieldRow::Extend { label, tail, .. } => {
+                charge_exhaust(steps, str_exhaust_cost(label))?;
+                keys.insert(label.as_str());
+                cur = tail;
+            }
+        }
+    }
+}
+
 /// Iteratively walks a [`FieldRow`] without cloning field names or types for
 /// error-only witness formatting.
 fn flatten_field_row_refs_unmetered(row: &FieldRow) -> BTreeMap<&str, &Ty> {
@@ -988,9 +1010,23 @@ type CompleteCtors<'a> = Vec<(Ctor, Vec<Cow<'a, Ty>>)>;
 /// (e.g. `Bool`, `Unit`, `Tuple`, `List`, `Record`, closed `Variant`, declared
 /// `Named` ADT), or `Ok(None)` for infinite/open types (`Int`, `Float`,
 /// `String`, open `Variant`, unconstrained `Var`).
+#[cfg_attr(not(test), allow(dead_code))]
 fn complete_ctors<'a, F>(
     ty: &'a Ty,
     col_pats: &[&Pat],
+    resolve_adt_ctors: &mut F,
+    steps: &mut usize,
+) -> Result<Option<CompleteCtors<'a>>, ()>
+where
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
+{
+    complete_ctors_with_resolved(ty, col_pats, None, resolve_adt_ctors, steps)
+}
+
+fn complete_ctors_with_resolved<'a, F>(
+    ty: &'a Ty,
+    col_pats: &[&Pat],
+    pre_resolved: Option<Option<ExhaustTypeInfo>>,
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
 ) -> Result<Option<CompleteCtors<'a>>, ()>
@@ -1100,7 +1136,11 @@ where
             }
         }
         Ty::Named(name, args) => {
-            let Some(info) = resolve_adt_ctors(name, args) else {
+            let info_opt = match pre_resolved {
+                Some(resolved) => resolved,
+                None => resolve_adt_ctors(name, args),
+            };
+            let Some(info) = info_opt else {
                 return Ok(None);
             };
             match info {
@@ -1206,6 +1246,7 @@ where
 /// Computes the argument types for a single constructor `ctor` applied to `ty`,
 /// borrowing structural sub-types directly via `Cow::Borrowed` with zero deep
 /// `Ty` clones and charging string-weighted lookups against `MAX_EXHAUST_STEPS`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn ctor_arg_types<'a, F>(
     ctor: &Ctor,
     ty: &'a Ty,
@@ -1215,8 +1256,21 @@ fn ctor_arg_types<'a, F>(
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
+    ctor_arg_types_with_resolved(ctor, ty, None, resolve_adt_ctors, steps)
+}
+
+fn ctor_arg_types_with_resolved<'a, F>(
+    ctor: &Ctor,
+    ty: &'a Ty,
+    pre_resolved: Option<Option<ExhaustTypeInfo>>,
+    resolve_adt_ctors: &mut F,
+    steps: &mut usize,
+) -> Result<Vec<Cow<'a, Ty>>, ()>
+where
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
+{
     match (ctor, ty) {
-        (Ctor::Tuple(_), Ty::Tuple(elems)) => {
+        (Ctor::Tuple(n), Ty::Tuple(elems)) if *n == elems.len() => {
             charge_exhaust(steps, elems.len())?;
             Ok(elems.iter().map(Cow::Borrowed).collect())
         }
@@ -1256,7 +1310,11 @@ where
         ) => {
             let total = keys.len().saturating_add(extra_keys.len().saturating_mul(2));
             charge_exhaust(steps, total)?;
-            if let Some(ExhaustTypeInfo::Record(mut fields)) = resolve_adt_ctors(name, args) {
+            let info_opt = match pre_resolved {
+                Some(resolved) => resolved,
+                None => resolve_adt_ctors(name, args),
+            };
+            if let Some(ExhaustTypeInfo::Record(mut fields)) = info_opt {
                 let mut out = Vec::with_capacity(total);
                 for k in keys {
                     charge_exhaust(steps, str_exhaust_cost(k))?;
@@ -1281,7 +1339,11 @@ where
         }
         (Ctor::Label(tag), Ty::Named(name, args)) => {
             charge_exhaust(steps, str_exhaust_cost(tag))?;
-            if let Some(ExhaustTypeInfo::Adt(ctors)) = resolve_adt_ctors(name, args) {
+            let info_opt = match pre_resolved {
+                Some(resolved) => resolved,
+                None => resolve_adt_ctors(name, args),
+            };
+            if let Some(ExhaustTypeInfo::Adt(ctors)) = info_opt {
                 for (t, payload, _) in ctors {
                     if t.len() == tag.len() {
                         charge_exhaust(steps, str_exhaust_cost(&t))?;
@@ -1692,18 +1754,12 @@ impl<'a> MemberFilterInfo<'a> {
     fn new(member: &'a Ty, steps: &mut usize) -> Result<Self, ()> {
         let row_info = match member {
             Ty::Record(row) => {
-                let (fields, has_tail) = flatten_field_row_refs_metered(row, steps)?;
-                MemberRowInfo::Record {
-                    fields: fields.into_keys().collect(),
-                    has_tail,
-                }
+                let (fields, has_tail) = collect_field_row_keys_metered(row, steps)?;
+                MemberRowInfo::Record { fields, has_tail }
             }
             Ty::Variant(row) => {
-                let (tags, has_tail) = flatten_field_row_refs_metered(row, steps)?;
-                MemberRowInfo::Variant {
-                    tags: tags.into_keys().collect(),
-                    has_tail,
-                }
+                let (tags, has_tail) = collect_field_row_keys_metered(row, steps)?;
+                MemberRowInfo::Variant { tags, has_tail }
             }
             Ty::Named(_, _) => MemberRowInfo::NamedPending,
             _ => MemberRowInfo::None,
@@ -2022,6 +2078,38 @@ where
     Ok(out)
 }
 
+fn normalize_type_guards_for_member(
+    matrix: &[Vec<Pat>],
+    member: &Ty,
+    steps: &mut usize,
+) -> Result<Vec<Vec<Pat>>, ()> {
+    let mut out = Vec::with_capacity(matrix.len());
+    for row in matrix {
+        charge_exhaust(steps, 1)?;
+        let Some((head, tail)) = row.split_first() else {
+            out.push(Vec::new());
+            continue;
+        };
+        match head {
+            Pat::TypeGuard(matched) => {
+                charge_exhaust(steps, matched.len().max(1))?;
+                if matched.iter().any(|m| m == member) {
+                    charge_exhaust(steps, row.len())?;
+                    let mut new_row = Vec::with_capacity(row.len());
+                    new_row.push(Pat::Wildcard);
+                    new_row.extend_from_slice(tail);
+                    out.push(new_row);
+                }
+            }
+            _ => {
+                charge_exhaust(steps, row.len())?;
+                out.push(row.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Maranget's witness-constructing `U_rec(P, q)`: returns `Some(witness_row)`
 /// if `vec` is useful against `matrix`, or `None` if `matrix` already covers
 /// every value matched by `vec`.
@@ -2052,6 +2140,35 @@ where
             None
         });
     }
+
+    let head_ty = col_tys[0].as_ref();
+    let tail_tys = &col_tys[1..];
+
+    // On concrete single-member scrutinees (including structural and nominal
+    // records), evaluate column-0 `Pat::TypeGuard` strictly against `head_ty`
+    // before empty-matrix or record-column dispatch so matching guards behave
+    // as wildcards and non-matching guards never appear reachable or cover rows.
+    if !matches!(head_ty, Ty::Union(_)) {
+        if let Pat::TypeGuard(matched) = &vec[0] {
+            charge_exhaust(steps, matched.len().max(1))?;
+            if !matched.iter().any(|m| m == head_ty) {
+                return Ok(None);
+            }
+            charge_exhaust(steps, vec.len())?;
+            let mut norm_vec = Vec::with_capacity(vec.len());
+            norm_vec.push(Pat::Wildcard);
+            norm_vec.extend_from_slice(&vec[1..]);
+            return find_witness(
+                matrix,
+                &norm_vec,
+                col_tys,
+                resolve_adt_ctors,
+                steps,
+                depth + 1,
+            );
+        }
+    }
+
     if matrix.is_empty() {
         charge_exhaust(steps, vec.len())?;
         return Ok(Some(vec.to_vec()));
@@ -2062,9 +2179,6 @@ where
     if let Pat::Or(alts) = &vec[0] {
         return find_witness_or(matrix, alts, vec, col_tys, resolve_adt_ctors, steps, depth);
     }
-
-    let head_ty = col_tys[0].as_ref();
-    let tail_tys = &col_tys[1..];
 
     // Union column specialization: a pattern vector `vec` is useful on
     // `Ty::Union(members)` iff there exists a concrete union member `m`
@@ -2083,6 +2197,21 @@ where
         );
     }
 
+    if matrix
+        .iter()
+        .any(|r| matches!(r.first(), Some(Pat::TypeGuard(_))))
+    {
+        let norm_mat = normalize_type_guards_for_member(matrix, head_ty, steps)?;
+        return find_witness(
+            &norm_mat,
+            vec,
+            col_tys,
+            resolve_adt_ctors,
+            steps,
+            depth + 1,
+        );
+    }
+
     // Once narrowed to a concrete `Ty::List(_)`, a spread-only pattern `[..r]`
     // (`Ctor::ListAny(r)`) matches every list iff `r` matches it.
     if matches!(head_ty, Ty::List(_)) {
@@ -2093,46 +2222,65 @@ where
         }
     }
 
-    // If the column is a structural `Record` or unsealed nominal `Record`,
-    // normalize every head constructor to the column's unified field set before
-    // specializing (preserving nominal identity so `A { .. }` never covers `B`).
-    if is_record_col_ty(head_ty, resolve_adt_ctors) {
-        return find_witness_record_col(
+    // Resolve nominal `Ty::Named` once and reuse the result across record-column,
+    // constructor-argument, and wildcard-signature paths without double lookups.
+    let pre_resolved_named: Option<Option<ExhaustTypeInfo>> = match head_ty {
+        Ty::Record(_) => {
+            return find_witness_record_col(
+                matrix,
+                vec,
+                head_ty,
+                None,
+                tail_tys,
+                resolve_adt_ctors,
+                steps,
+                depth,
+            );
+        }
+        Ty::Named(name, args) => {
+            let info = resolve_adt_ctors(name, args);
+            if let Some(ExhaustTypeInfo::Record(fields)) = info {
+                return find_witness_record_col(
+                    matrix,
+                    vec,
+                    head_ty,
+                    Some(fields),
+                    tail_tys,
+                    resolve_adt_ctors,
+                    steps,
+                    depth,
+                );
+            }
+            Some(info)
+        }
+        _ => None,
+    };
+
+    match &vec[0] {
+        Pat::Or(_) => unreachable!("Pat::Or handled above"),
+        Pat::TypeGuard(_) => unreachable!("Pat::TypeGuard handled above for non-union head_ty"),
+        Pat::Ctor(c) => find_witness_ctor(
             matrix,
-            vec,
+            c,
+            &vec[1..],
             head_ty,
+            pre_resolved_named,
             tail_tys,
             resolve_adt_ctors,
             steps,
             depth,
-        );
-    }
-
-    match &vec[0] {
-        Pat::Or(_) => unreachable!("Pat::Or handled above"),
-        Pat::TypeGuard(_) => {
-            find_witness_default_wildcard(matrix, &vec[1..], tail_tys, resolve_adt_ctors, steps, depth)
-        }
-        Pat::Ctor(c) => {
-            find_witness_ctor(matrix, c, &vec[1..], head_ty, tail_tys, resolve_adt_ctors, steps, depth)
-        }
-        Pat::Wildcard => {
-            find_witness_wildcard(matrix, &vec[1..], head_ty, tail_tys, resolve_adt_ctors, steps, depth)
-        }
-    }
-}
-
-#[inline(never)]
-fn is_record_col_ty<F>(head_ty: &Ty, resolve_adt_ctors: &mut F) -> bool
-where
-    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
-{
-    matches!(head_ty, Ty::Record(_))
-        || matches!(
+        ),
+        Pat::Wildcard => find_witness_wildcard(
+            matrix,
+            &vec[1..],
             head_ty,
-            Ty::Named(name, args)
-                if matches!(resolve_adt_ctors(name, args), Some(ExhaustTypeInfo::Record(_)))
-        )
+            pre_resolved_named,
+            tail_tys,
+            resolve_adt_ctors,
+            steps,
+            depth,
+        ),
+    }
 }
 
 #[inline(never)]
@@ -2306,10 +2454,12 @@ fn normalize_list_any_column(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn find_witness_record_col<'a, F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
     head_ty: &'a Ty,
+    resolved_record_fields: Option<BTreeMap<String, Ty>>,
     tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
@@ -2318,8 +2468,15 @@ fn find_witness_record_col<'a, F>(
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
-    let Some((rec_ctor, spec_mat, spec_vec, next_tys)) =
-        prepare_record_col(matrix, vec, head_ty, tail_tys, resolve_adt_ctors, steps)?
+    let Some((rec_ctor, spec_mat, spec_vec, next_tys)) = prepare_record_col(
+        matrix,
+        vec,
+        head_ty,
+        resolved_record_fields,
+        tail_tys,
+        resolve_adt_ctors,
+        steps,
+    )?
     else {
         return Ok(None);
     };
@@ -2348,6 +2505,7 @@ fn prepare_record_col<'a, F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
     head_ty: &'a Ty,
+    resolved_record_fields: Option<BTreeMap<String, Ty>>,
     tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
@@ -2359,7 +2517,10 @@ where
     let mut col_pats: Vec<&Pat> = Vec::with_capacity(matrix.len().saturating_add(1));
     col_pats.extend(matrix.iter().filter_map(|r| r.first()));
     col_pats.push(&vec[0]);
-    let Some(complete) = complete_ctors(head_ty, &col_pats, resolve_adt_ctors, steps)? else {
+    let pre_resolved = resolved_record_fields.map(|fields| Some(ExhaustTypeInfo::Record(fields)));
+    let Some(complete) =
+        complete_ctors_with_resolved(head_ty, &col_pats, pre_resolved, resolve_adt_ctors, steps)?
+    else {
         return Ok(None);
     };
     let Some((rec_ctor, field_tys)) = complete.into_iter().next() else {
@@ -2408,11 +2569,13 @@ where
 type PreparedCtorStep<'a> = (Vec<Vec<Pat>>, Vec<Pat>, Vec<Cow<'a, Ty>>);
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn prepare_ctor_step<'a, F>(
     matrix: &[Vec<Pat>],
     c: &CtorPat,
     tail_vec: &[Pat],
     head_ty: &'a Ty,
+    pre_resolved: Option<Option<ExhaustTypeInfo>>,
     tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
@@ -2428,7 +2591,8 @@ where
     let mut spec_vec = Vec::with_capacity(spec_len);
     spec_vec.extend_from_slice(args);
     spec_vec.extend_from_slice(tail_vec);
-    let mut next_tys = ctor_arg_types(ctor, head_ty, resolve_adt_ctors, steps)?;
+    let mut next_tys =
+        ctor_arg_types_with_resolved(ctor, head_ty, pre_resolved, resolve_adt_ctors, steps)?;
     charge_exhaust(steps, tail_tys.len())?;
     next_tys.reserve(tail_tys.len());
     next_tys.extend(tail_tys.iter().map(|ty| Cow::Borrowed(ty.as_ref())));
@@ -2442,6 +2606,7 @@ fn find_witness_ctor<'a, F>(
     c: &CtorPat,
     tail_vec: &[Pat],
     head_ty: &'a Ty,
+    pre_resolved: Option<Option<ExhaustTypeInfo>>,
     tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
@@ -2450,8 +2615,16 @@ fn find_witness_ctor<'a, F>(
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
-    let (spec_mat, spec_vec, next_tys) =
-        prepare_ctor_step(matrix, c, tail_vec, head_ty, tail_tys, resolve_adt_ctors, steps)?;
+    let (spec_mat, spec_vec, next_tys) = prepare_ctor_step(
+        matrix,
+        c,
+        tail_vec,
+        head_ty,
+        pre_resolved,
+        tail_tys,
+        resolve_adt_ctors,
+        steps,
+    )?;
     let Some(mut wit) = find_witness(
         &spec_mat,
         &spec_vec,
@@ -2476,6 +2649,7 @@ enum WildcardPlan<'a> {
     Open,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(never)]
 fn plan_wildcard_col<'a, F>(
     matrix: &[Vec<Pat>],
@@ -2486,10 +2660,26 @@ fn plan_wildcard_col<'a, F>(
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
+    plan_wildcard_col_with_resolved(matrix, head_ty, None, resolve_adt_ctors, steps)
+}
+
+#[inline(never)]
+fn plan_wildcard_col_with_resolved<'a, F>(
+    matrix: &[Vec<Pat>],
+    head_ty: &'a Ty,
+    pre_resolved: Option<Option<ExhaustTypeInfo>>,
+    resolve_adt_ctors: &mut F,
+    steps: &mut usize,
+) -> Result<WildcardPlan<'a>, ()>
+where
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
+{
     charge_exhaust(steps, matrix.len())?;
     let col_pats: Vec<&Pat> = matrix.iter().filter_map(|r| r.first()).collect();
 
-    let Some(mut all_ctors) = complete_ctors(head_ty, &col_pats, resolve_adt_ctors, steps)? else {
+    let Some(mut all_ctors) =
+        complete_ctors_with_resolved(head_ty, &col_pats, pre_resolved, resolve_adt_ctors, steps)?
+    else {
         return Ok(WildcardPlan::Open);
     };
 
@@ -2528,10 +2718,12 @@ where
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn find_witness_wildcard<'a, F>(
     matrix: &[Vec<Pat>],
     tail_vec: &[Pat],
     head_ty: &'a Ty,
+    pre_resolved: Option<Option<ExhaustTypeInfo>>,
     tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
@@ -2540,7 +2732,8 @@ fn find_witness_wildcard<'a, F>(
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
-    match plan_wildcard_col(matrix, head_ty, resolve_adt_ctors, steps)? {
+    match plan_wildcard_col_with_resolved(matrix, head_ty, pre_resolved, resolve_adt_ctors, steps)?
+    {
         WildcardPlan::Complete(all_ctors) => {
             // Complete signature present: test every constructor.
             for (ctor, arg_tys) in all_ctors {
@@ -3231,5 +3424,274 @@ mod tests {
         assert!(matches!(closed_plan, WildcardPlan::Complete(_)));
         // 5,000 (col_pats) + 4,097 (complete_ctors singleton) + 5,000 (visit) + 4,097 (unique ctor).
         assert_eq!(closed_steps, 5_000 + 4_097 + 5_000 + 4_097);
+    }
+
+    #[test]
+    fn w12a_ctor_arg_types_guards_tuple_length_mismatch() {
+        let mut resolve = |_: &str, _: &[Ty]| None;
+        let tuple2 = Ty::Tuple(vec![Ty::Int, Ty::Bool]);
+
+        // Matching arity borrows element types directly.
+        let mut steps_ok = 0usize;
+        let args_ok = ctor_arg_types(&Ctor::Tuple(2), &tuple2, &mut resolve, &mut steps_ok)
+            .expect("matching tuple arity must succeed");
+        assert!(matches!(
+            args_ok.as_slice(),
+            [Cow::Borrowed(Ty::Int), Cow::Borrowed(Ty::Bool)]
+        ));
+
+        // Mismatched arity falls back to `n` unit slots instead of misaligning columns.
+        let mut steps_mismatch = 0usize;
+        let args_mismatch =
+            ctor_arg_types(&Ctor::Tuple(3), &tuple2, &mut resolve, &mut steps_mismatch)
+                .expect("mismatched tuple arity must fail-safe to n unit entries");
+        assert_eq!(args_mismatch.len(), 3);
+        assert!(args_mismatch
+            .iter()
+            .all(|t| matches!(t.as_ref(), Ty::Unit)));
+    }
+
+    #[test]
+    fn w12a_type_guard_on_single_member_structural_and_nominal_record_scrutinees() {
+        struct NominalPtLookup {
+            fields: BTreeMap<String, Ty>,
+        }
+        impl ExhaustLookup for NominalPtLookup {
+            fn is_struct_variant_ctor(&self, _: &str) -> bool {
+                false
+            }
+            fn nominal_record_qname(&self, name: &str) -> Option<&str> {
+                (name == "Pt").then_some("root.Pt")
+            }
+            fn resolve_adt_ctors(&mut self, name: &str, _: &[Ty]) -> Option<ExhaustTypeInfo> {
+                (name == "root.Pt").then(|| ExhaustTypeInfo::Record(self.fields.clone()))
+            }
+        }
+
+        let src = Source::named("", "w12a_rec_type_guard.kk");
+        let span = Span::point(&src, 0);
+        let mut fields = BTreeMap::new();
+        fields.insert(String::from("x"), Ty::Bool);
+        let structural_rec = Ty::Record(FieldRow::from_fields(fields.clone(), None));
+        let nominal_rec = Ty::Named(String::from("root.Pt"), Vec::new());
+
+        let cases: [(&str, Ty); 2] = [("structural", structural_rec), ("nominal", nominal_rec)];
+        for (label, scrut_ty) in cases {
+            let mut lookup = NominalPtLookup {
+                fields: fields.clone(),
+            };
+            let sym_pat = Spanned::new(Pattern::Symbol(UniqueSymbol(1)), span.clone());
+            let wild_pat = Spanned::new(Pattern::Wildcard, span.clone());
+
+            // 1. Matching PureTypeGuard alone covers the single-member record scrutinee.
+            let arm_cover = vec![MatchArm {
+                pattern: sym_pat.clone(),
+                guard: None,
+                body: (),
+            }];
+            let guards_cover = vec![ArmGuardKind::PureTypeGuard(vec![scrut_ty.clone()])];
+            check_match_with_guards(&arm_cover, &guards_cover, &scrut_ty, &span, &mut lookup)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{}: matching PureTypeGuard must cover record scrutinee: {}",
+                        label, e
+                    )
+                });
+
+            // 2. Trailing wildcard after matching PureTypeGuard is detected as redundant.
+            let arms_redundant = vec![
+                MatchArm {
+                    pattern: sym_pat.clone(),
+                    guard: None,
+                    body: (),
+                },
+                MatchArm {
+                    pattern: wild_pat.clone(),
+                    guard: None,
+                    body: (),
+                },
+            ];
+            let guards_redundant = vec![
+                ArmGuardKind::PureTypeGuard(vec![scrut_ty.clone()]),
+                ArmGuardKind::Normal,
+            ];
+            let red_err = check_match_with_guards(
+                &arms_redundant,
+                &guards_redundant,
+                &scrut_ty,
+                &span,
+                &mut lookup,
+            )
+            .expect_err("trailing wildcard after covering PureTypeGuard must be redundant");
+            assert!(
+                format!("{}", red_err).contains("Unreachable"),
+                "{}: expected unreachable diagnostic, got: {}",
+                label,
+                red_err
+            );
+
+            // 3. Non-matching PureTypeGuard does NOT cover the record and is itself unreachable.
+            let guards_mismatch = vec![ArmGuardKind::PureTypeGuard(vec![Ty::Int])];
+            let non_exh_err = check_match_with_guards(
+                &arm_cover,
+                &guards_mismatch,
+                &scrut_ty,
+                &span,
+                &mut lookup,
+            )
+            .expect_err("non-matching PureTypeGuard must not cover record scrutinee");
+            let msg = format!("{}", non_exh_err);
+            assert!(
+                msg.contains("Unreachable") || msg.contains("Non-exhaustive"),
+                "{}: expected unreachable or non-exhaustive diagnostic, got: {}",
+                label,
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_single_resolve_adt_ctors_call_in_find_witness_across_record_adt_and_opaque() {
+        let mut rec_fields = BTreeMap::new();
+        rec_fields.insert(String::from("a"), Ty::Bool);
+
+        // 1. Nominal record resolved at most once when checking a record column.
+        let mut rec_calls = 0usize;
+        let mut resolve_rec = |name: &str, _: &[Ty]| {
+            rec_calls += 1;
+            (name == "root.Rec").then(|| ExhaustTypeInfo::Record(rec_fields.clone()))
+        };
+        let rec_ty = Ty::Named(String::from("root.Rec"), Vec::new());
+        let rec_pat = Pat::ctor(
+            Ctor::Record {
+                nominal: Some(String::from("root.Rec")),
+                keys: vec![String::from("a")],
+                extra_keys: Vec::new(),
+            },
+            vec![Pat::ctor(Ctor::Bool(true), Vec::new())],
+        );
+        let mut steps = 0usize;
+        let wit = find_witness(
+            &[vec![rec_pat]],
+            &[Pat::Wildcard],
+            &[Cow::Borrowed(&rec_ty)],
+            &mut resolve_rec,
+            &mut steps,
+            0,
+        )
+        .expect("find_witness on nominal record must succeed");
+        assert!(wit.is_some(), "missing false field must produce a witness");
+        assert_eq!(
+            rec_calls, 1,
+            "nominal record find_witness must call resolve_adt_ctors exactly once, got {}",
+            rec_calls
+        );
+
+        // 2. Nominal ADT resolved at most once for both constructor and wildcard checks.
+        let mut adt_calls = 0usize;
+        let mut resolve_adt = |name: &str, _: &[Ty]| {
+            adt_calls += 1;
+            (name == "root.Flag").then(|| {
+                ExhaustTypeInfo::Adt(vec![
+                    (String::from("On"), Ty::Unit, true),
+                    (String::from("Off"), Ty::Unit, true),
+                ])
+            })
+        };
+        let adt_ty = Ty::Named(String::from("root.Flag"), Vec::new());
+        let on_pat = Pat::ctor(Ctor::Label(String::from("On")), Vec::new());
+        let mut steps_adt = 0usize;
+        let wit_adt = find_witness(
+            &[vec![on_pat]],
+            &[Pat::Wildcard],
+            &[Cow::Borrowed(&adt_ty)],
+            &mut resolve_adt,
+            &mut steps_adt,
+            0,
+        )
+        .expect("find_witness on nominal ADT must succeed");
+        assert!(wit_adt.is_some(), "missing Off ctor must produce a witness");
+        assert_eq!(
+            adt_calls, 1,
+            "nominal ADT find_witness must call resolve_adt_ctors exactly once, got {}",
+            adt_calls
+        );
+
+        // 3. Opaque `Ty::Named` (`None`) resolved at most once.
+        let mut opaque_calls = 0usize;
+        let mut resolve_opaque = |_: &str, _: &[Ty]| {
+            opaque_calls += 1;
+            None
+        };
+        let opaque_ty = Ty::Named(String::from("root.Opaque"), Vec::new());
+        let mut steps_op = 0usize;
+        let wit_op = find_witness(
+            &[vec![Pat::ctor(Ctor::Int(1), Vec::new())]],
+            &[Pat::Wildcard],
+            &[Cow::Borrowed(&opaque_ty)],
+            &mut resolve_opaque,
+            &mut steps_op,
+            0,
+        )
+        .expect("find_witness on opaque Ty::Named must succeed");
+        assert!(wit_op.is_some());
+        assert_eq!(
+            opaque_calls, 1,
+            "opaque Ty::Named find_witness must call resolve_adt_ctors at most once, got {}",
+            opaque_calls
+        );
+    }
+
+    #[test]
+    fn w12a_member_filter_info_walks_field_row_keys_directly() {
+        // Construct an open record FieldRow with duplicate/shadowed label `"a"`,
+        // distinct label `"b"`, and a huge unused payload type.
+        let huge = make_huge_ty(MAX_EXHAUST_STEPS + 5_000);
+        let row = FieldRow::Extend {
+            label: String::from("a"),
+            ty: Box::new(huge.clone()),
+            tail: Box::new(FieldRow::Extend {
+                label: String::from("b"),
+                ty: Box::new(huge.clone()),
+                tail: Box::new(FieldRow::Extend {
+                    label: String::from("a"),
+                    ty: Box::new(huge),
+                    tail: Box::new(FieldRow::Var(RowVarId(0))),
+                }),
+            }),
+        };
+        let rec_ty = Ty::Record(row.clone());
+        let var_ty = Ty::Variant(row);
+
+        let mut rec_steps = 0usize;
+        let rec_info = MemberFilterInfo::new(&rec_ty, &mut rec_steps)
+            .expect("MemberFilterInfo::new on structural Record must avoid cloning huge field types");
+        match rec_info.row_info {
+            MemberRowInfo::Record { fields, has_tail } => {
+                assert!(has_tail, "row ending in FieldRow::Var must report has_tail=true");
+                assert_eq!(fields.len(), 2);
+                assert!(fields.contains("a"));
+                assert!(fields.contains("b"));
+            }
+            _ => panic!("expected MemberRowInfo::Record"),
+        }
+        assert_eq!(
+            rec_steps, 3,
+            "direct key walk must charge exactly one step per short FieldRow::Extend node"
+        );
+
+        let mut var_steps = 0usize;
+        let var_info = MemberFilterInfo::new(&var_ty, &mut var_steps)
+            .expect("MemberFilterInfo::new on structural Variant must avoid cloning huge field types");
+        match var_info.row_info {
+            MemberRowInfo::Variant { tags, has_tail } => {
+                assert!(has_tail);
+                assert_eq!(tags.len(), 2);
+                assert!(tags.contains("a"));
+                assert!(tags.contains("b"));
+            }
+            _ => panic!("expected MemberRowInfo::Variant"),
+        }
+        assert_eq!(var_steps, 3);
     }
 }

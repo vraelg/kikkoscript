@@ -2,7 +2,7 @@
 //! the lazy `std.os` module:
 //! - Shell-free `std.os.exec-proc` (direct argv, binary stdin/stdout/stderr,
 //!   clean env, host env allowlist upper bound, cwd, timeout)
-//! - Explicit `with_forbid_shell` and `with_forbid_net` deny-overrides
+//! - Explicit `forbid_shell` and `forbid_net` deny-overrides
 //! - Raw binary `std.os.read-bytes`, `std.os.lstat` (file/dir/symlink/FIFO),
 //!   and pure `sha256-hex`
 //! - Jailed `Dir-Cap` (`with_ro_dir` / `with_rw_dir`) with `O_NOFOLLOW`,
@@ -151,7 +151,7 @@ end
     assert!(denied_both);
 
     // 2. Exec-Shell is strictly forbidden even when Exec-Proc is allowlisted,
-    //    and `with_forbid_shell` overrides an earlier `with_shell()`.
+    //    and `forbid_shell` overrides an earlier `with_shell()`.
     let err = host
         .eval_str("Exec-Shell \"echo hi\"")
         .expect_err("Exec-Shell must be forbidden under with_exec_proc_allowlist");
@@ -161,10 +161,10 @@ end
         err
     );
 
-    let mut overridden = Host::new().with_shell().with_forbid_shell();
+    let mut overridden = Host::new().with_shell().forbid_shell();
     let err2 = overridden
         .eval_str("Exec-Shell \"echo hi\"")
-        .expect_err("with_forbid_shell must override earlier with_shell");
+        .expect_err("forbid_shell must override earlier with_shell");
     assert!(
         err2.to_string().contains("Exec-Shell is explicitly forbidden"),
         "unexpected error: {}",
@@ -577,13 +577,13 @@ end
         .expect("offline deterministic replay of CSPRNG + FS trace");
     assert_eq!(replayed, val);
 
-    // 3. `with_forbid_net` blocks `Tcp-Open` even after `with_tcp_allowlist`.
+    // 3. `forbid_net` blocks `Tcp-Open` even after `with_tcp_allowlist`.
     let mut net_blocked = Host::new()
         .with_tcp_allowlist(["127.0.0.1"])
-        .with_forbid_net();
+        .forbid_net();
     let net_err = net_blocked
         .eval_str("use std.net.{ tcp-open }\ntcp-open \"127.0.0.1\" 80")
-        .expect_err("with_forbid_net must block Tcp-Open");
+        .expect_err("forbid_net must block Tcp-Open");
     assert!(
         net_err.to_string().contains("Network access (Tcp-Open) is explicitly forbidden"),
         "unexpected error: {}",
