@@ -7,7 +7,8 @@ use alloc::{
 };
 use core::fmt;
 
-use super::matcher::DEFAULT_MAX_RULE_DEPTH;
+/// Default maximum grammar subrule call nesting depth.
+pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
 
 /// Match result for a single regex match (`regex-match` / `regex-find-all`).
 #[derive(Debug, Clone, PartialEq, Eq)]

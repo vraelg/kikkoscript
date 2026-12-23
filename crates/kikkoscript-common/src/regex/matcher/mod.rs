@@ -33,7 +33,7 @@ mod engine;
 mod ltm;
 mod quant;
 
-pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
+pub use super::types::DEFAULT_MAX_RULE_DEPTH;
 
 #[inline]
 pub(super) fn norm_err_to_regex(e: NormError, alloc_budget: usize) -> RegexRuntimeError {

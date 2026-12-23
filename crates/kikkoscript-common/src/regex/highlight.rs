@@ -1,14 +1,14 @@
 use alloc::{
-    collections::BTreeMap,
     string::{String, ToString},
     sync::Arc,
+    vec,
     vec::Vec,
 };
 
 use super::{
     compiled::CompiledGrammar,
-    matcher::{MatchSignal, Matcher},
     types::{GrammarOptions, HighlightSpan, RegexRuntimeError, RuleId, SliceContext},
+    vm::VmScratch,
 };
 
 /// Maximum nesting depth for pushed lexer mode stacks (e.g. nested block comments).
@@ -158,9 +158,10 @@ struct LineCheckpoint {
 pub struct IncrementalHighlighter {
     grammar: Arc<CompiledGrammar>,
     ground_rule: RuleId,
-    transitions: BTreeMap<RuleId, TransitionTarget>,
+    transitions: Vec<Option<TransitionTarget>>,
     options: GrammarOptions,
     checkpoints: Vec<Option<LineCheckpoint>>,
+    vm_scratch: VmScratch,
 }
 
 impl IncrementalHighlighter {
@@ -170,24 +171,29 @@ impl IncrementalHighlighter {
         ground_rule: RuleId,
         options: GrammarOptions,
     ) -> Self {
+        let rule_count = grammar.rule_count();
         IncrementalHighlighter {
             grammar,
             ground_rule,
-            transitions: BTreeMap::new(),
+            transitions: vec![None; rule_count],
             options,
             checkpoints: Vec::new(),
+            vm_scratch: VmScratch::default(),
         }
     }
 
     /// Registers a declarative mode transition triggered whenever `trigger_rule` matches.
     pub fn with_transition(mut self, trigger_rule: RuleId, target: TransitionTarget) -> Self {
-        self.transitions.insert(trigger_rule, target);
+        self.add_transition(trigger_rule, target);
         self
     }
 
     /// Registers a declarative mode transition in place.
     pub fn add_transition(&mut self, trigger_rule: RuleId, target: TransitionTarget) {
-        self.transitions.insert(trigger_rule, target);
+        let idx = trigger_rule.0 as usize;
+        if idx < self.transitions.len() {
+            self.transitions[idx] = Some(target);
+        }
     }
 
     /// Returns a reference to the backing [`CompiledGrammar`].
@@ -578,7 +584,7 @@ impl IncrementalHighlighter {
     }
 
     fn lex_single_line(
-        &self,
+        &mut self,
         line_index: usize,
         line: &str,
         entry_state: LexerState,
@@ -591,85 +597,68 @@ impl IncrementalHighlighter {
         }
 
         let initial_outer = *step_budget;
-        let mut effective_budget = initial_outer.min(self.options.max_steps);
+        let effective_budget = initial_outer.min(self.options.max_steps);
         let mut state = entry_state.clone();
         let mut pos = 0usize;
         let limit = line.len();
         let mut spans: Vec<HighlightSpan> = Vec::new();
         let mut skipped: Vec<(usize, usize)> = Vec::new();
         let mut truncated_by: Option<RegexRuntimeError> = None;
+        let mut fatal_err: Option<RegexRuntimeError> = None;
 
-        let initial_rule = self.grammar.get_rule(state.rule).ok_or_else(|| {
-            RegexRuntimeError::MissingRule(alloc::format!("RuleId({})", state.rule.0))
-        })?;
+        if self.grammar.get_rule(state.rule).is_none() {
+            return Err(RegexRuntimeError::MissingRule(alloc::format!(
+                "RuleId({})",
+                state.rule.0
+            )));
+        }
         let mut cached_params: Option<Arc<[String]>> = if state.params.is_empty() {
             None
         } else {
             Some(Arc::from(state.params.clone().into_boxed_slice()))
         };
 
-        let mut matcher = Matcher::new(
+        let scratch = core::mem::take(&mut self.vm_scratch);
+        let mut vm = self.grammar.bytecode.line_highlighter_vm(
             line,
-            self.grammar.rules_map(),
-            initial_rule.program.flags,
-            &mut effective_budget,
-            self.options.max_depth.max(1),
-            self.options.max_alloc_bytes,
-            false,
-            "",
+            state.rule,
+            slice_ctx,
+            self.options,
+            effective_budget,
+            scratch,
         );
-        matcher.max_lookbehind_bytes = self.options.max_lookbehind_bytes;
-        matcher.slice_ctx = slice_ctx;
-        matcher.track_diagnostics = false;
-        matcher.flat_spans = true;
-        matcher.compiled = Some(&self.grammar);
 
         while pos < limit {
-            let Some(active_rule) = self.grammar.get_rule(state.rule) else {
-                return Err(RegexRuntimeError::MissingRule(alloc::format!(
-                    "RuleId({})",
-                    state.rule.0
-                )));
-            };
-            matcher.flags = active_rule.program.flags;
-            matcher.current_rule_id = Some(state.rule);
-            matcher.pos_trail.clear();
-            matcher.pos_base = 0;
-            matcher.active_pos_scope = 0;
-            matcher.next_pos_scope = 1;
-            matcher.record_pos_in_flat = active_rule.program.has_backrefs;
-            matcher.cap_start_override = None;
-            matcher.cap_end_override = None;
-            matcher.param_stack.clear();
-            if let Some(ref params_arc) = cached_params {
-                matcher.param_stack.push(Some(Arc::clone(params_arc)));
-            }
-
-            let mark_len = matcher.span_trail.len();
-            match matcher.match_top(&active_rule.program.root, pos) {
-                Ok(MatchSignal::Matched(end)) if end > pos => {
-                    let (m_start, m_end) = matcher.effective_match_bounds(pos, end);
+            let mark_len = vm.mark_span_len();
+            match vm.match_active_rule_at(state.rule, cached_params.as_ref(), pos) {
+                Ok(Some((end, m_start, m_end))) => {
                     // Inspect newly emitted subrule spans (plus the active rule itself)
                     // for a registered mode transition.
                     let mut transition_hit: Option<(usize, usize, &TransitionTarget)> = None;
-                    for sp in &matcher.span_trail[mark_len..] {
-                        if let Some(target) = self.transitions.get(&sp.rule_id) {
+                    for sp in vm.spans_since(mark_len) {
+                        if let Some(target) =
+                            self.transitions.get(sp.rule_id.0 as usize).and_then(Option::as_ref)
+                        {
                             transition_hit = Some((sp.start, sp.end, target));
                         }
                     }
                     if transition_hit.is_none() {
-                        if let Some(target) = self.transitions.get(&state.rule) {
+                        if let Some(target) = self
+                            .transitions
+                            .get(state.rule.0 as usize)
+                            .and_then(Option::as_ref)
+                        {
                             transition_hit = Some((m_start, m_end, target));
                         }
                     }
 
                     if emit_spans {
-                        spans.extend_from_slice(&matcher.span_trail[mark_len..]);
+                        spans.extend_from_slice(vm.spans_since(mark_len));
                         if m_end > m_start {
                             if let Err(err) =
-                                matcher.charge_alloc(core::mem::size_of::<HighlightSpan>())
+                                vm.charge_alloc(core::mem::size_of::<HighlightSpan>())
                             {
-                                matcher.span_trail.truncate(mark_len);
+                                vm.truncate_spans(mark_len);
                                 truncated_by = Some(err);
                                 break;
                             }
@@ -681,10 +670,17 @@ impl IncrementalHighlighter {
                             });
                         }
                     }
-                    matcher.span_trail.truncate(mark_len);
+                    vm.truncate_spans(mark_len);
 
                     if let Some((ts, te, target)) = transition_hit {
-                        self.apply_transition(&mut state, target, &line[ts..te]);
+                        Self::apply_transition(self.ground_rule, &mut state, target, &line[ts..te]);
+                        if self.grammar.get_rule(state.rule).is_none() {
+                            fatal_err = Some(RegexRuntimeError::MissingRule(alloc::format!(
+                                "RuleId({})",
+                                state.rule.0
+                            )));
+                            break;
+                        }
                         cached_params = if state.params.is_empty() {
                             None
                         } else {
@@ -693,8 +689,8 @@ impl IncrementalHighlighter {
                     }
                     pos = end;
                 }
-                Ok(_) => {
-                    matcher.span_trail.truncate(mark_len);
+                Ok(None) => {
+                    vm.truncate_spans(mark_len);
                     let ch_len = line[pos..].chars().next().map_or(1, char::len_utf8);
                     let next_pos = (pos + ch_len).min(limit);
                     if emit_spans {
@@ -708,7 +704,7 @@ impl IncrementalHighlighter {
                         });
                         if !coalesce {
                             if let Err(err) =
-                                matcher.charge_alloc(core::mem::size_of::<(usize, usize)>())
+                                vm.charge_alloc(core::mem::size_of::<(usize, usize)>())
                             {
                                 truncated_by = Some(err);
                                 break;
@@ -719,18 +715,21 @@ impl IncrementalHighlighter {
                     pos = next_pos;
                 }
                 Err(err) => {
-                    matcher.span_trail.truncate(mark_len);
+                    vm.truncate_spans(mark_len);
                     truncated_by = Some(err);
                     break;
                 }
             }
         }
 
-        let remaining_budget = *matcher.step_budget;
-        let consumed = initial_outer
-            .min(self.options.max_steps)
-            .saturating_sub(remaining_budget);
+        let remaining_budget = vm.remaining_budget();
+        self.vm_scratch = vm.into_scratch();
+        let consumed = effective_budget.saturating_sub(remaining_budget);
         *step_budget = initial_outer.saturating_sub(consumed);
+
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
 
         Ok(LineHighlight {
             line_index,
@@ -742,7 +741,12 @@ impl IncrementalHighlighter {
         })
     }
 
-    fn apply_transition(&self, state: &mut LexerState, target: &TransitionTarget, matched: &str) {
+    fn apply_transition(
+        ground_rule: RuleId,
+        state: &mut LexerState,
+        target: &TransitionTarget,
+        matched: &str,
+    ) {
         match target {
             TransitionTarget::Fixed {
                 target_rule,
@@ -759,7 +763,7 @@ impl IncrementalHighlighter {
                 state.push_mode(*target_rule, params.clone());
             }
             TransitionTarget::Pop => {
-                state.pop_mode(self.ground_rule);
+                state.pop_mode(ground_rule);
             }
             TransitionTarget::PushCaptureParam {
                 target_rule,
@@ -984,6 +988,124 @@ mod tests {
         assert_eq!(
             vp_tail.lines[0].entry_state.rule, comment_id,
             "line 2 must inherit comment mode after line 0 truncated viewport left line 1 dirty"
+        );
+    }
+
+    #[test]
+    fn wave11b_r1_h3_bounded_vm_scratch_retention_and_hot_zero_realloc() {
+        let tok = RegexFlags {
+            ratchet: true,
+            ..RegexFlags::default()
+        };
+        let mut g = BTreeMap::new();
+        g.insert(
+            "kw".to_string(),
+            Arc::new(RegexProgram::compile("'let' | 'fn' | 'return' | 'if' | 'else'", tok).unwrap()),
+        );
+        g.insert(
+            "ident".to_string(),
+            Arc::new(RegexProgram::compile("<alpha> [ <alnum> | '_' ]*", tok).unwrap()),
+        );
+        g.insert(
+            "num".to_string(),
+            Arc::new(RegexProgram::compile("<digit>+", tok).unwrap()),
+        );
+        g.insert(
+            "str".to_string(),
+            Arc::new(
+                RegexProgram::compile(r#"'"' [ '\\' . | <-["\\]> ]* '"'"#, RegexFlags::default())
+                    .unwrap(),
+            ),
+        );
+        g.insert(
+            "greedy_runs".to_string(),
+            Arc::new(RegexProgram::compile("'@' [ 'aa' | 'a' ]+ ';'", RegexFlags::default()).unwrap()),
+        );
+        g.insert(
+            "ws".to_string(),
+            Arc::new(RegexProgram::compile(r"\s+", tok).unwrap()),
+        );
+        g.insert(
+            "punct".to_string(),
+            Arc::new(RegexProgram::compile("<[=;,(){}+-]>", tok).unwrap()),
+        );
+        g.insert(
+            "tok".to_string(),
+            Arc::new(
+                RegexProgram::compile(
+                    "<kw> | <ident> | <num> | <str> | <greedy_runs> | <ws> | <punct>",
+                    tok,
+                )
+                .unwrap(),
+            ),
+        );
+
+        let cg = Arc::new(CompiledGrammar::compile(g).unwrap());
+        let tok_id = cg.rule_id("tok").unwrap();
+
+        // 1. Hot 1-line edit (~23 tokens) stays 100% zero-realloc (well below 4 KiB / 16 KiB caps).
+        let hot_opts = GrammarOptions {
+            max_steps: 500_000,
+            max_alloc_bytes: 1024 * 1024,
+            ..GrammarOptions::default()
+        };
+        let mut hot_hl = IncrementalHighlighter::new(Arc::clone(&cg), tok_id, hot_opts);
+        let line_v1 = "let value_42 = fn(alpha, beta) + 12345; return else if;";
+        let line_v2 = "let value_99 = fn(gamma, delta) + 67890; return else if;";
+        let mut b1 = 500_000usize;
+        let vp1 = hot_hl
+            .highlight_viewport(1, 0, 1, |_| line_v1, &mut b1)
+            .expect("warmup highlight must succeed");
+        assert!(!vp1.truncated && vp1.lines[0].spans.len() >= 23);
+        let before_edit = hot_hl.vm_scratch.hot_buffer_identity();
+        assert!(before_edit.1 > 0 && before_edit.3 > 0);
+
+        hot_hl.apply_line_edit(0, 1, 1);
+        let mut b2 = 500_000usize;
+        let vp2 = hot_hl
+            .update_from_edit(1, 0, 1, |_| line_v2, &mut b2)
+            .expect("1-line edit must succeed");
+        assert!(!vp2.truncated && vp2.lines.len() == 1);
+        assert_eq!(
+            hot_hl.vm_scratch.hot_buffer_identity(),
+            before_edit,
+            "hot 1-line edit must retain scratch buffers with zero shrink or reallocation"
+        );
+
+        // 2. A pathological line under max_alloc_bytes = 1 MiB must trim oversized
+        //    flat and pooled buffers in Vm::into_scratch instead of pinning >1 MiB.
+        let mut evil_line = alloc::string::String::with_capacity(14_000);
+        evil_line.push('"');
+        for _ in 0..2_500 {
+            evil_line.push_str("\\\"a");
+        }
+        evil_line.push('"');
+        evil_line.push(' ');
+        evil_line.push('@');
+        for _ in 0..800 {
+            evil_line.push('a');
+        }
+        evil_line.push(';');
+        for _ in 0..1_000 {
+            evil_line.push_str(" x");
+        }
+
+        let patho_opts = GrammarOptions {
+            max_steps: 2_000_000,
+            max_alloc_bytes: 1024 * 1024,
+            ..GrammarOptions::default()
+        };
+        let mut patho_hl = IncrementalHighlighter::new(Arc::clone(&cg), tok_id, patho_opts);
+        let mut bp = 2_000_000usize;
+        let vpp = patho_hl
+            .highlight_viewport(1, 0, 1, |_| evil_line.as_str(), &mut bp)
+            .expect("pathological line highlight must complete");
+        assert!(!vpp.truncated && vpp.lines[0].truncated_by.is_none());
+        let retained = patho_hl.vm_scratch.retained_capacity_bytes();
+        assert!(
+            retained <= 128 * 1024,
+            "VmScratch retained {} bytes after pathological line (must stay bounded well below 1 MiB)",
+            retained
         );
     }
 }

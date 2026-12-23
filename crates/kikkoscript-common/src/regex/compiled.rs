@@ -2,7 +2,7 @@ use alloc::{
     boxed::Box,
     collections::BTreeMap,
     format,
-    string::{String, ToString},
+    string::String,
     sync::Arc,
     vec,
     vec::Vec,
@@ -14,10 +14,14 @@ use super::{
         RegexProgram, RxNode,
     },
     grammar::check_grammar_left_recursion_budgeted,
-    matcher::{MatchSignal, Matcher},
     types::{
-        runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
-        ParseErrorKind, RegexRuntimeError, RuleId, SliceContext, SpanNode,
+        FlatScanResult, GrammarOptions, HighlightSpan, ParseError, RegexRuntimeError, RuleId,
+        SliceContext, SpanNode, TraceEvent,
+    },
+    vm::{
+        compile_compiled_grammar_bounded,
+        ir::{builtin_ascii_mask, compute_composite_ascii_masks},
+        BytecodeModule,
     },
 };
 
@@ -142,6 +146,10 @@ pub struct CompiledGrammar {
     /// `(owner_rule_id, pinned_slice_ptr)` so rules sharing an `Arc<RegexProgram>`
     /// never overwrite each other's `<*>`-dependent branch sets.
     pub(super) alt_first_sets: BTreeMap<(RuleId, usize), Vec<FirstSet>>,
+    /// Compiled flat-arena bytecode module executed by the non-recursive VM.
+    pub(super) bytecode: BytecodeModule,
+    /// Estimated heap footprint (bytes) of this compiled grammar for cache accounting.
+    compiled_bytes: usize,
 }
 
 impl CompiledGrammar {
@@ -195,13 +203,59 @@ impl CompiledGrammar {
         rules_map: BTreeMap<String, Arc<RegexProgram>>,
         step_budget: &mut usize,
     ) -> Result<Self, RegexRuntimeError> {
+        Self::compile_inner(rules_map, step_budget, None)
+    }
+
+    /// Same as [`CompiledGrammar::compile_budgeted`], also bounding heap allocations
+    /// during grammar indexing and bytecode compilation by `max_alloc_bytes`.
+    pub fn compile_budgeted_bounded(
+        rules_map: BTreeMap<String, Arc<RegexProgram>>,
+        step_budget: &mut usize,
+        max_alloc_bytes: usize,
+    ) -> Result<Self, RegexRuntimeError> {
+        Self::compile_inner(rules_map, step_budget, Some(max_alloc_bytes))
+    }
+
+    fn compile_inner(
+        rules_map: BTreeMap<String, Arc<RegexProgram>>,
+        step_budget: &mut usize,
+        alloc_budget: Option<usize>,
+    ) -> Result<Self, RegexRuntimeError> {
         check_grammar_left_recursion_budgeted(&rules_map, step_budget)?;
+
+        let mut alloc_used = 0usize;
+        let charge_alloc = |used: &mut usize, bytes: usize| -> Result<(), RegexRuntimeError> {
+            let next = used.saturating_add(bytes);
+            if let Some(cap) = alloc_budget {
+                if next > cap {
+                    return Err(RegexRuntimeError::OutputLimitExceeded(cap));
+                }
+            }
+            *used = next;
+            Ok(())
+        };
+
+        let base_est = rules_map
+            .len()
+            .saturating_mul(
+                core::mem::size_of::<CompiledRule>()
+                    .saturating_add(core::mem::size_of::<(String, RuleId)>())
+                    .saturating_add(24),
+            )
+            .saturating_add(
+                rules_map
+                    .keys()
+                    .fold(0usize, |acc, k| acc.saturating_add(k.len().saturating_mul(2))),
+            );
+        charge_alloc(&mut alloc_used, base_est)?;
 
         let mut rules: Vec<CompiledRule> = Vec::with_capacity(rules_map.len());
         let mut name_to_id: BTreeMap<String, RuleId> = BTreeMap::new();
 
         for (idx, (name, prog)) in rules_map.iter().enumerate() {
-            let id = RuleId(idx as u32);
+            let rid = u32::try_from(idx)
+                .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+            let id = RuleId(rid);
             name_to_id.insert(name.clone(), id);
             rules.push(CompiledRule {
                 id,
@@ -225,6 +279,7 @@ impl CompiledGrammar {
                 }
                 tick_budget(step_budget)?;
                 if r.name.ends_with('>') {
+                    charge_alloc(&mut alloc_used, core::mem::size_of::<RuleId>())?;
                     cands.push(r.id);
                 }
             }
@@ -235,6 +290,13 @@ impl CompiledGrammar {
 
         // Bounded fixed-point pass computing transitive `MissingRule` and `Commit`/`CommitRule`
         // presence per rule (used to keep Lookahead/Lookbehind and Conjunction FirstSets exact).
+        charge_alloc(
+            &mut alloc_used,
+            rules
+                .len()
+                .saturating_mul(core::mem::size_of::<bool>().saturating_mul(2))
+                .saturating_add(rules.len().saturating_mul(core::mem::size_of::<FirstInfo>())),
+        )?;
         let mut rule_has_missing: Vec<bool> = vec![false; rules.len()];
         let mut rule_has_cut: Vec<bool> = vec![false; rules.len()];
         let max_passes = rules.len().saturating_add(2).min(128);
@@ -331,8 +393,32 @@ impl CompiledGrammar {
                 &rule_has_cut,
                 &mut alt_first_sets,
                 step_budget,
+                &mut alloc_used,
+                alloc_budget,
             )?;
         }
+
+        let use_first_sets = !rule_has_missing.iter().any(|&b| b);
+        let rem_alloc = alloc_budget.map(|cap| cap.saturating_sub(alloc_used));
+        let (bytecode, bc_bytes) = compile_compiled_grammar_bounded(
+            &rules,
+            &name_to_id,
+            ws_rule,
+            &alt_first_sets,
+            use_first_sets,
+            step_budget,
+            rem_alloc,
+        )
+        .map_err(|err| match (err, alloc_budget) {
+            (RegexRuntimeError::OutputLimitExceeded(_), Some(cap)) => {
+                RegexRuntimeError::OutputLimitExceeded(cap)
+            }
+            (other, _) => other,
+        })?;
+
+        let compiled_bytes = alloc_used
+            .saturating_add(bc_bytes)
+            .saturating_add(core::mem::size_of::<CompiledGrammar>());
 
         Ok(CompiledGrammar {
             rules_map,
@@ -340,7 +426,15 @@ impl CompiledGrammar {
             name_to_id,
             ws_rule,
             alt_first_sets,
+            bytecode,
+            compiled_bytes,
         })
+    }
+
+    /// Returns the estimated heap footprint (in bytes) of this compiled grammar.
+    #[inline]
+    pub fn compiled_bytes(&self) -> usize {
+        self.compiled_bytes
     }
 
     /// Returns the number of rules in this compiled grammar.
@@ -409,9 +503,9 @@ impl CompiledGrammar {
         self.alt_first_sets.get(&key).map(Vec::as_slice)
     }
 
-    /// Parses `input` starting at byte 0 with `start_rule` using the pre-indexed
-    /// `CompiledGrammar` fast paths, returning a zero-copy [`SpanNode`] tree or
-    /// detailed [`ParseError`].
+    /// Parses `input` starting at byte 0 with `start_rule` using the compiled
+    /// flat-bytecode non-recursive VM, returning a zero-copy [`SpanNode`] tree
+    /// or detailed [`ParseError`].
     pub fn parse_spans(
         &self,
         start_rule: &str,
@@ -419,84 +513,34 @@ impl CompiledGrammar {
         options: GrammarOptions,
         step_budget: &mut usize,
     ) -> Result<SpanNode, Box<ParseError>> {
-        if input.len() > options.max_bytes {
-            return Err(Box::new(ParseError {
-                kind: ParseErrorKind::InputTooLarge,
-                offset: 0,
-                line: 1,
-                col: 1,
-                rule: start_rule.to_string(),
-                expected: Vec::new(),
-                found: format!("{} bytes", input.len()),
-                committed: false,
-                message: format!(
-                    "Input length ({} bytes) exceeds grammar max_bytes limit ({} bytes)",
-                    input.len(),
-                    options.max_bytes
-                ),
-            }));
-        }
+        self.bytecode
+            .parse_spans_traced::<false>(start_rule, input, options, step_budget)
+            .0
+    }
 
-        let Some(root_id) = self.rule_id(start_rule) else {
-            let err = RegexRuntimeError::MissingRule(start_rule.to_string());
-            return Err(Box::new(runtime_err_to_parse_error(&err, start_rule, input, 0)));
-        };
-        let root_rule = self.rule(root_id);
-
-        let initial_outer = *step_budget;
-        let mut effective_budget = initial_outer.min(options.max_steps);
-
-        let mut matcher = Matcher::new(
-            input,
-            &self.rules_map,
-            root_rule.program.flags,
-            &mut effective_budget,
-            options.max_depth.max(1),
-            options.max_alloc_bytes,
-            false,
-            start_rule,
-        );
-        matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
-        matcher.compiled = Some(self);
-        matcher.current_rule_id = Some(root_id);
-
-        let res = matcher.match_top(&root_rule.program.root, 0);
-        let remaining_budget = *matcher.step_budget;
-        let consumed = initial_outer
-            .min(options.max_steps)
-            .saturating_sub(remaining_budget);
-        *step_budget = initial_outer.saturating_sub(consumed);
-
-        match res {
-            Ok(MatchSignal::Matched(end)) => {
-                let (m_start, m_end) = matcher.effective_match_bounds(0, end);
-                let mut captures = BTreeMap::new();
-                let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-                for (k, s, e) in core::mem::take(&mut matcher.cap_trail) {
-                    captures_all.entry(k.clone()).or_default().push((s, e));
-                    captures.insert(k, (s, e));
-                }
-                Ok(SpanNode {
-                    rule: start_rule.to_string(),
-                    alias: None,
-                    start: m_start,
-                    end: m_end,
-                    captures,
-                    captures_all,
-                    children: matcher.child_trail,
-                })
-            }
-            Ok(_) => Err(Box::new(matcher.build_parse_error(start_rule))),
-            Err(rt_err) => {
-                let pos = matcher.furthest_pos;
-                Err(Box::new(runtime_err_to_parse_error(&rt_err, start_rule, input, pos)))
-            }
+    /// Parses `input` starting at byte 0 with `start_rule`, optionally recording
+    /// a [`TraceEvent`] log when `record_trace` is `true`.
+    pub fn parse_spans_traced(
+        &self,
+        start_rule: &str,
+        input: &str,
+        options: GrammarOptions,
+        step_budget: &mut usize,
+        record_trace: bool,
+    ) -> (Result<SpanNode, Box<ParseError>>, Vec<TraceEvent>) {
+        if record_trace {
+            self.bytecode
+                .parse_spans_traced::<true>(start_rule, input, options, step_budget)
+        } else {
+            self.bytecode
+                .parse_spans_traced::<false>(start_rule, input, options, step_budget)
         }
     }
 
     /// Matches a single rule (`rule_id`, with optional runtime `params`) at
-    /// `start_offset` in flat-span highlight mode, appending any matched
-    /// [`HighlightSpan`]s to `out_spans` and returning the match end offset on hit.
+    /// `start_offset` in flat-span highlight mode on the non-recursive VM,
+    /// appending any matched [`HighlightSpan`]s to `out_spans` and returning
+    /// the match end offset on hit.
     #[allow(clippy::too_many_arguments)]
     pub fn match_rule_highlights_at(
         &self,
@@ -509,70 +553,20 @@ impl CompiledGrammar {
         step_budget: &mut usize,
         out_spans: &mut Vec<HighlightSpan>,
     ) -> Result<Option<usize>, RegexRuntimeError> {
-        if input.len() > options.max_bytes {
-            return Err(RegexRuntimeError::InputTooLarge(options.max_bytes));
-        }
-        if start_offset > input.len() || !input.is_char_boundary(start_offset) {
-            return Ok(None);
-        }
-        let Some(root_rule) = self.rules.get(rule_id.0 as usize) else {
-            return Err(RegexRuntimeError::MissingRule(format!("RuleId({})", rule_id.0)));
-        };
-
-        let initial_outer = *step_budget;
-        let mut effective_budget = initial_outer.min(options.max_steps);
-
-        let mut matcher = Matcher::new(
+        self.bytecode.match_rule_highlights_at(
+            rule_id,
+            params,
             input,
-            &self.rules_map,
-            root_rule.program.flags,
-            &mut effective_budget,
-            options.max_depth.max(1),
-            options.max_alloc_bytes,
-            false,
-            "",
-        );
-        matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
-        matcher.slice_ctx = slice_ctx;
-        matcher.track_diagnostics = false;
-        matcher.flat_spans = true;
-        matcher.record_pos_in_flat = root_rule.program.has_backrefs;
-        matcher.compiled = Some(self);
-        matcher.current_rule_id = Some(rule_id);
-        if !params.is_empty() {
-            matcher
-                .param_stack
-                .push(Some(Arc::from(params.to_vec().into_boxed_slice())));
-        }
-
-        let res = matcher.match_top(&root_rule.program.root, start_offset);
-        let remaining_budget = *matcher.step_budget;
-        let consumed = initial_outer
-            .min(options.max_steps)
-            .saturating_sub(remaining_budget);
-        *step_budget = initial_outer.saturating_sub(consumed);
-
-        match res? {
-            MatchSignal::Matched(end) => {
-                let (m_start, m_end) = matcher.effective_match_bounds(start_offset, end);
-                out_spans.extend(matcher.span_trail);
-                if m_end > m_start {
-                    out_spans.push(HighlightSpan {
-                        rule_id,
-                        depth: 0,
-                        start: m_start,
-                        end: m_end,
-                    });
-                }
-                Ok(Some(end))
-            }
-            _ => Ok(None),
-        }
+            start_offset,
+            slice_ctx,
+            options,
+            step_budget,
+            out_spans,
+        )
     }
 
     /// Scans `input[start_offset..end_offset]` in flat, zero-`SpanNode` highlight
-    /// mode using the pre-indexed `CompiledGrammar` fast paths (`RuleId` dispatch,
-    /// precomputed `proto_map`, and 128-bit `FirstSet` branch pruning).
+    /// mode using the pre-indexed `CompiledGrammar` bytecode VM.
     #[allow(clippy::too_many_arguments)]
     pub fn scan_highlights(
         &self,
@@ -610,105 +604,16 @@ impl CompiledGrammar {
         options: GrammarOptions,
         step_budget: &mut usize,
     ) -> Result<FlatScanResult, RegexRuntimeError> {
-        if input.len() > options.max_bytes {
-            return Err(RegexRuntimeError::InputTooLarge(options.max_bytes));
-        }
-        let Some(root_rule) = self.rules.get(token_rule.0 as usize) else {
-            return Err(RegexRuntimeError::MissingRule(format!(
-                "RuleId({})",
-                token_rule.0
-            )));
-        };
-
-        let initial_outer = *step_budget;
-        let mut effective_budget = initial_outer.min(options.max_steps);
-
-        let limit = end_offset.min(input.len());
-        let mut pos = start_offset.min(limit);
-        while pos < limit && !input.is_char_boundary(pos) {
-            pos += 1;
-        }
-
-        let mut skipped: Vec<(usize, usize)> = Vec::new();
-        let mut truncated_by: Option<RegexRuntimeError> = None;
-
-        let mut matcher = Matcher::new(
+        self.bytecode.scan_highlights_with_params(
+            token_rule,
+            params,
             input,
-            &self.rules_map,
-            root_rule.program.flags,
-            &mut effective_budget,
-            options.max_depth.max(1),
-            options.max_alloc_bytes,
-            false,
-            "",
-        );
-        matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
-        matcher.slice_ctx = slice_ctx;
-        matcher.track_diagnostics = false;
-        matcher.flat_spans = true;
-        matcher.record_pos_in_flat = root_rule.program.has_backrefs;
-        matcher.compiled = Some(self);
-        matcher.current_rule_id = Some(token_rule);
-        if !params.is_empty() {
-            matcher
-                .param_stack
-                .push(Some(Arc::from(params.to_vec().into_boxed_slice())));
-        }
-
-        while pos < limit {
-            let mark_len = matcher.span_trail.len();
-            matcher.pos_trail.clear();
-            matcher.pos_base = 0;
-            matcher.active_pos_scope = 0;
-            matcher.next_pos_scope = 1;
-            matcher.record_pos_in_flat = root_rule.program.has_backrefs;
-            matcher.cap_start_override = None;
-            matcher.cap_end_override = None;
-            match matcher.match_top(&root_rule.program.root, pos) {
-                Ok(MatchSignal::Matched(end)) if end > pos => {
-                    let (m_start, m_end) = matcher.effective_match_bounds(pos, end);
-                    if let Err(err) = matcher.push_highlight_span(token_rule, 0, m_start, m_end) {
-                        truncated_by = Some(err);
-                        break;
-                    }
-                    pos = end;
-                }
-                Ok(_) => {
-                    matcher.span_trail.truncate(mark_len);
-                    let ch_len = input[pos..].chars().next().map_or(1, char::len_utf8);
-                    let next_pos = (pos + ch_len).min(limit);
-                    if let Some(last) = skipped.last_mut() {
-                        if last.1 == pos {
-                            last.1 = next_pos;
-                        } else {
-                            skipped.push((pos, next_pos));
-                        }
-                    } else {
-                        skipped.push((pos, next_pos));
-                    }
-                    pos = next_pos;
-                }
-                Err(err) => {
-                    matcher.span_trail.truncate(mark_len);
-                    truncated_by = Some(err);
-                    break;
-                }
-            }
-        }
-
-        let spans = matcher.span_trail;
-        let remaining_budget = *matcher.step_budget;
-        let consumed = initial_outer
-            .min(options.max_steps)
-            .saturating_sub(remaining_budget);
-        *step_budget = initial_outer.saturating_sub(consumed);
-
-        Ok(FlatScanResult {
-            spans,
-            skipped,
-            end_offset: pos,
-            truncated_by,
-        })
+            start_offset,
+            end_offset,
+            slice_ctx,
+            options,
+            step_budget,
+        )
     }
 }
 
@@ -722,48 +627,24 @@ fn tick_budget(step_budget: &mut usize) -> Result<(), RegexRuntimeError> {
 
 fn builtin_first_set(cls: BuiltinClass, flags: RegexFlags) -> FirstSet {
     match cls {
-        BuiltinClass::Ws => {
-            let mut mask = 0u128;
-            for b in 0u8..128 {
-                if BuiltinClass::Space.matches_char(b as char, false, flags.ascii) {
-                    mask |= 1u128 << b;
-                }
-            }
-            FirstSet {
-                ascii_mask: mask,
-                matches_non_ascii: !flags.ascii,
-                nullable: true,
-            }
-        }
-        BuiltinClass::Ident => {
-            let mut mask = 0u128;
-            for b in b'a'..=b'z' {
-                mask |= 1u128 << b;
-            }
-            for b in b'A'..=b'Z' {
-                mask |= 1u128 << b;
-            }
-            mask |= 1u128 << b'_';
-            FirstSet {
-                ascii_mask: mask,
-                matches_non_ascii: !flags.ascii,
-                nullable: false,
-            }
-        }
+        BuiltinClass::Ws => FirstSet {
+            ascii_mask: builtin_ascii_mask(BuiltinClass::Space, false),
+            matches_non_ascii: !flags.ascii,
+            nullable: true,
+        },
+        BuiltinClass::Ident => FirstSet {
+            ascii_mask: builtin_ascii_mask(BuiltinClass::Alpha, false) | (1u128 << b'_'),
+            matches_non_ascii: !flags.ascii,
+            nullable: false,
+        },
         other => {
-            let mut mask = 0u128;
-            for b in 0u8..128 {
-                if other.matches_char(b as char, flags.ignore_case, flags.ascii) {
-                    mask |= 1u128 << b;
-                }
-            }
             let non_ascii = if flags.ascii {
                 false
             } else {
                 !matches!(other, BuiltinClass::XDigit)
             };
             FirstSet {
-                ascii_mask: mask,
+                ascii_mask: builtin_ascii_mask(other, flags.ignore_case),
                 matches_non_ascii: non_ascii,
                 nullable: false,
             }
@@ -798,19 +679,13 @@ fn charset_first_set(set: &CharSet, flags: RegexFlags) -> FirstSet {
 }
 
 fn composite_class_first_set(cc: &CompositeCharClass, flags: RegexFlags) -> FirstSet {
-    let mut mask = 0u128;
-    for b in 0u8..128 {
-        let hit = if flags.ascii {
-            cc.matches(b as char, flags.ignore_case, true)
-        } else {
-            let mut buf = [0u8; 4];
-            let s = (b as char).encode_utf8(&mut buf);
-            cc.matches_grapheme(s, flags.ignore_case)
-        };
-        if hit {
-            mask |= 1u128 << b;
-        }
-    }
+    let (cs_a, ci_a, cs_u, ci_u) = compute_composite_ascii_masks(cc);
+    let mut mask = match (flags.ascii, flags.ignore_case) {
+        (true, false) => cs_a,
+        (true, true) => ci_a,
+        (false, false) => cs_u,
+        (false, true) => ci_u,
+    };
     if !flags.ascii && cc.matches_grapheme("\r\n", flags.ignore_case) {
         mask |= 1u128 << b'\r';
     }
@@ -1586,10 +1461,23 @@ fn collect_alt_first_sets(
     rule_has_cut: &[bool],
     out: &mut BTreeMap<(RuleId, usize), Vec<FirstSet>>,
     step_budget: &mut usize,
+    alloc_used: &mut usize,
+    alloc_budget: Option<usize>,
 ) -> Result<(), RegexRuntimeError> {
     tick_budget(step_budget)?;
     match node {
         RxNode::AltLongest(branches) => {
+            let bytes = branches
+                .len()
+                .saturating_mul(core::mem::size_of::<FirstSet>())
+                .saturating_add(48);
+            let next = alloc_used.saturating_add(bytes);
+            if let Some(cap) = alloc_budget {
+                if next > cap {
+                    return Err(RegexRuntimeError::OutputLimitExceeded(cap));
+                }
+            }
+            *alloc_used = next;
             let key = (rules[cur_rule_idx].id, branches.as_ptr() as usize);
             let mut bsets = Vec::with_capacity(branches.len());
             for b in branches {
@@ -1620,6 +1508,8 @@ fn collect_alt_first_sets(
                     rule_has_cut,
                     out,
                     step_budget,
+                    alloc_used,
+                    alloc_budget,
                 )?;
             }
             out.insert(key, bsets);
@@ -1641,6 +1531,8 @@ fn collect_alt_first_sets(
                     rule_has_cut,
                     out,
                     step_budget,
+                    alloc_used,
+                    alloc_budget,
                 )?;
             }
         }
@@ -1659,6 +1551,8 @@ fn collect_alt_first_sets(
                 rule_has_cut,
                 out,
                 step_budget,
+                alloc_used,
+                alloc_budget,
             )?;
             collect_alt_first_sets(
                 inner,
@@ -1672,6 +1566,8 @@ fn collect_alt_first_sets(
                 rule_has_cut,
                 out,
                 step_budget,
+                alloc_used,
+                alloc_budget,
             )?;
             collect_alt_first_sets(
                 goal,
@@ -1685,6 +1581,8 @@ fn collect_alt_first_sets(
                 rule_has_cut,
                 out,
                 step_budget,
+                alloc_used,
+                alloc_budget,
             )?;
         }
         RxNode::Quant { body, sep, .. } => {
@@ -1700,6 +1598,8 @@ fn collect_alt_first_sets(
                 rule_has_cut,
                 out,
                 step_budget,
+                alloc_used,
+                alloc_budget,
             )?;
             if let Some(s) = sep {
                 collect_alt_first_sets(
@@ -1714,6 +1614,8 @@ fn collect_alt_first_sets(
                     rule_has_cut,
                     out,
                     step_budget,
+                    alloc_used,
+                    alloc_budget,
                 )?;
             }
         }
@@ -1733,6 +1635,8 @@ fn collect_alt_first_sets(
                 rule_has_cut,
                 out,
                 step_budget,
+                alloc_used,
+                alloc_budget,
             )?;
         }
         RxNode::WithFlags { flags: f, body } => {
@@ -1748,6 +1652,8 @@ fn collect_alt_first_sets(
                 rule_has_cut,
                 out,
                 step_budget,
+                alloc_used,
+                alloc_budget,
             )?;
         }
         _ => {}

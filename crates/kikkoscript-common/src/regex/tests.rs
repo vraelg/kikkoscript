@@ -2256,3 +2256,1576 @@ fn raku_s05_grapheme_atomic_and_nfc_canonical_regex_parity() {
         assert_eq!((sp.start, sp.end), (0, hay.len()));
     }
 }
+
+#[test]
+fn wave11b_deep_nesting_over_200_succeeds_on_vm_while_legacy_hits_max_depth() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions {
+        max_steps: 2_000_000,
+        max_alloc_bytes: 8 * 1024 * 1024,
+        ..GrammarOptions::default()
+    };
+
+    // 1. 250-iteration compound greedy and lazy backtracking quantifiers (> legacy MAX_CPS_DEPTH = 128).
+    let input_250 = format!("{}b", "a".repeat(250));
+    let mut g_bt = BTreeMap::new();
+    g_bt.insert(
+        "greedy".to_string(),
+        Arc::new(RegexProgram::compile("['ab' | 'a']+ 'b'", d).unwrap()),
+    );
+    g_bt.insert(
+        "lazy".to_string(),
+        Arc::new(RegexProgram::compile("['ab' | 'a']+? 'b'", d).unwrap()),
+    );
+    let cg_bt = CompiledGrammar::compile(g_bt.clone()).unwrap();
+
+    for rule in ["greedy", "lazy"] {
+        // Legacy recursive-CPS oracle hits MaxDepth at 128.
+        let mut b_leg = 2_000_000usize;
+        let (leg_res, _) = legacy_oracle::parse_grammar_spans(&g_bt, rule, &input_250, opts, &mut b_leg, false);
+        assert_eq!(
+            leg_res.unwrap_err().kind,
+            ParseErrorKind::MaxDepth,
+            "legacy oracle expected MaxDepth on 250-level `{rule}`"
+        );
+
+        // New VM succeeds across uncompiled `parse_grammar_spans`, `parse_grammar`, and `CompiledGrammar`.
+        let mut b_unc = 2_000_000usize;
+        let (unc_res, _) = parse_grammar_spans(&g_bt, rule, &input_250, opts, &mut b_unc, false);
+        let unc_node = unc_res.unwrap_or_else(|e| panic!("VM parse_grammar_spans `{rule}` failed: {e:?}"));
+        assert_eq!((unc_node.start, unc_node.end), (0, input_250.len()));
+
+        let mut b_pg = 2_000_000usize;
+        let (pg_node, _) = parse_grammar(&g_bt, rule, &input_250, &mut b_pg, false).unwrap();
+        assert_eq!(pg_node.unwrap().end, input_250.len());
+
+        let mut b_cg = 2_000_000usize;
+        let cg_node = cg_bt.parse_spans(rule, &input_250, opts, &mut b_cg).unwrap();
+        assert_eq!((cg_node.start, cg_node.end), (0, input_250.len()));
+    }
+
+    // 2. Standalone `RegexProgram::{find_first, match_at_bounded, replace_all_bounded}` beyond 250 depth.
+    let rx_deep = RegexProgram::compile("['ab' | 'a']+ 'b'", d).unwrap();
+    let mut b_leg_rx = 2_000_000usize;
+    assert_eq!(
+        legacy_oracle::find_first_bounded(&rx_deep, &input_250, &mut b_leg_rx, 8 * 1024 * 1024),
+        Err(RegexRuntimeError::MaxDepthExceeded)
+    );
+    let mut b_vm_rx = 2_000_000usize;
+    let m_vm = rx_deep
+        .find_first_bounded(&input_250, &mut b_vm_rx, 8 * 1024 * 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!((m_vm.start, m_vm.end), (0, input_250.len()));
+
+    let mut b_rep = 2_000_000usize;
+    assert_eq!(
+        rx_deep
+            .replace_all_bounded(&format!("x{input_250}y"), "OK", &mut b_rep, 8 * 1024 * 1024)
+            .unwrap(),
+        "xOKy"
+    );
+
+    // 3. 220-level nested compound alternation + separator quantifier (`%`).
+    let nested_sep = format!("{};", (0..220).map(|_| "aa").collect::<alloc::vec::Vec<_>>().join(","));
+    let mut g_sep = BTreeMap::new();
+    g_sep.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("[ 'aa' | 'a' ]+ % [ ',' | ';' ] ';'", d).unwrap()),
+    );
+    let mut b_sep_leg = 2_000_000usize;
+    let (sep_leg, _) = legacy_oracle::parse_grammar_spans(&g_sep, "top", &nested_sep, opts, &mut b_sep_leg, false);
+    assert_eq!(sep_leg.unwrap_err().kind, ParseErrorKind::MaxDepth);
+
+    let mut b_sep_vm = 2_000_000usize;
+    let (sep_vm, _) = parse_grammar_spans(&g_sep, "top", &nested_sep, opts, &mut b_sep_vm, false);
+    let sep_node = sep_vm.expect("VM must match 220-item compound separator quantifier");
+    assert_eq!((sep_node.start, sep_node.end), (0, nested_sep.len()));
+
+    // 4. Nested outer/inner compound backtracking quantifiers (> 240 combined iterations).
+    let mut nested_in = String::new();
+    for _ in 0..40 {
+        nested_in.push_str("aaaaaa,");
+    }
+    nested_in.push_str("end");
+    let mut g_nest = BTreeMap::new();
+    g_nest.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("[ [ 'aa' | 'a' ]+ ',' ]+ 'end'", d).unwrap()),
+    );
+    let mut b_nl = 2_000_000usize;
+    let (nl, _) = legacy_oracle::parse_grammar_spans(&g_nest, "top", &nested_in, opts, &mut b_nl, false);
+    assert_eq!(nl.unwrap_err().kind, ParseErrorKind::MaxDepth);
+
+    let mut b_nv = 2_000_000usize;
+    let (nv, _) = parse_grammar_spans(&g_nest, "top", &nested_in, opts, &mut b_nv, false);
+    assert_eq!(nv.unwrap().end, nested_in.len());
+
+    // 5. Recursive rule `max_depth` enforcement remains intact on the new VM.
+    let mut g_rec = BTreeMap::new();
+    g_rec.insert(
+        "expr".to_string(),
+        Arc::new(RegexProgram::compile("'(' <expr> ')' | 'x'", d).unwrap()),
+    );
+    let deep_parens = format!("{}x{}", "(".repeat(25), ")".repeat(25));
+    let mut b_rec = 200_000usize;
+    let (rec_err, _) = parse_grammar_spans(
+        &g_rec,
+        "expr",
+        &deep_parens,
+        GrammarOptions {
+            max_depth: 16,
+            ..GrammarOptions::default()
+        },
+        &mut b_rec,
+        false,
+    );
+    assert_eq!(rec_err.unwrap_err().kind, ParseErrorKind::MaxDepth);
+}
+
+#[test]
+fn wave11b_full_differential_parity_vm_vs_legacy_oracle_tricky_s05_matrix() {
+    use super::legacy_oracle;
+    use alloc::vec::Vec;
+
+    let d = RegexFlags::default();
+    let tok = RegexFlags {
+        ratchet: true,
+        ..d
+    };
+    let rule = RegexFlags {
+        ratchet: true,
+        sigspace: true,
+        ..d
+    };
+    let ic = RegexFlags {
+        ignore_case: true,
+        ..d
+    };
+
+    // Comprehensive Raku S05 grammar covering:
+    // - local `::` and rule `:::` cuts across `|`, `||`, `&`, `&&`, and quantifiers,
+    // - goal matching `~` with both `$param` and `$0` delimiters (hit and missing closer),
+    // - LTM `|` and `<*>` `:sym<...>` tie-breaking plus procedural barriers,
+    // - conjunctions `&` / `&&` with positional and named captures,
+    // - custom `<ws>` override, lookahead/lookbehind, `<(` `)>` markers,
+    // - Unicode 17.0 NFC canonical equivalence and `:i` CaseFolding C+F.
+    let mut g = BTreeMap::new();
+    g.insert("ws".to_string(), Arc::new(RegexProgram::compile(r#"[ \s | '#' \N* \n? ]*"#, tok).unwrap()));
+    g.insert("top".to_string(), Arc::new(RegexProgram::compile("<item>+ % ';' <.ws> $", d).unwrap()));
+    g.insert("item".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+    g.insert("item:sym<let>".to_string(), Arc::new(RegexProgram::compile("'let' :: $<var>=<ident> '=' <val>", rule).unwrap()));
+    g.insert("item:sym<cut>".to_string(), Arc::new(RegexProgram::compile("'cut' [ 'a' ::: '1' || 'a' '2' ] || 'cut' 'fallback'", rule).unwrap()));
+    g.insert("item:sym<delim>".to_string(), Arc::new(RegexProgram::compile("<pgoal('{{', '}}')> | <bgoal>", d).unwrap()));
+    g.insert("item:sym<conj>".to_string(), Arc::new(RegexProgram::compile("[ $<w>=(<alpha>+) & [ <!before 'end'> (<alnum>+) ] ] && [ (<alpha>) <alnum>* ]", d).unwrap()));
+    g.insert("item:sym<uni>".to_string(), Arc::new(RegexProgram::compile("'caf\u{00E9}' | 'stra\u{00DF}e' | '\u{FB03}'", ic).unwrap()));
+    g.insert("ident".to_string(), Arc::new(RegexProgram::compile("<alpha> [ <alnum> | '_' ]*", tok).unwrap()));
+    g.insert("val".to_string(), Arc::new(RegexProgram::compile("<?before 'fn'> 'fn' 'x'? | [ 'a' :: 'x' | 'a' 'y' ] | <digit>+", d).unwrap()));
+    g.insert(
+        "pgoal".to_string(),
+        Arc::new(RegexProgram::compile_with_params("$open ~ $close [ <alnum> | ' ' ]*", d, &["open", "close"]).unwrap()),
+    );
+    g.insert(
+        "bgoal".to_string(),
+        Arc::new(RegexProgram::compile("(<['|\"/']>) ~ $0 [ <alpha> | ' ' ]*", d).unwrap()),
+    );
+
+    let cg = CompiledGrammar::compile(g.clone()).expect("compile S05 parity grammar");
+    let opts = GrammarOptions::default();
+
+    let inputs = [
+        "let x = 42 ; {{hello world}} ; |foo bar| ; abc ; CAFE\u{0301}",
+        "let f = fnx ; STRASSE ; FFI",
+        "let bad = end",
+        "let = 1",
+        "let k = ay",
+        "cut a 2",
+        "cut a 1",
+        "{{unclosed goal",
+        "|missing backref closer",
+        "let z = # comment\n 99 ; /alpha beta/",
+    ];
+
+    let trace_proj = |ev: &[TraceEvent]| -> Vec<_> {
+        ev.iter()
+            .map(|e| (e.kind, e.rule.clone(), e.depth, e.offset, e.end, e.detail.clone()))
+            .collect()
+    };
+
+    for input in inputs {
+        let mut b_leg = 500_000usize;
+        let (leg_res, leg_trace) =
+            legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut b_leg, true);
+
+        let mut b_vm = 500_000usize;
+        let (vm_res, vm_trace) =
+            parse_grammar_spans(&g, "top", input, opts, &mut b_vm, true);
+
+        let mut b_cg = 500_000usize;
+        let cg_res = cg.parse_spans("top", input, opts, &mut b_cg).map_err(|b| *b);
+
+        assert_eq!(vm_res, leg_res, "parse_grammar_spans parity failed on `{input}`");
+        assert_eq!(
+            trace_proj(&vm_trace),
+            trace_proj(&leg_trace),
+            "TraceEvent parity failed on `{input}`"
+        );
+        assert_eq!(
+            cg_res.as_ref().map_err(|e| e.kind),
+            leg_res.as_ref().map_err(|e| e.kind),
+            "CompiledGrammar parse_spans parity failed on `{input}`"
+        );
+        if let (Ok(cn), Ok(ln)) = (&cg_res, &leg_res) {
+            assert_eq!(cn, ln, "CompiledGrammar SpanNode mismatch on `{input}`");
+        }
+
+        // Also check materialized `parse_grammar` (traced & untraced).
+        for rec_trace in [false, true] {
+            let mut bp_leg = 500_000usize;
+            let pg_leg = legacy_oracle::parse_grammar(&g, "top", input, &mut bp_leg, rec_trace)
+                .expect("legacy parse_grammar");
+            let mut bp_vm = 500_000usize;
+            let pg_vm = parse_grammar(&g, "top", input, &mut bp_vm, rec_trace)
+                .expect("vm parse_grammar");
+            assert_eq!(pg_vm.0, pg_leg.0, "parse_grammar ParseNode mismatch on `{input}`");
+            if rec_trace {
+                assert_eq!(
+                    trace_proj(&pg_vm.1),
+                    trace_proj(&pg_leg.1),
+                    "parse_grammar TraceEvent mismatch on `{input}`"
+                );
+            }
+        }
+    }
+
+    // Highlight scanning parity (full and partial SliceContext) with non-alphabetical caller `rule_ids`.
+    let mut custom_ids = BTreeMap::new();
+    custom_ids.insert("item".to_string(), RuleId(100));
+    custom_ids.insert("item:sym<let>".to_string(), RuleId(101));
+    custom_ids.insert("item:sym<delim>".to_string(), RuleId(102));
+    custom_ids.insert("item:sym<uni>".to_string(), RuleId(103));
+    custom_ids.insert("ident".to_string(), RuleId(104));
+    // Deliberately omit `val` and `item:sym<conj>` to test partial caller `rule_ids` filtering.
+
+    let scan_src = "let a = 1 ; {{ok}} ; CAFE\u{0301} ; ??? ; |hi|";
+    let mut bs_leg = 500_000usize;
+    let s_leg = legacy_oracle::scan_grammar_highlights_prechecked(
+        &g,
+        &custom_ids,
+        "item",
+        scan_src,
+        0,
+        scan_src.len(),
+        SliceContext::full_document(),
+        opts,
+        &mut bs_leg,
+    )
+    .unwrap();
+    let mut bs_vm = 500_000usize;
+    let s_vm = scan_grammar_highlights_prechecked(
+        &g,
+        &custom_ids,
+        "item",
+        scan_src,
+        0,
+        scan_src.len(),
+        SliceContext::full_document(),
+        opts,
+        &mut bs_vm,
+    )
+    .unwrap();
+    assert_eq!(s_vm, s_leg, "custom rule_ids highlight scan parity failed");
+
+    // Partial SliceContext check with `CompiledGrammar::scan_highlights` vs `legacy_oracle`.
+    let mut cg_ids = BTreeMap::new();
+    for i in 0..cg.rule_count() {
+        let rid = RuleId(i as u32);
+        if let Some(name) = cg.rule_name(rid) {
+            cg_ids.insert(name.to_string(), rid);
+        }
+    }
+    let item_id = cg.rule_id("item").unwrap();
+    let win_start = 12;
+    let win_end = scan_src.len() - 4;
+    let slice = &scan_src[win_start..win_end];
+    let sctx = SliceContext {
+        doc_byte_offset: win_start,
+        at_doc_start: false,
+        at_doc_end: false,
+        prev_char: scan_src[..win_start].chars().next_back(),
+        next_char: scan_src[win_end..].chars().next(),
+    };
+    let mut bp_leg = 500_000usize;
+    let p_leg = legacy_oracle::scan_grammar_highlights_prechecked(
+        &g,
+        &cg_ids,
+        "item",
+        slice,
+        0,
+        slice.len(),
+        sctx,
+        opts,
+        &mut bp_leg,
+    )
+    .unwrap();
+    let mut bp_cg = 500_000usize;
+    let p_cg = cg
+        .scan_highlights(item_id, slice, 0, slice.len(), sctx, opts, &mut bp_cg)
+        .unwrap();
+    assert_eq!(p_cg, p_leg, "partial SliceContext highlight parity failed");
+
+    // Standalone `RegexProgram::{find_first_bounded, match_at_bounded, replace_all_bounded}` parity.
+    let standalone_matrix = [
+        (r#"(\w+) '=' $0"#, ic, "xx Ab=aB yy cd=CD", "[$0]"),
+        (r#"'<' <( $<tag>=(\w+) )> '>'"#, d, "a <foo> b <bar>", "($0:$<tag>)"),
+        (r#"['a' :: 'x' | 'a' 'y'] || 'a' 'y'"#, d, "ay ax ay", "HIT"),
+        (r#"[ 'a' | 'aa' ] & [ 'a'+ ]"#, d, "aaa b a", "[$0]"),
+        (r#"(<['|']> ) ~ $0 <alpha>+"#, d, "pre |hello| mid 'world' post", "($0)"),
+        (r#"'caf\u{00E9}' | 'stra\u{00DF}e' | '\u{FB03}'"#, ic, "CAFE\u{0301} STRASSE FFI", "U"),
+    ];
+    for (pat, flags, hay, rep) in standalone_matrix {
+        let rx = RegexProgram::compile(pat, flags).unwrap();
+        let mut b1 = 200_000usize;
+        let v_ff = rx.find_first_bounded(hay, &mut b1, 1024 * 1024).unwrap();
+        let mut b2 = 200_000usize;
+        let l_ff = legacy_oracle::find_first_bounded(&rx, hay, &mut b2, 1024 * 1024).unwrap();
+        assert_eq!(v_ff, l_ff, "standalone find_first_bounded mismatch for `{pat}`");
+
+        for (off, _) in hay.char_indices() {
+            let mut b3 = 200_000usize;
+            let v_at = rx.match_at_bounded(hay, off, &mut b3, 1024 * 1024).unwrap();
+            let mut b4 = 200_000usize;
+            let l_at = legacy_oracle::match_at_bounded(&rx, hay, off, &mut b4, 1024 * 1024).unwrap();
+            assert_eq!(v_at, l_at, "standalone match_at_bounded mismatch at {off} for `{pat}`");
+        }
+
+        let mut b5 = 200_000usize;
+        let v_rep = rx.replace_all_bounded(hay, rep, &mut b5, 1024 * 1024).unwrap();
+        let mut b6 = 200_000usize;
+        let l_rep = legacy_oracle::replace_all_bounded(&rx, hay, rep, &mut b6, 1024 * 1024).unwrap();
+        assert_eq!(v_rep, l_rep, "standalone replace_all_bounded mismatch for `{pat}`");
+    }
+}
+
+#[test]
+fn wave11b_soak_regression_missing_rule_unwind_furthest_pos_parity() {
+    use super::legacy_oracle;
+    use alloc::vec::Vec;
+
+    let trace_proj = |ev: &[TraceEvent]| -> Vec<_> {
+        ev.iter()
+            .map(|e| (e.kind, e.rule.clone(), e.depth, e.offset, e.end, e.detail.clone()))
+            .collect()
+    };
+    let opts = GrammarOptions::default();
+
+    let cases: [(&str, &str, RegexFlags, &str, usize); 4] = [
+        (
+            "; rule comment\n'let' <sub> '=' <digit>+",
+            "<dlpha>+",
+            RegexFlags { sigspace: true, ..RegexFlags::default() },
+            "let foo",
+            0,
+        ),
+        (
+            "'(' ~ ')' <sub>",
+            "<alphc>+",
+            RegexFlags::default(),
+            "(hello)",
+            0,
+        ),
+        (
+            "<sub>+ % ','",
+            "<alpha>+ | <dighu>+",
+            RegexFlags { ratchet: true, ..RegexFlags::default() },
+            "a,1,b,2",
+            0,
+        ),
+        (
+            "'let' ' ' :: <sub>",
+            "<missing_inner>+",
+            RegexFlags::default(),
+            "let foo",
+            4,
+        ),
+    ];
+
+    for (top_pat, sub_pat, flags, input, expected_offset) in cases {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(top_pat, flags).unwrap()));
+        g.insert("sub".to_string(), Arc::new(RegexProgram::compile(sub_pat, flags).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+
+        for traced in [false, true] {
+            let (mut bl, mut bv) = (200_000usize, 200_000usize);
+            let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, traced);
+            let (vm_res, vm_tr) = parse_grammar_spans(&g, "top", input, opts, &mut bv, traced);
+            assert_eq!(vm_res, leg_res, "parse_grammar_spans(traced={traced}) diverged for `{top_pat}`");
+            let err = vm_res.unwrap_err();
+            assert_eq!(err.kind, ParseErrorKind::MissingRule);
+            assert_eq!(err.offset, expected_offset, "unexpected MissingRule offset for `{top_pat}`");
+            if traced {
+                assert_eq!(trace_proj(&vm_tr), trace_proj(&leg_tr), "trace mismatch for `{top_pat}`");
+            }
+        }
+        let mut bc = 200_000usize;
+        let cg_res = cg.parse_spans("top", input, opts, &mut bc).map_err(|b| *b);
+        let mut bl = 200_000usize;
+        let (leg_res, _) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, false);
+        assert_eq!(cg_res, leg_res, "CompiledGrammar::parse_spans diverged for `{top_pat}`");
+    }
+}
+
+#[test]
+fn wave11b_soak_regression_compiled_grammar_missing_rule_first_set_parity() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions::default();
+
+    let cases: [(&str, &str); 3] = [
+        (
+            "[ $<w>=(<alpha>+) $ [ <!before 'end'> (<alnum>+) ] ] && [ (<alxha>) <alnum>* ] | [ ('a' | 'aa') & ('a'+) ]",
+            "hello end aaa abcdef",
+        ),
+        (
+            "[ $<w>=(<alpha>+) $ [ <!before 'end'> (<alnum>+) ] ] && [ (<alxha>) <alnum>* ] | [ ('a' | 'aa') & ('a'+) ]",
+            "hello end",
+        ),
+        (
+            "'a' | [ <missing_conj_rule> & 'b' ]",
+            "a",
+        ),
+    ];
+
+    for (top_pat, input) in cases {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(top_pat, d).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let top_id = cg.rule_id("top").unwrap();
+        let mut rule_ids = BTreeMap::new();
+        rule_ids.insert("top".to_string(), top_id);
+
+        let (mut bl, mut bv, mut bc) = (200_000usize, 200_000usize, 200_000usize);
+        let (leg_ps, _) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, false);
+        let (vm_ps, _) = parse_grammar_spans(&g, "top", input, opts, &mut bv, false);
+        let cg_ps = cg.parse_spans("top", input, opts, &mut bc).map_err(|b| *b);
+        assert_eq!(vm_ps, leg_ps, "uncompiled VM diverged on `{top_pat}` / `{input}`");
+        assert_eq!(cg_ps, leg_ps, "CompiledGrammar::parse_spans diverged on `{top_pat}` / `{input}`");
+        assert_eq!(cg_ps.unwrap_err().kind, ParseErrorKind::MissingRule);
+
+        let (mut sl, mut su, mut sc) = (200_000usize, 200_000usize, 200_000usize);
+        let scan_leg = legacy_oracle::scan_grammar_highlights_prechecked(
+            &g, &rule_ids, "top", input, 0, input.len(), SliceContext::full_document(), opts, &mut sl,
+        ).unwrap();
+        let scan_u = scan_grammar_highlights_prechecked(
+            &g, &rule_ids, "top", input, 0, input.len(), SliceContext::full_document(), opts, &mut su,
+        ).unwrap();
+        let scan_c = cg.scan_highlights(
+            top_id, input, 0, input.len(), SliceContext::full_document(), opts, &mut sc,
+        ).unwrap();
+        assert_eq!(scan_u, scan_leg, "uncompiled scan diverged on `{top_pat}` / `{input}`");
+        assert_eq!(scan_c, scan_leg, "CompiledGrammar::scan_highlights diverged on `{top_pat}` / `{input}`");
+        assert!(matches!(scan_c.truncated_by, Some(RegexRuntimeError::MissingRule(_))));
+    }
+}
+
+#[test]
+fn wave11b_soak_regression_repeat_ratchet_atom_ltm_ambiguity_parity() {
+    use super::legacy_oracle;
+    use alloc::vec::Vec;
+
+    let trace_proj = |ev: &[TraceEvent]| -> Vec<_> {
+        ev.iter()
+            .map(|e| (e.kind, e.rule.clone(), e.depth, e.offset, e.end, e.detail.clone()))
+            .collect()
+    };
+    let ratchet = RegexFlags { ratchet: true, ..RegexFlags::default() };
+    let opts = GrammarOptions::default();
+
+    let cases: [(&str, &str, &str); 2] = [
+        (
+            "^<sub>^ <-[\\n]>+ $$ | .",
+            "<alpha>+",
+            "firsu\r\nsecond\nthird\r\nfourth",
+        ),
+        (
+            "[ <sub> & [ 'f' <alpha>+ ] ] | '.'",
+            "<alpha>+",
+            "firsu",
+        ),
+    ];
+
+    for (top_pat, sub_pat, input) in cases {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(top_pat, ratchet).unwrap()));
+        g.insert("sub".to_string(), Arc::new(RegexProgram::compile(sub_pat, ratchet).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+
+        let (mut bl, mut bv, mut bc) = (200_000usize, 200_000usize, 200_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, true);
+        let (vm_res, vm_tr) = parse_grammar_spans(&g, "top", input, opts, &mut bv, true);
+        let cg_res = cg.parse_spans("top", input, opts, &mut bc).map_err(|b| *b);
+
+        assert_eq!(vm_res, leg_res, "parse_grammar_spans diverged on `{top_pat}`");
+        assert_eq!(cg_res, leg_res, "CompiledGrammar::parse_spans diverged on `{top_pat}`");
+        assert_eq!(trace_proj(&vm_tr), trace_proj(&leg_tr), "TraceEvent sequence diverged on `{top_pat}`");
+
+        let (mut pl, mut pv) = (200_000usize, 200_000usize);
+        let (pg_leg, pg_leg_tr) = legacy_oracle::parse_grammar(&g, "top", input, &mut pl, true).unwrap();
+        let (pg_vm, pg_vm_tr) = parse_grammar(&g, "top", input, &mut pv, true).unwrap();
+        assert_eq!(pg_vm, pg_leg, "parse_grammar ParseNode diverged on `{top_pat}`");
+        assert_eq!(trace_proj(&pg_vm_tr), trace_proj(&pg_leg_tr), "parse_grammar TraceEvent diverged on `{top_pat}`");
+    }
+}
+
+#[test]
+fn wave11b_soak_regression_alt_longest_single_survivor_cut_rule_parity() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions {
+        max_steps: 20_000,
+        max_alloc_bytes: 64 * 1024,
+        ..GrammarOptions::default()
+    };
+
+    // Exact Wave 11b Phase 1 differential soak input plus minimal leading,
+    // non-leading, and >64-branch `:::` / `::` conjunction cases inside `AltLongest`.
+    let mut wide_alt = String::from("[ ");
+    for _ in 0..64 {
+        wide_alt.push_str("'z' | ");
+    }
+    wide_alt.push_str("[ 'c' ::: '1' && 'c' '2' ] ] || 'c' '3'");
+
+    let cases: [(&str, &str, &str, usize); 6] = [
+        (
+            "[ 'a' :: 'x' | 'a' 'y' ]0|| [ \u{00E9}'b' ::: 'z' || 'b' 'w' ] || [ ::: [ 'c' :: '1' & 'c1' ] && [ 'c' '1' ] ] |t [ [ 'd' :: 'e' ]+ 'f' ] || <sub> || 'fallback'",
+            "<alpha>+",
+            "'p' ::: 'q' | 'p' allback",
+            8,
+        ),
+        (
+            "[ 'a' :: 'x' | 'a' 'y' ]0|| [ \u{00E9}'b' ::: 'z' || 'b' 'w' ] || [ ::: [ 'c' :: '1' & 'c1' ] && [ 'c' '1' ] ] |t [ [ 'd' :: 'e' ]+ 'f' ] || <sub> || 'fallback'",
+            "<alpha>+",
+            "p",
+            2,
+        ),
+        (
+            "[ [ ::: 'a' && 'b' ] | 't' ] || 'p'",
+            "<alpha>+",
+            "p",
+            1,
+        ),
+        (
+            "[ [ 'c' ::: '1' && 'c' '2' ] | 't' ] || 'c' '3'",
+            "<alpha>+",
+            "c3",
+            1,
+        ),
+        (
+            "[ [ :: 'a' && 'b' ] | 't' ] || 'p'",
+            "<alpha>+",
+            "x p",
+            1,
+        ),
+        (
+            wide_alt.as_str(),
+            "<alpha>+",
+            "c3",
+            1,
+        ),
+    ];
+
+    for (top_pat, sub_pat, input, expected_spans) in cases {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(top_pat, d).unwrap()));
+        g.insert("sub".to_string(), Arc::new(RegexProgram::compile(sub_pat, d).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let top_id = cg.rule_id("top").unwrap();
+        let mut rule_ids = BTreeMap::new();
+        for i in 0..cg.rule_count() {
+            let rid = RuleId(i as u32);
+            if let Some(name) = cg.rule_name(rid) {
+                rule_ids.insert(name.to_string(), rid);
+            }
+        }
+
+        let (mut sl, mut su, mut sc) = (20_000usize, 20_000usize, 20_000usize);
+        let scan_leg = legacy_oracle::scan_grammar_highlights_prechecked(
+            &g,
+            &rule_ids,
+            "top",
+            input,
+            0,
+            input.len(),
+            SliceContext::full_document(),
+            opts,
+            &mut sl,
+        )
+        .unwrap();
+        let scan_u = scan_grammar_highlights_prechecked(
+            &g,
+            &rule_ids,
+            "top",
+            input,
+            0,
+            input.len(),
+            SliceContext::full_document(),
+            opts,
+            &mut su,
+        )
+        .unwrap();
+        let scan_c = cg
+            .scan_highlights(
+                top_id,
+                input,
+                0,
+                input.len(),
+                SliceContext::full_document(),
+                opts,
+                &mut sc,
+            )
+            .unwrap();
+
+        assert_eq!(scan_u, scan_leg, "uncompiled scan diverged on `{top_pat}` / `{input}`");
+        assert_eq!(
+            scan_c, scan_leg,
+            "CompiledGrammar::scan_highlights diverged on `{top_pat}` / `{input}`"
+        );
+        assert_eq!(
+            scan_c.spans.len(),
+            expected_spans,
+            "unexpected highlight span count on `{top_pat}` / `{input}`"
+        );
+
+        let (mut bl, mut bv, mut bc) = (20_000usize, 20_000usize, 20_000usize);
+        let (leg_ps, _) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, false);
+        let (vm_ps, _) = parse_grammar_spans(&g, "top", input, opts, &mut bv, false);
+        let cg_ps = cg.parse_spans("top", input, opts, &mut bc).map_err(|b| *b);
+        assert_eq!(vm_ps, leg_ps, "uncompiled parse_spans diverged on `{top_pat}` / `{input}`");
+        assert_eq!(
+            cg_ps.as_ref().map_err(|e| (e.kind, e.committed)),
+            leg_ps.as_ref().map_err(|e| (e.kind, e.committed)),
+            "CompiledGrammar::parse_spans diverged on `{top_pat}` / `{input}`"
+        );
+
+        let bounds: alloc::vec::Vec<usize> = input
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(core::iter::once(input.len()))
+            .collect();
+        if bounds.len() >= 3 {
+            let win_start = bounds[bounds.len() / 3];
+            let win_end = bounds[(bounds.len() * 2) / 3];
+            let slice = &input[win_start..win_end];
+            let sctx = SliceContext {
+                doc_byte_offset: win_start,
+                at_doc_start: win_start == 0,
+                at_doc_end: win_end == input.len(),
+                prev_char: input[..win_start].chars().next_back(),
+                next_char: input[win_end..].chars().next(),
+            };
+            let (mut pl_b, mut pu_b, mut pc_b) = (20_000usize, 20_000usize, 20_000usize);
+            let pl = legacy_oracle::scan_grammar_highlights_prechecked(
+                &g, &rule_ids, "top", slice, 0, slice.len(), sctx, opts, &mut pl_b,
+            )
+            .unwrap();
+            let pu = scan_grammar_highlights_prechecked(
+                &g, &rule_ids, "top", slice, 0, slice.len(), sctx, opts, &mut pu_b,
+            )
+            .unwrap();
+            let pc = cg
+                .scan_highlights(top_id, slice, 0, slice.len(), sctx, opts, &mut pc_b)
+                .unwrap();
+            assert_eq!(pu, pl, "partial SliceContext uncompiled scan diverged on `{top_pat}`");
+            assert_eq!(pc, pl, "partial SliceContext CompiledGrammar scan diverged on `{top_pat}`");
+        }
+    }
+}
+
+#[test]
+fn wave11b_r1_c1_builtin_ident_first_set_parity() {
+    use super::legacy_oracle;
+
+    for ascii in [false, true] {
+        let f = RegexFlags {
+            ascii,
+            ..RegexFlags::default()
+        };
+        // Grammar deliberately defines NO custom `"ident"` rule so built-in `<ident>` is used.
+        let mut g = BTreeMap::new();
+        g.insert("id_sub".to_string(), Arc::new(RegexProgram::compile("<ident>", f).unwrap()));
+        g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", f).unwrap()));
+        g.insert("tok:sym<id>".to_string(), Arc::new(RegexProgram::compile("<ident>", f).unwrap()));
+        g.insert("tok:sym<num>".to_string(), Arc::new(RegexProgram::compile("<digit>+", f).unwrap()));
+        g.insert(
+            "alt_top".to_string(),
+            Arc::new(RegexProgram::compile("'let' | <ident> | <digit>+", f).unwrap()),
+        );
+        g.insert(
+            "sub_top".to_string(),
+            Arc::new(RegexProgram::compile("<id_sub> | <digit>+", f).unwrap()),
+        );
+        g.insert(
+            "proto_top".to_string(),
+            Arc::new(RegexProgram::compile("<tok> | ':'", f).unwrap()),
+        );
+
+        let cg = Arc::new(CompiledGrammar::compile(g.clone()).unwrap());
+        let id_sub_fs = cg.first_set(cg.rule_id("id_sub").unwrap()).unwrap();
+        assert!(id_sub_fs.may_match_at("foo_1", 0));
+        assert!(id_sub_fs.may_match_at("_bar", 0));
+        assert!(!id_sub_fs.may_match_at("9abc", 0));
+        assert_eq!(id_sub_fs.matches_non_ascii, !ascii);
+
+        let mut rule_ids = BTreeMap::new();
+        for i in 0..cg.rule_count() {
+            let rid = RuleId(i as u32);
+            if let Some(name) = cg.rule_name(rid) {
+                rule_ids.insert(name.to_string(), rid);
+            }
+        }
+        let opts = GrammarOptions::default();
+
+        for start_rule in ["alt_top", "sub_top", "proto_top"] {
+            let start_id = cg.rule_id(start_rule).unwrap();
+            for input in ["foo_bar", "_x1", "let", "letter", "123", "café", "---"] {
+                let (mut bl, mut bv, mut bc) = (100_000usize, 100_000usize, 100_000usize);
+                let (leg_ps, _) = legacy_oracle::parse_grammar_spans(&g, start_rule, input, opts, &mut bl, false);
+                let (vm_ps, _) = parse_grammar_spans(&g, start_rule, input, opts, &mut bv, false);
+                let cg_ps = cg.parse_spans(start_rule, input, opts, &mut bc).map_err(|b| *b);
+                assert_eq!(vm_ps, leg_ps, "uncompiled parse_spans mismatch (ascii={ascii}, rule={start_rule}, input={input})");
+                assert_eq!(
+                    cg_ps.as_ref().map_err(|e| (e.kind, e.offset)),
+                    leg_ps.as_ref().map_err(|e| (e.kind, e.offset)),
+                    "CompiledGrammar parse_spans mismatch (ascii={ascii}, rule={start_rule}, input={input})"
+                );
+                if matches!(input, "foo_bar" | "_x1" | "let" | "letter" | "123") {
+                    assert!(cg_ps.is_ok(), "expected match for `{input}` in `{start_rule}`");
+                }
+            }
+
+            let line = "foo_bar _x1 let letter 123 café :";
+            let (mut sl, mut su, mut sc) = (100_000usize, 100_000usize, 100_000usize);
+            let scan_leg = legacy_oracle::scan_grammar_highlights_prechecked(
+                &g, &rule_ids, start_rule, line, 0, line.len(), SliceContext::full_document(), opts, &mut sl,
+            ).unwrap();
+            let scan_u = scan_grammar_highlights_prechecked(
+                &g, &rule_ids, start_rule, line, 0, line.len(), SliceContext::full_document(), opts, &mut su,
+            ).unwrap();
+            let scan_c = cg
+                .scan_highlights(start_id, line, 0, line.len(), SliceContext::full_document(), opts, &mut sc)
+                .unwrap();
+            assert_eq!(scan_u, scan_leg, "uncompiled scan mismatch (ascii={ascii}, rule={start_rule})");
+            assert_eq!(scan_c, scan_leg, "compiled scan mismatch (ascii={ascii}, rule={start_rule})");
+            assert!(!scan_c.spans.is_empty());
+
+            let mut hl = IncrementalHighlighter::new(Arc::clone(&cg), start_id, opts);
+            let mut bhl = 100_000usize;
+            let vp = hl.highlight_viewport(1, 0, 1, |_| line, &mut bhl).unwrap();
+            assert!(!vp.truncated && vp.lines.len() == 1);
+            assert_eq!(vp.lines[0].spans, scan_c.spans);
+        }
+    }
+}
+
+#[test]
+fn wave11b_r1_c2_nested_group_ltm_end_pc_o1_efficiency() {
+    use super::legacy_oracle;
+
+    // 24 nested positional capture groups followed by 400 `.` atoms inside an LTM
+    // alternation branch repeated 300 times. Without precomputed `end_pc`, each
+    // probe step scanned O(depth * body_len) unbudgeted ops.
+    let mut pat = String::from("[ [ ");
+    for _ in 0..24 {
+        pat.push('(');
+    }
+    pat.push_str("'x'");
+    for _ in 0..24 {
+        pat.push(')');
+    }
+    for _ in 0..400 {
+        pat.push_str(" .");
+    }
+    pat.push_str(" ] | 'a' ]+");
+
+    let mut g = BTreeMap::new();
+    g.insert("top".to_string(), Arc::new(RegexProgram::compile(&pat, RegexFlags::default()).unwrap()));
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+
+    let input_a = "a".repeat(300);
+    let opts = GrammarOptions {
+        max_steps: 200_000,
+        max_alloc_bytes: 2 * 1024 * 1024,
+        ..GrammarOptions::default()
+    };
+    let mut b_vm = 200_000usize;
+    let node = cg.parse_spans("top", &input_a, opts, &mut b_vm).expect("must match 300 a's");
+    assert_eq!((node.start, node.end), (0, input_a.len()));
+    assert!(b_vm > 100_000, "O(1) end_pc probe should leave ample step budget, remaining={b_vm}");
+
+    let input_mix = format!("ax{}a", "b".repeat(400));
+    let (mut b1, mut b2) = (200_000usize, 200_000usize);
+    let (leg, _) = legacy_oracle::parse_grammar_spans(&g, "top", &input_mix, opts, &mut b1, false);
+    let vm = cg.parse_spans("top", &input_mix, opts, &mut b2).map_err(|b| *b);
+    assert_eq!(vm, leg);
+}
+
+#[test]
+fn wave11b_r1_h1_arc_diag_snapshots_prevent_payload_clone_dos() {
+    use super::legacy_oracle;
+
+    // Branch 0 commits and fails expecting a 16 KiB parameter string, populating
+    // `committed_fail`. Branch 1 then executes 2,000 quantifier iterations (each
+    // pushing an Alt frame that snapshots `SavedDiag`) before failing at `'z'`.
+    // Without `Arc`, 2,000 snapshots of a 16 KiB payload would allocate >32 MiB.
+    let big_param = "P".repeat(16 * 1024);
+    let mut g = BTreeMap::new();
+    g.insert(
+        "fail_big".to_string(),
+        Arc::new(RegexProgram::compile_with_params("'' :: $p", RegexFlags::default(), &["p"]).unwrap()),
+    );
+    g.insert(
+        "top_ratchet".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                &format!("<fail_big('{}')> || [ 'a' || 'b' ]+: 'z'", big_param),
+                RegexFlags::default(),
+            )
+            .unwrap(),
+        ),
+    );
+    g.insert(
+        "top_compound".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                &format!("<fail_big('{}')> || [ 'a' || 'b' ]+ 'z'", big_param),
+                RegexFlags::default(),
+            )
+            .unwrap(),
+        ),
+    );
+
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+    let input = "a".repeat(2_000);
+
+    // 1. Tight 64 KiB cap across 2,000 ratchet quantifier iterations with Alt snapshots.
+    let tight_opts = GrammarOptions {
+        max_steps: 500_000,
+        max_alloc_bytes: 64 * 1024,
+        ..GrammarOptions::default()
+    };
+    let mut b1 = 500_000usize;
+    let err1 = cg.parse_spans("top_ratchet", &input, tight_opts, &mut b1).unwrap_err();
+    assert_eq!(err1.kind, ParseErrorKind::ParseError);
+    assert!(err1.committed);
+    assert_eq!(err1.offset, 0);
+    assert_eq!(err1.expected.len(), 1);
+    assert_eq!(err1.expected[0].len(), 16 * 1024 + 2);
+
+    // 2. 2 MiB cap across 2,000 compound quantifier iterations (frames ~1 MiB vs >32 MiB
+    //    if `committed_fail` were deep-cloned on every Alt snapshot).
+    let comp_opts = GrammarOptions {
+        max_steps: 1_000_000,
+        max_alloc_bytes: 2 * 1024 * 1024,
+        ..GrammarOptions::default()
+    };
+    let mut b2 = 1_000_000usize;
+    let err2 = cg.parse_spans("top_compound", &input, comp_opts, &mut b2).unwrap_err();
+    assert_eq!(err2.kind, ParseErrorKind::ParseError);
+    assert!(err2.committed);
+    assert_eq!(err2.expected.len(), 1);
+    assert_eq!(err2.expected[0].len(), 16 * 1024 + 2);
+
+    // 3. Verify exact parity with legacy_oracle on a moderate-length input (below CPS depth cap).
+    let short_in = "a".repeat(32);
+    let (mut bl, mut bc) = (200_000usize, 200_000usize);
+    let (leg, _) = legacy_oracle::parse_grammar_spans(&g, "top_compound", &short_in, comp_opts, &mut bl, false);
+    let cmp = cg.parse_spans("top_compound", &short_in, comp_opts, &mut bc).map_err(|b| *b);
+    assert_eq!(cmp, leg);
+}
+
+#[test]
+fn wave11b_r1_h2_commit_guard_count_o1_nested_compound_quantifiers() {
+    use super::legacy_oracle;
+
+    // 1. Nested compound quantifier on 5,000 `'a'`s must hit `StepBudget` cleanly
+    //    without O(N^2) `has_commit_guard_above` stack scanning.
+    let mut g = BTreeMap::new();
+    g.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("[ [ 'a' | 'aa' ]* ] ** 1..2 'z'", RegexFlags::default()).unwrap()),
+    );
+    let cg = CompiledGrammar::compile(g).unwrap();
+    let input = "a".repeat(5_000);
+    let opts = GrammarOptions {
+        max_steps: 80_000,
+        max_alloc_bytes: 2 * 1024 * 1024,
+        ..GrammarOptions::default()
+    };
+    let mut b = 80_000usize;
+    let err = cg.parse_spans("top", &input, opts, &mut b).unwrap_err();
+    assert_eq!(err.kind, ParseErrorKind::StepBudget);
+    assert_eq!(b, 0);
+
+    // 2. Zero-progress quantifiers with an explicit `::` commit inside the body
+    //    must preserve exact parity with `legacy_oracle` (disabling fast-forward
+    //    when `commit_guard_count != entry_commit_guards`).
+    for (pat, hay) in [
+        ("[ '' :: 'a' | '' ] ** 2", "a"),
+        ("[ '' :: 'a' | '' ] ** 2", ""),
+        ("[ '' :: '' ] ** 3 'x'", "x"),
+        ("[ '' :: 'b' || '' ] ** 2..4 'x'", "x"),
+    ] {
+        let mut gc = BTreeMap::new();
+        gc.insert("top".to_string(), Arc::new(RegexProgram::compile(pat, RegexFlags::default()).unwrap()));
+        let cgc = CompiledGrammar::compile(gc.clone()).unwrap();
+        let (mut bl, mut bv, mut bc) = (50_000usize, 50_000usize, 50_000usize);
+        let (leg, _) = legacy_oracle::parse_grammar_spans(&gc, "top", hay, GrammarOptions::default(), &mut bl, false);
+        let (unc, _) = parse_grammar_spans(&gc, "top", hay, GrammarOptions::default(), &mut bv, false);
+        let cmp = cgc.parse_spans("top", hay, GrammarOptions::default(), &mut bc).map_err(|b| *b);
+        assert_eq!(unc, leg, "uncompiled commit-quant parity failed for `{pat}` on `{hay}`");
+        assert_eq!(cmp, leg, "compiled commit-quant parity failed for `{pat}` on `{hay}`");
+    }
+}
+
+#[test]
+fn wave11b_r1_h5_diag_parity_single_survivor_and_ltm_first_set() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions::default();
+
+    // Counterexample 1: Goal inside `&&` inside `|`
+    {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("[ '(' ~ ')' 'x' && 'a' ] | 'z'", d).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bv, mut bc) = (100_000usize, 100_000usize, 100_000usize);
+        let (leg, _) = legacy_oracle::parse_grammar_spans(&g, "top", "(y", opts, &mut bl, false);
+        let (unc, _) = parse_grammar_spans(&g, "top", "(y", opts, &mut bv, false);
+        let cmp = cg.parse_spans("top", "(y", opts, &mut bc).map_err(|b| *b);
+        assert_eq!(unc, leg);
+        assert!(!cmp.as_ref().unwrap_err().committed, "Goal inside failed && must not leak committed goal_fail");
+        assert_eq!(cmp.as_ref().unwrap_err().committed, leg.as_ref().unwrap_err().committed);
+    }
+
+    // Counterexample 2: Subrule `:::` / `::` inside `&&` inside `|`
+    for sub_pat in ["'c' ::: '1'", "'c' :: '1'"] {
+        let mut g = BTreeMap::new();
+        g.insert("sub".to_string(), Arc::new(RegexProgram::compile(sub_pat, d).unwrap()));
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("[ <sub> && 'c2' ] | 'z'", d).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bv, mut bc) = (100_000usize, 100_000usize, 100_000usize);
+        let (leg, _) = legacy_oracle::parse_grammar_spans(&g, "top", "c3", opts, &mut bl, false);
+        let (unc, _) = parse_grammar_spans(&g, "top", "c3", opts, &mut bv, false);
+        let cmp = cg.parse_spans("top", "c3", opts, &mut bc).map_err(|b| *b);
+        assert_eq!(unc, leg);
+        assert!(!cmp.as_ref().unwrap_err().committed, "subrule cut inside failed && must not leak committed_fail");
+        assert_eq!(cmp.as_ref().unwrap_err().committed, leg.as_ref().unwrap_err().committed);
+    }
+
+    // Counterexample 3: ProtoDispatch `:sym` cut inside `&&`
+    {
+        let mut g = BTreeMap::new();
+        g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+        g.insert("tok:sym<x>".to_string(), Arc::new(RegexProgram::compile("'x' ::: '1' && 'x2'", d).unwrap()));
+        g.insert("tok:sym<y>".to_string(), Arc::new(RegexProgram::compile("'y'", d).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bv, mut bc) = (100_000usize, 100_000usize, 100_000usize);
+        let (leg, _) = legacy_oracle::parse_grammar_spans(&g, "tok", "x3", opts, &mut bl, false);
+        let (unc, _) = parse_grammar_spans(&g, "tok", "x3", opts, &mut bv, false);
+        let cmp = cg.parse_spans("tok", "x3", opts, &mut bc).map_err(|b| *b);
+        assert_eq!(unc, leg);
+        assert!(!cmp.as_ref().unwrap_err().committed, "ProtoDispatch :sym cut inside failed && must not leak committed_fail");
+        assert_eq!(cmp.as_ref().unwrap_err().committed, leg.as_ref().unwrap_err().committed);
+    }
+
+    // Counterexample 4: `<a> | <b>` and `<tok> | 'baz'` expected tokens on total miss
+    {
+        let mut g = BTreeMap::new();
+        g.insert("a".to_string(), Arc::new(RegexProgram::compile("'foo'", d).unwrap()));
+        g.insert("b".to_string(), Arc::new(RegexProgram::compile("'bar'", d).unwrap()));
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile("<a> | <b>", d).unwrap()));
+        g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+        g.insert("tok:sym<a>".to_string(), Arc::new(RegexProgram::compile("'foo'", d).unwrap()));
+        g.insert("tok:sym<b>".to_string(), Arc::new(RegexProgram::compile("'bar'", d).unwrap()));
+        g.insert("proto_top".to_string(), Arc::new(RegexProgram::compile("<tok> | 'baz'", d).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+
+        for start in ["top", "proto_top"] {
+            let (mut bl, mut bv, mut bc) = (100_000usize, 100_000usize, 100_000usize);
+            let (leg, _) = legacy_oracle::parse_grammar_spans(&g, start, "zzz", opts, &mut bl, false);
+            let (unc, _) = parse_grammar_spans(&g, start, "zzz", opts, &mut bv, false);
+            let cmp = cg.parse_spans(start, "zzz", opts, &mut bc).map_err(|b| *b);
+            assert_eq!(unc, leg);
+            assert_eq!(cmp, leg, "total miss expected tokens diverged on `{start}`");
+            let err = cmp.unwrap_err();
+            assert!(err.expected.contains(&"'foo'".to_string()));
+            assert!(err.expected.contains(&"'bar'".to_string()));
+        }
+    }
+}
+
+#[test]
+fn wave11b_r1_m1_m2_m3_m4_hardening_regressions() {
+    let d = RegexFlags::default();
+
+    // [M1] Streaming bounded `eval_goal_desc` on a 32 KiB captured backref inside a
+    // Goal sequence must not allocate 32 KiB when formatting the closing-goal label.
+    {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("(<alpha>+:) '(' ~ [ $0 ')' ] 'ok'", d).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g).unwrap();
+        let big_input = format!("{}(ok_missing", "a".repeat(32 * 1024));
+        let opts = GrammarOptions {
+            max_steps: 500_000,
+            max_alloc_bytes: 8 * 1024,
+            ..GrammarOptions::default()
+        };
+        let mut b = 500_000usize;
+        let err = cg.parse_spans("top", &big_input, opts, &mut b).unwrap_err();
+        assert_eq!(err.kind, ParseErrorKind::ParseError);
+        assert!(err.committed);
+        assert!(err.message.contains("'aaaaaaaaaaaaaaaaaaaaaaaa...'"), "got: {}", err.message);
+    }
+
+    // [M2] Standalone RegexProgram bounded entry points enforce `max_alloc_bytes`
+    // during temporary BytecodeModule compilation.
+    {
+        let mut big_pat = String::new();
+        for i in 0..800 {
+            if i > 0 {
+                big_pat.push_str(" | ");
+            }
+            big_pat.push_str(&format!("'k{}'", i));
+        }
+        let rx = RegexProgram::compile(&big_pat, d).unwrap();
+        let mut b = 500_000usize;
+        assert_eq!(
+            rx.match_at_bounded("k0", 0, &mut b, 256),
+            Err(RegexRuntimeError::OutputLimitExceeded(256))
+        );
+        assert_eq!(
+            rx.find_from_bounded("k0", 0, &mut b, 256),
+            Err(RegexRuntimeError::OutputLimitExceeded(256))
+        );
+        assert_eq!(
+            rx.find_all_bounded("k0", &mut b, 256),
+            Err(RegexRuntimeError::OutputLimitExceeded(256))
+        );
+        assert_eq!(
+            rx.replace_all_bounded("k0", "x", &mut b, 256),
+            Err(RegexRuntimeError::OutputLimitExceeded(256))
+        );
+    }
+
+    // [M3] Hard `MAX_SUB_VM_DEPTH = 128` cap protects native Rust stack even when
+    // host configures `max_depth: 100_000` on recursive lookbehind / LTM lookahead.
+    {
+        let opts_huge_depth = GrammarOptions {
+            max_depth: 100_000,
+            max_steps: 500_000,
+            max_alloc_bytes: 16 * 1024 * 1024,
+            ..GrammarOptions::default()
+        };
+
+        let mut g_lb = BTreeMap::new();
+        g_lb.insert("r".to_string(), Arc::new(RegexProgram::compile("'a' <?after <r>>", d).unwrap()));
+        let cg_lb = CompiledGrammar::compile(g_lb).unwrap();
+        let mut b_lb = 500_000usize;
+        let err_lb = cg_lb.parse_spans("r", "a", opts_huge_depth, &mut b_lb).unwrap_err();
+        assert_eq!(err_lb.kind, ParseErrorKind::MaxDepth);
+
+        let mut g_la = BTreeMap::new();
+        g_la.insert(
+            "r".to_string(),
+            Arc::new(RegexProgram::compile("[ <?before 'a' <r>> 'a' ] | 'b'", d).unwrap()),
+        );
+        let cg_la = CompiledGrammar::compile(g_la).unwrap();
+        let deep_a = "a".repeat(300);
+        let mut b_la = 500_000usize;
+        let err_la = cg_la.parse_spans("r", &deep_a, opts_huge_depth, &mut b_la).unwrap_err();
+        assert_eq!(err_la.kind, ParseErrorKind::MaxDepth);
+    }
+
+    // [M4] Eliminate phantom 64 B `exec_commit` charge when `!DIAG` (`scan_highlights`):
+    // 500 commits in a highlight scan under a 16 KiB alloc budget must succeed cleanly.
+    {
+        let tok = RegexFlags {
+            ratchet: true,
+            ..d
+        };
+        let mut g = BTreeMap::new();
+        g.insert("tok".to_string(), Arc::new(RegexProgram::compile("'a' :: 'b'", tok).unwrap()));
+        let cg = CompiledGrammar::compile(g).unwrap();
+        let tok_id = cg.rule_id("tok").unwrap();
+        let line = "ab".repeat(500);
+        let opts = GrammarOptions {
+            max_steps: 200_000,
+            // 500 HighlightSpans = 12,000 B. With the old 64 B phantom commit charge,
+            // 500 * 64 = 32,000 B would fail with OutputLimitExceeded(16384).
+            max_alloc_bytes: 16 * 1024,
+            ..GrammarOptions::default()
+        };
+        let mut b = 200_000usize;
+        let scan = cg
+            .scan_highlights(tok_id, &line, 0, line.len(), SliceContext::full_document(), opts, &mut b)
+            .unwrap();
+        assert!(scan.truncated_by.is_none(), "unexpected truncation: {:?}", scan.truncated_by);
+        assert_eq!(scan.spans.len(), 500);
+    }
+}
+
+#[test]
+fn wave11b_r1_m5_trace_capture_rewind_parity_goal_and_conj() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions {
+        max_steps: 200_000,
+        max_alloc_bytes: 2 * 1024 * 1024,
+        ..GrammarOptions::default()
+    };
+
+    // 1. GoalInInner must rewind failed inner captures before emitting `missing closing`.
+    let mut g_goal = BTreeMap::new();
+    g_goal.insert("top".to_string(), Arc::new(RegexProgram::compile("'[' ~ ']' <sub>", d).unwrap()));
+    g_goal.insert("sub".to_string(), Arc::new(RegexProgram::compile("<digit>+", d).unwrap()));
+    let cg_goal = CompiledGrammar::compile(g_goal.clone()).unwrap();
+    let (mut b_leg, mut b_unc, mut b_cmp) = (200_000usize, 200_000usize, 200_000usize);
+    let (res_leg, tr_leg) = legacy_oracle::parse_grammar_spans(&g_goal, "top", "[12345", opts, &mut b_leg, true);
+    let (res_unc, tr_unc) = parse_grammar_spans(&g_goal, "top", "[12345", opts, &mut b_unc, true);
+    let (res_cmp, tr_cmp) = cg_goal.parse_spans_traced("top", "[12345", opts, &mut b_cmp, true);
+    assert_eq!(res_unc, res_leg);
+    assert_eq!(res_cmp.map_err(|b| *b), res_leg);
+    assert_eq!(tr_unc, tr_leg);
+    assert_eq!(tr_cmp, tr_leg);
+    assert!(tr_cmp
+        .iter()
+        .any(|e| e.kind == TraceEventKind::Goal && e.detail.contains("missing closing") && e.captures.is_empty()));
+
+    // 2. ConjExact must rewind failed branch captures before emitting `rejected span`.
+    let mut g_conj = BTreeMap::new();
+    g_conj.insert("top".to_string(), Arc::new(RegexProgram::compile("'123456' && <sub>", d).unwrap()));
+    g_conj.insert("sub".to_string(), Arc::new(RegexProgram::compile("<digit> ** 5", d).unwrap()));
+    let cg_conj = CompiledGrammar::compile(g_conj.clone()).unwrap();
+    let (mut b_leg2, mut b_unc2, mut b_cmp2) = (200_000usize, 200_000usize, 200_000usize);
+    let (res_leg2, tr_leg2) = legacy_oracle::parse_grammar_spans(&g_conj, "top", "123456", opts, &mut b_leg2, true);
+    let (res_unc2, tr_unc2) = parse_grammar_spans(&g_conj, "top", "123456", opts, &mut b_unc2, true);
+    let (res_cmp2, tr_cmp2) = cg_conj.parse_spans_traced("top", "123456", opts, &mut b_cmp2, true);
+    assert_eq!(res_unc2, res_leg2);
+    assert_eq!(res_cmp2.map_err(|b| *b), res_leg2);
+    assert_eq!(tr_unc2, tr_leg2);
+    assert_eq!(tr_cmp2, tr_leg2);
+    assert!(tr_cmp2
+        .iter()
+        .any(|e| e.kind == TraceEventKind::Backtrack && e.detail.contains("rejected span") && e.captures.is_empty()));
+
+    // 3. Ratchet quantifier failing inside ConjExact must also rewind before `rejected span`
+    //    (compiled vs uncompiled VM parity and clean empty captures).
+    let tok = RegexFlags {
+        ratchet: true,
+        ..d
+    };
+    let mut g_conj_r = BTreeMap::new();
+    g_conj_r.insert("top".to_string(), Arc::new(RegexProgram::compile(" & <sub>+ % ','", tok).unwrap()));
+    g_conj_r.insert("sub".to_string(), Arc::new(RegexProgram::compile("<alpha>+ | <digit>+", tok).unwrap()));
+    let cg_conj_r = CompiledGrammar::compile(g_conj_r.clone()).unwrap();
+    let (mut b_unc3, mut b_cmp3) = (200_000usize, 200_000usize);
+    let (res_unc3, tr_unc3) = parse_grammar_spans(&g_conj_r, "top", "a,1,b,2", opts, &mut b_unc3, true);
+    let (res_cmp3, tr_cmp3) = cg_conj_r.parse_spans_traced("top", "a,1,b,2", opts, &mut b_cmp3, true);
+    assert_eq!(res_cmp3.map_err(|b| *b), res_unc3);
+    assert_eq!(tr_cmp3, tr_unc3);
+    assert!(tr_cmp3
+        .iter()
+        .any(|e| e.kind == TraceEventKind::Backtrack && e.detail.contains("rejected span") && e.captures.is_empty()));
+}
+
+#[test]
+fn wave11b_r2_a_h1_arc_furthest_expected_conj_driver_nonzero_trace() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let big_param = "P".repeat(32 * 1024);
+
+    // Branch 0 records a 32 KiB expected string in `furthest_expected` at offset 0.
+    // Branch 1 executes 500 ratchet iterations of `[ <alpha> & 'a' ]` (where branch 1
+    // `'a'` beats `<alpha>` on literal prefix so `driver_idx == 1 != 0`, pushing
+    // `ConjDriverNonZero` and snapshotting `SavedFullDiag` + `pre_driver_furthest`
+    // on every iteration with `TRACE = true`) before failing at `'z'`.
+    // Without `Arc<Vec<String>>`, 500 * 2 * 32 KiB = 32 MiB would blow a 512 KiB cap.
+    let mut g = BTreeMap::new();
+    g.insert(
+        "fail_big".to_string(),
+        Arc::new(RegexProgram::compile_with_params("$p", d, &["p"]).unwrap()),
+    );
+    g.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                &format!("<fail_big('{}')> || [ <alpha> & 'a' ]+: 'z'", big_param),
+                d,
+            )
+            .unwrap(),
+        ),
+    );
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+
+    let input_500 = "a".repeat(500);
+    let tight_opts = GrammarOptions {
+        max_steps: 500_000,
+        max_alloc_bytes: 512 * 1024,
+        ..GrammarOptions::default()
+    };
+    let mut b_tr = 500_000usize;
+    let (res_tr, trace) = cg.parse_spans_traced("top", &input_500, tight_opts, &mut b_tr, true);
+    let err = res_tr.unwrap_err();
+    assert_eq!(err.kind, ParseErrorKind::ParseError);
+    assert_eq!(err.offset, 500);
+    assert_eq!(err.expected, alloc::vec!["<alpha>".to_string(), "'z'".to_string()]);
+    assert!(
+        trace
+            .iter()
+            .filter(|e| e.kind == TraceEventKind::Conj && e.detail.contains("driver #1"))
+            .count()
+            == 500
+    );
+
+    // Also exercise `ConjDriverNonZero` trace replay when driver #1 fails after
+    // matching `furthest_expected` at offset 0 (preserving `pre_driver_furthest`).
+    let mut g_replay = BTreeMap::new();
+    g_replay.insert(
+        "fail_big".to_string(),
+        Arc::new(RegexProgram::compile_with_params("$p", d, &["p"]).unwrap()),
+    );
+    g_replay.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                &format!(
+                    "<fail_big('{}')> || [ <alpha>+ & [ 'a' 'b' ] ] || 'z'",
+                    big_param
+                ),
+                d,
+            )
+            .unwrap(),
+        ),
+    );
+    let cg_replay = CompiledGrammar::compile(g_replay.clone()).unwrap();
+    let (mut bl, mut bv, mut bc) = (200_000usize, 200_000usize, 200_000usize);
+    let (leg_r, leg_t) =
+        legacy_oracle::parse_grammar_spans(&g_replay, "top", "ax", tight_opts, &mut bl, true);
+    let (unc_r, unc_t) = parse_grammar_spans(&g_replay, "top", "ax", tight_opts, &mut bv, true);
+    let (cmp_r, cmp_t) = cg_replay.parse_spans_traced("top", "ax", tight_opts, &mut bc, true);
+    assert_eq!(unc_r, leg_r);
+    assert_eq!(cmp_r.map_err(|b| *b), leg_r);
+    assert_eq!(unc_t, leg_t);
+    assert_eq!(cmp_t, leg_t);
+
+    // Pre-charging large `rule_name.len()` and `MatchParam` `lit.len()` must enforce
+    // tight `max_alloc_bytes` before allocating formatted expected strings.
+    let huge_rule_name = "r".repeat(8 * 1024);
+    let mut g_name = BTreeMap::new();
+    g_name.insert(
+        huge_rule_name.clone(),
+        Arc::new(RegexProgram::compile("<!before 'x'> 'y'", d).unwrap()),
+    );
+    g_name.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile(&format!("<{}>", huge_rule_name), d).unwrap()),
+    );
+    let cg_name = CompiledGrammar::compile(g_name).unwrap();
+    let tiny_opts = GrammarOptions {
+        max_steps: 50_000,
+        max_alloc_bytes: 1024,
+        ..GrammarOptions::default()
+    };
+    let mut b_name = 50_000usize;
+    let err_name = cg_name.parse_spans("top", "x", tiny_opts, &mut b_name).unwrap_err();
+    assert_eq!(err_name.kind, ParseErrorKind::OutputLimit);
+
+    // Allow `eval_param_frame` (32 KiB) to succeed so `Op::MatchParam` itself must
+    // pre-charge `lit.len()` (32 KiB) and trigger `OutputLimit` under a 40 KiB cap.
+    let param_opts = GrammarOptions {
+        max_steps: 50_000,
+        max_alloc_bytes: 40 * 1024,
+        ..GrammarOptions::default()
+    };
+    let mut b_param = 50_000usize;
+    let err_param = cg.parse_spans("top", "x", param_opts, &mut b_param).unwrap_err();
+    assert_eq!(err_param.kind, ParseErrorKind::OutputLimit);
+}
+
+#[test]
+fn wave11b_r2_b_m1_lookahead_pool_and_find_standalone_alloc_reset() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let ratchet = RegexFlags { ratchet: true, ..d };
+
+    // 1. Standalone forward search with lookahead over 250+ failing offsets under 16 KiB.
+    let hay = format!("{}az", "a".repeat(250));
+    let rx_miss = RegexProgram::compile("<?before 'a'> 'z'", d).unwrap();
+    let (mut b_vm, mut b_leg) = (200_000usize, 200_000usize);
+    assert_eq!(rx_miss.find_first_bounded(&hay, &mut b_vm, 16 * 1024), Ok(None));
+    assert_eq!(legacy_oracle::find_first_bounded(&rx_miss, &hay, &mut b_leg, 16 * 1024), Ok(None));
+
+    let rx_hit = RegexProgram::compile("<?before 'a'> 'a' 'z'", d).unwrap();
+    let (mut b_vm2, mut b_leg2) = (200_000usize, 200_000usize);
+    let hit_vm = rx_hit.find_first_bounded(&hay, &mut b_vm2, 16 * 1024).unwrap();
+    let hit_leg = legacy_oracle::find_first_bounded(&rx_hit, &hay, &mut b_leg2, 16 * 1024).unwrap();
+    assert_eq!(hit_vm, hit_leg);
+    assert_eq!(hit_vm.as_ref().map(|m| (m.start, m.end)), Some((250, 252)));
+
+    // Also verify `find_standalone_from` resets transient boxed-frame usage across
+    // failing offsets so non-pooled constructs (such as Goal) stay under 16 KiB.
+    let parens = format!("{}z", "(".repeat(250));
+    let rx_goal = RegexProgram::compile("'(' ~ ')' 'z'", d).unwrap();
+    let mut b_goal = 200_000usize;
+    assert_eq!(rx_goal.find_first_bounded(&parens, &mut b_goal, 16 * 1024), Ok(None));
+
+    // 2. 500-char `'/*' [ <!before '*/'> . ]* '*/'` block comment under 32 KiB in both
+    //    default greedy mode and ratchet mode.
+    let comment = format!("/*{}*/", "x".repeat(500));
+    for flags in [d, ratchet] {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "comment".to_string(),
+            Arc::new(RegexProgram::compile("'/*' [ <!before '*/'> . ]* '*/'", flags).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let opts = GrammarOptions {
+            max_steps: 200_000,
+            max_alloc_bytes: 32 * 1024,
+            ..GrammarOptions::default()
+        };
+        let mut b_cg = 200_000usize;
+        let node = cg
+            .parse_spans("comment", &comment, opts, &mut b_cg)
+            .expect("500-char block comment must fit within 32 KiB");
+        assert_eq!((node.start, node.end), (0, comment.len()));
+
+        let cid = cg.rule_id("comment").unwrap();
+        let mut b_sc = 200_000usize;
+        let scan = cg
+            .scan_highlights(cid, &comment, 0, comment.len(), SliceContext::full_document(), opts, &mut b_sc)
+            .unwrap();
+        assert!(scan.truncated_by.is_none());
+        assert_eq!(scan.spans.len(), 1);
+        assert_eq!((scan.spans[0].start, scan.spans[0].end), (0, comment.len()));
+
+        let rx = RegexProgram::compile("'/*' [ <!before '*/'> . ]* '*/'", flags).unwrap();
+        let mut b_rx = 200_000usize;
+        let m = rx
+            .find_first_bounded(&comment, &mut b_rx, 32 * 1024)
+            .expect("standalone 500-char block comment must fit within 32 KiB")
+            .unwrap();
+        assert_eq!((m.start, m.end), (0, comment.len()));
+    }
+}
+
+#[test]
+fn wave11b_r2_a_m1_partial_survivor_diag_fallback_expected_parity() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions::default();
+
+    let assert_all_three_match = |g: &BTreeMap<String, Arc<RegexProgram>>,
+                                  start: &str,
+                                  input: &str,
+                                  want_expected: &[&str]| {
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bu, mut bc, mut bct) = (100_000usize, 100_000usize, 100_000usize, 100_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(g, start, input, opts, &mut bl, true);
+        let (unc_res, unc_tr) = parse_grammar_spans(g, start, input, opts, &mut bu, true);
+        let cmp_res = cg.parse_spans(start, input, opts, &mut bc).map_err(|b| *b);
+        let (cmp_t_res, cmp_tr) = cg.parse_spans_traced(start, input, opts, &mut bct, true);
+        let cmp_t_res = cmp_t_res.map_err(|b| *b);
+
+        assert_eq!(unc_res, leg_res, "uncompiled VM diverged on `{start}` / `{input}`");
+        assert_eq!(cmp_res, leg_res, "CompiledGrammar diverged on `{start}` / `{input}`");
+        assert_eq!(cmp_t_res, leg_res, "CompiledGrammar traced diverged on `{start}` / `{input}`");
+        assert_eq!(unc_tr, leg_tr, "uncompiled trace diverged on `{start}` / `{input}`");
+        assert_eq!(cmp_tr, unc_tr, "compiled vs uncompiled trace diverged on `{start}` / `{input}`");
+
+        let err = cmp_res.unwrap_err();
+        let expected_owned: alloc::vec::Vec<String> =
+            want_expected.iter().map(|s| s.to_string()).collect();
+        assert_eq!(err.expected, expected_owned, "expected tokens mismatch on `{start}` / `{input}`");
+    };
+
+    // 1. Flat alternation with partial FirstSet survivor (both leading and middle survivor).
+    {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile("'foo' | 'bar' | 'baz'", d).unwrap()));
+        assert_all_three_match(&g, "top", "fx", &["'foo'", "'bar'", "'baz'"]);
+    }
+    {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile("'bar' | 'foo' | 'baz'", d).unwrap()));
+        assert_all_three_match(&g, "top", "fx", &["'bar'", "'foo'", "'baz'"]);
+    }
+
+    // 2. ProtoDispatch `:sym` with partial FirstSet survivor (both orders).
+    {
+        let mut g = BTreeMap::new();
+        g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+        g.insert("tok:sym<a>".to_string(), Arc::new(RegexProgram::compile("'foo'", d).unwrap()));
+        g.insert("tok:sym<b>".to_string(), Arc::new(RegexProgram::compile("'bar'", d).unwrap()));
+        assert_all_three_match(&g, "tok", "fx", &["'foo'", "'bar'"]);
+    }
+    {
+        let mut g = BTreeMap::new();
+        g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+        g.insert("tok:sym<a>".to_string(), Arc::new(RegexProgram::compile("'bar'", d).unwrap()));
+        g.insert("tok:sym<b>".to_string(), Arc::new(RegexProgram::compile("'foo'", d).unwrap()));
+        assert_all_three_match(&g, "tok", "fx", &["'bar'", "'foo'"]);
+    }
+
+    // 3. Nested `AltLongest` inside `step_probe_seq` on `"afx"`.
+    {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("'a' [ 'foo' | 'bar' ] | 'z'", d).unwrap()),
+        );
+        assert_all_three_match(&g, "top", "afx", &["'foo'", "'bar'"]);
+    }
+    {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("'a' [ 'bar' | 'foo' ] | 'z'", d).unwrap()),
+        );
+        assert_all_three_match(&g, "top", "afx", &["'bar'", "'foo'"]);
+    }
+
+    // 4. Wide (>64-branch) alternation exercising `filter_by_first_vec` fallback.
+    {
+        let mut pat = String::from("'bar'");
+        for i in 0..64 {
+            pat.push_str(&format!(" | 'z{}'", i));
+        }
+        pat.push_str(" | 'foo'");
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(&pat, d).unwrap()));
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+        let (mut bl, mut bu, mut bc) = (100_000usize, 100_000usize, 100_000usize);
+        let (leg_res, _) = legacy_oracle::parse_grammar_spans(&g, "top", "fx", opts, &mut bl, false);
+        let (unc_res, _) = parse_grammar_spans(&g, "top", "fx", opts, &mut bu, false);
+        let cmp_res = cg.parse_spans("top", "fx", opts, &mut bc).map_err(|b| *b);
+        assert_eq!(unc_res, leg_res);
+        assert_eq!(cmp_res, leg_res);
+    }
+
+    // 5. Skipped conjunction branch whose FirstSet intersection excludes `input[pos]`
+    //    yet whose first conjunct advances past `pos` (discovered by 2M release soak).
+    {
+        let ratchet = RegexFlags { ratchet: true, ..d };
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile(r#"^^ <-[\n]>'k' $$ | . 'ec' & 'on'"#, ratchet).unwrap()),
+        );
+        assert_all_three_match(&g, "top", "$0", &["'k'", "'ec'"]);
+    }
+}
+
+#[test]
+fn wave11b_r2_a_l1_named_cap_undo_end_clears_alias_on_backtrack() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions::default();
+
+    let mut g = BTreeMap::new();
+    g.insert("a".to_string(), Arc::new(RegexProgram::compile("'a'", d).unwrap()));
+    g.insert("b".to_string(), Arc::new(RegexProgram::compile("'b'", d).unwrap()));
+    g.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                "$<outer>=( $<inner>=( <a> [ '' | '1' ] ) [ '2' | '1' '2' ] ) | $<alt>=( <a> '1' <b> )",
+                d,
+            )
+            .unwrap(),
+        ),
+    );
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+
+    for input in ["a12", "a2", "a1b"] {
+        let (mut bl, mut bu, mut bc) = (100_000usize, 100_000usize, 100_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, true);
+        let (unc_res, unc_tr) = parse_grammar_spans(&g, "top", input, opts, &mut bu, true);
+        let (cmp_res, cmp_tr) = cg.parse_spans_traced("top", input, opts, &mut bc, true);
+        assert_eq!(unc_res, leg_res, "uncompiled mismatch on `{input}`");
+        assert_eq!(cmp_res.map_err(|b| *b), leg_res, "compiled mismatch on `{input}`");
+        assert_eq!(unc_tr, leg_tr, "uncompiled trace mismatch on `{input}`");
+        assert_eq!(cmp_tr, unc_tr, "compiled vs uncompiled trace mismatch on `{input}`");
+    }
+}
+
+#[test]
+fn wave11b_r3_a_h1_named_cap_undo_end_after_conj_split_trail() {
+    use super::legacy_oracle;
+
+    let d = RegexFlags::default();
+    let opts = GrammarOptions::default();
+
+    let cases = [
+        ("cut_in_conj_branch0", "[ 'aa' :: 'z' ] & [ $<x>=<foo> $<y>=<foo> ]", "aa"),
+        ("ratchet_conj_in_k_abort", ":r [ [ 'a'+ ] & [ $<x>=<foo> $<y>=<foo> ] ] 'z'", "aa"),
+        ("nested_named_cap_in_driver", "[ 'aa' :: 'z' ] & [ $<outer>=[ $<inner>=<foo> <foo> ] ]", "aa"),
+        (
+            "outer_alias_preserved_across_conj_split",
+            "[ $<pre>=<foo> [ [ 'aa' :: 'z' ] & [ $<x>=<foo> $<y>=<foo> ] ] ] | [ <foo> 'aa' ]",
+            "aaa",
+        ),
+        (
+            "outer_alias_cleared_on_backtrack_after_ratchet_conj_abort",
+            ":r [ $<pre>=<foo> [ [ 'a'+ ] & [ $<x>=<foo> $<y>=<foo> ] ] 'z' ] || [ <foo> 'aa' ]",
+            "aaa",
+        ),
+    ];
+
+    for (label, top_pat, input) in cases {
+        let mut g = BTreeMap::new();
+        g.insert("foo".to_string(), Arc::new(RegexProgram::compile("'a'", d).unwrap()));
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile_with_inline_adverbs(top_pat).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g.clone()).unwrap();
+
+        let (mut bl, mut bu, mut bc, mut bct) = (100_000usize, 100_000usize, 100_000usize, 100_000usize);
+        let (leg_res, leg_tr) = legacy_oracle::parse_grammar_spans(&g, "top", input, opts, &mut bl, true);
+        let (unc_res, unc_tr) = parse_grammar_spans(&g, "top", input, opts, &mut bu, true);
+        let cmp_res = cg.parse_spans("top", input, opts, &mut bc).map_err(|b| *b);
+        let (cmp_t_res, cmp_tr) = cg.parse_spans_traced("top", input, opts, &mut bct, true);
+        let cmp_t_res = cmp_t_res.map_err(|b| *b);
+
+        assert!(
+            cmp_tr.iter().any(|e| e.kind == TraceEventKind::Conj && e.detail.contains("driver #1")),
+            "{label}: expected non-zero conj driver #1 in trace, got {cmp_tr:?}"
+        );
+        assert_eq!(unc_res, leg_res, "{label}: uncompiled VM mismatch");
+        assert_eq!(cmp_res, leg_res, "{label}: compiled VM mismatch");
+        assert_eq!(cmp_t_res, leg_res, "{label}: compiled traced VM mismatch");
+        assert_eq!(unc_tr, leg_tr, "{label}: uncompiled trace mismatch");
+        assert_eq!(cmp_tr, unc_tr, "{label}: compiled vs uncompiled trace mismatch");
+    }
+}

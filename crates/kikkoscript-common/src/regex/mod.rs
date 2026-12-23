@@ -31,11 +31,15 @@ mod ast;
 mod compiled;
 mod grammar;
 mod highlight;
+#[doc(hidden)]
+pub mod legacy_oracle;
+#[allow(dead_code)]
 mod matcher;
 mod parser;
 mod program;
 mod types;
 mod unicode;
+mod vm;
 
 pub use ast::{
     Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass, QuantMode, RegexFlags,
@@ -51,7 +55,7 @@ pub use grammar::{
     parse_grammar, parse_grammar_spans, parse_grammar_spans_prechecked,
     scan_grammar_highlights_prechecked, scan_grammar_spans, scan_grammar_spans_prechecked,
 };
-pub use matcher::DEFAULT_MAX_RULE_DEPTH;
+pub use types::DEFAULT_MAX_RULE_DEPTH;
 pub use program::{split_inline_regex_adverbs, MAX_REGEX_PATTERN_BYTES};
 pub use types::{
     flatten_non_overlapping, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,

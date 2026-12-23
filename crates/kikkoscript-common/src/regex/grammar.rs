@@ -7,12 +7,12 @@ use alloc::{
 };
 use super::{
     ast::{builtin_class_name, BuiltinClass, RegexFlags, RegexProgram, RuleArg, RxNode},
-    matcher::{eq_param_strings_budgeted, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     types::{
-        runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
-        ParseErrorKind, ParseNode, PartialScanResult, RegexRuntimeError, RuleId, SliceContext,
-        SpanNode, TraceEvent, TraceEventKind,
+        runtime_err_to_parse_error, FlatScanResult, GrammarOptions, ParseError, ParseErrorKind,
+        ParseNode, PartialScanResult, RegexRuntimeError, RuleId, SliceContext, SpanNode,
+        TraceEvent, DEFAULT_MAX_RULE_DEPTH,
     },
+    vm::{atoms::eq_param_strings_budgeted, compile_grammar_map_bounded},
 };
 
 /// Checks the grammar's static left-call graph for zero-consumption left-recursion
@@ -744,7 +744,7 @@ fn parse_grammar_spans_inner(
             );
         }
     }
-    let Some(root_prog) = grammar.get(start_rule) else {
+    if !grammar.contains_key(start_rule) {
         let consumed = initial_outer
             .min(options.max_steps)
             .saturating_sub(effective_budget);
@@ -754,105 +754,37 @@ fn parse_grammar_spans_inner(
             Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
             Vec::new(),
         );
+    }
+
+    let module = match compile_grammar_map_bounded(
+        grammar,
+        &mut effective_budget,
+        options.max_alloc_bytes,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            let consumed = initial_outer
+                .min(options.max_steps)
+                .saturating_sub(effective_budget);
+            *step_budget = initial_outer.saturating_sub(consumed);
+            return (
+                Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
+                Vec::new(),
+            );
+        }
     };
 
-    let mut matcher = Matcher::new(
-        input,
-        grammar,
-        root_prog.flags,
-        &mut effective_budget,
-        options.max_depth.max(1),
-        options.max_alloc_bytes,
-        record_trace,
-        start_rule,
-    );
-    matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
-    if record_trace {
-        if let Err(rt_err) = matcher.push_trace(TraceEvent {
-            kind: TraceEventKind::Enter,
-            rule: start_rule.to_string(),
-            depth: 0,
-            offset: 0,
-            end: 0,
-            detail: root_prog.source.clone(),
-            captures: BTreeMap::new(),
-        }) {
-            let err = runtime_err_to_parse_error(&rt_err, start_rule, input, 0);
-            return (Err(err), matcher.trace);
-        }
-    }
-
-    let res = matcher.match_top(&root_prog.root, 0);
-    let remaining_budget = *matcher.step_budget;
+    let (res, trace) = if record_trace {
+        module.parse_spans_traced::<true>(start_rule, input, options, &mut effective_budget)
+    } else {
+        module.parse_spans_traced::<false>(start_rule, input, options, &mut effective_budget)
+    };
     let consumed = initial_outer
         .min(options.max_steps)
-        .saturating_sub(remaining_budget);
+        .saturating_sub(effective_budget);
     *step_budget = initial_outer.saturating_sub(consumed);
 
-    match res {
-        Ok(MatchSignal::Matched(end)) => {
-            let (m_start, m_end) = matcher.effective_match_bounds(0, end);
-            let mut captures = BTreeMap::new();
-            let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-            for (k, s, e) in core::mem::take(&mut matcher.cap_trail) {
-                captures_all.entry(k.clone()).or_default().push((s, e));
-                captures.insert(k, (s, e));
-            }
-            if record_trace {
-                if let Err(rt_err) = matcher.push_trace_from_map(
-                    TraceEventKind::Match,
-                    start_rule,
-                    0,
-                    m_start,
-                    m_end,
-                    (m_start, m_end),
-                    &captures,
-                ) {
-                    let err = runtime_err_to_parse_error(&rt_err, start_rule, input, m_end);
-                    return (Err(err), matcher.trace);
-                }
-            }
-            let node = SpanNode {
-                rule: start_rule.to_string(),
-                alias: None,
-                start: m_start,
-                end: m_end,
-                captures,
-                captures_all,
-                children: matcher.child_trail,
-            };
-            (Ok(node), matcher.trace)
-        }
-        Ok(
-            MatchSignal::Fail
-            | MatchSignal::CutAlt
-            | MatchSignal::CutRule
-            | MatchSignal::RatchetAbort,
-        ) => {
-            let err = matcher.build_parse_error(start_rule);
-            if record_trace {
-                if let Err(rt_err) = matcher.push_trace(TraceEvent {
-                    kind: TraceEventKind::Fail,
-                    rule: start_rule.to_string(),
-                    depth: 0,
-                    offset: 0,
-                    end: err.offset,
-                    detail: err.message.clone(),
-                    captures: BTreeMap::new(),
-                }) {
-                    let pos = matcher.furthest_pos;
-                    let rt = runtime_err_to_parse_error(&rt_err, start_rule, input, pos);
-                    return (Err(rt), matcher.trace);
-                }
-            }
-            (Err(err), matcher.trace)
-        }
-        Err(rt_err) => {
-            let pos = matcher.furthest_pos;
-            let err = runtime_err_to_parse_error(&rt_err, start_rule, input, pos);
-            (Err(err), matcher.trace)
-        }
-    }
+    (res.map_err(|b| *b), trace)
 }
 
 /// Parses `input` against a composable record grammar starting at `start_rule`
@@ -935,55 +867,38 @@ pub fn match_grammar_rule_at(
         lr_res?;
     }
 
-    let Some(root_prog) = grammar.get(start_rule) else {
+    if !grammar.contains_key(start_rule) {
         return Err(RegexRuntimeError::MissingRule(start_rule.to_string()));
+    }
+
+    let module = match compile_grammar_map_bounded(
+        grammar,
+        &mut effective_budget,
+        options.max_alloc_bytes,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            let consumed = initial_outer
+                .min(options.max_steps)
+                .saturating_sub(effective_budget);
+            *step_budget = initial_outer.saturating_sub(consumed);
+            return Err(err);
+        }
     };
 
-    let mut matcher = Matcher::new(
-        input,
-        grammar,
-        root_prog.flags,
-        &mut effective_budget,
-        options.max_depth.max(1),
-        options.max_alloc_bytes,
-        false,
+    let res = module.match_rule_at(
         start_rule,
+        input,
+        start_offset,
+        slice_ctx,
+        options,
+        &mut effective_budget,
     );
-    matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
-    matcher.slice_ctx = slice_ctx;
-    matcher.track_diagnostics = false;
-
-    let res = matcher.match_top(&root_prog.root, start_offset);
-    let remaining_budget = *matcher.step_budget;
     let consumed = initial_outer
         .min(options.max_steps)
-        .saturating_sub(remaining_budget);
+        .saturating_sub(effective_budget);
     *step_budget = initial_outer.saturating_sub(consumed);
-
-    match res? {
-        MatchSignal::Matched(end) => {
-            let (m_start, m_end) = matcher.effective_match_bounds(start_offset, end);
-            let mut captures = BTreeMap::new();
-            let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-            for (k, s, e) in core::mem::take(&mut matcher.cap_trail) {
-                captures_all.entry(k.clone()).or_default().push((s, e));
-                captures.insert(k, (s, e));
-            }
-            Ok(Some(SpanNode {
-                rule: start_rule.to_string(),
-                alias: None,
-                start: m_start,
-                end: m_end,
-                captures,
-                captures_all,
-                children: matcher.child_trail,
-            }))
-        }
-        MatchSignal::Fail
-        | MatchSignal::CutAlt
-        | MatchSignal::CutRule
-        | MatchSignal::RatchetAbort => Ok(None),
-    }
+    res
 }
 
 /// Scans `input[start_offset..end_offset]` using `token_rule` in resynchronizing
@@ -1072,104 +987,66 @@ fn scan_grammar_spans_inner(
         lr_res?;
     }
 
-    let Some(root_prog) = grammar.get(token_rule) else {
+    if !grammar.contains_key(token_rule) {
         return Err(RegexRuntimeError::MissingRule(token_rule.to_string()));
-    };
+    }
 
     let limit = end_offset.min(input.len());
     let mut pos = start_offset.min(limit);
     while pos < limit && !input.is_char_boundary(pos) {
         pos += 1;
     }
-
-    let mut nodes: Vec<SpanNode> = Vec::new();
-    let mut skipped: Vec<(usize, usize)> = Vec::new();
-    let mut alloc_used: usize = 0;
-    let mut truncated_by: Option<RegexRuntimeError> = None;
-
-    while pos < limit {
-        let rem_alloc = options.max_alloc_bytes.saturating_sub(alloc_used);
-        let mut matcher = Matcher::new(
-            input,
-            grammar,
-            root_prog.flags,
-            &mut effective_budget,
-            options.max_depth.max(1),
-            rem_alloc,
-            false,
-            token_rule,
-        );
-        matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
-        matcher.slice_ctx = slice_ctx;
-        matcher.track_diagnostics = false;
-
-        match matcher.match_top(&root_prog.root, pos) {
-            Ok(MatchSignal::Matched(end)) if end > pos => {
-                let (m_start, m_end) = matcher.effective_match_bounds(pos, end);
-                let mut captures = BTreeMap::new();
-                let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-                for (k, s, e) in core::mem::take(&mut matcher.cap_trail) {
-                    captures_all.entry(k.clone()).or_default().push((s, e));
-                    captures.insert(k, (s, e));
-                }
-                let node_bytes = matcher.alloc_used.saturating_add(128);
-                alloc_used = alloc_used.saturating_add(node_bytes);
-                if alloc_used > options.max_alloc_bytes {
-                    truncated_by = Some(RegexRuntimeError::OutputLimitExceeded(
-                        options.max_alloc_bytes,
-                    ));
-                    break;
-                }
-                nodes.push(SpanNode {
-                    rule: token_rule.to_string(),
-                    alias: None,
-                    start: m_start,
-                    end: m_end,
-                    captures,
-                    captures_all,
-                    children: matcher.child_trail,
-                });
-                pos = end;
-            }
-            Ok(_) => {
-                let ch_len = input[pos..].chars().next().map_or(1, char::len_utf8);
-                let next_pos = (pos + ch_len).min(limit);
-                if let Some(last) = skipped.last_mut() {
-                    if last.1 == pos {
-                        last.1 = next_pos;
-                    } else {
-                        skipped.push((pos, next_pos));
-                    }
-                } else {
-                    skipped.push((pos, next_pos));
-                }
-                pos = next_pos;
-            }
-            Err(err) => {
-                truncated_by = Some(err);
-                break;
-            }
-        }
+    if pos >= limit {
+        return Ok(PartialScanResult {
+            nodes: Vec::new(),
+            skipped: Vec::new(),
+            end_offset: pos,
+            truncated_by: None,
+        });
     }
 
+    let module = match compile_grammar_map_bounded(
+        grammar,
+        &mut effective_budget,
+        options.max_alloc_bytes,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            let consumed = initial_outer
+                .min(options.max_steps)
+                .saturating_sub(effective_budget);
+            *step_budget = initial_outer.saturating_sub(consumed);
+            return Ok(PartialScanResult {
+                nodes: Vec::new(),
+                skipped: Vec::new(),
+                end_offset: pos,
+                truncated_by: Some(err),
+            });
+        }
+    };
+
+    let res = module.scan_spans(
+        token_rule,
+        input,
+        pos,
+        limit,
+        slice_ctx,
+        options,
+        &mut effective_budget,
+    );
     let consumed = initial_outer
         .min(options.max_steps)
         .saturating_sub(effective_budget);
     *step_budget = initial_outer.saturating_sub(consumed);
-
-    Ok(PartialScanResult {
-        nodes,
-        skipped,
-        end_offset: pos,
-        truncated_by,
-    })
+    res
 }
 
 /// Scans `input[start_offset..end_offset]` in flat, zero-`SpanNode` highlight
 /// mode using `rule_ids` to intern matched rule names into `Copy` [`HighlightSpan`]s.
 ///
-/// Reuses a single [`Matcher`] and flat `span_trail` across the scan range so no
-/// intermediate `SpanNode`, `BTreeMap`, or per-token `String` allocations occur.
+/// Compiles the grammar map without `FirstSet` pruning and reuses a single VM
+/// and flat `span_trail` across the scan range so no intermediate `SpanNode`,
+/// `BTreeMap`, or per-token `String` allocations occur.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_grammar_highlights_prechecked(
     grammar: &BTreeMap<String, Arc<RegexProgram>>,
@@ -1185,94 +1062,75 @@ pub fn scan_grammar_highlights_prechecked(
     if input.len() > options.max_bytes {
         return Err(RegexRuntimeError::InputTooLarge(options.max_bytes));
     }
-    let Some(root_prog) = grammar.get(token_rule) else {
+    if !grammar.contains_key(token_rule) {
         return Err(RegexRuntimeError::MissingRule(token_rule.to_string()));
-    };
-
-    let initial_outer = *step_budget;
-    let mut effective_budget = initial_outer.min(options.max_steps);
+    }
 
     let limit = end_offset.min(input.len());
     let mut pos = start_offset.min(limit);
     while pos < limit && !input.is_char_boundary(pos) {
         pos += 1;
     }
-
-    let root_rid = rule_ids.get(token_rule).copied();
-    let mut skipped: Vec<(usize, usize)> = Vec::new();
-    let mut truncated_by: Option<RegexRuntimeError> = None;
-
-    let mut matcher = Matcher::new(
-        input,
-        grammar,
-        root_prog.flags,
-        &mut effective_budget,
-        options.max_depth.max(1),
-        options.max_alloc_bytes,
-        false,
-        token_rule,
-    );
-    matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
-    matcher.slice_ctx = slice_ctx;
-    matcher.track_diagnostics = false;
-    matcher.flat_spans = true;
-    matcher.record_pos_in_flat = root_prog.has_backrefs;
-    matcher.rule_id_lookup = Some(rule_ids);
-
-    while pos < limit {
-        let mark_len = matcher.span_trail.len();
-        matcher.pos_trail.clear();
-        matcher.pos_base = 0;
-        matcher.active_pos_scope = 0;
-        matcher.next_pos_scope = 1;
-        matcher.record_pos_in_flat = root_prog.has_backrefs;
-        matcher.cap_start_override = None;
-        matcher.cap_end_override = None;
-        match matcher.match_top(&root_prog.root, pos) {
-            Ok(MatchSignal::Matched(end)) if end > pos => {
-                if let Some(rid) = root_rid {
-                    let (m_start, m_end) = matcher.effective_match_bounds(pos, end);
-                    if let Err(err) = matcher.push_highlight_span(rid, 0, m_start, m_end) {
-                        truncated_by = Some(err);
-                        break;
-                    }
-                }
-                pos = end;
-            }
-            Ok(_) => {
-                matcher.span_trail.truncate(mark_len);
-                let ch_len = input[pos..].chars().next().map_or(1, char::len_utf8);
-                let next_pos = (pos + ch_len).min(limit);
-                if let Some(last) = skipped.last_mut() {
-                    if last.1 == pos {
-                        last.1 = next_pos;
-                    } else {
-                        skipped.push((pos, next_pos));
-                    }
-                } else {
-                    skipped.push((pos, next_pos));
-                }
-                pos = next_pos;
-            }
-            Err(err) => {
-                matcher.span_trail.truncate(mark_len);
-                truncated_by = Some(err);
-                break;
-            }
-        }
+    if pos >= limit {
+        return Ok(FlatScanResult {
+            spans: Vec::new(),
+            skipped: Vec::new(),
+            end_offset: pos,
+            truncated_by: None,
+        });
     }
 
-    let spans: Vec<HighlightSpan> = matcher.span_trail;
-    let remaining_budget = *matcher.step_budget;
+    let initial_outer = *step_budget;
+    let mut effective_budget = initial_outer.min(options.max_steps);
+
+    let module = match compile_grammar_map_bounded(
+        grammar,
+        &mut effective_budget,
+        options.max_alloc_bytes,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            let consumed = initial_outer
+                .min(options.max_steps)
+                .saturating_sub(effective_budget);
+            *step_budget = initial_outer.saturating_sub(consumed);
+            return Ok(FlatScanResult {
+                spans: Vec::new(),
+                skipped: Vec::new(),
+                end_offset: pos,
+                truncated_by: Some(err),
+            });
+        }
+    };
+
+    let Some(token_rid) = module.rule_id(token_rule) else {
+        let consumed = initial_outer
+            .min(options.max_steps)
+            .saturating_sub(effective_budget);
+        *step_budget = initial_outer.saturating_sub(consumed);
+        return Err(RegexRuntimeError::MissingRule(token_rule.to_string()));
+    };
+
+    let remap: Vec<Option<RuleId>> = module
+        .rules
+        .iter()
+        .map(|r| rule_ids.get(module.str_at(r.name_id)).copied())
+        .collect();
+
+    let res = module.scan_highlights_mapped(
+        token_rid,
+        &[],
+        Some(&remap),
+        input,
+        pos,
+        limit,
+        slice_ctx,
+        options,
+        &mut effective_budget,
+    );
     let consumed = initial_outer
         .min(options.max_steps)
-        .saturating_sub(remaining_budget);
+        .saturating_sub(effective_budget);
     *step_budget = initial_outer.saturating_sub(consumed);
-
-    Ok(FlatScanResult {
-        spans,
-        skipped,
-        end_offset: pos,
-        truncated_by,
-    })
+    res
 }

@@ -1,0 +1,3055 @@
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
+use core::fmt;
+
+use super::{
+    atoms::{
+        bytes_eq_budgeted, check_anchor, collect_repeat_atom_offsets, describe_op_expected,
+        eq_param_strings_budgeted, first_set_may_match_at, match_ascii_byte_budgeted,
+        match_builtin, match_char_set, match_composite_class, match_default_ws,
+        match_literal_budgeted, match_logical_newline, match_neg_builtin, match_not_newline,
+        next_unit_end_budgeted, resync_grapheme_start_budgeted, scan_repeat_atom, RepeatScanResult,
+    },
+    ir::{
+        BytecodeModule, GoalDescSpec, GoalFail, GoalSeqItem, LtmScore, MatchSignal, Op, Pc,
+        PosEntry, QuantSpec, RepeatAtom, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT,
+        CALL_FLAG_ZERO_WIDTH,
+    },
+    ltm::LtmScratch,
+};
+use crate::{
+    regex::{
+        ast::{sanitize_display_snippet, QuantMode, RegexFlags},
+        types::{
+            format_found_at, line_col_at, HighlightSpan, ParseError, ParseErrorKind,
+            RegexRuntimeError, RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
+        },
+    },
+    unicode::grapheme::{is_flat_ascii, is_guaranteed_grapheme_break, next_grapheme_end_budgeted},
+};
+
+pub(super) const CALL_FLAG_WS_WRAPPER: u8 = 1 << 3;
+/// Hard native Rust recursion cap across sub-VM re-entries (`match_lookbehind`,
+/// `run_subrule_from_ltm`, and LTM `Op::Lookahead`) independent of host `max_depth`.
+pub(super) const MAX_SUB_VM_DEPTH: usize = 128;
+const OVERRIDE_NONE: usize = usize::MAX;
+const DIAG_NONE: u32 = u32::MAX;
+
+#[inline]
+pub(super) fn check_u32_idx(len: usize) -> Result<u32, RegexRuntimeError> {
+    if len >= u32::MAX as usize {
+        return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+    }
+    Ok(len as u32)
+}
+
+#[inline]
+fn shrink_vec_if_over<T>(v: &mut Vec<T>, max_bytes: usize) {
+    let elem = core::mem::size_of::<T>();
+    if elem > 0 && v.capacity().saturating_mul(elem) > max_bytes {
+        v.shrink_to(max_bytes / elem);
+    }
+}
+
+#[inline]
+pub(super) fn vec_push_delta_bytes<T>(v: &Vec<T>) -> usize {
+    let cap = v.capacity();
+    if v.len() >= cap {
+        let new_cap = if cap == 0 { 4 } else { cap.saturating_mul(2) };
+        new_cap.saturating_sub(cap).saturating_mul(core::mem::size_of::<T>())
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn push_billed<T>(v: &mut Vec<T>, val: T, alloc_used: &mut usize, alloc_budget: usize, check_u32: bool) -> Result<u32, RegexRuntimeError> {
+    let idx = if check_u32 { check_u32_idx(v.len())? } else { 0 };
+    let b = vec_push_delta_bytes(v);
+    if b > 0 {
+        let next = alloc_used.saturating_add(b);
+        if next > alloc_budget { return Err(RegexRuntimeError::OutputLimitExceeded(alloc_budget)); }
+        *alloc_used = next;
+    }
+    v.push(val);
+    Ok(idx)
+}
+
+#[inline]
+fn next_sep_or_body<P>(has_prev: bool, q: QuantSpec, sep_p: P, body_p: P) -> (P, Pc) {
+    match (has_prev, q.sep_pc) {
+        (true, Some(sep_pc)) => (sep_p, sep_pc),
+        _ => (body_p, q.body_pc),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn can_fast_forward_zero_progress(
+    q: QuantSpec, progressed: bool, count: usize, prev_count: usize,
+    cur_mark: Mark, iter_mark: Mark, trace: bool, no_commit: bool,
+) -> bool {
+    !progressed && count < q.min && cur_mark == iter_mark
+        && (q.sep_pc.is_none() || prev_count > 0) && !trace
+        && q.max.is_none_or(|m| q.min <= m) && no_commit
+}
+
+/// O(1) Copy backtrack checkpoint into `Vm`'s flat trails (40 bytes on 64-bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Mark {
+    cap_len: u32, pos_len: u32, next_pos_scope: u32, child_len: u32,
+    alias_undo_len: u32, span_len: u32, cap_start_override: usize, cap_end_override: usize,
+}
+
+impl Mark {
+    #[inline] fn cap_start(self) -> Option<usize> { (self.cap_start_override != OVERRIDE_NONE).then_some(self.cap_start_override) }
+    #[inline] fn cap_end(self) -> Option<usize> { (self.cap_end_override != OVERRIDE_NONE).then_some(self.cap_end_override) }
+}
+
+#[derive(Debug, Clone, Copy)] struct PosOpenEntry { start_pos: usize, parent_scope: u32, child_scope: u32 }
+#[derive(Debug, Clone, Copy)] struct NamedOpenEntry { name_id: u32, start_pos: usize, begin_child_len: usize }
+#[derive(Debug, Clone, Copy)] struct NamedCapUndoEndState { entry: NamedOpenEntry, cap_mark: Mark, alias_undo_len: usize }
+#[derive(Debug, Clone, Copy)] struct OpenStackHeights { sub_open: u32, alt_open: u32, pos_open: u32, named_open: u32, flags_open: u32 }
+type SharedExpected = Arc<Vec<String>>;
+type CommittedFail = Arc<(usize, u32, SharedExpected)>;
+type SharedGoalFail = Arc<GoalFail>;
+
+#[derive(Debug, Clone, Default)] struct SavedDiag { committed_fail: Option<CommittedFail>, goal_fail: Option<SharedGoalFail> }
+#[derive(Debug, Clone)] struct SavedFullDiag { furthest_pos: usize, furthest_rule: u32, furthest_expected: SharedExpected, committed_fail: Option<CommittedFail>, goal_fail: Option<SharedGoalFail> }
+#[derive(Debug, Clone)] struct CommitSavedDiag { furthest_pos: usize, furthest_rule: u32, furthest_expected: SharedExpected }
+
+#[derive(Debug, Clone)]
+struct RuleCallDiag {
+    outer_furthest_pos: usize, outer_furthest_rule: u32, outer_furthest_expected: SharedExpected,
+    saved_committed: Option<Option<CommittedFail>>, saved_goal: Option<Option<SharedGoalFail>>, prev_goal_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy)] enum CallReturnTarget { Pc(Pc), GoalAfterOpenWs(u32), GoalBeforeCloseWs(u32) }
+
+#[derive(Debug, Clone, Copy)]
+struct RuleCallFrame {
+    rid: RuleId, call_flags: u8, prev_flags: RegexFlags, prev_record_pos: bool,
+    prev_rule_id: RuleId, prev_pos_base: u32, prev_pos_scope: u32, diag_idx: u32,
+    start_pos: usize, return_target: CallReturnTarget, sub_mark: Mark, heights: OpenStackHeights,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AltSource {
+    Ordered { table_id: u32 },
+    Longest { table_id: u32, ranked_start: u32, ranked_len: u32 },
+    Proto { after_cand_pc: Pc, ranked_start: u32, ranked_len: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AltFrame {
+    source: AltSource, join: Pc, next_idx: u32, diag_idx: u32,
+    start_pos: usize, mark: Mark, body_matched: bool, k_cut_alt: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] enum QuantRatchetPhase { Sep, Body, TrailingSep }
+#[derive(Debug, Clone, Copy)] struct QuantRatchetFrame { qid: u32, count: usize, cur_pos: usize, start_mark: Mark, iter_mark: Mark, phase: QuantRatchetPhase, heights: OpenStackHeights, entry_commit_guards: u32 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] enum QuantSimpleLazyPhase { TryK, Sep, Body }
+#[derive(Debug, Clone)] struct QuantSimpleLazyState { qid: u32, count: usize, cur_pos: usize, start_mark: Mark, iter_mark: Mark, finish_mark: Mark, zero_progress_final: bool, phase: QuantSimpleLazyPhase, heights: OpenStackHeights, entry_commit_guards: u32 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] enum QuantSimpleGreedyPhase { CollectSep, CollectBody, BacktrackK }
+#[derive(Debug, Clone)] struct QuantGreedyState { qid: u32, count: usize, cur_pos: usize, iter_mark: Mark, phase: QuantSimpleGreedyPhase, heights: OpenStackHeights, checkpoints: Vec<(usize, Mark)>, try_idx: usize, entry_commit_guards: u32 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] enum QuantCompPhase { Sep, Body }
+#[derive(Debug, Clone)] struct QuantCompState { qid: u32, count: usize, start_pos: usize, mark: Mark, body_succeeded: bool, k_cut_alt: bool, direct_k: bool, phase: QuantCompPhase, entry_commit_guards: u32 }
+#[derive(Debug, Clone)] struct GoalOpenState { meta_id: u32, open_pos: usize, start_mark: Mark, saved_goal: Option<Option<SharedGoalFail>> }
+#[derive(Debug, Clone)] struct GoalInnerState { open_fidx: usize, meta_id: u32, open_pos: usize, inner_mark: Mark, goal_ever_matched: bool, deepest_goal_miss: Option<usize>, goal_desc: String, open_desc: String, in_inner: bool }
+#[derive(Debug, Clone)] struct ConjPureCheckState { driver_fidx: usize, table_id: u32, idx: u32, start_pos: usize, target_end: usize, mark: Mark, heights: OpenStackHeights }
+#[derive(Debug, Clone)] struct ConjExactState { driver_fidx: usize, table_id: u32, idx: u32, start_pos: usize, target_end: usize, mark: Mark, hit_target: bool, downstream_override: Option<MatchSignal>, orig_suppress: usize }
+#[derive(Debug, Clone)] struct ConjDriverZeroState { table_id: u32, start_pos: usize, mark: Mark, orig_suppress: usize, own_ratchet_abort: bool, downstream_override: Option<MatchSignal>, diag: Option<SavedDiag> }
+#[derive(Debug, Clone, Default)] struct TrailBackup { caps: Vec<(u32, usize, usize)>, pos: Vec<PosEntry>, children: Vec<SpanNode>, alias_undo: Vec<usize>, spans: Vec<HighlightSpan>, cs: Option<usize>, ce: Option<usize> }
+#[derive(Debug, Clone)] struct ConjNonZeroState { table_id: u32, driver_idx: u32, start_pos: usize, mark: Mark, orig_suppress: usize, orig_trace: bool, seen_ends: BTreeSet<usize>, exact_override: Option<MatchSignal>, own_ratchet_abort: bool, diag: Option<SavedDiag>, pre_driver_furthest: Option<(usize, u32, SharedExpected)>, saved: TrailBackup, replaying_trace: bool, post_replay: Option<(MatchSignal, SavedFullDiag, u64)> }
+#[derive(Debug, Clone)] struct LookaheadState { positive: bool, start_pos: usize, join_pc: Pc, mark: Mark, saved_match_end: usize, heights: OpenStackHeights, diag: Option<SavedDiag> }
+
+#[derive(Debug, Clone)]
+enum Frame {
+    SubVmBarrier { target_end: Option<usize>, heights: OpenStackHeights },
+    PosCapUndoBegin { mark: Mark },
+    PosCapUndoEnd { entry: PosOpenEntry, cap_mark: Mark },
+    NamedCapUndoBegin { mark: Mark },
+    NamedCapUndoEnd(Box<NamedCapUndoEndState>),
+    FlagsUndoBegin,
+    FlagsUndoEnd { prev_flags: RegexFlags, new_flags: RegexFlags },
+    CommitGuard { is_rule_cut: bool, cut_pos: usize, saved_diag: Option<Box<CommitSavedDiag>> },
+    Alt { idx: u32 },
+    AltInK { alt_frame_idx: usize },
+    QuantAtomGreedy { qid: u32, cur_count: u32, cur_pos: usize, mark: Mark },
+    QuantRatchet { idx: u32 },
+    QuantSimpleLazy(Box<QuantSimpleLazyState>),
+    QuantSimpleGreedy(Box<QuantGreedyState>),
+    QuantCompGreedy(Box<QuantCompState>),
+    QuantCompLazyTryK(Box<QuantCompState>),
+    QuantCompLazyStep(Box<QuantCompState>),
+    QuantCompSepInBody { frame_idx: usize },
+    QuantCompInK { frame_idx: usize },
+    QuantFinishSep { join_pc: Pc, fallback_pos: usize, mark: Mark },
+    QuantFinishSepInK { frame_idx: usize },
+    GoalOpen(Box<GoalOpenState>),
+    GoalInInner(Box<GoalInnerState>),
+    GoalTryClose { inner_fidx: usize, meta_id: u32, before_goal: usize, matched_this_goal: bool, in_goal: bool },
+    GoalInK { close_fidx: usize },
+    ConjPureCheck(Box<ConjPureCheckState>),
+    ConjExact(Box<ConjExactState>),
+    ConjExactInNext { fidx: usize },
+    ConjInK { driver_fidx: usize },
+    ConjDriverZero(Box<ConjDriverZeroState>),
+    ConjDriverZeroInExact { driver_fidx: usize },
+    ConjDriverNonZero(Box<ConjNonZeroState>),
+    ConjDriverNonZeroInExact { driver_fidx: usize },
+    Lookahead { idx: u32 },
+    RuleCall { call_idx: u32 },
+}
+
+const _: () = assert!(core::mem::size_of::<Frame>() <= 64);
+
+#[cfg(test)]
+pub(super) const FRAME_SIZE: usize = core::mem::size_of::<Frame>();
+
+/// Reusable backing buffers carried across lines/scans to eliminate per-line `Vec` churn.
+/// `Send + Sync`; `Clone` resets to empty buffers so cloning a highlighter allocates nothing.
+#[derive(Default)]
+pub(in crate::regex) struct VmScratch {
+    frames: Vec<Frame>, call_stack: Vec<RuleCallFrame>, call_diag_stack: Vec<RuleCallDiag>,
+    alt_stack: Vec<AltFrame>, alt_diag_stack: Vec<SavedDiag>, ranked_buf: Vec<u32>,
+    scored_buf: Vec<(usize, usize, u32)>, quant_ratchet_stack: Vec<QuantRatchetFrame>,
+    lookahead_stack: Vec<LookaheadState>,
+    sub_open: Vec<usize>, alt_open: Vec<usize>, pos_open: Vec<PosOpenEntry>,
+    named_open: Vec<NamedOpenEntry>, flags_open: Vec<(RegexFlags, RegexFlags)>,
+    pub(super) cap_trail: Vec<(u32, usize, usize)>, pos_trail: Vec<PosEntry>,
+    pub(super) child_trail: Vec<SpanNode>, alias_undo: Vec<usize>,
+    pub(super) span_trail: Vec<HighlightSpan>, pub(super) param_stack: Vec<Option<Arc<[String]>>>,
+    pub(super) ltm_scratch: LtmScratch, #[allow(clippy::vec_box)] quant_greedy_pool: Vec<Box<QuantGreedyState>>,
+}
+
+impl Clone for VmScratch { fn clone(&self) -> Self { VmScratch::default() } }
+impl fmt::Debug for VmScratch { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("VmScratch { .. }") } }
+
+impl VmScratch {
+    fn clear_attempt(&mut self, clear_spans: bool, clear_params: bool) {
+        self.frames.clear(); self.call_stack.clear(); self.call_diag_stack.clear();
+        self.alt_stack.clear(); self.alt_diag_stack.clear(); self.ranked_buf.clear();
+        self.scored_buf.clear(); self.quant_ratchet_stack.clear(); self.lookahead_stack.clear();
+        self.sub_open.clear(); self.alt_open.clear(); self.pos_open.clear(); self.named_open.clear();
+        self.flags_open.clear(); self.cap_trail.clear(); self.pos_trail.clear(); self.child_trail.clear();
+        self.alias_undo.clear();
+        if clear_spans { self.span_trail.clear(); }
+        if clear_params { self.param_stack.clear(); }
+    }
+
+    pub(in crate::regex) fn retained_capacity_bytes(&self) -> usize {
+        let mut total = 0usize;
+        total = total.saturating_add(self.frames.capacity().saturating_mul(core::mem::size_of::<Frame>()));
+        total = total.saturating_add(self.call_stack.capacity().saturating_mul(core::mem::size_of::<RuleCallFrame>()));
+        total = total.saturating_add(self.call_diag_stack.capacity().saturating_mul(core::mem::size_of::<RuleCallDiag>()));
+        total = total.saturating_add(self.alt_stack.capacity().saturating_mul(core::mem::size_of::<AltFrame>()));
+        total = total.saturating_add(self.alt_diag_stack.capacity().saturating_mul(core::mem::size_of::<SavedDiag>()));
+        total = total.saturating_add(self.ranked_buf.capacity().saturating_mul(core::mem::size_of::<u32>()));
+        total = total.saturating_add(self.scored_buf.capacity().saturating_mul(core::mem::size_of::<(usize, usize, u32)>()));
+        total = total.saturating_add(self.quant_ratchet_stack.capacity().saturating_mul(core::mem::size_of::<QuantRatchetFrame>()));
+        total = total.saturating_add(self.lookahead_stack.capacity().saturating_mul(core::mem::size_of::<LookaheadState>()));
+        total = total.saturating_add(self.sub_open.capacity().saturating_mul(core::mem::size_of::<usize>()));
+        total = total.saturating_add(self.alt_open.capacity().saturating_mul(core::mem::size_of::<usize>()));
+        total = total.saturating_add(self.pos_open.capacity().saturating_mul(core::mem::size_of::<PosOpenEntry>()));
+        total = total.saturating_add(self.named_open.capacity().saturating_mul(core::mem::size_of::<NamedOpenEntry>()));
+        total = total.saturating_add(self.flags_open.capacity().saturating_mul(core::mem::size_of::<(RegexFlags, RegexFlags)>()));
+        total = total.saturating_add(self.cap_trail.capacity().saturating_mul(core::mem::size_of::<(u32, usize, usize)>()));
+        total = total.saturating_add(self.pos_trail.capacity().saturating_mul(core::mem::size_of::<PosEntry>()));
+        total = total.saturating_add(self.child_trail.capacity().saturating_mul(core::mem::size_of::<SpanNode>()));
+        total = total.saturating_add(self.alias_undo.capacity().saturating_mul(core::mem::size_of::<usize>()));
+        total = total.saturating_add(self.span_trail.capacity().saturating_mul(core::mem::size_of::<HighlightSpan>()));
+        total = total.saturating_add(self.param_stack.capacity().saturating_mul(core::mem::size_of::<Option<Arc<[String]>>>()));
+        let cp_elem = core::mem::size_of::<(usize, Mark)>();
+        for st in &self.quant_greedy_pool {
+            total = total
+                .saturating_add(core::mem::size_of::<QuantGreedyState>())
+                .saturating_add(st.checkpoints.capacity().saturating_mul(cp_elem));
+        }
+        total.saturating_add(self.ltm_scratch.retained_capacity_bytes())
+    }
+
+    #[cfg(test)]
+    pub(in crate::regex) fn hot_buffer_identity(&self) -> (usize, usize, usize, usize) {
+        (
+            self.frames.as_ptr() as usize,
+            self.frames.capacity(),
+            self.span_trail.as_ptr() as usize,
+            self.span_trail.capacity(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub(super) enum AtomicLitKind { ZeroWidth, Literal, NonLiteral }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub(super) enum AtomicOutcome { Matched { end: usize, lit_kind: AtomicLitKind }, UnsetBackref, Fail }
+enum StepControl { Next(Pc, usize), Unwind(MatchSignal) }
+enum SurvivorFilter { None, Single(usize), Mask(u64), ScanVec, All }
+
+/// Non-recursive explicit heap-stack bytecode VM executing [`BytecodeModule`].
+pub(super) struct Vm<'a> {
+    pub(super) module: &'a BytecodeModule, pub(super) input: &'a str, pub(super) match_end: usize,
+    pub(super) flags: RegexFlags, pub(super) step_budget: usize, pub(super) max_depth: usize,
+    pub(super) rule_depth: usize, pub(super) alloc_budget: usize, pub(super) alloc_used: usize,
+    pub(super) slice_ctx: SliceContext, pub(super) max_lookbehind_bytes: Option<usize>,
+    pub(super) current_rule_id: RuleId, pos_base: usize, active_pos_scope: u32,
+    next_pos_scope: u32, record_pos_in_flat: bool, cap_start_override: Option<usize>,
+    cap_end_override: Option<usize>, pub(super) trace: Vec<TraceEvent>, pub(super) furthest_pos: usize,
+    furthest_rule: u32, furthest_expected: SharedExpected, empty_expected: SharedExpected,
+    pub(super) committed_fail: Option<CommittedFail>, pub(super) goal_fail: Option<SharedGoalFail>,
+    goal_fail_seq: u64, commit_guard_count: u32, pub(super) suppress_failures: usize, pub(super) trace_enabled: bool,
+    pub(super) diag_enabled: bool, flat_spans: bool, pub(super) highlight_id_map: Option<&'a [Option<RuleId>]>,
+    pub(super) sub_vm_depth: usize, pub(super) s: VmScratch,
+}
+
+impl<'a> Vm<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        module: &'a BytecodeModule, input: &'a str, start_rule: RuleId, step_budget: usize,
+        max_depth: usize, alloc_budget: usize, trace_enabled: bool, flat_spans: bool, diag_enabled: bool,
+    ) -> Self {
+        Self::with_scratch(module, input, start_rule, step_budget, max_depth, alloc_budget, trace_enabled, flat_spans, diag_enabled, VmScratch::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_scratch(
+        module: &'a BytecodeModule, input: &'a str, start_rule: RuleId, step_budget: usize,
+        max_depth: usize, alloc_budget: usize, trace_enabled: bool, flat_spans: bool, diag_enabled: bool, mut s: VmScratch,
+    ) -> Self {
+        s.clear_attempt(true, true);
+        let rm = module.rule(start_rule);
+        let empty_expected = Arc::new(Vec::new());
+        Vm {
+            module, input, match_end: input.len(), flags: rm.flags, step_budget, max_depth,
+            rule_depth: 0, alloc_budget, alloc_used: 0, slice_ctx: SliceContext::full_document(),
+            max_lookbehind_bytes: None, current_rule_id: start_rule, pos_base: 0,
+            active_pos_scope: 0, next_pos_scope: 1, record_pos_in_flat: rm.has_backrefs,
+            cap_start_override: None, cap_end_override: None, trace: Vec::new(),
+            furthest_pos: 0, furthest_rule: rm.name_id, furthest_expected: Arc::clone(&empty_expected),
+            empty_expected,
+            committed_fail: None, goal_fail: None, goal_fail_seq: 0, commit_guard_count: 0, suppress_failures: 0,
+            trace_enabled, diag_enabled, flat_spans, highlight_id_map: None, sub_vm_depth: 0, s,
+        }
+    }
+
+    pub(super) fn into_scratch(mut self) -> VmScratch {
+        self.s.clear_attempt(true, true);
+        let max_flat_bytes = (self.alloc_budget / 4).min(16 * 1024);
+        let max_pool_item_bytes = max_flat_bytes.min(4 * 1024);
+        shrink_vec_if_over(&mut self.s.frames, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.call_stack, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.call_diag_stack, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.alt_stack, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.alt_diag_stack, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.ranked_buf, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.scored_buf, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.quant_ratchet_stack, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.lookahead_stack, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.sub_open, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.alt_open, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.pos_open, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.named_open, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.flags_open, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.cap_trail, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.pos_trail, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.child_trail, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.alias_undo, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.span_trail, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.param_stack, max_flat_bytes);
+        let cp_elem = core::mem::size_of::<(usize, Mark)>();
+        self.s.quant_greedy_pool.retain_mut(|st| {
+            st.checkpoints.clear();
+            st.checkpoints.capacity().saturating_mul(cp_elem) <= max_pool_item_bytes
+        });
+        self.s.ltm_scratch.trim_for_reuse(max_flat_bytes, max_pool_item_bytes);
+        self.s
+    }
+
+    /// Resets per-attempt execution state while preserving pooled `Vec` capacities.
+    pub(super) fn reset_attempt(&mut self, rule_id: RuleId, clear_spans: bool) {
+        let rule = self.module.rule(rule_id);
+        self.flags = rule.flags; self.current_rule_id = rule_id; self.rule_depth = 0;
+        self.pos_base = 0; self.active_pos_scope = 0; self.next_pos_scope = 1;
+        self.record_pos_in_flat = rule.has_backrefs;
+        self.cap_start_override = None; self.cap_end_override = None;
+        self.commit_guard_count = 0;
+        self.s.clear_attempt(clear_spans, false);
+    }
+
+    #[inline] pub(super) fn tick(&mut self) -> Result<(), RegexRuntimeError> {
+        if self.step_budget == 0 { return Err(RegexRuntimeError::StepBudgetExceeded); }
+        self.step_budget -= 1; Ok(())
+    }
+
+    #[inline] fn tick_n(&mut self, steps: usize) -> Result<(), RegexRuntimeError> {
+        if steps > 0 {
+            if self.step_budget < steps { self.step_budget = 0; return Err(RegexRuntimeError::StepBudgetExceeded); }
+            self.step_budget -= steps;
+        }
+        Ok(())
+    }
+
+    #[inline] pub(super) fn charge_alloc(&mut self, bytes: usize) -> Result<(), RegexRuntimeError> {
+        let next = self.alloc_used.saturating_add(bytes);
+        if next > self.alloc_budget { return Err(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget)); }
+        self.alloc_used = next; Ok(())
+    }
+
+    #[inline] pub(super) fn charge_vec_push<T>(&mut self, v: &Vec<T>) -> Result<(), RegexRuntimeError> {
+        let b = vec_push_delta_bytes(v);
+        if b > 0 { self.charge_alloc(b)?; }
+        Ok(())
+    }
+
+    #[inline] pub(super) fn push_param(&mut self, val: Option<Arc<[String]>>) -> Result<(), RegexRuntimeError> { push_billed(&mut self.s.param_stack, val, &mut self.alloc_used, self.alloc_budget, false)?; Ok(()) }
+    #[inline] fn push_frame(&mut self, frame: Frame) -> Result<usize, RegexRuntimeError> { Ok(push_billed(&mut self.s.frames, frame, &mut self.alloc_used, self.alloc_budget, true)? as usize) }
+    #[inline] fn push_sub_open(&mut self, fidx: usize) -> Result<(), RegexRuntimeError> { push_billed(&mut self.s.sub_open, fidx, &mut self.alloc_used, self.alloc_budget, true)?; Ok(()) }
+    #[inline] fn push_cap(&mut self, name_id: u32, start: usize, end: usize) -> Result<(), RegexRuntimeError> { push_billed(&mut self.s.cap_trail, (name_id, start, end), &mut self.alloc_used, self.alloc_budget, true)?; Ok(()) }
+
+    #[inline]
+    fn push_alt_frame(&mut self, af: AltFrame) -> Result<usize, RegexRuntimeError> {
+        let idx = push_billed(&mut self.s.alt_stack, af, &mut self.alloc_used, self.alloc_budget, true)?;
+        let fidx = self.push_frame(Frame::Alt { idx })?;
+        push_billed(&mut self.s.alt_open, fidx, &mut self.alloc_used, self.alloc_budget, true)?;
+        Ok(fidx)
+    }
+
+    #[inline]
+    fn pop_alt_frame(&mut self, idx: u32) {
+        let af = self.s.alt_stack[idx as usize];
+        self.s.alt_stack.truncate(idx as usize);
+        if af.diag_idx != DIAG_NONE { self.s.alt_diag_stack.truncate(af.diag_idx as usize); }
+        if let AltSource::Longest { ranked_start, .. } | AltSource::Proto { ranked_start, .. } = af.source {
+            self.s.ranked_buf.truncate(ranked_start as usize);
+        }
+    }
+
+    #[inline]
+    fn push_alt_diag<const DIAG: bool>(&mut self) -> Result<u32, RegexRuntimeError> {
+        if !DIAG || (self.committed_fail.is_none() && self.goal_fail.is_none()) { return Ok(DIAG_NONE); }
+        let sd = SavedDiag { committed_fail: self.committed_fail.clone(), goal_fail: self.goal_fail.clone() };
+        push_billed(&mut self.s.alt_diag_stack, sd, &mut self.alloc_used, self.alloc_budget, true)
+    }
+
+    #[inline]
+    fn open_heights(&self) -> OpenStackHeights {
+        OpenStackHeights {
+            sub_open: self.s.sub_open.len() as u32, alt_open: self.s.alt_open.len() as u32,
+            pos_open: self.s.pos_open.len() as u32, named_open: self.s.named_open.len() as u32, flags_open: self.s.flags_open.len() as u32,
+        }
+    }
+
+    #[inline]
+    fn truncate_open_heights(&mut self, h: OpenStackHeights, keep_sub: bool) {
+        self.s.sub_open.truncate(h.sub_open as usize + usize::from(keep_sub));
+        self.s.alt_open.truncate(h.alt_open as usize);
+        self.s.pos_open.truncate(h.pos_open as usize);
+        self.s.named_open.truncate(h.named_open as usize);
+        self.s.flags_open.truncate(h.flags_open as usize);
+    }
+
+    #[inline]
+    pub(super) fn mark(&self) -> Mark {
+        Mark {
+            cap_len: self.s.cap_trail.len() as u32, pos_len: self.s.pos_trail.len() as u32,
+            next_pos_scope: self.next_pos_scope, child_len: self.s.child_trail.len() as u32,
+            alias_undo_len: self.s.alias_undo.len() as u32, span_len: self.s.span_trail.len() as u32,
+            cap_start_override: self.cap_start_override.unwrap_or(OVERRIDE_NONE),
+            cap_end_override: self.cap_end_override.unwrap_or(OVERRIDE_NONE),
+        }
+    }
+
+    #[inline]
+    pub(super) fn rewind(&mut self, m: Mark) {
+        self.s.cap_trail.truncate(m.cap_len as usize); self.s.pos_trail.truncate(m.pos_len as usize);
+        self.next_pos_scope = m.next_pos_scope; self.s.child_trail.truncate(m.child_len as usize);
+        self.s.alias_undo.truncate(m.alias_undo_len as usize); self.s.span_trail.truncate(m.span_len as usize);
+        self.cap_start_override = m.cap_start(); self.cap_end_override = m.cap_end();
+    }
+
+    #[inline]
+    pub(super) fn effective_match_bounds(&self, start: usize, end: usize) -> (usize, usize) {
+        let s = self.cap_start_override.unwrap_or(start).clamp(start, end);
+        (s, self.cap_end_override.unwrap_or(end).clamp(s, end))
+    }
+
+    #[inline]
+    pub(super) fn push_highlight_span(&mut self, rule_id: RuleId, depth: usize, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
+        if start >= end { return Ok(()); }
+        let out_rid = match self.highlight_id_map {
+            Some(remap) => match remap.get(rule_id.0 as usize).copied().flatten() { Some(rid) => rid, None => return Ok(()) },
+            None => rule_id,
+        };
+        check_u32_idx(self.s.span_trail.len())?;
+        self.charge_alloc(core::mem::size_of::<HighlightSpan>())?;
+        self.s.span_trail.push(HighlightSpan { rule_id: out_rid, depth: depth.min(u16::MAX as usize) as u16, start, end });
+        Ok(())
+    }
+
+    #[inline]
+    fn push_child(&mut self, node: SpanNode) -> Result<(), RegexRuntimeError> {
+        check_u32_idx(self.s.child_trail.len())?;
+        self.charge_alloc(node.rule.len().saturating_add(128))?;
+        self.s.child_trail.push(node);
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push_trace(&mut self, ev: TraceEvent) -> Result<(), RegexRuntimeError> {
+        let cap_bytes = ev.captures.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()).saturating_add(48));
+        self.charge_alloc(ev.rule.len().saturating_add(ev.detail.len()).saturating_add(cap_bytes).saturating_add(96))?;
+        self.trace.push(ev);
+        Ok(())
+    }
+
+    fn push_trace_from_trail(&mut self, kind: TraceEventKind, rule: &str, depth: usize, offset: usize, end: usize, detail: String) -> Result<(), RegexRuntimeError> {
+        let cap_bytes = self.s.cap_trail.iter().fold(0usize, |acc, &(k_id, s, e)| acc.saturating_add(self.module.str_at(k_id).len()).saturating_add(e.saturating_sub(s)).saturating_add(48));
+        self.charge_alloc(rule.len().saturating_add(detail.len()).saturating_add(cap_bytes).saturating_add(96))?;
+        let captures = self.s.cap_trail.iter().map(|&(k_id, s, e)| (self.module.str_at(k_id).to_string(), self.input[s..e].to_string())).collect();
+        self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail, captures });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_trace_from_map(
+        &mut self, kind: TraceEventKind, rule: &str, depth: usize, offset: usize, end: usize,
+        detail_span: (usize, usize), sub_caps: &BTreeMap<String, (usize, usize)>,
+    ) -> Result<(), RegexRuntimeError> {
+        let cap_bytes = sub_caps.iter().fold(0usize, |acc, (k, &(s, e))| acc.saturating_add(k.len()).saturating_add(e.saturating_sub(s)).saturating_add(48));
+        self.charge_alloc(rule.len().saturating_add(detail_span.1.saturating_sub(detail_span.0)).saturating_add(cap_bytes).saturating_add(96))?;
+        let captures = sub_caps.iter().map(|(k, &(s, e))| (k.clone(), self.input[s..e].to_string())).collect();
+        self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail: self.input[detail_span.0..detail_span.1].to_string(), captures });
+        Ok(())
+    }
+
+    #[inline] fn current_rule_name_id(&self) -> u32 { self.module.rule(self.current_rule_id).name_id }
+    #[inline] fn current_param(&self, index: usize) -> Option<&str> { self.s.param_stack.last().and_then(|o| o.as_deref()).and_then(|f| f.get(index)).map(String::as_str) }
+
+    #[inline]
+    fn latest_pos_slot(slice: &[PosEntry], scope: u32, target: u16) -> Option<(usize, usize)> {
+        let mut found: Option<(usize, usize)> = None;
+        for entry in slice.iter().rev() {
+            if entry.scope_id != scope || entry.slot != target { continue; }
+            match found {
+                None => found = Some((entry.start, entry.end)),
+                Some((cs, ce)) if entry.end == cs => found = Some((entry.start, ce)),
+                Some(_) => break,
+            }
+        }
+        found
+    }
+
+    #[inline] fn current_backref_span(&self, index: usize) -> Option<(usize, usize)> { Self::latest_pos_slot(&self.s.pos_trail[self.pos_base..], self.active_pos_scope, u16::try_from(index).ok()?) }
+    #[inline] fn current_backref(&self, index: usize) -> Option<&'a str> { let (s, e) = self.current_backref_span(index)?; self.input.get(s..e) }
+
+    pub(super) fn materialize_top_pos_slots(&mut self) -> Result<Vec<Option<(usize, usize)>>, RegexRuntimeError> {
+        let Some(hi) = self.s.pos_trail.iter().filter(|e| e.scope_id == 0).map(|e| e.slot as usize).max() else { return Ok(Vec::new()); };
+        let slot_count = hi.saturating_add(1);
+        self.charge_alloc(slot_count.saturating_mul(core::mem::size_of::<Option<(usize, usize)>>()))?;
+        Ok((0..slot_count).map(|i| Self::latest_pos_slot(&self.s.pos_trail, 0, i as u16)).collect())
+    }
+
+    #[inline]
+    fn eval_param_eq(&mut self, index: u16, rhs_is_param: bool, rhs: u32, positive: bool) -> Result<bool, RegexRuntimeError> {
+        let frame_arc = self.s.param_stack.last().and_then(|o| o.as_ref()).cloned();
+        let Some(lhs) = frame_arc.as_deref().and_then(|f| f.get(index as usize)).map(String::as_str) else { return Ok(!positive); };
+        let rhs_str = if rhs_is_param {
+            match frame_arc.as_deref().and_then(|f| f.get(rhs as usize)).map(String::as_str) { Some(s) => s, None => return Ok(!positive) }
+        } else {
+            self.module.lit(rhs)
+        };
+        Ok(eq_param_strings_budgeted(lhs, rhs_str, self.flags, &mut self.step_budget)? == positive)
+    }
+
+    pub(super) fn eval_param_frame(&mut self, args: &[VmRuleArg], forward_active: bool) -> Result<Option<Option<Arc<[String]>>>, RegexRuntimeError> {
+        if forward_active { return Ok(Some(self.s.param_stack.last().cloned().flatten())); }
+        if args.is_empty() { return Ok(Some(None)); }
+        if let Some(Some(cur)) = self.s.param_stack.last() {
+            if args.len() == cur.len() && args.iter().enumerate().all(|(i, a)| matches!(a, VmRuleArg::Param(p) if *p as usize == i)) {
+                return Ok(Some(Some(Arc::clone(cur))));
+            }
+        }
+        let mut est = 32usize.saturating_add(args.len().saturating_mul(24));
+        for &a in args {
+            match a {
+                VmRuleArg::Lit(lid) => est = est.saturating_add(self.module.lit(lid).len()),
+                VmRuleArg::Param(i) => { let Some(val) = self.current_param(i as usize) else { return Ok(None) }; est = est.saturating_add(val.len()); }
+            }
+        }
+        self.charge_alloc(est)?;
+        let v: Vec<String> = args.iter().map(|&a| match a {
+            VmRuleArg::Lit(lid) => self.module.lit(lid).to_string(),
+            VmRuleArg::Param(i) => self.current_param(i as usize).unwrap().to_string(),
+        }).collect();
+        Ok(Some(Some(Arc::from(v.into_boxed_slice()))))
+    }
+
+    #[inline] fn can_note_failure(&self, pos: usize) -> bool { self.diag_enabled && self.suppress_failures == 0 && pos >= self.furthest_pos }
+
+    #[inline]
+    fn has_quoted_expected(&self, lit: &str) -> bool {
+        let want_len = lit.len().saturating_add(2);
+        self.furthest_expected.iter().any(|s| {
+            s.len() == want_len && s.starts_with('\'') && s.ends_with('\'') && &s[1..s.len() - 1] == lit
+        })
+    }
+
+    #[inline]
+    fn has_angle_expected(&self, name: &str) -> bool {
+        let want_len = name.len().saturating_add(2);
+        self.furthest_expected.iter().any(|s| {
+            s.len() == want_len && s.starts_with('<') && s.ends_with('>') && &s[1..s.len() - 1] == name
+        })
+    }
+
+    #[inline]
+    fn furthest_insert_container_cost(&self, pos: usize) -> usize {
+        if pos > self.furthest_pos {
+            core::mem::size_of::<Vec<String>>()
+                .saturating_add(16)
+                .saturating_add(core::mem::size_of::<String>())
+        } else if Arc::strong_count(&self.furthest_expected) > 1 {
+            let cur = &*self.furthest_expected;
+            core::mem::size_of::<Vec<String>>()
+                .saturating_add(16)
+                .saturating_add(cur.len().saturating_add(1).saturating_mul(core::mem::size_of::<String>()))
+                .saturating_add(cur.iter().fold(0usize, |acc, s| acc.saturating_add(s.len())))
+        } else {
+            vec_push_delta_bytes(&self.furthest_expected)
+        }
+    }
+
+    #[inline]
+    fn push_furthest_infallible(&mut self, pos: usize, rule_id: u32, desc: String) {
+        if pos > self.furthest_pos {
+            self.furthest_pos = pos;
+            self.furthest_rule = rule_id;
+            self.furthest_expected = Arc::new(vec![desc]);
+        } else if Arc::strong_count(&self.furthest_expected) > 1 {
+            let cur = &*self.furthest_expected;
+            let mut next = Vec::with_capacity(cur.len() + 1);
+            next.extend(cur.iter().cloned());
+            next.push(desc);
+            self.furthest_expected = Arc::new(next);
+        } else {
+            Arc::make_mut(&mut self.furthest_expected).push(desc);
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_failure_op(&mut self, pos: usize, op: Op) -> Result<(), RegexRuntimeError> {
+        if self.can_note_failure(pos) {
+            if let Some(desc) = describe_op_expected(self.module, op) {
+                self.note_failure_desc_unchecked(pos, desc)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn note_failure_desc_ref(&mut self, pos: usize, desc: &str) -> Result<(), RegexRuntimeError> {
+        if self.can_note_failure(pos)
+            && (pos > self.furthest_pos
+                || (self.furthest_expected.len() < 12 && !self.furthest_expected.iter().any(|s| s == desc)))
+        {
+            let cost = self.furthest_insert_container_cost(pos).saturating_add(desc.len());
+            self.charge_alloc(cost)?;
+            self.push_furthest_infallible(pos, self.current_rule_name_id(), desc.to_string());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn note_failure_desc_unchecked(&mut self, pos: usize, desc: String) -> Result<(), RegexRuntimeError> {
+        if pos > self.furthest_pos || (self.furthest_expected.len() < 12 && !self.furthest_expected.contains(&desc)) {
+            let cost = self.furthest_insert_container_cost(pos).saturating_add(desc.len());
+            self.charge_alloc(cost)?;
+            self.push_furthest_infallible(pos, self.current_rule_name_id(), desc);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn note_failure_quoted_unchecked(&mut self, pos: usize, lit: &str) -> Result<(), RegexRuntimeError> {
+        if pos > self.furthest_pos || (self.furthest_expected.len() < 12 && !self.has_quoted_expected(lit)) {
+            let cost = self.furthest_insert_container_cost(pos).saturating_add(lit.len()).saturating_add(2);
+            self.charge_alloc(cost)?;
+            self.push_furthest_infallible(pos, self.current_rule_name_id(), format!("'{}'", lit));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn note_failure_rule_unchecked(&mut self, pos: usize, rule_name: &str) -> Result<(), RegexRuntimeError> {
+        if pos > self.furthest_pos || (self.furthest_expected.len() < 12 && !self.has_angle_expected(rule_name)) {
+            let cost = self.furthest_insert_container_cost(pos).saturating_add(rule_name.len()).saturating_add(2);
+            self.charge_alloc(cost)?;
+            self.push_furthest_infallible(pos, self.current_rule_name_id(), format!("<{}>", rule_name));
+        }
+        Ok(())
+    }
+
+    fn merge_expected_items(&mut self, items: &[String]) -> Result<(), RegexRuntimeError> {
+        for item in items {
+            if self.furthest_expected.len() >= 12 { break; }
+            if self.furthest_expected.contains(item) { continue; }
+            let cost = self.furthest_insert_container_cost(self.furthest_pos).saturating_add(item.len());
+            self.charge_alloc(cost)?;
+            self.push_furthest_infallible(self.furthest_pos, self.furthest_rule, item.clone());
+        }
+        Ok(())
+    }
+
+    fn merge_furthest(&mut self, sub_fp: usize, sub_fr: u32, sub_fe: SharedExpected) -> Result<(), RegexRuntimeError> {
+        if sub_fp > self.furthest_pos {
+            self.furthest_pos = sub_fp;
+            self.furthest_rule = sub_fr;
+            self.furthest_expected = sub_fe;
+        } else if sub_fp == self.furthest_pos {
+            if self.furthest_expected.is_empty() {
+                self.furthest_rule = sub_fr;
+                if !sub_fe.is_empty() {
+                    self.furthest_expected = sub_fe;
+                    return Ok(());
+                }
+            }
+            if !sub_fe.is_empty() && !Arc::ptr_eq(&self.furthest_expected, &sub_fe) {
+                self.merge_expected_items(&sub_fe)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_full_diag(&self, diag: bool) -> SavedFullDiag {
+        SavedFullDiag {
+            furthest_pos: self.furthest_pos, furthest_rule: self.furthest_rule,
+            furthest_expected: if diag { Arc::clone(&self.furthest_expected) } else { Arc::clone(&self.empty_expected) },
+            committed_fail: if diag { self.committed_fail.clone() } else { None },
+            goal_fail: if diag { self.goal_fail.clone() } else { None },
+        }
+    }
+
+    fn restore_full_diag(&mut self, d: SavedFullDiag) {
+        self.furthest_pos = d.furthest_pos; self.furthest_rule = d.furthest_rule;
+        self.furthest_expected = d.furthest_expected; self.committed_fail = d.committed_fail; self.goal_fail = d.goal_fail;
+    }
+
+    fn save_diag_inline(&self, diag: bool) -> Option<SavedDiag> {
+        (diag && (self.committed_fail.is_some() || self.goal_fail.is_some())).then(|| SavedDiag {
+            committed_fail: self.committed_fail.clone(), goal_fail: self.goal_fail.clone(),
+        })
+    }
+
+    fn clear_stale_diag_before(&mut self, pos: usize, saved_cf: Option<CommittedFail>, saved_gf: Option<SharedGoalFail>) {
+        if self.committed_fail.as_deref().is_some_and(|(p, _, _)| *p < pos) { self.committed_fail = saved_cf; }
+        if self.goal_fail.as_deref().is_some_and(|gf| gf.offset <= pos) { self.goal_fail = saved_gf; }
+    }
+
+    fn record_committed_cand(&mut self, pos: usize, rule_id: u32, expected: SharedExpected) -> Result<(), RegexRuntimeError> {
+        if self.diag_enabled && self.suppress_failures == 0 && self.committed_fail.as_deref().is_none_or(|(p, _, _)| pos >= *p) {
+            let payload_bytes = core::mem::size_of::<(usize, u32, SharedExpected)>().saturating_add(16);
+            self.charge_alloc(payload_bytes)?;
+            self.committed_fail = Some(Arc::new((pos, rule_id, expected)));
+        }
+        Ok(())
+    }
+
+    fn record_goal_fail(&mut self, offset: usize, rule: String, goal_desc: String, open_desc: String, open_offset: usize) -> Result<(), RegexRuntimeError> {
+        if self.diag_enabled && self.suppress_failures == 0 && self.goal_fail.as_deref().is_none_or(|prev| offset >= prev.offset) {
+            let payload_bytes = core::mem::size_of::<GoalFail>()
+                .saturating_add(16)
+                .saturating_add(rule.len())
+                .saturating_add(goal_desc.len())
+                .saturating_add(open_desc.len());
+            self.charge_alloc(payload_bytes)?;
+            self.goal_fail = Some(Arc::new(GoalFail { offset, rule, goal_desc, open_desc, open_offset }));
+            self.goal_fail_seq = self.goal_fail_seq.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    fn format_sanitized_quoted(&mut self, s: &str) -> Result<String, RegexRuntimeError> {
+        let mut est = 2usize;
+        for (idx, ch) in s.chars().enumerate() {
+            if idx >= 24 {
+                est += 3;
+                break;
+            }
+            est += match ch {
+                '\n' | '\r' | '\t' | '\0' => 2,
+                c if crate::regex::types::is_invisible_or_bidi(c) => {
+                    if (c as u32) <= 0xFF { 4 } else { 10 }
+                }
+                c => c.len_utf8(),
+            };
+        }
+        self.charge_alloc(est)?;
+        Ok(format!("'{}'", sanitize_display_snippet(s)))
+    }
+
+    fn format_opt_desc(&mut self, opt: Option<&str>, idx: u16) -> Result<String, RegexRuntimeError> {
+        match opt {
+            Some(l) => self.format_sanitized_quoted(l),
+            None => {
+                self.charge_alloc(6)?;
+                Ok(format!("${}", idx))
+            }
+        }
+    }
+
+    fn eval_goal_desc(&mut self, spec: &'a GoalDescSpec, open_slice: Option<(usize, usize)>) -> Result<String, RegexRuntimeError> {
+        self.tick()?;
+        match spec {
+            GoalDescSpec::Static(id) => {
+                let s = self.module.str_at(*id);
+                self.charge_alloc(s.len())?;
+                Ok(s.to_string())
+            }
+            GoalDescSpec::Param(idx) => {
+                let frame_arc = self.s.param_stack.last().and_then(|o| o.as_ref()).cloned();
+                let opt = frame_arc.as_deref().and_then(|f| f.get(*idx as usize)).map(String::as_str);
+                self.format_opt_desc(opt, *idx)
+            }
+            GoalDescSpec::Backref(idx) => {
+                let opt = self.current_backref(*idx as usize);
+                self.format_opt_desc(opt, *idx)
+            }
+            GoalDescSpec::Seq(items) => {
+                let frame_arc = self.s.param_stack.last().and_then(|o| o.as_ref()).cloned();
+                let (mut combined, mut combined_chars, mut all_lit) = (String::new(), 0usize, !items.is_empty());
+                for item in items {
+                    self.tick()?;
+                    let slice_opt: Option<&str> = match item {
+                        GoalSeqItem::RawLit(id) => Some(self.module.str_at(*id)),
+                        GoalSeqItem::Param(i) => frame_arc.as_deref().and_then(|f| f.get(*i as usize)).map(String::as_str),
+                        GoalSeqItem::Backref(i) => self.current_backref(*i as usize),
+                        GoalSeqItem::Other(_) => None,
+                    };
+                    if let Some(s) = slice_opt {
+                        if combined_chars < 25 {
+                            for ch in s.chars() {
+                                self.charge_alloc(ch.len_utf8())?;
+                                combined.push(ch);
+                                combined_chars += 1;
+                                if combined_chars >= 25 { break; }
+                            }
+                        }
+                    } else {
+                        all_lit = false;
+                        break;
+                    }
+                }
+                if all_lit && !combined.is_empty() {
+                    self.format_sanitized_quoted(&combined)
+                } else {
+                    let mut parts: Vec<String> = Vec::new();
+                    for item in items.iter().take(4) {
+                        self.tick()?;
+                        let p = match item {
+                            GoalSeqItem::RawLit(id) => self.format_sanitized_quoted(self.module.str_at(*id))?,
+                            GoalSeqItem::Param(i) => {
+                                let opt = frame_arc.as_deref().and_then(|f| f.get(*i as usize)).map(String::as_str);
+                                self.format_opt_desc(opt, *i)?
+                            }
+                            GoalSeqItem::Backref(i) => {
+                                let opt = self.current_backref(*i as usize);
+                                self.format_opt_desc(opt, *i)?
+                            }
+                            GoalSeqItem::Other(sub) => self.eval_goal_desc(sub, None)?,
+                        };
+                        self.charge_vec_push(&parts)?;
+                        parts.push(p);
+                    }
+                    if parts.is_empty() {
+                        let fallback = "closing goal";
+                        self.charge_alloc(fallback.len())?;
+                        return Ok(fallback.to_string());
+                    }
+                    let joined_len = parts
+                        .iter()
+                        .fold(parts.len().saturating_sub(1), |acc, s| acc.saturating_add(s.len()));
+                    self.charge_alloc(joined_len)?;
+                    Ok(parts.join(" "))
+                }
+            }
+            GoalDescSpec::OpenFallback { atom_desc: Some(id), .. } => {
+                let s = self.module.str_at(*id);
+                self.charge_alloc(s.len())?;
+                Ok(s.to_string())
+            }
+            GoalDescSpec::OpenFallback { atom_desc: None, fallback } => {
+                if let Some((s, e)) = open_slice {
+                    let slice = self.input.get(s..e).unwrap_or("");
+                    if !slice.is_empty() {
+                        return self.format_sanitized_quoted(slice);
+                    }
+                }
+                self.eval_goal_desc(fallback, None)
+            }
+        }
+    }
+
+    pub(super) fn build_parse_error(&self, start_rule: &str) -> ParseError {
+        if let Some(gf) = self.goal_fail.as_deref() {
+            if gf.offset >= self.furthest_pos && self.committed_fail.as_deref().is_none_or(|(cp, _, _)| gf.offset >= *cp) {
+                let ((line, col), (ol, oc)) = (line_col_at(self.input, gf.offset), line_col_at(self.input, gf.open_offset));
+                let found = format_found_at(self.input, gf.offset);
+                let rule = if gf.rule.is_empty() { start_rule.to_string() } else { gf.rule.clone() };
+                let message = format!("Expected closing {} (to match {} at line {}:{}) in <{}> at line {}:{} (found {})", gf.goal_desc, gf.open_desc, ol, oc, rule, line, col, found);
+                return ParseError { kind: ParseErrorKind::ParseError, offset: gf.offset, line, col, rule, expected: vec![gf.goal_desc.clone()], found, committed: true, message };
+            }
+        }
+        let (offset, rule, expected, committed) = if let Some((p, r_id, exp)) = self.committed_fail.as_deref() {
+            (*p, self.module.str_at(*r_id).to_string(), exp.as_ref().clone(), true)
+        } else {
+            let r_str = self.module.str_at(self.furthest_rule);
+            (self.furthest_pos, if r_str.is_empty() { start_rule.to_string() } else { r_str.to_string() }, self.furthest_expected.as_ref().clone(), false)
+        };
+        let ((line, col), found) = (line_col_at(self.input, offset), format_found_at(self.input, offset));
+        let message = if expected.is_empty() {
+            format!("Parse failed in <{}> at line {}:{} (found {})", rule, line, col, found)
+        } else {
+            format!("Expected {} in <{}> at line {}:{} (found {})", expected.join(" or "), rule, line, col, found)
+        };
+        ParseError { kind: ParseErrorKind::ParseError, offset, line, col, rule, expected, found, committed, message }
+    }
+
+    fn merge_commit_diag_no_record(&mut self, is_rule_cut: bool, saved: CommitSavedDiag) -> Result<(), RegexRuntimeError> {
+        let post_pos = self.furthest_pos;
+        let post_rule = core::mem::replace(&mut self.furthest_rule, saved.furthest_rule);
+        let post_expected = core::mem::replace(&mut self.furthest_expected, saved.furthest_expected);
+        self.furthest_pos = saved.furthest_pos;
+        if post_pos > self.furthest_pos && !post_expected.is_empty() {
+            self.furthest_pos = post_pos;
+            self.furthest_rule = post_rule;
+            self.furthest_expected = post_expected;
+        } else if !is_rule_cut && post_pos == self.furthest_pos && !post_expected.is_empty() {
+            if self.furthest_expected.is_empty() {
+                self.furthest_expected = post_expected;
+            } else if !Arc::ptr_eq(&self.furthest_expected, &post_expected) {
+                self.merge_expected_items(&post_expected)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_commit_diag_and_record(&mut self, is_rule_cut: bool, saved: CommitSavedDiag, record_cut: bool) -> Result<(), RegexRuntimeError> {
+        if !record_cut {
+            return self.merge_commit_diag_no_record(is_rule_cut, saved);
+        }
+        let post_pos = self.furthest_pos;
+        let post_rule = core::mem::replace(&mut self.furthest_rule, saved.furthest_rule);
+        let post_expected = core::mem::replace(&mut self.furthest_expected, saved.furthest_expected);
+        self.furthest_pos = saved.furthest_pos;
+        if post_pos > self.furthest_pos && !post_expected.is_empty() {
+            self.furthest_pos = post_pos;
+            self.furthest_rule = post_rule;
+            self.furthest_expected = Arc::clone(&post_expected);
+        } else if !is_rule_cut && post_pos == self.furthest_pos && !post_expected.is_empty() {
+            if self.furthest_expected.is_empty() {
+                self.furthest_expected = Arc::clone(&post_expected);
+            } else if !Arc::ptr_eq(&self.furthest_expected, &post_expected) {
+                self.merge_expected_items(&post_expected)?;
+            }
+        }
+        self.record_committed_cand(post_pos, post_rule, post_expected)
+    }
+
+    fn recycle_quant_greedy(&mut self, mut state: Box<QuantGreedyState>) {
+        if self.s.quant_greedy_pool.len() < 8 { state.checkpoints.clear(); self.s.quant_greedy_pool.push(state); }
+    }
+
+    #[inline]
+    fn pop_frame_side_state<const DIAG: bool>(&mut self, frame: Frame) -> Result<(), RegexRuntimeError> {
+        match frame {
+            Frame::CommitGuard { is_rule_cut, saved_diag, .. } => {
+                self.commit_guard_count -= 1;
+                if DIAG {
+                    if let Some(sd) = saved_diag {
+                        self.merge_commit_diag_no_record(is_rule_cut, *sd)?;
+                    }
+                }
+            }
+            Frame::QuantSimpleGreedy(state) => self.recycle_quant_greedy(state),
+            Frame::Alt { idx } => self.pop_alt_frame(idx),
+            Frame::QuantRatchet { idx } => self.s.quant_ratchet_stack.truncate(idx as usize),
+            Frame::Lookahead { idx } => self.s.lookahead_stack.truncate(idx as usize),
+            Frame::RuleCall { call_idx } => {
+                let s = self.s.call_stack[call_idx as usize];
+                self.s.call_stack.truncate(call_idx as usize);
+                if s.diag_idx != DIAG_NONE { self.s.call_diag_stack.truncate(s.diag_idx as usize); }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn cleanup_frames_above<const DIAG: bool>(&mut self, barrier_fidx: usize) -> Result<(), RegexRuntimeError> {
+        while self.s.frames.len() > barrier_fidx + 1 {
+            if let Some(frame) = self.s.frames.pop() { self.pop_frame_side_state::<DIAG>(frame)?; }
+        }
+        Ok(())
+    }
+
+    fn cleanup_frames_above_dyn(&mut self, diag: bool, barrier_fidx: usize) -> Result<(), RegexRuntimeError> {
+        if diag { self.cleanup_frames_above::<true>(barrier_fidx) } else { self.cleanup_frames_above::<false>(barrier_fidx) }
+    }
+
+    fn cleanup_frames_to(&mut self, target_len: usize) {
+        while self.s.frames.len() > target_len {
+            if let Some(frame) = self.s.frames.pop() { let _ = self.pop_frame_side_state::<false>(frame); }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_frames_on_err<const DIAG: bool>(&mut self, target_len: usize) {
+        while self.s.frames.len() > target_len {
+            if let Some(frame) = self.s.frames.pop() {
+                match frame {
+                    Frame::RuleCall { call_idx } => {
+                        let s = self.s.call_stack[call_idx as usize];
+                        self.s.call_stack.truncate(call_idx as usize);
+                        self.restore_rule_call_state(s);
+                        if s.diag_idx != DIAG_NONE && (s.diag_idx as usize) < self.s.call_diag_stack.len() {
+                            self.s.call_diag_stack.truncate(s.diag_idx as usize + 1);
+                            let _ = self.pop_call_diag(DIAG, s);
+                        }
+                    }
+                    Frame::ConjDriverNonZero(mut state) => {
+                        self.trace_enabled = state.orig_trace;
+                        self.suppress_failures = state.orig_suppress;
+                        if DIAG && state.replaying_trace {
+                            if let Some((_, fd, gs)) = state.post_replay.take() {
+                                self.restore_full_diag(fd);
+                                self.goal_fail_seq = gs;
+                            }
+                        }
+                    }
+                    Frame::ConjDriverZero(state) => {
+                        self.suppress_failures = state.orig_suppress;
+                    }
+                    Frame::ConjExact(state) => {
+                        self.suppress_failures = state.orig_suppress;
+                    }
+                    Frame::Lookahead { idx } => {
+                        if (idx as usize) < self.s.lookahead_stack.len() {
+                            self.s.lookahead_stack.truncate(idx as usize + 1);
+                            let st = self.s.lookahead_stack.pop().unwrap();
+                            self.restore_lookahead(DIAG, st);
+                        }
+                    }
+                    Frame::FlagsUndoBegin => {
+                        if let Some((pf, _)) = self.s.flags_open.pop() {
+                            self.flags = pf;
+                        }
+                    }
+                    Frame::FlagsUndoEnd { prev_flags, new_flags } => {
+                        self.flags = new_flags;
+                        self.s.flags_open.push((prev_flags, new_flags));
+                    }
+                    other => { let _ = self.pop_frame_side_state::<false>(other); }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn match_lit(&mut self, lit: &str, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
+        match_literal_budgeted(self.input, self.match_end, lit, pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)
+    }
+
+    #[inline]
+    fn scan_fast_atom<const DIAG: bool>(&mut self, q: QuantSpec, pos: usize) -> Result<RepeatScanResult, RegexRuntimeError> {
+        let atom = q.fast_atom.unwrap();
+        let scan = scan_repeat_atom(self.module, atom, self.input, self.match_end, pos, q.max, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?;
+        if DIAG && scan.stopped_by_mismatch { self.note_failure_op(scan.end_pos, atom.to_op())?; }
+        Ok(scan)
+    }
+
+    /// Shared atomic instruction executor used by both `exec.rs` and `ltm.rs`.
+    #[inline]
+    pub(super) fn exec_atomic_op<const LTM: bool, const DIAG: bool>(&mut self, op: Op, pos: usize) -> Result<AtomicOutcome, RegexRuntimeError> {
+        let (matched, lit_kind) = match op {
+            Op::LitAsciiByte(b) => (match_ascii_byte_budgeted(self.input, self.match_end, b, pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?, AtomicLitKind::Literal),
+            Op::Lit(lit_id) => (self.match_lit(self.module.lit(lit_id), pos)?, AtomicLitKind::Literal),
+            Op::AnyChar => (next_unit_end_budgeted(self.input, pos, self.match_end, self.flags.ascii, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
+            Op::LogicalNewline => (match_logical_newline(self.input, self.match_end, pos, self.flags.ascii), AtomicLitKind::NonLiteral),
+            Op::NotNewline => (match_not_newline(self.input, self.match_end, pos, self.flags.ascii, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
+            Op::Anchor(anchor) => (check_anchor(self.input, self.slice_ctx, anchor, pos, self.flags.ascii, &mut self.step_budget)?.then_some(pos), AtomicLitKind::ZeroWidth),
+            Op::CharBuiltin(cls) | Op::BuiltinOrRule { class: cls, override_rid: None } => (match_builtin(self.input, self.match_end, self.slice_ctx, cls, pos, self.flags, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
+            Op::NegBuiltin(cls) => (match_neg_builtin(self.input, self.match_end, cls, pos, self.flags, &mut self.step_budget)?, AtomicLitKind::NonLiteral),
+            Op::Class(id) => (match_char_set(self.input, self.match_end, &self.module.char_sets[id as usize], pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?, AtomicLitKind::NonLiteral),
+            Op::CompositeClass(id) => (match_composite_class(self.input, self.match_end, &self.module.composite_classes[id as usize], pos, self.flags, &mut self.step_budget, self.alloc_budget, self.alloc_used)?, AtomicLitKind::NonLiteral),
+            Op::SigSpace { ws_rid: None } => return Ok(match match_default_ws(self.input, self.match_end, self.slice_ctx, pos, self.flags.ascii, &mut self.step_budget)? {
+                Some(end) => AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::NonLiteral },
+                None => { if DIAG { self.note_failure_desc_ref(pos, "<ws>")?; } AtomicOutcome::Fail }
+            }),
+            Op::MatchParam(idx) => {
+                let frame_arc = self.s.param_stack.last().and_then(|o| o.as_ref()).cloned();
+                let Some(lit) = frame_arc.as_deref().and_then(|f| f.get(idx as usize)).map(String::as_str) else {
+                    if !LTM && DIAG && self.can_note_failure(pos) { self.note_failure_desc_unchecked(pos, format!("${}", idx))?; }
+                    return Ok(AtomicOutcome::Fail);
+                };
+                return Ok(match self.match_lit(lit, pos)? {
+                    Some(end) => AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::Literal },
+                    None => { if DIAG && self.can_note_failure(pos) { self.note_failure_quoted_unchecked(pos, lit)?; } AtomicOutcome::Fail }
+                });
+            }
+            Op::Backref(idx) => {
+                let Some(lit) = self.current_backref(idx as usize) else {
+                    if LTM { return Ok(AtomicOutcome::UnsetBackref); }
+                    if DIAG && self.can_note_failure(pos) { self.note_failure_desc_unchecked(pos, format!("${}", idx))?; }
+                    return Ok(AtomicOutcome::Fail);
+                };
+                return Ok(match self.match_lit(lit, pos)? {
+                    Some(end) => AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::NonLiteral },
+                    None => { if DIAG && self.can_note_failure(pos) { self.note_failure_desc_unchecked(pos, format!("'{}'", sanitize_display_snippet(lit)))?; } AtomicOutcome::Fail }
+                });
+            }
+            Op::ParamEq { index, rhs_is_param, positive, rhs } => {
+                return Ok(if self.eval_param_eq(index, rhs_is_param, rhs, positive)? { AtomicOutcome::Matched { end: pos, lit_kind: AtomicLitKind::ZeroWidth } } else { AtomicOutcome::Fail });
+            }
+            Op::CallBuiltinSubrule { class, name_id, flags } => {
+                let hit = match_builtin(self.input, self.match_end, self.slice_ctx, class, pos, self.flags, &mut self.step_budget)?;
+                return Ok(if (flags & CALL_FLAG_ZERO_WIDTH) != 0 {
+                    if hit.is_some() != ((flags & CALL_FLAG_NEGATED) != 0) { AtomicOutcome::Matched { end: pos, lit_kind: AtomicLitKind::ZeroWidth } } else { AtomicOutcome::Fail }
+                } else if let Some(end) = hit {
+                    AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::NonLiteral }
+                } else {
+                    if !LTM && DIAG && self.can_note_failure(pos) { self.note_failure_rule_unchecked(pos, self.module.str_at(name_id))?; }
+                    AtomicOutcome::Fail
+                });
+            }
+            _ => unreachable!("non-atomic op passed to exec_atomic_op"),
+        };
+        match matched {
+            Some(end) => Ok(AtomicOutcome::Matched { end, lit_kind }),
+            None => { if DIAG { self.note_failure_op(pos, op)?; } Ok(AtomicOutcome::Fail) }
+        }
+    }
+
+    pub(super) fn run_sub_region<const TRACE: bool, const FLAT: bool, const DIAG: bool>(
+        &mut self, start_pc: Pc, start_pos: usize, target_end: Option<usize>,
+    ) -> Result<MatchSignal, RegexRuntimeError> {
+        let barrier_fidx = check_u32_idx(self.s.frames.len())? as usize;
+        check_u32_idx(self.s.sub_open.len())?;
+        let delta = vec_push_delta_bytes(&self.s.frames).saturating_add(vec_push_delta_bytes(&self.s.sub_open));
+        if delta > 0 { self.charge_alloc(delta)?; }
+        let heights = self.open_heights();
+        self.s.frames.push(Frame::SubVmBarrier { target_end, heights });
+        self.s.sub_open.push(barrier_fidx);
+        let res = self.run_loop::<TRACE, FLAT, DIAG>(start_pc, start_pos);
+        if res.is_err() { self.unwind_frames_on_err::<DIAG>(barrier_fidx); self.truncate_open_heights(heights, false); }
+        res
+    }
+
+    pub(super) fn run_sub_region_dynamic(&mut self, start_pc: Pc, start_pos: usize, target_end: Option<usize>) -> Result<MatchSignal, RegexRuntimeError> {
+        if self.flat_spans { self.run_sub_region::<false, true, false>(start_pc, start_pos, target_end) }
+        else if self.diag_enabled { self.run_sub_region::<false, false, true>(start_pc, start_pos, target_end) }
+        else { self.run_sub_region::<false, false, false>(start_pc, start_pos, target_end) }
+    }
+
+    pub(super) fn run_subrule_from_ltm(&mut self, rid: RuleId, call_flags: u8, args: &[VmRuleArg], pos: usize) -> Result<MatchSignal, RegexRuntimeError> {
+        if self.sub_vm_depth >= MAX_SUB_VM_DEPTH { return Err(RegexRuntimeError::MaxDepthExceeded); }
+        self.sub_vm_depth += 1;
+        let prev_trace = core::mem::replace(&mut self.trace_enabled, false);
+        let heights = self.open_heights();
+        let res = (|| {
+            let barrier_fidx = check_u32_idx(self.s.frames.len())? as usize;
+            check_u32_idx(self.s.sub_open.len())?;
+            let delta = vec_push_delta_bytes(&self.s.frames).saturating_add(vec_push_delta_bytes(&self.s.sub_open));
+            if delta > 0 { self.charge_alloc(delta)?; }
+            self.s.frames.push(Frame::SubVmBarrier { target_end: None, heights });
+            self.s.sub_open.push(barrier_fidx);
+            let ret_pc = self.module.return_pc;
+            debug_assert_eq!(self.module.ops[ret_pc as usize], Op::Return);
+            let diag = self.diag_enabled && !self.flat_spans;
+            let run = match self.enter_rule_call_dyn(false, diag, rid, call_flags, args, false, pos, CallReturnTarget::Pc(ret_pc)) {
+                Ok(Some(ep)) if self.flat_spans => self.run_loop::<false, true, false>(ep, pos),
+                Ok(Some(ep)) if self.diag_enabled => self.run_loop::<false, false, true>(ep, pos),
+                Ok(Some(ep)) => self.run_loop::<false, false, false>(ep, pos),
+                Ok(None) => {
+                    self.cleanup_frames_to(barrier_fidx); self.truncate_open_heights(heights, false);
+                    Ok(if (call_flags & CALL_FLAG_NEGATED) != 0 { MatchSignal::Matched(pos) } else { MatchSignal::Fail })
+                }
+                Err(e) => Err(e),
+            };
+            if run.is_err() {
+                if diag { self.unwind_frames_on_err::<true>(barrier_fidx); }
+                else { self.unwind_frames_on_err::<false>(barrier_fidx); }
+                self.truncate_open_heights(heights, false);
+            }
+            run
+        })();
+        self.trace_enabled = prev_trace;
+        self.sub_vm_depth -= 1;
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_lookbehind_vm(
+        eng: &Vm<'a>, rem_depth: usize, pos: usize, has_backref: bool,
+        lb_params: Vec<Option<Arc<[String]>>>, lb_pos: Vec<PosEntry>, scratch: VmScratch,
+    ) -> Box<Vm<'a>> {
+        let mut sub = Box::new(Vm::with_scratch(
+            eng.module, eng.input, eng.current_rule_id, eng.step_budget, rem_depth,
+            eng.alloc_budget.saturating_sub(eng.alloc_used), false, false, false, scratch,
+        ));
+        sub.flags = eng.flags;
+        sub.match_end = pos.min(eng.match_end);
+        sub.max_lookbehind_bytes = eng.max_lookbehind_bytes;
+        sub.slice_ctx = eng.slice_ctx;
+        sub.s.param_stack = lb_params;
+        sub.record_pos_in_flat = eng.record_pos_in_flat || has_backref;
+        sub.s.pos_trail = lb_pos;
+        sub.suppress_failures = 1;
+        sub.sub_vm_depth = eng.sub_vm_depth.saturating_add(1);
+        sub
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn match_lookbehind(&mut self, lb_id: u32, pos: usize) -> Result<bool, RegexRuntimeError> {
+        if self.sub_vm_depth >= MAX_SUB_VM_DEPTH { return Err(RegexRuntimeError::MaxDepthExceeded); }
+        let meta = self.module.lookbehinds[lb_id as usize];
+        let rem_depth = self.max_depth.saturating_sub(self.rule_depth.saturating_add(1));
+        if rem_depth == 0 { return Err(RegexRuntimeError::MaxDepthExceeded); }
+        let prefix = &self.input[..pos];
+
+        if !self.flags.ignore_case {
+            if let Some(lit_id) = meta.lit_fast_id {
+                let lit = self.module.lit(lit_id);
+                self.tick()?;
+                if self.flags.ascii {
+                    if self.max_lookbehind_bytes.is_some_and(|c| lit.len() > c) || lit.len() > pos { return Ok(false); }
+                    self.tick_n(lit.len() / 64)?;
+                    return Ok(prefix.ends_with(lit));
+                }
+                if lit.is_empty() { return Ok(true); }
+                if self.max_lookbehind_bytes.is_none_or(|c| lit.len() <= c) && lit.len() <= pos {
+                    let mut flat_safe = true;
+                    for (ci, chunk) in lit.as_bytes().chunks(64).enumerate() {
+                        if ci > 0 { self.tick()?; }
+                        if !chunk.iter().all(|&b| b < 0x80 && !matches!(b, b'\r' | b';' | b'K' | b'`')) { flat_safe = false; break; }
+                    }
+                    if flat_safe {
+                        let start = pos - lit.len();
+                        if !bytes_eq_budgeted(&prefix.as_bytes()[start..], lit.as_bytes(), &mut self.step_budget)? { return Ok(false); }
+                        if start == 0 || matches!((prefix[..start].chars().next_back(), lit.chars().next()), (Some(p), Some(f)) if is_guaranteed_grapheme_break(p, f)) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        let min_start = self.max_lookbehind_bytes.map_or(0, |c| pos.saturating_sub(c));
+        let mut lb_pos = Vec::new();
+        if let Some(max_idx) = meta.max_br {
+            for slot in 0..=(max_idx as usize).min(255) {
+                if let Some((s, e)) = self.current_backref_span(slot) {
+                    self.charge_alloc(core::mem::size_of::<PosEntry>())?;
+                    lb_pos.push(PosEntry { scope_id: 0, slot: slot as u16, start: s, end: e });
+                }
+            }
+        }
+        let needed_pos = lb_pos.len();
+        let mut lb_params = match self.s.param_stack.last().cloned().flatten() {
+            Some(frame) => { self.charge_alloc(core::mem::size_of::<Option<Arc<[String]>>>())?; vec![Some(frame)] }
+            None => Vec::new(),
+        };
+        let mut sub_scratch = Box::new(VmScratch::default());
+        let mut try_start = |eng: &mut Vm<'a>, start: usize| -> Result<bool, RegexRuntimeError> {
+            eng.tick()?;
+            let mut sub = Self::alloc_lookbehind_vm(
+                eng, rem_depth, pos, meta.max_br.is_some(),
+                core::mem::take(&mut lb_params), core::mem::take(&mut lb_pos),
+                core::mem::take(&mut *sub_scratch),
+            );
+            let res = sub.run_sub_region::<false, false, false>(meta.body_pc, start, Some(pos));
+            eng.step_budget = sub.step_budget;
+            let sub_alloc = sub.alloc_used;
+            sub.s.pos_trail.truncate(needed_pos);
+            lb_pos = core::mem::take(&mut sub.s.pos_trail);
+            lb_params = core::mem::take(&mut sub.s.param_stack);
+            *sub_scratch = sub.into_scratch();
+            eng.charge_alloc(sub_alloc)?;
+            Ok(matches!(res?, MatchSignal::Matched(e) if e == pos))
+        };
+
+        let floor_boundary = |mut idx: usize| { while idx > 0 && !prefix.is_char_boundary(idx) { idx -= 1; } idx };
+        let ascii_fast = self.flags.ascii || (pos.saturating_sub(min_start) <= 256 && {
+            let ws = floor_boundary(min_start.saturating_sub(1));
+            self.tick_n(pos.saturating_sub(ws) / 64)?;
+            is_flat_ascii(&prefix[ws..pos])
+        });
+        if ascii_fast {
+            for start in core::iter::once(pos).chain(prefix.char_indices().rev().map(|(i, _)| i).take_while(|&i| i >= min_start)) {
+                if try_start(self, start)? { return Ok(true); }
+            }
+        } else {
+            let resync_floor = floor_boundary(self.max_lookbehind_bytes.map_or(0, |c| min_start.saturating_sub(c)));
+            let scan = resync_grapheme_start_budgeted(prefix, resync_floor, floor_boundary(min_start), &mut self.step_budget)?;
+            let (mut starts, mut cur, mut fwd) = (Vec::new(), scan, 0usize);
+            while cur < pos {
+                if cur >= min_start { self.charge_alloc(core::mem::size_of::<usize>())?; starts.push(cur); }
+                match next_grapheme_end_budgeted(prefix, cur, &mut fwd, &mut self.step_budget).map_err(|_| RegexRuntimeError::StepBudgetExceeded)? {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            self.charge_alloc(core::mem::size_of::<usize>())?;
+            starts.push(pos);
+            for &start in starts.iter().rev() { if try_start(self, start)? { return Ok(true); } }
+        }
+        Ok(false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_call_diag_infallible(&mut self, diag: bool, zero_width: bool, rid: RuleId, pos: usize) {
+        let rule = self.module.rule(rid);
+        let entry = RuleCallDiag {
+            outer_furthest_pos: self.furthest_pos,
+            outer_furthest_rule: if diag { core::mem::replace(&mut self.furthest_rule, rule.name_id) } else { 0 },
+            outer_furthest_expected: if diag {
+                core::mem::replace(&mut self.furthest_expected, Arc::clone(&self.empty_expected))
+            } else {
+                Arc::clone(&self.empty_expected)
+            },
+            saved_committed: (diag && zero_width).then(|| self.committed_fail.clone()),
+            saved_goal: (diag && zero_width).then(|| self.goal_fail.clone()),
+            prev_goal_seq: self.goal_fail_seq,
+        };
+        if diag { self.furthest_pos = pos; }
+        self.s.call_diag_stack.push(entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_rule_call_dyn(
+        &mut self, trace: bool, diag: bool, rid: RuleId, call_flags: u8,
+        args: &[VmRuleArg], forward_active: bool, pos: usize, return_target: CallReturnTarget,
+    ) -> Result<Option<Pc>, RegexRuntimeError> {
+        match (trace, diag) {
+            (true, true) => self.enter_rule_call::<true, true>(rid, call_flags, args, forward_active, pos, return_target),
+            (false, true) => self.enter_rule_call::<false, true>(rid, call_flags, args, forward_active, pos, return_target),
+            (true, false) => self.enter_rule_call::<true, false>(rid, call_flags, args, forward_active, pos, return_target),
+            (false, false) => self.enter_rule_call::<false, false>(rid, call_flags, args, forward_active, pos, return_target),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_rule_call<const TRACE: bool, const DIAG: bool>(
+        &mut self, rid: RuleId, call_flags: u8, args: &[VmRuleArg],
+        forward_active: bool, pos: usize, return_target: CallReturnTarget,
+    ) -> Result<Option<Pc>, RegexRuntimeError> {
+        if self.rule_depth >= self.max_depth { return Err(RegexRuntimeError::MaxDepthExceeded); }
+        let (silent, zero_width, negated, ws_wrapper) = (
+            (call_flags & CALL_FLAG_SILENT) != 0, (call_flags & CALL_FLAG_ZERO_WIDTH) != 0,
+            (call_flags & CALL_FLAG_NEGATED) != 0, (call_flags & CALL_FLAG_WS_WRAPPER) != 0,
+        );
+        let rule = self.module.rule(rid);
+        let no_args = if forward_active { self.s.param_stack.last().is_none_or(Option::is_none) } else { args.is_empty() };
+        if !zero_width && !negated && !DIAG && !TRACE && !ws_wrapper && no_args && self.module.use_first_sets
+            && !first_set_may_match_at(self.input, self.match_end, rule.first_set, pos)
+        {
+            return Ok(None);
+        }
+        let Some(eval_args) = self.eval_param_frame(args, forward_active)? else { return Ok(None) };
+
+        // Pre-check all stack indices and combined allocation deltas before mutating VM state.
+        let need_diag_slot = DIAG || TRACE;
+        let diag_idx = if need_diag_slot { check_u32_idx(self.s.call_diag_stack.len())? } else { DIAG_NONE };
+        let call_idx = check_u32_idx(self.s.call_stack.len())?;
+        let fidx = check_u32_idx(self.s.frames.len())? as usize;
+        check_u32_idx(self.s.sub_open.len())?;
+        let total_delta = (if need_diag_slot { vec_push_delta_bytes(&self.s.call_diag_stack) } else { 0 })
+            .saturating_add(vec_push_delta_bytes(&self.s.param_stack))
+            .saturating_add(vec_push_delta_bytes(&self.s.call_stack))
+            .saturating_add(vec_push_delta_bytes(&self.s.frames))
+            .saturating_add(vec_push_delta_bytes(&self.s.sub_open));
+        if TRACE && self.trace_enabled && !silent {
+            self.push_trace(TraceEvent {
+                kind: TraceEventKind::Enter, rule: self.module.str_at(rule.name_id).to_string(),
+                depth: self.rule_depth + 1, offset: pos, end: pos,
+                detail: self.module.str_at(rule.source_id).to_string(), captures: BTreeMap::new(),
+            })?;
+        }
+        if total_delta > 0 { self.charge_alloc(total_delta)?; }
+        if need_diag_slot { self.push_call_diag_infallible(DIAG, zero_width, rid, pos); }
+
+        let sub_mark = self.mark();
+        let prev_flags = core::mem::replace(&mut self.flags, rule.flags);
+        self.cap_start_override = None; self.cap_end_override = None;
+        let prev_rule_id = core::mem::replace(&mut self.current_rule_id, rid);
+        let prev_pos_base = core::mem::replace(&mut self.pos_base, sub_mark.pos_len as usize) as u32;
+        let prev_pos_scope = core::mem::replace(&mut self.active_pos_scope, 0);
+        self.next_pos_scope = 1;
+        let prev_record_pos = core::mem::replace(&mut self.record_pos_in_flat, rule.has_backrefs);
+        self.rule_depth += 1;
+        self.s.param_stack.push(eval_args);
+        if negated || ws_wrapper { self.suppress_failures += 1; }
+        let heights = self.open_heights();
+        self.s.call_stack.push(RuleCallFrame {
+            rid, call_flags, prev_flags, prev_record_pos, prev_rule_id, prev_pos_base, prev_pos_scope, diag_idx, start_pos: pos, return_target, sub_mark, heights,
+        });
+        self.s.frames.push(Frame::RuleCall { call_idx });
+        self.s.sub_open.push(fidx);
+        Ok(Some(rule.entry_pc))
+    }
+
+    #[inline]
+    fn restore_rule_call_state(&mut self, s: RuleCallFrame) {
+        self.truncate_open_heights(s.heights, false);
+        if (s.call_flags & (CALL_FLAG_NEGATED | CALL_FLAG_WS_WRAPPER)) != 0 { self.suppress_failures -= 1; }
+        self.rule_depth -= 1; self.s.param_stack.pop();
+        self.pos_base = s.prev_pos_base as usize; self.active_pos_scope = s.prev_pos_scope;
+        self.next_pos_scope = s.sub_mark.next_pos_scope; self.record_pos_in_flat = s.prev_record_pos;
+        self.flags = s.prev_flags; self.cap_start_override = s.sub_mark.cap_start();
+        self.cap_end_override = s.sub_mark.cap_end(); self.current_rule_id = s.prev_rule_id;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_call_diag(&mut self, diag: bool, s: RuleCallFrame) -> (usize, u32, SharedExpected, u64) {
+        if s.diag_idx == DIAG_NONE { return (s.start_pos, 0, Arc::clone(&self.empty_expected), 0); }
+        let d = self.s.call_diag_stack.pop().unwrap();
+        let sfp = self.furthest_pos;
+        let sfr = if diag { core::mem::replace(&mut self.furthest_rule, d.outer_furthest_rule) } else { 0 };
+        let sfe = if diag { core::mem::replace(&mut self.furthest_expected, d.outer_furthest_expected) } else { Arc::clone(&self.empty_expected) };
+        if diag {
+            self.furthest_pos = d.outer_furthest_pos;
+            if let Some(prev_cf) = d.saved_committed { self.committed_fail = prev_cf; }
+            if let Some(prev_gf) = d.saved_goal { self.goal_fail = prev_gf; }
+        }
+        (sfp, sfr, sfe, d.prev_goal_seq)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_rule_call_cst(&mut self, trace: bool, s: RuleCallFrame, node_start: usize, node_end: usize) -> Result<(), RegexRuntimeError> {
+        let (cap_start, child_start) = (s.sub_mark.cap_len as usize, s.sub_mark.child_len as usize);
+        let pre_est = self.s.cap_trail[cap_start..].iter().fold(
+            self.s.child_trail.len().saturating_sub(child_start).saturating_mul(core::mem::size_of::<SpanNode>()),
+            |acc, &(k_id, _, _)| acc.saturating_add(self.module.str_at(k_id).len().saturating_mul(2)).saturating_add(96),
+        );
+        if pre_est > 0 { self.charge_alloc(pre_est)?; }
+        let mut sub_caps = BTreeMap::new();
+        let mut sub_caps_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+        for (k_id, cs, ce) in self.s.cap_trail.drain(cap_start..) {
+            let k = self.module.str_at(k_id).to_string();
+            sub_caps_all.entry(k.clone()).or_default().push((cs, ce));
+            sub_caps.insert(k, (cs, ce));
+        }
+        self.s.pos_trail.truncate(s.sub_mark.pos_len as usize);
+        self.s.alias_undo.truncate(s.sub_mark.alias_undo_len as usize);
+        let sub_children: Vec<SpanNode> = self.s.child_trail.drain(child_start..).collect();
+        let rule_name_id = self.module.rule(s.rid).name_id;
+        let rule_name = self.module.str_at(rule_name_id);
+        if trace && self.trace_enabled {
+            self.push_trace_from_map(TraceEventKind::Match, rule_name, self.rule_depth + 1, node_start, node_end, (node_start, node_end), &sub_caps)?;
+        }
+        self.push_cap(rule_name_id, node_start, node_end)?;
+        self.push_child(SpanNode { rule: rule_name.to_string(), alias: None, start: node_start, end: node_end, captures: sub_caps, captures_all: sub_caps_all, children: sub_children })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_rule_call_diag_trace(&mut self, trace: bool, diag: bool, s: RuleCallFrame) -> Result<(), RegexRuntimeError> {
+        let (silent, zero_width, negated, ws_wrapper) = (
+            (s.call_flags & CALL_FLAG_SILENT) != 0, (s.call_flags & CALL_FLAG_ZERO_WIDTH) != 0,
+            (s.call_flags & CALL_FLAG_NEGATED) != 0, (s.call_flags & CALL_FLAG_WS_WRAPPER) != 0,
+        );
+        let (sub_fp, sub_fr, sub_fe, prev_goal_seq) = self.pop_call_diag(diag, s);
+        let rule_name = self.module.str_at(self.module.rule(s.rid).name_id);
+        if zero_width {
+            if !negated && diag && self.can_note_failure(s.start_pos) { self.note_failure_rule_unchecked(s.start_pos, rule_name)?; }
+            return Ok(());
+        }
+        if ws_wrapper {
+            if diag { self.note_failure_desc_ref(s.start_pos, "<ws>")?; }
+            return Ok(());
+        }
+        if diag && self.suppress_failures == 0 {
+            if !sub_fe.is_empty() { self.merge_furthest(sub_fp, sub_fr, Arc::clone(&sub_fe))?; }
+            else if self.can_note_failure(s.start_pos) { self.note_failure_rule_unchecked(s.start_pos, rule_name)?; }
+        }
+        if trace && self.trace_enabled && !silent {
+            let goal_detail = (self.goal_fail_seq != prev_goal_seq).then(|| {
+                self.goal_fail.as_ref().and_then(|gf| {
+                    (gf.rule == rule_name && gf.offset >= sub_fp.max(s.start_pos)).then(|| {
+                        let (ol, oc) = line_col_at(self.input, gf.open_offset);
+                        (gf.offset, format!("expected closing {} (to match {} at line {}:{})", gf.goal_desc, gf.open_desc, ol, oc))
+                    })
+                })
+            }).flatten();
+            let (fail_end, detail) = match goal_detail {
+                Some(pair) => pair,
+                None if sub_fe.is_empty() => (sub_fp.max(s.start_pos), String::new()),
+                None => {
+                    let est_detail = sub_fe.iter().fold(
+                        9usize.saturating_add(sub_fe.len().saturating_sub(1).saturating_mul(4)),
+                        |acc, item| acc.saturating_add(item.len()),
+                    );
+                    let est_total = self.alloc_used
+                        .saturating_add(rule_name.len())
+                        .saturating_add(est_detail)
+                        .saturating_add(96);
+                    if est_total > self.alloc_budget {
+                        return Err(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget));
+                    }
+                    (sub_fp.max(s.start_pos), format!("expected {}", sub_fe.join(" or ")))
+                }
+            };
+            self.push_trace(TraceEvent { kind: TraceEventKind::Fail, rule: rule_name.to_string(), depth: self.rule_depth + 1, offset: s.start_pos, end: fail_end, detail, captures: BTreeMap::new() })?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn return_rule_call<const TRACE: bool, const FLAT: bool, const DIAG: bool>(&mut self, barrier_fidx: usize, call_idx: u32, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        self.cleanup_frames_above::<DIAG>(barrier_fidx)?;
+        self.s.frames.pop();
+        let s = self.s.call_stack[call_idx as usize];
+        self.s.call_stack.truncate(call_idx as usize);
+        let (sub_cs, sub_ce) = (self.cap_start_override, self.cap_end_override);
+        self.restore_rule_call_state(s);
+
+        let (silent, zero_width, negated, ws_wrapper) = (
+            (s.call_flags & CALL_FLAG_SILENT) != 0, (s.call_flags & CALL_FLAG_ZERO_WIDTH) != 0,
+            (s.call_flags & CALL_FLAG_NEGATED) != 0, (s.call_flags & CALL_FLAG_WS_WRAPPER) != 0,
+        );
+        if DIAG || TRACE {
+            let (sub_fp, sub_fr, sub_fe, _) = self.pop_call_diag(DIAG, s);
+            if DIAG && !zero_width && self.suppress_failures == 0 && !ws_wrapper && sub_fp > pos && !sub_fe.is_empty() {
+                self.merge_furthest(sub_fp, sub_fr, sub_fe)?;
+            }
+        }
+        if zero_width {
+            self.rewind(s.sub_mark);
+            return Ok(if negated { StepControl::Unwind(MatchSignal::Fail) } else {
+                let CallReturnTarget::Pc(ret_pc) = s.return_target else { unreachable!() };
+                StepControl::Next(ret_pc, s.start_pos)
+            });
+        }
+        if silent {
+            self.rewind(s.sub_mark);
+        } else {
+            let ns = sub_cs.unwrap_or(s.start_pos).clamp(s.start_pos, pos);
+            let ne = sub_ce.unwrap_or(pos).clamp(ns, pos);
+            if FLAT {
+                self.s.pos_trail.truncate(s.sub_mark.pos_len as usize);
+                self.push_highlight_span(s.rid, self.rule_depth + 1, ns, ne)?;
+            } else {
+                self.finish_rule_call_cst(TRACE, s, ns, ne)?;
+            }
+        }
+        let next_pc = match s.return_target {
+            CallReturnTarget::Pc(ret_pc) => ret_pc,
+            CallReturnTarget::GoalAfterOpenWs(inner_fidx) => {
+                let idx = inner_fidx as usize;
+                let Frame::GoalInInner(state) = &mut self.s.frames[idx] else { unreachable!() };
+                state.in_inner = true;
+                let inner_pc = self.module.goal_meta[state.meta_id as usize].inner_pc;
+                self.push_sub_open(idx)?;
+                inner_pc
+            }
+            CallReturnTarget::GoalBeforeCloseWs(close_fidx) => {
+                let idx = close_fidx as usize;
+                let Frame::GoalTryClose { meta_id, before_goal, in_goal, .. } = &mut self.s.frames[idx] else { unreachable!() };
+                *before_goal = pos; *in_goal = true;
+                let goal_pc = self.module.goal_meta[*meta_id as usize].goal_pc;
+                self.push_sub_open(idx)?;
+                goal_pc
+            }
+        };
+        Ok(StepControl::Next(next_pc, pos))
+    }
+
+    // -------------------------------------------------------------------------
+    // Cold outlined handlers (kept out of `run_loop<TRACE, FLAT, DIAG>`).
+    // -------------------------------------------------------------------------
+
+    #[cold]
+    #[inline(never)]
+    fn push_fast_atom_multibyte_greedy(&mut self, qid: u32, atom: RepeatAtom, start_pos: usize, count: usize) -> Result<(), RegexRuntimeError> {
+        let offsets = collect_repeat_atom_offsets(self.module, atom, self.input, self.match_end, start_pos, count, self.flags, &mut self.step_budget, self.alloc_budget, &mut self.alloc_used)?;
+        let mark = self.mark();
+        let mut state = self.take_quant_greedy_state(qid, count, offsets[count], mark, QuantSimpleGreedyPhase::BacktrackK, self.open_heights())?;
+        for p in offsets { self.charge_vec_push(&state.checkpoints)?; state.checkpoints.push((p, mark)); }
+        state.try_idx = count;
+        self.push_frame(Frame::QuantSimpleGreedy(state))?;
+        Ok(())
+    }
+
+    fn take_quant_greedy_state(&mut self, qid: u32, count: usize, cur_pos: usize, iter_mark: Mark, phase: QuantSimpleGreedyPhase, heights: OpenStackHeights) -> Result<Box<QuantGreedyState>, RegexRuntimeError> {
+        let entry_commit_guards = self.commit_guard_count;
+        let mut state = match self.s.quant_greedy_pool.pop() {
+            Some(mut r) => { r.checkpoints.clear(); r }
+            None => { self.charge_alloc(core::mem::size_of::<QuantGreedyState>())?; Box::new(QuantGreedyState { qid, count, cur_pos, iter_mark, phase, heights, checkpoints: Vec::new(), try_idx: 0, entry_commit_guards }) }
+        };
+        state.qid = qid; state.count = count; state.cur_pos = cur_pos;
+        state.iter_mark = iter_mark; state.phase = phase; state.heights = heights;
+        state.try_idx = 0; state.entry_commit_guards = entry_commit_guards;
+        Ok(state)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_commit(&mut self, trace: bool, diag: bool, is_rule_cut: bool, pos: usize) -> Result<(), RegexRuntimeError> {
+        if let Some(Frame::CommitGuard { is_rule_cut: prev, cut_pos, .. }) = self.s.frames.last_mut() {
+            if *cut_pos == pos { *prev |= is_rule_cut; return Ok(()); }
+        }
+        check_u32_idx(self.s.frames.len())?;
+        let diag_bytes = if diag { core::mem::size_of::<CommitSavedDiag>() } else { 0 };
+        let total_bytes = vec_push_delta_bytes(&self.s.frames).saturating_add(diag_bytes);
+        if trace && self.trace_enabled {
+            self.push_trace_from_trail(TraceEventKind::Cut, "<cut>", self.rule_depth, pos, pos, if is_rule_cut { "::: rule commit".into() } else { ":: alt commit".into() })?;
+        }
+        if total_bytes > 0 { self.charge_alloc(total_bytes)?; }
+        let saved_diag = diag.then(|| {
+            let cur_rn = self.current_rule_name_id();
+            let sd = CommitSavedDiag {
+                furthest_pos: self.furthest_pos,
+                furthest_rule: core::mem::replace(&mut self.furthest_rule, cur_rn),
+                furthest_expected: core::mem::replace(&mut self.furthest_expected, Arc::clone(&self.empty_expected)),
+            };
+            self.furthest_pos = pos;
+            Box::new(sd)
+        });
+        self.s.frames.push(Frame::CommitGuard { is_rule_cut, cut_pos: pos, saved_diag });
+        self.commit_guard_count += 1;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_named_cap_begin(&mut self, name_id: u32, pos: usize) -> Result<(), RegexRuntimeError> {
+        let mark = self.mark();
+        push_billed(&mut self.s.named_open, NamedOpenEntry { name_id, start_pos: pos, begin_child_len: mark.child_len as usize }, &mut self.alloc_used, self.alloc_budget, true)?;
+        self.push_frame(Frame::NamedCapUndoBegin { mark })?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_named_cap_end(&mut self, pos: usize) -> Result<(), RegexRuntimeError> {
+        let entry = self.s.named_open.pop().unwrap();
+        let (cap_mark, alias_undo_len, name_len) = (self.mark(), self.s.alias_undo.len(), self.module.str_at(entry.name_id).len());
+        for idx in entry.begin_child_len..self.s.child_trail.len() {
+            if self.s.child_trail[idx].alias.is_none() {
+                check_u32_idx(self.s.alias_undo.len())?;
+                self.charge_alloc(name_len.saturating_add(vec_push_delta_bytes(&self.s.alias_undo)))?;
+                self.s.child_trail[idx].alias = Some(self.module.str_at(entry.name_id).to_string());
+                self.s.alias_undo.push(idx);
+            }
+        }
+        self.push_cap(entry.name_id, entry.start_pos, pos)?;
+        self.charge_alloc(core::mem::size_of::<NamedCapUndoEndState>())?;
+        self.push_frame(Frame::NamedCapUndoEnd(Box::new(NamedCapUndoEndState { entry, cap_mark, alias_undo_len })))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn filter_dispatch_survivors<const TRACE: bool, const DIAG: bool>(
+        &mut self, d64: Option<&super::ir::Dispatch64>, bytes: &[u8], pos: usize, count: usize,
+        mut get_first_set: impl FnMut(&BytecodeModule, usize) -> crate::regex::compiled::FirstSet,
+    ) -> Result<SurvivorFilter, RegexRuntimeError> {
+        if !self.module.use_first_sets || count == 0 { return Ok(SurvivorFilter::All); }
+        let tracing = TRACE && self.trace_enabled;
+        if let Some(d64) = d64 {
+            let mask = d64.survivors_mask(&bytes[..self.match_end], pos);
+            return Ok(match mask.count_ones() {
+                0 if !DIAG => SurvivorFilter::None,
+                1 if !DIAG && !tracing => SurvivorFilter::Single(mask.trailing_zeros() as usize),
+                0 => SurvivorFilter::All,
+                _ => SurvivorFilter::Mask(mask),
+            });
+        }
+        let (mut sc, mut last_i) = (0usize, 0usize);
+        for i in 0..count {
+            if i & 63 == 0 { self.tick()?; }
+            if first_set_may_match_at(self.input, self.match_end, get_first_set(self.module, i), pos) { last_i = i; sc += 1; }
+        }
+        Ok(match sc {
+            0 if !DIAG => SurvivorFilter::None,
+            1 if !DIAG && !tracing => SurvivorFilter::Single(last_i),
+            0 => SurvivorFilter::All,
+            _ => SurvivorFilter::ScanVec,
+        })
+    }
+
+    #[inline]
+    fn exec_alt_longest<const TRACE: bool, const DIAG: bool>(&mut self, table_id: u32, join: Pc, pos: usize, bytes: &[u8]) -> Result<StepControl, RegexRuntimeError> {
+        let tbl = &self.module.alt_tables[table_id as usize];
+        if tbl.branches.is_empty() { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+        let (d64, fs_len) = (tbl.dispatch.as_deref(), tbl.first_sets.len());
+        let (mask, scan_vec) = match self.filter_dispatch_survivors::<TRACE, DIAG>(d64, bytes, pos, fs_len, |m, i| m.alt_tables[table_id as usize].first_sets[i])? {
+            SurvivorFilter::None => return Ok(StepControl::Unwind(MatchSignal::Fail)),
+            SurvivorFilter::Single(bi) => {
+                let tbl = &self.module.alt_tables[table_id as usize];
+                if tbl.has_cut {
+                    // Branches containing `::` or `:::` cannot bypass declarative LTM
+                    // probing: if `probe_declarative_prefix` rejects the branch (for
+                    // example, a later `&&` conjunct fails while an earlier one hits
+                    // `:::`), uncompiled LTM never enters the branch or fires the cut.
+                    if bi < 64 { (Some(1u64 << bi), false) } else { (None, true) }
+                } else {
+                    return Ok(StepControl::Next(tbl.branches[bi], pos));
+                }
+            }
+            SurvivorFilter::Mask(m) => (Some(m), false),
+            SurvivorFilter::ScanVec => (None, true),
+            SurvivorFilter::All => (None, false),
+        };
+        self.exec_alt_or_proto_probe(TRACE, DIAG, false, table_id, join, 0, pos, mask, scan_vec)
+    }
+
+    #[inline]
+    fn exec_proto_dispatch<const TRACE: bool, const DIAG: bool>(&mut self, pc: Pc, join: Pc, pos: usize, bytes: &[u8]) -> Result<StepControl, RegexRuntimeError> {
+        let cur_rid = self.current_rule_id;
+        let cand_len = self.module.proto_candidates(cur_rid).len();
+        if cand_len == 0 { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+        let after_cand_pc = pc + 1;
+        let d64 = self.module.rule(cur_rid).proto_dispatch.as_deref();
+        let (mask, scan_vec) = match self.filter_dispatch_survivors::<TRACE, DIAG>(d64, bytes, pos, cand_len, |m, i| m.rule(m.proto_candidates(cur_rid)[i]).first_set)? {
+            SurvivorFilter::None => return Ok(StepControl::Unwind(MatchSignal::Fail)),
+            SurvivorFilter::Single(ci) if self.rule_depth < self.max_depth => {
+                let cid = self.module.proto_candidates(cur_rid)[ci];
+                return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, &[], true, pos, CallReturnTarget::Pc(join))?
+                    .map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)));
+            }
+            SurvivorFilter::Single(ci) => if ci < 64 { (Some(1u64 << ci), false) } else { (None, true) },
+            SurvivorFilter::Mask(m) => (Some(m), false),
+            SurvivorFilter::ScanVec => (None, true),
+            SurvivorFilter::All => (None, false),
+        };
+        self.exec_alt_or_proto_probe(TRACE, DIAG, true, 0, join, after_cand_pc, pos, mask, scan_vec)
+    }
+
+    #[inline]
+    fn exec_alt_branch_end<const DIAG: bool>(&mut self, join: Pc, pos: usize) -> Result<(), RegexRuntimeError> {
+        let matches_active = self.s.alt_open.last().is_some_and(|&afidx| {
+            self.s.sub_open.last().is_none_or(|&sf| afidx > sf)
+                && matches!(self.s.frames[afidx], Frame::Alt { idx } if self.s.alt_stack[idx as usize].join == join)
+        });
+        if !matches_active { return Ok(()); }
+        let alt_frame_idx = self.s.alt_open.pop().unwrap();
+        let (cur_mark, is_top) = (self.mark(), alt_frame_idx + 1 == self.s.frames.len());
+        let Frame::Alt { idx } = self.s.frames[alt_frame_idx] else { unreachable!() };
+        let af = &mut self.s.alt_stack[idx as usize];
+        af.body_matched = true;
+        let total = match af.source {
+            AltSource::Ordered { table_id } => self.module.alt_tables[table_id as usize].branches.len(),
+            AltSource::Longest { ranked_len, .. } | AltSource::Proto { ranked_len, .. } => ranked_len as usize,
+        };
+        let can_tail_pop = is_top && (self.flags.ratchet || (af.next_idx as usize) >= total) && cur_mark == af.mark;
+        let diag_idx = af.diag_idx;
+        if DIAG {
+            let (scf, sgf) = if diag_idx != DIAG_NONE {
+                let d = &self.s.alt_diag_stack[diag_idx as usize];
+                (d.committed_fail.clone(), d.goal_fail.clone())
+            } else { (None, None) };
+            self.clear_stale_diag_before(pos, scf, sgf);
+        }
+        if can_tail_pop { self.s.frames.pop(); self.pop_alt_frame(idx); }
+        else { self.push_frame(Frame::AltInK { alt_frame_idx })?; }
+        Ok(())
+    }
+
+    #[inline]
+    fn unwind_alt<const TRACE: bool, const DIAG: bool>(&mut self, idx: u32, sig: &mut MatchSignal) -> Result<Option<StepControl>, RegexRuntimeError> {
+        let af = self.s.alt_stack[idx as usize];
+        self.rewind(af.mark);
+        if *sig == MatchSignal::Fail && (!self.flags.ratchet || !af.body_matched) {
+            let advance = |vm: &mut Vm<'a>| {
+                let slot = &mut vm.s.alt_stack[idx as usize];
+                slot.next_idx += 1; slot.body_matched = false; slot.k_cut_alt = false;
+            };
+            match af.source {
+                AltSource::Ordered { table_id } => {
+                    let branches = &self.module.alt_tables[table_id as usize].branches;
+                    if (af.next_idx as usize) < branches.len() {
+                        let next_pc = branches[af.next_idx as usize];
+                        advance(self);
+                        return Ok(Some(StepControl::Next(next_pc, af.start_pos)));
+                    }
+                }
+                AltSource::Longest { table_id, ranked_start, ranked_len } if af.next_idx < ranked_len => {
+                    let bi = self.s.ranked_buf[(ranked_start + af.next_idx) as usize];
+                    advance(self);
+                    if TRACE && self.trace_enabled {
+                        self.push_trace_from_trail(TraceEventKind::Backtrack, "<ltm>", self.rule_depth, af.start_pos, af.start_pos, format!("try branch #{}", bi))?;
+                    }
+                    return Ok(Some(StepControl::Next(self.module.alt_tables[table_id as usize].branches[bi as usize], af.start_pos)));
+                }
+                AltSource::Proto { after_cand_pc, ranked_start, ranked_len } if af.next_idx < ranked_len => {
+                    let cid = RuleId(self.s.ranked_buf[(ranked_start + af.next_idx) as usize]);
+                    advance(self);
+                    return Ok(self.enter_rule_call::<TRACE, DIAG>(cid, 0, &[], true, af.start_pos, CallReturnTarget::Pc(after_cand_pc))?.map(|ep| StepControl::Next(ep, af.start_pos)));
+                }
+                _ => {}
+            }
+        }
+        self.s.frames.pop();
+        self.pop_alt_frame(idx);
+        self.s.alt_open.pop();
+        if *sig == MatchSignal::CutAlt && !af.k_cut_alt { *sig = MatchSignal::Fail; }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_alt_or_proto_probe(
+        &mut self, trace: bool, diag: bool, is_proto: bool, table_id: u32, join: Pc,
+        after_cand_pc: Pc, pos: usize, filter_mask: Option<u64>, filter_by_first_vec: bool,
+    ) -> Result<StepControl, RegexRuntimeError> {
+        let prev_trace = core::mem::replace(&mut self.trace_enabled, false);
+        let saved = self.save_full_diag(diag);
+        let cur_rid = self.current_rule_id;
+        let total_count = if is_proto { self.module.proto_candidates(cur_rid).len() } else { self.module.alt_tables[table_id as usize].branches.len() };
+
+        let mut scored = core::mem::take(&mut self.s.scored_buf);
+        scored.clear();
+        let probe_one = |vm: &mut Vm<'a>, i: usize, scored: &mut Vec<(usize, usize, u32)>| -> Result<(), RegexRuntimeError> {
+            let probed = if is_proto {
+                vm.probe_proto_candidate(vm.module.proto_candidates(cur_rid)[i], pos)?
+            } else {
+                let pm = vm.mark();
+                let p = vm.probe_declarative_prefix(vm.module.alt_tables[table_id as usize].branches[i], pos, vm.rule_depth, LtmScore::zero())?;
+                vm.rewind(pm);
+                p.map(|(_, sc)| sc)
+            };
+            if let Some(sc) = probed { vm.charge_vec_push(scored)?; scored.push((sc.decl_len, sc.lit_prefix, i as u32)); }
+            Ok(())
+        };
+
+        let probe_res: Result<(), RegexRuntimeError> = (|| {
+            if let Some(mut m) = filter_mask {
+                while m != 0 { let i = m.trailing_zeros() as usize; m &= m - 1; probe_one(self, i, &mut scored)?; }
+            } else {
+                for i in 0..total_count {
+                    if i & 63 == 0 { self.tick()?; }
+                    if filter_by_first_vec {
+                        let fs = if is_proto { self.module.rule(self.module.proto_candidates(cur_rid)[i]).first_set }
+                            else { self.module.alt_tables[table_id as usize].first_sets[i] };
+                        if !first_set_may_match_at(self.input, self.match_end, fs, pos) { continue; }
+                    }
+                    probe_one(self, i, &mut scored)?;
+                }
+            }
+            if diag && scored.is_empty() && (filter_mask.is_some() || filter_by_first_vec) {
+                self.furthest_pos = saved.furthest_pos;
+                self.furthest_rule = saved.furthest_rule;
+                self.furthest_expected = Arc::clone(&saved.furthest_expected);
+                self.committed_fail = saved.committed_fail.clone();
+                self.goal_fail = saved.goal_fail.clone();
+                for i in 0..total_count {
+                    if i & 63 == 0 { self.tick()?; }
+                    probe_one(self, i, &mut scored)?;
+                }
+            }
+            Ok(())
+        })();
+        self.trace_enabled = prev_trace;
+        if let Err(e) = probe_res { scored.clear(); self.s.scored_buf = scored; return Err(e); }
+        if scored.is_empty() {
+            self.s.scored_buf = scored;
+            if diag { self.committed_fail = saved.committed_fail; self.goal_fail = saved.goal_fail; }
+            return Ok(StepControl::Unwind(MatchSignal::Fail));
+        }
+        let (saved_cf, saved_gf) = (saved.committed_fail.clone(), saved.goal_fail.clone());
+        if diag { self.restore_full_diag(saved); }
+        if scored.len() > 1 { scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2))); }
+        if !is_proto && trace && self.trace_enabled && scored.len() > 1 {
+            let (w_decl, w_lit, w_idx) = scored[0];
+            if let Err(e) = self.push_trace_from_trail(TraceEventKind::Ltm, "<ltm>", self.rule_depth, pos, pos + w_decl, format!("branch #{} won (decl={}, lit={}) over {} alt(s)", w_idx, w_decl, w_lit, scored.len() - 1)) {
+                scored.clear(); self.s.scored_buf = scored; return Err(e);
+            }
+        }
+
+        let first_idx = scored[0].2 as usize;
+        let ranked_start = match check_u32_idx(self.s.ranked_buf.len()) {
+            Ok(v) => v,
+            Err(e) => { scored.clear(); self.s.scored_buf = scored; return Err(e); }
+        };
+        let ranked_len = if scored.len() > 1 {
+            let len = match check_u32_idx(scored.len()) {
+                Ok(v) => v,
+                Err(e) => { scored.clear(); self.s.scored_buf = scored; return Err(e); }
+            };
+            if ranked_start.checked_add(len).is_none() {
+                scored.clear();
+                self.s.scored_buf = scored;
+                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+            }
+            for &(_, _, idx) in &scored {
+                let val = if is_proto { self.module.proto_candidates(cur_rid)[idx as usize].0 } else { idx };
+                if let Err(e) = push_billed(&mut self.s.ranked_buf, val, &mut self.alloc_used, self.alloc_budget, true) {
+                    self.s.ranked_buf.truncate(ranked_start as usize);
+                    scored.clear();
+                    self.s.scored_buf = scored;
+                    return Err(e);
+                }
+            }
+            len
+        } else { 0 };
+        scored.clear();
+        self.s.scored_buf = scored;
+
+        let diag_idx = if diag && (saved_cf.is_some() || saved_gf.is_some()) {
+            push_billed(&mut self.s.alt_diag_stack, SavedDiag { committed_fail: saved_cf, goal_fail: saved_gf }, &mut self.alloc_used, self.alloc_budget, true)?
+        } else { DIAG_NONE };
+        let source = if is_proto { AltSource::Proto { after_cand_pc, ranked_start, ranked_len } } else { AltSource::Longest { table_id, ranked_start, ranked_len } };
+        self.push_alt_frame(AltFrame { source, join, next_idx: u32::from(ranked_len != 0), diag_idx, start_pos: pos, mark: self.mark(), body_matched: false, k_cut_alt: false })?;
+        if is_proto {
+            let cid = self.module.proto_candidates(cur_rid)[first_idx];
+            Ok(self.enter_rule_call_dyn(trace, diag, cid, 0, &[], true, pos, CallReturnTarget::Pc(after_cand_pc))?.map_or(StepControl::Unwind(MatchSignal::Fail), |ep| StepControl::Next(ep, pos)))
+        } else {
+            Ok(StepControl::Next(self.module.alt_tables[table_id as usize].branches[first_idx], pos))
+        }
+    }
+
+    fn enter_quant_finish(&mut self, qid: u32, count: usize, cur_pos: usize) -> Result<Pc, RegexRuntimeError> {
+        let q = self.module.quants[qid as usize];
+        if q.trailing_sep && count > 0 {
+            if let Some(sep_pc) = q.sep_pc {
+                let fidx = self.push_frame(Frame::QuantFinishSep { join_pc: q.join_pc, fallback_pos: cur_pos, mark: self.mark() })?;
+                self.push_sub_open(fidx)?;
+                return Ok(sep_pc);
+            }
+        }
+        Ok(q.join_pc)
+    }
+
+    #[inline]
+    fn pop_quant_ratchet(&mut self, idx: u32, heights: OpenStackHeights) {
+        self.s.frames.pop(); self.s.quant_ratchet_stack.truncate(idx as usize); self.truncate_open_heights(heights, false);
+    }
+
+    #[inline]
+    fn unwind_quant_ratchet(&mut self, idx: u32, sig: MatchSignal) -> Option<StepControl> {
+        let qr = self.s.quant_ratchet_stack[idx as usize];
+        self.rewind(qr.iter_mark);
+        let q = self.module.quants[qr.qid as usize];
+        if sig == MatchSignal::Fail {
+            match qr.phase {
+                QuantRatchetPhase::TrailingSep => { self.pop_quant_ratchet(idx, qr.heights); return Some(StepControl::Next(q.join_pc, qr.cur_pos)); }
+                QuantRatchetPhase::Sep | QuantRatchetPhase::Body if qr.count >= q.min => {
+                    if q.trailing_sep && qr.count > 0 {
+                        if let Some(sep_pc) = q.sep_pc {
+                            let m = self.mark();
+                            let slot = &mut self.s.quant_ratchet_stack[idx as usize];
+                            slot.iter_mark = m; slot.phase = QuantRatchetPhase::TrailingSep;
+                            self.truncate_open_heights(qr.heights, true);
+                            return Some(StepControl::Next(sep_pc, qr.cur_pos));
+                        }
+                    }
+                    self.pop_quant_ratchet(idx, qr.heights);
+                    return Some(StepControl::Next(q.join_pc, qr.cur_pos));
+                }
+                _ => {}
+            }
+        }
+        self.pop_quant_ratchet(idx, qr.heights);
+        self.rewind(qr.start_mark);
+        None
+    }
+
+    #[inline]
+    fn return_quant_ratchet<const TRACE: bool, const DIAG: bool>(&mut self, barrier_fidx: usize, idx: u32, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        let qr = self.s.quant_ratchet_stack[idx as usize];
+        let q = self.module.quants[qr.qid as usize];
+        let next_count = qr.count.saturating_add(1);
+        let progressed = pos > qr.cur_pos;
+        let no_commit = if qr.phase == QuantRatchetPhase::Body && !progressed && next_count < q.min {
+            self.commit_guard_count == qr.entry_commit_guards
+        } else {
+            false
+        };
+        self.cleanup_frames_above::<DIAG>(barrier_fidx)?;
+        Ok(match qr.phase {
+            QuantRatchetPhase::Sep => { self.s.quant_ratchet_stack[idx as usize].phase = QuantRatchetPhase::Body; self.truncate_open_heights(qr.heights, true); StepControl::Next(q.body_pc, pos) }
+            QuantRatchetPhase::TrailingSep => { self.pop_quant_ratchet(idx, qr.heights); StepControl::Next(q.join_pc, pos) }
+            QuantRatchetPhase::Body => {
+                let (mut count, cur_mark) = (next_count, self.mark());
+                if can_fast_forward_zero_progress(q, progressed, count, qr.count, cur_mark, qr.iter_mark, TRACE, no_commit) { count = q.min; }
+                if (!progressed && count >= q.min) || q.max.is_some_and(|m| count >= m) {
+                    if count < q.min { self.pop_quant_ratchet(idx, qr.heights); self.rewind(qr.start_mark); return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+                    if q.trailing_sep && count > 0 {
+                        if let Some(sep_pc) = q.sep_pc {
+                            let slot = &mut self.s.quant_ratchet_stack[idx as usize];
+                            slot.count = count; slot.cur_pos = pos; slot.iter_mark = cur_mark; slot.phase = QuantRatchetPhase::TrailingSep;
+                            self.truncate_open_heights(qr.heights, true);
+                            return Ok(StepControl::Next(sep_pc, pos));
+                        }
+                    }
+                    self.pop_quant_ratchet(idx, qr.heights);
+                    StepControl::Next(q.join_pc, pos)
+                } else {
+                    let (np, npc) = next_sep_or_body(true, q, QuantRatchetPhase::Sep, QuantRatchetPhase::Body);
+                    let slot = &mut self.s.quant_ratchet_stack[idx as usize];
+                    slot.count = count; slot.cur_pos = pos; slot.iter_mark = cur_mark; slot.phase = np;
+                    self.truncate_open_heights(qr.heights, true);
+                    StepControl::Next(npc, pos)
+                }
+            }
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_quant_simple_cold(&mut self, qid: u32, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        let q = self.module.quants[qid as usize];
+        let (m, heights, entry_commit_guards) = (self.mark(), self.open_heights(), self.commit_guard_count);
+        if q.mode == QuantMode::Lazy {
+            if q.min > 0 && q.max == Some(0) { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+            self.charge_alloc(core::mem::size_of::<QuantSimpleLazyState>())?;
+            let phase = if q.min == 0 { QuantSimpleLazyPhase::TryK } else { QuantSimpleLazyPhase::Body };
+            let fidx = self.push_frame(Frame::QuantSimpleLazy(Box::new(QuantSimpleLazyState {
+                qid, count: 0, cur_pos: pos, start_mark: m, iter_mark: m, finish_mark: m, zero_progress_final: false, phase, heights, entry_commit_guards,
+            })))?;
+            if q.min == 0 { return Ok(StepControl::Next(q.join_pc, pos)); }
+            self.push_sub_open(fidx)?;
+            return Ok(StepControl::Next(q.body_pc, pos));
+        }
+        if q.max == Some(0) { return Ok(if q.min == 0 { StepControl::Next(q.join_pc, pos) } else { StepControl::Unwind(MatchSignal::Fail) }); }
+        let mut state = self.take_quant_greedy_state(qid, 0, pos, m, QuantSimpleGreedyPhase::CollectBody, heights)?;
+        self.charge_vec_push(&state.checkpoints)?;
+        state.checkpoints.push((pos, m));
+        let fidx = self.push_frame(Frame::QuantSimpleGreedy(state))?;
+        self.push_sub_open(fidx)?;
+        Ok(StepControl::Next(q.body_pc, pos))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_quant_simple_lazy(&mut self, sig: MatchSignal) -> Result<Option<StepControl>, RegexRuntimeError> {
+        let fidx = self.s.frames.len() - 1;
+        let Frame::QuantSimpleLazy(st) = &mut self.s.frames[fidx] else { unreachable!() };
+        let q = self.module.quants[st.qid as usize];
+        match st.phase {
+            QuantSimpleLazyPhase::TryK => {
+                let (fm, sm, zpf, count, cur_pos) = (st.finish_mark, st.start_mark, st.zero_progress_final, st.count, st.cur_pos);
+                self.rewind(fm);
+                if sig != MatchSignal::Fail || zpf || q.max.is_some_and(|m| count >= m) { self.s.frames.pop(); self.rewind(sm); return Ok(None); }
+                let (m, h2) = (self.mark(), self.open_heights());
+                let (np, npc) = next_sep_or_body(count > 0, q, QuantSimpleLazyPhase::Sep, QuantSimpleLazyPhase::Body);
+                if let Frame::QuantSimpleLazy(st) = &mut self.s.frames[fidx] {
+                    st.iter_mark = m; st.finish_mark = m; st.zero_progress_final = false; st.phase = np; st.heights = h2;
+                }
+                self.push_sub_open(fidx)?;
+                Ok(Some(StepControl::Next(npc, cur_pos)))
+            }
+            QuantSimpleLazyPhase::Sep | QuantSimpleLazyPhase::Body => {
+                let Some(Frame::QuantSimpleLazy(st)) = self.s.frames.pop() else { unreachable!() };
+                self.truncate_open_heights(st.heights, false); self.rewind(st.iter_mark); self.rewind(st.start_mark);
+                Ok(None)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_quant_simple_lazy(&mut self, trace: bool, diag: bool, barrier_fidx: usize, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        let (qid, phase, heights, start_mark, iter_mark, prev_count, prev_pos, entry_cg) = match &self.s.frames[barrier_fidx] {
+            Frame::QuantSimpleLazy(st) => (st.qid, st.phase, st.heights, st.start_mark, st.iter_mark, st.count, st.cur_pos, st.entry_commit_guards),
+            _ => unreachable!(),
+        };
+        let q = self.module.quants[qid as usize];
+        let next_count = prev_count.saturating_add(1);
+        let progressed = pos > prev_pos;
+        let no_commit = if phase != QuantSimpleLazyPhase::Sep && !progressed && next_count < q.min {
+            self.commit_guard_count == entry_cg
+        } else {
+            false
+        };
+        self.cleanup_frames_above_dyn(diag, barrier_fidx)?;
+        if phase == QuantSimpleLazyPhase::Sep {
+            if let Frame::QuantSimpleLazy(st) = &mut self.s.frames[barrier_fidx] { st.phase = QuantSimpleLazyPhase::Body; }
+            self.truncate_open_heights(heights, true);
+            return Ok(StepControl::Next(q.body_pc, pos));
+        }
+        let (mut count, cur_mark) = (next_count, self.mark());
+        if can_fast_forward_zero_progress(q, progressed, count, prev_count, cur_mark, iter_mark, trace, no_commit) { count = q.min; }
+        if count >= q.min {
+            self.truncate_open_heights(heights, false);
+            let h2 = self.open_heights();
+            if let Frame::QuantSimpleLazy(st) = &mut self.s.frames[barrier_fidx] {
+                st.count = count; st.cur_pos = pos; st.iter_mark = cur_mark; st.finish_mark = cur_mark;
+                st.zero_progress_final = !progressed; st.phase = QuantSimpleLazyPhase::TryK; st.heights = h2;
+            }
+            Ok(StepControl::Next(self.enter_quant_finish(qid, count, pos)?, pos))
+        } else if q.max.is_some_and(|m| count >= m) {
+            self.s.frames.pop(); self.truncate_open_heights(heights, false); self.rewind(start_mark);
+            Ok(StepControl::Unwind(MatchSignal::Fail))
+        } else {
+            let (np, npc) = next_sep_or_body(true, q, QuantSimpleLazyPhase::Sep, QuantSimpleLazyPhase::Body);
+            if let Frame::QuantSimpleLazy(st) = &mut self.s.frames[barrier_fidx] {
+                st.count = count; st.cur_pos = pos; st.iter_mark = cur_mark; st.finish_mark = cur_mark; st.zero_progress_final = false; st.phase = np;
+            }
+            self.truncate_open_heights(heights, true);
+            Ok(StepControl::Next(npc, pos))
+        }
+    }
+
+    fn pop_quant_greedy_fail(&mut self) {
+        let Some(Frame::QuantSimpleGreedy(state)) = self.s.frames.pop() else { unreachable!() };
+        self.rewind(state.checkpoints[0].1);
+        self.recycle_quant_greedy(state);
+    }
+
+    fn begin_quant_greedy_backtrack(&mut self, fidx: usize, qid: u32) -> Result<StepControl, RegexRuntimeError> {
+        let h2 = self.open_heights();
+        let (ti, p, m) = {
+            let Frame::QuantSimpleGreedy(st) = &mut self.s.frames[fidx] else { unreachable!() };
+            let ti = st.checkpoints.len() - 1;
+            let (p, m) = st.checkpoints[ti];
+            st.try_idx = ti; st.cur_pos = p; st.iter_mark = m; st.phase = QuantSimpleGreedyPhase::BacktrackK; st.heights = h2;
+            (ti, p, m)
+        };
+        self.rewind(m);
+        Ok(StepControl::Next(self.enter_quant_finish(qid, ti, p)?, p))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_quant_simple_greedy(&mut self, trace: bool, sig: MatchSignal) -> Result<Option<StepControl>, RegexRuntimeError> {
+        let fidx = self.s.frames.len() - 1;
+        let Frame::QuantSimpleGreedy(st) = &mut self.s.frames[fidx] else { unreachable!() };
+        let (qid, phase, heights, iter_mark, count, try_idx) = (st.qid, st.phase, st.heights, st.iter_mark, st.count, st.try_idx);
+        let q = self.module.quants[qid as usize];
+        match phase {
+            QuantSimpleGreedyPhase::CollectSep | QuantSimpleGreedyPhase::CollectBody => {
+                self.truncate_open_heights(heights, false); self.rewind(iter_mark);
+                if sig != MatchSignal::Fail || count < q.min { self.pop_quant_greedy_fail(); return Ok(None); }
+                Ok(Some(self.begin_quant_greedy_backtrack(fidx, qid)?))
+            }
+            QuantSimpleGreedyPhase::BacktrackK => {
+                if sig != MatchSignal::Fail || try_idx <= q.min { self.pop_quant_greedy_fail(); return Ok(None); }
+                let next_idx = try_idx - 1;
+                let (cp_pos, cp_mark) = {
+                    let Frame::QuantSimpleGreedy(st) = &mut self.s.frames[fidx] else { unreachable!() };
+                    let (p, m) = st.checkpoints[next_idx];
+                    st.try_idx = next_idx; st.cur_pos = p; st.iter_mark = m; (p, m)
+                };
+                self.rewind(cp_mark);
+                if trace && self.trace_enabled {
+                    self.push_trace_from_trail(TraceEventKind::Backtrack, "<quant>", self.rule_depth, cp_pos, cp_pos, format!("count={}", next_idx))?;
+                }
+                Ok(Some(StepControl::Next(self.enter_quant_finish(qid, next_idx, cp_pos)?, cp_pos)))
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_quant_simple_greedy(&mut self, trace: bool, diag: bool, barrier_fidx: usize, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        let (qid, phase, heights, iter_mark, prev_count, prev_pos, entry_cg) = match &self.s.frames[barrier_fidx] {
+            Frame::QuantSimpleGreedy(st) => (st.qid, st.phase, st.heights, st.iter_mark, st.count, st.cur_pos, st.entry_commit_guards),
+            _ => unreachable!(),
+        };
+        let q = self.module.quants[qid as usize];
+        let count = prev_count.saturating_add(1);
+        let progressed = pos > prev_pos;
+        let no_commit = if phase != QuantSimpleGreedyPhase::CollectSep && !progressed && count < q.min {
+            self.commit_guard_count == entry_cg
+        } else {
+            false
+        };
+        self.cleanup_frames_above_dyn(diag, barrier_fidx)?;
+        if phase == QuantSimpleGreedyPhase::CollectSep {
+            if let Frame::QuantSimpleGreedy(st) = &mut self.s.frames[barrier_fidx] { st.phase = QuantSimpleGreedyPhase::CollectBody; }
+            self.truncate_open_heights(heights, true);
+            return Ok(StepControl::Next(q.body_pc, pos));
+        }
+        let cur_mark = self.mark();
+        if can_fast_forward_zero_progress(q, progressed, count, prev_count, cur_mark, iter_mark, trace, no_commit) {
+            let Some(Frame::QuantSimpleGreedy(state)) = self.s.frames.pop() else { unreachable!() };
+            self.truncate_open_heights(heights, false); self.recycle_quant_greedy(state);
+            return Ok(StepControl::Next(self.enter_quant_finish(qid, q.min, pos)?, pos));
+        }
+        let cp_delta = match &self.s.frames[barrier_fidx] { Frame::QuantSimpleGreedy(st) => vec_push_delta_bytes(&st.checkpoints), _ => unreachable!() };
+        if cp_delta > 0 { self.charge_alloc(cp_delta)?; }
+        if let Frame::QuantSimpleGreedy(st) = &mut self.s.frames[barrier_fidx] { st.count = count; st.checkpoints.push((pos, cur_mark)); }
+        if (!progressed && count >= q.min) || q.max.is_some_and(|m| count >= m) {
+            self.truncate_open_heights(heights, false);
+            if count < q.min { self.pop_quant_greedy_fail(); return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+            self.begin_quant_greedy_backtrack(barrier_fidx, qid)
+        } else {
+            let (np, npc) = next_sep_or_body(true, q, QuantSimpleGreedyPhase::CollectSep, QuantSimpleGreedyPhase::CollectBody);
+            if let Frame::QuantSimpleGreedy(st) = &mut self.s.frames[barrier_fidx] { st.cur_pos = pos; st.iter_mark = cur_mark; st.phase = np; }
+            self.truncate_open_heights(heights, true);
+            Ok(StepControl::Next(npc, pos))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_quant_comp_step(&mut self, qid: u32, count: usize, pos: usize, is_greedy: bool) -> Result<Option<Pc>, RegexRuntimeError> {
+        let q = self.module.quants[qid as usize];
+        if q.max.is_some_and(|m| count >= m) { return Ok(None); }
+        let (phase, next_pc) = next_sep_or_body(count > 0, q, QuantCompPhase::Sep, QuantCompPhase::Body);
+        self.charge_alloc(core::mem::size_of::<QuantCompState>())?;
+        let st = Box::new(QuantCompState { qid, count, start_pos: pos, mark: self.mark(), body_succeeded: false, k_cut_alt: false, direct_k: false, phase, entry_commit_guards: self.commit_guard_count });
+        let fidx = self.push_frame(if is_greedy { Frame::QuantCompGreedy(st) } else { Frame::QuantCompLazyStep(st) })?;
+        self.push_sub_open(fidx)?;
+        Ok(Some(next_pc))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_quant_comp(&mut self, qid: u32, count: usize, pos: usize, is_greedy: bool) -> Result<Option<Pc>, RegexRuntimeError> {
+        self.tick()?;
+        let q = self.module.quants[qid as usize];
+        if is_greedy {
+            if let Some(npc) = self.push_quant_comp_step(qid, count, pos, true)? { return Ok(Some(npc)); }
+            return Ok(if count >= q.min { Some(self.enter_quant_finish(qid, count, pos)?) } else { None });
+        }
+        if count >= q.min {
+            self.charge_alloc(core::mem::size_of::<QuantCompState>())?;
+            self.push_frame(Frame::QuantCompLazyTryK(Box::new(QuantCompState {
+                qid, count, start_pos: pos, mark: self.mark(), body_succeeded: false, k_cut_alt: false, direct_k: false, phase: QuantCompPhase::Body, entry_commit_guards: self.commit_guard_count,
+            })))?;
+            return Ok(Some(self.enter_quant_finish(qid, count, pos)?));
+        }
+        self.push_quant_comp_step(qid, count, pos, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_quant_comp(&mut self, trace: bool, barrier_fidx: usize, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        let (is_greedy, qid, count, start_pos, iter_mark, phase, entry_cg) = match &self.s.frames[barrier_fidx] {
+            Frame::QuantCompGreedy(st) => (true, st.qid, st.count, st.start_pos, st.mark, st.phase, st.entry_commit_guards),
+            Frame::QuantCompLazyStep(st) => (false, st.qid, st.count, st.start_pos, st.mark, st.phase, st.entry_commit_guards),
+            _ => unreachable!(),
+        };
+        let q = self.module.quants[qid as usize];
+        if phase == QuantCompPhase::Sep {
+            self.s.sub_open.pop();
+            self.push_frame(Frame::QuantCompSepInBody { frame_idx: barrier_fidx })?;
+            match &mut self.s.frames[barrier_fidx] {
+                Frame::QuantCompGreedy(st) | Frame::QuantCompLazyStep(st) => st.phase = QuantCompPhase::Body,
+                _ => unreachable!(),
+            }
+            self.push_sub_open(barrier_fidx)?;
+            return Ok(StepControl::Next(q.body_pc, pos));
+        }
+        let mut next_count = count.saturating_add(1);
+        let progressed = pos > start_pos;
+        let no_commit = if !progressed && next_count < q.min { self.commit_guard_count == entry_cg } else { false };
+        self.s.sub_open.pop();
+        let direct_k = is_greedy && barrier_fidx + 1 == self.s.frames.len();
+        if let Frame::QuantCompGreedy(st) = &mut self.s.frames[barrier_fidx] { st.body_succeeded = true; st.direct_k = direct_k; }
+        if !direct_k { self.push_frame(Frame::QuantCompInK { frame_idx: barrier_fidx })?; }
+        if can_fast_forward_zero_progress(q, progressed, next_count, count, self.mark(), iter_mark, trace, no_commit) { next_count = q.min; }
+        if pos == start_pos && next_count >= q.min {
+            Ok(StepControl::Next(self.enter_quant_finish(qid, next_count, pos)?, pos))
+        } else {
+            Ok(self.enter_quant_comp(qid, next_count, pos, is_greedy)?.map_or(StepControl::Unwind(MatchSignal::Fail), |npc| StepControl::Next(npc, pos)))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_goal_ws(&mut self, sigspace: bool, trace: bool, diag: bool, pos: usize, ret_target: CallReturnTarget) -> Result<Result<usize, StepControl>, RegexRuntimeError> {
+        if !sigspace { return Ok(Ok(pos)); }
+        if let Some(ws_rid) = self.module.ws_rule {
+            return Ok(Err(match self.enter_rule_call_dyn(trace, diag, ws_rid, CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, &[], false, pos, ret_target)? {
+                Some(ep) => StepControl::Next(ep, pos),
+                None => {
+                    if diag { self.note_failure_desc_ref(pos, "<ws>")?; }
+                    StepControl::Unwind(MatchSignal::Fail)
+                }
+            }));
+        }
+        Ok(match match_default_ws(self.input, self.match_end, self.slice_ctx, pos, self.flags.ascii, &mut self.step_budget)? {
+            Some(p) => Ok(p),
+            None => {
+                if diag { self.note_failure_desc_ref(pos, "<ws>")?; }
+                Err(StepControl::Unwind(MatchSignal::Fail))
+            }
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_goal(&mut self, diag: bool, goal_id: u32, pos: usize) -> Result<Pc, RegexRuntimeError> {
+        let open_pc = self.module.goal_meta[goal_id as usize].open_pc;
+        self.charge_alloc(core::mem::size_of::<GoalOpenState>())?;
+        let fidx = self.push_frame(Frame::GoalOpen(Box::new(GoalOpenState {
+            meta_id: goal_id, open_pos: pos, start_mark: self.mark(), saved_goal: diag.then(|| self.goal_fail.clone()),
+        })))?;
+        self.push_sub_open(fidx)?;
+        Ok(open_pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_goal(&mut self, trace: bool, diag: bool, barrier_fidx: usize, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        match &self.s.frames[barrier_fidx] {
+            Frame::GoalOpen(st) => {
+                let (meta_id, open_pos) = (st.meta_id, st.open_pos);
+                self.s.sub_open.pop();
+                let m = &self.module.goal_meta[meta_id as usize];
+                let (sigspace, inner_pc) = (m.sigspace, m.inner_pc);
+                let (goal_desc, open_desc) = if diag || (trace && self.trace_enabled) {
+                    (self.eval_goal_desc(&m.goal_desc, None)?, self.eval_goal_desc(&m.open_desc, Some((open_pos, pos)))?)
+                } else { (String::new(), String::new()) };
+                if trace && self.trace_enabled {
+                    let cur_rule = self.module.str_at(self.current_rule_name_id()).to_string();
+                    self.push_trace_from_trail(TraceEventKind::Goal, &cur_rule, self.rule_depth, open_pos, pos, format!("open {} expecting {}", open_desc, goal_desc))?;
+                }
+                self.charge_alloc(core::mem::size_of::<GoalInnerState>())?;
+                let inner_fidx = self.push_frame(Frame::GoalInInner(Box::new(GoalInnerState {
+                    open_fidx: barrier_fidx, meta_id, open_pos, inner_mark: self.mark(), goal_ever_matched: false, deepest_goal_miss: None, goal_desc, open_desc, in_inner: false,
+                })))?;
+                let pos = match self.try_goal_ws(sigspace, trace, diag, pos, CallReturnTarget::GoalAfterOpenWs(check_u32_idx(inner_fidx)?))? {
+                    Ok(p) => p, Err(ctrl) => return Ok(ctrl),
+                };
+                if let Frame::GoalInInner(state) = &mut self.s.frames[inner_fidx] { state.in_inner = true; }
+                self.push_sub_open(inner_fidx)?;
+                Ok(StepControl::Next(inner_pc, pos))
+            }
+            Frame::GoalInInner(state) => {
+                let meta_id = state.meta_id;
+                self.s.sub_open.pop();
+                let (sigspace, goal_pc) = { let m = &self.module.goal_meta[meta_id as usize]; (m.sigspace, m.goal_pc) };
+                let close_fidx = self.push_frame(Frame::GoalTryClose { inner_fidx: barrier_fidx, meta_id, before_goal: pos, matched_this_goal: false, in_goal: false })?;
+                let pos = match self.try_goal_ws(sigspace, trace, diag, pos, CallReturnTarget::GoalBeforeCloseWs(check_u32_idx(close_fidx)?))? {
+                    Ok(p) => p, Err(ctrl) => return Ok(ctrl),
+                };
+                if let Frame::GoalTryClose { before_goal, in_goal, .. } = &mut self.s.frames[close_fidx] { *before_goal = pos; *in_goal = true; }
+                self.push_sub_open(close_fidx)?;
+                Ok(StepControl::Next(goal_pc, pos))
+            }
+            Frame::GoalTryClose { inner_fidx, meta_id, before_goal, .. } => {
+                let (inner_fidx, meta_id, before_goal) = (*inner_fidx, *meta_id, *before_goal);
+                self.s.sub_open.pop();
+                if let Frame::GoalTryClose { matched_this_goal, .. } = &mut self.s.frames[barrier_fidx] { *matched_this_goal = true; }
+                let (open_fidx, goal_desc) = match &mut self.s.frames[inner_fidx] {
+                    Frame::GoalInInner(state) => {
+                        state.goal_ever_matched = true;
+                        (state.open_fidx, if trace && self.trace_enabled { state.goal_desc.clone() } else { String::new() })
+                    }
+                    _ => unreachable!(),
+                };
+                if diag && self.goal_fail.as_ref().is_some_and(|gf| gf.offset <= pos) {
+                    if let Frame::GoalOpen(st) = &self.s.frames[open_fidx] { if let Some(sg) = &st.saved_goal { self.goal_fail = sg.clone(); } }
+                }
+                if trace && self.trace_enabled {
+                    let cur_rule = self.module.str_at(self.current_rule_name_id()).to_string();
+                    self.push_trace_from_trail(TraceEventKind::Goal, &cur_rule, self.rule_depth, before_goal, pos, format!("matched closing {}", goal_desc))?;
+                }
+                self.push_frame(Frame::GoalInK { close_fidx: barrier_fidx })?;
+                Ok(StepControl::Next(self.module.goal_meta[meta_id as usize].join_pc, pos))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_goal_in_inner(&mut self, trace: bool, diag: bool, state: GoalInnerState) -> Result<(), RegexRuntimeError> {
+        if state.in_inner { self.s.sub_open.pop(); }
+        self.rewind(state.inner_mark);
+        if !state.goal_ever_matched {
+            if let Some(miss_pos) = state.deepest_goal_miss {
+                if diag || (trace && self.trace_enabled) {
+                    let cur_rule = self.module.str_at(self.current_rule_name_id()).to_string();
+                    if diag {
+                        self.record_goal_fail(miss_pos, cur_rule.clone(), state.goal_desc.clone(), state.open_desc.clone(), state.open_pos)?;
+                        self.note_failure_desc_ref(miss_pos, &state.goal_desc)?;
+                    }
+                    if trace && self.trace_enabled {
+                        let (ol, oc) = line_col_at(self.input, state.open_pos);
+                        self.push_trace_from_trail(TraceEventKind::Goal, &cur_rule, self.rule_depth, miss_pos, miss_pos, format!("missing closing {} (to match {} at line {}:{})", state.goal_desc, state.open_desc, ol, oc))?;
+                    }
+                }
+            }
+        }
+        self.s.sub_open.push(state.open_fidx);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn enter_conj_exact_step(&mut self, trace: bool, diag: bool, driver_fidx: usize, table_id: u32, idx: u32, start_pos: usize, target_end: usize) -> Result<(Pc, usize), RegexRuntimeError> {
+        let tbl = &self.module.conj_tables[table_id as usize];
+        if (idx as usize) >= tbl.branches.len() {
+            if diag {
+                let (scf, sgf) = match &self.s.frames[driver_fidx] {
+                    Frame::ConjDriverZero(st) => st.diag.as_ref().map_or((None, None), |d| (d.committed_fail.clone(), d.goal_fail.clone())),
+                    Frame::ConjDriverNonZero(st) => st.diag.as_ref().map_or((None, None), |d| (d.committed_fail.clone(), d.goal_fail.clone())),
+                    _ => (None, None),
+                };
+                self.clear_stale_diag_before(target_end, scf, sgf);
+            }
+            let join_pc = tbl.join_pc;
+            self.push_frame(Frame::ConjInK { driver_fidx })?;
+            return Ok((join_pc, target_end));
+        }
+        let is_pure = !trace && tbl.pure_span_preds.get(idx as usize).copied().unwrap_or(false);
+        let branch_pc = tbl.branches[idx as usize];
+        let fidx = if is_pure {
+            self.tick()?;
+            let heights = self.open_heights();
+            self.charge_alloc(core::mem::size_of::<ConjPureCheckState>())?;
+            self.push_frame(Frame::ConjPureCheck(Box::new(ConjPureCheckState { driver_fidx, table_id, idx, start_pos, target_end, mark: self.mark(), heights })))?
+        } else {
+            let orig_suppress = self.suppress_failures;
+            self.charge_alloc(core::mem::size_of::<ConjExactState>())?;
+            self.push_frame(Frame::ConjExact(Box::new(ConjExactState {
+                driver_fidx, table_id, idx, start_pos, target_end, mark: self.mark(), hit_target: false, downstream_override: None, orig_suppress,
+            })))?
+        };
+        self.push_sub_open(fidx)?;
+        Ok((branch_pc, start_pos))
+    }
+
+    fn push_conj_driver_zero(&mut self, table_id: u32, pos: usize, diag: Option<SavedDiag>) -> Result<(), RegexRuntimeError> {
+        let orig_suppress = self.suppress_failures;
+        self.charge_alloc(core::mem::size_of::<ConjDriverZeroState>())?;
+        let fidx = self.push_frame(Frame::ConjDriverZero(Box::new(ConjDriverZeroState {
+            table_id, start_pos: pos, mark: self.mark(), orig_suppress, own_ratchet_abort: false, downstream_override: None, diag,
+        })))?;
+        self.push_sub_open(fidx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_conj_ordered(&mut self, trace: bool, diag: bool, conj_id: u32, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        let tbl = &self.module.conj_tables[conj_id as usize];
+        let Some(&first_pc) = tbl.branches.first() else { return Ok(StepControl::Next(tbl.join_pc, pos)) };
+        if trace && self.trace_enabled && tbl.branches.len() > 1 {
+            self.push_trace_from_trail(TraceEventKind::Conj, "<conj>", self.rule_depth, pos, pos, format!("&& ordered ({} branches)", tbl.branches.len()))?;
+        }
+        let saved_diag = self.save_diag_inline(diag);
+        self.push_conj_driver_zero(conj_id, pos, saved_diag)?;
+        Ok(StepControl::Next(first_pc, pos))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_conj_longest(&mut self, trace: bool, diag: bool, conj_id: u32, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        let tbl = &self.module.conj_tables[conj_id as usize];
+        let branch_count = tbl.branches.len();
+        if branch_count == 0 { return Ok(StepControl::Next(tbl.join_pc, pos)); }
+        let fallback_driver_idx = tbl.fallback_driver_idx as usize;
+        let orig_trace = core::mem::replace(&mut self.trace_enabled, false);
+        let saved = self.save_full_diag(diag);
+        let mut best_driver: Option<(usize, usize, usize)> = None;
+        let probe_res: Result<bool, RegexRuntimeError> = (|| {
+            for bi in 0..branch_count {
+                self.tick()?;
+                let pm = self.mark();
+                let cand = self.probe_declarative_prefix(self.module.conj_tables[conj_id as usize].branches[bi], pos, self.rule_depth, LtmScore::zero())?;
+                self.rewind(pm);
+                let Some((_, sc)) = cand else { return Ok(false) };
+                if !sc.terminated && best_driver.is_none_or(|(bi0, d0, l0)| sc.decl_len.cmp(&d0).then_with(|| l0.cmp(&sc.lit_prefix)).then_with(|| bi.cmp(&bi0)) == core::cmp::Ordering::Less) {
+                    best_driver = Some((bi, sc.decl_len, sc.lit_prefix));
+                }
+            }
+            Ok(true)
+        })();
+        self.trace_enabled = orig_trace;
+
+        if !probe_res? {
+            if diag { self.committed_fail = saved.committed_fail; self.goal_fail = saved.goal_fail; }
+            return Ok(StepControl::Unwind(MatchSignal::Fail));
+        }
+        let saved_diag = diag.then(|| SavedDiag { committed_fail: saved.committed_fail.clone(), goal_fail: saved.goal_fail.clone() });
+        if diag { self.restore_full_diag(saved); }
+        let driver_idx = best_driver.map_or(fallback_driver_idx.min(branch_count - 1), |(i, _, _)| i);
+        if trace && self.trace_enabled {
+            self.push_trace_from_trail(TraceEventKind::Conj, "<conj>", self.rule_depth, pos, pos, format!("& ltm ({} branches, driver #{})", branch_count, driver_idx))?;
+        }
+        let driver_pc = self.module.conj_tables[conj_id as usize].branches[driver_idx];
+        if driver_idx == 0 {
+            self.push_conj_driver_zero(conj_id, pos, saved_diag)?;
+        } else {
+            let orig_suppress = self.suppress_failures;
+            let fidx = check_u32_idx(self.s.frames.len())? as usize;
+            check_u32_idx(self.s.sub_open.len())?;
+            let total_bytes = core::mem::size_of::<ConjNonZeroState>()
+                .saturating_add(vec_push_delta_bytes(&self.s.frames))
+                .saturating_add(vec_push_delta_bytes(&self.s.sub_open));
+            self.charge_alloc(total_bytes)?;
+            let pre_driver_furthest = (trace && orig_trace).then(|| (self.furthest_pos, self.furthest_rule, Arc::clone(&self.furthest_expected)));
+            self.trace_enabled = false;
+            self.s.frames.push(Frame::ConjDriverNonZero(Box::new(ConjNonZeroState {
+                table_id: conj_id, driver_idx: driver_idx as u32, start_pos: pos, mark: self.mark(),
+                orig_suppress, orig_trace, seen_ends: BTreeSet::new(), exact_override: None, own_ratchet_abort: false,
+                diag: saved_diag, pre_driver_furthest, saved: TrailBackup::default(), replaying_trace: false, post_replay: None,
+            })));
+            self.s.sub_open.push(fidx);
+        }
+        Ok(StepControl::Next(driver_pc, pos))
+    }
+
+    fn split_trail_backup(&mut self, m: Mark) -> Result<TrailBackup, RegexRuntimeError> {
+        let bytes = self.s.cap_trail.len().saturating_sub(m.cap_len as usize).saturating_mul(core::mem::size_of::<(u32, usize, usize)>())
+            .saturating_add(self.s.pos_trail.len().saturating_sub(m.pos_len as usize).saturating_mul(core::mem::size_of::<PosEntry>()))
+            .saturating_add(self.s.child_trail.len().saturating_sub(m.child_len as usize).saturating_mul(core::mem::size_of::<SpanNode>()))
+            .saturating_add(self.s.alias_undo.len().saturating_sub(m.alias_undo_len as usize).saturating_mul(core::mem::size_of::<usize>()))
+            .saturating_add(self.s.span_trail.len().saturating_sub(m.span_len as usize).saturating_mul(core::mem::size_of::<HighlightSpan>()))
+            .saturating_add(core::mem::size_of::<usize>().saturating_mul(4));
+        self.charge_alloc(bytes)?;
+        Ok(TrailBackup {
+            caps: self.s.cap_trail.split_off(m.cap_len as usize), pos: self.s.pos_trail.split_off(m.pos_len as usize),
+            children: self.s.child_trail.split_off(m.child_len as usize), alias_undo: self.s.alias_undo.split_off(m.alias_undo_len as usize),
+            spans: self.s.span_trail.split_off(m.span_len as usize),
+            cs: core::mem::replace(&mut self.cap_start_override, m.cap_start()), ce: core::mem::replace(&mut self.cap_end_override, m.cap_end()),
+        })
+    }
+
+    fn restore_trail_backup(&mut self, m: Mark, b: TrailBackup) {
+        self.rewind(m);
+        self.s.cap_trail.extend(b.caps); self.s.pos_trail.extend(b.pos); self.s.child_trail.extend(b.children);
+        self.s.alias_undo.extend(b.alias_undo); self.s.span_trail.extend(b.spans);
+        self.cap_start_override = b.cs; self.cap_end_override = b.ce;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_conj(&mut self, trace: bool, diag: bool, barrier_fidx: usize, pos: usize) -> Result<StepControl, RegexRuntimeError> {
+        match &self.s.frames[barrier_fidx] {
+            Frame::ConjPureCheck(st) => {
+                if pos != st.target_end { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+                let (driver_fidx, table_id, next_idx, start_pos, target_end, m, h) = (st.driver_fidx, st.table_id, st.idx + 1, st.start_pos, st.target_end, st.mark, st.heights);
+                let tbl = &self.module.conj_tables[table_id as usize];
+                if !trace && (next_idx as usize) < tbl.branches.len() && tbl.pure_span_preds.get(next_idx as usize).copied().unwrap_or(false) {
+                    let next_pc = tbl.branches[next_idx as usize];
+                    self.tick()?;
+                    self.cleanup_frames_above_dyn(diag, barrier_fidx)?;
+                    self.truncate_open_heights(h, true);
+                    self.rewind(m);
+                    if let Frame::ConjPureCheck(st) = &mut self.s.frames[barrier_fidx] { st.idx = next_idx; }
+                    return Ok(StepControl::Next(next_pc, start_pos));
+                }
+                self.cleanup_frames_above_dyn(diag, barrier_fidx)?;
+                self.s.frames.pop(); self.truncate_open_heights(h, false); self.rewind(m);
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, driver_fidx, table_id, next_idx, start_pos, target_end)?;
+                Ok(StepControl::Next(npc, npos))
+            }
+            Frame::ConjExact(st) => {
+                if st.downstream_override.is_some() { return Ok(StepControl::Unwind(MatchSignal::CutRule)); }
+                if pos != st.target_end { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+                let (driver_fidx, table_id, next_idx, start_pos, target_end) = (st.driver_fidx, st.table_id, st.idx + 1, st.start_pos, st.target_end);
+                if let Frame::ConjExact(st) = &mut self.s.frames[barrier_fidx] { st.hit_target = true; }
+                self.s.sub_open.pop();
+                self.push_frame(Frame::ConjExactInNext { fidx: barrier_fidx })?;
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, driver_fidx, table_id, next_idx, start_pos, target_end)?;
+                Ok(StepControl::Next(npc, npos))
+            }
+            Frame::ConjDriverZero(st) => {
+                if st.downstream_override.is_some() { return Ok(StepControl::Unwind(MatchSignal::CutRule)); }
+                let (table_id, start_pos) = (st.table_id, st.start_pos);
+                self.s.sub_open.pop();
+                self.push_frame(Frame::ConjDriverZeroInExact { driver_fidx: barrier_fidx })?;
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, barrier_fidx, table_id, 1, start_pos, pos)?;
+                Ok(StepControl::Next(npc, npos))
+            }
+            Frame::ConjDriverNonZero(state) => {
+                if state.replaying_trace || state.seen_ends.contains(&pos) { return Ok(StepControl::Unwind(MatchSignal::Fail)); }
+                if state.exact_override.is_some() { return Ok(StepControl::Unwind(MatchSignal::CutRule)); }
+                let (table_id, start_pos, orig_trace, m) = (state.table_id, state.start_pos, state.orig_trace, state.mark);
+                let backup = self.split_trail_backup(m)?;
+                if let Frame::ConjDriverNonZero(st) = &mut self.s.frames[barrier_fidx] {
+                    st.seen_ends.insert(pos); st.saved = backup; st.own_ratchet_abort = false;
+                }
+                self.trace_enabled = orig_trace; self.s.sub_open.pop();
+                self.push_frame(Frame::ConjDriverNonZeroInExact { driver_fidx: barrier_fidx })?;
+                let (npc, npos) = self.enter_conj_exact_step(trace, diag, barrier_fidx, table_id, 0, start_pos, pos)?;
+                Ok(StepControl::Next(npc, npos))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_conj_driver_non_zero_in_exact(&mut self, driver_fidx: usize, sig: &mut MatchSignal) {
+        self.trace_enabled = false;
+        self.s.sub_open.push(driver_fidx);
+        if let Frame::ConjDriverNonZero(state) = &mut self.s.frames[driver_fidx] {
+            match *sig {
+                MatchSignal::RatchetAbort => {
+                    state.exact_override = Some(if state.own_ratchet_abort { MatchSignal::Fail } else { MatchSignal::RatchetAbort });
+                    self.suppress_failures = state.orig_suppress + 1; *sig = MatchSignal::CutRule;
+                }
+                MatchSignal::CutAlt | MatchSignal::CutRule => {
+                    state.exact_override = Some(*sig); self.suppress_failures = state.orig_suppress + 1; *sig = MatchSignal::CutRule;
+                }
+                MatchSignal::Fail => { let (m, b) = (state.mark, core::mem::take(&mut state.saved)); self.restore_trail_backup(m, b); }
+                MatchSignal::Matched(_) => unreachable!(),
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_conj_driver_non_zero(&mut self, trace: bool, mut state: Box<ConjNonZeroState>, sig: &mut MatchSignal) -> Result<Option<StepControl>, RegexRuntimeError> {
+        self.s.sub_open.pop(); self.trace_enabled = state.orig_trace; self.suppress_failures = state.orig_suppress; self.rewind(state.mark);
+        if state.replaying_trace {
+            if let Some((dsig, fd, gs)) = state.post_replay.take() { self.restore_full_diag(fd); self.goal_fail_seq = gs; *sig = dsig; }
+            return Ok(None);
+        }
+        if let Some(ov) = state.exact_override { *sig = ov; return Ok(None); }
+        if trace && state.orig_trace && state.seen_ends.is_empty() {
+            state.post_replay = Some((*sig, self.save_full_diag(true), self.goal_fail_seq));
+            if let Some((p, r, e)) = state.pre_driver_furthest.take() { self.furthest_pos = p; self.furthest_rule = r; self.furthest_expected = e; }
+            if let Some(d) = state.diag.clone() { self.committed_fail = d.committed_fail; self.goal_fail = d.goal_fail; }
+            state.replaying_trace = true;
+            let (branch_pc, start_p) = (self.module.conj_tables[state.table_id as usize].branches[state.driver_idx as usize], state.start_pos);
+            let fidx = self.push_frame(Frame::ConjDriverNonZero(state))?;
+            self.push_sub_open(fidx)?;
+            return Ok(Some(StepControl::Next(branch_pc, start_p)));
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_lookahead(&mut self, diag: bool, positive: bool, body_pc: Pc, join_pc: Pc, pos: usize) -> Result<Pc, RegexRuntimeError> {
+        let idx = check_u32_idx(self.s.lookahead_stack.len())?;
+        let fidx = check_u32_idx(self.s.frames.len())? as usize;
+        check_u32_idx(self.s.sub_open.len())?;
+        let total_bytes = vec_push_delta_bytes(&self.s.lookahead_stack)
+            .saturating_add(vec_push_delta_bytes(&self.s.frames))
+            .saturating_add(vec_push_delta_bytes(&self.s.sub_open));
+        if total_bytes > 0 { self.charge_alloc(total_bytes)?; }
+        let saved_diag = self.save_diag_inline(diag);
+        let saved_match_end = core::mem::replace(&mut self.match_end, self.input.len());
+        if !positive { self.suppress_failures += 1; }
+        let heights = self.open_heights();
+        self.s.lookahead_stack.push(LookaheadState {
+            positive, start_pos: pos, join_pc, mark: self.mark(), saved_match_end, heights, diag: saved_diag,
+        });
+        self.s.frames.push(Frame::Lookahead { idx });
+        self.s.sub_open.push(fidx);
+        Ok(body_pc)
+    }
+
+    #[inline]
+    fn restore_lookahead(&mut self, diag: bool, st: LookaheadState) {
+        self.truncate_open_heights(st.heights, false); self.match_end = st.saved_match_end;
+        if !st.positive { self.suppress_failures -= 1; }
+        self.rewind(st.mark);
+        if diag { let (cf, gf) = st.diag.map_or((None, None), |d| (d.committed_fail, d.goal_fail)); self.committed_fail = cf; self.goal_fail = gf; }
+    }
+
+    // -------------------------------------------------------------------------
+    // Main non-recursive bytecode interpreter loop (`TRACE`, `FLAT`, `DIAG`).
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    fn run_unwind<const TRACE: bool, const FLAT: bool, const DIAG: bool>(
+        &mut self, mut sig: MatchSignal,
+    ) -> Result<Result<(Pc, usize), MatchSignal>, RegexRuntimeError> {
+        loop {
+            match self.s.frames.last() {
+                None => return Ok(Err(sig)),
+                Some(&Frame::Alt { idx }) => { if let Some(StepControl::Next(npc, npos)) = self.unwind_alt::<TRACE, DIAG>(idx, &mut sig)? { return Ok(Ok((npc, npos))); } continue; }
+                Some(&Frame::QuantAtomGreedy { qid, cur_count, cur_pos, mark }) => {
+                    self.rewind(mark);
+                    let q = self.module.quants[qid as usize];
+                    if sig == MatchSignal::Fail && (cur_count as usize) > q.min {
+                        let (nc, np) = (cur_count - 1, cur_pos - 1);
+                        if TRACE && self.trace_enabled { self.push_trace_from_trail(TraceEventKind::Backtrack, "<quant>", self.rule_depth, np, np, format!("count={}", nc))?; }
+                        if let Some(Frame::QuantAtomGreedy { cur_count: c, cur_pos: p, .. }) = self.s.frames.last_mut() { *c = nc; *p = np; }
+                        return Ok(Ok((q.join_pc, np)));
+                    }
+                    self.s.frames.pop(); continue;
+                }
+                Some(&Frame::QuantRatchet { idx }) => { if let Some(StepControl::Next(npc, npos)) = self.unwind_quant_ratchet(idx, sig) { return Ok(Ok((npc, npos))); } continue; }
+                Some(Frame::QuantSimpleLazy(_)) => { if let Some(StepControl::Next(npc, npos)) = self.unwind_quant_simple_lazy(sig)? { return Ok(Ok((npc, npos))); } continue; }
+                Some(Frame::QuantSimpleGreedy(_)) => { if let Some(StepControl::Next(npc, npos)) = self.unwind_quant_simple_greedy(TRACE, sig)? { return Ok(Ok((npc, npos))); } continue; }
+                _ => {}
+            }
+
+            match self.s.frames.pop().unwrap() {
+                Frame::SubVmBarrier { heights, .. } => { self.truncate_open_heights(heights, false); return Ok(Err(sig)); }
+                Frame::PosCapUndoBegin { mark } => { if let Some(e) = self.s.pos_open.pop() { self.active_pos_scope = e.parent_scope; } self.rewind(mark); }
+                Frame::PosCapUndoEnd { entry, cap_mark } => { self.rewind(cap_mark); self.active_pos_scope = entry.child_scope; self.s.pos_open.push(entry); }
+                Frame::NamedCapUndoBegin { mark } => { self.s.named_open.pop(); self.rewind(mark); }
+                Frame::NamedCapUndoEnd(st) => {
+                    let drain_from = st.alias_undo_len.min(self.s.alias_undo.len());
+                    for idx in self.s.alias_undo.drain(drain_from..) {
+                        if let Some(child) = self.s.child_trail.get_mut(idx) {
+                            child.alias = None;
+                        }
+                    }
+                    self.rewind(st.cap_mark);
+                    self.s.named_open.push(st.entry);
+                }
+                Frame::FlagsUndoBegin => { if let Some((pf, _)) = self.s.flags_open.pop() { self.flags = pf; } }
+                Frame::FlagsUndoEnd { prev_flags, new_flags } => { self.flags = new_flags; self.s.flags_open.push((prev_flags, new_flags)); }
+                Frame::CommitGuard { is_rule_cut, saved_diag, .. } => {
+                    self.commit_guard_count -= 1;
+                    let will_cut = matches!(sig, MatchSignal::Fail | MatchSignal::RatchetAbort) || (is_rule_cut && sig == MatchSignal::CutAlt);
+                    if DIAG { if let Some(sd) = saved_diag { self.merge_commit_diag_and_record(is_rule_cut, *sd, will_cut)?; } }
+                    if will_cut { sig = if is_rule_cut { MatchSignal::CutRule } else { MatchSignal::CutAlt }; }
+                }
+                Frame::AltInK { alt_frame_idx } => {
+                    self.s.alt_open.push(alt_frame_idx);
+                    if let Frame::Alt { idx } = self.s.frames[alt_frame_idx] { self.s.alt_stack[idx as usize].k_cut_alt = sig == MatchSignal::CutAlt; }
+                }
+                Frame::QuantCompInK { frame_idx } => {
+                    self.s.sub_open.push(frame_idx);
+                    if let Frame::QuantCompGreedy(st) = &mut self.s.frames[frame_idx] { st.k_cut_alt = sig == MatchSignal::CutAlt; }
+                }
+                Frame::QuantCompSepInBody { frame_idx } => {
+                    self.s.sub_open.pop();
+                    if let Frame::QuantCompGreedy(st) | Frame::QuantCompLazyStep(st) = &mut self.s.frames[frame_idx] { st.phase = QuantCompPhase::Sep; }
+                    self.s.sub_open.push(frame_idx);
+                }
+                Frame::QuantCompGreedy(st) => {
+                    if !st.direct_k { self.s.sub_open.pop(); }
+                    self.rewind(st.mark);
+                    let eff_k_cut = st.k_cut_alt || (st.direct_k && sig == MatchSignal::CutAlt);
+                    match sig {
+                        MatchSignal::CutRule | MatchSignal::RatchetAbort => {}
+                        MatchSignal::CutAlt if !st.body_succeeded || eff_k_cut => {}
+                        MatchSignal::Fail | MatchSignal::CutAlt => {
+                            if st.count >= self.module.quants[st.qid as usize].min {
+                                let npc = self.enter_quant_finish(st.qid, st.count, st.start_pos)?;
+                                return Ok(Ok((npc, st.start_pos)));
+                            }
+                            sig = MatchSignal::Fail;
+                        }
+                        MatchSignal::Matched(_) => unreachable!(),
+                    }
+                }
+                Frame::QuantCompLazyTryK(st) => {
+                    self.rewind(st.mark);
+                    if sig == MatchSignal::Fail {
+                        if let Some(npc) = self.push_quant_comp_step(st.qid, st.count, st.start_pos, false)? { return Ok(Ok((npc, st.start_pos))); }
+                    }
+                }
+                Frame::QuantCompLazyStep(st) => { self.s.sub_open.pop(); self.rewind(st.mark); }
+                Frame::QuantFinishSepInK { frame_idx } | Frame::GoalInK { close_fidx: frame_idx } => self.s.sub_open.push(frame_idx),
+                Frame::QuantFinishSep { join_pc, fallback_pos, mark } => {
+                    self.s.sub_open.pop(); self.rewind(mark);
+                    if sig == MatchSignal::Fail { return Ok(Ok((join_pc, fallback_pos))); }
+                }
+                Frame::GoalTryClose { inner_fidx, before_goal, matched_this_goal, in_goal, .. } => {
+                    if in_goal {
+                        self.s.sub_open.pop();
+                        if !matched_this_goal && sig == MatchSignal::Fail {
+                            if let Frame::GoalInInner(state) = &mut self.s.frames[inner_fidx] {
+                                state.deepest_goal_miss = Some(state.deepest_goal_miss.map_or(before_goal, |p| p.max(before_goal)));
+                            }
+                        }
+                    }
+                    self.s.sub_open.push(inner_fidx);
+                }
+                Frame::GoalInInner(state) => self.unwind_goal_in_inner(TRACE, DIAG, *state)?,
+                Frame::GoalOpen(st) => { self.s.sub_open.pop(); self.rewind(st.start_mark); }
+                Frame::ConjInK { driver_fidx } => {
+                    if sig == MatchSignal::Fail && self.flags.ratchet {
+                        match &mut self.s.frames[driver_fidx] {
+                            Frame::ConjDriverZero(st) => st.own_ratchet_abort = true,
+                            Frame::ConjDriverNonZero(st) => st.own_ratchet_abort = true,
+                            _ => {}
+                        }
+                        sig = MatchSignal::RatchetAbort;
+                    }
+                }
+                Frame::ConjPureCheck(st) => { self.truncate_open_heights(st.heights, false); self.rewind(st.mark); }
+                Frame::ConjExactInNext { fidx } | Frame::ConjDriverZeroInExact { driver_fidx: fidx } => {
+                    self.s.sub_open.push(fidx);
+                    if matches!(sig, MatchSignal::CutAlt | MatchSignal::CutRule) {
+                        match &mut self.s.frames[fidx] {
+                            Frame::ConjExact(st) => { st.downstream_override = Some(sig); self.suppress_failures = st.orig_suppress + 1; }
+                            Frame::ConjDriverZero(st) => { st.downstream_override = Some(sig); self.suppress_failures = st.orig_suppress + 1; }
+                            _ => {}
+                        }
+                        sig = MatchSignal::CutRule;
+                    }
+                }
+                Frame::ConjExact(st) => {
+                    self.s.sub_open.pop(); self.suppress_failures = st.orig_suppress; self.rewind(st.mark);
+                    if let Some(ov) = st.downstream_override { sig = ov; } else if TRACE && self.trace_enabled && !st.hit_target && sig == MatchSignal::Fail {
+                        self.push_trace_from_trail(TraceEventKind::Backtrack, "<conj>", self.rule_depth, st.start_pos, st.target_end, format!("branch #{} rejected span [{}..{}]", st.idx, st.start_pos, st.target_end))?;
+                    }
+                }
+                Frame::ConjDriverZero(st) => {
+                    self.s.sub_open.pop(); self.suppress_failures = st.orig_suppress; self.rewind(st.mark);
+                    if let Some(ov) = st.downstream_override { sig = ov; }
+                    else if st.own_ratchet_abort && sig == MatchSignal::RatchetAbort { sig = MatchSignal::Fail; }
+                }
+                Frame::ConjDriverNonZeroInExact { driver_fidx } => self.unwind_conj_driver_non_zero_in_exact(driver_fidx, &mut sig),
+                Frame::ConjDriverNonZero(state) => { if let Some(StepControl::Next(npc, npos)) = self.unwind_conj_driver_non_zero(TRACE, state, &mut sig)? { return Ok(Ok((npc, npos))); } }
+                Frame::Lookahead { idx } => {
+                    self.s.lookahead_stack.truncate(idx as usize + 1);
+                    let st = self.s.lookahead_stack.pop().unwrap();
+                    let (positive, start_pos, join_pc) = (st.positive, st.start_pos, st.join_pc);
+                    self.restore_lookahead(DIAG, st);
+                    if !positive { return Ok(Ok((join_pc, start_pos))); }
+                    sig = MatchSignal::Fail;
+                }
+                Frame::RuleCall { call_idx } => {
+                    let s = self.s.call_stack[call_idx as usize];
+                    self.s.call_stack.truncate(call_idx as usize);
+                    self.restore_rule_call_state(s); self.rewind(s.sub_mark);
+                    if DIAG || TRACE { self.fail_rule_call_diag_trace(TRACE, DIAG, s)?; }
+                    if (s.call_flags & CALL_FLAG_ZERO_WIDTH) != 0 && (s.call_flags & CALL_FLAG_NEGATED) != 0 {
+                        let CallReturnTarget::Pc(ret_pc) = s.return_target else { unreachable!() };
+                        return Ok(Ok((ret_pc, s.start_pos)));
+                    }
+                    sig = MatchSignal::Fail;
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[inline]
+    fn exec_return<const TRACE: bool, const FLAT: bool, const DIAG: bool>(
+        &mut self, pos: usize,
+    ) -> Result<Result<StepControl, MatchSignal>, RegexRuntimeError> {
+        let Some(&barrier_fidx) = self.s.sub_open.last() else { return Ok(Err(MatchSignal::Matched(pos))); };
+        match &self.s.frames[barrier_fidx] {
+            Frame::SubVmBarrier { target_end, heights } => {
+                if target_end.is_some_and(|req| pos != req) { return Ok(Ok(StepControl::Unwind(MatchSignal::Fail))); }
+                let h = *heights;
+                self.cleanup_frames_above::<DIAG>(barrier_fidx)?; self.s.frames.pop(); self.truncate_open_heights(h, false);
+                Ok(Err(MatchSignal::Matched(pos)))
+            }
+            Frame::RuleCall { call_idx } => Ok(Ok(self.return_rule_call::<TRACE, FLAT, DIAG>(barrier_fidx, *call_idx, pos)?)),
+            Frame::QuantRatchet { idx } => Ok(Ok(self.return_quant_ratchet::<TRACE, DIAG>(barrier_fidx, *idx, pos)?)),
+            Frame::Lookahead { idx } => {
+                let idx = *idx;
+                self.cleanup_frames_above::<DIAG>(barrier_fidx)?;
+                self.s.frames.pop();
+                self.s.lookahead_stack.truncate(idx as usize + 1);
+                let st = self.s.lookahead_stack.pop().unwrap();
+                let (positive, start_pos, join_pc) = (st.positive, st.start_pos, st.join_pc);
+                self.restore_lookahead(DIAG, st);
+                Ok(Ok(if positive { StepControl::Next(join_pc, start_pos) } else { StepControl::Unwind(MatchSignal::Fail) }))
+            }
+            Frame::QuantSimpleLazy(_) => Ok(Ok(self.return_quant_simple_lazy(TRACE, DIAG, barrier_fidx, pos)?)),
+            Frame::QuantSimpleGreedy(_) => Ok(Ok(self.return_quant_simple_greedy(TRACE, DIAG, barrier_fidx, pos)?)),
+            Frame::QuantCompGreedy(_) | Frame::QuantCompLazyStep(_) => Ok(Ok(self.return_quant_comp(TRACE, barrier_fidx, pos)?)),
+            Frame::QuantFinishSep { join_pc, .. } => {
+                let jpc = *join_pc; self.s.sub_open.pop();
+                self.push_frame(Frame::QuantFinishSepInK { frame_idx: barrier_fidx })?;
+                Ok(Ok(StepControl::Next(jpc, pos)))
+            }
+            Frame::GoalOpen(_) | Frame::GoalInInner(_) | Frame::GoalTryClose { .. } => Ok(Ok(self.return_goal(TRACE, DIAG, barrier_fidx, pos)?)),
+            Frame::ConjPureCheck(_) | Frame::ConjExact(_) | Frame::ConjDriverZero(_) | Frame::ConjDriverNonZero(_) => Ok(Ok(self.return_conj(TRACE, DIAG, barrier_fidx, pos)?)),
+            _ => unreachable!("unexpected frame on sub_open"),
+        }
+    }
+
+    #[inline]
+    fn exec_non_recursive_op<const TRACE: bool, const FLAT: bool, const DIAG: bool>(
+        &mut self, op: Op, pc: Pc, pos: usize,
+    ) -> Result<Result<StepControl, MatchSignal>, RegexRuntimeError> {
+        Ok(Ok(match op {
+            Op::BareCommit | Op::BareCommitRule | Op::LtmGroupBegin { .. } | Op::LtmGroupEnd => StepControl::Next(pc + 1, pos),
+            Op::LitAsciiByte(_) | Op::Lit(_) | Op::AnyChar | Op::LogicalNewline | Op::NotNewline
+            | Op::Anchor(_) | Op::CharBuiltin(_) | Op::NegBuiltin(_) | Op::BuiltinOrRule { override_rid: None, .. }
+            | Op::SigSpace { ws_rid: None } | Op::Class(_) | Op::CompositeClass(_) | Op::MatchParam(_)
+            | Op::Backref(_) | Op::ParamEq { .. } | Op::CallBuiltinSubrule { .. } => match self.exec_atomic_op::<false, DIAG>(op, pos)? {
+                AtomicOutcome::Matched { end, .. } => StepControl::Next(pc + 1, end),
+                AtomicOutcome::Fail | AtomicOutcome::UnsetBackref => StepControl::Unwind(MatchSignal::Fail),
+            },
+            Op::RepeatRatchetAtom(qid) => {
+                let q = self.module.quants[qid as usize];
+                if q.max == Some(0) {
+                    if q.min == 0 { StepControl::Next(q.join_pc, pos) } else { StepControl::Unwind(MatchSignal::Fail) }
+                } else {
+                    let scan = self.scan_fast_atom::<DIAG>(q, pos)?;
+                    if scan.count < q.min { StepControl::Unwind(MatchSignal::Fail) } else { StepControl::Next(q.join_pc, scan.end_pos) }
+                }
+            }
+            Op::BuiltinOrRule { override_rid: Some(rid), .. } => {
+                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, 0, &[], false, pos, CallReturnTarget::Pc(pc + 1))? { StepControl::Next(ep, pos) }
+                else { StepControl::Unwind(MatchSignal::Fail) }
+            }
+            Op::SigSpace { ws_rid: Some(rid) } => {
+                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, CALL_FLAG_SILENT | CALL_FLAG_WS_WRAPPER, &[], false, pos, CallReturnTarget::Pc(pc + 1))? {
+                    StepControl::Next(ep, pos)
+                } else {
+                    if DIAG { self.note_failure_desc_ref(pos, "<ws>")?; }
+                    StepControl::Unwind(MatchSignal::Fail)
+                }
+            }
+            Op::Commit => { self.exec_commit(TRACE, DIAG, false, pos)?; StepControl::Next(pc + 1, pos) }
+            Op::CommitRule => { self.exec_commit(TRACE, DIAG, true, pos)?; StepControl::Next(pc + 1, pos) }
+            Op::CaptureStart => { self.cap_start_override = Some(pos); StepControl::Next(pc + 1, pos) }
+            Op::CaptureEnd => { self.cap_end_override = Some(pos); StepControl::Next(pc + 1, pos) }
+            Op::PushFlags { flags: new_flags, .. } => {
+                check_u32_idx(self.s.flags_open.len())?;
+                check_u32_idx(self.s.frames.len())?;
+                let delta = vec_push_delta_bytes(&self.s.flags_open).saturating_add(vec_push_delta_bytes(&self.s.frames));
+                if delta > 0 { self.charge_alloc(delta)?; }
+                let prev_flags = core::mem::replace(&mut self.flags, new_flags);
+                self.s.flags_open.push((prev_flags, new_flags));
+                self.s.frames.push(Frame::FlagsUndoBegin);
+                StepControl::Next(pc + 1, pos)
+            }
+            Op::PopFlags => {
+                check_u32_idx(self.s.frames.len())?;
+                let delta = vec_push_delta_bytes(&self.s.frames);
+                if delta > 0 { self.charge_alloc(delta)?; }
+                let (prev_flags, new_flags) = self.s.flags_open.pop().unwrap();
+                self.flags = prev_flags;
+                self.s.frames.push(Frame::FlagsUndoEnd { prev_flags, new_flags });
+                StepControl::Next(pc + 1, pos)
+            }
+            Op::PosCapBegin { .. } => {
+                if !FLAT || self.record_pos_in_flat {
+                    check_u32_idx(self.s.pos_open.len())?;
+                    check_u32_idx(self.s.frames.len())?;
+                    let delta = vec_push_delta_bytes(&self.s.pos_open).saturating_add(vec_push_delta_bytes(&self.s.frames));
+                    if delta > 0 { self.charge_alloc(delta)?; }
+                    let (mark, child_scope) = (self.mark(), self.next_pos_scope);
+                    self.next_pos_scope = child_scope.wrapping_add(1);
+                    let parent_scope = core::mem::replace(&mut self.active_pos_scope, child_scope);
+                    self.s.pos_open.push(PosOpenEntry { start_pos: pos, parent_scope, child_scope });
+                    self.s.frames.push(Frame::PosCapUndoBegin { mark });
+                }
+                StepControl::Next(pc + 1, pos)
+            }
+            Op::PosCapEnd(slot) => {
+                if !FLAT || self.record_pos_in_flat {
+                    check_u32_idx(self.s.pos_trail.len())?;
+                    check_u32_idx(self.s.frames.len())?;
+                    let delta = vec_push_delta_bytes(&self.s.pos_trail).saturating_add(vec_push_delta_bytes(&self.s.frames));
+                    if delta > 0 { self.charge_alloc(delta)?; }
+                    let (entry, cap_mark) = (self.s.pos_open.pop().unwrap(), self.mark());
+                    self.active_pos_scope = entry.parent_scope;
+                    self.s.pos_trail.push(PosEntry { scope_id: entry.parent_scope, slot, start: entry.start_pos, end: pos });
+                    self.s.frames.push(Frame::PosCapUndoEnd { entry, cap_mark });
+                }
+                StepControl::Next(pc + 1, pos)
+            }
+            Op::NamedCapBegin { name_id, .. } => { if !FLAT { self.exec_named_cap_begin(name_id, pos)?; } StepControl::Next(pc + 1, pos) }
+            Op::NamedCapEnd(_) => { if !FLAT { self.exec_named_cap_end(pos)?; } StepControl::Next(pc + 1, pos) }
+            Op::AltOrdered { table_id, join } => {
+                let Some(&first_pc) = self.module.alt_tables[table_id as usize].branches.first() else { return Ok(Ok(StepControl::Unwind(MatchSignal::Fail))); };
+                let diag_idx = self.push_alt_diag::<DIAG>()?;
+                self.push_alt_frame(AltFrame { source: AltSource::Ordered { table_id }, join, next_idx: 1, diag_idx, start_pos: pos, mark: self.mark(), body_matched: false, k_cut_alt: false })?;
+                StepControl::Next(first_pc, pos)
+            }
+            Op::AltBranchEnd { join } => { self.exec_alt_branch_end::<DIAG>(join, pos)?; StepControl::Next(join, pos) }
+            Op::ConjOrdered(cid) => self.exec_conj_ordered(TRACE, DIAG, cid, pos)?,
+            Op::Goal(goal_id) => StepControl::Next(self.exec_goal(DIAG, goal_id, pos)?, pos),
+            Op::QuantRatchet(qid) => {
+                let q = self.module.quants[qid as usize];
+                if q.max == Some(0) {
+                    if q.min == 0 { StepControl::Next(q.join_pc, pos) } else { StepControl::Unwind(MatchSignal::Fail) }
+                } else {
+                    let (heights, start_mark) = (self.open_heights(), self.mark());
+                    let idx = push_billed(&mut self.s.quant_ratchet_stack, QuantRatchetFrame { qid, count: 0, cur_pos: pos, start_mark, iter_mark: start_mark, phase: QuantRatchetPhase::Body, heights, entry_commit_guards: self.commit_guard_count }, &mut self.alloc_used, self.alloc_budget, true)?;
+                    let fidx = self.push_frame(Frame::QuantRatchet { idx })?;
+                    self.push_sub_open(fidx)?;
+                    StepControl::Next(q.body_pc, pos)
+                }
+            }
+            Op::QuantSimple(qid) => {
+                let q = self.module.quants[qid as usize];
+                if q.mode == QuantMode::Greedy {
+                    if let Some(atom) = q.fast_atom {
+                        if q.max == Some(0) {
+                            return Ok(Ok(if q.min == 0 { StepControl::Next(q.join_pc, pos) } else { StepControl::Unwind(MatchSignal::Fail) }));
+                        }
+                        let scan = self.scan_fast_atom::<DIAG>(q, pos)?;
+                        return Ok(Ok(if scan.count < q.min { StepControl::Unwind(MatchSignal::Fail) } else {
+                            if scan.count > q.min {
+                                if scan.all_single_byte && scan.count <= u32::MAX as usize {
+                                    self.push_frame(Frame::QuantAtomGreedy { qid, cur_count: scan.count as u32, cur_pos: scan.end_pos, mark: self.mark() })?;
+                                } else {
+                                    self.push_fast_atom_multibyte_greedy(qid, atom, pos, scan.count)?;
+                                }
+                            }
+                            StepControl::Next(q.join_pc, scan.end_pos)
+                        }));
+                    }
+                }
+                self.exec_quant_simple_cold(qid, pos)?
+            }
+            Op::QuantCompound(qid) => {
+                let is_greedy = self.module.quants[qid as usize].mode == QuantMode::Greedy;
+                if let Some(npc) = self.enter_quant_comp(qid, 0, pos, is_greedy)? { StepControl::Next(npc, pos) } else { StepControl::Unwind(MatchSignal::Fail) }
+            }
+            Op::Lookahead { positive, body_pc, join_pc } => StepControl::Next(self.exec_lookahead(DIAG, positive, body_pc, join_pc, pos)?, pos),
+            Op::CallRule { rid, flags, args_start, args_len } => {
+                let args = self.module.rule_args_slice(args_start, args_len);
+                if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, flags, args, false, pos, CallReturnTarget::Pc(pc + 1))? { StepControl::Next(ep, pos) }
+                else if (flags & CALL_FLAG_NEGATED) != 0 { StepControl::Next(pc + 1, pos) }
+                else { StepControl::Unwind(MatchSignal::Fail) }
+            }
+            Op::CallMissingRule(name_id) => return Err(RegexRuntimeError::MissingRule(self.module.str_at(name_id).to_string())),
+            Op::Return => return self.exec_return::<TRACE, FLAT, DIAG>(pos),
+            Op::AltLongest { .. } | Op::ProtoDispatch { .. } | Op::ConjLongest(_) | Op::Lookbehind(_) => unreachable!(),
+        }))
+    }
+
+    pub(super) fn run_loop<const TRACE: bool, const FLAT: bool, const DIAG: bool>(&mut self, mut pc: Pc, mut pos: usize) -> Result<MatchSignal, RegexRuntimeError> {
+        let ops: &[Op] = self.module.ops.as_slice();
+        let bytes: &[u8] = self.input.as_bytes();
+        let mut unwinding: Option<MatchSignal> = None;
+
+        macro_rules! apply_ctrl {
+            ($ctrl:expr) => {
+                match $ctrl {
+                    StepControl::Next(npc, npos) => { pc = npc; pos = npos; }
+                    StepControl::Unwind(s) => unwinding = Some(s),
+                }
+            };
+        }
+
+        loop {
+            if let Some(sig) = unwinding.take() {
+                match self.run_unwind::<TRACE, FLAT, DIAG>(sig)? {
+                    Ok((npc, npos)) => { pc = npc; pos = npos; }
+                    Err(done) => return Ok(done),
+                }
+            }
+
+            self.tick()?;
+            let op = ops[pc as usize];
+            match op {
+                Op::AltLongest { table_id, join } => { let c = self.exec_alt_longest::<TRACE, DIAG>(table_id, join, pos, bytes)?; apply_ctrl!(c); }
+                Op::ProtoDispatch { join } => { let c = self.exec_proto_dispatch::<TRACE, DIAG>(pc, join, pos, bytes)?; apply_ctrl!(c); }
+                Op::ConjLongest(cid) => { let c = self.exec_conj_longest(TRACE, DIAG, cid, pos)?; apply_ctrl!(c); }
+                Op::Lookbehind(lb_id) => {
+                    let meta = self.module.lookbehinds[lb_id as usize];
+                    if self.match_lookbehind(lb_id, pos)? == meta.positive { pc = meta.join_pc; } else { unwinding = Some(MatchSignal::Fail); }
+                }
+                other => match self.exec_non_recursive_op::<TRACE, FLAT, DIAG>(other, pc, pos)? {
+                    Ok(c) => apply_ctrl!(c),
+                    Err(done) => return Ok(done),
+                },
+            }
+        }
+    }
+
+    fn probe_proto_candidate(&mut self, cid: RuleId, pos: usize) -> Result<Option<LtmScore>, RegexRuntimeError> {
+        let delta = vec_push_delta_bytes(&self.s.param_stack);
+        if delta > 0 { self.charge_alloc(delta)?; }
+        let pm = self.mark();
+        let crule = self.module.rule(cid);
+        let prev_flags = core::mem::replace(&mut self.flags, crule.flags);
+        let prev_rid = core::mem::replace(&mut self.current_rule_id, cid);
+        let fwd = self.s.param_stack.last().cloned().flatten();
+        self.s.param_stack.push(fwd);
+        let probed = self.probe_declarative_prefix(crule.entry_pc, pos, self.rule_depth + 1, LtmScore::zero());
+        self.s.param_stack.pop(); self.flags = prev_flags; self.current_rule_id = prev_rid; self.rewind(pm);
+        Ok(probed?.map(|(_, sc)| sc))
+    }
+}

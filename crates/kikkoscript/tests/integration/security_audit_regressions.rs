@@ -636,8 +636,10 @@ fn grammar_redteam_round_1_all_p0_p1_p2_regressions() {
     let m = rx_flat.find_first(&flat_in, &mut b).unwrap().unwrap();
     assert_eq!(m.end, 10_000);
 
-    // P0-1: Compound quantifier CPS depth cap halts cleanly with Max-Depth (never overflows stack).
-    let cps_err = Host::sandbox(5_000_000)
+    // P0-1: Compound quantifier `[ 'a' | 'b' ]+` over 2,000 chars now executes on
+    // the explicit heap-stack bytecode VM without hitting the legacy recursive
+    // Rust-closure CPS cap (`MAX_CPS_DEPTH = 128`) or overflowing the native stack.
+    let compound_quant_ok = Host::sandbox(5_000_000)
         .eval_str(
             r#"
 grammar g do
@@ -651,7 +653,25 @@ end
 "#,
         )
         .unwrap();
-    assert_eq!(cps_err, Data::string("Max-Depth"));
+    assert_eq!(compound_quant_ok, Data::string("ok"));
+
+    // P0-1: Genuine recursive rule nesting still enforces `max-depth` cleanly
+    // with `Max-Depth` and zero native stack overflow.
+    let depth_err = Host::sandbox(5_000_000)
+        .eval_str(
+            r#"
+grammar g do
+    regex top { '(' <top> ')' | 'x' }
+end
+s = (str-repeat 200 "(") ~ "x" ~ (str-repeat 200 ")")
+match grammar-parse-spans-opts (Grammar-Opts { max-depth = 64, max-steps = 5000000, max-bytes = 100000 }) g "top" s do
+    | Err e -> e.kind
+    | Ok _  -> "ok"
+end
+"#,
+        )
+        .unwrap();
+    assert_eq!(depth_err, Data::string("Max-Depth"));
 
     // P0-2: Memory amplification on zero-byte input `<a> ** 100000` halts BEFORE OOM with Resource.
     let mem_err = Host::sandbox(5_000_000)

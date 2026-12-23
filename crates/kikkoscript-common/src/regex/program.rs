@@ -1,5 +1,4 @@
 use alloc::{
-    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -7,9 +6,9 @@ use alloc::{
 use crate::error::RegexCompileError;
 use super::{
     ast::{annotate_conj_metadata, node_has_backref, RegexFlags, RegexProgram},
-    matcher::{next_unit_end_budgeted, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     parser::RxParser,
     types::{RegexMatch, RegexRuntimeError},
+    vm::{atoms::next_unit_end_budgeted, compile_single_program_bounded},
 };
 
 // -----------------------------------------------------------------------------
@@ -185,49 +184,8 @@ impl RegexProgram {
         if offset > input.len() || !input.is_char_boundary(offset) {
             return Ok(None);
         }
-        let empty = BTreeMap::new();
-        let mut engine = Matcher::new(
-            input,
-            &empty,
-            self.flags,
-            step_budget,
-            DEFAULT_MAX_RULE_DEPTH,
-            max_alloc_bytes,
-            false,
-            "<regex>",
-        );
-        if let MatchSignal::Matched(end) = engine.match_top(&self.root, offset)? {
-            let (m_start, m_end) = engine.effective_match_bounds(offset, end);
-            let pos_slots = engine.materialize_top_pos_slots();
-            let mut total_bytes = m_end.saturating_sub(m_start);
-            for (k, s, e) in &engine.cap_trail {
-                total_bytes = total_bytes.saturating_add(k.len() + (*e - *s) + 48);
-            }
-            for opt in &pos_slots {
-                let len = opt.map_or(0, |(s, e)| e.saturating_sub(s));
-                total_bytes = total_bytes.saturating_add(len + 24);
-            }
-            if total_bytes > max_alloc_bytes {
-                return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
-            }
-            let captures = engine
-                .cap_trail
-                .into_iter()
-                .map(|(k, s, e)| (k, input[s..e].to_string()))
-                .collect();
-            let pos_caps = pos_slots
-                .into_iter()
-                .map(|opt| opt.map(|(s, e)| input[s..e].to_string()))
-                .collect();
-            return Ok(Some(RegexMatch {
-                text: input[m_start..m_end].to_string(),
-                start: m_start,
-                end: m_end,
-                captures,
-                pos: pos_caps,
-            }));
-        }
-        Ok(None)
+        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_alloc_bytes))?;
+        module.match_standalone_at(input, offset, step_budget, max_alloc_bytes)
     }
 
     /// Searches `input` forward starting at UTF-8 byte offset `start_offset`
@@ -244,25 +202,8 @@ impl RegexProgram {
         if start_offset > input.len() || !input.is_char_boundary(start_offset) {
             return Ok(None);
         }
-        let mut pos = start_offset;
-        loop {
-            if let Some(m) = self.match_at_bounded(input, pos, step_budget, max_alloc_bytes)? {
-                return Ok(Some(m));
-            }
-            if pos >= input.len() {
-                return Ok(None);
-            }
-            pos = match next_unit_end_budgeted(
-                input,
-                pos,
-                input.len(),
-                self.flags.ascii,
-                step_budget,
-            )? {
-                Some(next) => next,
-                None => return Ok(None),
-            };
-        }
+        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_alloc_bytes))?;
+        module.find_standalone_from(input, start_offset, step_budget, max_alloc_bytes)
     }
 
     /// Finds all non-overlapping matches in `input`.
@@ -282,30 +223,20 @@ impl RegexProgram {
         step_budget: &mut usize,
         max_output_bytes: usize,
     ) -> Result<Vec<RegexMatch>, RegexRuntimeError> {
-        let empty = BTreeMap::new();
+        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_output_bytes))?;
         let mut out = Vec::new();
         let mut pos = 0usize;
         let mut alloc_used = 0usize;
         while pos <= input.len() {
             let rem_alloc = max_output_bytes.saturating_sub(alloc_used);
-            let mut engine = Matcher::new(
-                input,
-                &empty,
-                self.flags,
-                step_budget,
-                DEFAULT_MAX_RULE_DEPTH,
-                rem_alloc,
-                false,
-                "<regex>",
-            );
-            if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
-                let (m_start, m_end) = engine.effective_match_bounds(pos, end);
-                let pos_slots = engine.materialize_top_pos_slots();
-                let mut item_bytes = m_end.saturating_sub(m_start).saturating_add(128);
-                for (k, s, e) in &engine.cap_trail {
-                    item_bytes = item_bytes.saturating_add(k.len() + (*e - *s) + 48);
+            if let Some(m) =
+                module.match_standalone_spans_at(input, pos, step_budget, rem_alloc)?
+            {
+                let mut item_bytes = m.m_end.saturating_sub(m.m_start).saturating_add(128);
+                for &(k, s, e) in &m.cap_trail {
+                    item_bytes = item_bytes.saturating_add(k.len() + (e - s) + 48);
                 }
-                for opt in &pos_slots {
+                for opt in &m.pos_slots {
                     let len = opt.map_or(0, |(s, e)| e.saturating_sub(s));
                     item_bytes = item_bytes.saturating_add(len + 24);
                 }
@@ -313,23 +244,24 @@ impl RegexProgram {
                 if alloc_used > max_output_bytes {
                     return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
                 }
-                let captures = engine
+                let captures = m
                     .cap_trail
                     .into_iter()
-                    .map(|(k, s, e)| (k, input[s..e].to_string()))
+                    .map(|(k, s, e)| (k.to_string(), input[s..e].to_string()))
                     .collect();
-                let pos_caps = pos_slots
+                let pos_caps = m
+                    .pos_slots
                     .into_iter()
                     .map(|opt| opt.map(|(s, e)| input[s..e].to_string()))
                     .collect();
                 out.push(RegexMatch {
-                    text: input[m_start..m_end].to_string(),
-                    start: m_start,
-                    end: m_end,
+                    text: input[m.m_start..m.m_end].to_string(),
+                    start: m.m_start,
+                    end: m.m_end,
                     captures,
                     pos: pos_caps,
                 });
-                let advance = end.max(m_end);
+                let advance = m.raw_end.max(m.m_end);
                 if advance > pos {
                     pos = advance;
                 } else if let Some(next) = next_unit_end_budgeted(
@@ -378,44 +310,32 @@ impl RegexProgram {
         step_budget: &mut usize,
         max_output_bytes: usize,
     ) -> Result<String, RegexRuntimeError> {
-        let empty = BTreeMap::new();
+        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_output_bytes))?;
         let mut out = String::with_capacity(input.len().min(max_output_bytes).min(4096));
         let mut cursor = 0usize;
         let mut pos = 0usize;
         while pos <= input.len() {
             let rem_alloc = max_output_bytes.saturating_sub(out.len());
-            let mut engine = Matcher::new(
-                input,
-                &empty,
-                self.flags,
-                step_budget,
-                DEFAULT_MAX_RULE_DEPTH,
-                rem_alloc,
-                false,
-                "<regex>",
-            );
-            if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
-                let (m_start, m_end) = engine.effective_match_bounds(pos, end);
-                let replace_start = m_start.max(cursor);
+            if let Some(m) =
+                module.match_standalone_spans_at(input, pos, step_budget, rem_alloc)?
+            {
+                let replace_start = m.m_start.max(cursor);
                 let prefix_len = replace_start.saturating_sub(cursor);
                 if out.len().saturating_add(prefix_len) > max_output_bytes {
                     return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
                 }
                 out.push_str(&input[cursor..replace_start]);
-                let pos_slots = engine.materialize_top_pos_slots();
-                let cap_trail = core::mem::take(&mut engine.cap_trail);
-                drop(engine);
                 append_expanded_replacement(
                     &mut out,
                     replacement,
                     input,
-                    &pos_slots,
-                    &cap_trail,
+                    &m.pos_slots,
+                    &m.cap_trail,
                     step_budget,
                     max_output_bytes,
                 )?;
-                cursor = m_end.max(replace_start);
-                let advance = end.max(m_end);
+                cursor = m.m_end.max(replace_start);
+                let advance = m.raw_end.max(m.m_end);
                 if advance > pos {
                     pos = advance;
                 } else if let Some(next) = next_unit_end_budgeted(
@@ -453,12 +373,12 @@ impl RegexProgram {
 /// Expands `$0`, `$1`, ..., `$<name>`, and `$$` in a `regex-replace` template
 /// in strictly linear `O(T)` time while charging `step_budget` every 64 bytes
 /// and bounding `out.len() <= max_output_bytes`.
-fn append_expanded_replacement(
+pub(super) fn append_expanded_replacement<K: AsRef<str>>(
     out: &mut String,
     template: &str,
     input: &str,
     pos_slots: &[Option<(usize, usize)>],
-    cap_trail: &[(String, usize, usize)],
+    cap_trail: &[(K, usize, usize)],
     step_budget: &mut usize,
     max_output_bytes: usize,
 ) -> Result<(), RegexRuntimeError> {
@@ -542,12 +462,13 @@ fn append_expanded_replacement(
                 if closed {
                     let name = &template[name_start..j];
                     for (k, s, e) in cap_trail.iter().rev() {
+                        let k_str = k.as_ref();
                         tick_bytes(
                             &mut scanned,
-                            1usize.saturating_add(k.len().min(name.len())),
+                            1usize.saturating_add(k_str.len().min(name.len())),
                             step_budget,
                         )?;
-                        if k == name {
+                        if k_str == name {
                             push_checked(out, &input[*s..*e], &mut scanned, step_budget)?;
                             break;
                         }

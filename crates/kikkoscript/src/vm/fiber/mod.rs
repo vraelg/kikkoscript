@@ -7,7 +7,7 @@ use crate::{
         effect::Effect,
         lambda::{Captured, Lambda},
         opcode::Opcode,
-        regex::{RegexProgram, RegexRuntimeError},
+        regex::{CompiledGrammar, RegexRuntimeError},
         Span,
         sync::lock_unpoisoned,
     },
@@ -383,8 +383,10 @@ pub struct Fiber {
     /// in `allocated_upvalues` so long-running fibers stay bounded in memory.
     upvalue_compact_threshold: usize,
     /// Bounded per-fiber weak cache of verified immutable grammar records ->
-    /// extracted rule maps + left-recursion check results (O(1) hit, zero ABA).
+    /// compiled bytecode grammars or static left-recursion errors (O(1) hit,
+    /// zero ABA), bounded both by entry count and aggregate compiled byte cap.
     grammar_lr_cache: VecDeque<GrammarLrCacheEntry>,
+    grammar_lr_cache_bytes: usize,
     /// Optional host-registered custom `.ii` tagged literal registry forwarded
     /// into `ii-parse` (`std.ii.parse`).
     ii_tags: Option<Arc<crate::ii::TagRegistry>>,
@@ -392,8 +394,8 @@ pub struct Fiber {
 
 type GrammarLrCacheEntry = (
     Weak<RecordData>,
-    Arc<BTreeMap<String, Arc<RegexProgram>>>,
-    Result<(), RegexRuntimeError>,
+    Result<Arc<CompiledGrammar>, RegexRuntimeError>,
+    usize,
 );
 
 #[cfg(feature = "std")]
@@ -435,6 +437,7 @@ impl Fiber {
             allocated_upvalues: Vec::new(),
             upvalue_compact_threshold: 256,
             grammar_lr_cache: VecDeque::new(),
+            grammar_lr_cache_bytes: 0,
             ii_tags: None,
         }
     }

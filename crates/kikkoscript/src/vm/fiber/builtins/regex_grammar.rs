@@ -2,9 +2,8 @@ use crate::{
     common::{
         Builtin, Data,
         regex::{
-            check_grammar_left_recursion_budgeted, parse_grammar_spans_prechecked, GrammarOptions,
-            ParseError, RegexMatch, RegexRuntimeError, SpanNode, TraceEvent,
-            DEFAULT_MAX_RULE_DEPTH,
+            CompiledGrammar, GrammarOptions, ParseError, RegexMatch, RegexRuntimeError, SpanNode,
+            TraceEvent, DEFAULT_MAX_RULE_DEPTH,
         },
         Span,
     },
@@ -503,10 +502,56 @@ fn trace_events_to_data(
     Ok(Data::list(list))
 }
 
+fn input_too_large_error(start_rule: &str, text_len: usize, max_bytes: usize) -> ParseError {
+    ParseError {
+        kind: crate::common::regex::ParseErrorKind::InputTooLarge,
+        offset: 0,
+        line: 1,
+        col: 1,
+        rule: start_rule.to_string(),
+        expected: Vec::new(),
+        found: format!("{} bytes", text_len),
+        committed: false,
+        message: format!(
+            "Input length ({} bytes) exceeds grammar max_bytes limit ({} bytes)",
+            text_len, max_bytes
+        ),
+    }
+}
+
+fn compile_err_to_parse_error(err: &RegexRuntimeError, start_rule: &str) -> ParseError {
+    use crate::common::regex::ParseErrorKind;
+    let kind = match err {
+        RegexRuntimeError::StepBudgetExceeded => ParseErrorKind::StepBudget,
+        RegexRuntimeError::OutputLimitExceeded(_) => ParseErrorKind::OutputLimit,
+        RegexRuntimeError::MaxDepthExceeded => ParseErrorKind::MaxDepth,
+        RegexRuntimeError::InputTooLarge(_) => ParseErrorKind::InputTooLarge,
+        RegexRuntimeError::MissingRule(_) => ParseErrorKind::MissingRule,
+        RegexRuntimeError::LeftRecursion(_) => ParseErrorKind::LeftRecursion,
+        _ => ParseErrorKind::ParseError,
+    };
+    let rule = match err {
+        RegexRuntimeError::MissingRule(r) => r.clone(),
+        _ => start_rule.to_string(),
+    };
+    ParseError {
+        kind,
+        offset: 0,
+        line: 1,
+        col: 1,
+        rule,
+        expected: Vec::new(),
+        found: String::new(),
+        committed: false,
+        message: err.to_string(),
+    }
+}
+
 impl Fiber {
-    /// Extracts a grammar record and caches its static left-recursion check
-    /// keyed by the live immutable `Weak<RecordData>` pointer (zero ABA, zero
-    /// memory leak, skips re-extracting and re-checking on repeated parses).
+    /// Extracts a grammar record and caches its compiled bytecode grammar (or
+    /// static left-recursion error) keyed by the live immutable `Weak<RecordData>`
+    /// pointer (zero ABA, zero memory leak, skips re-extracting, re-checking,
+    /// and recompiling on repeated parses).
     #[allow(clippy::too_many_arguments)]
     fn parse_grammar_spans_cached(
         &mut self,
@@ -527,39 +572,45 @@ impl Fiber {
             )));
         };
 
-        // Prune dropped grammar entries and check for a live Weak pointer hit.
-        self.grammar_lr_cache.retain(|(w, _, _)| w.strong_count() > 0);
-        if let Some((_, cached_map, cached_lr)) = self
+        // Prune dropped grammar entries, refresh retained byte accounting, and
+        // check for a live Weak pointer hit.
+        let mut kept_bytes = 0usize;
+        self.grammar_lr_cache.retain(|(w, _, bytes)| {
+            let alive = w.strong_count() > 0;
+            if alive {
+                kept_bytes = kept_bytes.saturating_add(*bytes);
+            }
+            alive
+        });
+        self.grammar_lr_cache_bytes = kept_bytes;
+        if let Some(idx) = self
             .grammar_lr_cache
             .iter()
-            .find(|(w, _, _)| w.as_ptr() == Arc::as_ptr(&rec))
+            .position(|(w, _, _)| w.as_ptr() == Arc::as_ptr(&rec))
         {
-            let grammar = Arc::clone(cached_map);
-            let lr_res = cached_lr.clone();
-            if let Err(lr_err) = lr_res {
+            let cached = self.grammar_lr_cache[idx].1.clone();
+            if idx + 1 < self.grammar_lr_cache.len() {
+                if let Some(entry) = self.grammar_lr_cache.remove(idx) {
+                    self.grammar_lr_cache.push_back(entry);
+                }
+            }
+            if text.len() > opts.max_bytes {
                 return Ok((
-                    Err(ParseError {
-                        kind: crate::common::regex::ParseErrorKind::LeftRecursion,
-                        offset: 0,
-                        line: 1,
-                        col: 1,
-                        rule: start_rule.to_string(),
-                        expected: Vec::new(),
-                        found: String::new(),
-                        committed: false,
-                        message: lr_err.to_string(),
-                    }),
+                    Err(input_too_large_error(start_rule, text.len(), opts.max_bytes)),
                     Vec::new(),
                 ));
             }
-            return Ok(parse_grammar_spans_prechecked(
-                &grammar,
-                start_rule,
-                text,
-                opts,
-                budget,
-                record_trace,
-            ));
+            return match cached {
+                Ok(cg) => {
+                    let (res, trace) =
+                        cg.parse_spans_traced(start_rule, text, opts, budget, record_trace);
+                    Ok((res.map_err(|b| *b), trace))
+                }
+                Err(lr_err) => Ok((
+                    Err(compile_err_to_parse_error(&lr_err, start_rule)),
+                    Vec::new(),
+                )),
+            };
         }
 
         let mut map = BTreeMap::new();
@@ -578,75 +629,84 @@ impl Fiber {
                 }
             }
         }
-        let grammar = Arc::new(map);
 
         if text.len() > opts.max_bytes {
-            return Ok(parse_grammar_spans_prechecked(
-                &grammar,
-                start_rule,
-                text,
-                opts,
-                budget,
-                record_trace,
-            ));
-        }
-
-        let initial_outer = *budget;
-        let mut eff_budget = initial_outer.min(opts.max_steps);
-        let lr_res = check_grammar_left_recursion_budgeted(&grammar, &mut eff_budget);
-        let consumed = initial_outer.min(opts.max_steps).saturating_sub(eff_budget);
-        *budget = initial_outer.saturating_sub(consumed);
-
-        match &lr_res {
-            Ok(()) | Err(RegexRuntimeError::LeftRecursion(_)) => {
-                if self.grammar_lr_cache.len() >= 16 {
-                    let _ = self.grammar_lr_cache.pop_front();
-                }
-                self.grammar_lr_cache.push_back((
-                    Arc::downgrade(&rec),
-                    Arc::clone(&grammar),
-                    lr_res.clone(),
-                ));
-            }
-            Err(_) => {}
-        }
-
-        if let Err(err) = lr_res {
-            let kind = match err {
-                RegexRuntimeError::StepBudgetExceeded => {
-                    crate::common::regex::ParseErrorKind::StepBudget
-                }
-                RegexRuntimeError::LeftRecursion(_) => {
-                    crate::common::regex::ParseErrorKind::LeftRecursion
-                }
-                _ => crate::common::regex::ParseErrorKind::ParseError,
-            };
             return Ok((
-                Err(ParseError {
-                    kind,
-                    offset: 0,
-                    line: 1,
-                    col: 1,
-                    rule: start_rule.to_string(),
-                    expected: Vec::new(),
-                    found: String::new(),
-                    committed: false,
-                    message: err.to_string(),
-                }),
+                Err(input_too_large_error(start_rule, text.len(), opts.max_bytes)),
                 Vec::new(),
             ));
         }
 
-        let mut rem_opts = opts;
-        rem_opts.max_steps = opts.max_steps.saturating_sub(consumed);
-        Ok(parse_grammar_spans_prechecked(
-            &grammar,
-            start_rule,
-            text,
-            rem_opts,
-            budget,
-            record_trace,
-        ))
+        let initial_outer = *budget;
+        let clamped_budget = initial_outer.min(opts.max_steps);
+        let mut eff_budget = clamped_budget;
+        let compile_res =
+            CompiledGrammar::compile_budgeted_bounded(map, &mut eff_budget, opts.max_alloc_bytes)
+                .map(Arc::new);
+        let consumed = clamped_budget.saturating_sub(eff_budget);
+        *budget = initial_outer.saturating_sub(consumed);
+
+        match &compile_res {
+            Ok(_) | Err(RegexRuntimeError::LeftRecursion(_)) => {
+                let entry_bytes = match &compile_res {
+                    Ok(cg) => cg.compiled_bytes(),
+                    Err(RegexRuntimeError::LeftRecursion(cycle)) => cycle.iter().fold(
+                        core::mem::size_of::<RegexRuntimeError>().saturating_add(64),
+                        |acc, s| {
+                            acc.saturating_add(s.len())
+                                .saturating_add(core::mem::size_of::<String>())
+                        },
+                    ),
+                    Err(_) => unreachable!(),
+                };
+                let cache_cap = self
+                    .remaining_memory_budget()
+                    .map_or(8 * 1024 * 1024, |rem| rem / 2);
+                while self.grammar_lr_cache_bytes > cache_cap {
+                    let Some((_, _, evicted_bytes)) = self.grammar_lr_cache.pop_front() else {
+                        break;
+                    };
+                    self.grammar_lr_cache_bytes =
+                        self.grammar_lr_cache_bytes.saturating_sub(evicted_bytes);
+                }
+                if entry_bytes <= cache_cap {
+                    while self.grammar_lr_cache.len() >= 16
+                        || self.grammar_lr_cache_bytes.saturating_add(entry_bytes) > cache_cap
+                    {
+                        let Some((_, _, evicted_bytes)) = self.grammar_lr_cache.pop_front() else {
+                            break;
+                        };
+                        self.grammar_lr_cache_bytes =
+                            self.grammar_lr_cache_bytes.saturating_sub(evicted_bytes);
+                    }
+                    self.grammar_lr_cache.push_back((
+                        Arc::downgrade(&rec),
+                        compile_res.clone(),
+                        entry_bytes,
+                    ));
+                    self.grammar_lr_cache_bytes =
+                        self.grammar_lr_cache_bytes.saturating_add(entry_bytes);
+                }
+            }
+            Err(_) => {}
+        }
+
+        let cg = match compile_res {
+            Ok(cg) => cg,
+            Err(err) => {
+                return Ok((
+                    Err(compile_err_to_parse_error(&err, start_rule)),
+                    Vec::new(),
+                ));
+            }
+        };
+
+        let rem_opts = GrammarOptions {
+            max_steps: opts.max_steps.saturating_sub(consumed),
+            ..opts
+        };
+        let (res, trace) = cg.parse_spans_traced(start_rule, text, rem_opts, budget, record_trace);
+        Ok((res.map_err(|b| *b), trace))
     }
 
 
@@ -1046,5 +1106,123 @@ impl Fiber {
 
             _ => unreachable!("non-regex/grammar builtin routed to regex_grammar"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{
+        lambda::Lambda,
+        regex::{RegexFlags, RegexProgram},
+        Closure,
+    };
+
+    fn make_medium_grammar_record(seed: usize) -> Data {
+        let tok = RegexFlags {
+            ratchet: true,
+            ..RegexFlags::default()
+        };
+        let mut fields = BTreeMap::new();
+        let mut top_alts = Vec::new();
+        for i in 0..24 {
+            let rname = format!("r_{}_{}", seed, i);
+            let pat = format!(
+                "'tok_{}_{}_a' | 'tok_{}_{}_b' | <alpha>+ <digit>*",
+                seed, i, seed, i
+            );
+            fields.insert(
+                rname.clone(),
+                Data::Regex(Arc::new(RegexProgram::compile(&pat, tok).unwrap())),
+            );
+            top_alts.push(format!("<{}>", rname));
+        }
+        let top_pat = top_alts.join(" | ");
+        fields.insert(
+            "top".to_string(),
+            Data::Regex(Arc::new(RegexProgram::compile(&top_pat, tok).unwrap())),
+        );
+        Data::record(fields)
+    }
+
+    #[test]
+    fn wave11b_r1_h4_fiber_grammar_lr_cache_enforces_byte_cap() {
+        let live_grammars: Vec<Data> = (0..16).map(make_medium_grammar_record).collect();
+        let sample_cg = CompiledGrammar::from_data(&live_grammars[0]).unwrap();
+        let single_bytes = sample_cg.compiled_bytes();
+        assert!(
+            single_bytes > 4_096,
+            "expected medium grammar compiled_bytes > 4 KiB, got {}",
+            single_bytes
+        );
+
+        // Configure Fiber memory budget so `cache_cap = rem / 2` fits ~3 grammars,
+        // proving 16 live grammars cannot bypass the Fiber budget via LRU retention.
+        let mem_budget = single_bytes.saturating_mul(6).max(64 * 1024);
+        let mut fiber = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(mem_budget)
+            .with_step_budget(5_000_000);
+        let span = Span::point(&crate::common::Source::source("<test>"), 0);
+
+        for (idx, g) in live_grammars.iter().enumerate() {
+            let rem_before = fiber.remaining_memory_budget().unwrap();
+            let arg = Data::tuple(vec![
+                g.clone(),
+                Data::string("top"),
+                Data::string(format!("tok_{}_0_a", idx)),
+            ]);
+            let outcome = fiber
+                .call_builtin_regex_grammar(Builtin::GrammarParse, arg, &span)
+                .expect("grammar-parse must succeed within memory budget");
+            assert!(matches!(outcome, BuiltinOutcome::Value(_)));
+            assert!(
+                fiber.grammar_lr_cache_bytes <= rem_before / 2,
+                "cache bytes {} exceeded half of remaining budget {}",
+                fiber.grammar_lr_cache_bytes,
+                rem_before
+            );
+        }
+        assert!(
+            fiber.grammar_lr_cache.len() < 16,
+            "expected LRU byte cap eviction across 16 live grammars, len={}",
+            fiber.grammar_lr_cache.len()
+        );
+
+        // A single grammar whose compiled footprint exceeds `rem / 2` must skip
+        // cache insertion rather than exceeding the cache byte cap.
+        let tiny_mem = single_bytes.saturating_add(single_bytes / 2);
+        let mut tiny_fiber = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_memory_budget(tiny_mem)
+            .with_step_budget(5_000_000);
+        let arg = Data::tuple(vec![
+            live_grammars[0].clone(),
+            Data::string("top"),
+            Data::string("tok_0_0_a"),
+        ]);
+        let outcome = tiny_fiber
+            .call_builtin_regex_grammar(Builtin::GrammarParse, arg, &span)
+            .expect("grammar-parse must succeed even when grammar skips cache");
+        assert!(matches!(outcome, BuiltinOutcome::Value(_)));
+        assert_eq!(tiny_fiber.grammar_lr_cache.len(), 0);
+        assert_eq!(tiny_fiber.grammar_lr_cache_bytes, 0);
+
+        // Dropping all live grammar records and parsing a tiny grammar prunes dead
+        // weak entries and accurately subtracts their cached bytes.
+        drop(live_grammars);
+        let mut small_fields = BTreeMap::new();
+        small_fields.insert(
+            "top".to_string(),
+            Data::Regex(Arc::new(
+                RegexProgram::compile("'ok'", RegexFlags::default()).unwrap(),
+            )),
+        );
+        let small_g = Data::record(small_fields);
+        let small_bytes = CompiledGrammar::from_data(&small_g).unwrap().compiled_bytes();
+        let arg_small = Data::tuple(vec![small_g, Data::string("top"), Data::string("ok")]);
+        let _ = fiber
+            .call_builtin_regex_grammar(Builtin::GrammarParse, arg_small, &span)
+            .expect("small grammar-parse must succeed");
+        assert_eq!(fiber.grammar_lr_cache.len(), 1);
+        assert_eq!(fiber.grammar_lr_cache_bytes, small_bytes);
     }
 }
