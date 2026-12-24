@@ -234,6 +234,11 @@ impl TraitPlan {
     }
 }
 
+/// High bit of [`TraitDef::origin_id`] marking a trait definition that entered
+/// the REPL session root scope without being persisted across turns (via `use`
+/// import or a non-direct `do ... end` declaration).
+pub(super) const TRAIT_ORIGIN_UNPERSISTED_BIT: u64 = 1u64 << 63;
+
 /// Static definition of a declared single- or multi-parameter trait, optionally
 /// parameterized by an effect row variable (`trait Render a can e = do ... end`
 /// or `trait Accepts pat val can e = do ... end`).
@@ -246,9 +251,32 @@ pub(super) struct TraitDef {
     pub param_count: usize,
     pub has_effect_param: bool,
     pub methods: Vec<(String, PortableTypeExpr)>,
-    /// Monotonic declaration identity (`0` when deserialized without a local ID)
-    /// used to skip redundant clones on duplicate `use` imports.
+    /// Monotonic declaration identity (`0` in the low 63 bits when deserialized
+    /// without a local ID) used to skip redundant clones on duplicate `use`
+    /// imports; the high bit (`TRAIT_ORIGIN_UNPERSISTED_BIT`) tracks whether
+    /// this binding entered session root scope without cross-turn persistence.
     pub origin_id: u64,
+}
+
+impl TraitDef {
+    #[inline]
+    pub(super) fn base_origin_id(&self) -> u64 {
+        self.origin_id & !TRAIT_ORIGIN_UNPERSISTED_BIT
+    }
+
+    #[inline]
+    pub(super) fn is_unpersisted_session_trait(&self) -> bool {
+        (self.origin_id & TRAIT_ORIGIN_UNPERSISTED_BIT) != 0
+    }
+
+    #[inline]
+    pub(super) fn set_unpersisted_session_trait(&mut self, unpersisted: bool) {
+        if unpersisted {
+            self.origin_id |= TRAIT_ORIGIN_UNPERSISTED_BIT;
+        } else {
+            self.origin_id &= !TRAIT_ORIGIN_UNPERSISTED_BIT;
+        }
+    }
 }
 
 /// How an `impl`'s sub-constraint (`where Render a can e`) specifies its effect row.
@@ -1093,24 +1121,61 @@ impl Unifier {
     /// Returns `Some((2, has_effect_param))` when the 2-parameter `Accepts`
     /// smartmatch trait (or at least one `impl Accepts` / given `Accepts` dict)
     /// is in lexical scope.
-    pub(super) fn accepts_trait_arity_and_eff(&self) -> Option<(usize, bool)> {
-        if let Some(td) = self.traits.trait_defs.get("Accepts") {
-            (td.param_count == 2).then_some((2, td.has_effect_param))
-        } else if self
-            .traits
-            .impl_defs
-            .iter()
-            .any(|i| i.trait_name == "Accepts")
-            || self
+    ///
+    /// When a REPL session dependency capture frame is active and `Accepts`
+    /// availability succeeds solely via an unpersisted session `TraitDef` or
+    /// solely via unpersisted `session_use_impl_indices` (with no persisted
+    /// `Accepts` `TraitDef`, non-use `impl Accepts`, or local `GivenDict`),
+    /// marks the capture frame overflowed so the dependent declaration retires
+    /// cleanly instead of breaking subsequent prompts.
+    pub(super) fn accepts_trait_arity_and_eff(&mut self) -> Option<(usize, bool)> {
+        let (res, unpersisted_only) = if let Some(td) = self.traits.trait_defs.get("Accepts") {
+            if td.param_count == 2 {
+                let has_given = self
+                    .traits
+                    .given_dicts
+                    .iter()
+                    .any(|g| g.trait_name == "Accepts");
+                let has_persisted_impl = self.traits.impl_defs.iter().enumerate().any(|(idx, i)| {
+                    i.trait_name == "Accepts"
+                        && !self.traits.session_use_impl_indices.contains(&idx)
+                });
+                let unpersisted_only = td.is_unpersisted_session_trait()
+                    && (!td.has_effect_param || (!has_given && !has_persisted_impl));
+                (Some((2, td.has_effect_param)), unpersisted_only)
+            } else {
+                (None, false)
+            }
+        } else {
+            let has_given = self
                 .traits
                 .given_dicts
                 .iter()
-                .any(|g| g.trait_name == "Accepts")
-        {
-            Some((2, true))
-        } else {
-            None
+                .any(|g| g.trait_name == "Accepts");
+            let mut has_persisted_impl = false;
+            let mut has_unpersisted_impl = false;
+            for (idx, imp) in self.traits.impl_defs.iter().enumerate() {
+                if imp.trait_name == "Accepts" {
+                    if self.traits.session_use_impl_indices.contains(&idx) {
+                        has_unpersisted_impl = true;
+                    } else {
+                        has_persisted_impl = true;
+                        break;
+                    }
+                }
+            }
+            if has_given || has_persisted_impl {
+                (Some((2, true)), false)
+            } else if has_unpersisted_impl {
+                (Some((2, true)), true)
+            } else {
+                (None, false)
+            }
+        };
+        if unpersisted_only && !self.scopes.session_dep_capture_stack.is_empty() {
+            self.mark_session_dep_capture_overflow();
         }
+        res
     }
 
     pub(super) fn is_ty_var_above_level(&self, id: TyVarId, outer_level: usize) -> bool {
@@ -1200,7 +1265,11 @@ impl Unifier {
 
     /// Registers a static single-parameter trait (`trait Describe a { ... }` or
     /// effect-parameterized `trait Render a can e { ... }`).
-    pub(super) fn infer_trait(&mut self, decl: &TraitDecl<UniqueSymbol>) -> Result<(), Syntax> {
+    pub(super) fn infer_trait(
+        &mut self,
+        decl: &TraitDecl<UniqueSymbol>,
+        is_direct_root_stmt: bool,
+    ) -> Result<(), Syntax> {
         if crate::common::is_reserved_builtin_type_name(&decl.name) {
             return Err(Syntax::error(
                 &format!("Cannot name a trait after built-in type `{}`", decl.name),
@@ -1292,21 +1361,26 @@ impl Unifier {
                 frame.insert(decl.name.clone());
             }
         }
-        if self.is_session_root_decl_scope() {
-            self.scopes.session_use_imported_traits.remove(&decl.name);
+        let unpersisted_session_trait = self.is_session_root_decl_scope()
+            && (!self.is_session_root_level() || !is_direct_root_stmt);
+        if unpersisted_session_trait && !self.scopes.session_dep_capture_stack.is_empty() {
+            self.mark_session_dep_capture_overflow();
         }
         let origin_id = self.traits.next_trait_origin_id;
-        self.traits.next_trait_origin_id = self.traits.next_trait_origin_id.saturating_add(1);
-        self.insert_scoped_trait_def(
-            decl.name.clone(),
-            TraitDef {
-                name: decl.name.clone(),
-                param_count: decl.params.len(),
-                has_effect_param: decl.effect_param.is_some(),
-                methods: method_defs,
-                origin_id,
-            },
-        );
+        self.traits.next_trait_origin_id = self
+            .traits
+            .next_trait_origin_id
+            .saturating_add(1)
+            .min(TRAIT_ORIGIN_UNPERSISTED_BIT - 1);
+        let mut tdef = TraitDef {
+            name: decl.name.clone(),
+            param_count: decl.params.len(),
+            has_effect_param: decl.effect_param.is_some(),
+            methods: method_defs,
+            origin_id,
+        };
+        tdef.set_unpersisted_session_trait(unpersisted_session_trait);
+        self.insert_scoped_trait_def(decl.name.clone(), tdef);
         // Bind the trait name marker as `()` so `mod { trait Describe a = ... }`
         // exports `"Describe"` cleanly for `use m.{ Describe, describe }`.
         self.note_non_module_binding(decl.sym.item);
@@ -1330,12 +1404,13 @@ impl Unifier {
         decl: &ImplDecl<Spanned<SST>, UniqueSymbol>,
         eff: &EffectRow,
         span: &Span,
+        is_direct_root_stmt: bool,
     ) -> Result<(), Syntax> {
-        let capture_impl = self.is_session_root_level();
+        let capture_impl = is_direct_root_stmt && self.is_session_root_level();
         if capture_impl {
             self.push_session_dep_capture(None, None);
         }
-        let res = self.infer_impl_inner(decl, eff, span);
+        let res = self.infer_impl_inner(decl, eff, span, is_direct_root_stmt);
         if capture_impl {
             if let Some(frame) = self.pop_session_dep_capture() {
                 if res.is_ok() {
@@ -1353,16 +1428,19 @@ impl Unifier {
         decl: &ImplDecl<Spanned<SST>, UniqueSymbol>,
         eff: &EffectRow,
         span: &Span,
+        is_direct_root_stmt: bool,
     ) -> Result<(), Syntax> {
-        if self.is_session_root_level()
+        if !self.scopes.session_dep_capture_stack.is_empty()
             && (self
-                .scopes
-                .session_use_imported_traits
-                .contains(&decl.trait_name)
+                .traits
+                .trait_defs
+                .get(&decl.trait_name)
+                .is_some_and(TraitDef::is_unpersisted_session_trait)
                 || decl.constraints.iter().any(|c| {
-                    self.scopes
-                        .session_use_imported_traits
-                        .contains(&c.trait_name)
+                    self.traits
+                        .trait_defs
+                        .get(&c.trait_name)
+                        .is_some_and(TraitDef::is_unpersisted_session_trait)
                 }))
         {
             self.mark_session_dep_capture_overflow();
@@ -1840,6 +1918,14 @@ impl Unifier {
                 has_escape_sink: false,
             };
             self.traits.impl_defs.push(new_impl);
+            if self.is_session_root_decl_scope()
+                && (!self.is_session_root_level() || !is_direct_root_stmt)
+            {
+                self.traits.session_use_impl_indices.insert(pre_impl_len);
+                if !self.scopes.session_dep_capture_stack.is_empty() {
+                    self.mark_session_dep_capture_overflow();
+                }
+            }
 
             // Push local given dictionaries (for each `impl` constraint) and active self-impl.
             let mut impl_param_syms = Vec::with_capacity(template_constraints.len());
@@ -3082,7 +3168,7 @@ impl Unifier {
     }
 
     pub(super) fn instantiated_bound_effect(
-        &self,
+        &mut self,
         bound: &TraitBound,
         row_subst: &HashMap<RowVarId, RowVarId>,
     ) -> Option<EffectRow> {
@@ -3140,17 +3226,24 @@ impl Unifier {
             }
             bounds.reserve(constraints.len());
             for c in constraints {
-                let Some((t_param_count, t_has_effect_param, t_canonical_name)) = self
-                    .traits
-                    .trait_defs
-                    .get(&c.trait_name)
-                    .map(|td| (td.param_count, td.has_effect_param, td.name.clone()))
+                let Some((t_param_count, t_has_effect_param, t_canonical_name, t_unpersisted)) =
+                    self.traits.trait_defs.get(&c.trait_name).map(|td| {
+                        (
+                            td.param_count,
+                            td.has_effect_param,
+                            td.name.clone(),
+                            td.is_unpersisted_session_trait(),
+                        )
+                    })
                 else {
                     return Err(Syntax::error(
                         &format!("Unknown trait `{}` in type constraint", c.trait_name),
                         &c.span,
                     ));
                 };
+                if t_unpersisted && !self.scopes.session_dep_capture_stack.is_empty() {
+                    self.mark_session_dep_capture_overflow();
+                }
                 if c.type_vars.len() != t_param_count {
                     return Err(Syntax::error(
                         &format!(

@@ -384,17 +384,20 @@ impl Unifier {
                         }
                         self.record_session_effect_names(&eff_spec.tags);
                     }
-                    let Some(param_count) = self
+                    let Some((param_count, unpersisted)) = self
                         .traits
                         .trait_defs
                         .get(&c.trait_name)
-                        .map(|t| t.param_count)
+                        .map(|t| (t.param_count, t.is_unpersisted_session_trait()))
                     else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             &c.span,
                         ));
                     };
+                    if unpersisted && !self.scopes.session_dep_capture_stack.is_empty() {
+                        self.mark_session_dep_capture_overflow();
+                    }
                     if c.type_vars.len() != param_count {
                         return Err(Syntax::error(
                             &format!(
@@ -1141,17 +1144,20 @@ impl Unifier {
                             self.record_session_effect_names(&eff_spec.tags);
                         }
                     }
-                    let Some(param_count) = self
+                    let Some((param_count, unpersisted)) = self
                         .traits
                         .trait_defs
                         .get(&c.trait_name)
-                        .map(|t| t.param_count)
+                        .map(|t| (t.param_count, t.is_unpersisted_session_trait()))
                     else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             span,
                         ));
                     };
+                    if unpersisted && !self.scopes.session_dep_capture_stack.is_empty() {
+                        self.mark_session_dep_capture_overflow();
+                    }
                     if c.type_vars.len() != param_count {
                         return Err(Syntax::error(
                             &format!(
@@ -5428,6 +5434,15 @@ impl Unifier {
     ) -> Result<InstantiatedRecord, Syntax> {
         let rec = match self.scopes.type_defs.get(name) {
             Some(tdef @ TypeDef::Record(def)) => {
+                if def.is_opaque && def.sealed {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot construct, update, or destructure sealed opaque record `{}` outside its defining module",
+                            name
+                        ),
+                        span,
+                    ));
+                }
                 Self::record_session_dep_lookup_on(
                     &mut self.scopes.session_dep_capture_stack,
                     name,
@@ -5454,15 +5469,6 @@ impl Unifier {
                 ));
             }
         };
-        if rec.is_opaque && rec.sealed {
-            return Err(Syntax::error(
-                &format!(
-                    "Cannot construct, update, or destructure sealed opaque record `{}` outside its defining module",
-                    name
-                ),
-                span,
-            ));
-        }
         let mut fresh_args = Vec::with_capacity(rec.param_count);
         for _ in 0..rec.param_count {
             fresh_args.push(self.fresh_ty_var(VarKind::Any));
@@ -6165,6 +6171,48 @@ mod w12a_decls_tests {
         assert!(
             captured.ctor_deps.is_empty(),
             "R10-B-L3: failed sealed opaque ADT lookup must not record ctor_deps"
+        );
+    }
+
+    #[test]
+    fn w12a_r11_b_f4_sealed_opaque_record_does_not_record_session_deps() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let rec_def = crate::compiler::unify::RecordDef {
+            name: "SecretRec".to_string(),
+            qualified_name: "SecretRec@root.m0".to_string(),
+            param_count: 0,
+            fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+            is_opaque: true,
+            sealed: true,
+            contract: None,
+        };
+        u.scopes
+            .type_defs
+            .insert("SecretRec".to_string(), TypeDef::Record(rec_def.clone()));
+        u.scopes
+            .canonical_type_defs
+            .insert("SecretRec@root.m0".to_string(), TypeDef::Record(rec_def));
+
+        u.push_session_dep_capture(Some("Checked".to_string()), None);
+        let err = u
+            .instantiate_record_def("SecretRec", &span)
+            .expect_err("sealed opaque record lookup must fail");
+        assert!(
+            err.reason().contains("opaque"),
+            "unexpected error reason: {}",
+            err.reason()
+        );
+        let frame = u
+            .pop_session_dep_capture()
+            .expect("session dep capture frame must be present");
+        let captured = frame.into_captured();
+        assert!(
+            captured.deps.is_empty(),
+            "R11-B-F4: failed sealed opaque record lookup must not record deps"
         );
     }
 }

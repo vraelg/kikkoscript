@@ -477,6 +477,39 @@ pub(in crate::compiler::unify) fn type_def_is_sealed(def: &TypeDef) -> bool {
     }
 }
 
+/// Event emitted in exact `hoist.rs` root-scope evaluation order by
+/// [`Unifier::walk_session_root_events`].
+enum SessionRootEvent<'a> {
+    Assign {
+        pat: &'a Pattern<UniqueSymbol>,
+        rhs: &'a SST,
+        stmt_idx: usize,
+        is_direct_root_stmt: bool,
+    },
+    Effect {
+        sym: UniqueSymbol,
+        name: &'a str,
+        is_direct_root_stmt: bool,
+    },
+    Trait {
+        decl: &'a crate::construct::tree::TraitDecl<UniqueSymbol>,
+        is_direct_root_stmt: bool,
+    },
+    Impl {
+        decl: &'a crate::construct::tree::ImplDecl<Spanned<SST>, UniqueSymbol>,
+        is_direct_root_stmt: bool,
+    },
+    TypeDecl {
+        decl: &'a crate::construct::tree::TypeDecl<Spanned<SST>, UniqueSymbol>,
+        is_direct_root_stmt: bool,
+    },
+    TypeUse {
+        mod_expr: &'a SST,
+        imports: &'a [(String, String)],
+        is_direct_root_stmt: bool,
+    },
+}
+
 /// Captured outer local type dependency table mapping `local_name -> (qname, is_sealed)`.
 pub(crate) type SessionDepMap = BTreeMap<String, (String, bool)>;
 
@@ -580,6 +613,18 @@ pub(crate) struct ExtractedImplDecl {
     pub canonical_deps: BTreeMap<String, bool>,
 }
 
+/// Ground-truth metadata extracted for a newly declared replayable top-level
+/// constrained polymorphic function so `Session` suspends and retires it if any
+/// referenced local type, constructor, or canonical type changes provenance or
+/// sealed status on a subsequent prompt.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedConstrainedFnDecl {
+    pub name: String,
+    pub dep_local_qnames: SessionDepMap,
+    pub ctor_deps: BTreeMap<String, String>,
+    pub canonical_deps: BTreeMap<String, bool>,
+}
+
 /// Persisted polymorphic function and submodule schemes carried across REPL
 /// `Session` prompts so cross-turn calls preserve exact types and escape-sink
 /// tracking.
@@ -642,9 +687,12 @@ pub(crate) struct SessionExtractedSchemes {
     pub top_level_rebound_names: HashSet<String>,
     /// Exported top-level constrained polymorphic function names that are
     /// directly replayable from `decl_sources` (bound by top-level
-    /// `Base::Assign(Pattern::Symbol(_), _)` with dictionary parameters and
-    /// without unpersisted `use`-imported trait bounds).
+    /// `Base::Assign(Pattern::Symbol(_), _)` with dictionary parameters,
+    /// without unpersisted trait bounds, and with intact session deps).
     pub replayable_constrained_fn_names: HashSet<String>,
+    /// Newly declared replayable top-level constrained polymorphic functions
+    /// paired with their captured session type/constructor/canonical deps.
+    pub constrained_fn_decls: Vec<ExtractedConstrainedFnDecl>,
     /// Exported binding names whose fail-closed `__StdMapPathModule` sentinel
     /// was triggered solely by an unbound type variable (for example, an
     /// unconstrained effect call `cached = Ask ()` or `mut xs = []`), allowing
@@ -1416,12 +1464,31 @@ struct TypeEnv {
     /// checked in Pass 2 (including replayed `__impl_hist_*` impls), keyed by
     /// `ImplDecl::dict_field_name`.
     session_impl_deps: HashMap<String, CapturedSessionDeps>,
-    /// Top-level `UniqueSymbol`s bound directly in the session root block so
-    /// session dependency capture records only outer top-level symbol references.
+    /// Captured `(dep_local_state, overflowed)` for each direct top-level
+    /// constrained polymorphic function binding checked in session mode.
+    pub(super) session_constrained_fn_deps: HashMap<UniqueSymbol, CapturedSessionDeps>,
+    /// Pointer address of the currently executing direct root statement node
+    /// (or the `Base::TypeUse` child of a direct root lowered `[TypeUse, Assign]`
+    /// `use` block) inside the session root `Base::Block`.
+    pub(super) session_direct_root_node_ptr: Option<usize>,
+    /// Canonical `qualified_name`s introduced by non-direct `Base::TypeDecl` or
+    /// `Base::TypeUse` expressions at session root declaration scope (such as
+    /// `_ = do type Local = Int; () end`) that are not persisted across turns.
+    pub(super) session_unpersisted_leaked_type_qnames: HashSet<String>,
+    /// Local type name bindings (`local_name -> qname`) introduced by
+    /// non-direct `Base::TypeDecl` or `Base::TypeUse` expressions at session
+    /// root declaration scope (cleared if rebound by a direct root decl/use).
+    pub(super) session_unpersisted_leaked_type_bindings: HashMap<String, String>,
+    /// ADT constructor bindings (`ctor -> owner_qname`) introduced by
+    /// non-direct `Base::TypeDecl` or `Base::TypeUse` expressions at session
+    /// root declaration scope (cleared if rebound by a direct root decl/use).
+    pub(super) session_unpersisted_leaked_ctors: HashMap<String, String>,
+    /// Top-level `UniqueSymbol`s bound in the session root hoist scope so
+    /// session dependency capture records every outer root symbol reference.
     session_root_syms: HashSet<UniqueSymbol>,
-    /// Trait names currently bound at session root level via an unpersisted
-    /// `use` statement (cleared if shadowed by a later top-level `Base::Trait`).
-    pub(super) session_use_imported_traits: HashSet<String>,
+    /// `true` if the pre-inference root-scope walk exceeded its step budget,
+    /// forcing fail-closed retirement of captured session declarations.
+    session_root_walk_overflowed: bool,
     /// Stack of `(bare_name, qualified_name)` pairs declared inside each active
     /// `mod do ... end` body so opaque sealing covers every locally declared
     /// canonical type even when its bare name is later shadowed by another
@@ -1481,8 +1548,12 @@ struct TraitCtx {
     /// In-scope static `impl` declarations (ordered lexically).
     impl_defs: Vec<ImplDef>,
     /// Indices into `impl_defs` that were imported at session root level via
-    /// an unpersisted `use` statement (`std.pred`, `std.spec`, or user modules).
+    /// an unpersisted `use` statement or declared in a non-root `do ... end`.
     pub(super) session_use_impl_indices: HashSet<usize>,
+    /// Generalized constrained binding symbols tainted at generalization time by
+    /// an unpersisted session trait bound (captured immediately before any later
+    /// `trait` declaration can shadow the trait name).
+    pub(super) session_tainted_constrained_syms: HashSet<UniqueSymbol>,
     /// Per-module stack capturing `@pub use` re-exported impl dictionaries bound
     /// to local symbols even when the same-origin impl was already imported into
     /// `impl_defs` via a prior non-pub `use` or enclosing scope.
@@ -1662,8 +1733,13 @@ impl Unifier {
                 session_dep_capture_stack: Vec::new(),
                 session_contract_deps: HashMap::new(),
                 session_impl_deps: HashMap::new(),
+                session_constrained_fn_deps: HashMap::new(),
+                session_direct_root_node_ptr: None,
+                session_unpersisted_leaked_type_qnames: HashSet::new(),
+                session_unpersisted_leaked_type_bindings: HashMap::new(),
+                session_unpersisted_leaked_ctors: HashMap::new(),
                 session_root_syms: HashSet::new(),
-                session_use_imported_traits: HashSet::new(),
+                session_root_walk_overflowed: false,
                 local_declared_types_stack: Vec::new(),
                 local_declared_traits_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
@@ -1683,6 +1759,7 @@ impl Unifier {
                 trait_method_syms: HashMap::new(),
                 impl_defs: Vec::new(),
                 session_use_impl_indices: HashSet::new(),
+                session_tainted_constrained_syms: HashSet::new(),
                 reexported_impls_stack: Vec::new(),
                 given_dicts: Vec::new(),
                 active_self_impls: Vec::new(),
@@ -1760,7 +1837,85 @@ impl Unifier {
     pub(in crate::compiler::unify) fn pop_session_dep_capture(
         &mut self,
     ) -> Option<SessionDepCaptureFrame> {
-        self.scopes.session_dep_capture_stack.pop()
+        let mut frame = self.scopes.session_dep_capture_stack.pop()?;
+        if !frame.overflowed
+            && (!self.scopes.session_unpersisted_leaked_type_qnames.is_empty()
+                || !self.scopes.session_unpersisted_leaked_type_bindings.is_empty()
+                || !self.scopes.session_unpersisted_leaked_ctors.is_empty())
+        {
+            let hits_leaked = frame.deps.iter().any(|(local_name, (qname, _))| {
+                self.scopes
+                    .session_unpersisted_leaked_type_qnames
+                    .contains(qname)
+                    || self
+                        .scopes
+                        .session_unpersisted_leaked_type_bindings
+                        .get(local_name)
+                        == Some(qname)
+            }) || frame.ctor_deps.iter().any(|(ctor, owner_qname)| {
+                self.scopes
+                    .session_unpersisted_leaked_type_qnames
+                    .contains(owner_qname)
+                    || self.scopes.session_unpersisted_leaked_ctors.get(ctor) == Some(owner_qname)
+            }) || frame.canonical_deps.keys().any(|qname| {
+                self.scopes
+                    .session_unpersisted_leaked_type_qnames
+                    .contains(qname)
+            });
+            if hits_leaked {
+                frame.overflowed = true;
+            }
+        }
+        Some(frame)
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn is_lowered_use_block(stmts: &[Spanned<SST>]) -> bool {
+        use crate::construct::tree::Base;
+        stmts.len() == 2
+            && matches!(&stmts[0].item, SST::Base(Base::TypeUse(_)))
+            && matches!(
+                &stmts[1].item,
+                SST::Base(Base::Assign(pat, _))
+                    if matches!(&pat.item, Pattern::Record { name: None, open: true, .. })
+            )
+    }
+
+    pub(in crate::compiler::unify) fn record_session_root_type_decl_binding(
+        &mut self,
+        local_name: &str,
+        is_direct_root_stmt: bool,
+    ) {
+        if is_direct_root_stmt {
+            self.scopes
+                .session_unpersisted_leaked_type_bindings
+                .remove(local_name);
+            if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(local_name) {
+                for ctor in &adt.ctor_order {
+                    self.scopes.session_unpersisted_leaked_ctors.remove(ctor);
+                }
+            }
+        } else {
+            if let Some(def) = self.scopes.type_defs.get(local_name) {
+                let qname = def.qualified_name().to_string();
+                self.scopes
+                    .session_unpersisted_leaked_type_qnames
+                    .insert(qname.clone());
+                self.scopes
+                    .session_unpersisted_leaked_type_bindings
+                    .insert(local_name.to_string(), qname.clone());
+                if let TypeDef::Adt(adt) = def {
+                    for ctor in &adt.ctor_order {
+                        self.scopes
+                            .session_unpersisted_leaked_ctors
+                            .insert(ctor.clone(), qname.clone());
+                    }
+                }
+            }
+            if !self.scopes.session_dep_capture_stack.is_empty() {
+                self.mark_session_dep_capture_overflow();
+            }
+        }
     }
 
     #[inline]
@@ -1788,6 +1943,12 @@ impl Unifier {
             return;
         }
         Self::record_session_sym_ref_slow(&mut self.scopes.session_dep_capture_stack, sym);
+        if let Some(captured) = self.scopes.session_constrained_fn_deps.get(&sym) {
+            Self::record_session_captured_deps_on(
+                &mut self.scopes.session_dep_capture_stack,
+                captured,
+            );
+        }
     }
 
     #[inline(never)]
@@ -3755,6 +3916,7 @@ impl Unifier {
         std_bundle: Option<&crate::compiler::interface::ModuleInterface>,
         extract_names: Option<&[String]>,
         initial_provenance: SessionProvenance<'_>,
+        hist_stmt_count: usize,
     ) -> Result<
         (
             InferredType,
@@ -3773,6 +3935,7 @@ impl Unifier {
             Some((env_param_name, env_schemes, env_module_schemes, std_bundle)),
             extract_names,
             initial_provenance,
+            hist_stmt_count,
         )
     }
 
@@ -3797,11 +3960,12 @@ impl Unifier {
                 env_opt,
                 None,
                 SessionProvenance::non_session(),
+                0,
             )?;
         Ok((inferred, floats, plan, next_sym))
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn check_with_globals_effects_and_env_schemes_inner(
         sst: &Spanned<SST>,
         meta: &HoistMeta,
@@ -3815,6 +3979,7 @@ impl Unifier {
         )>,
         extract_names: Option<&[String]>,
         initial_provenance: SessionProvenance<'_>,
+        hist_stmt_count: usize,
     ) -> Result<
         (
             InferredType,
@@ -4070,7 +4235,9 @@ impl Unifier {
         }
 
         if unifier.scopes.session_dep_capture_enabled {
-            unifier.scopes.session_root_syms = Self::collect_session_root_syms(target);
+            let (syms, overflowed) = Self::collect_session_root_syms(target);
+            unifier.scopes.session_root_syms = syms;
+            unifier.scopes.session_root_walk_overflowed = overflowed;
         }
 
         unifier.arena.level += 1;
@@ -4105,7 +4272,21 @@ impl Unifier {
             unifier.traits.trait_plan.constrained_syms.insert(sym);
         }
         let extracted = if let Some(names) = extract_names {
-            unifier.extract_session_schemes(target, meta, names)
+            let (extracted, non_constrained_export_names) =
+                unifier.extract_session_schemes(target, meta, names, hist_stmt_count);
+            if !non_constrained_export_names.is_empty() {
+                unifier.traits.trait_plan.constrained_syms.retain(|sym| {
+                    meta.symbol_names
+                        .get(sym)
+                        .is_none_or(|n| !non_constrained_export_names.contains(n))
+                });
+                unifier.traits.trait_plan.fn_dict_params.retain(|sym, _| {
+                    meta.symbol_names
+                        .get(sym)
+                        .is_none_or(|n| !non_constrained_export_names.contains(n))
+                });
+            }
+            extracted
         } else {
             SessionExtractedSchemes::default()
         };
@@ -5290,72 +5471,295 @@ impl Unifier {
         true
     }
 
-    fn collect_session_root_syms(target: &Spanned<SST>) -> HashSet<UniqueSymbol> {
-        use crate::construct::tree::Base;
-        let mut syms = HashSet::new();
-        let collect_pat = |pat: &Pattern<UniqueSymbol>, out: &mut HashSet<UniqueSymbol>| {
-            let mut stack = vec![pat];
-            while let Some(cur) = stack.pop() {
-                match cur {
-                    Pattern::Symbol(sym) => {
-                        out.insert(*sym);
-                    }
-                    Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
-                        stack.push(&inner.item);
-                    }
-                    Pattern::As(alias, inner) => {
-                        out.insert(alias.item);
-                        stack.push(&inner.item);
-                    }
-                    Pattern::Tuple(xs) => {
-                        for x in xs {
-                            stack.push(&x.item);
-                        }
-                    }
-                    Pattern::List { head, rest } => {
-                        for x in head {
-                            stack.push(&x.item);
-                        }
-                        if let Some(r) = rest {
-                            stack.push(&r.item);
-                        }
-                    }
-                    Pattern::Record { fields, .. } => {
-                        for (_, f) in fields {
-                            stack.push(&f.item);
-                        }
-                    }
-                    Pattern::Or(alts) => {
-                        for a in alts {
-                            stack.push(&a.item);
-                        }
-                    }
-                    Pattern::Wildcard | Pattern::Lit(_) => {}
+    fn walk_pattern_syms(
+        pat: &Pattern<UniqueSymbol>,
+        mut on_sym: impl FnMut(UniqueSymbol),
+    ) {
+        let mut stack = vec![pat];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Pattern::Symbol(sym) => on_sym(*sym),
+                Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+                    stack.push(&inner.item);
                 }
-            }
-        };
-        if let SST::Base(Base::Block(stmts)) = &target.item {
-            for stmt in stmts {
-                match &stmt.item {
-                    SST::Base(Base::Assign(pat, _)) => {
-                        collect_pat(&pat.item, &mut syms);
-                    }
-                    SST::Base(Base::Effect(sym, _)) => {
-                        syms.insert(*sym);
-                    }
-                    SST::Base(Base::Block(inner))
-                        if inner.len() == 2
-                            && matches!(&inner[0].item, SST::Base(Base::TypeUse(_))) =>
-                    {
-                        if let SST::Base(Base::Assign(pat, _)) = &inner[1].item {
-                            collect_pat(&pat.item, &mut syms);
-                        }
-                    }
-                    _ => {}
+                Pattern::As(alias, inner) => {
+                    on_sym(alias.item);
+                    stack.push(&inner.item);
                 }
+                Pattern::Tuple(xs) => {
+                    for x in xs.iter().rev() {
+                        stack.push(&x.item);
+                    }
+                }
+                Pattern::List { head, rest } => {
+                    if let Some(r) = rest {
+                        stack.push(&r.item);
+                    }
+                    for x in head.iter().rev() {
+                        stack.push(&x.item);
+                    }
+                }
+                Pattern::Record { fields, .. } => {
+                    for (_, f) in fields.iter().rev() {
+                        stack.push(&f.item);
+                    }
+                }
+                Pattern::Or(alts) => {
+                    for a in alts.iter().rev() {
+                        stack.push(&a.item);
+                    }
+                }
+                Pattern::Wildcard | Pattern::Lit(_) => {}
             }
         }
-        syms
+    }
+
+    /// Walks all non-scope-closing subexpressions of `target` in exact
+    /// `hoist.rs` root-scope evaluation order (RHS before LHS on assignments,
+    /// descending into `Base::Block`, `If` conditions, `Match` scrutinees,
+    /// literals/collections/calls/fields/ascriptions/ops/uses, and stopping at
+    /// every scope-closing or arm-scoped boundary).
+    ///
+    /// Returns `true` if traversal completed within its step budget, or `false`
+    /// if the budget was exceeded so callers fail closed.
+    fn walk_session_root_events<'a>(
+        target: &'a Spanned<SST>,
+        mut on_event: impl FnMut(SessionRootEvent<'a>),
+    ) -> bool {
+        use crate::construct::tree::Base;
+        enum WorkItem<'a> {
+            Expr {
+                expr: &'a Spanned<SST>,
+                stmt_idx: usize,
+                is_direct_root_stmt: bool,
+            },
+            Emit(SessionRootEvent<'a>),
+        }
+
+        let mut stack: Vec<WorkItem<'a>> = Vec::new();
+        if let SST::Base(Base::Block(stmts)) = &target.item {
+            stack.reserve(stmts.len());
+            for (stmt_idx, stmt) in stmts.iter().enumerate().rev() {
+                stack.push(WorkItem::Expr {
+                    expr: stmt,
+                    stmt_idx,
+                    is_direct_root_stmt: true,
+                });
+            }
+        } else {
+            stack.push(WorkItem::Expr {
+                expr: target,
+                stmt_idx: 0,
+                is_direct_root_stmt: true,
+            });
+        }
+
+        let mut steps = 0usize;
+        while let Some(item) = stack.pop() {
+            steps = steps.saturating_add(1);
+            if steps > MAX_UNIFY_STEPS {
+                return false;
+            }
+            match item {
+                WorkItem::Emit(ev) => on_event(ev),
+                WorkItem::Expr {
+                    expr,
+                    stmt_idx,
+                    is_direct_root_stmt,
+                } => match &expr.item {
+                    SST::ScopedLambda(_)
+                    | SST::ScopedModule(_)
+                    | SST::ScopedHandle(_)
+                    | SST::ScopedRestart(_)
+                    | SST::ScopedDefer(_) => {}
+                    SST::Base(base) => match base {
+                        Base::Wildcard
+                        | Base::Symbol(_)
+                        | Base::Label(_, _)
+                        | Base::Lit(_)
+                        | Base::Builtin(_)
+                        | Base::EffectAlias(_, _)
+                        | Base::Pub(_)
+                        | Base::Use(_)
+                        | Base::Module(_, _)
+                        | Base::Defer(_)
+                        | Base::Handle { .. }
+                        | Base::Restart { .. } => {}
+                        Base::Block(inner) => {
+                            let child_direct =
+                                is_direct_root_stmt && Self::is_lowered_use_block(inner);
+                            for s in inner.iter().rev() {
+                                stack.push(WorkItem::Expr {
+                                    expr: s,
+                                    stmt_idx,
+                                    is_direct_root_stmt: child_direct,
+                                });
+                            }
+                        }
+                        Base::Tuple(xs) | Base::List(xs) => {
+                            for x in xs.iter().rev() {
+                                stack.push(WorkItem::Expr {
+                                    expr: x,
+                                    stmt_idx,
+                                    is_direct_root_stmt: false,
+                                });
+                            }
+                        }
+                        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                            for (_, v) in fs.iter().rev() {
+                                stack.push(WorkItem::Expr {
+                                    expr: v,
+                                    stmt_idx,
+                                    is_direct_root_stmt: false,
+                                });
+                            }
+                        }
+                        Base::RecordUpdate(base_expr, fs)
+                        | Base::NominalRecordUpdate(_, base_expr, fs) => {
+                            for (_, v) in fs.iter().rev() {
+                                stack.push(WorkItem::Expr {
+                                    expr: v,
+                                    stmt_idx,
+                                    is_direct_root_stmt: false,
+                                });
+                            }
+                            stack.push(WorkItem::Expr {
+                                expr: base_expr,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                        Base::Field(rec, _)
+                        | Base::UnaryOp(_, rec)
+                        | Base::TypeAscribe(rec, _)
+                        | Base::Raise(rec)
+                        | Base::Warn(rec) => {
+                            stack.push(WorkItem::Expr {
+                                expr: rec,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                        Base::Call(fun, arg) => {
+                            stack.push(WorkItem::Expr {
+                                expr: arg,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                            stack.push(WorkItem::Expr {
+                                expr: fun,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                        Base::BinOp(_, left, right) => {
+                            stack.push(WorkItem::Expr {
+                                expr: right,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                            stack.push(WorkItem::Expr {
+                                expr: left,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                        Base::If(cond, _then_b, _else_b) => {
+                            stack.push(WorkItem::Expr {
+                                expr: cond,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                        Base::Match(scrutinee, _arms) => {
+                            stack.push(WorkItem::Expr {
+                                expr: scrutinee,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                        Base::Assign(pat, rhs)
+                        | Base::DeclareMut(pat, rhs)
+                        | Base::MutAssign(pat, rhs) => {
+                            stack.push(WorkItem::Emit(SessionRootEvent::Assign {
+                                pat: &pat.item,
+                                rhs: &rhs.item,
+                                stmt_idx,
+                                is_direct_root_stmt,
+                            }));
+                            stack.push(WorkItem::Expr {
+                                expr: rhs,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                        Base::Effect(sym, name) => {
+                            on_event(SessionRootEvent::Effect {
+                                sym: *sym,
+                                name: name.as_str(),
+                                is_direct_root_stmt,
+                            });
+                        }
+                        Base::Trait(decl) => {
+                            on_event(SessionRootEvent::Trait {
+                                decl: decl.as_ref(),
+                                is_direct_root_stmt,
+                            });
+                        }
+                        Base::Impl(decl) => {
+                            on_event(SessionRootEvent::Impl {
+                                decl: decl.as_ref(),
+                                is_direct_root_stmt,
+                            });
+                        }
+                        Base::TypeDecl(decl) => {
+                            on_event(SessionRootEvent::TypeDecl {
+                                decl: decl.as_ref(),
+                                is_direct_root_stmt,
+                            });
+                        }
+                        Base::TypeUse(tu) => {
+                            stack.push(WorkItem::Emit(SessionRootEvent::TypeUse {
+                                mod_expr: &tu.0.item,
+                                imports: &tu.1,
+                                is_direct_root_stmt,
+                            }));
+                            stack.push(WorkItem::Expr {
+                                expr: &tu.0,
+                                stmt_idx,
+                                is_direct_root_stmt: false,
+                            });
+                        }
+                    },
+                },
+            }
+        }
+        true
+    }
+
+    fn collect_session_root_syms(target: &Spanned<SST>) -> (HashSet<UniqueSymbol>, bool) {
+        let mut syms = HashSet::new();
+        let ok = Self::walk_session_root_events(target, |ev| match ev {
+            SessionRootEvent::Assign { pat, .. } => {
+                Self::walk_pattern_syms(pat, |sym| {
+                    syms.insert(sym);
+                });
+            }
+            SessionRootEvent::Effect { sym, .. } => {
+                syms.insert(sym);
+            }
+            SessionRootEvent::Trait { decl, .. } => {
+                syms.insert(decl.sym.item);
+                for m in &decl.methods {
+                    syms.insert(m.sym.item);
+                }
+            }
+            SessionRootEvent::Impl { decl, .. } => {
+                syms.insert(decl.dict_sym);
+            }
+            SessionRootEvent::TypeDecl { .. } | SessionRootEvent::TypeUse { .. } => {}
+        });
+        (syms, !ok)
     }
 
     fn extract_session_schemes(
@@ -5363,7 +5767,8 @@ impl Unifier {
         target: &Spanned<SST>,
         meta: &HoistMeta,
         export_names: &[String],
-    ) -> SessionExtractedSchemes {
+        hist_stmt_count: usize,
+    ) -> (SessionExtractedSchemes, HashSet<String>) {
         use crate::construct::tree::{Base, ImplDecl, TypeDecl, TypeDeclBody};
         let wanted_set: HashSet<&str> = export_names.iter().map(String::as_str).collect();
         let is_env_sym = |expr: &SST| {
@@ -5395,16 +5800,6 @@ impl Unifier {
         let mut user_contract_ordinal = 0usize;
         let mut user_impl_ordinal = 0usize;
 
-        let uses_unpersisted_trait = |sym: UniqueSymbol| -> bool {
-            self.scopes.env.get(&sym).is_some_and(|sch| {
-                sch.trait_bounds.iter().any(|b| {
-                    self.scopes
-                        .session_use_imported_traits
-                        .contains(&b.trait_name)
-                })
-            })
-        };
-
         let record_imported_type = |local_name: &str,
                                     names: &mut Vec<String>,
                                     set: &mut HashSet<String>,
@@ -5430,182 +5825,200 @@ impl Unifier {
             names.push(local_name.to_string());
         };
 
-        let collect_pat_syms = |pat: &Pattern<UniqueSymbol>,
-                                is_env_unpack: bool,
-                                direct_sym: Option<UniqueSymbol>,
-                                all_syms: &mut HashMap<String, UniqueSymbol>,
-                                out: &mut HashMap<String, UniqueSymbol>,
-                                shadowed: &mut HashSet<UniqueSymbol>,
-                                unexported: &mut HashSet<UniqueSymbol>,
-                                rebound: Option<&mut HashSet<String>>| {
-            let mut rebound = rebound;
-            let mut stack = vec![pat];
-            while let Some(cur) = stack.pop() {
-                match cur {
-                    Pattern::Symbol(sym) => {
-                        if let Some(name) = meta.symbol_names.get(sym) {
-                            if let Some(prev) = all_syms.insert(name.clone(), *sym) {
-                                if prev != *sym {
-                                    shadowed.insert(prev);
-                                }
-                            }
-                            if wanted_set.contains(name.as_str()) {
-                                out.insert(name.clone(), *sym);
-                                if let Some(ref mut rb) = rebound {
-                                    rb.insert(name.clone());
-                                }
-                            } else if !is_env_unpack {
-                                let is_hist_replayable_constrained = direct_sym == Some(*sym)
-                                    && self.traits.trait_plan.fn_dict_params.contains_key(sym)
-                                    && !uses_unpersisted_trait(*sym);
-                                if !is_hist_replayable_constrained {
-                                    unexported.insert(*sym);
-                                }
-                            }
-                        } else if !is_env_unpack {
-                            unexported.insert(*sym);
-                        }
-                    }
-                    Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
-                        stack.push(&inner.item);
-                    }
-                    Pattern::As(alias, inner) => {
-                        if let Some(name) = meta.symbol_names.get(&alias.item) {
-                            if let Some(prev) = all_syms.insert(name.clone(), alias.item) {
-                                if prev != alias.item {
-                                    shadowed.insert(prev);
-                                }
-                            }
-                            if wanted_set.contains(name.as_str()) {
-                                out.insert(name.clone(), alias.item);
-                                if let Some(ref mut rb) = rebound {
-                                    rb.insert(name.clone());
-                                }
-                            } else if !is_env_unpack {
-                                unexported.insert(alias.item);
-                            }
-                        } else if !is_env_unpack {
-                            unexported.insert(alias.item);
-                        }
-                        stack.push(&inner.item);
-                    }
-                    Pattern::Tuple(xs) => {
-                        for x in xs {
-                            stack.push(&x.item);
-                        }
-                    }
-                    Pattern::List { head, rest } => {
-                        for x in head {
-                            stack.push(&x.item);
-                        }
-                        if let Some(r) = rest {
-                            stack.push(&r.item);
-                        }
-                    }
-                    Pattern::Record { fields, .. } => {
-                        for (_, f) in fields {
-                            stack.push(&f.item);
-                        }
-                    }
-                    Pattern::Or(alts) => {
-                        for a in alts {
-                            stack.push(&a.item);
-                        }
-                    }
-                    Pattern::Wildcard | Pattern::Lit(_) => {}
-                }
+        let record_leaked_type = |local_name: &str,
+                                  names: &mut Vec<String>,
+                                  set: &mut HashSet<String>,
+                                  overflowed: &mut HashSet<String>,
+                                  contracted: &mut BTreeMap<
+            String,
+            (usize, &TypeDecl<Spanned<SST>, UniqueSymbol>),
+        >| {
+            if crate::common::is_reserved_builtin_type_name(local_name) {
+                return;
             }
+            contracted.remove(local_name);
+            if set.remove(local_name) {
+                names.retain(|n| n != local_name);
+            }
+            overflowed.insert(local_name.to_string());
         };
 
-        if let SST::Base(Base::Block(stmts)) = &target.item {
-            for stmt in stmts {
-                match &stmt.item {
-                    SST::Base(Base::Assign(pat, rhs)) => {
-                        let is_env_unpack = is_env_unpack_rhs(&rhs.item);
-                        let direct_sym = if is_env_unpack {
-                            None
-                        } else {
-                            let mut unwrapped = &pat.item;
-                            while let Pattern::Typed(inner, _) = unwrapped {
-                                unwrapped = &inner.item;
-                            }
-                            match unwrapped {
-                                Pattern::Symbol(sym) => {
-                                    directly_replayable_assign_syms.insert(*sym);
-                                    Some(*sym)
-                                }
-                                _ => None,
-                            }
-                        };
-                        let rb = if is_env_unpack {
-                            None
-                        } else {
-                            Some(&mut rebound_names)
-                        };
-                        collect_pat_syms(
-                            &pat.item,
-                            is_env_unpack,
-                            direct_sym,
-                            &mut all_top_syms,
-                            &mut top_syms,
-                            &mut shadowed_top_syms,
-                            &mut unexported_top_syms,
-                            rb,
-                        );
+        let extract_walk_ok = Self::walk_session_root_events(target, |ev| match ev {
+            SessionRootEvent::Assign {
+                pat,
+                rhs,
+                stmt_idx,
+                is_direct_root_stmt,
+            } => {
+                let is_env_unpack =
+                    is_direct_root_stmt && stmt_idx < hist_stmt_count && is_env_unpack_rhs(rhs);
+                let direct_sym = if is_direct_root_stmt && !is_env_unpack {
+                    let mut unwrapped = pat;
+                    while let Pattern::Typed(inner, _) = unwrapped {
+                        unwrapped = &inner.item;
                     }
-                    SST::Base(Base::Effect(sym, name)) => {
-                        if let Some(prev) = all_top_syms.insert(name.clone(), *sym) {
-                            if prev != *sym {
+                    match unwrapped {
+                        Pattern::Symbol(sym) => {
+                            if stmt_idx >= hist_stmt_count {
+                                directly_replayable_assign_syms.insert(*sym);
+                            }
+                            Some(*sym)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Self::walk_pattern_syms(pat, |sym| {
+                    if let Some(name) = meta.symbol_names.get(&sym) {
+                        if let Some(prev) = all_top_syms.insert(name.clone(), sym) {
+                            if prev != sym {
                                 shadowed_top_syms.insert(prev);
                             }
                         }
                         if wanted_set.contains(name.as_str()) {
-                            top_syms.insert(name.clone(), *sym);
-                            direct_effect_decl_syms.insert(name.clone(), *sym);
-                            rebound_names.insert(name.clone());
-                        } else {
-                            unexported_top_syms.insert(*sym);
+                            top_syms.insert(name.clone(), sym);
+                            if !is_env_unpack {
+                                rebound_names.insert(name.clone());
+                            }
+                        } else if !is_env_unpack {
+                            let is_hist_replayable_constrained = stmt_idx < hist_stmt_count
+                                && is_direct_root_stmt
+                                && direct_sym == Some(sym)
+                                && self.traits.trait_plan.fn_dict_params.contains_key(&sym)
+                                && !self.traits.session_tainted_constrained_syms.contains(&sym)
+                                && !self
+                                    .scopes
+                                    .session_constrained_fn_deps
+                                    .get(&sym)
+                                    .is_some_and(|c| c.overflowed);
+                            if !is_hist_replayable_constrained {
+                                unexported_top_syms.insert(sym);
+                            }
+                        }
+                    } else if !is_env_unpack {
+                        unexported_top_syms.insert(sym);
+                    }
+                });
+            }
+            SessionRootEvent::Effect {
+                sym,
+                name,
+                is_direct_root_stmt,
+            } => {
+                if let Some(prev) = all_top_syms.insert(name.to_string(), sym) {
+                    if prev != sym {
+                        shadowed_top_syms.insert(prev);
+                    }
+                }
+                if wanted_set.contains(name) {
+                    top_syms.insert(name.to_string(), sym);
+                    rebound_names.insert(name.to_string());
+                    if is_direct_root_stmt {
+                        direct_effect_decl_syms.insert(name.to_string(), sym);
+                    }
+                } else {
+                    unexported_top_syms.insert(sym);
+                }
+            }
+            SessionRootEvent::Trait {
+                decl,
+                is_direct_root_stmt,
+            } => {
+                if let Some(prev) = all_top_syms.insert(decl.name.clone(), decl.sym.item) {
+                    if prev != decl.sym.item {
+                        shadowed_top_syms.insert(prev);
+                    }
+                }
+                top_syms.remove(&decl.name);
+                if !is_direct_root_stmt {
+                    unexported_top_syms.insert(decl.sym.item);
+                }
+                for m in &decl.methods {
+                    if let Some(prev) = all_top_syms.insert(m.name.clone(), m.sym.item) {
+                        if prev != m.sym.item {
+                            shadowed_top_syms.insert(prev);
                         }
                     }
-                    SST::Base(Base::Trait(td)) => {
-                        if let Some(prev) = all_top_syms.insert(td.name.clone(), td.sym.item) {
-                            if prev != td.sym.item {
-                                shadowed_top_syms.insert(prev);
-                            }
-                        }
-                        top_syms.remove(&td.name);
-                        for m in &td.methods {
-                            if let Some(prev) = all_top_syms.insert(m.name.clone(), m.sym.item) {
-                                if prev != m.sym.item {
-                                    shadowed_top_syms.insert(prev);
-                                }
-                            }
-                            top_syms.remove(&m.name);
-                        }
+                    top_syms.remove(&m.name);
+                    if !is_direct_root_stmt {
+                        unexported_top_syms.insert(m.sym.item);
                     }
-                    SST::Base(Base::TypeDecl(td)) => {
-                        let hist_contract_field = match &td.body {
-                            TypeDeclBody::Contract {
-                                check_field_name, ..
-                            } => Some(check_field_name.as_str()),
-                            TypeDeclBody::Record {
-                                contract: Some(c), ..
-                            } => Some(c.check_field_name.as_str()),
-                            _ => None,
-                        };
-                        if let Some(cf) = hist_contract_field {
-                            if !cf.starts_with("__contract_hist_") {
-                                let ord = user_contract_ordinal;
-                                user_contract_ordinal += 1;
-                                if imported_type_set.remove(&td.name) {
-                                    imported_type_names.retain(|n| n != &td.name);
-                                }
-                                overflowed_imported_types.remove(&td.name);
-                                user_contracted_decls.insert(td.name.clone(), (ord, td.as_ref()));
-                            }
-                        } else {
+                }
+            }
+            SessionRootEvent::TypeDecl {
+                decl,
+                is_direct_root_stmt,
+            } => {
+                if !is_direct_root_stmt {
+                    record_leaked_type(
+                        &decl.name,
+                        &mut imported_type_names,
+                        &mut imported_type_set,
+                        &mut overflowed_imported_types,
+                        &mut user_contracted_decls,
+                    );
+                    return;
+                }
+                let hist_contract_field = match &decl.body {
+                    TypeDeclBody::Contract {
+                        check_field_name, ..
+                    } => Some(check_field_name.as_str()),
+                    TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => Some(c.check_field_name.as_str()),
+                    _ => None,
+                };
+                if let Some(cf) = hist_contract_field {
+                    if !cf.starts_with("__contract_hist_") {
+                        let ord = user_contract_ordinal;
+                        user_contract_ordinal += 1;
+                        if imported_type_set.remove(&decl.name) {
+                            imported_type_names.retain(|n| n != &decl.name);
+                        }
+                        overflowed_imported_types.remove(&decl.name);
+                        user_contracted_decls.insert(decl.name.clone(), (ord, decl));
+                    }
+                } else {
+                    record_imported_type(
+                        &decl.name,
+                        &mut imported_type_names,
+                        &mut imported_type_set,
+                        &mut overflowed_imported_types,
+                        &mut user_contracted_decls,
+                    );
+                }
+            }
+            SessionRootEvent::Impl {
+                decl,
+                is_direct_root_stmt,
+            } => {
+                if is_direct_root_stmt && !decl.dict_field_name.starts_with("__impl_hist_") {
+                    let ord = user_impl_ordinal;
+                    user_impl_ordinal += 1;
+                    user_impl_decls.push((ord, decl));
+                }
+            }
+            SessionRootEvent::TypeUse {
+                mod_expr,
+                imports,
+                is_direct_root_stmt,
+            } => {
+                if !is_env_sym(mod_expr) {
+                    if is_direct_root_stmt {
+                        for (_, local_name) in imports {
                             record_imported_type(
-                                &td.name,
+                                local_name,
+                                &mut imported_type_names,
+                                &mut imported_type_set,
+                                &mut overflowed_imported_types,
+                                &mut user_contracted_decls,
+                            );
+                        }
+                    } else {
+                        for (_, local_name) in imports {
+                            record_leaked_type(
+                                local_name,
                                 &mut imported_type_names,
                                 &mut imported_type_set,
                                 &mut overflowed_imported_types,
@@ -5613,66 +6026,10 @@ impl Unifier {
                             );
                         }
                     }
-                    SST::Base(Base::Impl(imp)) => {
-                        if !imp.dict_field_name.starts_with("__impl_hist_") {
-                            let ord = user_impl_ordinal;
-                            user_impl_ordinal += 1;
-                            user_impl_decls.push((ord, imp.as_ref()));
-                        }
-                    }
-                    SST::Base(Base::TypeUse(tu)) => {
-                        if !is_env_sym(&tu.0.item) {
-                            for (_, local_name) in &tu.1 {
-                                record_imported_type(
-                                    local_name,
-                                    &mut imported_type_names,
-                                    &mut imported_type_set,
-                                    &mut overflowed_imported_types,
-                                    &mut user_contracted_decls,
-                                );
-                            }
-                        }
-                    }
-                    SST::Base(Base::Block(inner))
-                        if inner.len() == 2
-                            && matches!(&inner[0].item, SST::Base(Base::TypeUse(_))) =>
-                    {
-                        if let SST::Base(Base::TypeUse(tu)) = &inner[0].item {
-                            if !is_env_sym(&tu.0.item) {
-                                for (_, local_name) in &tu.1 {
-                                    record_imported_type(
-                                        local_name,
-                                        &mut imported_type_names,
-                                        &mut imported_type_set,
-                                        &mut overflowed_imported_types,
-                                        &mut user_contracted_decls,
-                                    );
-                                }
-                            }
-                        }
-                        if let SST::Base(Base::Assign(pat, rhs)) = &inner[1].item {
-                            let is_env_unpack = is_env_unpack_rhs(&rhs.item);
-                            let rb = if is_env_unpack {
-                                None
-                            } else {
-                                Some(&mut rebound_names)
-                            };
-                            collect_pat_syms(
-                                &pat.item,
-                                is_env_unpack,
-                                None,
-                                &mut all_top_syms,
-                                &mut top_syms,
-                                &mut shadowed_top_syms,
-                                &mut unexported_top_syms,
-                                rb,
-                            );
-                        }
-                    }
-                    _ => {}
                 }
             }
-        }
+        });
+        let walk_overflowed = self.scopes.session_root_walk_overflowed || !extract_walk_ok;
 
         let mut out = SessionExtractedSchemes {
             top_level_rebound_names: rebound_names,
@@ -5693,6 +6050,8 @@ impl Unifier {
         let mut budget = MAX_UNIFY_STEPS;
         let mut degraded_top_syms: HashSet<UniqueSymbol> = shadowed_top_syms;
         degraded_top_syms.extend(unexported_top_syms);
+        let mut candidate_constrained_fns: Vec<(String, UniqueSymbol, bool)> = Vec::new();
+        let mut non_constrained_export_names: HashSet<String> = HashSet::new();
 
         let mut top_sym_entries: Vec<(String, UniqueSymbol)> = top_syms.into_iter().collect();
         top_sym_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -5704,16 +6063,23 @@ impl Unifier {
                     .get(&sym)
                     .is_some_and(|sch| !sch.trait_bounds.is_empty());
             if is_constrained {
-                let is_replayable_constrained = directly_replayable_assign_syms.contains(&sym)
+                let basic_replayable = !walk_overflowed
+                    && directly_replayable_assign_syms.contains(&sym)
                     && self.traits.trait_plan.fn_dict_params.contains_key(&sym)
-                    && !uses_unpersisted_trait(sym);
-                if is_replayable_constrained {
-                    out.replayable_constrained_fn_names.insert(name);
+                    && !self.traits.session_tainted_constrained_syms.contains(&sym)
+                    && self
+                        .scopes
+                        .session_constrained_fn_deps
+                        .get(&sym)
+                        .is_some_and(|c| !c.overflowed);
+                if basic_replayable {
+                    candidate_constrained_fns.push((name, sym, true));
                 } else {
                     degraded_top_syms.insert(sym);
                 }
                 continue;
             }
+            non_constrained_export_names.insert(name.clone());
             let is_mut = self.scopes.mutable_symbols.contains(&sym);
             if is_mut {
                 out.top_level_mut_names.insert(name.clone());
@@ -5756,8 +6122,8 @@ impl Unifier {
                         let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
                         let closed_safe = self.scheme_is_session_closed_safe(&resolved);
                         let persistable = Self::scheme_is_persistable_shape(&resolved);
-                        let has_non_collection_persistable =
-                            Self::scheme_has_non_collection_persistable_shape(&resolved);
+                        let bare_unbound_or_empty =
+                            self.scheme_is_bare_unbound_var_or_empty_collection(&resolved);
                         let var_only_opaque = may_hold_opaque
                             && !self
                                 .ty_may_contain_std_map_path_module_inner(&resolved.ty, false);
@@ -5770,7 +6136,7 @@ impl Unifier {
                                     out.value_schemes.insert(name, resolved);
                                 } else if may_hold_opaque {
                                     degraded_top_syms.insert(sym);
-                                    if var_only_opaque && !has_non_collection_persistable {
+                                    if var_only_opaque && bare_unbound_or_empty {
                                         out.unbound_var_only_fallbacks.insert(name.clone());
                                     }
                                     out.value_schemes
@@ -5789,7 +6155,7 @@ impl Unifier {
                             out.value_schemes.insert(name, resolved);
                         } else if may_hold_opaque {
                             degraded_top_syms.insert(sym);
-                            if var_only_opaque && !has_non_collection_persistable {
+                            if var_only_opaque && bare_unbound_or_empty {
                                 out.unbound_var_only_fallbacks.insert(name.clone());
                             }
                             out.value_schemes
@@ -5809,14 +6175,6 @@ impl Unifier {
                 }
             }
         }
-
-        let captured_hits_degraded = |captured: &CapturedSessionDeps| -> bool {
-            !degraded_top_syms.is_empty()
-                && captured
-                    .referenced_syms
-                    .iter()
-                    .any(|s| degraded_top_syms.contains(s))
-        };
 
         let mut active_top_contract_qnames: HashSet<String> = HashSet::new();
         let mut active_user_contract_candidates: Vec<String> = Vec::new();
@@ -5853,13 +6211,21 @@ impl Unifier {
                 continue;
             }
             let is_hist = check_field_name.starts_with("__contract_hist_");
-            let is_persisting_user = !is_hist
+            let is_persisting_user = !walk_overflowed
+                && !is_hist
                 && user_contracted_decls.contains_key(local_name)
                 && self
                     .scopes
                     .session_contract_deps
                     .get(def.qualified_name())
-                    .is_some_and(|c| !c.overflowed && !captured_hits_degraded(c));
+                    .is_some_and(|c| {
+                        !c.overflowed
+                            && (degraded_top_syms.is_empty()
+                                || !c
+                                    .referenced_syms
+                                    .iter()
+                                    .any(|s| degraded_top_syms.contains(s)))
+                    });
             if (is_hist || is_persisting_user) && !has_gen_eff(def) {
                 let qname = def.qualified_name().to_string();
                 active_top_contract_qnames.insert(qname.clone());
@@ -5869,50 +6235,49 @@ impl Unifier {
             }
         }
 
-        // Filter `active_top_contract_qnames` to fixpoint before exporting
-        // non-contracted types so any same-prompt contracted `TypeDecl` that
-        // will retire on commit (due to shadowed local types, shadowed
-        // constructors, record-shadowed struct variants, generative-effect
-        // degradation, or transitive contract retirement) is excluded first.
+        // Filter `active_top_contract_qnames` and `candidate_constrained_fns`
+        // jointly to fixpoint before exporting non-contracted types so any
+        // same-prompt contracted `TypeDecl` or constrained polymorphic function
+        // that will retire on commit (due to degraded symbols, shadowed local
+        // types, shadowed constructors, record-shadowed struct variants,
+        // generative-effect degradation, or transitive contract/constrained-fn
+        // retirement) is excluded first.
         const MAX_FIXPOINT_STEPS: usize = 8_192;
         let mut fixpoint_steps = 0usize;
         let mut fixpoint_overflowed = false;
-        loop {
-            let mut removed = false;
-            for qname in &active_user_contract_candidates {
-                fixpoint_steps = fixpoint_steps.saturating_add(1);
-                if fixpoint_steps > MAX_FIXPOINT_STEPS {
-                    fixpoint_overflowed = true;
-                    break;
+        let check_captured_deps_intact =
+            |captured: &CapturedSessionDeps,
+             degraded: &HashSet<UniqueSymbol>,
+             active_contracts: &HashSet<String>,
+             has_gen_eff: &mut dyn FnMut(&TypeDef) -> bool,
+             fixpoint_steps: &mut usize,
+             fixpoint_overflowed: &mut bool|
+             -> bool {
+                if captured.overflowed
+                    || (!degraded.is_empty()
+                        && captured
+                            .referenced_syms
+                            .iter()
+                            .any(|s| degraded.contains(s)))
+                {
+                    return false;
                 }
-                if !active_top_contract_qnames.contains(qname) {
-                    continue;
-                }
-                let Some(captured) = self.scopes.session_contract_deps.get(qname) else {
-                    active_top_contract_qnames.remove(qname);
-                    removed = true;
-                    continue;
-                };
-                let mut deps_ok = true;
                 for (dep_local, (expected_qname, expected_sealed)) in &captured.deps {
-                    fixpoint_steps = fixpoint_steps.saturating_add(1);
-                    if fixpoint_steps > MAX_FIXPOINT_STEPS {
-                        fixpoint_overflowed = true;
-                        break;
+                    *fixpoint_steps = fixpoint_steps.saturating_add(1);
+                    if *fixpoint_steps > MAX_FIXPOINT_STEPS {
+                        *fixpoint_overflowed = true;
+                        return false;
                     }
                     if overflowed_imported_types.contains(dep_local) {
-                        deps_ok = false;
-                        break;
+                        return false;
                     }
                     let Some(cur_def) = self.scopes.type_defs.get(dep_local) else {
-                        deps_ok = false;
-                        break;
+                        return false;
                     };
                     if cur_def.qualified_name() != expected_qname.as_str()
                         || type_def_is_sealed(cur_def) != *expected_sealed
                     {
-                        deps_ok = false;
-                        break;
+                        return false;
                     }
                     let is_contracted = matches!(
                         cur_def,
@@ -5923,102 +6288,147 @@ impl Unifier {
                             })
                     );
                     if is_contracted {
-                        if !active_top_contract_qnames.contains(expected_qname) {
-                            deps_ok = false;
-                            break;
+                        if !active_contracts.contains(expected_qname) {
+                            return false;
                         }
                     } else if !*expected_sealed && has_gen_eff(cur_def) {
-                        deps_ok = false;
+                        return false;
+                    }
+                }
+                for (ctor, expected_adt_qname) in &captured.ctor_deps {
+                    *fixpoint_steps = fixpoint_steps.saturating_add(1);
+                    if *fixpoint_steps > MAX_FIXPOINT_STEPS {
+                        *fixpoint_overflowed = true;
+                        return false;
+                    }
+                    if matches!(self.scopes.type_defs.get(ctor), Some(TypeDef::Record(_))) {
+                        return false;
+                    }
+                    let Some(adt_local) = self.scopes.ctor_to_adt.get(ctor) else {
+                        return false;
+                    };
+                    if overflowed_imported_types.contains(adt_local) {
+                        return false;
+                    }
+                    let ok = match self.scopes.type_defs.get(adt_local) {
+                        Some(tdef @ TypeDef::Adt(adt)) => {
+                            !(adt.is_opaque && adt.sealed)
+                                && adt.qualified_name == *expected_adt_qname
+                                && adt.constructors.contains_key(ctor)
+                                && !has_gen_eff(tdef)
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                for (cqname, expected_sealed) in &captured.canonical_deps {
+                    *fixpoint_steps = fixpoint_steps.saturating_add(1);
+                    if *fixpoint_steps > MAX_FIXPOINT_STEPS {
+                        *fixpoint_overflowed = true;
+                        return false;
+                    }
+                    let Some(cur_def) = self.scopes.canonical_type_defs.get(cqname) else {
+                        return false;
+                    };
+                    if type_def_is_sealed(cur_def) != *expected_sealed {
+                        return false;
+                    }
+                    let is_contracted = matches!(
+                        cur_def,
+                        TypeDef::Contract { .. }
+                            | TypeDef::Record(RecordDef {
+                                contract: Some(_),
+                                ..
+                            })
+                    );
+                    if is_contracted {
+                        if !active_contracts.contains(cqname) {
+                            return false;
+                        }
+                    } else if !*expected_sealed && has_gen_eff(cur_def) {
+                        return false;
+                    }
+                }
+                true
+            };
+        loop {
+            let mut removed = false;
+            for (_, sym, active) in &mut candidate_constrained_fns {
+                if !*active {
+                    continue;
+                }
+                fixpoint_steps = fixpoint_steps.saturating_add(1);
+                if fixpoint_steps > MAX_FIXPOINT_STEPS {
+                    fixpoint_overflowed = true;
+                    break;
+                }
+                let ok = self
+                    .scopes
+                    .session_constrained_fn_deps
+                    .get(sym)
+                    .is_some_and(|captured| {
+                        check_captured_deps_intact(
+                            captured,
+                            &degraded_top_syms,
+                            &active_top_contract_qnames,
+                            &mut has_gen_eff,
+                            &mut fixpoint_steps,
+                            &mut fixpoint_overflowed,
+                        )
+                    });
+                if fixpoint_overflowed {
+                    break;
+                }
+                if !ok {
+                    *active = false;
+                    degraded_top_syms.insert(*sym);
+                    removed = true;
+                }
+            }
+            if !fixpoint_overflowed {
+                for qname in &active_user_contract_candidates {
+                    fixpoint_steps = fixpoint_steps.saturating_add(1);
+                    if fixpoint_steps > MAX_FIXPOINT_STEPS {
+                        fixpoint_overflowed = true;
                         break;
                     }
-                }
-                if fixpoint_overflowed {
-                    break;
-                }
-                let mut ctors_ok = deps_ok;
-                if ctors_ok {
-                    for (ctor, expected_adt_qname) in &captured.ctor_deps {
-                        fixpoint_steps = fixpoint_steps.saturating_add(1);
-                        if fixpoint_steps > MAX_FIXPOINT_STEPS {
-                            fixpoint_overflowed = true;
-                            break;
-                        }
-                        if matches!(self.scopes.type_defs.get(ctor), Some(TypeDef::Record(_))) {
-                            ctors_ok = false;
-                            break;
-                        }
-                        let Some(adt_local) = self.scopes.ctor_to_adt.get(ctor) else {
-                            ctors_ok = false;
-                            break;
-                        };
-                        if overflowed_imported_types.contains(adt_local) {
-                            ctors_ok = false;
-                            break;
-                        }
-                        let ok = match self.scopes.type_defs.get(adt_local) {
-                            Some(tdef @ TypeDef::Adt(adt)) => {
-                                !(adt.is_opaque && adt.sealed)
-                                    && adt.qualified_name == *expected_adt_qname
-                                    && adt.constructors.contains_key(ctor)
-                                    && !has_gen_eff(tdef)
-                            }
-                            _ => false,
-                        };
-                        if !ok {
-                            ctors_ok = false;
-                            break;
-                        }
+                    if !active_top_contract_qnames.contains(qname) {
+                        continue;
                     }
-                }
-                if fixpoint_overflowed {
-                    break;
-                }
-                let mut canon_ok = ctors_ok;
-                if canon_ok {
-                    for (cqname, expected_sealed) in &captured.canonical_deps {
-                        fixpoint_steps = fixpoint_steps.saturating_add(1);
-                        if fixpoint_steps > MAX_FIXPOINT_STEPS {
-                            fixpoint_overflowed = true;
-                            break;
-                        }
-                        let Some(cur_def) = self.scopes.canonical_type_defs.get(cqname) else {
-                            canon_ok = false;
-                            break;
-                        };
-                        if type_def_is_sealed(cur_def) != *expected_sealed {
-                            canon_ok = false;
-                            break;
-                        }
-                        let is_contracted = matches!(
-                            cur_def,
-                            TypeDef::Contract { .. }
-                                | TypeDef::Record(RecordDef {
-                                    contract: Some(_),
-                                    ..
-                                })
-                        );
-                        if is_contracted {
-                            if !active_top_contract_qnames.contains(cqname) {
-                                canon_ok = false;
-                                break;
-                            }
-                        } else if !*expected_sealed && has_gen_eff(cur_def) {
-                            canon_ok = false;
-                            break;
-                        }
+                    let ok = self
+                        .scopes
+                        .session_contract_deps
+                        .get(qname)
+                        .is_some_and(|captured| {
+                            check_captured_deps_intact(
+                                captured,
+                                &degraded_top_syms,
+                                &active_top_contract_qnames,
+                                &mut has_gen_eff,
+                                &mut fixpoint_steps,
+                                &mut fixpoint_overflowed,
+                            )
+                        });
+                    if fixpoint_overflowed {
+                        break;
                     }
-                }
-                if fixpoint_overflowed {
-                    break;
-                }
-                if !canon_ok {
-                    active_top_contract_qnames.remove(qname);
-                    removed = true;
+                    if !ok {
+                        active_top_contract_qnames.remove(qname);
+                        removed = true;
+                    }
                 }
             }
             if fixpoint_overflowed {
                 for qname in &active_user_contract_candidates {
                     active_top_contract_qnames.remove(qname);
+                }
+                for (_, sym, active) in &mut candidate_constrained_fns {
+                    if *active {
+                        *active = false;
+                        degraded_top_syms.insert(*sym);
+                    }
                 }
                 break;
             }
@@ -6026,6 +6436,29 @@ impl Unifier {
                 break;
             }
         }
+
+        for (name, sym, active) in candidate_constrained_fns {
+            if !active {
+                continue;
+            }
+            if let Some(captured) = self.scopes.session_constrained_fn_deps.get(&sym) {
+                out.replayable_constrained_fn_names.insert(name.clone());
+                out.constrained_fn_decls.push(ExtractedConstrainedFnDecl {
+                    name,
+                    dep_local_qnames: captured.deps.clone(),
+                    ctor_deps: captured.ctor_deps.clone(),
+                    canonical_deps: captured.canonical_deps.clone(),
+                });
+            }
+        }
+
+        let captured_hits_degraded = |captured: &CapturedSessionDeps| -> bool {
+            !degraded_top_syms.is_empty()
+                && captured
+                    .referenced_syms
+                    .iter()
+                    .any(|s| degraded_top_syms.contains(s))
+        };
 
         out.unpersisted_imported_type_names = overflowed_imported_types;
 
@@ -6054,7 +6487,11 @@ impl Unifier {
                     overflowed: true,
                     ..CapturedSessionDeps::default()
                 });
-            let dep_overflowed = captured.overflowed || captured_hits_degraded(&captured);
+            let dep_overflowed = walk_overflowed
+                || fixpoint_overflowed
+                || captured.overflowed
+                || captured_hits_degraded(&captured)
+                || !active_top_contract_qnames.contains(&pinned_qname);
             let has_generative_effects = has_gen_eff(def);
             let sealed_stub = Self::seal_contracted_type_def(def, &mut budget);
             out.shadowed_by_contract_names.insert(name.clone());
@@ -6071,19 +6508,21 @@ impl Unifier {
             });
         }
 
-        for (ordinal, imp) in user_impl_decls {
-            let Some(captured) = self.scopes.session_impl_deps.get(&imp.dict_field_name) else {
-                continue;
-            };
-            if captured.overflowed || captured_hits_degraded(captured) {
-                continue;
+        if !walk_overflowed && !fixpoint_overflowed {
+            for (ordinal, imp) in user_impl_decls {
+                let Some(captured) = self.scopes.session_impl_deps.get(&imp.dict_field_name) else {
+                    continue;
+                };
+                if captured.overflowed || captured_hits_degraded(captured) {
+                    continue;
+                }
+                out.impl_decls.push(ExtractedImplDecl {
+                    ordinal,
+                    dep_local_qnames: captured.deps.clone(),
+                    ctor_deps: captured.ctor_deps.clone(),
+                    canonical_deps: captured.canonical_deps.clone(),
+                });
             }
-            out.impl_decls.push(ExtractedImplDecl {
-                ordinal,
-                dep_local_qnames: captured.deps.clone(),
-                ctor_deps: captured.ctor_deps.clone(),
-                canonical_deps: captured.canonical_deps.clone(),
-            });
         }
 
         for local_name in imported_type_names {
@@ -6128,8 +6567,11 @@ impl Unifier {
             }
         }
         while let Some((smods, depth)) = mod_stack.pop() {
-            if depth > 32 || budget == 0 {
+            if budget == 0 {
                 break;
+            }
+            if depth > 32 {
+                continue;
             }
             let mut s_keys: Vec<&String> = smods.schemes.keys().collect();
             s_keys.sort();
@@ -6194,7 +6636,7 @@ impl Unifier {
             }
         }
 
-        out
+        (out, non_constrained_export_names)
     }
 
     fn extract_session_module_exports(
@@ -6551,18 +6993,6 @@ impl Unifier {
     /// types, records, negations, unions, intersections, singletons, variants,
     /// or collections).
     fn scheme_is_persistable_shape(scheme: &Scheme) -> bool {
-        Self::scheme_has_persistable_shape_inner(scheme, true)
-    }
-
-    /// Returns `true` when `scheme` contains a non-collection persistable shape
-    /// (excluding bare `List`/`Set`/`Map` wrappers whose element/key/value
-    /// types are unconstrained type variables, so empty `mut xs = []` can lift
-    /// its unbound-variable sentinel cleanly when runtime `Data` is empty).
-    fn scheme_has_non_collection_persistable_shape(scheme: &Scheme) -> bool {
-        Self::scheme_has_persistable_shape_inner(scheme, false)
-    }
-
-    fn scheme_has_persistable_shape_inner(scheme: &Scheme, include_collections: bool) -> bool {
         if !scheme.escape_sink_ty_vars.is_empty() || !scheme.escape_sink_row_vars.is_empty() {
             return true;
         }
@@ -6582,20 +7012,10 @@ impl Unifier {
                 | Ty::Union(_)
                 | Ty::Intersection(_)
                 | Ty::Singleton(_)
-                | Ty::Variant(_) => return true,
-                Ty::List(e) | Ty::Set(e) => {
-                    if include_collections {
-                        return true;
-                    }
-                    stack.push(e);
-                }
-                Ty::Map(k, v) => {
-                    if include_collections {
-                        return true;
-                    }
-                    stack.push(k);
-                    stack.push(v);
-                }
+                | Ty::Variant(_)
+                | Ty::List(_)
+                | Ty::Set(_)
+                | Ty::Map(_, _) => return true,
                 Ty::Tuple(xs) => {
                     for x in xs {
                         stack.push(x);
@@ -6605,6 +7025,50 @@ impl Unifier {
             }
         }
         false
+    }
+
+    /// Returns `true` strictly when `resolved`'s pruned type is a bare
+    /// unconstrained type variable (`?a`) or bare empty collection
+    /// (`List[?a]`, `Set[?a]`, or `Map[?k, ?v]` with distinct unconstrained
+    /// variables) carrying no record, row, trait, or escape-sink annotations.
+    ///
+    /// Rejects partially concrete collections such as `Map[Int, _]` or
+    /// `List[List[_]]` so REPL `Session` retains their static constraints
+    /// across prompts instead of lifting the fail-closed sentinel.
+    fn scheme_is_bare_unbound_var_or_empty_collection(&self, resolved: &Scheme) -> bool {
+        if !resolved.escape_sink_ty_vars.is_empty()
+            || !resolved.escape_sink_row_vars.is_empty()
+            || !resolved.record_constraints.is_empty()
+            || !resolved.homogeneous_rows.is_empty()
+            || !resolved.lacks_rows.is_empty()
+            || !resolved.trait_bounds.is_empty()
+        {
+            return false;
+        }
+        let is_unconstrained_var = |id: TyVarId| {
+            matches!(
+                self.arena.ty_vars.get(id.0),
+                Some(TyVarState::Unbound {
+                    kind: VarKind::Any,
+                    record: None,
+                    ..
+                })
+            )
+        };
+        match &resolved.ty {
+            Ty::Var(id) => is_unconstrained_var(*id),
+            Ty::List(e) | Ty::Set(e) => {
+                matches!(e.as_ref(), Ty::Var(id) if is_unconstrained_var(*id))
+            }
+            Ty::Map(k, v) => matches!(
+                (k.as_ref(), v.as_ref()),
+                (Ty::Var(kid), Ty::Var(vid))
+                    if kid != vid
+                        && is_unconstrained_var(*kid)
+                        && is_unconstrained_var(*vid)
+            ),
+            _ => false,
+        }
     }
 
     pub(super) fn verify_residual_host_effects(

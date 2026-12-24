@@ -71,6 +71,9 @@ impl Unifier {
     #[inline(never)]
     fn infer_dispatch(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
         let span = &sst.span;
+        let is_direct_root_stmt = self.is_session_root_decl_scope()
+            && self.scopes.session_direct_root_node_ptr
+                == Some(sst as *const Spanned<SST> as usize);
         match &sst.item {
             SST::Base(base) => match base {
                 Base::Wildcard => Err(Syntax::error(
@@ -97,7 +100,7 @@ impl Unifier {
                 Base::Field(rec, field) => self.infer_field(rec, field, eff, span),
                 Base::Block(stmts) => self.infer_block(stmts, eff, span),
                 Base::Assign(pat, expr) => {
-                    self.infer_assign(pat, expr, eff)?;
+                    self.infer_assign(pat, expr, eff, is_direct_root_stmt)?;
                     Ok(Ty::Unit)
                 }
                 Base::DeclareMut(_, _) | Base::MutAssign(_, _) => {
@@ -122,13 +125,13 @@ impl Unifier {
                     Err(Self::bare_std_map_path_fn_err(2, span))
                 }
                 Base::Builtin(b) => Ok(self.infer_builtin(*b)),
-                Base::TypeDecl(td) => self.infer_type_decl_stmt(td, eff, span),
+                Base::TypeDecl(td) => self.infer_type_decl_stmt(td, eff, span, is_direct_root_stmt),
                 Base::Trait(decl) => {
-                    self.infer_trait(decl)?;
+                    self.infer_trait(decl, is_direct_root_stmt)?;
                     Ok(Ty::Unit)
                 }
                 Base::Impl(impl_decl) => {
-                    self.infer_impl(impl_decl, eff, span)?;
+                    self.infer_impl(impl_decl, eff, span, is_direct_root_stmt)?;
                     Ok(Ty::Unit)
                 }
                 Base::TypeAscribe(expr, ty_expr) => {
@@ -147,7 +150,7 @@ impl Unifier {
                 Base::Match(scrutinee, arms) => {
                     self.infer_match_with_expected(scrutinee, arms, None, eff, span)
                 }
-                Base::TypeUse(tu) => self.infer_type_use(&tu.0, &tu.1),
+                Base::TypeUse(tu) => self.infer_type_use(&tu.0, &tu.1, is_direct_root_stmt),
                 Base::Module(_, _)
                 | Base::Use(_)
                 | Base::Pub(_)
@@ -363,8 +366,11 @@ impl Unifier {
         td: &crate::construct::tree::TypeDecl<Spanned<SST>, UniqueSymbol>,
         eff: &EffectRow,
         span: &Span,
+        is_direct_root_stmt: bool,
     ) -> Result<Ty, Syntax> {
-        let capture_contract = self.is_session_root_level() && Self::is_user_contract_type_decl(td);
+        let capture_contract = is_direct_root_stmt
+            && self.is_session_root_level()
+            && Self::is_user_contract_type_decl(td);
         if capture_contract {
             self.push_session_dep_capture(Some(td.name.clone()), None);
         }
@@ -390,6 +396,9 @@ impl Unifier {
                     }
                 }
             }
+        }
+        if res.is_ok() && self.is_session_root_decl_scope() {
+            self.record_session_root_type_decl_binding(&td.name, is_direct_root_stmt);
         }
         res
     }
@@ -898,8 +907,13 @@ impl Unifier {
         tdef: &super::TraitDef,
         span: &Span,
     ) -> Result<(), Syntax> {
+        let unpersisted = tdef.is_unpersisted_session_trait() || self.is_session_root_decl_scope();
         if let Some(cur) = self.traits.trait_defs.get(&key) {
-            if cur.origin_id != 0 && cur.origin_id == tdef.origin_id && cur.name == tdef.name {
+            if cur.base_origin_id() != 0
+                && cur.base_origin_id() == tdef.base_origin_id()
+                && cur.name == tdef.name
+                && cur.is_unpersisted_session_trait() == unpersisted
+            {
                 return Ok(());
             }
         }
@@ -908,10 +922,9 @@ impl Unifier {
             self.limits.resolve_type_budget.saturating_add(1),
         );
         Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, cost, span)?;
-        if self.is_session_root_decl_scope() {
-            self.scopes.session_use_imported_traits.insert(key.clone());
-        }
-        self.insert_scoped_trait_def(key, tdef.clone());
+        let mut cloned = tdef.clone();
+        cloned.set_unpersisted_session_trait(unpersisted);
+        self.insert_scoped_trait_def(key, cloned);
         Ok(())
     }
 
@@ -920,6 +933,7 @@ impl Unifier {
         &mut self,
         module_expr: &Spanned<SST>,
         imports: &[(String, String)],
+        is_direct_root_stmt: bool,
     ) -> Result<Ty, Syntax> {
         let mod_path = Self::extract_module_path(&module_expr.item);
         if !self.scopes.session_dep_capture_stack.is_empty() {
@@ -988,11 +1002,11 @@ impl Unifier {
                             _ => {}
                         }
                     }
-                    let qname = imported_def.qualified_name();
+                    let qname = imported_def.qualified_name().to_string();
                     let needs_canonical_update = self
                         .scopes
                         .canonical_type_defs
-                        .get(qname)
+                        .get(&qname)
                         != Some(&imported_def);
                     if needs_canonical_update {
                         Self::debit_resolve_type_budget(
@@ -1001,13 +1015,40 @@ impl Unifier {
                             span,
                         )?;
                         self.insert_scoped_canonical_type_def(
-                            qname.to_string(),
+                            qname.clone(),
                             imported_def.clone(),
                         );
                     }
                     self.insert_scoped_type_def(local_name.clone(), imported_def);
                     for (ctor, _adt) in ctors {
                         self.insert_scoped_ctor_to_adt(ctor.clone(), local_name.clone());
+                    }
+                    if self.is_session_root_decl_scope() {
+                        if is_direct_root_stmt {
+                            self.scopes
+                                .session_unpersisted_leaked_type_bindings
+                                .remove(local_name);
+                            for (ctor, _) in ctors {
+                                self.scopes.session_unpersisted_leaked_ctors.remove(ctor);
+                            }
+                        } else {
+                            if needs_canonical_update {
+                                self.scopes
+                                    .session_unpersisted_leaked_type_qnames
+                                    .insert(qname.clone());
+                            }
+                            self.scopes
+                                .session_unpersisted_leaked_type_bindings
+                                .insert(local_name.clone(), qname.clone());
+                            for (ctor, _) in ctors {
+                                self.scopes
+                                    .session_unpersisted_leaked_ctors
+                                    .insert(ctor.clone(), qname.clone());
+                            }
+                            if !self.scopes.session_dep_capture_stack.is_empty() {
+                                self.mark_session_dep_capture_overflow();
+                            }
+                        }
                     }
                 }
             }
@@ -1118,11 +1159,12 @@ impl Unifier {
             return Ok(Ty::Unit);
         }
         let is_root = core::mem::replace(&mut self.effects.in_root_block, false);
+        let is_session_root_block = is_root && self.is_session_root_level();
         let pre_mut_len = self.scopes.live_mut_syms.len();
         if !is_root {
             self.push_effect_scope();
         }
-        let res = self.infer_block_inner(stmts, eff);
+        let res = self.infer_block_inner_with_root(stmts, eff, is_session_root_block);
         // `do ... end` (`Base::Block`) does not close a lexical variable scope;
         // `mut` bindings declared inside it stay live in the enclosing scope, so
         // do not truncate `live_mut_syms` here (keep `pre_mut_len` as the outer
@@ -1157,6 +1199,7 @@ impl Unifier {
     fn infer_block_pass1(
         &mut self,
         stmts: &[Spanned<SST>],
+        is_session_root_block: bool,
     ) -> Result<(HashMap<usize, String>, HashSet<UniqueSymbol>), Syntax> {
         // Pre-register `effect` declarations in this block BEFORE validating
         // `effect Alias = (...)` and `type` declarations so aliases resolve
@@ -1209,6 +1252,14 @@ impl Unifier {
                         qname,
                         is_first_name,
                     )?;
+                    if !is_session_root_block && self.is_session_root_decl_scope() {
+                        self.scopes
+                            .session_unpersisted_leaked_type_qnames
+                            .insert(qname.clone());
+                        if !self.scopes.session_dep_capture_stack.is_empty() {
+                            self.mark_session_dep_capture_overflow();
+                        }
+                    }
                     if is_first_name {
                         if let Some(super::TypeDef::Adt(adt)) =
                             self.scopes.canonical_type_defs.get(qname)
@@ -1234,8 +1285,11 @@ impl Unifier {
             {
                 if let Some(first_def) = self.scopes.canonical_type_defs.get(&first_qname).cloned()
                 {
-                    self.insert_scoped_type_def(tname, first_def);
+                    self.insert_scoped_type_def(tname.clone(), first_def);
                 }
+            }
+            if !is_session_root_block && self.is_session_root_decl_scope() {
+                self.record_session_root_type_decl_binding(&tname, false);
             }
         }
         for (ctor, adt_name) in first_ctors {
@@ -1278,8 +1332,11 @@ impl Unifier {
         qname: Option<&String>,
         eff: &EffectRow,
         span: &Span,
+        is_direct_root_stmt: bool,
     ) -> Result<(), Syntax> {
-        let capture_contract = self.is_session_root_level() && Self::is_user_contract_type_decl(td);
+        let capture_contract = is_direct_root_stmt
+            && self.is_session_root_level()
+            && Self::is_user_contract_type_decl(td);
         if capture_contract {
             self.push_session_dep_capture(Some(td.name.clone()), qname.cloned());
         }
@@ -1327,6 +1384,9 @@ impl Unifier {
                     }
                 }
             }
+        }
+        if res.is_ok() && self.is_session_root_decl_scope() {
+            self.record_session_root_type_decl_binding(&td.name, is_direct_root_stmt);
         }
         res
     }
@@ -1470,11 +1530,22 @@ impl Unifier {
         stmts: &[Spanned<SST>],
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
+        self.infer_block_inner_with_root(stmts, eff, false)
+    }
+
+    #[inline(never)]
+    fn infer_block_inner_with_root(
+        &mut self,
+        stmts: &[Spanned<SST>],
+        eff: &EffectRow,
+        is_session_root_block: bool,
+    ) -> Result<Ty, Syntax> {
         if stmts.is_empty() {
             return Ok(Ty::Unit);
         }
 
-        let (block_type_qnames, forward_syms) = self.infer_block_pass1(stmts)?;
+        let (block_type_qnames, forward_syms) =
+            self.infer_block_pass1(stmts, is_session_root_block)?;
         let mut fg: Option<Box<ForwardBlockState>> = if !forward_syms.is_empty() {
             let constraint_start_id = self.traits.next_constraint_id;
             self.arena.level += 1;
@@ -1519,9 +1590,13 @@ impl Unifier {
             }
 
             if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
-                if let Err(err) =
-                    self.infer_block_type_decl(td, block_type_qnames.get(&stmt_idx), eff, &stmt.span)
-                {
+                if let Err(err) = self.infer_block_type_decl(
+                    td,
+                    block_type_qnames.get(&stmt_idx),
+                    eff,
+                    &stmt.span,
+                    is_session_root_block,
+                ) {
                     loop_err = Some(err);
                     break;
                 }
@@ -1529,7 +1604,18 @@ impl Unifier {
                 continue;
             }
 
-            match self.infer(stmt, eff) {
+            let prev_direct_ptr = self.scopes.session_direct_root_node_ptr;
+            if is_session_root_block {
+                self.scopes.session_direct_root_node_ptr = match &stmt.item {
+                    SST::Base(Base::Block(inner)) if Self::is_lowered_use_block(inner) => {
+                        Some(&inner[0] as *const Spanned<SST> as usize)
+                    }
+                    _ => Some(stmt as *const Spanned<SST> as usize),
+                };
+            }
+            let stmt_res = self.infer(stmt, eff);
+            self.scopes.session_direct_root_node_ptr = prev_direct_ptr;
+            match stmt_res {
                 Ok(ty) => last_ty = ty,
                 Err(err) => {
                     loop_err = Some(err);
@@ -1651,6 +1737,7 @@ impl Unifier {
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
+        is_direct_root_stmt: bool,
     ) -> Result<(), Syntax> {
         if let Pattern::Record {
             name: None,
@@ -1674,7 +1761,7 @@ impl Unifier {
             _ => None,
         };
         if let Some((sym, ty_ann)) = single_sym_and_ann {
-            return self.infer_assign_single_sym(sym, ty_ann, pat, expr, eff);
+            return self.infer_assign_single_sym(sym, ty_ann, pat, expr, eff, is_direct_root_stmt);
         }
 
         // Case 2: Compound pattern destructuring.
@@ -2566,6 +2653,30 @@ impl Unifier {
             );
             self.traits.given_dicts.truncate(prev_givens_len);
             scheme.trait_bounds = abstracted?;
+            if !scheme.trait_bounds.is_empty() {
+                let has_unpersisted_bound = scheme.trait_bounds.iter().any(|b| {
+                    if let Some(td) = self.traits.trait_defs.get(&b.trait_name) {
+                        td.is_unpersisted_session_trait()
+                    } else if b.trait_name == "Accepts" {
+                        let has_given = self
+                            .traits
+                            .given_dicts
+                            .iter()
+                            .any(|g| g.trait_name == "Accepts");
+                        let has_persisted_impl =
+                            self.traits.impl_defs.iter().enumerate().any(|(idx, imp)| {
+                                imp.trait_name == "Accepts"
+                                    && !self.traits.session_use_impl_indices.contains(&idx)
+                            });
+                        !has_given && !has_persisted_impl
+                    } else {
+                        false
+                    }
+                });
+                if has_unpersisted_bound {
+                    self.traits.session_tainted_constrained_syms.insert(sym);
+                }
+            }
             // Sync any escape-sink type/row vars newly marked while solving or
             // deferring `rhs_wanted` so persisted schemes (`ModuleInterface` /
             // `Session`) carry them.
@@ -2661,6 +2772,7 @@ impl Unifier {
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
+        is_direct_root_stmt: bool,
     ) -> Result<(), Syntax> {
         // Re-assignment of an existing `mut` variable (`x := expr`).
         if let Some(existing) = self.scopes.env.get(&sym).cloned() {
@@ -2672,6 +2784,38 @@ impl Unifier {
             return Ok(());
         }
 
+        let capture_constrained = is_direct_root_stmt
+            && self.is_session_root_level()
+            && !is_mut
+            && !self.is_repl_env_field_expr(expr)
+            && !matches!(&expr.item, SST::ScopedModule(_))
+            && is_non_expansive(expr, &self.scopes.mutable_symbols);
+        if capture_constrained {
+            self.push_session_dep_capture(None, None);
+        }
+        let res = self.infer_assign_single_sym_body(sym, is_mut, ty_ann, pat, expr, eff);
+        if capture_constrained {
+            if let Some(frame) = self.pop_session_dep_capture() {
+                if res.is_ok() && self.traits.trait_plan.fn_dict_params.contains_key(&sym) {
+                    self.scopes
+                        .session_constrained_fn_deps
+                        .insert(sym, frame.into_captured());
+                }
+            }
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn infer_assign_single_sym_body(
+        &mut self,
+        sym: UniqueSymbol,
+        is_mut: bool,
+        ty_ann: Option<&Spanned<TypeExpr>>,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
         let prep = self.infer_assign_single_sym_prepare(sym, is_mut, ty_ann, expr)?;
 
         // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.

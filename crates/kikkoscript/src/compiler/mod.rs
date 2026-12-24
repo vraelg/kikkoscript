@@ -296,6 +296,7 @@ pub(crate) fn compile_session_wrapper(
     float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
     force_typecheck: bool,
     initial_provenance: unify::SessionProvenance<'_>,
+    hist_stmt_count: usize,
 ) -> Result<(Arc<Lambda>, Vec<String>, unify::SessionExtractedSchemes), Syntax> {
     let build_lambda = |mut stmts: Vec<Spanned<AST>>,
                         exports: &[String],
@@ -387,6 +388,7 @@ pub(crate) fn compile_session_wrapper(
             env_std_bundle,
             Some(&export_names),
             initial_provenance,
+            hist_stmt_count,
         )?;
 
     let constrained_set: HashSet<String> = check_plan
@@ -431,6 +433,7 @@ pub(crate) fn compile_session_wrapper(
             env_std_bundle,
             None,
             initial_provenance,
+            hist_stmt_count,
         )?;
     let mut combined = float_spans.map(|s| (*s).clone()).unwrap_or_default();
     combined.extend(resolved_floats);
