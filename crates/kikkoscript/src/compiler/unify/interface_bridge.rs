@@ -664,6 +664,7 @@ impl Unifier {
         let Some(entries) = self.scopes.modules.get(&sym).map(|e| {
             e.schemes
                 .iter()
+                .filter(|(k, _)| !matches!(e.std_map_path_exports.get(k.as_str()), Some(1..=3)))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect::<Vec<_>>()
         }) else {
@@ -801,6 +802,20 @@ impl Unifier {
             nested.insert(sub_name.clone(), sub_exports);
         }
 
+        let std_map_path_exports: HashMap<String, u8> = if let Some(needed) = needed_value_names {
+            iface
+                .std_map_path_exports
+                .iter()
+                .filter(|(name, _)| needed.contains(name.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect()
+        } else {
+            iface
+                .std_map_path_exports
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect()
+        };
         let has_contracts_in_subtree = !traits.contracts.is_empty()
             || !internal_contracts.is_empty()
             || nested.values().any(|sub| sub.has_contracts_in_subtree);
@@ -812,7 +827,7 @@ impl Unifier {
             is_pure_init: iface.is_pure_init,
             expose_types_to_outer: false,
             has_contracts_in_subtree,
-            std_map_path_exports: HashMap::new(),
+            std_map_path_exports,
         })
     }
 
@@ -1202,6 +1217,20 @@ impl Unifier {
             nested.insert(sub_name.clone(), sub_iface);
         }
 
+        let mut std_map_path_cost = 0usize;
+        for name in exports.std_map_path_exports.keys() {
+            std_map_path_cost = std_map_path_cost.saturating_add(Self::ty_str_cost(name));
+            if std_map_path_cost > *budget {
+                break;
+            }
+        }
+        Self::debit_export_budget(budget, std_map_path_cost, span)?;
+        let std_map_path_exports: BTreeMap<String, u8> = exports
+            .std_map_path_exports
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+
         Ok(ModuleInterface {
             id,
             canonical_name,
@@ -1221,6 +1250,7 @@ impl Unifier {
             effect_exports,
             effect_aliases,
             nested,
+            std_map_path_exports,
             is_pure_init: exports.is_pure_init,
             is_builtin_std,
         })

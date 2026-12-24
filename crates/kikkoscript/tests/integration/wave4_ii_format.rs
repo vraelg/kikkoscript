@@ -577,3 +577,51 @@ true
     let non_ascii_err = ii::parse("\"\\é\"").unwrap_err().to_string();
     assert!(non_ascii_err.contains("é"), "got: {non_ascii_err}");
 }
+
+#[test]
+fn w12a_unicode_escape_scan_and_diagnostic_are_o1_bounded() {
+    let payload = "a".repeat(256 * 1024);
+    let closed_huge = format!("\"\\u{{{}}}\"", payload);
+    let unclosed_huge = format!("\"\\u{{{}\"", payload);
+
+    let tight_opts = ParseOptions {
+        max_bytes: 4096,
+        max_steps: 256,
+        ..ParseOptions::default()
+    };
+
+    for (label, input) in [
+        ("closed 256 KiB \\u{...}", &closed_huge),
+        ("unclosed 256 KiB \\u{...}", &unclosed_huge),
+    ] {
+        let err = ii::parse_with_options(input, &tight_opts)
+            .expect_err("huge malformed \\u{...} must be rejected cleanly");
+        let msg = err.to_string();
+        assert!(
+            msg.len() <= 256,
+            "{}: diagnostic must be O(1) bounded, got {} bytes: {}",
+            label,
+            msg.len(),
+            &msg[..msg.len().min(120)]
+        );
+
+        let lex_err = kikkoscript::compile(kikkoscript::Source::source(input))
+            .expect_err("lexer must reject huge malformed \\u{...}");
+        let lex_msg = lex_err.reason();
+        assert!(
+            lex_msg.len() <= 256,
+            "{}: lexer diagnostic must be O(1) bounded, got {} bytes",
+            label,
+            lex_msg.len()
+        );
+    }
+
+    // Short invalid escapes (<= 16 bytes) still include the offending snippet;
+    // slightly over 16 bytes (e.g. 20 hex digits) uses the bounded static message.
+    let short_err = ii::parse(r#""\u{1234567}""#).unwrap_err().to_string();
+    assert!(short_err.contains("1234567"), "got: {short_err}");
+    let mid_err = ii::parse(r#""\u{12345678901234567890}""#)
+        .unwrap_err()
+        .to_string();
+    assert!(mid_err.len() <= 256 && !mid_err.contains("12345678901234567890"));
+}

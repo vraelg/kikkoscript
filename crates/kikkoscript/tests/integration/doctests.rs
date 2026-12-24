@@ -430,10 +430,21 @@ fn check_kk_four_tier_comments(
 }
 
 fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut Vec<String>) {
-    let mut in_kk = false;
-    let mut fence_char = b'`';
-    let mut fence_len = 0usize;
-    let mut block_start_line = 0usize;
+    enum FenceMode {
+        None,
+        NonKk {
+            fence_char: u8,
+            fence_len: usize,
+        },
+        Kk {
+            fence_char: u8,
+            fence_len: usize,
+            block_start_line: usize,
+            compile_fail: bool,
+        },
+    }
+
+    let mut mode = FenceMode::None;
     let mut block_buf = String::new();
 
     for (idx, raw_line) in text.lines().enumerate() {
@@ -441,46 +452,96 @@ fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut 
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim_start();
 
-        if !in_kk {
-            if let Some(first) = trimmed.bytes().next() {
-                if first == b'`' || first == b'~' {
-                    let count = trimmed.bytes().take_while(|&b| b == first).count();
-                    if count >= 3 {
-                        let info = trimmed[count..].trim();
-                        let is_kk = info == "kk"
-                            || info.starts_with("kk,")
-                            || info.starts_with("kk ")
-                            || info == "kikkoscript"
-                            || info.starts_with("kikkoscript,")
-                            || info.starts_with("kikkoscript ");
-                        if is_kk {
-                            in_kk = true;
-                            fence_char = first;
-                            fence_len = count;
-                            block_start_line = line_no + 1;
-                            block_buf.clear();
+        match mode {
+            FenceMode::None => {
+                if let Some(first) = trimmed.bytes().next() {
+                    if first == b'`' || first == b'~' {
+                        let count = trimmed.bytes().take_while(|&b| b == first).count();
+                        if count >= 3 {
+                            let info = trimmed[count..].trim();
+                            // CommonMark: backtick fence info strings cannot contain backticks.
+                            if first == b'`' && info.contains('`') {
+                                continue;
+                            }
+                            let mut tokens = info
+                                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                                .filter(|s| !s.is_empty());
+                            let first_tok = tokens.next();
+                            let is_kk = matches!(first_tok, Some("kk" | "kikkoscript"));
+                            if is_kk {
+                                let compile_fail = tokens
+                                    .any(|t| matches!(t, "compile_fail" | "compile-fail"));
+                                mode = FenceMode::Kk {
+                                    fence_char: first,
+                                    fence_len: count,
+                                    block_start_line: line_no + 1,
+                                    compile_fail,
+                                };
+                                block_buf.clear();
+                            } else {
+                                mode = FenceMode::NonKk {
+                                    fence_char: first,
+                                    fence_len: count,
+                                };
+                            }
                         }
                     }
                 }
             }
-        } else {
-            let trimmed_all = line.trim();
-            let is_close = !trimmed_all.is_empty()
-                && trimmed_all.bytes().all(|b| b == fence_char)
-                && trimmed_all.len() >= fence_len;
-            if is_close {
-                check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
-                in_kk = false;
-                block_buf.clear();
-            } else {
-                block_buf.push_str(line);
-                block_buf.push('\n');
+            FenceMode::NonKk {
+                fence_char,
+                fence_len,
+            } => {
+                let trimmed_all = line.trim();
+                let is_close = !trimmed_all.is_empty()
+                    && trimmed_all.bytes().all(|b| b == fence_char)
+                    && trimmed_all.len() >= fence_len;
+                if is_close {
+                    mode = FenceMode::None;
+                }
+            }
+            FenceMode::Kk {
+                fence_char,
+                fence_len,
+                block_start_line,
+                compile_fail,
+            } => {
+                let trimmed_all = line.trim();
+                let is_close = !trimmed_all.is_empty()
+                    && trimmed_all.bytes().all(|b| b == fence_char)
+                    && trimmed_all.len() >= fence_len;
+                if is_close {
+                    let balanced =
+                        check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
+                    if !compile_fail && !balanced {
+                        violations.push(format!(
+                            "{}:{}: kk fence ended inside an unclosed string literal",
+                            label, block_start_line
+                        ));
+                    }
+                    mode = FenceMode::None;
+                    block_buf.clear();
+                } else {
+                    block_buf.push_str(line);
+                    block_buf.push('\n');
+                }
             }
         }
     }
 
-    if in_kk {
-        check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
+    if let FenceMode::Kk {
+        block_start_line,
+        compile_fail,
+        ..
+    } = mode
+    {
+        let balanced = check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
+        if !compile_fail && !balanced {
+            violations.push(format!(
+                "{}:{}: unclosed kk fence ended inside an unclosed string literal",
+                label, block_start_line
+            ));
+        }
     }
 }
 
@@ -522,6 +583,37 @@ s4 = ''''
         bad_hits.len(),
         2,
         "scanner must catch both standalone and indented single-semicolon lines"
+    );
+
+    // Markdown fence self-checks: outer 4-backtick non-kk fence enclosing a
+    // 3-backtick kk example must NOT toggle `in_kk`, while an unbalanced string
+    // inside a live (non-compile_fail) kk fence MUST record a violation.
+    let mut nested_md_hits = Vec::new();
+    let nested_md = "````markdown\n```kk\n; example inside markdown fence\n```\n````\n";
+    check_markdown_kk_fences_four_tier("<self-nested-md>", nested_md, &mut nested_md_hits);
+    assert!(
+        nested_md_hits.is_empty(),
+        "nested ```kk inside outer ````markdown fence must not raise violations: {:?}",
+        nested_md_hits
+    );
+
+    let mut unclosed_live_hits = Vec::new();
+    let unclosed_live_md = "```kk\ns = \"\"\"\nunclosed\n```\n";
+    check_markdown_kk_fences_four_tier("<self-unclosed-live>", unclosed_live_md, &mut unclosed_live_hits);
+    assert_eq!(
+        unclosed_live_hits.len(),
+        1,
+        "non-compile_fail kk fence with unbalanced string must record a violation: {:?}",
+        unclosed_live_hits
+    );
+
+    let mut unclosed_cf_hits = Vec::new();
+    let unclosed_cf_md = "```kk,compile_fail\ns = \"\"\"\nunclosed\n```\n";
+    check_markdown_kk_fences_four_tier("<self-unclosed-cf>", unclosed_cf_md, &mut unclosed_cf_hits);
+    assert!(
+        unclosed_cf_hits.is_empty(),
+        "compile_fail kk fence with intentionally unclosed literal must be tolerated: {:?}",
+        unclosed_cf_hits
     );
 
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1637,6 +1637,17 @@ impl Unifier {
             "Type inference exceeded unification complexity limit while applying intersection function";
         #[inline]
         fn is_o1_subtype_disjoint(sub: &Ty, sup: &Ty) -> bool {
+            let is_callable_scalar = |t: &Ty| {
+                matches!(
+                    t,
+                    Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_)) | Ty::Regex
+                )
+            };
+            if (is_callable_scalar(sub) && matches!(sup, Ty::Function { .. }))
+                || (matches!(sub, Ty::Function { .. }) && is_callable_scalar(sup))
+            {
+                return false;
+            }
             let is_scalar = |t: &Ty| {
                 matches!(
                     t,
@@ -2121,5 +2132,62 @@ mod w12a_check_tests {
             "budget exhaustion must not be swallowed into domain mismatch, got: {}",
             err.reason()
         );
+    }
+
+    #[test]
+    fn w12a_apply_intersection_arrows_preserves_callable_keyword_precision() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // `((Map[Keyword, Int] -> Option[Int]) -> String) & (Keyword -> Int can IO)`:
+        // `:a` (and `Keyword`) is a subtype of `Map[Keyword, Int] -> Option[Int]`
+        // via callable-keyword subtyping, so calling this intersection in a pure
+        // context must NOT skip the pure function-parameter arm as O(1) disjoint.
+        for kw_arg in [Ty::singleton_keyword("a"), Ty::Keyword] {
+            let mut u = Unifier::new(&meta);
+            let opt_int = u.option_ty(Ty::Int);
+            let callable_kw_param = Ty::Function {
+                arg: Box::new(Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Int))),
+                ret: Box::new(opt_int),
+                effect: EffectRow::Empty,
+            };
+            let io_eff = EffectRow::Extend {
+                tag: crate::common::EffectTag::user(100, "IO"),
+                tail: Box::new(EffectRow::Empty),
+            };
+            let arms = vec![
+                Ty::Function {
+                    arg: Box::new(callable_kw_param),
+                    ret: Box::new(Ty::String),
+                    effect: EffectRow::Empty,
+                },
+                Ty::Function {
+                    arg: Box::new(Ty::Keyword),
+                    ret: Box::new(Ty::Int),
+                    effect: io_eff,
+                },
+            ];
+            let ret = u
+                .apply_intersection_arrows(&arms, &kw_arg, &EffectRow::Empty, &span, &span)
+                .expect("callable keyword arm must satisfy pure intersection call");
+            assert!(
+                matches!(ret, Ty::Never | Ty::Intersection(_) | Ty::String),
+                "unexpected return type for callable keyword intersection: {}",
+                ret
+            );
+        }
+
+        // End-to-end check with prelude `Option`: calling an intersection
+        // `((Map[Keyword, Int] -> Option[Int]) -> String) & (Keyword -> Int can IO)`
+        // with `:a` in a pure function must select the pure callable-keyword arm.
+        let src_kk = Source::source(
+            "effect IO\n\
+             call-pure :: (((Map[Keyword, Int] -> Option[Int]) -> String) & (Keyword -> Int can IO)) -> String can ()\n\
+             call-pure = f -> f :a\n\
+             call-pure",
+        );
+        crate::typecheck_with_prelude(src_kk)
+            .expect("pure call to intersection with callable keyword `:a` must typecheck");
     }
 }

@@ -1905,7 +1905,8 @@ impl Unifier {
         expr: &Spanned<SST>,
     ) -> bool {
         if let SST::Base(Base::Field(rec, field)) = &expr.item {
-            if let Some(kind) = self.classify_std_map_path_field(rec, field) {
+            let std_map_kind = self.classify_std_map_path_field(rec, field);
+            if let Some(kind) = std_map_kind {
                 if matches!(kind, 1..=3) && !pat.span.source().is_builtin_std() {
                     return false;
                 }
@@ -1915,8 +1916,14 @@ impl Unifier {
                     if field_scheme.trait_bounds.is_empty() || pat.span.source().is_builtin_std() {
                         if pat.span.source().is_builtin_std() {
                             self.register_builtin_std_binding(sym, pat.span.source().path_str());
-                        } else if self.classify_std_map_path_field(rec, field) == Some(4) {
+                            if let Some(kind) = std_map_kind {
+                                self.scopes.std_map_path_fns.insert(sym, kind);
+                            }
+                        } else if std_map_kind == Some(4) {
                             self.scopes.std_map_path_fns.insert(sym, 4);
+                        }
+                        if self.is_std_map_module_expr(expr) {
+                            self.scopes.std_map_mod_syms.insert(sym);
                         }
                         if let Some((tname, mname)) = mod_exports.traits.method_to_trait.get(field)
                         {
@@ -3022,6 +3029,9 @@ impl Unifier {
         let mut export_schemes = HashMap::new();
         let mut nested_modules = HashMap::new();
         let mut std_map_path_exports = HashMap::new();
+        let is_std_map_mod = is_builtin_std
+            && matches!(sm.body.span.source().path_str(), "<std.map>" | "<std>")
+            && sm.exports.iter().any(|(n, _)| n == "map-get-in");
 
         for (name, unique) in &sm.exports {
             let scheme = self
@@ -3030,7 +3040,28 @@ impl Unifier {
                 .get(unique)
                 .cloned()
                 .unwrap_or_else(|| Scheme::mono(self.fresh_ty_var(VarKind::Any)));
-            if build_record_ty {
+            let std_map_kind = self
+                .scopes
+                .std_map_path_fns
+                .get(unique)
+                .copied()
+                .or_else(|| {
+                    if is_std_map_mod {
+                        Self::std_map_path_fn_kind(name)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(kind) = std_map_kind {
+                std_map_path_exports.insert(name.clone(), kind);
+            }
+            // Exclude nested-path combinators (kinds 1..=3) from the structural
+            // module record type so passing `std.map` or a re-exporting module
+            // through a generic function or record destructuring cannot extract
+            // an unsound 1-level HM scheme. Direct module-qualified calls and
+            // `use` imports still resolve through `export_schemes` and
+            // `std_map_path_exports`.
+            if build_record_ty && !matches!(std_map_kind, Some(1..=3)) {
                 let field_ty = match self.instantiate(&scheme, &sm.body.span) {
                     Ok(ty) => ty,
                     Err(err) => {
@@ -3046,9 +3077,6 @@ impl Unifier {
                 record_fields.insert(name.clone(), field_ty);
             }
             export_schemes.insert(name.clone(), scheme);
-            if let Some(&kind) = self.scopes.std_map_path_fns.get(unique) {
-                std_map_path_exports.insert(name.clone(), kind);
-            }
             if let Some((tname, mname)) = self.traits.trait_method_syms.get(unique) {
                 mod_traits
                     .method_to_trait
@@ -3906,15 +3934,19 @@ impl Unifier {
         }
     }
 
+    pub(super) fn std_map_path_fn_kind(name: &str) -> Option<u8> {
+        match name {
+            "map-get-in" | "get-in" => Some(1),
+            "map-assoc-in" | "assoc-in" => Some(2),
+            "map-update-in" | "update-in" => Some(3),
+            "deep-merge" => Some(4),
+            _ => None,
+        }
+    }
+
     fn classify_std_map_path_field(&self, outer: &Spanned<SST>, field: &str) -> Option<u8> {
         if self.is_std_map_module_expr(outer) {
-            return match field {
-                "map-get-in" | "get-in" => Some(1),
-                "map-assoc-in" | "assoc-in" => Some(2),
-                "map-update-in" | "update-in" => Some(3),
-                "deep-merge" => Some(4),
-                _ => None,
-            };
+            return Self::std_map_path_fn_kind(field);
         }
         self.lookup_module_exports(outer)?
             .std_map_path_exports
@@ -6054,6 +6086,99 @@ mod w12a_infer_tests {
              x = m.get-in\n\
              x",
             "bare unapplied re-exported m.get-in",
+        );
+
+        // 6. Structural module record types exclude `std.map` path combinators
+        //    (kinds 1..=3) so first-class module passing and record pattern
+        //    destructuring cannot extract an unsound 1-level HM scheme, while
+        //    direct calls, `use` imports, `std.json.get-in`, and `std.ii.get-in`
+        //    continue working cleanly.
+        assert_eq!(
+            eval_ok("std.map.get-in [:a] { :a 10 } |> map-option inc"),
+            "Some 11"
+        );
+        assert_eq!(
+            eval_ok("use std.map as sm\nsm.get-in [:a, :b] { :a { :b 20 } } |> map-option inc"),
+            "Some 21"
+        );
+        assert_eq!(
+            eval_ok("use std.map.{ get-in as gi }\ngi [:a] { :a 30 } |> map-option inc"),
+            "Some 31"
+        );
+        assert_eq!(
+            eval_ok(
+                "use std.json.{ parse, get-in }\n\
+                 match parse \"{\\\"a\\\": \\\"ok\\\"}\" do\n\
+                     | Ok j -> match get-in [\"a\"] j do | Some (Json-Str s) -> s | _ -> \"\" end\n\
+                     | Err _ -> \"\"\n\
+                 end"
+            ),
+            "ok"
+        );
+        assert_eq!(
+            eval_ok(
+                "use std.ii.{ parse, get-in }\n\
+                 match parse \"{ :a 9 }\" do\n\
+                     | Ok v -> match get-in [II-Keyword :a] v do | Some (II-Int n) -> n | _ -> 0 end\n\
+                     | Err _ -> 0\n\
+                 end"
+            ),
+            "9"
+        );
+        must_fail(
+            "id = x -> x\n\
+             m = id std.map\n\
+             x :: Option[Int] = m.get-in [] { :a 1 }\n\
+             x",
+            "extracting std.map.get-in through id std.map",
+        );
+        must_fail(
+            "extract = r -> r.get-in\n\
+             g = extract std.map\n\
+             x :: Option[Int] = g [] { :a 1 }\n\
+             x",
+            "extracting std.map.get-in through polymorphic record projection",
+        );
+        must_fail(
+            "match std.map do\n\
+                 | { get-in = g } -> (g [] { :a 1 }) :: Option[Int]\n\
+                 | _ -> None\n\
+             end",
+            "destructuring std.map.get-in via record pattern",
+        );
+        must_fail(
+            "id = x -> x\n\
+             m = id std.map\n\
+             r :: Map[Keyword, Int] = m.assoc-in [:a, :b] 1 { :a 2 }\n\
+             r",
+            "extracting multi-segment std.map.assoc-in through id std.map",
+        );
+        must_fail(
+            "id = x -> x\n\
+             u = mod do\n\
+                 @pub use std.map.{ get-in, assoc-in, update-in }\n\
+             end\n\
+             x :: Option[Int] = (id u).get-in [] { :a 1 }\n\
+             x",
+            "extracting re-exported get-in through id on user module",
+        );
+        must_fail(
+            "extract = r -> r.update-in\n\
+             u = mod do\n\
+                 @pub use std.map.{ update-in }\n\
+             end\n\
+             extract u",
+            "extracting re-exported update-in through record projection",
+        );
+        must_fail(
+            "u = mod do\n\
+                 @pub use std.map.{ assoc-in }\n\
+             end\n\
+             match u do\n\
+                 | { assoc-in = f } -> f [:a, :b] 1 { :a 2 }\n\
+                 | _ -> {}\n\
+             end",
+            "destructuring re-exported assoc-in via record pattern",
         );
     }
 

@@ -599,3 +599,81 @@ payload = Json-Obj { "who" (Json-Str who), "answer" (Json-Int (base + 1)) }
         .expect("run deserialized kkb v2");
     assert_eq!(result, Data::string(r#"41:{"answer":42,"who":"kikko"}"#));
 }
+
+#[test]
+fn separate_compilation_preserves_std_map_path_exports_and_soundness() {
+    let dir = TempDir::new("std_map_path_exports");
+    dir.write(
+        "helper.kk",
+        "@pub use std.map.{ get-in, assoc-in, update-in }\n",
+    );
+    dir.write(
+        "main.kk",
+        r#"
+use helper
+use helper.{ get-in as hgi }
+
+a = helper.get-in [:a, :b] { :a { :b 41 } } |> map-option inc
+b = helper.assoc-in [:a, :b] 7 { :a { :b 1 } } |> helper.get-in [:a, :b]
+c = helper.update-in [:a, :b] 0 inc { :a { :b 9 } } |> hgi [:a, :b]
+(a, b, c)
+"#,
+    );
+
+    let mut cache = ModuleCache::new();
+    let out = eval_module(&dir, &mut cache);
+    assert_eq!(out.to_string(), "(Some 42, Some 7, Some 10)");
+
+    // Recompile `main.kk` against the cached `helper.kk` interface with each
+    // unsound or bare extraction form; every one must fail statically during
+    // type-checking (never due to an unbound module name).
+    let bad_mains = [
+        (
+            "unsound empty-path get-in ascription",
+            "use helper\nx :: Option[Int] = helper.get-in [] { :a 1 }\nx\n",
+        ),
+        ("bare helper.get-in", "use helper\nf = helper.get-in\nf\n"),
+        (
+            "bare helper.assoc-in",
+            "use helper\nf = helper.assoc-in\nf\n",
+        ),
+        (
+            "bare helper.update-in",
+            "use helper\nf = helper.update-in\nf\n",
+        ),
+        (
+            "structural extraction via id helper",
+            "use helper\nid = x -> x\nx :: Option[Int] = (id helper).get-in [] { :a 1 }\nx\n",
+        ),
+        (
+            "structural extraction via polymorphic field projection",
+            "use helper\nextract = r -> r.get-in\nextract helper\n",
+        ),
+        (
+            "structural record pattern destructuring on helper",
+            "use helper\nmatch helper do\n    | { get-in = g } -> g [] { :a 1 }\n    | _ -> None\nend\n",
+        ),
+        (
+            "unsound empty-path ascription through renamed import from helper",
+            "use helper.{ get-in as hgi }\nx :: Option[Int] = hgi [] { :a 1 }\nx\n",
+        ),
+        (
+            "bare renamed import from helper",
+            "use helper.{ get-in as hgi }\nf = hgi\nf\n",
+        ),
+    ];
+
+    for (label, bad_src) in bad_mains {
+        dir.write("main.kk", bad_src);
+        let module = dir.load_module();
+        let err = compile_module_with_prelude_cache(&module, &mut cache)
+            .expect_err(&format!("separate compilation must statically reject {}", label));
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("referenced before assignment"),
+            "{} failed with unbound variable instead of static type error: {}",
+            label,
+            msg
+        );
+    }
+}

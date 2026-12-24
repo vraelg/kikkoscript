@@ -248,6 +248,7 @@ struct ModuleImportCtx {
 pub(crate) struct SessionModuleSchemes {
     pub schemes: HashMap<String, Scheme>,
     pub nested: HashMap<String, SessionModuleSchemes>,
+    pub std_map_path_exports: HashMap<String, u8>,
 }
 
 /// Extracted top-level user schemes and module schemes produced by a session
@@ -256,6 +257,7 @@ pub(crate) struct SessionModuleSchemes {
 pub(crate) struct SessionExtractedSchemes {
     pub value_schemes: HashMap<String, Scheme>,
     pub module_schemes: HashMap<String, SessionModuleSchemes>,
+    pub std_map_path_exports: HashMap<String, u8>,
 }
 
 /// ADT constructor visibility policy applied when checking whether a nominal
@@ -2783,19 +2785,27 @@ impl Unifier {
                                 }
                                 if !mod_scheme_map.is_empty() {
                                     let mut import_ctx = ModuleImportCtx::default();
-                                    let imported_mods: Vec<(String, Arc<ModuleExports>)> =
-                                        mod_scheme_map
-                                            .iter()
-                                            .map(|(mname, smods)| {
-                                                (
-                                                    mname.clone(),
-                                                    unifier.import_session_module_schemes(
-                                                        smods,
-                                                        &mut import_ctx,
-                                                    ),
-                                                )
-                                            })
-                                            .collect();
+                                    let mut imported_mods: Vec<(String, Arc<ModuleExports>)> =
+                                        Vec::new();
+                                    let mut root_path_exports: Vec<(String, u8)> = Vec::new();
+                                    for (mname, smods) in mod_scheme_map {
+                                        if mname == env_param_name {
+                                            root_path_exports.extend(
+                                                smods
+                                                    .std_map_path_exports
+                                                    .iter()
+                                                    .map(|(k, &v)| (k.clone(), v)),
+                                            );
+                                        } else {
+                                            imported_mods.push((
+                                                mname.clone(),
+                                                unifier.import_session_module_schemes(
+                                                    smods,
+                                                    &mut import_ctx,
+                                                ),
+                                            ));
+                                        }
+                                    }
                                     let mut entry = unifier
                                         .scopes
                                         .modules
@@ -2803,6 +2813,9 @@ impl Unifier {
                                         .cloned()
                                         .unwrap_or_else(|| Arc::new(ModuleExports::default()));
                                     let inner = Arc::make_mut(&mut entry);
+                                    for (k, kind) in root_path_exports {
+                                        inner.std_map_path_exports.insert(k, kind);
+                                    }
                                     for (mname, sub_exports) in imported_mods {
                                         inner.nested.insert(mname, sub_exports);
                                     }
@@ -2934,6 +2947,7 @@ impl Unifier {
         Arc::new(ModuleExports {
             schemes,
             nested,
+            std_map_path_exports: smods.std_map_path_exports.clone(),
             ..ModuleExports::default()
         })
     }
@@ -3014,6 +3028,9 @@ impl Unifier {
             {
                 continue;
             }
+            if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
+                out.std_map_path_exports.insert(name.clone(), kind);
+            }
             if let Some(mod_exports) = self.scopes.modules.get(&sym) {
                 if let Some(extracted_mod) =
                     self.extract_session_module_exports(mod_exports, &mut budget, &target.span, 0)
@@ -3065,10 +3082,24 @@ impl Unifier {
                 nested.insert(sub_name.clone(), sub);
             }
         }
-        if schemes.is_empty() && nested.is_empty() {
+        let mut std_map_path_exports = HashMap::new();
+        for (fname, &kind) in &exports.std_map_path_exports {
+            let cost = Self::ty_str_cost(fname);
+            if cost > *budget {
+                *budget = 0;
+                return None;
+            }
+            *budget -= cost;
+            std_map_path_exports.insert(fname.clone(), kind);
+        }
+        if schemes.is_empty() && nested.is_empty() && std_map_path_exports.is_empty() {
             None
         } else {
-            Some(SessionModuleSchemes { schemes, nested })
+            Some(SessionModuleSchemes {
+                schemes,
+                nested,
+                std_map_path_exports,
+            })
         }
     }
 

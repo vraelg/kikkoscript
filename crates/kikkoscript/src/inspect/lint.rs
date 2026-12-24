@@ -128,7 +128,29 @@ fn push_common_expr_children<'a>(
             push(t);
             push(c);
         }
-        _ => {}
+        // Exhaustively list leaf/non-expression variants and caller-handled
+        // scope/declaration variants (no wildcard `_`) so adding any future
+        // `Base` variant carrying child expressions triggers a compile error.
+        Base::Wildcard
+        | Base::Symbol(_)
+        | Base::Label(_, _)
+        | Base::Lit(_)
+        | Base::Use(_)
+        | Base::Pub(_)
+        | Base::TypeUse(_)
+        | Base::Effect(_, _)
+        | Base::EffectAlias(_, _)
+        | Base::Builtin(_)
+        | Base::Trait(_)
+        | Base::Block(_)
+        | Base::Assign(_, _)
+        | Base::DeclareMut(_, _)
+        | Base::Defer(_)
+        | Base::Match(_, _)
+        | Base::Handle { .. }
+        | Base::Restart { .. }
+        | Base::TypeDecl(_)
+        | Base::Impl(_) => {}
     }
 }
 
@@ -179,7 +201,9 @@ fn push_sst_children<'a>(node: &'a Spanned<SST>, stack: &mut Vec<&'a Spanned<SST
                 } => {
                     stack.push(&c.predicate);
                 }
-                _ => {}
+                TypeDeclBody::Adt(_)
+                | TypeDeclBody::Alias(_)
+                | TypeDeclBody::Record { contract: None, .. } => {}
             },
             Base::Impl(imp) => {
                 for (_, _, body) in imp.methods.iter().rev() {
@@ -494,7 +518,9 @@ fn collect_candidate_bindings(
                         } => {
                             stack.push(CandWork::Node(&c.predicate, LintScope::Local, false));
                         }
-                        _ => {}
+                        TypeDeclBody::Adt(_)
+                        | TypeDeclBody::Alias(_)
+                        | TypeDeclBody::Record { contract: None, .. } => {}
                     },
                     Base::Impl(imp) => {
                         for (_, _, body) in imp.methods.iter().rev() {
@@ -572,7 +598,11 @@ fn collect_direct_defer_spans<'a>(root: &'a Spanned<SST>, out: &mut Vec<&'a Span
             | SST::ScopedRestart(_) => {}
             SST::Base(base) => match base {
                 Base::Defer(_) => out.push(&node.span),
-                Base::Block(_) => {}
+                Base::Block(_)
+                | Base::Handle { .. }
+                | Base::Restart { .. }
+                | Base::TypeDecl(_)
+                | Base::Impl(_) => {}
                 Base::Assign(_, e) | Base::DeclareMut(_, e) => stack.push(e),
                 Base::Match(scrut, arms) => {
                     for arm in arms.iter().rev() {

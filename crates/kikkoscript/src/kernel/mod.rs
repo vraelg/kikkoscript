@@ -1197,19 +1197,46 @@ pub(crate) fn run_proc_bounded_with_timeout(
 }
 
 /// Strips trailing path separators from `cwd` while preserving root `"/"` and
-/// Windows drive roots (`"C:\\"` / `"C:/"`) so `fs::symlink_metadata` inspects
-/// symlinked directories themselves instead of dereferencing them.
+/// Normalizes a subprocess working directory path by stripping trailing path
+/// separators and redundant `.` (`Component::CurDir`) segments while preserving
+/// `/` roots, standalone `.`, and Windows drive roots (`"C:\\"` / `"C:/"`) so
+/// `fs::symlink_metadata` inspects symlinked directories themselves instead of
+/// dereferencing them via trailing `/` or `/.`.
 #[cfg(feature = "std")]
-fn strip_cwd_trailing_slashes(cwd: &str) -> &str {
+fn normalize_exec_cwd_path(cwd: &str) -> std::path::PathBuf {
+    use std::path::{Component, Path, PathBuf};
+
+    if cwd.is_empty() {
+        return PathBuf::new();
+    }
     let mut s = cwd;
     while s.len() > 1 && s.ends_with(std::path::is_separator) {
         let bytes = s.as_bytes();
         if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            break;
+            return PathBuf::from(s);
         }
         s = &s[..s.len() - 1];
     }
-    s
+    let mut out = PathBuf::new();
+    let mut saw_non_curdir = false;
+    for comp in Path::new(s).components() {
+        match comp {
+            Component::CurDir => {
+                if !saw_non_curdir && out.as_os_str().is_empty() {
+                    out.push(comp);
+                }
+            }
+            other => {
+                saw_non_curdir = true;
+                out.push(other);
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 /// Validates a subprocess working directory path without following symlinks,
@@ -1221,13 +1248,13 @@ pub(crate) fn validate_exec_cwd(
     op: &str,
     allowed_roots: Option<&[std::path::PathBuf]>,
 ) -> Result<std::path::PathBuf, ProcError> {
-    use std::{fs, path::Path};
+    use std::fs;
 
     if cwd.bytes().any(|b| b == 0) {
         return Err(ProcError::Denied(format!("{} cwd contains NUL byte", op)));
     }
-    let clean_cwd = strip_cwd_trailing_slashes(cwd);
-    let cwd_path = Path::new(clean_cwd);
+    let clean_cwd = normalize_exec_cwd_path(cwd);
+    let cwd_path = clean_cwd.as_path();
     let lmeta = fs::symlink_metadata(cwd_path).map_err(|err| {
         ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
     })?;
@@ -1489,26 +1516,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_cwd_trailing_slashes_preserves_roots() {
-        assert_eq!(strip_cwd_trailing_slashes(""), "");
-        assert_eq!(strip_cwd_trailing_slashes("/"), "/");
-        assert_eq!(strip_cwd_trailing_slashes("///"), "/");
+    fn normalize_exec_cwd_path_preserves_roots_and_strips_curdir_tails() {
+        use std::path::PathBuf;
+
+        assert_eq!(normalize_exec_cwd_path(""), PathBuf::from(""));
+        assert_eq!(normalize_exec_cwd_path("."), PathBuf::from("."));
+        assert_eq!(normalize_exec_cwd_path("./"), PathBuf::from("."));
+        assert_eq!(normalize_exec_cwd_path("./."), PathBuf::from("."));
+        assert_eq!(normalize_exec_cwd_path("/"), PathBuf::from("/"));
+        assert_eq!(normalize_exec_cwd_path("///"), PathBuf::from("/"));
+        assert_eq!(normalize_exec_cwd_path("/."), PathBuf::from("/"));
+        assert_eq!(normalize_exec_cwd_path("/./"), PathBuf::from("/"));
         assert_eq!(
-            strip_cwd_trailing_slashes("/path/to/symlink/"),
-            "/path/to/symlink"
+            normalize_exec_cwd_path("/path/to/symlink/"),
+            PathBuf::from("/path/to/symlink")
         );
         assert_eq!(
-            strip_cwd_trailing_slashes("/path/to/symlink///"),
-            "/path/to/symlink"
+            normalize_exec_cwd_path("/path/to/symlink///"),
+            PathBuf::from("/path/to/symlink")
         );
-        assert_eq!(strip_cwd_trailing_slashes("C:/"), "C:/");
-        assert_eq!(strip_cwd_trailing_slashes("C:///"), "C:/");
-        assert_eq!(strip_cwd_trailing_slashes("C:\\"), "C:\\");
+        assert_eq!(
+            normalize_exec_cwd_path("/path/to/symlink/."),
+            PathBuf::from("/path/to/symlink")
+        );
+        assert_eq!(
+            normalize_exec_cwd_path("/path/to/symlink/./"),
+            PathBuf::from("/path/to/symlink")
+        );
+        assert_eq!(
+            normalize_exec_cwd_path("/path/to/symlink/./."),
+            PathBuf::from("/path/to/symlink")
+        );
+        assert_eq!(
+            normalize_exec_cwd_path("./link_to_dir/."),
+            PathBuf::from("./link_to_dir")
+        );
+        assert_eq!(normalize_exec_cwd_path("C:/"), PathBuf::from("C:/"));
+        assert_eq!(normalize_exec_cwd_path("C:///"), PathBuf::from("C:/"));
+        assert_eq!(normalize_exec_cwd_path("C:\\"), PathBuf::from("C:\\"));
     }
 
     #[cfg(unix)]
     #[test]
-    fn validate_exec_cwd_rejects_trailing_slash_directory_symlink() {
+    fn validate_exec_cwd_rejects_trailing_slash_and_dot_directory_symlink() {
         use std::{fs, os::unix::fs::symlink};
 
         let base = std::env::temp_dir().join(format!(
@@ -1525,10 +1575,13 @@ mod tests {
         for raw in [
             format!("{}/", link_dir.display()),
             format!("{}///", link_dir.display()),
+            format!("{}/.", link_dir.display()),
+            format!("{}/./", link_dir.display()),
+            format!("{}/./.", link_dir.display()),
             link_dir.display().to_string(),
         ] {
             let err = validate_exec_cwd(&raw, "Exec-Proc", None)
-                .expect_err("trailing-slash symlink cwd must be rejected");
+                .expect_err("trailing-slash or trailing-dot symlink cwd must be rejected");
             match err {
                 ProcError::Denied(msg) => assert!(
                     msg.contains("cannot be a symlink"),
@@ -1540,12 +1593,18 @@ mod tests {
             }
         }
 
-        // Real directories with trailing slashes and `/` root remain allowed.
+        // Real directories with trailing slashes or `/.`, `.`, and `/` root remain allowed.
         let real_with_slash = format!("{}/", real_dir.display());
         let ok = validate_exec_cwd(&real_with_slash, "Exec-Proc", None)
             .expect("real dir with trailing slash must succeed");
         assert_eq!(ok, fs::canonicalize(&real_dir).unwrap());
+        let real_with_dot = format!("{}/.", real_dir.display());
+        let ok_dot = validate_exec_cwd(&real_with_dot, "Exec-Proc", None)
+            .expect("real dir with trailing dot must succeed");
+        assert_eq!(ok_dot, fs::canonicalize(&real_dir).unwrap());
+        assert!(validate_exec_cwd(".", "Exec-Proc", None).is_ok());
         assert!(validate_exec_cwd("/", "Exec-Proc", None).is_ok());
+        assert!(validate_exec_cwd("", "Exec-Proc", None).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -544,6 +544,11 @@ pub struct ModuleInterface {
     pub(crate) effect_aliases: BTreeMap<String, Vec<EffectTag>>,
     /// Inline or directory submodules exported by this module.
     pub nested: BTreeMap<String, ModuleInterface>,
+    /// Re-exported `std.map` nested-path combinators (`1 = map-get-in`,
+    /// `2 = map-assoc-in`, `3 = map-update-in`, `4 = deep-merge`) preserved
+    /// across separate compilation so literal-path typing and soundness hold
+    /// for cross-module imports and re-exports.
+    pub std_map_path_exports: BTreeMap<String, u8>,
     /// `true` iff initializing this module has zero top-level `mut` bindings,
     /// zero top-level `effect` declarations, and zero effectful top-level calls.
     pub is_pure_init: bool,
@@ -573,6 +578,7 @@ impl ModuleInterface {
             effect_exports: BTreeMap::new(),
             effect_aliases: BTreeMap::new(),
             nested: BTreeMap::new(),
+            std_map_path_exports: BTreeMap::new(),
             is_pure_init: true,
             is_builtin_std,
         }

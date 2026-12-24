@@ -2188,11 +2188,24 @@ pub(crate) fn decode_escape_at(
             Ok((char::from(byte), hex_end))
         }
         'u' => {
+            const MAX_UNICODE_ESCAPE_SCAN: usize = 32;
+            const MAX_UNICODE_ESCAPE_SNIPPET: usize = 16;
             let brace_pos = pos + 1;
             if brace_pos < limit && src.as_bytes()[brace_pos] == b'{' {
                 let hex_start = brace_pos + 1;
-                let rest = &src[hex_start..limit];
-                let Some(close_rel) = rest.find('}') else {
+                let scan_end = limit.min(hex_start.saturating_add(MAX_UNICODE_ESCAPE_SCAN));
+                let close_rel = src.as_bytes()[hex_start..scan_end]
+                    .iter()
+                    .position(|&b| b == b'}');
+                let Some(close_rel) = close_rel else {
+                    if scan_end < limit {
+                        return Err(EscapeError::Invalid {
+                            pos: backslash_pos,
+                            len: 3,
+                            msg: "Invalid Unicode escape `\\u{...}` (expected 1 to 6 hex digits)"
+                                .into(),
+                        });
+                    }
                     return Err(EscapeError::Invalid {
                         pos: backslash_pos,
                         len: 3,
@@ -2203,15 +2216,20 @@ pub(crate) fn decode_escape_at(
                         },
                     });
                 };
-                let hex = &rest[..close_rel];
+                let hex = &src[hex_start..hex_start + close_rel];
                 if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let msg = if hex.len() <= MAX_UNICODE_ESCAPE_SNIPPET {
+                        format!(
+                            "Invalid Unicode escape `\\u{{{}}}` (expected 1 to 6 hex digits)",
+                            hex
+                        )
+                    } else {
+                        "Invalid Unicode escape `\\u{...}` (expected 1 to 6 hex digits)".into()
+                    };
                     return Err(EscapeError::Invalid {
                         pos: backslash_pos,
                         len: 4 + close_rel,
-                        msg: format!(
-                            "Invalid Unicode escape `\\u{{{}}}` (expected 1 to 6 hex digits)",
-                            hex
-                        ),
+                        msg,
                     });
                 }
                 let code = u32::from_str_radix(hex, 16).unwrap();

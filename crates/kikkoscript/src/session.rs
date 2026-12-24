@@ -895,10 +895,12 @@ pub struct Session {
     /// Names populated by the built-in prelude or lazy `std` modules (excluded
     /// from [`Session::user_bindings`] unless shadowed by user code).
     prelude_names: HashSet<String>,
-    /// Unshadowed names imported directly from `std.map` (`get-in`, `map-get-in`,
-    /// `assoc-in`, `map-assoc-in`, `update-in`, `map-update-in`, `deep-merge`)
-    /// so nested-map path typing persists across REPL prompts.
-    std_map_path_names: HashSet<String>,
+    /// Unshadowed local names bound to `std.map` nested-path combinators
+    /// (`1 = map-get-in`, `2 = map-assoc-in`, `3 = map-update-in`,
+    /// `4 = deep-merge`), including renamed aliases (`use std.map.{ get-in as gi }`)
+    /// and user module re-exports, so nested-map path typing persists across
+    /// REPL prompts.
+    std_map_path_names: HashMap<String, u8>,
     /// Ordered pure single-statement top-level user function definitions
     /// (`f = pat -> ...`) tracked so redefining `f` automatically rebinds
     /// dependent REPL functions without replaying any side effects.
@@ -931,7 +933,7 @@ impl Default for Session {
             env_module_schemes: HashMap::new(),
             type_history: Vec::new(),
             prelude_names: HashSet::new(),
-            std_map_path_names: HashSet::new(),
+            std_map_path_names: HashMap::new(),
             live_fn_defs: Vec::new(),
             rebind_in_progress: false,
             step_budget: None,
@@ -1563,7 +1565,7 @@ impl Session {
         // top-level recursive function redefinitions (`f = pat -> ...` or
         // `f: T = pat -> ...`).
         let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
-        let mut new_std_map_path_imports: HashSet<String> = HashSet::new();
+        let mut new_std_map_path_imports: HashMap<String, u8> = HashMap::new();
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
         let mut new_adt_ctors: Vec<(String, String)> = Vec::new();
         let mut new_trait_names: Vec<String> = Vec::new();
@@ -1649,6 +1651,15 @@ impl Session {
                         && spec.root_name == "std"
                         && spec.path.len() == 1
                         && spec.path[0].item == "map";
+                    let persisted_mod = if !newly_bound.contains_key(&spec.root_name) {
+                        let mut cur = self.env_module_schemes.get(&spec.root_name);
+                        for seg in &spec.path {
+                            cur = cur.and_then(|m| m.nested.get(&seg.item));
+                        }
+                        cur
+                    } else {
+                        None
+                    };
                     match &spec.items {
                         UseItems::Whole(local_sym) => {
                             if let Some(name) = sym_to_name.get(&local_sym.item) {
@@ -1660,20 +1671,21 @@ impl Session {
                             for (orig_field, local_sym) in entries {
                                 if let Some(name) = sym_to_name.get(&local_sym.item) {
                                     newly_bound.insert(name.clone(), false);
-                                    if is_builtin_std_map
-                                        && orig_field == name
-                                        && matches!(
-                                            name.as_str(),
-                                            "get-in"
-                                                | "map-get-in"
-                                                | "assoc-in"
-                                                | "map-assoc-in"
-                                                | "update-in"
-                                                | "map-update-in"
-                                                | "deep-merge"
-                                        )
-                                    {
-                                        new_std_map_path_imports.insert(name.clone());
+                                    let kind = if is_builtin_std_map {
+                                        match orig_field.as_str() {
+                                            "get-in" | "map-get-in" => Some(1),
+                                            "assoc-in" | "map-assoc-in" => Some(2),
+                                            "update-in" | "map-update-in" => Some(3),
+                                            "deep-merge" => Some(4),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        persisted_mod
+                                            .and_then(|m| m.std_map_path_exports.get(orig_field))
+                                            .copied()
+                                    };
+                                    if let Some(k) = kind {
+                                        new_std_map_path_imports.insert(name.clone(), k);
                                     } else {
                                         new_std_map_path_imports.remove(name);
                                     }
@@ -1821,7 +1833,7 @@ impl Session {
                 user_span.clone(),
             );
             let pat_span = if self.prelude_names.contains(name)
-                || self.std_map_path_names.contains(name)
+                || self.std_map_path_names.contains_key(name)
             {
                 prelude_pat_span.clone()
             } else {
@@ -1891,13 +1903,35 @@ impl Session {
         let needs_typecheck = needs_trait_context
             || prompt_has_effects_or_signals
             || !self.env_schemes.is_empty()
-            || !self.env_module_schemes.is_empty();
+            || !self.env_module_schemes.is_empty()
+            || !self.std_map_path_names.is_empty();
         let mut global_tys = BTreeMap::new();
         let mut std_bundle_iface = None;
+        let mut env_module_schemes_storage = None;
+        let effective_env_module_schemes = if needs_typecheck && !self.std_map_path_names.is_empty()
+        {
+            let mut map = self.env_module_schemes.clone();
+            map.insert(
+                "__repl_env".to_string(),
+                SessionModuleSchemes {
+                    schemes: HashMap::new(),
+                    nested: HashMap::new(),
+                    std_map_path_exports: self.std_map_path_names.clone(),
+                },
+            );
+            env_module_schemes_storage.insert(map)
+        } else {
+            &self.env_module_schemes
+        };
         if needs_typecheck {
             global_tys.insert(
                 "__repl_env".to_string(),
-                infer_session_env_ty(&self.values, &self.adt_ctors),
+                infer_session_env_ty(
+                    &self.values,
+                    &self.adt_ctors,
+                    &self.env_module_schemes,
+                    self.prelude_names.contains("std"),
+                ),
             );
             let loaded_std = self.loaded_std_needs();
             if loaded_std.any() {
@@ -1914,7 +1948,7 @@ impl Session {
             symbols,
             &global_tys,
             &self.env_schemes,
-            &self.env_module_schemes,
+            effective_env_module_schemes,
             std_bundle_iface.as_ref(),
             float_spans,
             needs_typecheck,
@@ -2025,8 +2059,18 @@ impl Session {
         let rebound_names: Vec<String> = newly_bound.keys().cloned().collect();
         for (name, is_mut) in newly_bound {
             self.prelude_names.remove(&name);
-            if new_std_map_path_imports.contains(&name) {
-                self.std_map_path_names.insert(name.clone());
+            if needs_typecheck {
+                if let Some(&kind) = extracted_schemes.std_map_path_exports.get(&name) {
+                    if !is_mut && !self.constrained_fn_names.contains(&name) {
+                        self.std_map_path_names.insert(name.clone(), kind);
+                    } else {
+                        self.std_map_path_names.remove(&name);
+                    }
+                } else {
+                    self.std_map_path_names.remove(&name);
+                }
+            } else if let Some(&kind) = new_std_map_path_imports.get(&name) {
+                self.std_map_path_names.insert(name.clone(), kind);
             } else {
                 self.std_map_path_names.remove(&name);
             }
@@ -2212,12 +2256,84 @@ fn merge_macro_module(target: &mut MacroModule, incoming: MacroModule) {
 fn infer_session_env_ty(
     values: &BTreeMap<String, Data>,
     adt_ctors: &HashMap<String, String>,
+    env_module_schemes: &HashMap<String, SessionModuleSchemes>,
+    has_builtin_std: bool,
 ) -> Ty {
     let mut fields = BTreeMap::new();
     for (name, val) in values {
-        fields.insert(name.clone(), infer_data_template_ty(val, adt_ctors));
+        let ty = if let Some(smods) = env_module_schemes.get(name) {
+            infer_module_data_template_ty(val, adt_ctors, smods)
+        } else if has_builtin_std && name == "std" {
+            infer_std_root_template_ty(val, adt_ctors)
+        } else {
+            infer_data_template_ty(val, adt_ctors)
+        };
+        fields.insert(name.clone(), ty);
     }
     Ty::Record(FieldRow::from_fields(fields, None))
+}
+
+fn infer_module_data_template_ty(
+    data: &Data,
+    adt_ctors: &HashMap<String, String>,
+    smods: &SessionModuleSchemes,
+) -> Ty {
+    if let Data::Record(map) = data {
+        let mut fields = BTreeMap::new();
+        for (k, v) in map.iter() {
+            if matches!(smods.std_map_path_exports.get(k), Some(1..=3)) {
+                continue;
+            }
+            let fty = if let Some(sub) = smods.nested.get(k) {
+                infer_module_data_template_ty(v, adt_ctors, sub)
+            } else {
+                infer_data_template_ty(v, adt_ctors)
+            };
+            fields.insert(k.clone(), fty);
+        }
+        Ty::Record(FieldRow::from_fields(fields, None))
+    } else {
+        infer_data_template_ty(data, adt_ctors)
+    }
+}
+
+fn infer_std_root_template_ty(
+    data: &Data,
+    adt_ctors: &HashMap<String, String>,
+) -> Ty {
+    if let Data::Record(map) = data {
+        let mut fields = BTreeMap::new();
+        for (k, v) in map.iter() {
+            let fty = if k == "map" {
+                if let Data::Record(map_mod) = v {
+                    let sub_fields = map_mod
+                        .iter()
+                        .filter(|(mk, _)| {
+                            !matches!(
+                                mk.as_str(),
+                                "get-in"
+                                    | "map-get-in"
+                                    | "assoc-in"
+                                    | "map-assoc-in"
+                                    | "update-in"
+                                    | "map-update-in"
+                            )
+                        })
+                        .map(|(mk, mv)| (mk.clone(), infer_data_template_ty(mv, adt_ctors)))
+                        .collect();
+                    Ty::Record(FieldRow::from_fields(sub_fields, None))
+                } else {
+                    infer_data_template_ty(v, adt_ctors)
+                }
+            } else {
+                infer_data_template_ty(v, adt_ctors)
+            };
+            fields.insert(k.clone(), fty);
+        }
+        Ty::Record(FieldRow::from_fields(fields, None))
+    } else {
+        infer_data_template_ty(data, adt_ctors)
+    }
 }
 
 fn infer_data_template_ty(data: &Data, adt_ctors: &HashMap<String, String>) -> Ty {
@@ -2500,6 +2616,145 @@ mod tests {
                 !is_balanced_input(case),
                 "expected unbalanced `#_` input for: {}",
                 case
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_session_persists_aliased_and_module_reexported_std_map_path_fns() {
+        // 1. Aliased named imports (`use std.map.{ get-in as gi, ... }`) persist
+        //    nested-map path typing and bare/unsound rejection across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("use std.map.{ get-in as gi, assoc-in as ai, update-in as ui }")
+                .expect("aliased std.map imports must succeed");
+
+            let ok_get = sess
+                .eval_str("gi [:a, :b] { :a { :b 41 } } |> map-option inc")
+                .expect("aliased gi valid nested call must succeed");
+            assert_eq!(ok_get.to_string(), "Some 42");
+
+            let ok_assoc = sess
+                .eval_str("ai [:a, :b] 7 { :a { :b 1 } } |> gi [:a, :b]")
+                .expect("aliased ai valid nested call must succeed");
+            assert_eq!(ok_assoc.to_string(), "Some 7");
+
+            let ok_update = sess
+                .eval_str("ui [:a, :b] 0 inc { :a { :b 9 } } |> gi [:a, :b]")
+                .expect("aliased ui valid nested call must succeed");
+            assert_eq!(ok_update.to_string(), "Some 10");
+
+            assert!(
+                sess.eval_str("res :: Option[Int] = gi [] { :a 1 }\nres")
+                    .is_err(),
+                "aliased gi [] must reject unsound Option[Int] ascription on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("f = gi\nf").is_err(),
+                "bare unapplied aliased gi must be rejected on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("f = ai\nf").is_err(),
+                "bare unapplied aliased ai must be rejected on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("f = ui\nf").is_err(),
+                "bare unapplied aliased ui must be rejected on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("r :: Map[Keyword, Int] = ai [:a, :b] 1 { :a 2 }\nr")
+                    .is_err(),
+                "aliased ai multi-segment unsound ascription must fail statically"
+            );
+
+            // Shadowing `gi` with a regular function clears path-fn tracking.
+            sess.eval_str("gi = _ _ -> 99")
+                .expect("shadowing aliased gi with regular function must succeed");
+            assert_eq!(
+                sess.eval_str("gi [:a] { :a 1 }")
+                    .expect("shadowed gi must return Int"),
+                Data::Integer(99)
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = gi [:a] { :a 1 }\nx")
+                    .is_err(),
+                "shadowed gi must no longer be typed as Option[Int]"
+            );
+        }
+
+        // 2. Module aliases (`use std.map as sm`) and user module re-exports
+        //    (`m = mod do @pub use std.map.{ get-in } end`) preserve path-fn
+        //    metadata and exclude path fns from structural records across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("use std.map as sm")
+                .expect("module alias `use std.map as sm` must succeed");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub use std.map.{ get-in, assoc-in, update-in }\n\
+                 end",
+            )
+            .expect("user module re-exporting std.map path fns must succeed");
+
+            assert_eq!(
+                sess.eval_str("sm.get-in [:a] { :a 5 } |> map-option inc")
+                    .expect("sm.get-in valid call across prompts")
+                    .to_string(),
+                "Some 6"
+            );
+            assert_eq!(
+                sess.eval_str("m.get-in [:a, :b] { :a { :b 8 } } |> map-option inc")
+                    .expect("m.get-in valid call across prompts")
+                    .to_string(),
+                "Some 9"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = sm.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "sm.get-in [] must reject unsound Option[Int] across prompts"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = m.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "m.get-in [] must reject unsound Option[Int] across prompts"
+            );
+            assert!(
+                sess.eval_str("f = sm.get-in\nf").is_err(),
+                "bare sm.get-in must be rejected across prompts"
+            );
+            assert!(
+                sess.eval_str("f = m.get-in\nf").is_err(),
+                "bare m.get-in must be rejected across prompts"
+            );
+            assert!(
+                sess.eval_str("id = x -> x\n(id sm).get-in [] { :a 1 }")
+                    .is_err(),
+                "extracting sm.get-in via id sm must be rejected across prompts"
+            );
+            assert!(
+                sess.eval_str("id = x -> x\n(id m).get-in [] { :a 1 }")
+                    .is_err(),
+                "extracting m.get-in via id m must be rejected across prompts"
+            );
+
+            // Re-importing from persisted user module `m` with a local alias
+            // propagates path-fn tracking to Prompt 3.
+            sess.eval_str("use m.{ get-in as mgi }")
+                .expect("aliased import from persisted user module m must succeed");
+            assert_eq!(
+                sess.eval_str("mgi [:a] { :a 12 } |> map-option inc")
+                    .expect("mgi valid call on Prompt 3")
+                    .to_string(),
+                "Some 13"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = mgi [] { :a 1 }\nx")
+                    .is_err(),
+                "mgi [] must reject unsound Option[Int] on Prompt 3"
+            );
+            assert!(
+                sess.eval_str("f = mgi\nf").is_err(),
+                "bare mgi must be rejected on Prompt 3"
             );
         }
     }
