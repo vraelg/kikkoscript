@@ -208,6 +208,7 @@ impl Unifier {
             )
         })?;
         let ty = self.instantiate_at_site(sym, &scheme, span)?;
+        self.record_session_sym_ref(sym);
         self.record_session_ty_deps(&ty);
         Ok(ty)
     }
@@ -383,15 +384,9 @@ impl Unifier {
                         .map(|d| d.qualified_name().to_string())
                     {
                         frame.canonical_deps.remove(&qname);
-                        self.scopes.session_contract_deps.insert(
-                            qname,
-                            super::CapturedSessionDeps {
-                                deps: frame.deps,
-                                ctor_deps: frame.ctor_deps,
-                                canonical_deps: frame.canonical_deps,
-                                overflowed: frame.overflowed,
-                            },
-                        );
+                        self.scopes
+                            .session_contract_deps
+                            .insert(qname, frame.into_captured());
                     }
                 }
             }
@@ -671,6 +666,9 @@ impl Unifier {
                 if scheme.trait_bounds.is_empty() {
                     let inst_ty = self.instantiate(&scheme, span)?;
                     if !self.scopes.session_dep_capture_stack.is_empty() {
+                        if let Some((root_sym, _)) = Self::extract_module_path(&rec.item) {
+                            self.record_session_sym_ref(root_sym);
+                        }
                         if is_trait_method.is_some() {
                             self.record_outer_user_module_use(&exports);
                         }
@@ -680,6 +678,9 @@ impl Unifier {
                 }
                 let (inst_ty, ty_subst, row_subst) = self.instantiate_core(&scheme, span)?;
                 if !self.scopes.session_dep_capture_stack.is_empty() {
+                    if let Some((root_sym, _)) = Self::extract_module_path(&rec.item) {
+                        self.record_session_sym_ref(root_sym);
+                    }
                     self.record_outer_user_module_use(&exports);
                     self.record_session_ty_deps(&inst_ty);
                 }
@@ -918,6 +919,11 @@ impl Unifier {
         imports: &[(String, String)],
     ) -> Result<Ty, Syntax> {
         let mod_path = Self::extract_module_path(&module_expr.item);
+        if !self.scopes.session_dep_capture_stack.is_empty() {
+            if let Some((root_sym, _)) = &mod_path {
+                self.record_session_sym_ref(*root_sym);
+            }
+        }
         if let Some(exports) = self.lookup_module_exports(module_expr).cloned() {
             let mt = &exports.traits;
             let span = &module_expr.span;
@@ -1312,15 +1318,9 @@ impl Unifier {
                         .map(|d| d.qualified_name().to_string())
                     {
                         frame.canonical_deps.remove(&final_qname);
-                        self.scopes.session_contract_deps.insert(
-                            final_qname,
-                            super::CapturedSessionDeps {
-                                deps: frame.deps,
-                                ctor_deps: frame.ctor_deps,
-                                canonical_deps: frame.canonical_deps,
-                                overflowed: frame.overflowed,
-                            },
-                        );
+                        self.scopes
+                            .session_contract_deps
+                            .insert(final_qname, frame.into_captured());
                     }
                 }
             }
@@ -1699,6 +1699,9 @@ impl Unifier {
         let mod_path = Self::extract_module_path(&expr.item);
         let mt = &mod_exports.traits;
         if !self.scopes.session_dep_capture_stack.is_empty() {
+            if let Some((root_sym, _)) = &mod_path {
+                self.record_session_sym_ref(*root_sym);
+            }
             let has_trait_or_constrained = !mt.traits.is_empty()
                 || !mt.method_to_trait.is_empty()
                 || !mt.impls.is_empty()
@@ -1884,6 +1887,17 @@ impl Unifier {
                     ));
                 }
             }
+            if self.is_session_root_level()
+                && !matches!(mod_exports.origin, super::ModuleOrigin::BuiltinOrEnv)
+            {
+                self.scopes
+                    .session_impl_deps
+                    .entry(imported_imp.dict_field_name.clone())
+                    .or_insert_with(|| super::CapturedSessionDeps {
+                        overflowed: true,
+                        ..super::CapturedSessionDeps::default()
+                    });
+            }
             self.traits.impl_defs.push(imported_imp);
         }
         for (qname, field_name, kind) in &mod_exports.internal_contracts {
@@ -2053,6 +2067,9 @@ impl Unifier {
                                 .insert(sym, (tname.clone(), mname.clone()));
                         }
                         if !self.scopes.session_dep_capture_stack.is_empty() {
+                            if let Some((root_sym, _)) = Self::extract_module_path(&rec.item) {
+                                self.record_session_sym_ref(root_sym);
+                            }
                             if mod_exports.traits.method_to_trait.contains_key(field)
                                 || !field_scheme.trait_bounds.is_empty()
                             {

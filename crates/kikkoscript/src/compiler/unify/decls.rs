@@ -5141,6 +5141,99 @@ impl Unifier {
         }
     }
 
+    /// Drains deferred tuple indices, smartmatches, and wanted trait
+    /// constraints emitted while checking a boundary contract predicate,
+    /// marking active session dependency capture frames overflowed if any
+    /// unresolved constraint must defer upward to an enclosing frame.
+    fn drain_contract_wanted_frame(
+        &mut self,
+        contract_name: &str,
+        outer_level: usize,
+        ty_vars_before: usize,
+    ) -> Result<(), Syntax> {
+        let (mut wanted, smartmatches, tuple_indices) = self.pop_wanted_frame();
+        self.default_fractional_vars_above(outer_level);
+        let mut pending_ti = self.drain_resolved_tuple_indices(tuple_indices)?;
+        let pending_sm = self.drain_resolved_smartmatches(smartmatches, &mut wanted, false)?;
+        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+        for sm in pending_sm {
+            let has_outer_var = self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before)
+                || self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before);
+            if has_outer_var && !self.traits.smartmatch_stack.is_empty() {
+                self.mark_session_dep_capture_overflow();
+                self.push_deferred_smartmatch(sm);
+            } else {
+                self.clear_smartmatch_site(sm.span.key());
+                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                self.unify(&w_lt, &w_rt, &sm.span)?;
+            }
+        }
+        self.improve_wanted_slice(&wanted)?;
+        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+        let mut unresolved_local_ti = Vec::new();
+        for ti in pending_ti {
+            let has_outer_var = self.ty_has_var_below_idx(&ti.target_ty, ty_vars_before)
+                || self.ty_has_var_below_idx(&ti.elem_ty, ty_vars_before);
+            if has_outer_var && !self.traits.tuple_index_stack.is_empty() {
+                self.mark_session_dep_capture_overflow();
+                self.push_deferred_tuple_index_entry(ti);
+            } else {
+                unresolved_local_ti.push(ti);
+            }
+        }
+        self.finalize_unresolved_tuple_indices(&unresolved_local_ti)?;
+        for wc in wanted {
+            let target = self.resolve_ty(&wc.ty);
+            if let Some((dict, uses_sink)) = self.solve_constraint(
+                &wc.trait_name,
+                &target,
+                wc.effect.as_ref(),
+                wc.method_name.as_deref(),
+                &wc.span,
+                0,
+            )? {
+                if uses_sink.triggers_local_note() {
+                    self.note_wanted_escape_sink(&wc, &target)?;
+                }
+                self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
+            } else if self.ty_has_unbound_var(&target) {
+                if self.wanted_may_hit_escape_sink_impl(&wc) {
+                    self.note_wanted_escape_sink(&wc, &target)?;
+                }
+                if let Some(parent) = self.traits.wanted_stack.last_mut() {
+                    parent.push(wc);
+                    self.mark_session_dep_capture_overflow();
+                } else if self.has_potential_impl_for(&wc.trait_name, &target, 0) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Ambiguous type `{}` for trait `{}` inside contract `{}`",
+                            target, wc.trait_name, contract_name
+                        ),
+                        &wc.span,
+                    ));
+                } else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "No `impl` of trait `{}` for `{}`",
+                            wc.trait_name, target
+                        ),
+                        &wc.span,
+                    ));
+                }
+            } else {
+                return Err(Syntax::error(
+                    &format!(
+                        "No `impl` of trait `{}` for `{}`",
+                        wc.trait_name, target
+                    ),
+                    &wc.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Type-checks the `where` predicate (or `rx{...}` regex) of a boundary
     /// contract declaration and records its [`ContractKind`] in [`TraitPlan`].
     pub(super) fn infer_contract_decl(
@@ -5153,12 +5246,16 @@ impl Unifier {
             contract: Some(c), ..
         } = &td.body
         {
+            let outer_level = self.arena.level;
             self.arena.level += 1;
+            let wanted_depth_before = self.traits.wanted_stack.len();
+            let ty_vars_before = self.arena.ty_vars.len();
             let check_res = self.with_decl_scope_and_effects_unit(
                 &Ty::Unit,
                 eff,
                 &c.predicate.span,
                 |u| {
+                    u.push_wanted_frame();
                     let mut skolem_args = Vec::with_capacity(td.params.len());
                     for idx in 0..td.params.len() {
                         skolem_args.push(u.fresh_skolem(&format!("c{}", idx)));
@@ -5180,9 +5277,13 @@ impl Unifier {
                         ret: Box::new(Ty::Bool),
                         effect: allowed_eff,
                     };
-                    u.check_subtype(&pred_ty, &expected_pred, &c.predicate.span)
+                    u.check_subtype(&pred_ty, &expected_pred, &c.predicate.span)?;
+                    u.drain_contract_wanted_frame(&td.name, outer_level, ty_vars_before)
                 },
             );
+            while self.traits.wanted_stack.len() > wanted_depth_before {
+                self.pop_wanted_frame();
+            }
             self.arena.level -= 1;
             check_res?;
             self.traits.trait_plan.contract_defs.insert(c.check_sym, ContractKind::Fn);
@@ -5200,10 +5301,14 @@ impl Unifier {
             return Ok(());
         };
 
+        let outer_level = self.arena.level;
         self.arena.level += 1;
         let pre_mut_len = self.scopes.live_mut_syms.len();
         let decl_mark = self.push_decl_scope();
         self.push_effect_scope();
+        let wanted_depth_before = self.traits.wanted_stack.len();
+        let ty_vars_before = self.arena.ty_vars.len();
+        self.push_wanted_frame();
         let check_kind_res: Result<ContractKind, Syntax> = (|| {
             let mut scope = HashMap::new();
             for (idx, &p) in td.params.iter().enumerate() {
@@ -5255,6 +5360,7 @@ impl Unifier {
                 self.check_subtype(&pred_ty, &expected_pred, &predicate.span)?;
                 ContractKind::Fn
             };
+            self.drain_contract_wanted_frame(&td.name, outer_level, ty_vars_before)?;
             self.check_no_escaping_impl_effect_skolems(
                 &contract_skolem_effs,
                 eff,
@@ -5263,6 +5369,9 @@ impl Unifier {
             )?;
             Ok(kind)
         })();
+        while self.traits.wanted_stack.len() > wanted_depth_before {
+            self.pop_wanted_frame();
+        }
         let contract_frame = self.pop_effect_scope();
         let kind = match check_kind_res {
             Ok(kind) => {

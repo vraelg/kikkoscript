@@ -488,11 +488,12 @@ pub(in crate::compiler::unify) struct CapturedSessionDeps {
     pub(in crate::compiler::unify) deps: SessionDepMap,
     pub(in crate::compiler::unify) ctor_deps: BTreeMap<String, String>,
     pub(in crate::compiler::unify) canonical_deps: BTreeMap<String, bool>,
+    pub(in crate::compiler::unify) referenced_syms: BTreeSet<UniqueSymbol>,
     pub(in crate::compiler::unify) overflowed: bool,
 }
 
 /// Active outer dependency capture frame pushed while checking a top-level user
-/// contracted `TypeDecl` or top-level user `impl` block in REPL session mode.
+/// contracted `TypeDecl` or top-level `impl` block in REPL session mode.
 #[derive(Debug, Clone, Default)]
 pub(in crate::compiler::unify) struct SessionDepCaptureFrame {
     pub(in crate::compiler::unify) self_name: Option<String>,
@@ -500,12 +501,27 @@ pub(in crate::compiler::unify) struct SessionDepCaptureFrame {
     pub(in crate::compiler::unify) deps: SessionDepMap,
     pub(in crate::compiler::unify) ctor_deps: BTreeMap<String, String>,
     pub(in crate::compiler::unify) canonical_deps: BTreeMap<String, bool>,
+    pub(in crate::compiler::unify) referenced_syms: BTreeSet<UniqueSymbol>,
     pub(in crate::compiler::unify) locally_declared: HashMap<String, usize>,
     pub(in crate::compiler::unify) locally_declared_ctors: HashMap<String, usize>,
     pub(in crate::compiler::unify) locally_declared_qnames: HashSet<String>,
     pub(in crate::compiler::unify) start_next_mod_export_id: u64,
     pub(in crate::compiler::unify) start_next_effect_id: u64,
+    pub(in crate::compiler::unify) start_next_ty_var_id: usize,
+    pub(in crate::compiler::unify) start_next_row_var_id: usize,
     pub(in crate::compiler::unify) overflowed: bool,
+}
+
+impl SessionDepCaptureFrame {
+    pub(in crate::compiler::unify) fn into_captured(self) -> CapturedSessionDeps {
+        CapturedSessionDeps {
+            deps: self.deps,
+            ctor_deps: self.ctor_deps,
+            canonical_deps: self.canonical_deps,
+            referenced_syms: self.referenced_syms,
+            overflowed: self.overflowed,
+        }
+    }
 }
 
 /// Monotonic provenance counters and pinned contracted-declaration canonical
@@ -1391,9 +1407,13 @@ struct TypeEnv {
     /// Captured `(dep_local_state, overflowed)` for each top-level user
     /// contracted `TypeDecl` checked in Pass 2, keyed by canonical `qualified_name`.
     session_contract_deps: HashMap<String, CapturedSessionDeps>,
-    /// Captured `(dep_local_state, overflowed)` for each top-level user `impl`
-    /// checked in Pass 2, keyed by `ImplDecl::dict_field_name`.
+    /// Captured `(dep_local_state, overflowed)` for each top-level `impl`
+    /// checked in Pass 2 (including replayed `__impl_hist_*` impls), keyed by
+    /// `ImplDecl::dict_field_name`.
     session_impl_deps: HashMap<String, CapturedSessionDeps>,
+    /// Top-level `UniqueSymbol`s bound directly in the session root block so
+    /// session dependency capture records only outer top-level symbol references.
+    session_root_syms: HashSet<UniqueSymbol>,
     /// Stack of `(bare_name, qualified_name)` pairs declared inside each active
     /// `mod do ... end` body so opaque sealing covers every locally declared
     /// canonical type even when its bare name is later shadowed by another
@@ -1631,6 +1651,7 @@ impl Unifier {
                 session_dep_capture_stack: Vec::new(),
                 session_contract_deps: HashMap::new(),
                 session_impl_deps: HashMap::new(),
+                session_root_syms: HashSet::new(),
                 local_declared_types_stack: Vec::new(),
                 local_declared_traits_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
@@ -1699,11 +1720,14 @@ impl Unifier {
                 deps: BTreeMap::new(),
                 ctor_deps: BTreeMap::new(),
                 canonical_deps: BTreeMap::new(),
+                referenced_syms: BTreeSet::new(),
                 locally_declared: HashMap::new(),
                 locally_declared_ctors: HashMap::new(),
                 locally_declared_qnames: HashSet::new(),
                 start_next_mod_export_id: self.scopes.next_mod_export_id,
                 start_next_effect_id: self.effects.next_effect_id,
+                start_next_ty_var_id: self.arena.ty_vars.len(),
+                start_next_row_var_id: self.arena.row_vars.len(),
                 overflowed: false,
             });
     }
@@ -1713,6 +1737,130 @@ impl Unifier {
         &mut self,
     ) -> Option<SessionDepCaptureFrame> {
         self.scopes.session_dep_capture_stack.pop()
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn mark_session_dep_capture_overflow(&mut self) {
+        for frame in &mut self.scopes.session_dep_capture_stack {
+            frame.overflowed = true;
+        }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn record_session_sym_ref(&mut self, sym: UniqueSymbol) {
+        if self.scopes.session_dep_capture_stack.is_empty()
+            || !self.scopes.session_root_syms.contains(&sym)
+        {
+            return;
+        }
+        Self::record_session_sym_ref_slow(&mut self.scopes.session_dep_capture_stack, sym);
+    }
+
+    #[inline(never)]
+    fn record_session_sym_ref_slow(stack: &mut [SessionDepCaptureFrame], sym: UniqueSymbol) {
+        for frame in stack.iter_mut() {
+            if frame.overflowed || frame.referenced_syms.contains(&sym) {
+                continue;
+            }
+            if frame.referenced_syms.len() >= MAX_SESSION_IMPORTED_TYPES {
+                frame.overflowed = true;
+            } else {
+                frame.referenced_syms.insert(sym);
+            }
+        }
+    }
+
+    pub(in crate::compiler::unify) fn record_session_captured_deps_on(
+        stack: &mut [SessionDepCaptureFrame],
+        captured: &CapturedSessionDeps,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        for frame in stack.iter_mut() {
+            if frame.overflowed {
+                continue;
+            }
+            if captured.overflowed {
+                frame.overflowed = true;
+                continue;
+            }
+            for (local_name, (qname, is_sealed)) in &captured.deps {
+                if frame.self_name.as_deref() == Some(local_name.as_str()) {
+                    if frame.self_qname.as_deref() != Some(qname.as_str()) {
+                        frame.overflowed = true;
+                        break;
+                    }
+                    continue;
+                }
+                if let Some((existing_qname, existing_sealed)) = frame.deps.get(local_name) {
+                    if existing_qname != qname || existing_sealed != is_sealed {
+                        frame.overflowed = true;
+                        break;
+                    }
+                    continue;
+                }
+                if frame.deps.len() >= MAX_SESSION_IMPORTED_TYPES {
+                    frame.overflowed = true;
+                    break;
+                }
+                frame
+                    .deps
+                    .insert(local_name.clone(), (qname.clone(), *is_sealed));
+            }
+            if frame.overflowed {
+                continue;
+            }
+            for (ctor, owner_qname) in &captured.ctor_deps {
+                if let Some(existing_owner) = frame.ctor_deps.get(ctor) {
+                    if existing_owner != owner_qname {
+                        frame.overflowed = true;
+                        break;
+                    }
+                    continue;
+                }
+                if frame.ctor_deps.len() >= MAX_SESSION_IMPORTED_TYPES {
+                    frame.overflowed = true;
+                    break;
+                }
+                frame
+                    .ctor_deps
+                    .insert(ctor.clone(), owner_qname.clone());
+            }
+            if frame.overflowed {
+                continue;
+            }
+            for (qname, is_sealed) in &captured.canonical_deps {
+                if frame.self_qname.as_deref() == Some(qname.as_str()) {
+                    continue;
+                }
+                if let Some(existing_sealed) = frame.canonical_deps.get(qname) {
+                    if existing_sealed != is_sealed {
+                        frame.overflowed = true;
+                        break;
+                    }
+                    continue;
+                }
+                if frame.canonical_deps.len() >= MAX_SESSION_IMPORTED_TYPES {
+                    frame.overflowed = true;
+                    break;
+                }
+                frame.canonical_deps.insert(qname.clone(), *is_sealed);
+            }
+            if frame.overflowed {
+                continue;
+            }
+            for &sym in &captured.referenced_syms {
+                if frame.referenced_syms.contains(&sym) {
+                    continue;
+                }
+                if frame.referenced_syms.len() >= MAX_SESSION_IMPORTED_TYPES {
+                    frame.overflowed = true;
+                    break;
+                }
+                frame.referenced_syms.insert(sym);
+            }
+        }
     }
 
     #[inline]
@@ -1962,21 +2110,26 @@ impl Unifier {
                             Some(TyVarState::Link(next)) => {
                                 ty_stack.push(next);
                             }
-                            Some(TyVarState::Unbound {
-                                record: Some(rc), ..
-                            }) => {
-                                let next_steps = steps.saturating_add(rc.fields.len());
-                                if next_steps > MAX_STEPS {
-                                    mark_overflow_and_return!();
+                            Some(TyVarState::Unbound { record, .. }) => {
+                                for frame in stack.iter_mut() {
+                                    if id.0 < frame.start_next_ty_var_id {
+                                        frame.overflowed = true;
+                                    }
                                 }
-                                for fty in rc.fields.values() {
-                                    ty_stack.push(fty);
-                                }
-                                if let Some(hty) = rc.homogeneous.as_ref() {
-                                    ty_stack.push(hty);
+                                if let Some(rc) = record.as_ref() {
+                                    let next_steps = steps.saturating_add(rc.fields.len());
+                                    if next_steps > MAX_STEPS {
+                                        mark_overflow_and_return!();
+                                    }
+                                    for fty in rc.fields.values() {
+                                        ty_stack.push(fty);
+                                    }
+                                    if let Some(hty) = rc.homogeneous.as_ref() {
+                                        ty_stack.push(hty);
+                                    }
                                 }
                             }
-                            _ => {}
+                            None => {}
                         }
                     }
                 }
@@ -2006,6 +2159,14 @@ impl Unifier {
                                 }
                                 match arena.row_vars.get(rv.0) {
                                     Some(RowVarState::LinkEffect(next)) => er = next,
+                                    Some(RowVarState::UnboundEffect { .. }) => {
+                                        for frame in stack.iter_mut() {
+                                            if rv.0 < frame.start_next_row_var_id {
+                                                frame.overflowed = true;
+                                            }
+                                        }
+                                        break;
+                                    }
                                     _ => break,
                                 }
                             }
@@ -2063,11 +2224,15 @@ impl Unifier {
                                 }
                                 match arena.row_vars.get(rv.0) {
                                     Some(RowVarState::LinkField(next)) => fr = next,
-                                    Some(RowVarState::UnboundField {
-                                        homogeneous: Some(hty),
-                                        ..
-                                    }) => {
-                                        ty_stack.push(hty);
+                                    Some(RowVarState::UnboundField { homogeneous, .. }) => {
+                                        for frame in stack.iter_mut() {
+                                            if rv.0 < frame.start_next_row_var_id {
+                                                frame.overflowed = true;
+                                            }
+                                        }
+                                        if let Some(hty) = homogeneous.as_ref() {
+                                            ty_stack.push(hty);
+                                        }
                                         break;
                                     }
                                     _ => break,
@@ -3870,6 +4035,10 @@ impl Unifier {
             }
         }
 
+        if unifier.scopes.session_dep_capture_enabled {
+            unifier.scopes.session_root_syms = Self::collect_session_root_syms(target);
+        }
+
         unifier.arena.level += 1;
         let ty = unifier.infer(target, &root_eff)?;
         unifier.arena.level -= 1;
@@ -5087,6 +5256,74 @@ impl Unifier {
         true
     }
 
+    fn collect_session_root_syms(target: &Spanned<SST>) -> HashSet<UniqueSymbol> {
+        use crate::construct::tree::Base;
+        let mut syms = HashSet::new();
+        let collect_pat = |pat: &Pattern<UniqueSymbol>, out: &mut HashSet<UniqueSymbol>| {
+            let mut stack = vec![pat];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    Pattern::Symbol(sym) => {
+                        out.insert(*sym);
+                    }
+                    Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+                        stack.push(&inner.item);
+                    }
+                    Pattern::As(alias, inner) => {
+                        out.insert(alias.item);
+                        stack.push(&inner.item);
+                    }
+                    Pattern::Tuple(xs) => {
+                        for x in xs {
+                            stack.push(&x.item);
+                        }
+                    }
+                    Pattern::List { head, rest } => {
+                        for x in head {
+                            stack.push(&x.item);
+                        }
+                        if let Some(r) = rest {
+                            stack.push(&r.item);
+                        }
+                    }
+                    Pattern::Record { fields, .. } => {
+                        for (_, f) in fields {
+                            stack.push(&f.item);
+                        }
+                    }
+                    Pattern::Or(alts) => {
+                        for a in alts {
+                            stack.push(&a.item);
+                        }
+                    }
+                    Pattern::Wildcard | Pattern::Lit(_) => {}
+                }
+            }
+        };
+        if let SST::Base(Base::Block(stmts)) = &target.item {
+            for stmt in stmts {
+                match &stmt.item {
+                    SST::Base(Base::Assign(pat, _)) => {
+                        collect_pat(&pat.item, &mut syms);
+                    }
+                    SST::Base(Base::Effect(sym, _)) => {
+                        syms.insert(*sym);
+                    }
+                    SST::Base(Base::Block(inner))
+                        if inner.len() == 2
+                            && matches!(&inner[0].item, SST::Base(Base::TypeUse(_))) =>
+                    {
+                        if let SST::Base(Base::Assign(pat, _)) = &inner[1].item {
+                            collect_pat(&pat.item, &mut syms);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        syms
+    }
+
     fn extract_session_schemes(
         &self,
         target: &Spanned<SST>,
@@ -5107,6 +5344,7 @@ impl Unifier {
         };
 
         let mut top_syms: HashMap<String, UniqueSymbol> = HashMap::new();
+        let mut shadowed_top_syms: HashSet<UniqueSymbol> = HashSet::new();
         let mut direct_effect_decl_syms: HashMap<String, UniqueSymbol> = HashMap::new();
         let mut rebound_names: HashSet<String> = HashSet::new();
         let mut imported_type_names: Vec<String> = Vec::new();
@@ -5147,6 +5385,7 @@ impl Unifier {
 
         let collect_pat_syms = |pat: &Pattern<UniqueSymbol>,
                                 out: &mut HashMap<String, UniqueSymbol>,
+                                shadowed: &mut HashSet<UniqueSymbol>,
                                 rebound: Option<&mut HashSet<String>>| {
             let mut rebound = rebound;
             let mut stack = vec![pat];
@@ -5155,7 +5394,11 @@ impl Unifier {
                     Pattern::Symbol(sym) => {
                         if let Some(name) = meta.symbol_names.get(sym) {
                             if wanted_set.contains(name.as_str()) {
-                                out.insert(name.clone(), *sym);
+                                if let Some(prev) = out.insert(name.clone(), *sym) {
+                                    if prev != *sym {
+                                        shadowed.insert(prev);
+                                    }
+                                }
                                 if let Some(ref mut rb) = rebound {
                                     rb.insert(name.clone());
                                 }
@@ -5168,7 +5411,11 @@ impl Unifier {
                     Pattern::As(alias, inner) => {
                         if let Some(name) = meta.symbol_names.get(&alias.item) {
                             if wanted_set.contains(name.as_str()) {
-                                out.insert(name.clone(), alias.item);
+                                if let Some(prev) = out.insert(name.clone(), alias.item) {
+                                    if prev != alias.item {
+                                        shadowed.insert(prev);
+                                    }
+                                }
                                 if let Some(ref mut rb) = rebound {
                                     rb.insert(name.clone());
                                 }
@@ -5213,11 +5460,15 @@ impl Unifier {
                         } else {
                             Some(&mut rebound_names)
                         };
-                        collect_pat_syms(&pat.item, &mut top_syms, rb);
+                        collect_pat_syms(&pat.item, &mut top_syms, &mut shadowed_top_syms, rb);
                     }
                     SST::Base(Base::Effect(sym, name)) => {
                         if wanted_set.contains(name.as_str()) {
-                            top_syms.insert(name.clone(), *sym);
+                            if let Some(prev) = top_syms.insert(name.clone(), *sym) {
+                                if prev != *sym {
+                                    shadowed_top_syms.insert(prev);
+                                }
+                            }
                             direct_effect_decl_syms.insert(name.clone(), *sym);
                             rebound_names.insert(name.clone());
                         }
@@ -5290,13 +5541,143 @@ impl Unifier {
                             }
                         }
                         if let SST::Base(Base::Assign(pat, _)) = &inner[1].item {
-                            collect_pat_syms(&pat.item, &mut top_syms, Some(&mut rebound_names));
+                            collect_pat_syms(
+                                &pat.item,
+                                &mut top_syms,
+                                &mut shadowed_top_syms,
+                                Some(&mut rebound_names),
+                            );
                         }
                     }
                     _ => {}
                 }
             }
         }
+
+        let mut out = SessionExtractedSchemes {
+            top_level_rebound_names: rebound_names,
+            next_local_mod_id: self.scopes.next_local_mod_id,
+            next_decl_scope_id: self.scopes.next_decl_scope_id,
+            next_top_type_id: self.scopes.next_top_type_id,
+            next_effect_id: self.effects.next_effect_id,
+            ..SessionExtractedSchemes::default()
+        };
+        for (ctor, adt_local) in &self.scopes.ctor_to_adt {
+            if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(adt_local) {
+                if !(adt.is_opaque && adt.sealed) && adt.constructors.contains_key(ctor) {
+                    out.ctor_owners
+                        .insert(ctor.clone(), adt.qualified_name.clone());
+                }
+            }
+        }
+        let mut budget = MAX_UNIFY_STEPS;
+        let mut degraded_top_syms: HashSet<UniqueSymbol> = shadowed_top_syms;
+
+        let mut top_sym_entries: Vec<(String, UniqueSymbol)> = top_syms.into_iter().collect();
+        top_sym_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, sym) in top_sym_entries {
+            if self.traits.trait_plan.constrained_syms.contains(&sym) {
+                continue;
+            }
+            let is_mut = self.scopes.mutable_symbols.contains(&sym);
+            if is_mut {
+                out.top_level_mut_names.insert(name.clone());
+            } else {
+                if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
+                    out.std_map_path_exports.insert(name.clone(), kind);
+                }
+                if let Some(mod_exports) = self.scopes.modules.get(&sym) {
+                    let mut mod_degraded = false;
+                    if let Some(extracted_mod) = self.extract_session_module_exports(
+                        mod_exports,
+                        &mut budget,
+                        &target.span,
+                        0,
+                        &mut mod_degraded,
+                    ) {
+                        if mod_degraded || extracted_mod.truncated_opaque {
+                            degraded_top_syms.insert(sym);
+                        }
+                        if extracted_mod.truncated_opaque {
+                            out.module_schemes.insert(name.clone(), extracted_mod);
+                            out.value_schemes
+                                .insert(name, Scheme::mono(std_map_path_module_ty()));
+                            continue;
+                        }
+                        out.module_schemes.insert(name.clone(), extracted_mod);
+                    } else if mod_degraded {
+                        degraded_top_syms.insert(sym);
+                    }
+                }
+            }
+            if let Some(sch) = self.scopes.env.get(&sym) {
+                if !sch.trait_bounds.is_empty() {
+                    continue;
+                }
+                match self.resolve_scheme_for_export(sch, &mut budget, &target.span) {
+                    Ok(resolved) => {
+                        let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
+                        let closed_safe = self.scheme_is_session_closed_safe(&resolved);
+                        let persistable = Self::scheme_is_persistable_shape(&resolved);
+                        let var_only_opaque = may_hold_opaque
+                            && !self
+                                .ty_may_contain_std_map_path_module_inner(&resolved.ty, false);
+                        if is_mut {
+                            if may_hold_opaque || persistable {
+                                if closed_safe
+                                    && resolved.ty_vars.is_empty()
+                                    && resolved.row_vars.is_empty()
+                                {
+                                    out.value_schemes.insert(name, resolved);
+                                } else if may_hold_opaque {
+                                    degraded_top_syms.insert(sym);
+                                    if var_only_opaque && !persistable {
+                                        out.unbound_var_only_fallbacks.insert(name.clone());
+                                    }
+                                    out.value_schemes
+                                        .insert(name, Scheme::mono(std_map_path_module_ty()));
+                                } else {
+                                    degraded_top_syms.insert(sym);
+                                    out.value_schemes
+                                        .insert(name, Scheme::mono(opaque_session_value_ty()));
+                                }
+                            }
+                        } else if direct_effect_decl_syms.get(&name) == Some(&sym)
+                            && self.is_bare_unconstrained_effect_handle(&resolved)
+                        {
+                            out.unconstrained_effect_names.insert(name);
+                        } else if closed_safe && (may_hold_opaque || persistable) {
+                            out.value_schemes.insert(name, resolved);
+                        } else if may_hold_opaque {
+                            degraded_top_syms.insert(sym);
+                            if var_only_opaque && !persistable {
+                                out.unbound_var_only_fallbacks.insert(name.clone());
+                            }
+                            out.value_schemes
+                                .insert(name, Scheme::mono(std_map_path_module_ty()));
+                        } else if !closed_safe && persistable {
+                            degraded_top_syms.insert(sym);
+                            out.value_schemes
+                                .insert(name, Scheme::mono(opaque_session_value_ty()));
+                        }
+                    }
+                    Err(_) => {
+                        budget = 0;
+                        degraded_top_syms.insert(sym);
+                        out.value_schemes
+                            .insert(name, Scheme::mono(std_map_path_module_ty()));
+                    }
+                }
+            }
+        }
+
+        let captured_hits_degraded = |captured: &CapturedSessionDeps| -> bool {
+            !degraded_top_syms.is_empty()
+                && captured
+                    .referenced_syms
+                    .iter()
+                    .any(|s| degraded_top_syms.contains(s))
+        };
 
         let mut active_top_contract_qnames: HashSet<String> = HashSet::new();
         let mut active_user_contract_candidates: Vec<String> = Vec::new();
@@ -5339,7 +5720,7 @@ impl Unifier {
                     .scopes
                     .session_contract_deps
                     .get(def.qualified_name())
-                    .is_some_and(|c| !c.overflowed);
+                    .is_some_and(|c| !c.overflowed && !captured_hits_degraded(c));
             if (is_hist || is_persisting_user) && !has_gen_eff(def) {
                 let qname = def.qualified_name().to_string();
                 active_top_contract_qnames.insert(qname.clone());
@@ -5507,24 +5888,7 @@ impl Unifier {
             }
         }
 
-        let mut out = SessionExtractedSchemes {
-            unpersisted_imported_type_names: overflowed_imported_types,
-            top_level_rebound_names: rebound_names,
-            next_local_mod_id: self.scopes.next_local_mod_id,
-            next_decl_scope_id: self.scopes.next_decl_scope_id,
-            next_top_type_id: self.scopes.next_top_type_id,
-            next_effect_id: self.effects.next_effect_id,
-            ..SessionExtractedSchemes::default()
-        };
-        for (ctor, adt_local) in &self.scopes.ctor_to_adt {
-            if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(adt_local) {
-                if !(adt.is_opaque && adt.sealed) && adt.constructors.contains_key(ctor) {
-                    out.ctor_owners
-                        .insert(ctor.clone(), adt.qualified_name.clone());
-                }
-            }
-        }
-        let mut budget = MAX_UNIFY_STEPS;
+        out.unpersisted_imported_type_names = overflowed_imported_types;
 
         for (name, (ordinal, _td)) in user_contracted_decls {
             let Some(def) = self.scopes.type_defs.get(&name) else {
@@ -5551,6 +5915,7 @@ impl Unifier {
                     overflowed: true,
                     ..CapturedSessionDeps::default()
                 });
+            let dep_overflowed = captured.overflowed || captured_hits_degraded(&captured);
             let has_generative_effects = has_gen_eff(def);
             let sealed_stub = Self::seal_contracted_type_def(def, &mut budget);
             out.shadowed_by_contract_names.insert(name.clone());
@@ -5563,7 +5928,7 @@ impl Unifier {
                 canonical_deps: captured.canonical_deps,
                 sealed_stub,
                 has_generative_effects,
-                dep_overflowed: captured.overflowed,
+                dep_overflowed,
             });
         }
 
@@ -5571,7 +5936,7 @@ impl Unifier {
             let Some(captured) = self.scopes.session_impl_deps.get(&imp.dict_field_name) else {
                 continue;
             };
-            if captured.overflowed {
+            if captured.overflowed || captured_hits_degraded(captured) {
                 continue;
             }
             out.impl_decls.push(ExtractedImplDecl {
@@ -5593,87 +5958,6 @@ impl Unifier {
                 &mut out,
                 &mut budget,
             );
-        }
-
-        for (name, sym) in top_syms {
-            if self.traits.trait_plan.constrained_syms.contains(&sym) {
-                continue;
-            }
-            let is_mut = self.scopes.mutable_symbols.contains(&sym);
-            if is_mut {
-                out.top_level_mut_names.insert(name.clone());
-            } else {
-                if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
-                    out.std_map_path_exports.insert(name.clone(), kind);
-                }
-                if let Some(mod_exports) = self.scopes.modules.get(&sym) {
-                    if let Some(extracted_mod) =
-                        self.extract_session_module_exports(mod_exports, &mut budget, &target.span, 0)
-                    {
-                        if extracted_mod.truncated_opaque {
-                            out.module_schemes.insert(name.clone(), extracted_mod);
-                            out.value_schemes
-                                .insert(name, Scheme::mono(std_map_path_module_ty()));
-                            continue;
-                        }
-                        out.module_schemes.insert(name.clone(), extracted_mod);
-                    }
-                }
-            }
-            if let Some(sch) = self.scopes.env.get(&sym) {
-                if !sch.trait_bounds.is_empty() {
-                    continue;
-                }
-                match self.resolve_scheme_for_export(sch, &mut budget, &target.span) {
-                    Ok(resolved) => {
-                        let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
-                        let closed_safe = self.scheme_is_session_closed_safe(&resolved);
-                        let persistable = Self::scheme_is_persistable_shape(&resolved);
-                        let var_only_opaque = may_hold_opaque
-                            && !self
-                                .ty_may_contain_std_map_path_module_inner(&resolved.ty, false);
-                        if is_mut {
-                            if may_hold_opaque || persistable {
-                                if closed_safe
-                                    && resolved.ty_vars.is_empty()
-                                    && resolved.row_vars.is_empty()
-                                {
-                                    out.value_schemes.insert(name, resolved);
-                                } else if may_hold_opaque {
-                                    if var_only_opaque && !persistable {
-                                        out.unbound_var_only_fallbacks.insert(name.clone());
-                                    }
-                                    out.value_schemes
-                                        .insert(name, Scheme::mono(std_map_path_module_ty()));
-                                } else {
-                                    out.value_schemes
-                                        .insert(name, Scheme::mono(opaque_session_value_ty()));
-                                }
-                            }
-                        } else if direct_effect_decl_syms.get(&name) == Some(&sym)
-                            && self.is_bare_unconstrained_effect_handle(&resolved)
-                        {
-                            out.unconstrained_effect_names.insert(name);
-                        } else if closed_safe && (may_hold_opaque || persistable) {
-                            out.value_schemes.insert(name, resolved);
-                        } else if may_hold_opaque {
-                            if var_only_opaque && !persistable {
-                                out.unbound_var_only_fallbacks.insert(name.clone());
-                            }
-                            out.value_schemes
-                                .insert(name, Scheme::mono(std_map_path_module_ty()));
-                        } else if !closed_safe && persistable {
-                            out.value_schemes
-                                .insert(name, Scheme::mono(opaque_session_value_ty()));
-                        }
-                    }
-                    Err(_) => {
-                        budget = 0;
-                        out.value_schemes
-                            .insert(name, Scheme::mono(std_map_path_module_ty()));
-                    }
-                }
-            }
         }
 
         // Collect canonical `PortableTypeDef` closures for every non-sentinel,
@@ -5780,8 +6064,10 @@ impl Unifier {
         budget: &mut usize,
         span: &Span,
         depth: usize,
+        degraded: &mut bool,
     ) -> Option<SessionModuleSchemes> {
         if depth > 32 || *budget == 0 {
+            *degraded = true;
             return Some(SessionModuleSchemes {
                 truncated_opaque: true,
                 ..SessionModuleSchemes::default()
@@ -5800,13 +6086,16 @@ impl Unifier {
                     if closed_safe && (may_hold_opaque || persistable) {
                         schemes.insert(fname.clone(), resolved);
                     } else if may_hold_opaque {
+                        *degraded = true;
                         schemes.insert(fname.clone(), Scheme::mono(std_map_path_module_ty()));
                     } else if !closed_safe && persistable {
+                        *degraded = true;
                         schemes.insert(fname.clone(), Scheme::mono(opaque_session_value_ty()));
                     }
                 }
                 Err(_) => {
                     *budget = 0;
+                    *degraded = true;
                     return Some(SessionModuleSchemes {
                         truncated_opaque: true,
                         ..SessionModuleSchemes::default()
@@ -5816,10 +6105,15 @@ impl Unifier {
         }
         let mut nested = HashMap::new();
         for (sub_name, sub_exports) in &exports.nested {
-            if let Some(sub) =
-                self.extract_session_module_exports(sub_exports, budget, span, depth + 1)
-            {
+            if let Some(sub) = self.extract_session_module_exports(
+                sub_exports,
+                budget,
+                span,
+                depth + 1,
+                degraded,
+            ) {
                 if sub.truncated_opaque {
+                    *degraded = true;
                     schemes.insert(sub_name.clone(), Scheme::mono(std_map_path_module_ty()));
                 }
                 nested.insert(sub_name.clone(), sub);
@@ -5830,6 +6124,7 @@ impl Unifier {
             let cost = Self::ty_str_cost(fname);
             if cost > *budget {
                 *budget = 0;
+                *degraded = true;
                 return Some(SessionModuleSchemes {
                     truncated_opaque: true,
                     ..SessionModuleSchemes::default()

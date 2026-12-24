@@ -64,7 +64,7 @@ impl SolveSinkKind {
     }
 
     #[inline]
-    fn triggers_local_note(self) -> bool {
+    pub(super) fn triggers_local_note(self) -> bool {
         self != Self::None
     }
 
@@ -888,6 +888,7 @@ impl Unifier {
     ) -> Result<bool, Syntax> {
         match self.project_tuple_index_ty(&ti.target_ty, ti.index, &ti.span)? {
             Some(projected) => {
+                self.record_session_ty_deps(&projected);
                 self.unify(&ti.elem_ty, &projected, &ti.span)?;
                 Ok(true)
             }
@@ -1327,8 +1328,7 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let capture_impl =
-            self.is_session_root_level() && !decl.dict_field_name.starts_with("__impl_hist_");
+        let capture_impl = self.is_session_root_level();
         if capture_impl {
             self.push_session_dep_capture(None, None);
         }
@@ -1336,15 +1336,9 @@ impl Unifier {
         if capture_impl {
             if let Some(frame) = self.pop_session_dep_capture() {
                 if res.is_ok() {
-                    self.scopes.session_impl_deps.insert(
-                        decl.dict_field_name.clone(),
-                        super::CapturedSessionDeps {
-                            deps: frame.deps,
-                            ctor_deps: frame.ctor_deps,
-                            canonical_deps: frame.canonical_deps,
-                            overflowed: frame.overflowed,
-                        },
-                    );
+                    self.scopes
+                        .session_impl_deps
+                        .insert(decl.dict_field_name.clone(), frame.into_captured());
                 }
             }
         }
@@ -1951,6 +1945,7 @@ impl Unifier {
                     let has_outer_var = self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before)
                         || self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before);
                     if has_outer_var && !self.traits.smartmatch_stack.is_empty() {
+                        self.mark_session_dep_capture_overflow();
                         self.push_deferred_smartmatch(sm);
                     } else {
                         self.clear_smartmatch_site(sm.span.key());
@@ -1965,6 +1960,7 @@ impl Unifier {
                     let has_outer_var = self.ty_has_var_below_idx(&ti.target_ty, ty_vars_before)
                         || self.ty_has_var_below_idx(&ti.elem_ty, ty_vars_before);
                     if has_outer_var && !self.traits.tuple_index_stack.is_empty() {
+                        self.mark_session_dep_capture_overflow();
                         self.push_deferred_tuple_index_entry(ti);
                     } else {
                         unresolved_local_ti.push(ti);
@@ -2016,6 +2012,7 @@ impl Unifier {
                         // Defer constraints referencing outer-scope type variables upward.
                         if let Some(parent) = self.traits.wanted_stack.last_mut() {
                             parent.push(wc);
+                            self.mark_session_dep_capture_overflow();
                         } else if self.has_potential_impl_for(&wc.trait_name, &target, 0) {
                             return Err(Syntax::error(
                                 &format!(
@@ -2435,6 +2432,9 @@ impl Unifier {
             );
             if let Some((bindings, matched_effs)) = matched {
                 let access = self.traits.impl_defs[idx].access.clone();
+                let dict_field_name = self.traits.impl_defs[idx].dict_field_name.clone();
+                let is_local_origin = self.traits.impl_defs[idx].origin.0
+                    == crate::compiler::interface::ModuleId::LOCAL;
                 let constraints = self.traits.impl_defs[idx].constraints.clone();
                 let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
                 let eff_param_count = self.traits.impl_defs[idx].effect_param_count;
@@ -2498,6 +2498,16 @@ impl Unifier {
                         self.record_session_ty_deps(&target);
                         for tag in &eff_tags {
                             self.record_session_effect_tag_lookup(tag);
+                        }
+                        if is_local_origin {
+                            if let Some(captured) =
+                                self.scopes.session_impl_deps.get(&dict_field_name)
+                            {
+                                Self::record_session_captured_deps_on(
+                                    &mut self.scopes.session_dep_capture_stack,
+                                    captured,
+                                );
+                            }
                         }
                     }
                     if let Some(w_eff) = wanted_eff {
@@ -3235,7 +3245,7 @@ impl Unifier {
         })
     }
 
-    fn ty_has_unbound_var(&self, ty: &Ty) -> bool {
+    pub(super) fn ty_has_unbound_var(&self, ty: &Ty) -> bool {
         let opts = super::walk::TyDagWalkOpts::default_depth().with_record_constraints(false);
         self.ty_dag_any(ty, opts, true, |ev| {
             matches!(ev, super::walk::TyDagEvent::UnboundTyVar(_, _))
@@ -4121,7 +4131,7 @@ impl Unifier {
     /// Returns `false` for unimplementable shapes such as `a -> a` under
     /// `To-String` or `Arith` so diagnostics report `No impl` instead of a
     /// misleading `Ambiguous type` hint.
-    fn has_potential_impl_for(&self, trait_name: &str, target: &Ty, depth: usize) -> bool {
+    pub(super) fn has_potential_impl_for(&self, trait_name: &str, target: &Ty, depth: usize) -> bool {
         let resolved = self.resolve_ty(target);
         self.has_potential_impl_resolved(trait_name, &resolved, depth)
     }

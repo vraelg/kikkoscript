@@ -4970,7 +4970,9 @@ impl Unifier {
                                 if let Some(def @ TypeDef::Adt(adt)) =
                                     self.scopes.type_defs.get(adt_name)
                                 {
-                                    if adt.constructors.contains_key(rec_name) {
+                                    if !(adt.is_opaque && adt.sealed)
+                                        && adt.constructors.contains_key(rec_name)
+                                    {
                                         Self::record_session_dep_lookup_on(
                                             &mut self.scopes.session_dep_capture_stack,
                                             adt_name,
@@ -4994,7 +4996,9 @@ impl Unifier {
                             if let Some(def @ TypeDef::Adt(adt)) =
                                 self.scopes.type_defs.get(adt_name)
                             {
-                                if adt.constructors.contains_key(tag) {
+                                if !(adt.is_opaque && adt.sealed)
+                                    && adt.constructors.contains_key(tag)
+                                {
                                     Self::record_session_dep_lookup_on(
                                         &mut self.scopes.session_dep_capture_stack,
                                         adt_name,
