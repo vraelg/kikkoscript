@@ -372,6 +372,31 @@ impl Unifier {
         Ok(Ty::Record(FieldRow::from_fields(result_fields, tail)))
     }
 
+    /// Executes `f` with an empty `module_provenance_prefix` when declaring a
+    /// root-level built-in `prelude`/`std.*` type inside a combined whole-program
+    /// check (such as `Session::type_of`), so canonical built-in types like
+    /// `Option` and `Result` keep their exact unqualified canonical names while
+    /// user declarations in the same block retain `"root"` provenance.
+    #[inline]
+    fn with_builtin_std_root_provenance<T>(
+        &mut self,
+        span: &Span,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if span.source().is_builtin_std()
+            && self.local_decl_scope_depth() == 0
+            && !self.scopes.session_top_type_mode
+            && self.scopes.module_provenance_prefix == "root"
+        {
+            let prev = core::mem::take(&mut self.scopes.module_provenance_prefix);
+            let res = f(self);
+            self.scopes.module_provenance_prefix = prev;
+            res
+        } else {
+            f(self)
+        }
+    }
+
     #[inline(never)]
     fn infer_type_decl_stmt(
         &mut self,
@@ -387,7 +412,7 @@ impl Unifier {
             self.push_session_dep_capture(Some(td.name.clone()), None);
         }
         let res = (|| -> Result<Ty, Syntax> {
-            self.register_type_decl(td, span)?;
+            self.with_builtin_std_root_provenance(span, |u| u.register_type_decl(td, span))?;
             self.validate_type_decl(td, span)?;
             self.infer_contract_decl(td, eff, span)?;
             Ok(Ty::Unit)
@@ -692,6 +717,7 @@ impl Unifier {
                         }
                         if is_trait_method.is_some() {
                             self.record_outer_user_module_use(&exports);
+                            self.record_outer_user_module_path_use(rec);
                         }
                         self.record_session_ty_deps(&inst_ty);
                     }
@@ -703,6 +729,7 @@ impl Unifier {
                         self.record_session_sym_ref(root_sym);
                     }
                     self.record_outer_user_module_use(&exports);
+                    self.record_outer_user_module_path_use(rec);
                     self.record_session_ty_deps(&inst_ty);
                 }
                 let field_key = span.key();
@@ -1075,6 +1102,7 @@ impl Unifier {
             // and retires cleanly on commit rather than poisoning later prompts.
             if imported_any_decl {
                 self.record_outer_user_module_use(&exports);
+                self.record_outer_user_module_path_use(module_expr);
                 if !is_direct_root_stmt
                     && self.is_session_root_decl_scope()
                     && !self.scopes.session_dep_capture_stack.is_empty()
@@ -1260,11 +1288,10 @@ impl Unifier {
         let mut pre_registered_names: HashSet<&str> = HashSet::new();
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
-                let qname = self.pre_register_type_decl_stub(
-                    td,
-                    &stmt.span,
-                    pre_registered_names.insert(td.name.as_str()),
-                )?;
+                let bind_bare = pre_registered_names.insert(td.name.as_str());
+                let qname = self.with_builtin_std_root_provenance(&stmt.span, |u| {
+                    u.pre_register_type_decl_stub(td, &stmt.span, bind_bare)
+                })?;
                 block_type_qnames.insert(stmt_idx, qname);
             }
         }
@@ -1393,11 +1420,15 @@ impl Unifier {
                 if existing_matches {
                     self.activate_type_def(&td.name, pass2_def);
                 } else {
-                    let fresh_qname = self.qualify_type_name(&td.name, false);
+                    let fresh_qname = self.with_builtin_std_root_provenance(span, |u| {
+                        u.qualify_type_name(&td.name, false)
+                    });
                     self.register_type_decl_with_qname(td, span, &fresh_qname)?;
                 }
             } else {
-                let _ = self.register_type_decl(td, span)?;
+                let _ = self.with_builtin_std_root_provenance(span, |u| {
+                    u.register_type_decl(td, span)
+                })?;
             }
             self.validate_type_decl(td, span)?;
             self.infer_contract_decl(td, eff, span)?;
@@ -1850,6 +1881,7 @@ impl Unifier {
                 });
             if has_trait_or_constrained {
                 self.record_outer_user_module_use(&mod_exports);
+                self.record_outer_user_module_path_use(expr);
             }
         }
         let mut imported_trait_names: HashSet<String> = HashSet::new();
@@ -1937,7 +1969,22 @@ impl Unifier {
                     imported_trait_names.insert("Accepts".to_string());
                 }
                 if let Some(sub_mod) = mod_exports.nested.get(field) {
-                    self.register_live_module(local_sym, sub_mod.clone());
+                    let is_repl_env_root = mod_path.as_ref().is_some_and(|(root_sym, segs)| {
+                        segs.is_empty()
+                            && self
+                                .scopes
+                                .symbol_names
+                                .get(root_sym)
+                                .map(String::as_str)
+                                == Some("__repl_env")
+                    });
+                    let bound_mod = if pat.span.source().is_builtin_std() || is_repl_env_root {
+                        sub_mod.clone()
+                    } else {
+                        let parent_origin = self.oldest_module_path_origin(expr);
+                        self.retag_user_module_origin(sub_mod.clone(), parent_origin)
+                    };
+                    self.register_live_module(local_sym, bound_mod);
                 } else {
                     self.note_non_module_binding(local_sym);
                 }
@@ -2257,11 +2304,20 @@ impl Unifier {
                                 || !field_scheme.trait_bounds.is_empty()
                             {
                                 self.record_outer_user_module_use(&mod_exports);
+                                self.record_outer_user_module_path_use(rec);
                             }
                             self.record_session_ty_deps(&field_scheme.ty);
                         }
                         if let Some(sub) = mod_exports.nested.get(field) {
-                            self.register_live_module(sym, sub.clone());
+                            let is_synthetic_std_unpack = pat.span.source().is_builtin_std()
+                                || (self.is_repl_env_field_expr(expr) && field == "std");
+                            let bound_sub = if is_synthetic_std_unpack {
+                                sub.clone()
+                            } else {
+                                let parent_origin = self.oldest_module_path_origin(rec);
+                                self.retag_user_module_origin(sub.clone(), parent_origin)
+                            };
+                            self.register_live_module(sym, bound_sub);
                         }
                         self.env_insert(sym, field_scheme);
                         return true;
@@ -2822,6 +2878,20 @@ impl Unifier {
         if ty_ann.is_none() {
             if let Some(exports) = mod_exports_out {
                 if !is_mut || !exports.has_std_map_path_in_subtree {
+                    let is_synthetic_std_unpack = pat.span.source().is_builtin_std()
+                        || (self.is_repl_env_field_expr(expr)
+                            && matches!(
+                                &expr.item,
+                                SST::Base(Base::Field(_, f)) if f == "std"
+                            ));
+                    let exports = if is_synthetic_std_unpack
+                        || matches!(&expr.item, SST::ScopedModule(_))
+                    {
+                        exports
+                    } else {
+                        let parent_origin = self.oldest_module_path_origin(expr);
+                        self.retag_user_module_origin(exports, parent_origin)
+                    };
                     if exports.has_contracts_in_subtree {
                         let mut seen_mods: HashSet<usize> = HashSet::new();
                         self.rebind_module_contracts_recursive(
@@ -3553,8 +3623,13 @@ impl Unifier {
                     .method_to_trait
                     .insert(name.clone(), (tname.clone(), mname.clone()));
             }
-            if let Some(sub) = self.scopes.modules.get(unique) {
-                nested_modules.insert(name.clone(), sub.clone());
+            if let Some(sub) = self.scopes.modules.get(unique).cloned() {
+                let bound_sub = if is_builtin_std {
+                    sub
+                } else {
+                    self.retag_user_module_origin(sub, None)
+                };
+                nested_modules.insert(name.clone(), bound_sub);
             }
         }
 
@@ -4316,9 +4391,7 @@ impl Unifier {
         let origin = if is_builtin_std {
             super::ModuleOrigin::BuiltinOrEnv
         } else {
-            let id = self.scopes.next_mod_export_id;
-            self.scopes.next_mod_export_id = id.saturating_add(1);
-            super::ModuleOrigin::LocalUser(id)
+            super::ModuleOrigin::LocalUser(self.alloc_local_mod_export_id())
         };
         Ok((
             mod_ty,

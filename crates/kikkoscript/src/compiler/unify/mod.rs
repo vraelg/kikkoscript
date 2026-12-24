@@ -2326,6 +2326,115 @@ impl Unifier {
         }
     }
 
+    /// Allocates a fresh `ModuleOrigin::LocalUser(id)` stamp for user-owned
+    /// module bindings and inline `mod` blocks.
+    #[inline]
+    pub(in crate::compiler::unify) fn alloc_local_mod_export_id(&mut self) -> u64 {
+        let id = self.scopes.next_mod_export_id;
+        self.scopes.next_mod_export_id = id.saturating_add(1);
+        id
+    }
+
+    /// Retags a [`ModuleExports`] bound into a non-builtin user variable or
+    /// stored as a nested submodule of a non-builtin user module so built-in
+    /// `std` / `std.*` aliases never retain [`ModuleOrigin::BuiltinOrEnv`].
+    ///
+    /// When `parent_origin` identifies an older outer user module
+    /// (`PersistedUser` or `LocalUser(pid)`), nested submodules extracted from
+    /// that user alias inherit the older user origin so they cannot bypass an
+    /// active capture frame's `start_next_mod_export_id` watermark.
+    pub(in crate::compiler::unify) fn retag_user_module_origin(
+        &mut self,
+        mut exports: Arc<ModuleExports>,
+        parent_origin: Option<ModuleOrigin>,
+    ) -> Arc<ModuleExports> {
+        let target_origin = match (exports.origin, parent_origin) {
+            (ModuleOrigin::BuiltinOrEnv, Some(ModuleOrigin::PersistedUser)) => {
+                Some(ModuleOrigin::PersistedUser)
+            }
+            (ModuleOrigin::BuiltinOrEnv, Some(ModuleOrigin::LocalUser(pid))) => {
+                Some(ModuleOrigin::LocalUser(pid))
+            }
+            (ModuleOrigin::BuiltinOrEnv, _) => {
+                Some(ModuleOrigin::LocalUser(self.alloc_local_mod_export_id()))
+            }
+            (ModuleOrigin::LocalUser(_), Some(ModuleOrigin::PersistedUser)) => {
+                Some(ModuleOrigin::PersistedUser)
+            }
+            (ModuleOrigin::LocalUser(eid), Some(ModuleOrigin::LocalUser(pid))) if pid < eid => {
+                Some(ModuleOrigin::LocalUser(pid))
+            }
+            _ => None,
+        };
+        if let Some(new_origin) = target_origin {
+            Arc::make_mut(&mut exports).origin = new_origin;
+        }
+        exports
+    }
+
+    /// Returns the oldest non-builtin [`ModuleOrigin`] encountered along
+    /// `mod_expr`'s module projection path (`root`, `root.a`, ...), preferring
+    /// `PersistedUser` over `LocalUser` and smaller `LocalUser` IDs over larger
+    /// ones.
+    pub(in crate::compiler::unify) fn oldest_module_path_origin(
+        &self,
+        mod_expr: &Spanned<SST>,
+    ) -> Option<ModuleOrigin> {
+        let (root_sym, segs) = Self::extract_module_path(&mod_expr.item)?;
+        let mut cur = self.scopes.modules.get(&root_sym)?;
+        let mut oldest: Option<ModuleOrigin> = None;
+        let mut consider = |origin: ModuleOrigin| match (oldest, origin) {
+            (_, ModuleOrigin::BuiltinOrEnv) => {}
+            (_, ModuleOrigin::PersistedUser) => oldest = Some(ModuleOrigin::PersistedUser),
+            (Some(ModuleOrigin::PersistedUser), ModuleOrigin::LocalUser(_)) => {}
+            (Some(ModuleOrigin::LocalUser(cur_id)), ModuleOrigin::LocalUser(id)) => {
+                if id < cur_id {
+                    oldest = Some(ModuleOrigin::LocalUser(id));
+                }
+            }
+            (None | Some(ModuleOrigin::BuiltinOrEnv), ModuleOrigin::LocalUser(id)) => {
+                oldest = Some(ModuleOrigin::LocalUser(id));
+            }
+        };
+        consider(cur.origin);
+        for seg in &segs {
+            cur = match cur.nested.get(seg) {
+                Some(next) => next,
+                None => break,
+            };
+            consider(cur.origin);
+        }
+        oldest
+    }
+
+    /// Records an outer user-module dependency for every module segment along
+    /// `mod_expr`'s projection path (`root`, `root.a`, ...) so accessing a
+    /// nested submodule through a user-owned root or intermediate module always
+    /// observes their origins.
+    pub(in crate::compiler::unify) fn record_outer_user_module_path_use(
+        &mut self,
+        mod_expr: &Spanned<SST>,
+    ) {
+        if self.scopes.session_dep_capture_stack.is_empty() {
+            return;
+        }
+        let Some((root_sym, segs)) = Self::extract_module_path(&mod_expr.item) else {
+            return;
+        };
+        let mut cur = match self.scopes.modules.get(&root_sym) {
+            Some(m) => m.clone(),
+            None => return,
+        };
+        self.record_outer_user_module_use(&cur);
+        for seg in &segs {
+            let Some(next) = cur.nested.get(seg).cloned() else {
+                break;
+            };
+            self.record_outer_user_module_use(&next);
+            cur = next;
+        }
+    }
+
     #[inline]
     pub(in crate::compiler::unify) fn record_outer_user_module_use(
         &mut self,
@@ -6958,9 +7067,19 @@ impl Unifier {
                 ..SessionModuleSchemes::default()
             });
         }
+        if !exports.traits.traits.is_empty()
+            || !exports.traits.method_to_trait.is_empty()
+            || !exports.traits.impls.is_empty()
+            || !exports.traits.types.is_empty()
+            || !exports.traits.contracts.is_empty()
+            || !exports.traits.effect_aliases.is_empty()
+        {
+            *degraded = true;
+        }
         let mut schemes = HashMap::new();
         for (fname, sch) in &exports.schemes {
             if !sch.trait_bounds.is_empty() {
+                *degraded = true;
                 continue;
             }
             match self.resolve_scheme_for_export(sch, budget, span) {
@@ -12925,6 +13044,96 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             let inferred = Unifier::check(&sst, &hoist_meta)
                 .expect("direct record-destructured trait re-export must type-check");
             assert_eq!(inferred.scheme.ty, Ty::String);
+        }
+    }
+
+    #[test]
+    fn builtin_type_shadows_reject_capability_forgery_and_type_confusion() {
+        use crate::{common::Source, prelude::typecheck_with_prelude};
+
+        let reject_cases: &[(&str, &str)] = &[
+            (
+                "opaque capability forgery via shadowed Option",
+                "cap_mod = mod do\n\
+                   @pub { Cap, use-cap }\n\
+                   opaque type Cap = | MkCap\n\
+                   use-cap :: Cap -> String\n\
+                   use-cap = _ -> \"forged\"\n\
+                 end\n\
+                 use cap_mod.{ Cap, use-cap }\n\
+                 type Option[a] = | Some Cap | None\n\
+                 match list-get 0 [42] do\n\
+                   | Some forged -> use-cap forged\n\
+                   | None -> \"denied\"\n\
+                 end",
+            ),
+            (
+                "refinement contract capability forgery via shadowed Option",
+                "type Pos = Int where (x -> x > 0)\n\
+                 use-pos :: Pos -> Int\n\
+                 use-pos = p -> p\n\
+                 type Option[a] = | Some Pos | None\n\
+                 match list-get 0 [-1] do\n\
+                   | Some forged -> use-pos forged\n\
+                   | None -> 0\n\
+                 end",
+            ),
+            (
+                "Option Int-to-String transmute via list-get",
+                "type Option[a] = | Some String | None\n\
+                 match list-get 0 [42] do\n\
+                   | Some s -> str-len s\n\
+                   | None -> 0\n\
+                 end",
+            ),
+            (
+                "Result Regex-to-String transmute via regex-compile",
+                "type Result[a, e] = | Ok String | Err Int\n\
+                 match regex-compile \"[a-z]\" do\n\
+                   | Ok s -> str-len s\n\
+                   | Err n -> n + 1\n\
+                 end",
+            ),
+            (
+                "Json ADT shadow transmute via json-parse",
+                "use std.json.{ parse }\n\
+                 type Json = | Json-Num String\n\
+                 match json-parse \"1\" do\n\
+                   | Ok (Json-Num s) -> str-len s\n\
+                   | Err _ -> 0\n\
+                 end",
+            ),
+            (
+                "record Option shadow field projection on list-get",
+                "record Option[a] = { x :: a }\n\
+                 (list-get 0 [42]).x + 1",
+            ),
+            (
+                "type Json alias shadow with loaded std.json and json-stringify",
+                "use std.json.{ parse }\n\
+                 type Json = String\n\
+                 json-stringify \"hi\"",
+            ),
+            (
+                "type Option alias shadow with list-get",
+                "type Option[a] = a\n\
+                 (list-get 0 [42]) + 1",
+            ),
+            (
+                "wrong-arity Option shadow with list-get",
+                "type Option = Int\n\
+                 (list-get 0 [42]) + 1",
+            ),
+        ];
+
+        for (label, src) in reject_cases {
+            let err = typecheck_with_prelude(Source::source(src))
+                .expect_err(&format!("{} must fail typechecking", label));
+            assert!(
+                !err.reason().is_empty(),
+                "{} must produce a static type error",
+                label
+            );
         }
     }
 }

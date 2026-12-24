@@ -780,47 +780,46 @@ impl Unifier {
         }
     }
 
-    /// Resolves `name` from `type_defs` (falling back to `canonical_type_defs`),
-    /// returning its exact `qualified_name` while recording session local-type
-    /// and canonical-type dependencies when bound in `type_defs`.
-    /// Overflows active session capture frames fail-closed when `name` is
-    /// absent from `type_defs` or resolves to a provenance-qualified user shadow
-    /// rather than the canonical built-in definition.
-    fn lookup_session_tracked_builtin_type_qname(&mut self, name: &str) -> Option<String> {
-        if let Some(def) = self.scopes.type_defs.get(name) {
-            Self::record_session_dep_lookup_on(
-                &mut self.scopes.session_dep_capture_stack,
-                name,
-                def,
-            );
-            Self::record_session_canonical_dep_lookup_on(
-                &mut self.scopes.session_dep_capture_stack,
-                def,
-            );
-            let qname = def.qualified_name().to_string();
-            if !self.scopes.session_dep_capture_stack.is_empty()
-                && (qname != name || qname.contains(crate::common::NOMINAL_PROVENANCE_SEP))
+    /// Resolves the canonical built-in nominal `Adt` or `Record` definition for
+    /// `name` with exact arity `expected_params` strictly from
+    /// `canonical_type_defs`, never consulting `type_defs` for user shadows or
+    /// renamed imports. Records a canonical dependency on active session
+    /// capture frames when found, or overflows active capture frames
+    /// fail-closed when the canonical definition is absent or mismatched.
+    fn lookup_session_tracked_builtin_type_qname(
+        &mut self,
+        name: &str,
+        expected_params: usize,
+    ) -> Option<String> {
+        if let Some(def) = self.scopes.canonical_type_defs.get(name) {
+            let qname = def.qualified_name();
+            let valid_nominal = match def {
+                super::TypeDef::Adt(adt) => adt.param_count == expected_params,
+                super::TypeDef::Record(rec) => rec.param_count == expected_params,
+                super::TypeDef::Alias { .. } | super::TypeDef::Contract { .. } => false,
+            };
+            if valid_nominal
+                && qname == name
+                && !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP)
             {
-                self.mark_session_dep_capture_overflow();
+                Self::record_session_canonical_dep_lookup_on(
+                    &mut self.scopes.session_dep_capture_stack,
+                    def,
+                );
+                return Some(name.to_string());
             }
-            return Some(qname);
         }
         if !self.scopes.session_dep_capture_stack.is_empty() {
             self.mark_session_dep_capture_overflow();
         }
-        self.scopes.canonical_type_defs.get(name).map(|def| {
-            Self::record_session_canonical_dep_lookup_on(
-                &mut self.scopes.session_dep_capture_stack,
-                def,
-            );
-            def.qualified_name().to_string()
-        })
+        None
     }
 
-    /// Nominal `Option a` when declared in scope (standard prelude), falling back
-    /// to a structural variant only for bare prelude-less compiler unit tests.
+    /// Nominal `Option a` when canonically declared in `canonical_type_defs`
+    /// (standard prelude), falling back to a structural variant only for bare
+    /// prelude-less compiler unit tests.
     pub(super) fn option_ty(&mut self, inner: Ty) -> Ty {
-        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Option") {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Option", 1) {
             Ty::Named(qname, vec![inner])
         } else {
             let mut fields = BTreeMap::new();
@@ -831,10 +830,11 @@ impl Unifier {
         }
     }
 
-    /// Nominal `Result a e` when declared in scope (standard prelude), falling back
-    /// to a structural variant only for bare prelude-less compiler unit tests.
+    /// Nominal `Result a e` when canonically declared in `canonical_type_defs`
+    /// (standard prelude), falling back to a structural variant only for bare
+    /// prelude-less compiler unit tests.
     pub(super) fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
-        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Result") {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Result", 2) {
             Ty::Named(qname, vec![ok, err])
         } else {
             let mut fields = BTreeMap::new();
@@ -846,7 +846,7 @@ impl Unifier {
     }
 
     fn named_or_fresh(&mut self, name: &str) -> Ty {
-        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname(name) {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname(name, 0) {
             Ty::Named(qname, Vec::new())
         } else {
             self.fresh_ty_var(VarKind::Any)
@@ -854,7 +854,7 @@ impl Unifier {
     }
 
     fn parse_error_ty(&mut self) -> Ty {
-        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Parse-Error") {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Parse-Error", 0) {
             return Ty::Named(qname, Vec::new());
         }
         let mut err_fields = BTreeMap::new();
@@ -871,7 +871,7 @@ impl Unifier {
     }
 
     fn grammar_opts_ty(&mut self) -> Ty {
-        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Grammar-Opts") {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Grammar-Opts", 0) {
             return Ty::Named(qname, Vec::new());
         }
         let mut opt_fields = BTreeMap::new();

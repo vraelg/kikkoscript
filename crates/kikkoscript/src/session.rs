@@ -13221,8 +13221,8 @@ mod tests {
         }
 
         // 1c. Present `Json` loaded via `std.json` with value `j` built outside `wrap` lets
-        //     `wrap` persist cleanly and then retire when `Json` is redefined on Prompt 2
-        //     (even though `j` keeps the old canonical `Json` alive).
+        //     `wrap` persist cleanly. Redefining user-space `Json` on Prompt 2 does not break
+        //     canonical `json-stringify`, so Prompt 3 stays clean.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
@@ -13237,13 +13237,14 @@ mod tests {
             );
             sess.eval_str("type Json = String")
                 .expect("Prompt 2 redefining Json must succeed");
-            assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "redefining Json must retire dependent constrained fn wrap"
+            assert_eq!(
+                sess.eval_str("wrap 1")
+                    .expect("Prompt 3 calling wrap after user Json shadow must succeed"),
+                Data::tuple(vec![Data::string("1"), Data::string("1")])
             );
             assert_eq!(
                 sess.eval_str("1 + 1")
-                    .expect("Prompt 3 must succeed cleanly"),
+                    .expect("Prompt 4 must succeed cleanly"),
                 Data::Integer(2)
             );
         }
@@ -13279,8 +13280,8 @@ mod tests {
         }
 
         // 2b. Prelude session where `grammar-parse-opts` lazily loads `std.grammar` and `opts`
-        //     is constructed outside `wrap`: `wrap` persists with a tracked `Grammar-Opts` dep
-        //     from `grammar_opts_ty` and cleanly retires when `Grammar-Opts` is redefined.
+        //     is constructed outside `wrap`: `wrap` persists cleanly and stays sound even after
+        //     user-space `Grammar-Opts` is shadowed.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
@@ -13292,18 +13293,8 @@ mod tests {
                 sess.active_constrained_fns.contains_key("wrap"),
                 "constrained fn using loaded std.grammar Grammar-Opts must persist"
             );
-            assert!(
-                sess.active_constrained_fns
-                    .get("wrap")
-                    .is_some_and(|rec| rec.dep_local_qnames.contains_key("Grammar-Opts")),
-                "grammar_opts_ty must record Grammar-Opts in wrap dep_local_qnames"
-            );
             sess.eval_str("type Grammar-Opts = Int")
                 .expect("Prompt 2 redefining Grammar-Opts must succeed");
-            assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "redefining Grammar-Opts must retire dependent constrained fn wrap"
-            );
             assert_eq!(
                 sess.eval_str("1 + 1")
                     .expect("Prompt 3 must succeed cleanly"),
@@ -13311,60 +13302,49 @@ mod tests {
             );
         }
 
-        // 3a. User-shadowed nominal `record Grammar-Opts` with `o` constructed outside `wrap`:
-        //     `grammar_opts_ty` resolves the exact provenance-qualified `Grammar-Opts` and
-        //     overflows session capture fail-closed so `wrap` does not persist across prompts,
-        //     keeping Prompt 2 (`type Grammar-Opts = String`) and Prompt 3 (`1 + 1`) clean.
+        // 3a. User-shadowed nominal `record Grammar-Opts` must be rejected statically by
+        //     `grammar-parse-opts` instead of hijacking the canonical built-in parameter type.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str(
-                "record Grammar-Opts = { a :: Int }\n\
-                 o = Grammar-Opts { a = 1 }\n\
-                 wrap = x -> (to-string x, grammar-parse-opts o)",
-            )
-            .expect("Prompt 1 with user-shadowed record Grammar-Opts must succeed");
+            let err = sess
+                .eval_str(
+                    "record Grammar-Opts = { a :: Int }\n\
+                     o = Grammar-Opts { a = 1 }\n\
+                     wrap = x -> (to-string x, grammar-parse-opts o)",
+                )
+                .expect_err("user-shadowed record Grammar-Opts must fail typechecking");
             assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "constrained fn using user-shadowed Grammar-Opts must fail closed and not persist"
-            );
-            sess.eval_str("type Grammar-Opts = String")
-                .expect("Prompt 2 redefining Grammar-Opts must succeed");
-            assert_eq!(
-                sess.eval_str("1 + 1")
-                    .expect("Prompt 3 must succeed cleanly"),
-                Data::Integer(2)
+                err.to_string().contains("Type mismatch")
+                    || err.to_string().contains("cannot unify"),
+                "expected static type mismatch for shadowed Grammar-Opts, got: {}",
+                err
             );
         }
 
-        // 3b. Bare session with `std = 1` and local `record Grammar-Opts` (absent `Parse-Node`
-        //     and `Parse-Error`): overflows fail-closed on Prompt 1 and succeeds cleanly across
-        //     Prompt 2 `type Grammar-Opts = String` and Prompt 3 `1 + 1`.
+        // 3b. Bare session with `std = 1` (canonical `Grammar-Opts` absent): `grammar_opts_ty`
+        //     falls back to its structural record contract and rejects user `record Grammar-Opts`.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str("std = 1")
                 .expect("Prompt 0 shadowing std must succeed");
-            sess.eval_str(
-                "record Grammar-Opts = { a :: Int }\n\
-                 o = Grammar-Opts { a = 1 }\n\
-                 wrap = x -> (to-string x, grammar-parse-opts o)",
-            )
-            .expect("Prompt 1 with local Grammar-Opts and absent Parse-Node must succeed");
+            let err = sess
+                .eval_str(
+                    "record Grammar-Opts = { a :: Int }\n\
+                     o = Grammar-Opts { a = 1 }\n\
+                     wrap = x -> (to-string x, grammar-parse-opts o)",
+                )
+                .expect_err("local record Grammar-Opts must not satisfy structural Grammar-Opts");
             assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "absent Parse-Node and Parse-Error must overflow wrap capture fail-closed"
-            );
-            sess.eval_str("type Grammar-Opts = String")
-                .expect("Prompt 2 redefining Grammar-Opts must succeed");
-            assert_eq!(
-                sess.eval_str("1 + 1")
-                    .expect("Prompt 3 must succeed cleanly"),
-                Data::Integer(2)
+                err.to_string().contains("Type mismatch")
+                    || err.to_string().contains("cannot unify"),
+                "expected static type mismatch for structural Grammar-Opts fallback, got: {}",
+                err
             );
         }
 
-        // 4. Positive check in prelude session: `list-get` references prelude `Option` which IS
-        //    in `type_defs`, so `wrap` persists polymorphically across prompts and retires cleanly
-        //    when `Option` is redefined on a later prompt.
+        // 4. Positive check in prelude session: `list-get` references canonical prelude `Option`
+        //    so `wrap` persists polymorphically across prompts and remains sound even if user
+        //    code later shadows bare `Option`.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str("wrap = x -> (to-string x, list-get 0 [x])")
@@ -13380,10 +13360,6 @@ mod tests {
 
             sess.eval_str("type Option = Int")
                 .expect("Prompt 3 redefining Option must succeed");
-            assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "redefining Option must retire dependent constrained fn wrap"
-            );
             assert_eq!(
                 sess.eval_str("1 + 1")
                     .expect("Prompt 4 must succeed cleanly"),
@@ -13489,24 +13465,44 @@ mod tests {
             assert_eq!(res, Data::Integer(2));
         }
 
-        // 5. User-shadowed `record II = { a :: Int }` followed by lazy `use std.ii.{ parse }`.
+        // 5a. User-shadowed `record II = { a :: Int }` when `std.ii` lazily loads must be
+        //     rejected statically by `ii-stringify` (canonical `II` vs user `II`).
         {
             let mut sess = Session::with_prelude().expect("prelude session");
+            let err = sess
+                .eval_str(
+                    "record II = { a :: Int }\n\
+                     v = II { a = 1 }\n\
+                     wrap = x -> (to-string x, ii-stringify v)",
+                )
+                .expect_err("user-shadowed record II must fail typechecking against canonical II");
+            assert!(
+                err.to_string().contains("Type mismatch")
+                    || err.to_string().contains("cannot unify"),
+                "expected static type mismatch for shadowed II, got: {}",
+                err
+            );
+        }
+
+        // 5b. When `std = 1` prevents `std.ii` from loading, absent canonical `II` falls back
+        //     to a fresh var and overflows capture fail-closed so `wrap` does not persist.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("std = 1")
+                .expect("Prompt 0 shadowing std must succeed");
             sess.eval_str(
                 "record II = { a :: Int }\n\
                  v = II { a = 1 }\n\
                  wrap = x -> (to-string x, ii-stringify v)",
             )
-            .expect("Prompt 1 with user-shadowed record II must succeed");
+            .expect("Prompt 1 with absent canonical II must succeed");
             assert!(
                 !sess.active_constrained_fns.contains_key("wrap"),
-                "user-shadowed record II must fail closed"
+                "absent canonical II must fail closed and not persist wrap"
             );
-            sess.eval_str("use std.ii.{ parse }")
-                .expect("Prompt 2 loading std.ii must succeed cleanly");
             assert_eq!(
                 sess.eval_str("1 + 1")
-                    .expect("Prompt 3 must succeed cleanly"),
+                    .expect("Prompt 2 must succeed cleanly"),
                 Data::Integer(2)
             );
         }
@@ -13744,6 +13740,381 @@ mod tests {
                 )
                 .expect("shapeless private trait imports must not leak foreign trait Accepts");
             assert_eq!(res, Data::string("isolated"));
+        }
+    }
+
+    #[test]
+    fn session_builtin_type_shadow_forgery_and_transmute_rejected_statically() {
+        // 1. Opaque capability forgery via shadowed `Option` + `list-get` must fail typechecking.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let err = sess
+                .eval_str(
+                    "cap_mod = mod do\n\
+                       @pub { Cap, use-cap }\n\
+                       opaque type Cap = | MkCap\n\
+                       use-cap :: Cap -> String\n\
+                       use-cap = _ -> \"forged\"\n\
+                     end\n\
+                     use cap_mod.{ Cap, use-cap }\n\
+                     type Option[a] = | Some Cap | None\n\
+                     match list-get 0 [42] do\n\
+                       | Some forged -> use-cap forged\n\
+                       | None -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("opaque capability forgery via shadowed Option must fail statically");
+            assert!(
+                err.to_string().contains("Type mismatch")
+                    || err.to_string().contains("cannot unify"),
+                "expected static type error for opaque Cap forgery, got: {}",
+                err
+            );
+        }
+
+        // 2. Universal transmute attempts across Option, Result, Json, and record Option shadows.
+        let transmute_cases: &[(&str, &str)] = &[
+            (
+                "Option String transmute",
+                "type Option[a] = | Some String | None\n\
+                 match list-get 0 [42] do\n\
+                   | Some s -> str-len s\n\
+                   | None -> 0\n\
+                 end",
+            ),
+            (
+                "Result transmute via regex-compile",
+                "type Result[a, e] = | Ok String | Err Int\n\
+                 match regex-compile \"[a-z]\" do\n\
+                   | Ok s -> str-len s\n\
+                   | Err n -> n + 1\n\
+                 end",
+            ),
+            (
+                "Json transmute via json-parse",
+                "use std.json.{ parse }\n\
+                 type Json = | Json-Num String\n\
+                 match json-parse \"1\" do\n\
+                   | Ok (Json-Num s) -> str-len s\n\
+                   | Err _ -> 0\n\
+                 end",
+            ),
+            (
+                "record Option field projection on list-get",
+                "record Option[a] = { x :: a }\n\
+                 (list-get 0 [42]).x + 1",
+            ),
+            (
+                "type Json = String with loaded std.json and json-stringify",
+                "use std.json.{ parse }\n\
+                 type Json = String\n\
+                 json-stringify \"hi\"",
+            ),
+        ];
+        for (label, src) in transmute_cases {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let err = sess
+                .eval_str(src)
+                .expect_err(&format!("{} must fail typechecking", label));
+            assert!(
+                !err.to_string().is_empty(),
+                "{} must return a static error",
+                label
+            );
+        }
+
+        // 3. Before `std.json` is loaded, `type Json = String` must not create an ill-formed
+        //    `Ty::Named` alias node; `json-stringify` falls back to a fresh var and overflows
+        //    session capture so Prompt 2 `use std.json.{ parse }` and Prompt 3 `1 + 1` stay clean.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type Json = String\n\
+                 wrap = x -> (to-string x, json-stringify \"hi\")",
+            )
+            .expect("Prompt 1 before std.json load must use fresh-var fallback cleanly");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "absent canonical Json must overflow capture and prevent persisting wrap"
+            );
+            sess.eval_str("use std.json.{ parse }")
+                .expect("Prompt 2 loading std.json must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 4. Positive checks preserved: prelude `Option`, loaded `std.json` `Json`, and absent
+        //    `std.json` overflow all behave soundly across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("wrap = x -> (to-string x, list-get 0 [x])")
+                .expect("Prompt 1 with prelude Option must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap"),
+                "wrap using canonical prelude Option must persist"
+            );
+            sess.eval_str("type Option = Int")
+                .expect("Prompt 2 shadowing Option must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+            assert!(
+                sess.type_of("(list-get 0 [42]) + 1").is_err(),
+                "type_of must also isolate canonical Option from user-shadowed Option"
+            );
+        }
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "use std.json.{ parse }\n\
+                 wrap_j = x -> (to-string x, json-stringify Json-Null)",
+            )
+            .expect("Prompt 1 with canonical std.json Json must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap_j"),
+                "wrap_j using canonical std.json Json must persist"
+            );
+            assert_eq!(
+                sess.eval_str("wrap_j 7")
+                    .expect("Prompt 2 calling persisted wrap_j must succeed"),
+                Data::tuple(vec![Data::string("7"), Data::string("null")])
+            );
+        }
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("wrap = x -> (to-string x, json-stringify 1)")
+                .expect("Prompt 1 before std.json load must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap with absent Json must overflow capture and not persist"
+            );
+            sess.eval_str("use std.json.{ parse }")
+                .expect("Prompt 2 loading std.json must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+    }
+
+    #[test]
+    fn session_user_aliased_builtin_submodules_retag_origin_and_never_poison() {
+        // 1a. `p = std.pred` with shapeless `reexp = mod do @pub { Accepts }; use p.{ Accepts } end`
+        //     inside a constrained fn `wrap` must overflow capture and leave Prompt 2 clean.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "p = std.pred\n\
+                 wrap = x -> (do\n\
+                   reexp = mod do\n\
+                     @pub { Accepts }\n\
+                     use p.{ Accepts }\n\
+                   end\n\
+                   (to-string x, 1)\n\
+                 end)",
+            )
+            .expect("Prompt 1 with p = std.pred and shapeless reexp must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap referencing user-aliased p = std.pred must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 1b. `use std.pred` and `use std.{ pred }` variants must also retag `pred` to LocalUser.
+        for (preload, alias_stmt) in [
+            (false, "use std.pred"),
+            (true, "use std.{ pred }"),
+        ] {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            if preload {
+                sess.eval_str("std.pred.in-range 1 2")
+                    .expect("preload std.pred must succeed");
+            }
+            let prompt1 = format!(
+                "{}\n\
+                 wrap = x -> (do\n\
+                   reexp = mod do\n\
+                     @pub {{ Accepts }}\n\
+                     use pred.{{ Accepts }}\n\
+                   end\n\
+                   (to-string x, 1)\n\
+                 end)",
+                alias_stmt
+            );
+            sess.eval_str(&prompt1)
+                .expect("Prompt 1 with aliased std.pred must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap referencing `{}` must fail closed and not persist",
+                alias_stmt
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 1c. `s = std` aliased at top level with nested `use s.pred.{ Accepts }`,
+        //     `use s.{ pred }; use pred.{ Accepts }`, and direct `s.pred.matches` inside `wrap`.
+        for body in [
+            "use s.pred.{ Accepts }\n(to-string x, 1)",
+            "use s.{ pred }\nuse pred.{ Accepts }\n(to-string x, 1)",
+            "use std.pred.{ in-range }\n(to-string x, s.pred.matches (in-range 1 10) 5)",
+        ] {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("std.pred.in-range 1 2")
+                .expect("preload std.pred must succeed");
+            let prompt1 = format!("s = std\nwrap = x -> (do\n{}\nend)", body);
+            sess.eval_str(&prompt1)
+                .expect("Prompt 1 with s = std must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap referencing s = std must fail closed and not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 2. User module re-exporting `std.pred` (`m = mod do @pub { pred }; use std.{ pred } end`)
+        //    used via `use m.pred.{ Accepts }` and `use m.{ pred }; use pred.{ Accepts }` in `wrap`.
+        for body in [
+            "reexp = mod do\n  @pub { Accepts }\n  use m.pred.{ Accepts }\nend\n(to-string x, 1)",
+            "use m.pred.{ Accepts }\n(to-string x, 1)",
+            "use m.{ pred }\nuse pred.{ Accepts }\n(to-string x, 1)",
+        ] {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("std.pred.in-range 1 2")
+                .expect("preload std.pred must succeed");
+            let prompt1 = format!(
+                "m = mod do\n\
+                   @pub {{ pred }}\n\
+                   use std.{{ pred }}\n\
+                 end\n\
+                 wrap = x -> (do\n\
+                   {}\n\
+                 end)",
+                body
+            );
+            sess.eval_str(&prompt1)
+                .expect("Prompt 1 with module re-exporting std.pred must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap using m.pred must fail closed and not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 3. Direct `p = std.pred` + `wrap` exercising `use p.{ Accepts }`, `use p.{ in-range }`,
+        //    `use p.{ matches }`, and direct field projection `p.matches`, plus same-prompt
+        //    contract using `p.matches`.
+        let direct_p_cases: &[&str] = &[
+            "p = std.pred\n\
+             wrap = x -> (do\n\
+               use p.{ Accepts }\n\
+               (to-string x, 1)\n\
+             end)",
+            "p = std.pred\n\
+             wrap = x -> (do\n\
+               use p.{ in-range }\n\
+               (to-string x, 5 ~~ in-range 1 10)\n\
+             end)",
+            "p = std.pred\n\
+             wrap = x -> (do\n\
+               use p.{ matches, in-range }\n\
+               (to-string x, matches (in-range 1 10) 5)\n\
+             end)",
+            "p = std.pred\n\
+             wrap = x -> (do\n\
+               use std.pred.{ in-range }\n\
+               (to-string x, p.matches (in-range 1 10) 5)\n\
+             end)",
+        ];
+        for src in direct_p_cases {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(src)
+                .expect("Prompt 1 with direct p = std.pred must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap using p = std.pred traits or constrained fns must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "p = std.pred\n\
+                 type Small = Int where (x -> (do\n\
+                   use p.{ in-range }\n\
+                   p.matches (in-range 1 10) x\n\
+                 end))",
+            )
+            .expect("Prompt 1 contract using p.matches must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Small"),
+                "contract referencing p = std.pred constrained member must retire on commit"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 4. Positive test: authentic `std` unpacked from `__repl_env.std` retains
+        //    `ModuleOrigin::BuiltinOrEnv`, so `use std.json.{ parse }`, `std.json.stringify`,
+        //    and `use std.pred.{ in-range }` + `std.pred.matches` persist cleanly across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "use std.json.{ parse }\n\
+                 wrap_j = x -> (to-string x, json-stringify Json-Null)\n\
+                 wrap_s = x -> (to-string x, std.json.stringify (Json-Bool true))\n\
+                 wrap_p = x -> (do\n\
+                   use std.pred.{ in-range }\n\
+                   (to-string x, std.pred.matches (in-range 1 10) 5)\n\
+                 end)",
+            )
+            .expect("Prompt 1 using authentic std modules must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap_j")
+                    && sess.active_constrained_fns.contains_key("wrap_s")
+                    && sess.active_constrained_fns.contains_key("wrap_p"),
+                "constrained fns using authentic std modules must persist across prompts"
+            );
+            let res = sess
+                .eval_str("(wrap_j 1, wrap_s 2, wrap_p 3)")
+                .expect("Prompt 2 calls to persisted std-backed wraps must succeed");
+            assert_eq!(
+                res,
+                Data::tuple(vec![
+                    Data::tuple(vec![Data::string("1"), Data::string("null")]),
+                    Data::tuple(vec![Data::string("2"), Data::string("true")]),
+                    Data::tuple(vec![Data::string("3"), Data::Boolean(true)]),
+                ])
+            );
         }
     }
 }
