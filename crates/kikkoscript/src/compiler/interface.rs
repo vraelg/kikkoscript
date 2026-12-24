@@ -32,8 +32,8 @@ use crate::{
 pub(crate) const DEP_PARAM_PREFIX: &str = "__kikko_dep_";
 
 /// Returns `true` if `name` falls inside the compiler's reserved synthetic
-/// identifier namespace (`__kikko_*`, `__repl_env`, internal opaque sentinel
-/// type names, or names containing `NOMINAL_PROVENANCE_SEP`).
+/// identifier namespace (`__kikko_*`, `__repl_env`, `__repl_result`, internal
+/// opaque sentinel type names, or names containing `NOMINAL_PROVENANCE_SEP`).
 /// Rejected in guest source parsing and host global registration so user code
 /// can never spoof synthetic wrapper parameters, alias dependency records, or
 /// forge internal nominal sentinel types (while preserving compiler-synthesized
@@ -44,6 +44,7 @@ pub(crate) const DEP_PARAM_PREFIX: &str = "__kikko_dep_";
 pub(crate) fn is_reserved_compiler_ident(name: &str) -> bool {
     name.starts_with("__kikko_")
         || name == "__repl_env"
+        || name == "__repl_result"
         || name == "__StdMapPathModule"
         || name == "__OpaqueSessionValue"
         || name == crate::compiler::unify::STD_MAP_PATH_MODULE_TY_NAME

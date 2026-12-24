@@ -3218,6 +3218,7 @@ impl Unifier {
                 }
                 None => continue,
             };
+            let is_from_export = matches!(rebind_src, TypeDefRebindSource::FromExport(_));
             let mut updated = match rebind_src {
                 TypeDefRebindSource::FromScope(cost) => {
                     Self::debit_resolve_type_budget(
@@ -3237,7 +3238,11 @@ impl Unifier {
                 }
             };
             if Self::set_contract_access(&mut updated, access, field_name) {
-                self.insert_scoped_type_def_rebind(cname.clone(), updated);
+                if is_from_export {
+                    self.insert_scoped_type_def(cname.clone(), updated);
+                } else {
+                    self.insert_scoped_type_def_rebind(cname.clone(), updated);
+                }
             }
         }
         for (sub_name, sub_exports) in &exports.nested {
@@ -3609,7 +3614,6 @@ impl Unifier {
         for rec in self.scopes.decl_undo_stack.get(mod_undo_len..).unwrap_or(&[]) {
             match &rec.entry {
                 super::DeclUndoEntry::TraitDef(name, prev) => {
-                    mod_declared_trait_names.insert(name.clone());
                     if seen_trait_names.insert(name.clone()) && prev.is_none() {
                         new_trait_names.push(name.clone());
                     }
@@ -3619,8 +3623,7 @@ impl Unifier {
                         new_effect_alias_names.push(name.clone());
                     }
                 }
-                super::DeclUndoEntry::TypeDef(name, _)
-                | super::DeclUndoEntry::TypeDefRebind(name, _) => {
+                super::DeclUndoEntry::TypeDef(name, _) => {
                     mod_declared_type_names.insert(name.clone());
                 }
                 super::DeclUndoEntry::CanonicalTypeDef(qname, prev) => {
@@ -3797,7 +3800,9 @@ impl Unifier {
                 .map(|(t, _)| t.clone())
                 .collect();
             mod_traits.traits.retain(|tname, _| {
-                exported_name_set.contains(tname.as_str()) || exported_method_traits.contains(tname)
+                (exported_name_set.contains(tname.as_str())
+                    && mod_declared_trait_names.contains(tname))
+                    || exported_method_traits.contains(tname)
             });
 
             // Collect `@pub`-exported traits (including shadowed/renamed ones),

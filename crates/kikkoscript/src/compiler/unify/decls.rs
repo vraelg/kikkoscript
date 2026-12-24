@@ -5449,6 +5449,12 @@ impl Unifier {
                     name,
                     tdef,
                 );
+                if !def.qualified_name.is_empty() {
+                    Self::record_session_canonical_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        tdef,
+                    );
+                }
                 def.clone()
             }
             _ => {
@@ -6214,6 +6220,83 @@ mod w12a_decls_tests {
         assert!(
             captured.deps.is_empty(),
             "R11-B-F4: failed sealed opaque record lookup must not record deps"
+        );
+        assert!(
+            captured.canonical_deps.is_empty(),
+            "failed sealed opaque record lookup must not record canonical_deps"
+        );
+    }
+
+    #[test]
+    fn instantiate_record_def_records_canonical_dep_when_unsealed() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let open_qname = format!("OpenRec{}root.m0", crate::common::NOMINAL_PROVENANCE_SEP);
+        let rec_def = crate::compiler::unify::RecordDef {
+            name: "OpenRec".to_string(),
+            qualified_name: open_qname.clone(),
+            param_count: 0,
+            fields: vec![("a".to_string(), PortableTypeExpr::Int)],
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        };
+        u.scopes
+            .type_defs
+            .insert("OpenRec".to_string(), TypeDef::Record(rec_def.clone()));
+        u.scopes
+            .canonical_type_defs
+            .insert(open_qname.clone(), TypeDef::Record(rec_def));
+
+        u.push_session_dep_capture(Some("Checked".to_string()), None);
+        let _ = u
+            .instantiate_record_def("OpenRec", &span)
+            .expect("unsealed nominal record lookup must succeed");
+        let frame = u
+            .pop_session_dep_capture()
+            .expect("session dep capture frame must be present");
+        let captured = frame.into_captured();
+        assert_eq!(
+            captured.deps.get("OpenRec"),
+            Some(&(open_qname.clone(), false)),
+            "unsealed record lookup must record local type dependency"
+        );
+        assert_eq!(
+            captured.canonical_deps.get(&open_qname),
+            Some(&false),
+            "unsealed record lookup must also record canonical type dependency"
+        );
+
+        let sealed_qname = format!("SealedRec{}root.m1", crate::common::NOMINAL_PROVENANCE_SEP);
+        let sealed_def = crate::compiler::unify::RecordDef {
+            name: "SealedRec".to_string(),
+            qualified_name: sealed_qname.clone(),
+            param_count: 0,
+            fields: vec![("a".to_string(), PortableTypeExpr::Int)],
+            is_opaque: true,
+            sealed: true,
+            contract: None,
+        };
+        u.scopes
+            .type_defs
+            .insert("SealedRec".to_string(), TypeDef::Record(sealed_def.clone()));
+        u.scopes
+            .canonical_type_defs
+            .insert(sealed_qname, TypeDef::Record(sealed_def));
+        u.push_session_dep_capture(Some("Checked".to_string()), None);
+        let _ = u
+            .instantiate_record_def("SealedRec", &span)
+            .expect_err("sealed opaque record lookup must fail");
+        let sealed_frame = u
+            .pop_session_dep_capture()
+            .expect("session dep capture frame must be present");
+        let sealed_captured = sealed_frame.into_captured();
+        assert!(
+            sealed_captured.deps.is_empty() && sealed_captured.canonical_deps.is_empty(),
+            "sealed opaque record lookup must not record local or canonical deps"
         );
     }
 }

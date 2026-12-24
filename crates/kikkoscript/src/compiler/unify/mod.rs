@@ -5931,6 +5931,11 @@ impl Unifier {
         };
         let synthetic_repl_result_sym: Option<UniqueSymbol> = match &target.item {
             SST::Base(Base::Block(stmts)) => stmts.last().and_then(|last| match &last.item {
+                SST::Base(Base::Symbol(rs))
+                    if meta.symbol_names.get(rs).map(String::as_str) == Some("__repl_result") =>
+                {
+                    Some(*rs)
+                }
                 SST::Base(Base::Tuple(elems)) if elems.len() == 2 => {
                     match (&elems[0].item, &elems[1].item) {
                         (SST::Base(Base::Symbol(rs)), SST::Base(Base::Record(_)))
@@ -6048,6 +6053,9 @@ impl Unifier {
                         None
                     };
                     Self::walk_pattern_syms(pat, |sym| {
+                        if synthetic_repl_result_sym == Some(sym) {
+                            return;
+                        }
                         if let Some(name) = meta.symbol_names.get(&sym) {
                             if is_env_unpack {
                                 env_unpack_syms.insert(name.clone(), sym);
@@ -8166,19 +8174,16 @@ impl Unifier {
                 if self.scopes.canonical_type_defs.contains_key("Result") {
                     Ty::Named(name.clone(), vec![ok, err])
                 } else {
-                    let mut variants = BTreeMap::new();
-                    variants.insert(String::from("Ok"), ok);
-                    variants.insert(String::from("Err"), err);
-                    Ty::Variant(FieldRow::from_fields(
-                        variants,
-                        Some(self.fresh_field_row_var()),
-                    ))
+                    self.result_ty(ok, err)
                 }
             }
             Ty::Named(name, args) if name == "Tcp-Read" && args.is_empty() => {
                 if self.scopes.canonical_type_defs.contains_key("Tcp-Read") {
                     Ty::Named(name.clone(), Vec::new())
                 } else {
+                    if !self.scopes.session_dep_capture_stack.is_empty() {
+                        self.mark_session_dep_capture_overflow();
+                    }
                     let mut variants = BTreeMap::new();
                     variants.insert(String::from("Tcp-Data"), Ty::String);
                     variants.insert(String::from("Tcp-Eof"), Ty::Unit);
@@ -12561,5 +12566,148 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 tname
             );
         }
+    }
+
+    #[test]
+    fn extract_session_schemes_skips_synthetic_repl_result_in_pass1_and_pass2() {
+        use crate::common::{Lit, Source, Span, Spanned};
+        use crate::compiler::{Desugarer, Hoister, Lexer, Parser, Reader};
+        use crate::construct::symbol::SharedSymbol;
+        use crate::construct::tree::{Base, Pattern, AST};
+
+        let src = Source::source("1 + 1");
+        let span = Span::point(&src, 0);
+        let tokens = Lexer::lex(src).expect("lex");
+        let tree = Reader::read(tokens).expect("read");
+        let mut syms: HashMap<String, SharedSymbol> = HashMap::new();
+        let body_ast = Parser::parse_with_symbols(tree, &mut syms).expect("parse");
+        let env_sym = {
+            let next = SharedSymbol(syms.len());
+            syms.insert("__repl_env".to_string(), next);
+            next
+        };
+        let res_sym = {
+            let next = SharedSymbol(syms.len());
+            syms.insert("__repl_result".to_string(), next);
+            next
+        };
+
+        // Pass 1 tail shape: bare trailing `Base::Symbol(res_sym)`.
+        let pass1_stmts = vec![
+            Spanned::new(
+                AST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(res_sym), span.clone()),
+                    body_ast.clone(),
+                )),
+                span.clone(),
+            ),
+            Spanned::new(AST::Base(Base::Symbol(res_sym)), span.clone()),
+        ];
+        let pass1_lambda = Spanned::new(
+            AST::Lambda(crate::construct::tree::Lambda::new(
+                Spanned::new(Pattern::Symbol(env_sym), span.clone()),
+                Spanned::new(AST::Base(Base::Block(pass1_stmts)), span.clone()),
+            )),
+            span.clone(),
+        );
+        let pass1_cst = Desugarer::desugar(pass1_lambda).expect("desugar pass1");
+        let (pass1_sst, _, pass1_meta) =
+            Hoister::hoist_with_meta(pass1_cst, syms.clone()).expect("hoist pass1");
+        let mut globals = BTreeMap::new();
+        globals.insert("__repl_env".to_string(), Ty::Record(FieldRow::Empty));
+        let env_schemes = HashMap::new();
+        let env_mod_schemes = HashMap::new();
+        let exports = vec!["__repl_result".to_string()];
+        let prov = SessionProvenance {
+            next_local_mod_id: 0,
+            next_decl_scope_id: 0,
+            next_top_type_id: 0,
+            next_effect_id: 100,
+            is_session: true,
+            is_builtin_std: false,
+            pinned_type_qnames: None,
+        };
+        let (_, _, _, _, extracted_p1) = Unifier::check_session_with_env_schemes(
+            &pass1_sst,
+            &pass1_meta,
+            &globals,
+            "__repl_env",
+            &env_schemes,
+            &env_mod_schemes,
+            None,
+            Some(&exports),
+            prov,
+            0,
+        )
+        .expect("pass1 check must succeed");
+        assert!(
+            !extracted_p1.top_level_shadowed_names.contains("__repl_result"),
+            "Pass 1 bare __repl_result tail must not appear in top_level_shadowed_names"
+        );
+        assert!(
+            !extracted_p1.top_level_rebound_names.contains("__repl_result"),
+            "Pass 1 bare __repl_result tail must not appear in top_level_rebound_names"
+        );
+        assert!(
+            !extracted_p1
+                .replayable_constrained_fn_names
+                .contains("__repl_result"),
+            "Pass 1 bare __repl_result tail must not appear in replayable_constrained_fn_names"
+        );
+
+        // Pass 2 tail shape: trailing 2-tuple `(Symbol(res_sym), Record(_))`.
+        let pass2_stmts = vec![
+            Spanned::new(
+                AST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(res_sym), span.clone()),
+                    Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                )),
+                span.clone(),
+            ),
+            Spanned::new(
+                AST::Base(Base::Tuple(vec![
+                    Spanned::new(AST::Base(Base::Symbol(res_sym)), span.clone()),
+                    Spanned::new(AST::Base(Base::Record(Vec::new())), span.clone()),
+                ])),
+                span.clone(),
+            ),
+        ];
+        let pass2_lambda = Spanned::new(
+            AST::Lambda(crate::construct::tree::Lambda::new(
+                Spanned::new(Pattern::Symbol(env_sym), span.clone()),
+                Spanned::new(AST::Base(Base::Block(pass2_stmts)), span.clone()),
+            )),
+            span,
+        );
+        let pass2_cst = Desugarer::desugar(pass2_lambda).expect("desugar pass2");
+        let (pass2_sst, _, pass2_meta) =
+            Hoister::hoist_with_meta(pass2_cst, syms).expect("hoist pass2");
+        let (_, _, _, _, extracted_p2) = Unifier::check_session_with_env_schemes(
+            &pass2_sst,
+            &pass2_meta,
+            &globals,
+            "__repl_env",
+            &env_schemes,
+            &env_mod_schemes,
+            None,
+            Some(&exports),
+            prov,
+            0,
+        )
+        .expect("pass2 check must succeed");
+        assert!(
+            !extracted_p2.top_level_shadowed_names.contains("__repl_result"),
+            "Pass 2 tuple __repl_result tail must not appear in top_level_shadowed_names"
+        );
+        assert!(
+            !extracted_p2.top_level_rebound_names.contains("__repl_result"),
+            "Pass 2 tuple __repl_result tail must not appear in top_level_rebound_names"
+        );
+        assert!(
+            !extracted_p2
+                .replayable_constrained_fn_names
+                .contains("__repl_result"),
+            "Pass 2 tuple __repl_result tail must not appear in replayable_constrained_fn_names"
+        );
     }
 }

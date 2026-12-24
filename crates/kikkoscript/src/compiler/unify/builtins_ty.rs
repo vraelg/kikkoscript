@@ -520,7 +520,7 @@ impl Unifier {
                 pure_fn(self, Ty::List(Box::new(a)), Ty::Int)
             }
             Builtin::JsonParse | Builtin::JsonParseExact => {
-                let json_ty = if self.scopes.type_defs.contains_key("Json") {
+                let json_ty = if self.has_session_tracked_type_def("Json") {
                     Ty::Named("Json".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -529,7 +529,7 @@ impl Unifier {
                 pure_fn(self, Ty::String, res)
             }
             Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
-                let json_ty = if self.scopes.type_defs.contains_key("Json") {
+                let json_ty = if self.has_session_tracked_type_def("Json") {
                     Ty::Named("Json".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -537,7 +537,7 @@ impl Unifier {
                 pure_fn(self, json_ty, Ty::String)
             }
             Builtin::IIParse => {
-                let ii_ty = if self.scopes.type_defs.contains_key("II") {
+                let ii_ty = if self.has_session_tracked_type_def("II") {
                     Ty::Named("II".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -546,7 +546,7 @@ impl Unifier {
                 pure_fn(self, Ty::String, res)
             }
             Builtin::IIStringify | Builtin::IIStringifyPretty => {
-                let ii_ty = if self.scopes.type_defs.contains_key("II") {
+                let ii_ty = if self.has_session_tracked_type_def("II") {
                     Ty::Named("II".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -796,10 +796,53 @@ impl Unifier {
         }
     }
 
+    /// Checks whether `name` is currently bound in `type_defs` while recording
+    /// a session local-type dependency when present or overflowing active
+    /// session capture frames fail-closed when absent (so a later prompt
+    /// declaring or importing `name` cannot alter this built-in's inferred
+    /// signature during replay).
+    fn has_session_tracked_type_def(&mut self, name: &str) -> bool {
+        if let Some(def) = self.scopes.type_defs.get(name) {
+            Self::record_session_dep_lookup_on(
+                &mut self.scopes.session_dep_capture_stack,
+                name,
+                def,
+            );
+            true
+        } else {
+            if !self.scopes.session_dep_capture_stack.is_empty() {
+                self.mark_session_dep_capture_overflow();
+            }
+            false
+        }
+    }
+
+    /// Resolves `name` from `type_defs` (falling back to `canonical_type_defs`)
+    /// while recording a session local-type dependency when bound in
+    /// `type_defs` or overflowing active session capture frames fail-closed
+    /// when absent from `type_defs`.
+    fn lookup_session_tracked_builtin_type_qname(&mut self, name: &str) -> Option<String> {
+        if let Some(def) = self.scopes.type_defs.get(name) {
+            Self::record_session_dep_lookup_on(
+                &mut self.scopes.session_dep_capture_stack,
+                name,
+                def,
+            );
+            return Some(def.qualified_name().to_string());
+        }
+        if !self.scopes.session_dep_capture_stack.is_empty() {
+            self.mark_session_dep_capture_overflow();
+        }
+        self.scopes
+            .canonical_type_defs
+            .get(name)
+            .map(|def| def.qualified_name().to_string())
+    }
+
     /// Nominal `Option a` when declared in scope (standard prelude), falling back
     /// to a structural variant only for bare prelude-less compiler unit tests.
     pub(super) fn option_ty(&mut self, inner: Ty) -> Ty {
-        if self.scopes.type_defs.contains_key("Option") {
+        if self.has_session_tracked_type_def("Option") {
             Ty::Named("Option".to_string(), vec![inner])
         } else {
             let mut fields = BTreeMap::new();
@@ -812,8 +855,8 @@ impl Unifier {
 
     /// Nominal `Result a e` when declared in scope (standard prelude), falling back
     /// to a structural variant only for bare prelude-less compiler unit tests.
-    fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
-        if self.scopes.type_defs.contains_key("Result") {
+    pub(super) fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
+        if self.has_session_tracked_type_def("Result") {
             Ty::Named("Result".to_string(), vec![ok, err])
         } else {
             let mut fields = BTreeMap::new();
@@ -825,26 +868,16 @@ impl Unifier {
     }
 
     fn named_or_fresh(&mut self, name: &str) -> Ty {
-        if let Some(def) = self
-            .scopes
-            .type_defs
-            .get(name)
-            .or_else(|| self.scopes.canonical_type_defs.get(name))
-        {
-            Ty::Named(def.qualified_name().to_string(), Vec::new())
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname(name) {
+            Ty::Named(qname, Vec::new())
         } else {
             self.fresh_ty_var(VarKind::Any)
         }
     }
 
-    fn parse_error_ty(&self) -> Ty {
-        if let Some(def) = self
-            .scopes
-            .type_defs
-            .get("Parse-Error")
-            .or_else(|| self.scopes.canonical_type_defs.get("Parse-Error"))
-        {
-            return Ty::Named(def.qualified_name().to_string(), Vec::new());
+    fn parse_error_ty(&mut self) -> Ty {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Parse-Error") {
+            return Ty::Named(qname, Vec::new());
         }
         let mut err_fields = BTreeMap::new();
         err_fields.insert("kind".to_string(), Ty::String);
@@ -859,14 +892,9 @@ impl Unifier {
         Ty::Record(FieldRow::from_fields(err_fields, None))
     }
 
-    fn grammar_opts_ty(&self) -> Ty {
-        if let Some(def) = self
-            .scopes
-            .type_defs
-            .get("Grammar-Opts")
-            .or_else(|| self.scopes.canonical_type_defs.get("Grammar-Opts"))
-        {
-            return Ty::Named(def.qualified_name().to_string(), Vec::new());
+    fn grammar_opts_ty(&mut self) -> Ty {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Grammar-Opts") {
+            return Ty::Named(qname, Vec::new());
         }
         let mut opt_fields = BTreeMap::new();
         opt_fields.insert("max-depth".to_string(), Ty::Int);
