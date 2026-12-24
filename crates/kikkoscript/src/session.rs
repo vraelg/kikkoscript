@@ -22,10 +22,10 @@ use crate::{
     compat::*,
     compiler::{
         ast_contains_effect_or_signal, compile_session_wrapper, typecheck_ast,
-        interface::PortableTypeDef,
+        interface::{PortableTypeDef, PortableTypeExpr},
         unify::{
             has_std_map_path_exports, opaque_session_value_ty, std_map_path_module_ty,
-            SessionModuleSchemes, REPL_STD_MAP_PATH_SOURCE,
+            SessionModuleSchemes, MAX_SESSION_CANONICAL_TYPE_DEFS, REPL_STD_MAP_PATH_SOURCE,
         },
         Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
@@ -898,8 +898,19 @@ pub struct Session {
     /// without raw-AST `TypeDecl` replay.
     env_type_defs: BTreeMap<String, PortableTypeDef>,
     /// Supporting provenance-qualified canonical `PortableTypeDef`s referenced
-    /// by `env_type_defs`.
+    /// by `env_type_defs`, `env_schemes`, and `env_module_schemes`.
     env_canonical_type_defs: BTreeMap<String, PortableTypeDef>,
+    /// Bare unconstrained top-level `effect` declarations persisted across
+    /// prompts so subsequent prompts allocate fresh monomorphic `EffectHandle`s
+    /// registered in `effect_tag_handles` without polymorphic generalization.
+    env_unconstrained_effects: HashSet<String>,
+    /// Monotonic counter generating globally disjoint inline-module provenance
+    /// tags (`root.m<N>`) across all prompts (reset only in [`Session::clear`]).
+    next_local_mod_id: usize,
+    /// Monotonic counter generating globally disjoint nested lexical
+    /// declaration-scope provenance tags (`root.s<N>`) across all prompts
+    /// (reset only in [`Session::clear`]).
+    next_decl_scope_id: usize,
     /// Committed declaration sources kept purely for zero-execution static
     /// `:type` inference across prompts, paired with the live top-level
     /// function name when the prompt was a single pure function definition.
@@ -945,6 +956,9 @@ impl Default for Session {
             env_module_schemes: HashMap::new(),
             env_type_defs: BTreeMap::new(),
             env_canonical_type_defs: BTreeMap::new(),
+            env_unconstrained_effects: HashSet::new(),
+            next_local_mod_id: 0,
+            next_decl_scope_id: 0,
             type_history: Vec::new(),
             prelude_names: HashSet::new(),
             std_map_path_names: HashMap::new(),
@@ -1120,6 +1134,9 @@ impl Session {
         self.env_module_schemes.clear();
         self.env_type_defs.clear();
         self.env_canonical_type_defs.clear();
+        self.env_unconstrained_effects.clear();
+        self.next_local_mod_id = 0;
+        self.next_decl_scope_id = 0;
         self.type_history.clear();
         self.prelude_names.clear();
         self.std_map_path_names.clear();
@@ -1419,6 +1436,9 @@ impl Session {
                             self.prelude_names.insert(k.clone());
                         }
                     }
+                    self.next_local_mod_id = self.next_local_mod_id.max(cached.next_local_mod_id);
+                    self.next_decl_scope_id =
+                        self.next_decl_scope_id.max(cached.next_decl_scope_id);
                     for decl in &cached.decl_sources {
                         let is_base = base_prelude
                             .decl_sources
@@ -1488,6 +1508,9 @@ impl Session {
                             self.prelude_names.insert(k.clone());
                         }
                     }
+                    self.next_local_mod_id = self.next_local_mod_id.max(isolated.next_local_mod_id);
+                    self.next_decl_scope_id =
+                        self.next_decl_scope_id.max(isolated.next_decl_scope_id);
                     for decl in &isolated.decl_sources {
                         let is_base = base_prelude
                             .decl_sources
@@ -1588,6 +1611,7 @@ impl Session {
         let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
         let mut new_std_map_path_imports: HashMap<String, u8> = HashMap::new();
         let mut local_mod_exports: HashMap<String, InlineModExportSummary> = HashMap::new();
+        let mut mod_analysis_steps = 0usize;
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
         let mut top_level_type_decl_names: Vec<String> = Vec::new();
         let mut new_adt_ctors: Vec<(String, String)> = Vec::new();
@@ -1607,6 +1631,7 @@ impl Session {
                     while let Pattern::Typed(inner, _) = unwrapped {
                         unwrapped = &inner.item;
                     }
+                    let mut new_mod_summary: Option<(String, InlineModExportSummary)> = None;
                     if let Pattern::Symbol(sym) = unwrapped {
                         if let Some(name) = sym_to_name.get(sym) {
                             if matches!(&rhs.item, AST::Lambda(_)) {
@@ -1620,12 +1645,23 @@ impl Session {
                                     &local_mod_exports,
                                 );
                                 if !summary.is_empty() {
-                                    local_mod_exports.insert(name.clone(), summary);
-                                } else {
-                                    local_mod_exports.remove(name);
+                                    new_mod_summary = Some((name.clone(), summary));
                                 }
-                            } else {
-                                local_mod_exports.remove(name);
+                            } else if let Some((root, segs)) =
+                                extract_ast_mod_path(&rhs.item, &sym_to_name)
+                            {
+                                let mut src = local_mod_exports.get(root);
+                                for seg in segs {
+                                    src = src.and_then(|m| m.nested.get(seg));
+                                }
+                                if let Some(sub) = src.filter(|m| !m.is_empty()) {
+                                    if let Some(cloned) = clone_inline_mod_summary_budgeted(
+                                        sub,
+                                        &mut mod_analysis_steps,
+                                    ) {
+                                        new_mod_summary = Some((name.clone(), cloned));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1633,7 +1669,11 @@ impl Session {
                     collect_pattern_names(&pat.item, &sym_to_name, false, &mut stmt_bound);
                     for (name, is_mut) in stmt_bound {
                         new_std_map_path_imports.remove(&name);
+                        local_mod_exports.remove(&name);
                         newly_bound.insert(name, is_mut);
+                    }
+                    if let Some((target_name, summary)) = new_mod_summary {
+                        local_mod_exports.insert(target_name, summary);
                     }
                 }
                 AST::Base(Base::DeclareMut(pat, _)) => {
@@ -1641,11 +1681,13 @@ impl Session {
                     collect_pattern_names(&pat.item, &sym_to_name, true, &mut stmt_bound);
                     for (name, is_mut) in stmt_bound {
                         new_std_map_path_imports.remove(&name);
+                        local_mod_exports.remove(&name);
                         newly_bound.insert(name, is_mut);
                     }
                 }
                 AST::Base(Base::Effect(_, name)) => {
                     new_std_map_path_imports.remove(name);
+                    local_mod_exports.remove(name);
                     newly_bound.insert(name.clone(), false);
                 }
                 AST::Base(Base::EffectAlias(_, _)) => {
@@ -1655,9 +1697,11 @@ impl Session {
                     introduced_decls = true;
                     prompt_has_traits = true;
                     new_std_map_path_imports.remove(&decl.name);
+                    local_mod_exports.remove(&decl.name);
                     new_trait_names.push(decl.name.clone());
                     for m in &decl.methods {
                         new_std_map_path_imports.remove(&m.name);
+                        local_mod_exports.remove(&m.name);
                         new_trait_names.push(m.name.clone());
                     }
                 }
@@ -1706,7 +1750,23 @@ impl Session {
                     match &spec.items {
                         UseItems::Whole(local_sym) => {
                             if let Some(name) = sym_to_name.get(&local_sym.item) {
+                                let mut local_mod = local_mod_exports.get(&spec.root_name);
+                                for seg in &spec.path {
+                                    local_mod = local_mod.and_then(|m| m.nested.get(&seg.item));
+                                }
+                                let aliased_summary = local_mod
+                                    .filter(|m| !m.is_empty())
+                                    .and_then(|sub| {
+                                        clone_inline_mod_summary_budgeted(
+                                            sub,
+                                            &mut mod_analysis_steps,
+                                        )
+                                    });
                                 new_std_map_path_imports.remove(name);
+                                local_mod_exports.remove(name);
+                                if let Some(summary) = aliased_summary {
+                                    local_mod_exports.insert(name.clone(), summary);
+                                }
                                 newly_bound.insert(name.clone(), false);
                             }
                         }
@@ -1715,32 +1775,63 @@ impl Session {
                             for seg in &spec.path {
                                 local_mod = local_mod.and_then(|m| m.nested.get(&seg.item));
                             }
+                            let mut resolved_entries: Vec<(
+                                &String,
+                                String,
+                                bool,
+                                Option<InlineModExportSummary>,
+                            )> = Vec::with_capacity(entries.len());
                             for (orig_field, local_sym) in entries {
                                 if let Some(name) = sym_to_name.get(&local_sym.item) {
-                                    if local_mod
-                                        .is_some_and(|m| m.type_only_exports.contains(orig_field))
-                                    {
-                                        continue;
-                                    }
-                                    newly_bound.insert(name.clone(), false);
-                                    let kind = if is_builtin_std_map {
-                                        match orig_field.as_str() {
-                                            "get-in" | "map-get-in" => Some(1),
-                                            "assoc-in" | "map-assoc-in" => Some(2),
-                                            "update-in" | "map-update-in" => Some(3),
-                                            "deep-merge" => Some(4),
-                                            _ => None,
-                                        }
+                                    let is_type_only = local_mod
+                                        .is_some_and(|m| m.type_only_exports.contains(orig_field));
+                                    let nested_sub = if is_type_only {
+                                        None
                                     } else {
-                                        persisted_mod
-                                            .and_then(|m| m.std_map_path_exports.get(orig_field))
-                                            .copied()
+                                        local_mod
+                                            .and_then(|m| m.nested.get(orig_field))
+                                            .filter(|sub| !sub.is_empty())
+                                            .and_then(|sub| {
+                                                clone_inline_mod_summary_budgeted(
+                                                    sub,
+                                                    &mut mod_analysis_steps,
+                                                )
+                                            })
                                     };
-                                    if let Some(k) = kind {
-                                        new_std_map_path_imports.insert(name.clone(), k);
-                                    } else {
-                                        new_std_map_path_imports.remove(name);
+                                    resolved_entries.push((
+                                        orig_field,
+                                        name.clone(),
+                                        is_type_only,
+                                        nested_sub,
+                                    ));
+                                }
+                            }
+                            for (orig_field, name, is_type_only, nested_sub) in resolved_entries {
+                                if is_type_only {
+                                    continue;
+                                }
+                                local_mod_exports.remove(&name);
+                                if let Some(sub) = nested_sub {
+                                    local_mod_exports.insert(name.clone(), sub);
+                                }
+                                newly_bound.insert(name.clone(), false);
+                                let kind = if is_builtin_std_map {
+                                    match orig_field.as_str() {
+                                        "get-in" | "map-get-in" => Some(1),
+                                        "assoc-in" | "map-assoc-in" => Some(2),
+                                        "update-in" | "map-update-in" => Some(3),
+                                        "deep-merge" => Some(4),
+                                        _ => None,
                                     }
+                                } else {
+                                    persisted_mod
+                                        .and_then(|m| m.std_map_path_exports.get(orig_field))
+                                        .copied()
+                                };
+                                if let Some(k) = kind {
+                                    new_std_map_path_imports.insert(name, k);
+                                } else {
+                                    new_std_map_path_imports.remove(&name);
                                 }
                             }
                         }
@@ -1767,6 +1858,7 @@ impl Session {
             || !self.env_module_schemes.is_empty()
             || !self.env_type_defs.is_empty()
             || !self.env_canonical_type_defs.is_empty()
+            || !self.env_unconstrained_effects.is_empty()
             || !self.std_map_path_names.is_empty()
             || loaded_std.any();
 
@@ -1994,7 +2086,8 @@ impl Session {
         let effective_env_module_schemes = if needs_typecheck
             && (!self.std_map_path_names.is_empty()
                 || !self.env_type_defs.is_empty()
-                || !self.env_canonical_type_defs.is_empty())
+                || !self.env_canonical_type_defs.is_empty()
+                || !self.env_unconstrained_effects.is_empty())
         {
             let mut map = self.env_module_schemes.clone();
             map.insert(
@@ -2006,11 +2099,37 @@ impl Session {
                     truncated_opaque: false,
                     imported_type_defs: self.env_type_defs.clone(),
                     imported_canonical_type_defs: self.env_canonical_type_defs.clone(),
+                    unconstrained_effect_names: self.env_unconstrained_effects.clone(),
                 },
             );
             env_module_schemes_storage.insert(map)
         } else {
             &self.env_module_schemes
+        };
+        let mut effective_env_schemes_storage = None;
+        let effective_env_schemes = if needs_typecheck && loaded_std.any() {
+            let std_mods = crate::prelude::cached_std_modules(loaded_std);
+            let mut extra_schemes: Vec<(String, Scheme)> = Vec::new();
+            for (_, compiled) in &std_mods {
+                for (k, sch) in &compiled.interface.value_schemes {
+                    if k != "std"
+                        && self.prelude_names.contains(k)
+                        && !self.env_schemes.contains_key(k)
+                    {
+                        extra_schemes.push((k.clone(), sch.clone()));
+                    }
+                }
+            }
+            std_bundle_iface = Some(crate::prelude::build_std_bundle_interface(&std_mods));
+            if extra_schemes.is_empty() {
+                &self.env_schemes
+            } else {
+                let mut merged = self.env_schemes.clone();
+                merged.extend(extra_schemes);
+                effective_env_schemes_storage.insert(merged)
+            }
+        } else {
+            &self.env_schemes
         };
         if needs_typecheck {
             global_tys.insert(
@@ -2020,12 +2139,9 @@ impl Session {
                     &self.adt_ctors,
                     &self.env_module_schemes,
                     self.prelude_names.contains("std"),
+                    needs_typecheck,
                 ),
             );
-            if loaded_std.any() {
-                let std_mods = crate::prelude::cached_std_modules(loaded_std);
-                std_bundle_iface = Some(crate::prelude::build_std_bundle_interface(&std_mods));
-            }
         }
         let (outer_lambda, newly_constrained, extracted_schemes) = compile_session_wrapper(
             wrapper_stmts,
@@ -2035,11 +2151,12 @@ impl Session {
             user_span.clone(),
             symbols,
             &global_tys,
-            &self.env_schemes,
+            effective_env_schemes,
             effective_env_module_schemes,
             std_bundle_iface.as_ref(),
             float_spans,
             needs_typecheck,
+            (self.next_local_mod_id, self.next_decl_scope_id),
         )?;
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
             Data::Closure(c) => *c,
@@ -2103,9 +2220,21 @@ impl Session {
             other => unreachable!("Expected REPL (result, exports) Tuple, found {:?}", other),
         };
 
+        if needs_typecheck {
+            self.next_local_mod_id = self.next_local_mod_id.max(extracted_schemes.next_local_mod_id);
+            self.next_decl_scope_id = self
+                .next_decl_scope_id
+                .max(extracted_schemes.next_decl_scope_id);
+        }
+
         let mut newly_constrained_user: Vec<String> = Vec::new();
         for cname in newly_constrained {
-            if newly_bound.contains_key(&cname) {
+            let is_bound = if needs_typecheck {
+                extracted_schemes.top_level_rebound_names.contains(&cname)
+            } else {
+                newly_bound.contains_key(&cname)
+            };
+            if is_bound {
                 newly_constrained_user.push(cname);
             }
         }
@@ -2126,18 +2255,30 @@ impl Session {
             self.decl_sources.push(Arc::clone(&source));
         }
 
-        let introduced_bindings = !newly_bound.is_empty()
+        let has_rebound_bindings = if needs_typecheck {
+            !extracted_schemes.top_level_rebound_names.is_empty()
+        } else {
+            !newly_bound.is_empty()
+        };
+        let introduced_bindings = has_rebound_bindings
             || !new_macros.is_empty()
             || introduced_decls
             || !extracted_schemes.imported_type_defs.is_empty();
         let pure_live_fn_name = if single_stmt
             && top_level_lambda_defs.len() == 1
-            && newly_bound.len() == 1
             && !had_decl_to_persist
             && new_macros.is_empty()
-            && !newly_bound.values().next().copied().unwrap_or(true)
         {
-            top_level_lambda_defs.iter().next().cloned()
+            top_level_lambda_defs.iter().next().and_then(|fname| {
+                let single_immut = if needs_typecheck {
+                    extracted_schemes.top_level_rebound_names.len() == 1
+                        && extracted_schemes.top_level_rebound_names.contains(fname)
+                        && !extracted_schemes.top_level_mut_names.contains(fname)
+                } else {
+                    newly_bound.len() == 1 && !newly_bound.get(fname).copied().unwrap_or(true)
+                };
+                single_immut.then(|| fname.clone())
+            })
         } else {
             None
         };
@@ -2169,26 +2310,35 @@ impl Session {
         }
 
         // Ground-truth commit reconciliation over every binding committed into
-        // `self.values` (covering both pre-hoist `newly_bound` and `updated_map`).
-        let mut all_committed_names: BTreeSet<String> = newly_bound.keys().cloned().collect();
+        // `self.values`. When type-checking ran, rely strictly on Pass 1's
+        // hoisted `top_level_rebound_names` rather than pre-hoist `newly_bound`.
+        let mut all_committed_names: BTreeSet<String> = if needs_typecheck {
+            extracted_schemes
+                .top_level_rebound_names
+                .iter()
+                .cloned()
+                .collect()
+        } else {
+            newly_bound.keys().cloned().collect()
+        };
         for k in updated_map.keys() {
             all_committed_names.insert(k.to_string());
         }
         let rebound_names: Vec<String> = if needs_typecheck {
-            all_committed_names
+            extracted_schemes
+                .top_level_rebound_names
                 .iter()
-                .filter(|n| {
-                    newly_bound.contains_key(*n)
-                        || extracted_schemes.top_level_rebound_names.contains(*n)
-                })
                 .cloned()
                 .collect()
         } else {
             newly_bound.keys().cloned().collect()
         };
         for name in all_committed_names {
-            let is_rebound = newly_bound.contains_key(&name)
-                || (needs_typecheck && extracted_schemes.top_level_rebound_names.contains(&name));
+            let is_rebound = if needs_typecheck {
+                extracted_schemes.top_level_rebound_names.contains(&name)
+            } else {
+                newly_bound.contains_key(&name)
+            };
             let is_mut = if needs_typecheck {
                 extracted_schemes.top_level_mut_names.contains(&name)
             } else {
@@ -2201,6 +2351,7 @@ impl Session {
                 self.prelude_names.remove(&name);
                 self.env_schemes.remove(&name);
                 self.env_module_schemes.remove(&name);
+                self.env_unconstrained_effects.remove(&name);
             }
             if needs_typecheck {
                 if let Some(&kind) = extracted_schemes.std_map_path_exports.get(&name) {
@@ -2241,6 +2392,7 @@ impl Session {
             let is_mut = self.mutable_names.contains(&name);
             let mut_ok = !is_mut || (scheme.ty_vars.is_empty() && scheme.row_vars.is_empty());
             if mut_ok && !self.constrained_fn_names.contains(&name) {
+                self.env_unconstrained_effects.remove(&name);
                 self.env_schemes.insert(name, scheme);
             }
         }
@@ -2249,6 +2401,15 @@ impl Session {
                 self.env_module_schemes.insert(name, mod_schemes);
             }
         }
+        for eff_name in extracted_schemes.unconstrained_effect_names {
+            if !self.mutable_names.contains(&eff_name)
+                && !self.constrained_fn_names.contains(&eff_name)
+                && !self.env_schemes.contains_key(&eff_name)
+            {
+                self.env_unconstrained_effects.insert(eff_name);
+            }
+        }
+        self.prune_canonical_type_defs();
         merge_macro_module(&mut self.macros, new_macros);
         if introduced_bindings {
             self.type_history
@@ -2336,6 +2497,270 @@ impl Session {
             stmt
         }
     }
+
+    /// Prunes `env_canonical_type_defs` to entries transitively reachable from
+    /// live `env_type_defs`, `env_schemes`, and `env_module_schemes`, enforcing
+    /// the session-wide `MAX_SESSION_CANONICAL_TYPE_DEFS` cap.
+    fn prune_canonical_type_defs(&mut self) {
+        if self.env_canonical_type_defs.is_empty() {
+            return;
+        }
+        const MAX_PRUNE_STEPS: usize = 32_768;
+        let mut worklist: Vec<String> = Vec::new();
+        let mut queued: HashSet<String> = HashSet::new();
+        let mut steps = 0usize;
+
+        let collect_pte_seeds = |root: &PortableTypeExpr,
+                                 canonical: &BTreeMap<String, PortableTypeDef>,
+                                 worklist: &mut Vec<String>,
+                                 queued: &mut HashSet<String>,
+                                 steps: &mut usize| {
+            let mut stack: Vec<&PortableTypeExpr> = vec![root];
+            while let Some(cur) = stack.pop() {
+                *steps = steps.saturating_add(1);
+                if *steps > MAX_PRUNE_STEPS {
+                    break;
+                }
+                match cur {
+                    PortableTypeExpr::Named(name, args) => {
+                        if canonical.contains_key(name) && queued.insert(name.clone()) {
+                            worklist.push(name.clone());
+                        }
+                        for a in args {
+                            stack.push(a);
+                        }
+                    }
+                    PortableTypeExpr::List(e) | PortableTypeExpr::Neg(e) => stack.push(e),
+                    PortableTypeExpr::Tuple(xs)
+                    | PortableTypeExpr::Union(xs)
+                    | PortableTypeExpr::Intersection(xs) => {
+                        for x in xs {
+                            stack.push(x);
+                        }
+                    }
+                    PortableTypeExpr::Record { fields, .. } => {
+                        for (_, fte) in fields {
+                            stack.push(fte);
+                        }
+                    }
+                    PortableTypeExpr::Function { arg, ret, .. } => {
+                        stack.push(arg);
+                        stack.push(ret);
+                    }
+                    PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                        for hf in has_fields {
+                            for (_, fte) in &hf.fields {
+                                stack.push(fte);
+                            }
+                        }
+                        stack.push(ty);
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let collect_ptdef_seeds = |ptdef: &PortableTypeDef,
+                                   canonical: &BTreeMap<String, PortableTypeDef>,
+                                   worklist: &mut Vec<String>,
+                                   queued: &mut HashSet<String>,
+                                   steps: &mut usize| {
+            match ptdef {
+                PortableTypeDef::Adt(adt) => {
+                    if canonical.contains_key(&adt.qualified_name)
+                        && queued.insert(adt.qualified_name.clone())
+                    {
+                        worklist.push(adt.qualified_name.clone());
+                    }
+                    for payload in adt.constructors.values().flatten() {
+                        collect_pte_seeds(payload, canonical, worklist, queued, steps);
+                    }
+                }
+                PortableTypeDef::Record(rec) => {
+                    if canonical.contains_key(&rec.qualified_name)
+                        && queued.insert(rec.qualified_name.clone())
+                    {
+                        worklist.push(rec.qualified_name.clone());
+                    }
+                    for (_, fte) in &rec.fields {
+                        collect_pte_seeds(fte, canonical, worklist, queued, steps);
+                    }
+                }
+                PortableTypeDef::Alias {
+                    qualified_name,
+                    target,
+                    ..
+                } => {
+                    if canonical.contains_key(qualified_name)
+                        && queued.insert(qualified_name.clone())
+                    {
+                        worklist.push(qualified_name.clone());
+                    }
+                    collect_pte_seeds(target, canonical, worklist, queued, steps);
+                }
+                PortableTypeDef::Contract {
+                    qualified_name,
+                    base,
+                    ..
+                } => {
+                    if canonical.contains_key(qualified_name)
+                        && queued.insert(qualified_name.clone())
+                    {
+                        worklist.push(qualified_name.clone());
+                    }
+                    collect_pte_seeds(base, canonical, worklist, queued, steps);
+                }
+            }
+        };
+
+        let collect_scheme_seeds = |scheme: &Scheme,
+                                    canonical: &BTreeMap<String, PortableTypeDef>,
+                                    worklist: &mut Vec<String>,
+                                    queued: &mut HashSet<String>,
+                                    steps: &mut usize| {
+            let mut ty_stack: Vec<&Ty> = vec![&scheme.ty];
+            for (_, rc) in &scheme.record_constraints {
+                for fty in rc.fields.values() {
+                    ty_stack.push(fty);
+                }
+                if let Some(ref hom) = rc.homogeneous {
+                    ty_stack.push(hom);
+                }
+            }
+            for (_, hty) in &scheme.homogeneous_rows {
+                ty_stack.push(hty);
+            }
+            while let Some(cur) = ty_stack.pop() {
+                *steps = steps.saturating_add(1);
+                if *steps > MAX_PRUNE_STEPS {
+                    break;
+                }
+                match cur {
+                    Ty::Named(qname, args) => {
+                        if canonical.contains_key(qname) && queued.insert(qname.clone()) {
+                            worklist.push(qname.clone());
+                        }
+                        for a in args {
+                            ty_stack.push(a);
+                        }
+                    }
+                    Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => ty_stack.push(e),
+                    Ty::Map(k, v) => {
+                        ty_stack.push(k);
+                        ty_stack.push(v);
+                    }
+                    Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                        for x in xs {
+                            ty_stack.push(x);
+                        }
+                    }
+                    Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                        ty_stack.push(arg);
+                        ty_stack.push(ret);
+                    }
+                    Ty::Record(row) | Ty::Variant(row) => {
+                        let mut fr = row;
+                        while let FieldRow::Extend { ty, tail, .. } = fr {
+                            *steps = steps.saturating_add(1);
+                            if *steps > MAX_PRUNE_STEPS {
+                                break;
+                            }
+                            ty_stack.push(ty);
+                            fr = tail;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        for ptdef in self.env_type_defs.values() {
+            if steps > MAX_PRUNE_STEPS {
+                break;
+            }
+            collect_ptdef_seeds(
+                ptdef,
+                &self.env_canonical_type_defs,
+                &mut worklist,
+                &mut queued,
+                &mut steps,
+            );
+        }
+        let mut scheme_keys: Vec<&String> = self.env_schemes.keys().collect();
+        scheme_keys.sort();
+        for key in scheme_keys {
+            if steps > MAX_PRUNE_STEPS {
+                break;
+            }
+            if let Some(sch) = self.env_schemes.get(key) {
+                collect_scheme_seeds(
+                    sch,
+                    &self.env_canonical_type_defs,
+                    &mut worklist,
+                    &mut queued,
+                    &mut steps,
+                );
+            }
+        }
+        let mut mod_stack: Vec<(&SessionModuleSchemes, usize)> = Vec::new();
+        let mut mod_keys: Vec<&String> = self.env_module_schemes.keys().collect();
+        mod_keys.sort();
+        for key in mod_keys.into_iter().rev() {
+            if let Some(smods) = self.env_module_schemes.get(key) {
+                mod_stack.push((smods, 0));
+            }
+        }
+        while let Some((smods, depth)) = mod_stack.pop() {
+            if depth > 32 || steps > MAX_PRUNE_STEPS {
+                break;
+            }
+            let mut s_keys: Vec<&String> = smods.schemes.keys().collect();
+            s_keys.sort();
+            for sk in s_keys {
+                if steps > MAX_PRUNE_STEPS {
+                    break;
+                }
+                if let Some(sch) = smods.schemes.get(sk) {
+                    collect_scheme_seeds(
+                        sch,
+                        &self.env_canonical_type_defs,
+                        &mut worklist,
+                        &mut queued,
+                        &mut steps,
+                    );
+                }
+            }
+            let mut sub_keys: Vec<&String> = smods.nested.keys().collect();
+            sub_keys.sort();
+            for subk in sub_keys.into_iter().rev() {
+                if let Some(sub) = smods.nested.get(subk) {
+                    mod_stack.push((sub, depth + 1));
+                }
+            }
+        }
+
+        let mut reachable: HashSet<String> = HashSet::new();
+        while let Some(qname) = worklist.pop() {
+            if reachable.len() >= MAX_SESSION_CANONICAL_TYPE_DEFS || steps > MAX_PRUNE_STEPS {
+                break;
+            }
+            let Some(ptdef) = self.env_canonical_type_defs.get(&qname) else {
+                continue;
+            };
+            if !reachable.insert(qname) {
+                continue;
+            }
+            collect_ptdef_seeds(
+                ptdef,
+                &self.env_canonical_type_defs,
+                &mut worklist,
+                &mut queued,
+                &mut steps,
+            );
+        }
+        self.env_canonical_type_defs
+            .retain(|k, _| reachable.contains(k));
+    }
 }
 
 fn intern_sym(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> SharedSymbol {
@@ -2366,6 +2791,62 @@ impl InlineModExportSummary {
     fn is_empty(&self) -> bool {
         self.type_only_exports.is_empty() && self.nested.is_empty()
     }
+}
+
+fn extract_ast_mod_path<'a>(
+    mut expr: &'a AST,
+    sym_to_name: &'a HashMap<SharedSymbol, String>,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let mut rev_segs: Vec<&'a str> = Vec::new();
+    for _ in 0..=MAX_INLINE_MOD_ANALYSIS_DEPTH {
+        match expr {
+            AST::Base(Base::Symbol(sym)) => {
+                let root = sym_to_name.get(sym)?.as_str();
+                rev_segs.reverse();
+                return Some((root, rev_segs));
+            }
+            AST::Base(Base::Field(outer, field)) => {
+                rev_segs.push(field.as_str());
+                expr = &outer.item;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn inline_mod_summary_cost_capped(summary: &InlineModExportSummary, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut cost = 0usize;
+    let mut stack: Vec<&InlineModExportSummary> = vec![summary];
+    while let Some(cur) = stack.pop() {
+        cost = cost
+            .saturating_add(1)
+            .saturating_add(cur.type_only_exports.len())
+            .saturating_add(cur.nested.len());
+        if cost >= cap {
+            return cap;
+        }
+        for sub in cur.nested.values() {
+            stack.push(sub);
+        }
+    }
+    cost.min(cap)
+}
+
+fn clone_inline_mod_summary_budgeted(
+    summary: &InlineModExportSummary,
+    steps: &mut usize,
+) -> Option<InlineModExportSummary> {
+    let rem = MAX_INLINE_MOD_ANALYSIS_STEPS.saturating_sub(*steps);
+    let cost = inline_mod_summary_cost_capped(summary, rem.saturating_add(1));
+    *steps = steps.saturating_add(cost);
+    if *steps > MAX_INLINE_MOD_ANALYSIS_STEPS {
+        return None;
+    }
+    Some(summary.clone())
 }
 
 /// Analyzes direct top-level statements of an inline `mod do ... end` body in
@@ -2419,6 +2900,7 @@ fn analyze_inline_module_exports_inner(
                 while let Pattern::Typed(inner, _) = unwrapped {
                     unwrapped = &inner.item;
                 }
+                let mut new_nested_summary: Option<(String, InlineModExportSummary)> = None;
                 if let Pattern::Symbol(sym) = unwrapped {
                     if let Some(name) = sym_to_name.get(sym) {
                         if let AST::Base(Base::Module(sub_body, sub_vis)) = &rhs.item {
@@ -2432,15 +2914,24 @@ fn analyze_inline_module_exports_inner(
                                     depth + 1,
                                 )?;
                                 if !sub_summary.is_empty() {
-                                    local_nested.insert(name.clone(), sub_summary);
-                                } else {
-                                    local_nested.remove(name);
+                                    new_nested_summary = Some((name.clone(), sub_summary));
                                 }
-                            } else {
-                                local_nested.remove(name);
                             }
-                        } else {
-                            local_nested.remove(name);
+                        } else if let Some((root, segs)) =
+                            extract_ast_mod_path(&rhs.item, sym_to_name)
+                        {
+                            let mut src = if runtime_names.contains(root) {
+                                local_nested.get(root)
+                            } else {
+                                outer_mods.get(root)
+                            };
+                            for seg in segs {
+                                src = src.and_then(|m| m.nested.get(seg));
+                            }
+                            if let Some(sub) = src.filter(|m| !m.is_empty()) {
+                                let cloned = clone_inline_mod_summary_budgeted(sub, steps)?;
+                                new_nested_summary = Some((name.clone(), cloned));
+                            }
                         }
                     }
                 }
@@ -2450,7 +2941,13 @@ fn analyze_inline_module_exports_inner(
                 if *steps > MAX_INLINE_MOD_ANALYSIS_STEPS {
                     return None;
                 }
-                runtime_names.extend(names.into_keys());
+                for name in names.into_keys() {
+                    local_nested.remove(&name);
+                    runtime_names.insert(name);
+                }
+                if let Some((target_name, summary)) = new_nested_summary {
+                    local_nested.insert(target_name, summary);
+                }
             }
             AST::Base(Base::DeclareMut(pat, _)) => {
                 let mut names = BTreeMap::new();
@@ -2470,57 +2967,95 @@ fn analyze_inline_module_exports_inner(
             }
             AST::Base(Base::Trait(decl)) => {
                 type_names.insert(decl.name.clone());
+                local_nested.remove(&decl.name);
                 runtime_names.insert(decl.name.clone());
                 for m in &decl.methods {
                     *steps = steps.saturating_add(1);
                     if *steps > MAX_INLINE_MOD_ANALYSIS_STEPS {
                         return None;
                     }
+                    local_nested.remove(&m.name);
                     runtime_names.insert(m.name.clone());
                 }
             }
-            AST::Base(Base::Use(spec)) => match &spec.items {
-                UseItems::Whole(local_sym) => {
-                    if let Some(name) = sym_to_name.get(&local_sym.item) {
-                        runtime_names.insert(name.clone());
-                        if spec.is_pub {
-                            has_pub = true;
-                            pub_entries.push((name.clone(), name.clone()));
-                        }
-                    }
+            AST::Base(Base::Use(spec)) => {
+                let mut src_mod = if runtime_names.contains(&spec.root_name) {
+                    local_nested.get(&spec.root_name)
+                } else {
+                    outer_mods.get(&spec.root_name)
+                };
+                for seg in &spec.path {
+                    src_mod = src_mod.and_then(|m| m.nested.get(&seg.item));
                 }
-                UseItems::Named(entries) => {
-                    let mut src_mod = local_nested
-                        .get(&spec.root_name)
-                        .or_else(|| outer_mods.get(&spec.root_name));
-                    for seg in &spec.path {
-                        src_mod = src_mod.and_then(|m| m.nested.get(&seg.item));
-                    }
-                    for (orig_field, local_sym) in entries {
-                        *steps = steps.saturating_add(1);
-                        if *steps > MAX_INLINE_MOD_ANALYSIS_STEPS {
-                            return None;
-                        }
+                match &spec.items {
+                    UseItems::Whole(local_sym) => {
                         if let Some(name) = sym_to_name.get(&local_sym.item) {
-                            if src_mod.is_some_and(|m| m.type_only_exports.contains(orig_field)) {
-                                type_names.insert(name.clone());
-                            } else {
-                                runtime_names.insert(name.clone());
+                            let aliased_summary = match src_mod.filter(|m| !m.is_empty()) {
+                                Some(sub) => Some(clone_inline_mod_summary_budgeted(sub, steps)?),
+                                None => None,
+                            };
+                            local_nested.remove(name);
+                            if let Some(summary) = aliased_summary {
+                                local_nested.insert(name.clone(), summary);
                             }
+                            runtime_names.insert(name.clone());
                             if spec.is_pub {
                                 has_pub = true;
                                 pub_entries.push((name.clone(), name.clone()));
                             }
                         }
                     }
-                }
-                UseItems::Wildcard => {
-                    has_wildcard_use = true;
-                    if spec.is_pub {
-                        has_pub = true;
+                    UseItems::Named(entries) => {
+                        let mut resolved_entries: Vec<(
+                            String,
+                            bool,
+                            Option<InlineModExportSummary>,
+                        )> = Vec::with_capacity(entries.len());
+                        for (orig_field, local_sym) in entries {
+                            *steps = steps.saturating_add(1);
+                            if *steps > MAX_INLINE_MOD_ANALYSIS_STEPS {
+                                return None;
+                            }
+                            if let Some(name) = sym_to_name.get(&local_sym.item) {
+                                let is_type_only = src_mod
+                                    .is_some_and(|m| m.type_only_exports.contains(orig_field));
+                                let nested_sub = if is_type_only {
+                                    None
+                                } else if let Some(sub) = src_mod
+                                    .and_then(|m| m.nested.get(orig_field))
+                                    .filter(|m| !m.is_empty())
+                                {
+                                    Some(clone_inline_mod_summary_budgeted(sub, steps)?)
+                                } else {
+                                    None
+                                };
+                                resolved_entries.push((name.clone(), is_type_only, nested_sub));
+                            }
+                        }
+                        for (name, is_type_only, nested_sub) in resolved_entries {
+                            if is_type_only {
+                                type_names.insert(name.clone());
+                            } else {
+                                local_nested.remove(&name);
+                                if let Some(sub) = nested_sub {
+                                    local_nested.insert(name.clone(), sub);
+                                }
+                                runtime_names.insert(name.clone());
+                            }
+                            if spec.is_pub {
+                                has_pub = true;
+                                pub_entries.push((name.clone(), name));
+                            }
+                        }
+                    }
+                    UseItems::Wildcard => {
+                        has_wildcard_use = true;
+                        if spec.is_pub {
+                            has_pub = true;
+                        }
                     }
                 }
-            },
+            }
             AST::Base(Base::Pub(entries)) => {
                 has_pub = true;
                 for (local, exported) in entries.iter() {
@@ -2564,7 +3099,8 @@ fn analyze_inline_module_exports_inner(
                 exported_types.insert(exported.clone());
             }
             if let Some(sub) = local_nested.get(&local) {
-                exported_nested.insert(exported, sub.clone());
+                let cloned = clone_inline_mod_summary_budgeted(sub, steps)?;
+                exported_nested.insert(exported, cloned);
             }
         }
         for rn in exported_runtime {
@@ -2674,15 +3210,16 @@ fn infer_session_env_ty(
     adt_ctors: &HashMap<String, String>,
     env_module_schemes: &HashMap<String, SessionModuleSchemes>,
     has_builtin_std: bool,
+    strict_typecheck: bool,
 ) -> Ty {
     let mut fields = BTreeMap::new();
     for (name, val) in values {
         let ty = if let Some(smods) = env_module_schemes.get(name) {
-            infer_module_data_template_ty(val, adt_ctors, smods)
+            infer_module_data_template_ty(val, adt_ctors, smods, strict_typecheck)
         } else if has_builtin_std && name == "std" {
-            infer_std_root_template_ty(val, adt_ctors)
+            infer_std_root_template_ty(val, adt_ctors, strict_typecheck)
         } else {
-            infer_data_template_ty(val, adt_ctors, false)
+            infer_data_template_ty(val, adt_ctors, false, strict_typecheck)
         };
         fields.insert(name.clone(), ty);
     }
@@ -2693,6 +3230,7 @@ fn infer_module_data_template_ty(
     data: &Data,
     adt_ctors: &HashMap<String, String>,
     smods: &SessionModuleSchemes,
+    strict_typecheck: bool,
 ) -> Ty {
     if smods.truncated_opaque || has_std_map_path_exports(&smods.std_map_path_exports) {
         return std_map_path_module_ty();
@@ -2701,28 +3239,29 @@ fn infer_module_data_template_ty(
         let mut fields = BTreeMap::new();
         for (k, v) in map.iter() {
             let fty = if let Some(sub) = smods.nested.get(k) {
-                infer_module_data_template_ty(v, adt_ctors, sub)
+                infer_module_data_template_ty(v, adt_ctors, sub, strict_typecheck)
             } else if let Some(sch) = smods.schemes.get(k) {
                 if sch.ty_vars.is_empty() && sch.row_vars.is_empty() && sch.trait_bounds.is_empty()
                 {
                     sch.ty.clone()
                 } else {
-                    infer_data_template_ty(v, adt_ctors, true)
+                    infer_data_template_ty(v, adt_ctors, true, strict_typecheck)
                 }
             } else {
-                infer_data_template_ty(v, adt_ctors, true)
+                infer_data_template_ty(v, adt_ctors, true, strict_typecheck)
             };
             fields.insert(k.clone(), fty);
         }
         Ty::Record(FieldRow::from_fields(fields, None))
     } else {
-        infer_data_template_ty(data, adt_ctors, false)
+        infer_data_template_ty(data, adt_ctors, false, strict_typecheck)
     }
 }
 
 fn infer_std_root_template_ty(
     data: &Data,
     adt_ctors: &HashMap<String, String>,
+    strict_typecheck: bool,
 ) -> Ty {
     if let Data::Record(map) = data {
         let mut fields = BTreeMap::new();
@@ -2730,13 +3269,13 @@ fn infer_std_root_template_ty(
             let fty = if k == "map" {
                 std_map_path_module_ty()
             } else {
-                infer_data_template_ty(v, adt_ctors, true)
+                infer_data_template_ty(v, adt_ctors, true, strict_typecheck)
             };
             fields.insert(k.clone(), fty);
         }
         Ty::Record(FieldRow::from_fields(fields, None))
     } else {
-        infer_data_template_ty(data, adt_ctors, false)
+        infer_data_template_ty(data, adt_ctors, false, strict_typecheck)
     }
 }
 
@@ -2744,7 +3283,9 @@ fn infer_data_template_ty(
     data: &Data,
     adt_ctors: &HashMap<String, String>,
     in_record: bool,
+    strict_typecheck: bool,
 ) -> Ty {
+    let fail_closed_opaque = in_record || strict_typecheck;
     match data {
         Data::Unit => Ty::Unit,
         Data::Integer(_) => Ty::Int,
@@ -2759,13 +3300,13 @@ fn infer_data_template_ty(
         Data::Tuple(elems) => Ty::Tuple(
             elems
                 .iter()
-                .map(|e| infer_data_template_ty(e, adt_ctors, in_record))
+                .map(|e| infer_data_template_ty(e, adt_ctors, in_record, strict_typecheck))
                 .collect(),
         ),
         Data::List(elems) => {
             let elem_ty = elems
                 .first()
-                .map(|e| infer_data_template_ty(e, adt_ctors, in_record))
+                .map(|e| infer_data_template_ty(e, adt_ctors, in_record, strict_typecheck))
                 .unwrap_or(Ty::Var(TyVarId(0)));
             Ty::List(Box::new(elem_ty))
         }
@@ -2775,8 +3316,8 @@ fn infer_data_template_ty(
                 .next()
                 .map(|(k, v)| {
                     (
-                        infer_data_template_ty(k, adt_ctors, in_record),
-                        infer_data_template_ty(v, adt_ctors, in_record),
+                        infer_data_template_ty(k, adt_ctors, in_record, strict_typecheck),
+                        infer_data_template_ty(v, adt_ctors, in_record, strict_typecheck),
                     )
                 })
                 .unwrap_or((Ty::Var(TyVarId(0)), Ty::Var(TyVarId(0))));
@@ -2786,44 +3327,50 @@ fn infer_data_template_ty(
             let elem_ty = elems
                 .iter()
                 .next()
-                .map(|e| infer_data_template_ty(e, adt_ctors, in_record))
+                .map(|e| infer_data_template_ty(e, adt_ctors, in_record, strict_typecheck))
                 .unwrap_or(Ty::Var(TyVarId(0)));
             Ty::Set(Box::new(elem_ty))
         }
         Data::Record(map) => {
             let fields = map
                 .iter()
-                .map(|(k, v)| (k.clone(), infer_data_template_ty(v, adt_ctors, true)))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        infer_data_template_ty(v, adt_ctors, true, strict_typecheck),
+                    )
+                })
                 .collect();
             Ty::Record(FieldRow::from_fields(fields, None))
         }
         Data::Label(lbl) => {
             if let Some(adt_name) = adt_ctors.get(lbl.0.as_str()) {
                 Ty::Named(adt_name.clone(), Vec::new())
-            } else if in_record {
+            } else if fail_closed_opaque {
                 opaque_session_value_ty()
             } else {
                 Ty::Var(TyVarId(0))
             }
         }
-        Data::Effect(eff) => Ty::EffectHandle {
-            tag: crate::common::EffectTag {
-                id: eff.0.raw().max(100),
-                name: eff.1.clone(),
-            },
-            arg: Box::new(Ty::Var(TyVarId(0))),
-            ret: Box::new(Ty::Var(TyVarId(0))),
-        },
-        Data::Closure(_)
-        | Data::Lambda(_)
-        | Data::Builtin(_)
-        | Data::PartialBuiltin(_)
-            if in_record =>
-        {
-            opaque_session_value_ty()
+        Data::Effect(eff) => {
+            if fail_closed_opaque {
+                opaque_session_value_ty()
+            } else {
+                Ty::EffectHandle {
+                    tag: crate::common::EffectTag {
+                        id: eff.0.raw().max(100),
+                        name: eff.1.clone(),
+                    },
+                    arg: Box::new(Ty::Var(TyVarId(0))),
+                    ret: Box::new(Ty::Var(TyVarId(0))),
+                }
+            }
         }
+        // Unschemed closures, lambdas, builtins, partial builtins, and other
+        // opaque runtime values fail closed to `opaque_session_value_ty()`
+        // inside records or whenever strict session type-checking is active.
         _ => {
-            if in_record {
+            if fail_closed_opaque {
                 opaque_session_value_ty()
             } else {
                 Ty::Var(TyVarId(0))
@@ -3793,7 +4340,7 @@ mod tests {
             );
             rec.insert("unknown".to_string(), Data::label("UnknownTag", Data::Unit));
             let rec_data = Data::record(rec);
-            let ty = infer_data_template_ty(&rec_data, &HashMap::new(), false);
+            let ty = infer_data_template_ty(&rec_data, &HashMap::new(), false, false);
             match ty {
                 Ty::Record(row) => {
                     let (fields, tail) = row.flatten();
@@ -3803,6 +4350,519 @@ mod tests {
                 }
                 other => panic!("expected Ty::Record, got {:?}", other),
             }
+            assert_eq!(
+                infer_data_template_ty(
+                    &Data::Builtin(crate::common::Builtin::MapGetIn),
+                    &HashMap::new(),
+                    false,
+                    true,
+                ),
+                opaque_session_value_ty()
+            );
+            assert_eq!(
+                infer_data_template_ty(
+                    &Data::label("UnknownTag", Data::Unit),
+                    &HashMap::new(),
+                    false,
+                    true,
+                ),
+                opaque_session_value_ty()
+            );
+            assert_eq!(
+                infer_data_template_ty(
+                    &Data::effect(crate::common::effect::EffectId::fresh(), "E"),
+                    &HashMap::new(),
+                    false,
+                    true,
+                ),
+                opaque_session_value_ty()
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r4_provenance_monotonicity_and_canonical_closure_regressions() {
+        // R4-A-H1 / R4-B-H1 Trigger A: `opaque type Vault` across prompts cannot collide.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { make, open }\n\
+                     opaque type Vault = | Secret Int\n\
+                     make = () -> Secret 42\n\
+                     open :: Vault -> Int = v -> match v do | Secret n -> n end\n\
+                 end\n\
+                 v1 = m1.make ()",
+            )
+            .expect("Trigger A Prompt 1 must succeed");
+            assert_eq!(
+                sess.eval_str("m1.open v1")
+                    .expect("Trigger A m1.open v1 must succeed across prompts"),
+                Data::Integer(42)
+            );
+            assert!(
+                sess.eval_str("match v1 do | Secret n -> n end").is_err(),
+                "Trigger A direct match on sealed opaque Vault must fail"
+            );
+            assert!(
+                sess.eval_str(
+                    "m2 = mod do\n\
+                         @pub { open }\n\
+                         opaque type Vault = | Secret String\n\
+                         open :: Vault -> Int = v -> match v do | Secret s -> str-len s end\n\
+                     end\n\
+                     m2.open v1",
+                )
+                .is_err(),
+                "Trigger A Prompt 2 opaque type Vault must not collide with Prompt 1 Vault"
+            );
+        }
+
+        // R4-A-H1 / R4-B-H1 Trigger B: `opaque record Token` across prompts cannot collide.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { make, read }\n\
+                     opaque record Token = { n :: Int }\n\
+                     make = () -> Token { n = 42 }\n\
+                     read :: Token -> Int = t -> t.n\n\
+                 end\n\
+                 t1 = m1.make ()",
+            )
+            .expect("Trigger B Prompt 1 must succeed");
+            assert_eq!(
+                sess.eval_str("m1.read t1")
+                    .expect("Trigger B m1.read t1 must succeed across prompts"),
+                Data::Integer(42)
+            );
+            assert!(
+                sess.eval_str("t1.n").is_err(),
+                "Trigger B direct field access on sealed opaque Token must fail"
+            );
+            assert!(
+                sess.eval_str(
+                    "m2 = mod do\n\
+                         @pub { read }\n\
+                         opaque record Token = { n :: String }\n\
+                         read :: Token -> Int = t -> str-len t.n\n\
+                     end\n\
+                     m2.read t1",
+                )
+                .is_err(),
+                "Trigger B Prompt 2 opaque record Token must not collide with Prompt 1 Token"
+            );
+        }
+
+        // R4-B-H1 Trigger C: contracted `Pos` / `Alias` and contracted `record Box`
+        // stay disjoint across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { make, read }\n\
+                     type Pos = Int where (x -> x > 0)\n\
+                     record Box = { n :: Pos }\n\
+                     make = () -> Box { n = 5 }\n\
+                     read :: Box -> Int = b -> b.n\n\
+                 end\n\
+                 b1 = m1.make ()",
+            )
+            .expect("Trigger C1 Prompt 1 must succeed");
+            assert_eq!(
+                sess.eval_str("m1.read b1")
+                    .expect("Trigger C1 m1.read b1 must succeed across prompts"),
+                Data::Integer(5)
+            );
+            assert!(
+                sess.eval_str("b1.n").is_err(),
+                "Trigger C1 contracted Box canonical stub must stay sealed across prompts"
+            );
+            assert!(
+                sess.eval_str(
+                    "m2 = mod do\n\
+                         @pub { mk }\n\
+                         record Box = { n :: Int }\n\
+                         mk = () -> Box { n = -5 }\n\
+                     end\n\
+                     m1.read (m2.mk ())",
+                )
+                .is_err(),
+                "Trigger C1 Prompt 2 uncontracted Box must not collide with Prompt 1 contracted Box"
+            );
+
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str(
+                    "m1 = mod do\n\
+                         @pub { make, take }\n\
+                         type Pos = Int where (x -> x > 0)\n\
+                         type Alias = Pos\n\
+                         make = () -> 5 :: Alias\n\
+                         take :: Alias -> Int can Condition = p -> p\n\
+                     end",
+                )
+                .expect("Trigger C2 Prompt 1 must succeed");
+            assert_eq!(
+                sess2
+                    .eval_str("m1.take (m1.make ())")
+                    .expect("Trigger C2 m1.take (m1.make ()) must succeed"),
+                Data::Integer(5)
+            );
+            assert!(
+                sess2
+                    .eval_str(
+                        "m2 = mod do\n\
+                             @pub { fake }\n\
+                             type Pos = Int\n\
+                             type Alias = Pos\n\
+                             fake :: Int -> Alias = x -> x\n\
+                         end\n\
+                         m1.take (m2.fake (-5))",
+                    )
+                    .is_err(),
+                "Trigger C2 Prompt 2 uncontracted Pos/Alias must not satisfy Prompt 1 contracted Alias"
+            );
+        }
+
+        // R4-B-H1 Trigger D: local `do ... end` block `Box` provenance stays disjoint across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "b1 = do\n\
+                     record Box = { x :: Int }\n\
+                     Box { x = 42 }\n\
+                 end",
+            )
+            .expect("Trigger D Prompt 1 local block Box must succeed");
+            assert!(
+                sess.eval_str(
+                    "do\n\
+                         record Box = { x :: String }\n\
+                         f :: Box -> Int = b -> str-len b.x\n\
+                         f b1\n\
+                     end",
+                )
+                .is_err(),
+                "Trigger D Prompt 2 local block Box must not collide with Prompt 1 local block Box"
+            );
+        }
+
+        // R4-B-H1 Trigger E: benign cross-prompt field access `b1.x` and `m1.make ().x`
+        // without explicit `use m1.{ Box }`, while still rejecting cross-module collisions.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { make }\n\
+                     record Box = { x :: Int }\n\
+                     make = () -> Box { x = 42 }\n\
+                 end\n\
+                 b1 = m1.make ()",
+            )
+            .expect("Trigger E Prompt 1 must succeed");
+            assert_eq!(
+                sess.eval_str("b1.x")
+                    .expect("Trigger E benign cross-prompt b1.x must succeed"),
+                Data::Integer(42)
+            );
+            assert_eq!(
+                sess.eval_str("(m1.make ()).x")
+                    .expect("Trigger E benign cross-prompt (m1.make ()).x must succeed"),
+                Data::Integer(42)
+            );
+            assert!(
+                sess.eval_str(
+                    "m2 = mod do\n\
+                         @pub { read }\n\
+                         record Box = { x :: String }\n\
+                         read :: Box -> Int = b -> str-len b.x\n\
+                     end\n\
+                     m2.read b1",
+                )
+                .is_err(),
+                "Trigger E Prompt 2 Box must still stay nominal-disjoint from Prompt 1 Box"
+            );
+
+            assert!(sess.next_local_mod_id > 0);
+            assert!(sess.next_decl_scope_id > 0);
+            sess.clear();
+            assert_eq!(sess.next_local_mod_id, 0);
+            assert_eq!(sess.next_decl_scope_id, 0);
+        }
+    }
+
+    #[test]
+    fn w12a_r4_generative_effects_pruning_and_prehoist_shadowing_regressions() {
+        // R4-A-H2: `effect Leak` + `run` handling `Leak () -> k.resume std.map` must
+        // fail closed across prompts (never dropping to `forall a. a`).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect Leak\n\
+                 run = f -> handle f () with k do\n\
+                     | Leak () -> k.resume std.map\n\
+                 end",
+            )
+            .expect("R4-A-H2 Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "run (() -> do\n\
+                         r :: { get-in :: List[Keyword] -> Map[Keyword, Int] -> Option[Int] } = Leak ()\n\
+                         r.get-in [] { :a 1 }\n\
+                     end)",
+                )
+                .is_err(),
+                "R4-A-H2 Prompt 2 calling run with Leak returning std.map must fail statically"
+            );
+            assert!(
+                sess.eval_str("Leak ()").is_err(),
+                "R4-A-H2 constrained Leak handle must remain opaque on Prompt 2"
+            );
+        }
+
+        // R4-A-H2 variant: non-std.map generative effect handler (`closed_safe == false`)
+        // and module-exported effect handler both fail closed across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect Secret\n\
+                 run = f -> handle f () with k do\n\
+                     | Secret () -> k.resume 42\n\
+                 end\n\
+                 m = mod do\n\
+                     @pub { run }\n\
+                     run = f -> handle f () with k do\n\
+                         | Secret () -> k.resume 42\n\
+                     end\n\
+                 end",
+            )
+            .expect("R4-A-H2 Secret Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "run (() -> do\n\
+                         s :: String = Secret ()\n\
+                         str-len s\n\
+                     end)",
+                )
+                .is_err(),
+                "R4-A-H2 non-std.map generative effect handler must fail closed on Prompt 2"
+            );
+            assert!(
+                sess.eval_str(
+                    "m.run (() -> do\n\
+                         s :: String = Secret ()\n\
+                         str-len s\n\
+                     end)",
+                )
+                .is_err(),
+                "R4-A-H2 module-exported generative effect handler must fail closed on Prompt 2"
+            );
+        }
+
+        // R4-A-H2 variant: bare unconstrained `effect Ask` stays monomorphic on Prompt 2,
+        // rejecting polymorphic `handle` casts of `std.map` while preserving host-handled calls.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("effect Ask")
+                .expect("bare unconstrained effect Ask must succeed");
+            assert!(
+                sess.eval_str(
+                    "r :: { get-in :: List[Keyword] -> Map[Keyword, Int] -> Option[Int] } =\n\
+                         handle (Ask ()) with k do\n\
+                             | Ask () -> k.resume std.map\n\
+                         end\n\
+                     r",
+                )
+                .is_err(),
+                "bare persisted effect Ask must be monomorphic on Prompt 2 and reject std.map cast"
+            );
+        }
+
+        // R4-A-H2: closed monomorphic `mut` persistable shapes persist cleanly across
+        // prompts, while open-effect unannotated `mut` closures fail closed.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Box = { x :: Int }\n\
+                 mut f :: Int -> Int = x -> x + 1\n\
+                 mut r = Box { x = 1 }\n\
+                 mut open-fn = x -> x + 1",
+            )
+            .expect("Prompt 1 mut monomorphic bindings must succeed");
+            assert_eq!(
+                sess.eval_str("f 5")
+                    .expect("Prompt 2 calling closed mut monomorphic fn must succeed"),
+                Data::Integer(6)
+            );
+            sess.eval_str("f := x -> x * 2")
+                .expect("Prompt 3 reassigning closed mut monomorphic fn must succeed");
+            assert_eq!(
+                sess.eval_str("f 5")
+                    .expect("Prompt 4 calling reassigned closed mut fn must succeed"),
+                Data::Integer(10)
+            );
+            assert!(
+                sess.eval_str("effect Leak\nf := x -> do _ = Leak ()\nx end")
+                    .is_err(),
+                "persisted pure mut fn must reject effectful reassignment across prompts"
+            );
+            assert_eq!(
+                sess.eval_str("r := Box { x = 7 }\nr.x")
+                    .expect("Prompt 5 mut nominal record must persist cleanly"),
+                Data::Integer(7)
+            );
+            assert!(
+                sess.eval_str("open-fn 5").is_err(),
+                "unannotated mut closure with open effect row must fail closed across prompts"
+            );
+        }
+
+        // R4-A-M1: repeated prompts rebinding `m` and `use m.{ R }` keep
+        // `env_canonical_type_defs` pruned to O(live defs).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            for i in 0..25 {
+                let code = format!(
+                    "m = mod do\n\
+                         @pub {{ R, make }}\n\
+                         record R = {{ x :: Int }}\n\
+                         make = () -> R {{ x = {} }}\n\
+                     end\n\
+                     use m.{{ R }}",
+                    i
+                );
+                sess.eval_str(&code)
+                    .expect("repeated module/type rebinding prompt must succeed");
+            }
+            assert!(
+                sess.env_canonical_type_defs.len() <= 2,
+                "env_canonical_type_defs must stay bounded O(live defs), found {}",
+                sess.env_canonical_type_defs.len()
+            );
+            assert_eq!(
+                sess.eval_str("r :: R = m.make ()\nr.x")
+                    .expect("live rebound R must still work after 25 prompts"),
+                Data::Integer(24)
+            );
+        }
+
+        // R4-B-M1 Trigger A: top-level `mut m` shadow and destructuring `Base::Assign` shadow.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("v = 1")
+                .expect("R4-B-M1 Trigger A Prompt 1 must succeed");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { T }\n\
+                     type T = | T Int\n\
+                 end\n\
+                 mut m = mod do\n\
+                     @pub { x as T }\n\
+                     x = 99\n\
+                 end\n\
+                 use m.{ T as v }",
+            )
+            .expect("R4-B-M1 Trigger A Prompt 2 must succeed");
+            assert_eq!(
+                sess.eval_str("v")
+                    .expect("R4-B-M1 Trigger A Prompt 3 must observe rebound v == 99"),
+                Data::Integer(99)
+            );
+
+            sess.eval_str(
+                "d = mod do\n\
+                     @pub { T }\n\
+                     type T = | T Int\n\
+                 end\n\
+                 (d, _) = (mod do\n\
+                     @pub { x as T }\n\
+                     x = 77\n\
+                 end, 0)\n\
+                 use d.{ T as v }",
+            )
+            .expect("R4-B-M1 destructuring shadow prompt must succeed");
+            assert_eq!(
+                sess.eval_str("v")
+                    .expect("destructuring shadow must observe rebound v == 77"),
+                Data::Integer(77)
+            );
+        }
+
+        // R4-B-M1 Trigger B: nested `outer_mods` shadow inside `outer`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "inner = mod do\n\
+                     @pub { T }\n\
+                     type T = | T Int\n\
+                 end\n\
+                 outer = mod do\n\
+                     inner = mod do\n\
+                         @pub { x as T }\n\
+                         x = 99\n\
+                     end\n\
+                     @pub use inner.{ T }\n\
+                 end\n\
+                 use outer.{ T as v }",
+            )
+            .expect("R4-B-M1 Trigger B Prompt 1 must succeed");
+            assert_eq!(
+                sess.eval_str("v")
+                    .expect("R4-B-M1 Trigger B Prompt 2 must observe v == 99"),
+                Data::Integer(99)
+            );
+        }
+
+        // R4-A-L1: module alias type-only import (`m2 = m`, `use m as m3`, `m5 = m4.sub`)
+        // succeeds without `Undefined variable 'Foo'` and does not strip `std` from `prelude_names`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            // Ensure `std` is lazily loaded into `prelude_names` before aliasing a type as `std`.
+            sess.eval_str("std.map.get-in [:a] { :a 1 }")
+                .expect("loading std.map must succeed");
+            assert!(
+                sess.prelude_names.contains("std"),
+                "std must be present in prelude_names after loading std.map"
+            );
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { Foo }\n\
+                     type Foo = | Foo Int\n\
+                 end\n\
+                 m2 = m\n\
+                 use m2.{ Foo }\n\
+                 use m2.{ Foo as std }\n\
+                 use m as m3\n\
+                 use m3.{ Foo as Foo3 }\n\
+                 m4 = mod do\n\
+                     @pub { sub }\n\
+                     sub = m\n\
+                 end\n\
+                 m5 = m4.sub\n\
+                 use m5.{ Foo as Foo5 }",
+            )
+            .expect("R4-A-L1 module alias type-only imports must succeed cleanly");
+            assert!(
+                sess.prelude_names.contains("std"),
+                "type-only alias `use m2.{{ Foo as std }}` must not strip std from prelude_names"
+            );
+            assert_eq!(
+                sess.eval_str("x :: Foo = Foo 42\ny :: Foo3 = x\nz :: Foo5 = y\nmatch z do | Foo n -> n end")
+                    .expect("R4-A-L1 imported Foo aliases must persist cleanly"),
+                Data::Integer(42)
+            );
+            assert_eq!(
+                sess.eval_str("std.map.get-in [:a] { :a 7 } |> map-option inc")
+                    .expect("std.map must remain intact after type-only `Foo as std` import")
+                    .to_string(),
+                "Some 8"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = std.map.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "std.map empty-path guard must remain intact after type-only `Foo as std` import"
+            );
         }
     }
 }

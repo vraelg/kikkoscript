@@ -295,6 +295,7 @@ pub(crate) fn compile_session_wrapper(
     env_std_bundle: Option<&interface::ModuleInterface>,
     float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
     force_typecheck: bool,
+    initial_provenance: (usize, usize),
 ) -> Result<(Arc<Lambda>, Vec<String>, unify::SessionExtractedSchemes), Syntax> {
     let build_lambda = |mut stmts: Vec<Spanned<AST>>,
                         exports: &[String],
@@ -385,6 +386,7 @@ pub(crate) fn compile_session_wrapper(
             env_module_schemes,
             env_std_bundle,
             Some(&export_names),
+            initial_provenance,
         )?;
 
     let constrained_set: HashSet<String> = check_plan
@@ -400,10 +402,16 @@ pub(crate) fn compile_session_wrapper(
         .collect();
 
     // Pass 2: build the final wrapper excluding constrained polymorphic functions
-    // from the runtime export record (Session persists them via `decl_sources`).
+    // (Session persists them via `decl_sources`) and any pre-hoist
+    // over-approximated names not actually bound in Pass 1 (such as type-only
+    // imports through module aliases).
     let filtered_exports: Vec<String> = export_names
         .into_iter()
-        .filter(|name| !constrained_set.contains(name))
+        .filter(|name| {
+            !constrained_set.contains(name)
+                && (extracted_schemes.top_level_rebound_names.contains(name)
+                    || extracted_schemes.top_level_mut_names.contains(name))
+        })
         .collect();
     let final_lambda = build_lambda(
         core::mem::take(&mut wrapper_stmts),
@@ -422,6 +430,7 @@ pub(crate) fn compile_session_wrapper(
             env_module_schemes,
             env_std_bundle,
             None,
+            initial_provenance,
         )?;
     let mut combined = float_spans.map(|s| (*s).clone()).unwrap_or_default();
     combined.extend(resolved_floats);

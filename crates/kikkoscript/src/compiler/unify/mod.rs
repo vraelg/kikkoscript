@@ -271,8 +271,11 @@ type ImportedSessionTypeEntry = (String, (TypeDef, Vec<(String, String)>));
 
 /// Maximum number of top-level imported types extracted per REPL prompt.
 const MAX_SESSION_IMPORTED_TYPES: usize = 256;
-/// Maximum number of transitive canonical type definitions persisted per REPL prompt.
-const MAX_SESSION_CANONICAL_TYPE_DEFS: usize = 512;
+/// Maximum number of transitive canonical type definitions persisted across REPL prompts.
+pub(crate) const MAX_SESSION_CANONICAL_TYPE_DEFS: usize = 512;
+/// Maximum pre-charged complexity cost permitted while importing persisted
+/// REPL session type definitions into a fresh `Unifier`.
+const MAX_SESSION_IMPORT_COST: usize = MAX_TYPE_EXPR_NODES / 2;
 
 pub(crate) fn has_std_map_path_exports(exports: &HashMap<String, u8>) -> bool {
     exports.values().any(|&k| (1..=3).contains(&k))
@@ -321,6 +324,10 @@ pub(crate) struct SessionModuleSchemes {
     /// by `imported_type_defs` (populated on the synthetic `"__repl_env"` entry).
     pub imported_canonical_type_defs:
         BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
+    /// Bare unconstrained top-level `effect` declarations carried across REPL
+    /// prompts so subsequent prompts allocate fresh monomorphic `EffectHandle`s
+    /// registered in `effect_tag_handles` without polymorphic generalization.
+    pub unconstrained_effect_names: HashSet<String>,
 }
 
 /// Extracted top-level user schemes, imported types, and ground-truth binding
@@ -349,6 +356,13 @@ pub(crate) struct SessionExtractedSchemes {
     /// `Session` to lift the sentinel when the evaluated runtime `Data` is a
     /// safe scalar primitive or empty collection.
     pub unbound_var_only_fallbacks: HashSet<String>,
+    /// Bare top-level `Base::Effect` declarations whose `arg` and `ret` stayed
+    /// distinct unconstrained type variables throughout this prompt.
+    pub unconstrained_effect_names: HashSet<String>,
+    /// Monotonic inline-module provenance counter after type-checking this prompt.
+    pub next_local_mod_id: usize,
+    /// Monotonic nested declaration-scope provenance counter after type-checking this prompt.
+    pub next_decl_scope_id: usize,
 }
 
 /// ADT constructor visibility policy applied when checking whether a nominal
@@ -2734,6 +2748,7 @@ impl Unifier {
         env_module_schemes: &HashMap<String, SessionModuleSchemes>,
         std_bundle: Option<&crate::compiler::interface::ModuleInterface>,
         extract_names: Option<&[String]>,
+        initial_provenance: (usize, usize),
     ) -> Result<
         (
             InferredType,
@@ -2751,6 +2766,7 @@ impl Unifier {
             &BTreeMap::new(),
             Some((env_param_name, env_schemes, env_module_schemes, std_bundle)),
             extract_names,
+            initial_provenance,
         )
     }
 
@@ -2774,6 +2790,7 @@ impl Unifier {
                 host_effect_sigs,
                 env_opt,
                 None,
+                (0, 0),
             )?;
         Ok((inferred, floats, plan, next_sym))
     }
@@ -2791,6 +2808,7 @@ impl Unifier {
             Option<&crate::compiler::interface::ModuleInterface>,
         )>,
         extract_names: Option<&[String]>,
+        initial_provenance: (usize, usize),
     ) -> Result<
         (
             InferredType,
@@ -2802,6 +2820,8 @@ impl Unifier {
         Syntax,
     > {
         let mut unifier = Unifier::new(meta);
+        unifier.scopes.next_local_mod_id = initial_provenance.0;
+        unifier.scopes.next_decl_scope_id = initial_provenance.1;
 
         let root_eff = unifier.fresh_effect_row();
         let target = if !global_tys.is_empty()
@@ -2856,13 +2876,23 @@ impl Unifier {
                                     let imported: Vec<(String, Scheme)> = scheme_map
                                         .iter()
                                         .map(|(fname, ext_sch)| {
-                                            (
-                                                fname.clone(),
-                                                unifier.import_scheme_with_ctx(
-                                                    ext_sch,
-                                                    &mut import_ctx,
-                                                ),
-                                            )
+                                            let imp = unifier.import_scheme_with_ctx(
+                                                ext_sch,
+                                                &mut import_ctx,
+                                            );
+                                            if let Ty::EffectHandle { ref tag, .. } = imp.ty {
+                                                if !imp.ty_vars.is_empty() {
+                                                    unifier
+                                                        .effects
+                                                        .poly_effect_schemes
+                                                        .insert(tag.clone(), imp.clone());
+                                                }
+                                                unifier.insert_scoped_effect_tag_by_name(
+                                                    fname.clone(),
+                                                    tag.clone(),
+                                                );
+                                            }
+                                            (fname.clone(), imp)
                                         })
                                         .collect();
                                     let mut entry = unifier
@@ -2881,6 +2911,7 @@ impl Unifier {
                                     let mut root_path_exports: Vec<(String, u8)> = Vec::new();
                                     let mut root_trait_types: Vec<ImportedSessionTypeEntry> =
                                         Vec::new();
+                                    let mut root_unconstrained_effects: Vec<String> = Vec::new();
                                     for (mname, smods) in mod_scheme_map {
                                         if mname == env_param_name {
                                             root_path_exports.extend(
@@ -2899,6 +2930,9 @@ impl Unifier {
                                                     ),
                                                 );
                                             }
+                                            root_unconstrained_effects.extend(
+                                                smods.unconstrained_effect_names.iter().cloned(),
+                                            );
                                         } else {
                                             imported_mods.push((
                                                 mname.clone(),
@@ -2909,6 +2943,31 @@ impl Unifier {
                                             ));
                                         }
                                     }
+                                    root_unconstrained_effects.sort();
+                                    root_unconstrained_effects.dedup();
+                                    let mut root_effect_schemes: Vec<(String, Scheme)> = Vec::new();
+                                    for eff_name in root_unconstrained_effects {
+                                        if scheme_map.contains_key(&eff_name) {
+                                            continue;
+                                        }
+                                        let tag = unifier.fresh_effect_tag(eff_name.clone());
+                                        let arg = unifier.fresh_ty_var(VarKind::Any);
+                                        let ret = unifier.fresh_ty_var(VarKind::Any);
+                                        unifier.effects.effect_tag_handles.insert(
+                                            tag.clone(),
+                                            (arg.clone(), ret.clone(), sst.span.clone()),
+                                        );
+                                        unifier.insert_scoped_effect_tag_by_name(
+                                            eff_name.clone(),
+                                            tag.clone(),
+                                        );
+                                        let eff_ty = unifier.box_mono_ty(Ty::EffectHandle {
+                                            tag,
+                                            arg: Box::new(arg),
+                                            ret: Box::new(ret),
+                                        });
+                                        root_effect_schemes.push((eff_name, Scheme::mono(eff_ty)));
+                                    }
                                     let mut entry = unifier
                                         .scopes
                                         .modules
@@ -2916,6 +2975,9 @@ impl Unifier {
                                         .cloned()
                                         .unwrap_or_else(|| Arc::new(ModuleExports::default()));
                                     let inner = Arc::make_mut(&mut entry);
+                                    for (eff_name, eff_scheme) in root_effect_schemes {
+                                        inner.schemes.insert(eff_name, eff_scheme);
+                                    }
                                     for (k, kind) in root_path_exports {
                                         inner.has_std_map_path_in_subtree = true;
                                         inner.std_map_path_exports.insert(k, kind);
@@ -3039,6 +3101,113 @@ impl Unifier {
         ))
     }
 
+    fn portable_type_def_cost_capped(
+        ptdef: &crate::compiler::interface::PortableTypeDef,
+        extra_ctors_len: usize,
+        cap: usize,
+    ) -> usize {
+        use crate::compiler::interface::PortableTypeDef;
+        if cap == 0 {
+            return 0;
+        }
+        let mut total = 1usize.saturating_add(extra_ctors_len.saturating_mul(2));
+        if total >= cap {
+            return cap;
+        }
+        match ptdef {
+            PortableTypeDef::Adt(adt) => {
+                total = total
+                    .saturating_add(cost::str_cost(&adt.name))
+                    .saturating_add(cost::str_cost(&adt.qualified_name));
+                if total >= cap {
+                    return cap;
+                }
+                for cname in &adt.ctor_order {
+                    total = total.saturating_add(cost::str_cost(cname));
+                    if total >= cap {
+                        return cap;
+                    }
+                }
+                for (cname, payload) in &adt.constructors {
+                    total = total.saturating_add(cost::str_cost(cname));
+                    if total >= cap {
+                        return cap;
+                    }
+                    if let Some(p) = payload {
+                        total = total.saturating_add(cost::portable_type_expr_cost_capped(
+                            p,
+                            cap.saturating_sub(total),
+                        ));
+                        if total >= cap {
+                            return cap;
+                        }
+                    }
+                }
+            }
+            PortableTypeDef::Record(rec) => {
+                total = total
+                    .saturating_add(cost::str_cost(&rec.name))
+                    .saturating_add(cost::str_cost(&rec.qualified_name));
+                if let Some(ref cf) = rec.contract_field_name {
+                    total = total.saturating_add(cost::str_cost(cf));
+                }
+                if total >= cap {
+                    return cap;
+                }
+                for (fname, fte) in &rec.fields {
+                    total = total.saturating_add(cost::str_cost(fname));
+                    if total >= cap {
+                        return cap;
+                    }
+                    total = total.saturating_add(cost::portable_type_expr_cost_capped(
+                        fte,
+                        cap.saturating_sub(total),
+                    ));
+                    if total >= cap {
+                        return cap;
+                    }
+                }
+            }
+            PortableTypeDef::Alias {
+                name,
+                qualified_name,
+                target,
+                ..
+            } => {
+                total = total
+                    .saturating_add(cost::str_cost(name))
+                    .saturating_add(cost::str_cost(qualified_name));
+                if total >= cap {
+                    return cap;
+                }
+                total = total.saturating_add(cost::portable_type_expr_cost_capped(
+                    target,
+                    cap.saturating_sub(total),
+                ));
+            }
+            PortableTypeDef::Contract {
+                name,
+                qualified_name,
+                base,
+                check_field_name,
+                ..
+            } => {
+                total = total
+                    .saturating_add(cost::str_cost(name))
+                    .saturating_add(cost::str_cost(qualified_name))
+                    .saturating_add(cost::str_cost(check_field_name));
+                if total >= cap {
+                    return cap;
+                }
+                total = total.saturating_add(cost::portable_type_expr_cost_capped(
+                    base,
+                    cap.saturating_sub(total),
+                ));
+            }
+        }
+        total.min(cap)
+    }
+
     fn import_session_type_defs(
         &mut self,
         imported_type_defs: &BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
@@ -3049,8 +3218,13 @@ impl Unifier {
     ) -> Vec<ImportedSessionTypeEntry> {
         use crate::compiler::interface::{PortableRecordDef, PortableTypeDef};
 
+        let mut import_budget = (self.limits.resolve_type_budget / 2).min(MAX_SESSION_IMPORT_COST);
+        let mut canonical_imported = 0usize;
         let mut any_inserted = false;
         for (qname, ptdef) in imported_canonical_type_defs {
+            if canonical_imported >= MAX_SESSION_CANONICAL_TYPE_DEFS {
+                break;
+            }
             if qname == STD_MAP_PATH_MODULE_TY_NAME
                 || qname == OPAQUE_SESSION_VALUE_TY_NAME
                 || crate::common::is_reserved_builtin_type_name(
@@ -3067,6 +3241,18 @@ impl Unifier {
             {
                 continue;
             }
+            let def_cost = Self::portable_type_def_cost_capped(
+                ptdef,
+                0,
+                import_budget.saturating_add(1),
+            )
+            .saturating_add(cost::str_cost(qname));
+            if def_cost > import_budget {
+                import_budget = 0;
+                break;
+            }
+            import_budget -= def_cost;
+            canonical_imported += 1;
             let tdef = TypeDef::from_portable(ptdef, None, &[]);
             self.scopes
                 .canonical_type_defs
@@ -3089,6 +3275,20 @@ impl Unifier {
             {
                 continue;
             }
+            let extra_ctors = match ptdef {
+                PortableTypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => adt.ctor_order.len(),
+                _ => 0,
+            };
+            let def_cost = Self::portable_type_def_cost_capped(
+                ptdef,
+                extra_ctors,
+                import_budget.saturating_add(1),
+            )
+            .saturating_add(cost::str_cost(local_name));
+            if def_cost > import_budget {
+                break;
+            }
+            import_budget -= def_cost;
             let tdef = TypeDef::from_portable(ptdef, None, &[]);
             let ctors: Vec<(String, String)> = match &tdef {
                 TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => adt
@@ -3099,7 +3299,13 @@ impl Unifier {
                 _ => Vec::new(),
             };
             let qname = tdef.qualified_name();
-            if !is_top_level_or_builtin_qname(qname) {
+            if !is_top_level_or_builtin_qname(qname)
+                && (self.scopes.canonical_type_defs.contains_key(qname)
+                    || canonical_imported < MAX_SESSION_CANONICAL_TYPE_DEFS)
+            {
+                if !self.scopes.canonical_type_defs.contains_key(qname) {
+                    canonical_imported += 1;
+                }
                 self.scopes
                     .canonical_type_defs
                     .entry(qname.to_string())
@@ -3163,6 +3369,7 @@ impl Unifier {
         let mut visited_named: HashSet<String> = HashSet::new();
         let mut visited_vars: HashSet<TyVarId> = HashSet::new();
         let mut visited_rows: HashSet<RowVarId> = HashSet::new();
+        let mut visited_effects: HashSet<EffectTag> = HashSet::new();
         let mut steps = 0usize;
 
         fn push_type_def<'a>(
@@ -3253,11 +3460,61 @@ impl Unifier {
                         ty_stack.push(k);
                         ty_stack.push(v);
                     }
-                    Ty::Function { arg, ret, .. } => {
+                    Ty::Function { arg, ret, effect } => {
                         ty_stack.push(arg);
                         ty_stack.push(ret);
+                        let mut er = effect;
+                        loop {
+                            steps += 1;
+                            if steps > MAX_STEPS {
+                                return true;
+                            }
+                            match er {
+                                EffectRow::Empty => break,
+                                EffectRow::Extend { tag, tail } => {
+                                    if tag.id >= 100 && visited_effects.insert(tag.clone()) {
+                                        if let Some((eff_arg, eff_ret, _)) =
+                                            self.effects.effect_tag_handles.get(tag)
+                                        {
+                                            ty_stack.push(eff_arg);
+                                            ty_stack.push(eff_ret);
+                                        } else {
+                                            return true;
+                                        }
+                                    }
+                                    er = tail;
+                                }
+                                EffectRow::Var(rv) => {
+                                    if !visited_rows.insert(*rv) {
+                                        break;
+                                    }
+                                    match self.arena.row_vars.get(rv.0) {
+                                        Some(RowVarState::LinkEffect(next)) => er = next,
+                                        _ => {
+                                            if count_ty_vars {
+                                                return true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    Ty::EffectHandle { .. } => {}
+                    Ty::EffectHandle { tag, arg, ret } => {
+                        ty_stack.push(arg);
+                        ty_stack.push(ret);
+                        if tag.id >= 100 && visited_effects.insert(tag.clone()) {
+                            if let Some((eff_arg, eff_ret, _)) =
+                                self.effects.effect_tag_handles.get(tag)
+                            {
+                                ty_stack.push(eff_arg);
+                                ty_stack.push(eff_ret);
+                            } else {
+                                return true;
+                            }
+                        }
+                    }
                     Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
                         for x in xs {
                             ty_stack.push(x);
@@ -3358,9 +3615,36 @@ impl Unifier {
                             pte_stack.push((x, param_count));
                         }
                     }
-                    PortableTypeExpr::Function { arg, ret, .. } => {
+                    PortableTypeExpr::Function { arg, ret, effects } => {
                         pte_stack.push((arg, param_count));
                         pte_stack.push((ret, param_count));
+                        if let Some(eff) = effects {
+                            if let Some(resolved_tags) = &eff.resolved_tags {
+                                for tag in resolved_tags {
+                                    steps += 1;
+                                    if steps > MAX_STEPS {
+                                        return true;
+                                    }
+                                    if tag.id >= 100 && visited_effects.insert(tag.clone()) {
+                                        if let Some((eff_arg, eff_ret, _)) =
+                                            self.effects.effect_tag_handles.get(tag)
+                                        {
+                                            ty_stack.push(eff_arg);
+                                            ty_stack.push(eff_ret);
+                                        } else {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                            if matches!(
+                                eff.tail,
+                                crate::compiler::interface::PortableEffectTail::OpenVar(_)
+                            ) && count_ty_vars
+                            {
+                                return true;
+                            }
+                        }
                     }
                     PortableTypeExpr::Constrained { has_fields, ty, .. } => {
                         for hf in has_fields {
@@ -3581,6 +3865,202 @@ impl Unifier {
         }
     }
 
+    /// Returns `true` when `expr` is a synthetic REPL session unpack
+    /// (`__repl_env.<field>`), preventing persisted closed `mut` function
+    /// types from being widened to open effect rows across prompts.
+    pub(super) fn is_repl_env_field_expr(&self, expr: &Spanned<SST>) -> bool {
+        use crate::construct::tree::Base;
+        matches!(
+            &expr.item,
+            SST::Base(Base::Field(outer, _))
+                if matches!(
+                    &outer.item,
+                    SST::Base(Base::Symbol(osym))
+                        if self.scopes.symbol_names.get(osym).map(String::as_str)
+                            == Some("__repl_env")
+                )
+        )
+    }
+
+    fn is_bare_unconstrained_effect_handle(&self, resolved: &Scheme) -> bool {
+        if !resolved.record_constraints.is_empty()
+            || !resolved.homogeneous_rows.is_empty()
+            || !resolved.lacks_rows.is_empty()
+            || !resolved.trait_bounds.is_empty()
+        {
+            return false;
+        }
+        let Ty::EffectHandle { tag, arg, ret } = &resolved.ty else {
+            return false;
+        };
+        if tag.id < 100 {
+            return false;
+        }
+        let (Ty::Var(res_arg), Ty::Var(res_ret)) = (arg.as_ref(), ret.as_ref()) else {
+            return false;
+        };
+        if res_arg == res_ret {
+            return false;
+        }
+        let Some((eff_arg, eff_ret, _)) = self.effects.effect_tag_handles.get(tag) else {
+            return false;
+        };
+        let Some(arg_id) = self.follow_ty_var_link_chain(eff_arg) else {
+            return false;
+        };
+        let Some(ret_id) = self.follow_ty_var_link_chain(eff_ret) else {
+            return false;
+        };
+        if arg_id == ret_id {
+            return false;
+        }
+        let is_fresh_any = |id: TyVarId| {
+            matches!(
+                self.arena.ty_vars.get(id.0),
+                Some(TyVarState::Unbound {
+                    kind: VarKind::Any,
+                    record: None,
+                    ..
+                })
+            )
+        };
+        is_fresh_any(arg_id) && is_fresh_any(ret_id)
+    }
+
+    fn try_insert_session_imported_type(
+        &self,
+        local_name: String,
+        def: &TypeDef,
+        out: &mut SessionExtractedSchemes,
+        budget: &mut usize,
+    ) {
+        if let Some(closure) = self.collect_type_def_closure(def, budget) {
+            let new_keys = closure
+                .keys()
+                .filter(|k| !out.imported_canonical_type_defs.contains_key(*k))
+                .count();
+            if out
+                .imported_canonical_type_defs
+                .len()
+                .saturating_add(new_keys)
+                > MAX_SESSION_CANONICAL_TYPE_DEFS
+            {
+                out.unpersisted_imported_type_names.insert(local_name);
+                return;
+            }
+            let def_cost = cost::type_def_cost_capped(def, &[], (*budget).saturating_add(1))
+                .saturating_add(Self::ty_str_cost(&local_name));
+            if def_cost > *budget {
+                *budget = 0;
+                out.unpersisted_imported_type_names.insert(local_name);
+                return;
+            }
+            *budget -= def_cost;
+            let portable = def.to_portable();
+            out.imported_type_defs.insert(local_name, portable);
+            for (qname, cdef) in closure {
+                out.imported_canonical_type_defs.insert(qname, cdef);
+            }
+        } else {
+            let qname = def.qualified_name().to_string();
+            let needs_canonical = !is_top_level_or_builtin_qname(&qname)
+                && !out.imported_canonical_type_defs.contains_key(&qname);
+            if (!needs_canonical
+                || out.imported_canonical_type_defs.len() < MAX_SESSION_CANONICAL_TYPE_DEFS)
+                && *budget > 0
+            {
+                if let Some(sealed_stub) = Self::seal_contracted_type_def(def, budget) {
+                    if needs_canonical {
+                        out.imported_canonical_type_defs
+                            .insert(qname, sealed_stub.clone());
+                    }
+                    out.imported_type_defs.insert(local_name, sealed_stub);
+                    return;
+                }
+            }
+            out.unpersisted_imported_type_names.insert(local_name);
+        }
+    }
+
+    fn collect_scheme_named_refs(
+        scheme: &Scheme,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+        budget: &mut usize,
+    ) -> bool {
+        let mut ty_stack: Vec<&Ty> = vec![&scheme.ty];
+        for (_, rc) in &scheme.record_constraints {
+            for fty in rc.fields.values() {
+                ty_stack.push(fty);
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                ty_stack.push(hom);
+            }
+        }
+        for (_, hty) in &scheme.homogeneous_rows {
+            ty_stack.push(hty);
+        }
+        let mut steps = 0usize;
+        while let Some(cur) = ty_stack.pop() {
+            steps += 1;
+            if steps > 4096 || *budget == 0 {
+                *budget = 0;
+                return false;
+            }
+            *budget -= 1;
+            match cur {
+                Ty::Named(qname, args) => {
+                    for a in args {
+                        ty_stack.push(a);
+                    }
+                    if !is_top_level_or_builtin_qname(qname)
+                        && qname != STD_MAP_PATH_MODULE_TY_NAME
+                        && qname != OPAQUE_SESSION_VALUE_TY_NAME
+                        && crate::common::builtin_type_arity(qname).is_none()
+                        && seen.insert(qname.clone())
+                    {
+                        let cost = Self::ty_str_cost(qname);
+                        if cost > *budget {
+                            *budget = 0;
+                            return false;
+                        }
+                        *budget -= cost;
+                        out.push(qname.clone());
+                    }
+                }
+                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => ty_stack.push(e),
+                Ty::Map(k, v) => {
+                    ty_stack.push(k);
+                    ty_stack.push(v);
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                    for x in xs {
+                        ty_stack.push(x);
+                    }
+                }
+                Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                    ty_stack.push(arg);
+                    ty_stack.push(ret);
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let mut fr = row;
+                    while let FieldRow::Extend { ty, tail, .. } = fr {
+                        steps += 1;
+                        if steps > 4096 || *budget == 0 {
+                            *budget = 0;
+                            return false;
+                        }
+                        *budget -= 1;
+                        ty_stack.push(ty);
+                        fr = tail;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     fn extract_session_schemes(
         &self,
         target: &Spanned<SST>,
@@ -3601,6 +4081,7 @@ impl Unifier {
         };
 
         let mut top_syms: HashMap<String, UniqueSymbol> = HashMap::new();
+        let mut direct_effect_decl_syms: HashMap<String, UniqueSymbol> = HashMap::new();
         let mut rebound_names: HashSet<String> = HashSet::new();
         let mut imported_type_names: Vec<String> = Vec::new();
         let mut imported_type_set: HashSet<String> = HashSet::new();
@@ -3691,6 +4172,7 @@ impl Unifier {
                     SST::Base(Base::Effect(sym, name)) => {
                         if wanted_set.contains(name.as_str()) {
                             top_syms.insert(name.clone(), *sym);
+                            direct_effect_decl_syms.insert(name.clone(), *sym);
                             rebound_names.insert(name.clone());
                         }
                     }
@@ -3736,6 +4218,8 @@ impl Unifier {
 
         let mut out = SessionExtractedSchemes {
             top_level_rebound_names: rebound_names,
+            next_local_mod_id: self.scopes.next_local_mod_id,
+            next_decl_scope_id: self.scopes.next_decl_scope_id,
             ..SessionExtractedSchemes::default()
         };
         let mut budget = MAX_UNIFY_STEPS;
@@ -3744,35 +4228,7 @@ impl Unifier {
             let Some(def) = self.scopes.type_defs.get(&local_name) else {
                 continue;
             };
-            if let Some(closure) = self.collect_type_def_closure(def, &mut budget) {
-                let def_cost = cost::type_def_cost_capped(def, &[], budget.saturating_add(1))
-                    .saturating_add(Self::ty_str_cost(&local_name));
-                if def_cost > budget {
-                    budget = 0;
-                    out.unpersisted_imported_type_names.insert(local_name);
-                    continue;
-                }
-                budget -= def_cost;
-                let portable = def.to_portable();
-                out.imported_type_defs.insert(local_name, portable);
-                for (qname, cdef) in closure {
-                    if out.imported_canonical_type_defs.len() >= MAX_SESSION_CANONICAL_TYPE_DEFS {
-                        break;
-                    }
-                    out.imported_canonical_type_defs.insert(qname, cdef);
-                }
-            } else if let Some(sealed_stub) = Self::seal_contracted_type_def(def, &mut budget) {
-                let qname = def.qualified_name().to_string();
-                if !is_top_level_or_builtin_qname(&qname)
-                    && out.imported_canonical_type_defs.len() < MAX_SESSION_CANONICAL_TYPE_DEFS
-                {
-                    out.imported_canonical_type_defs
-                        .insert(qname, sealed_stub.clone());
-                }
-                out.imported_type_defs.insert(local_name, sealed_stub);
-            } else {
-                out.unpersisted_imported_type_names.insert(local_name);
-            }
+            self.try_insert_session_imported_type(local_name, def, &mut out, &mut budget);
         }
 
         for (name, sym) in top_syms {
@@ -3808,27 +4264,33 @@ impl Unifier {
                     Ok(resolved) => {
                         let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
                         let closed_safe = Self::scheme_is_session_closed_safe(&resolved);
+                        let persistable = Self::scheme_is_persistable_shape(&resolved);
                         let var_only_opaque = may_hold_opaque
                             && !self
                                 .ty_may_contain_std_map_path_module_inner(&resolved.ty, false);
                         if is_mut {
-                            if may_hold_opaque {
+                            if may_hold_opaque || persistable {
                                 if closed_safe
                                     && resolved.ty_vars.is_empty()
                                     && resolved.row_vars.is_empty()
                                 {
                                     out.value_schemes.insert(name, resolved);
-                                } else {
+                                } else if may_hold_opaque {
                                     if var_only_opaque {
                                         out.unbound_var_only_fallbacks.insert(name.clone());
                                     }
                                     out.value_schemes
                                         .insert(name, Scheme::mono(std_map_path_module_ty()));
+                                } else {
+                                    out.value_schemes
+                                        .insert(name, Scheme::mono(opaque_session_value_ty()));
                                 }
                             }
-                        } else if closed_safe
-                            && (may_hold_opaque || Self::scheme_is_persistable_shape(&resolved))
+                        } else if direct_effect_decl_syms.get(&name) == Some(&sym)
+                            && self.is_bare_unconstrained_effect_handle(&resolved)
                         {
+                            out.unconstrained_effect_names.insert(name);
+                        } else if closed_safe && (may_hold_opaque || persistable) {
                             out.value_schemes.insert(name, resolved);
                         } else if may_hold_opaque {
                             if var_only_opaque {
@@ -3836,6 +4298,9 @@ impl Unifier {
                             }
                             out.value_schemes
                                 .insert(name, Scheme::mono(std_map_path_module_ty()));
+                        } else if !closed_safe && persistable {
+                            out.value_schemes
+                                .insert(name, Scheme::mono(opaque_session_value_ty()));
                         }
                     }
                     Err(_) => {
@@ -3846,6 +4311,98 @@ impl Unifier {
                 }
             }
         }
+
+        // Collect canonical `PortableTypeDef` closures for every non-top-level,
+        // non-builtin `Ty::Named` referenced by any persisted value or module
+        // scheme so subsequent prompts preserve benign field access and exact
+        // semantic opacity checks.
+        let mut scheme_named_refs: Vec<String> = Vec::new();
+        let mut seen_scheme_refs: HashSet<String> = HashSet::new();
+        let mut val_keys: Vec<&String> = out.value_schemes.keys().collect();
+        val_keys.sort();
+        for key in val_keys {
+            if let Some(sch) = out.value_schemes.get(key) {
+                if !Self::collect_scheme_named_refs(
+                    sch,
+                    &mut scheme_named_refs,
+                    &mut seen_scheme_refs,
+                    &mut budget,
+                ) {
+                    break;
+                }
+            }
+        }
+        let mut mod_stack: Vec<(&SessionModuleSchemes, usize)> = Vec::new();
+        let mut mod_keys: Vec<&String> = out.module_schemes.keys().collect();
+        mod_keys.sort();
+        for key in mod_keys.into_iter().rev() {
+            if let Some(smods) = out.module_schemes.get(key) {
+                mod_stack.push((smods, 0));
+            }
+        }
+        while let Some((smods, depth)) = mod_stack.pop() {
+            if depth > 32 || budget == 0 {
+                break;
+            }
+            let mut s_keys: Vec<&String> = smods.schemes.keys().collect();
+            s_keys.sort();
+            for sk in s_keys {
+                if let Some(sch) = smods.schemes.get(sk) {
+                    if !Self::collect_scheme_named_refs(
+                        sch,
+                        &mut scheme_named_refs,
+                        &mut seen_scheme_refs,
+                        &mut budget,
+                    ) {
+                        break;
+                    }
+                }
+            }
+            if budget == 0 {
+                break;
+            }
+            let mut sub_keys: Vec<&String> = smods.nested.keys().collect();
+            sub_keys.sort();
+            for subk in sub_keys.into_iter().rev() {
+                if let Some(sub) = smods.nested.get(subk) {
+                    mod_stack.push((sub, depth + 1));
+                }
+            }
+        }
+        for qname in scheme_named_refs {
+            if out.imported_canonical_type_defs.contains_key(&qname) {
+                continue;
+            }
+            if budget == 0 {
+                break;
+            }
+            let Some(def) = self.scopes.canonical_type_defs.get(&qname) else {
+                continue;
+            };
+            if let Some(closure) = self.collect_type_def_closure(def, &mut budget) {
+                let new_keys = closure
+                    .keys()
+                    .filter(|k| !out.imported_canonical_type_defs.contains_key(*k))
+                    .count();
+                if out
+                    .imported_canonical_type_defs
+                    .len()
+                    .saturating_add(new_keys)
+                    <= MAX_SESSION_CANONICAL_TYPE_DEFS
+                {
+                    for (cqname, cdef) in closure {
+                        out.imported_canonical_type_defs.insert(cqname, cdef);
+                    }
+                }
+            } else if out.imported_canonical_type_defs.len() < MAX_SESSION_CANONICAL_TYPE_DEFS
+                && budget > 0
+            {
+                if let Some(sealed_stub) = Self::seal_contracted_type_def(def, &mut budget) {
+                    out.imported_canonical_type_defs.insert(qname, sealed_stub);
+                }
+            }
+        }
+
         out
     }
 
@@ -3871,12 +4428,13 @@ impl Unifier {
                 Ok(resolved) => {
                     let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
                     let closed_safe = Self::scheme_is_session_closed_safe(&resolved);
-                    if closed_safe
-                        && (may_hold_opaque || Self::scheme_is_persistable_shape(&resolved))
-                    {
+                    let persistable = Self::scheme_is_persistable_shape(&resolved);
+                    if closed_safe && (may_hold_opaque || persistable) {
                         schemes.insert(fname.clone(), resolved);
                     } else if may_hold_opaque {
                         schemes.insert(fname.clone(), Scheme::mono(std_map_path_module_ty()));
+                    } else if !closed_safe && persistable {
+                        schemes.insert(fname.clone(), Scheme::mono(opaque_session_value_ty()));
                     }
                 }
                 Err(_) => {
@@ -3922,6 +4480,7 @@ impl Unifier {
                 truncated_opaque: false,
                 imported_type_defs: BTreeMap::new(),
                 imported_canonical_type_defs: BTreeMap::new(),
+                unconstrained_effect_names: HashSet::new(),
             })
         }
     }
@@ -3936,7 +4495,10 @@ impl Unifier {
         let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|&(id, _)| id).collect();
         let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
         let mut ty_stack: Vec<&Ty> = vec![&scheme.ty];
-        for (_, rc) in &scheme.record_constraints {
+        for (tv, rc) in &scheme.record_constraints {
+            if !bound_ty.contains(tv) {
+                return false;
+            }
             for fty in rc.fields.values() {
                 ty_stack.push(fty);
             }
@@ -3944,8 +4506,16 @@ impl Unifier {
                 ty_stack.push(hom);
             }
         }
-        for (_, hty) in &scheme.homogeneous_rows {
+        for (rv, hty) in &scheme.homogeneous_rows {
+            if !bound_row.contains(rv) {
+                return false;
+            }
             ty_stack.push(hty);
+        }
+        for (rv, _) in &scheme.lacks_rows {
+            if !bound_row.contains(rv) {
+                return false;
+            }
         }
         let mut steps = 0usize;
         while let Some(cur) = ty_stack.pop() {
@@ -3972,6 +4542,10 @@ impl Unifier {
                     ty_stack.push(ret);
                     let mut er = effect;
                     loop {
+                        steps += 1;
+                        if steps > 4096 {
+                            return false;
+                        }
                         match er {
                             EffectRow::Empty => break,
                             EffectRow::Extend { tag, tail } => {
@@ -3992,6 +4566,10 @@ impl Unifier {
                 Ty::Record(row) | Ty::Variant(row) => {
                     let mut fr = row;
                     loop {
+                        steps += 1;
+                        if steps > 4096 {
+                            return false;
+                        }
                         match fr {
                             FieldRow::Empty => break,
                             FieldRow::Extend { ty, tail, .. } => {
@@ -4024,8 +4602,9 @@ impl Unifier {
     }
 
     /// Returns `true` when `scheme`'s shape warrants persisting across REPL
-    /// turns (functions, escape-sink annotations, nominal types, records,
-    /// negations, unions, intersections, or containers holding them).
+    /// turns (functions, effect handles, escape-sink annotations, nominal
+    /// types, records, negations, unions, intersections, or containers holding
+    /// them).
     fn scheme_is_persistable_shape(scheme: &Scheme) -> bool {
         if !scheme.escape_sink_ty_vars.is_empty() || !scheme.escape_sink_row_vars.is_empty() {
             return true;
@@ -4039,6 +4618,7 @@ impl Unifier {
             }
             match cur {
                 Ty::Function { .. }
+                | Ty::EffectHandle { .. }
                 | Ty::Named(_, _)
                 | Ty::Record(_)
                 | Ty::Neg(_)
@@ -8536,5 +9116,279 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
         )));
         assert!(!u.ty_may_contain_std_map_path_module(&Ty::Int));
         assert!(!u.ty_may_contain_std_map_path_module(&Ty::List(Box::new(Ty::String))));
+    }
+
+    #[test]
+    fn w12a_r4_effects_atomic_closure_budget_and_closed_safe_hygiene() {
+        use crate::common::{
+            EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Source, Span, TyVarId,
+        };
+        use crate::compiler::interface::{PortableRecordDef, PortableTypeDef, PortableTypeExpr};
+
+        let meta = HoistMeta::default();
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+
+        // R4-A-H2: `ty_may_contain_std_map_path_module_inner` inspects generative
+        // `Ty::EffectHandle` and `Ty::Function` effect rows and fails closed when
+        // a generative tag is absent from `effect_tag_handles`.
+        {
+            let mut u = Unifier::new(&meta);
+            let missing_tag = EffectTag::user(100, "Missing".to_string());
+            let handle_missing = Ty::EffectHandle {
+                tag: missing_tag.clone(),
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::Int),
+            };
+            assert!(
+                u.ty_may_contain_std_map_path_module_inner(&handle_missing, false),
+                "missing generative EffectHandle must fail closed"
+            );
+            let fn_missing = Ty::Function {
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::Int),
+                effect: EffectRow::Extend {
+                    tag: missing_tag,
+                    tail: Box::new(EffectRow::Empty),
+                },
+            };
+            assert!(
+                u.ty_may_contain_std_map_path_module_inner(&fn_missing, false),
+                "Function carrying missing generative EffectTag must fail closed"
+            );
+
+            let leak_tag = EffectTag::user(101, "Leak".to_string());
+            u.effects.effect_tag_handles.insert(
+                leak_tag.clone(),
+                (Ty::Unit, std_map_path_module_ty(), span.clone()),
+            );
+            let fn_leak = Ty::Function {
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::Unit),
+                effect: EffectRow::Extend {
+                    tag: leak_tag,
+                    tail: Box::new(EffectRow::Empty),
+                },
+            };
+            assert!(
+                u.ty_may_contain_std_map_path_module_inner(&fn_leak, false),
+                "Function carrying generative effect resuming __StdMapPathModule must report opaque"
+            );
+
+            let pure_eff_tag = EffectTag::user(102, "PureEff".to_string());
+            u.effects
+                .effect_tag_handles
+                .insert(pure_eff_tag.clone(), (Ty::Unit, Ty::Int, span.clone()));
+            let fn_pure_eff = Ty::Function {
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::Unit),
+                effect: EffectRow::Extend {
+                    tag: pure_eff_tag,
+                    tail: Box::new(EffectRow::Empty),
+                },
+            };
+            assert!(
+                !u.ty_may_contain_std_map_path_module_inner(&fn_pure_eff, false),
+                "registered generative effect with concrete Int arg/ret must not falsely claim std.map"
+            );
+
+            let open_rv = u.fresh_effect_row_var();
+            let fn_open_eff = Ty::Function {
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::Unit),
+                effect: EffectRow::Var(open_rv),
+            };
+            assert!(
+                u.ty_may_contain_std_map_path_module_inner(&fn_open_eff, true),
+                "unbound EffectRow::Var must report true when count_ty_vars is true"
+            );
+            assert!(
+                !u.ty_may_contain_std_map_path_module_inner(&fn_open_eff, false),
+                "unbound EffectRow::Var must report false when count_ty_vars is false"
+            );
+        }
+
+        // R4-A-M1: atomic rejection when `MAX_SESSION_CANONICAL_TYPE_DEFS` would be
+        // exceeded mid-closure (zero partial keys inserted).
+        {
+            let mut u = Unifier::new(&meta);
+            let inner_qname = format!("Inner{}root.m0", crate::common::NOMINAL_PROVENANCE_SEP);
+            let outer_qname = format!("Outer{}root.m0", crate::common::NOMINAL_PROVENANCE_SEP);
+            let inner_def = TypeDef::Record(RecordDef {
+                name: "Inner".to_string(),
+                qualified_name: inner_qname.clone(),
+                param_count: 0,
+                fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            });
+            let outer_def = TypeDef::Record(RecordDef {
+                name: "Outer".to_string(),
+                qualified_name: outer_qname.clone(),
+                param_count: 0,
+                fields: vec![(
+                    "inner".to_string(),
+                    PortableTypeExpr::Named(inner_qname.clone(), Vec::new()),
+                )],
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            });
+            u.scopes
+                .canonical_type_defs
+                .insert(inner_qname.clone(), inner_def);
+            u.scopes
+                .canonical_type_defs
+                .insert(outer_qname.clone(), outer_def.clone());
+
+            let mut out = SessionExtractedSchemes::default();
+            for i in 0..(MAX_SESSION_CANONICAL_TYPE_DEFS - 1) {
+                let q = format!("Fill{}{}root.m9", i, crate::common::NOMINAL_PROVENANCE_SEP);
+                out.imported_canonical_type_defs.insert(
+                    q.clone(),
+                    PortableTypeDef::Record(PortableRecordDef {
+                        name: format!("Fill{}", i),
+                        qualified_name: q,
+                        param_count: 0,
+                        fields: Vec::new(),
+                        is_opaque: false,
+                        sealed: false,
+                        contract_field_name: None,
+                    }),
+                );
+            }
+            let mut budget = MAX_UNIFY_STEPS;
+            u.try_insert_session_imported_type(
+                "Outer".to_string(),
+                &outer_def,
+                &mut out,
+                &mut budget,
+            );
+            assert_eq!(
+                out.imported_canonical_type_defs.len(),
+                MAX_SESSION_CANONICAL_TYPE_DEFS - 1,
+                "mid-closure cap overflow must insert zero partial canonical defs"
+            );
+            assert!(!out.imported_canonical_type_defs.contains_key(&inner_qname));
+            assert!(!out.imported_canonical_type_defs.contains_key(&outer_qname));
+            assert!(!out.imported_type_defs.contains_key("Outer"));
+            assert!(out.unpersisted_imported_type_names.contains("Outer"));
+        }
+
+        // R4-B-L1: `import_session_type_defs` pre-charges cost against a bounded
+        // import budget and stops cleanly instead of converting unbounded defs.
+        {
+            let mut u = Unifier::new(&meta);
+            u.limits.resolve_type_budget = 64;
+            let mut canonical = BTreeMap::new();
+            for i in 0..40 {
+                let q = format!("Big{}{}root.m0", i, crate::common::NOMINAL_PROVENANCE_SEP);
+                canonical.insert(
+                    q.clone(),
+                    PortableTypeDef::Record(PortableRecordDef {
+                        name: format!("Big{}", i),
+                        qualified_name: q,
+                        param_count: 0,
+                        fields: vec![
+                            ("a".to_string(), PortableTypeExpr::Int),
+                            ("b".to_string(), PortableTypeExpr::String),
+                        ],
+                        is_opaque: false,
+                        sealed: false,
+                        contract_field_name: None,
+                    }),
+                );
+            }
+            let imported = u.import_session_type_defs(&BTreeMap::new(), &canonical);
+            assert!(imported.is_empty());
+            assert!(
+                u.scopes.canonical_type_defs.len() < canonical.len(),
+                "import_session_type_defs must stop once import budget is exhausted"
+            );
+        }
+
+        // R4-B-L2: `scheme_is_session_closed_safe` checks constraint keys and
+        // meters `EffectRow::Extend` and `FieldRow::Extend` traversal steps.
+        {
+            let free_rc = Scheme {
+                ty_vars: Vec::new(),
+                row_vars: Vec::new(),
+                homogeneous_rows: Vec::new(),
+                lacks_rows: Vec::new(),
+                record_constraints: vec![(TyVarId(7), RecordConstraint::default())],
+                trait_bounds: Vec::new(),
+                escape_sink_ty_vars: Vec::new(),
+                escape_sink_row_vars: Vec::new(),
+                ty: Ty::Int,
+            };
+            assert!(
+                !Unifier::scheme_is_session_closed_safe(&free_rc),
+                "unbound record_constraints key must fail scheme_is_session_closed_safe"
+            );
+
+            let free_hom = Scheme {
+                ty_vars: Vec::new(),
+                row_vars: Vec::new(),
+                homogeneous_rows: vec![(RowVarId(3), Ty::Int)],
+                lacks_rows: Vec::new(),
+                record_constraints: Vec::new(),
+                trait_bounds: Vec::new(),
+                escape_sink_ty_vars: Vec::new(),
+                escape_sink_row_vars: Vec::new(),
+                ty: Ty::Int,
+            };
+            assert!(
+                !Unifier::scheme_is_session_closed_safe(&free_hom),
+                "unbound homogeneous_rows key must fail scheme_is_session_closed_safe"
+            );
+
+            let free_lacks = Scheme {
+                ty_vars: Vec::new(),
+                row_vars: Vec::new(),
+                homogeneous_rows: Vec::new(),
+                lacks_rows: vec![(RowVarId(4), BTreeSet::from(["k".to_string()]))],
+                record_constraints: Vec::new(),
+                trait_bounds: Vec::new(),
+                escape_sink_ty_vars: Vec::new(),
+                escape_sink_row_vars: Vec::new(),
+                ty: Ty::Int,
+            };
+            assert!(
+                !Unifier::scheme_is_session_closed_safe(&free_lacks),
+                "unbound lacks_rows key must fail scheme_is_session_closed_safe"
+            );
+
+            let mut deep_eff = EffectRow::Empty;
+            for _ in 0..4100 {
+                deep_eff = EffectRow::Extend {
+                    tag: EffectTag::warning(),
+                    tail: Box::new(deep_eff),
+                };
+            }
+            let deep_eff_scheme = Scheme::mono(Ty::Function {
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::Unit),
+                effect: deep_eff,
+            });
+            assert!(
+                !Unifier::scheme_is_session_closed_safe(&deep_eff_scheme),
+                "EffectRow::Extend chain exceeding 4096 steps must fail closed"
+            );
+
+            let mut deep_row = FieldRow::Empty;
+            for i in 0..4100 {
+                deep_row = FieldRow::Extend {
+                    label: format!("f{}", i),
+                    ty: Box::new(Ty::Int),
+                    tail: Box::new(deep_row),
+                };
+            }
+            let deep_row_scheme = Scheme::mono(Ty::Record(deep_row));
+            assert!(
+                !Unifier::scheme_is_session_closed_safe(&deep_row_scheme),
+                "FieldRow::Extend chain exceeding 4096 steps must fail closed"
+            );
+        }
     }
 }

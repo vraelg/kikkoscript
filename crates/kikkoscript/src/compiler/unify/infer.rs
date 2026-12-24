@@ -2422,7 +2422,7 @@ impl Unifier {
             }
             self.env_insert(sym, scheme);
         } else {
-            let stored_ty = if is_mut && ty_ann.is_none() {
+            let stored_ty = if is_mut && ty_ann.is_none() && !self.is_repl_env_field_expr(expr) {
                 self.open_covariant_closed_effects(final_ty)
             } else {
                 final_ty
