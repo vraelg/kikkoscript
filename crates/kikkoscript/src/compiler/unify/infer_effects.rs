@@ -723,10 +723,7 @@ impl Unifier {
                     cap_sym,
                     self.scopes.modules.insert(
                         cap_sym,
-                        Arc::new(super::ModuleExports {
-                            schemes: cap_schemes,
-                            ..super::ModuleExports::default()
-                        }),
+                        Arc::new(super::ModuleExports::from_schemes(cap_schemes)),
                     ),
                 ));
             }

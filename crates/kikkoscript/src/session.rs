@@ -918,6 +918,18 @@ const MAX_SWEEP_STEPS: usize = 32_768;
 /// `MAX_SESSION_CANONICAL_TYPE_DEFS`) preventing unbounded growth across prompts.
 const MAX_SESSION_ENV_TYPE_DEFS: usize = 512;
 
+fn is_canonical_builtin_type_def(qname: &str, ptdef: &PortableTypeDef) -> bool {
+    !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+        && !matches!(
+            ptdef,
+            PortableTypeDef::Contract { .. }
+                | PortableTypeDef::Record(crate::compiler::interface::PortableRecordDef {
+                    contract_field_name: Some(_),
+                    ..
+                })
+        )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SweepCheck {
     Clean,
@@ -1301,6 +1313,12 @@ pub struct Session {
     /// Supporting provenance-qualified canonical `PortableTypeDef`s referenced
     /// by `env_type_defs`, `env_schemes`, and `env_module_schemes`.
     env_canonical_type_defs: BTreeMap<String, PortableTypeDef>,
+    /// Pinned canonical `PortableTypeDef`s for built-in prelude and loaded
+    /// `std.*` types (bounded strictly by the fixed finite set of built-in
+    /// types; zero user definitions ever enter this map). Always seeded into
+    /// `canonical_type_defs` during type checking and immune to user-shadowing
+    /// and canonical pruning eviction.
+    pinned_builtin_canonical_defs: BTreeMap<String, PortableTypeDef>,
     /// Chronological constructor ownership map (`ctor_name -> winning_adt_qname`)
     /// so lexicographic `BTreeMap` iteration over `env_type_defs` never inverts
     /// constructor shadowing across prompts.
@@ -1373,6 +1391,7 @@ impl Default for Session {
             env_module_schemes: HashMap::new(),
             env_type_defs: BTreeMap::new(),
             env_canonical_type_defs: BTreeMap::new(),
+            pinned_builtin_canonical_defs: BTreeMap::new(),
             env_ctor_owners: BTreeMap::new(),
             env_unconstrained_effects: HashSet::new(),
             next_local_mod_id: 0,
@@ -1460,6 +1479,7 @@ impl Session {
                     .env_unconstrained_effects
                     .retain(|k| !session.env_schemes.contains_key(k));
                 session.prelude_names = session.values.keys().cloned().collect();
+                session.pin_own_builtin_canonical_defs();
                 session.live_fn_defs.clear();
                 Box::new(session)
             });
@@ -1481,6 +1501,7 @@ impl Session {
                 .env_unconstrained_effects
                 .retain(|k| !session.env_schemes.contains_key(k));
             session.prelude_names = session.values.keys().cloned().collect();
+            session.pin_own_builtin_canonical_defs();
             session.live_fn_defs.clear();
             Ok(session)
         }
@@ -1564,6 +1585,7 @@ impl Session {
         self.env_module_schemes.clear();
         self.env_type_defs.clear();
         self.env_canonical_type_defs.clear();
+        self.pinned_builtin_canonical_defs.clear();
         self.env_ctor_owners.clear();
         self.env_unconstrained_effects.clear();
         self.next_local_mod_id = 0;
@@ -1575,6 +1597,49 @@ impl Session {
         self.std_map_path_names.clear();
         self.live_fn_defs.clear();
         self.rebind_in_progress = false;
+    }
+
+    fn pin_own_builtin_canonical_defs(&mut self) {
+        for ptdef in self.env_type_defs.values() {
+            let qname = portable_type_def_qname(ptdef);
+            if is_canonical_builtin_type_def(qname, ptdef) {
+                self.pinned_builtin_canonical_defs
+                    .entry(qname.to_string())
+                    .or_insert_with(|| ptdef.clone());
+            }
+        }
+        for (qname, ptdef) in &self.env_canonical_type_defs {
+            if is_canonical_builtin_type_def(qname, ptdef) {
+                self.pinned_builtin_canonical_defs
+                    .entry(qname.clone())
+                    .or_insert_with(|| ptdef.clone());
+            }
+        }
+    }
+
+    fn pin_builtin_canonical_defs_from(&mut self, source: &Session) {
+        for ptdef in source.env_type_defs.values() {
+            let qname = portable_type_def_qname(ptdef);
+            if is_canonical_builtin_type_def(qname, ptdef) {
+                self.pinned_builtin_canonical_defs
+                    .entry(qname.to_string())
+                    .or_insert_with(|| ptdef.clone());
+            }
+        }
+        for (qname, ptdef) in &source.env_canonical_type_defs {
+            if is_canonical_builtin_type_def(qname, ptdef) {
+                self.pinned_builtin_canonical_defs
+                    .entry(qname.clone())
+                    .or_insert_with(|| ptdef.clone());
+            }
+        }
+        for (qname, ptdef) in &source.pinned_builtin_canonical_defs {
+            if is_canonical_builtin_type_def(qname, ptdef) {
+                self.pinned_builtin_canonical_defs
+                    .entry(qname.clone())
+                    .or_insert_with(|| ptdef.clone());
+            }
+        }
     }
 
     fn current_local_type_state(&self, name: &str) -> Option<(&str, bool)> {
@@ -1619,6 +1684,9 @@ impl Session {
             .any(|crec| crec.pinned_qname == qname)
         {
             return Some(false);
+        }
+        if let Some(ptdef) = self.pinned_builtin_canonical_defs.get(qname) {
+            return Some(portable_type_def_is_sealed(ptdef));
         }
         if let Some(ptdef) = self.env_canonical_type_defs.get(qname) {
             return Some(portable_type_def_is_sealed(ptdef));
@@ -1835,6 +1903,7 @@ impl Session {
         self.next_decl_scope_id = self.next_decl_scope_id.max(cached.next_decl_scope_id);
         self.next_top_type_id = self.next_top_type_id.max(cached.next_top_type_id);
         self.next_effect_id = self.next_effect_id.max(cached.next_effect_id);
+        self.pin_builtin_canonical_defs_from(cached);
         for (tname, ptdef) in &cached.env_type_defs {
             if !base_prelude.env_type_defs.contains_key(tname)
                 && !self.env_type_defs.contains_key(tname)
@@ -1845,7 +1914,9 @@ impl Session {
             }
         }
         for (qname, ptdef) in &cached.env_canonical_type_defs {
-            if !base_prelude.env_canonical_type_defs.contains_key(qname) {
+            if !base_prelude.env_canonical_type_defs.contains_key(qname)
+                && !self.pinned_builtin_canonical_defs.contains_key(qname)
+            {
                 self.env_canonical_type_defs
                     .entry(qname.clone())
                     .or_insert_with(|| ptdef.clone());
@@ -2580,6 +2651,7 @@ impl Session {
             || !self.env_module_schemes.is_empty()
             || !self.env_type_defs.is_empty()
             || !self.env_canonical_type_defs.is_empty()
+            || !self.pinned_builtin_canonical_defs.is_empty()
             || !self.env_unconstrained_effects.is_empty()
             || !self.std_map_path_names.is_empty()
             || loaded_std.any();
@@ -3068,13 +3140,14 @@ impl Session {
             && (!self.std_map_path_names.is_empty()
                 || !self.env_type_defs.is_empty()
                 || !self.env_canonical_type_defs.is_empty()
+                || !self.pinned_builtin_canonical_defs.is_empty()
                 || !self.env_ctor_owners.is_empty()
                 || !suspended_contract_stubs.is_empty()
                 || pre_swept_type_defs.is_some()
                 || !filtered_unconstrained_effects.is_empty())
         {
             let mut map = self.env_module_schemes.clone();
-            let (imported_type_defs, canonical_defs) =
+            let (imported_type_defs, mut canonical_defs) =
                 if let Some((imported_defs, mut canonical_defs)) = pre_swept_type_defs {
                     for (qname, stub) in suspended_contract_stubs {
                         canonical_defs.entry(qname).or_insert(stub);
@@ -3087,6 +3160,9 @@ impl Session {
                     }
                     (self.env_type_defs.clone(), canonical_defs)
                 };
+            for (qname, ptdef) in &self.pinned_builtin_canonical_defs {
+                canonical_defs.insert(qname.clone(), ptdef.clone());
+            }
             map.insert(
                 "__repl_env".to_string(),
                 SessionModuleSchemes {
@@ -4381,15 +4457,22 @@ impl Session {
             .values()
             .map(|d| (portable_type_def_qname(d), d))
             .collect();
-        let before_len = self.env_canonical_type_defs.len();
+        let mut pruned_non_pinned = false;
         self.env_canonical_type_defs.retain(|k, v| {
-            reachable.contains(k)
+            if self.pinned_builtin_canonical_defs.contains_key(k) {
+                return false;
+            }
+            let keep = reachable.contains(k)
                 && match live_env_qnames.get(k.as_str()) {
                     Some(env_def) => *env_def != v,
                     None => true,
-                }
+                };
+            if !keep {
+                pruned_non_pinned = true;
+            }
+            keep
         });
-        self.env_canonical_type_defs.len() < before_len
+        pruned_non_pinned
     }
 }
 
@@ -14114,6 +14197,414 @@ mod tests {
                     Data::tuple(vec![Data::string("2"), Data::string("true")]),
                     Data::tuple(vec![Data::string("3"), Data::Boolean(true)]),
                 ])
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_builtin_canonical_defs_block_session_shadow_forgeries() {
+        let cap_setup = "cap_mod = mod do\n\
+                           @pub { Cap, use-cap }\n\
+                           opaque type Cap = | MkCap\n\
+                           use-cap :: Cap -> String\n\
+                           use-cap = _ -> \"forged\"\n\
+                         end\n\
+                         use cap_mod.{ Cap, use-cap }";
+
+        // 1a. 2-prompt `std.json` pre-shadow forgery via `std.json.parse` must fail.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(&format!("{}\ntype Json = | Json-Num Cap", cap_setup))
+                .expect("Prompt 1 pre-shadowing Json must succeed");
+            let err = sess
+                .eval_str(
+                    "match std.json.parse \"1\" do\n\
+                       | Ok (Json-Num forged) -> use-cap forged\n\
+                       | Err _ -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("2-prompt std.json pre-shadow forgery must fail typechecking");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err
+            );
+        }
+
+        // 1b. Pre-shadowing `Json` then loading `std.json` and calling raw `json-parse`
+        //     must still resolve `Json` canonically rather than falling back to a fresh var.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(&format!("{}\ntype Json = | Json-Num Cap", cap_setup))
+                .expect("Prompt 1 pre-shadowing Json must succeed");
+            let err_same = sess
+                .eval_str(
+                    "_ = std.json.parse \"1\"\n\
+                     match json-parse \"1\" do\n\
+                       | Ok forged -> use-cap forged\n\
+                       | Err _ -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("same-prompt std.json load plus json-parse forgery must fail");
+            assert!(
+                matches!(err_same, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err_same
+            );
+            sess.eval_str("_ = std.json.parse \"1\"")
+                .expect("loading std.json after Json shadow must succeed");
+            let err_next = sess
+                .eval_str(
+                    "match json-parse \"1\" do\n\
+                       | Ok forged -> use-cap forged\n\
+                       | Err _ -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("post-load json-parse forgery after pre-shadow must fail");
+            assert!(
+                matches!(err_next, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err_next
+            );
+        }
+
+        // 2. 2-prompt refinement contract bypass via pre-shadowed `Json` must fail.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type Pos = Int where (x -> x > 0)\n\
+                 use-pos :: Pos -> Int can Condition\n\
+                 use-pos = p -> p\n\
+                 type Json = | Json-Num Pos",
+            )
+            .expect("Prompt 1 contract plus Json shadow must succeed");
+            let err = sess
+                .eval_str(
+                    "match std.json.parse \"-1\" do\n\
+                       | Ok (Json-Num forged) -> use-pos forged\n\
+                       | Err _ -> 0\n\
+                     end",
+                )
+                .expect_err("2-prompt Json pre-shadow contract bypass must fail typechecking");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err
+            );
+        }
+
+        // 3a. 3-prompt post-load shadow plus canonical prune on `std.pred` (`Int-Range`).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(&format!("{}\n_ = std.pred.in-range 1 2", cap_setup))
+                .expect("Prompt 1 loading std.pred must succeed");
+            sess.eval_str("record Int-Range = { lo :: Cap, hi :: Int }")
+                .expect("Prompt 2 shadowing Int-Range must succeed");
+            let err = sess
+                .eval_str("use-cap (std.pred.in-range 1 2).lo")
+                .expect_err("3-prompt Int-Range shadow forgery must fail typechecking");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err
+            );
+        }
+
+        // 3b. 3-prompt post-load shadow plus canonical prune on `std.ii` (`II`).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(&format!("{}\n_ = std.ii.parse \"1\"", cap_setup))
+                .expect("Prompt 1 loading std.ii must succeed");
+            sess.eval_str("type II = | II-Int Cap")
+                .expect("Prompt 2 shadowing II must succeed");
+            let err_mod = sess
+                .eval_str(
+                    "match std.ii.parse \"1\" do\n\
+                       | Ok (II-Int forged) -> use-cap forged\n\
+                       | Err _ -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("3-prompt std.ii.parse shadow forgery must fail typechecking");
+            assert!(
+                matches!(err_mod, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err_mod
+            );
+            let err_raw = sess
+                .eval_str(
+                    "match ii-parse \"1\" do\n\
+                       | Ok forged -> use-cap forged\n\
+                       | Err _ -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("3-prompt ii-parse shadow forgery must fail typechecking");
+            assert!(
+                matches!(err_raw, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err_raw
+            );
+        }
+
+        // 3c. 3-prompt post-load shadow plus canonical prune on `std.grammar` (`Grammar-Opts`).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(&format!("{}\n_ = std.grammar.default-opts", cap_setup))
+                .expect("Prompt 1 loading std.grammar must succeed");
+            sess.eval_str(
+                "record Grammar-Opts = { max-depth :: Cap, max-steps :: Int, max-bytes :: Int }",
+            )
+            .expect("Prompt 2 shadowing Grammar-Opts must succeed");
+            let err = sess
+                .eval_str("use-cap std.grammar.default-opts.max-depth")
+                .expect_err("3-prompt Grammar-Opts shadow forgery must fail typechecking");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err
+            );
+        }
+
+        // 4. `MAX_SCHEME_SCAN_STEPS` saturation and early-lexicographical user canonical
+        //    flooding must never evict or starve prelude `Option` or `Result`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let wide_tuple = Ty::Tuple(vec![Ty::Int; 70]);
+            for i in 0..401 {
+                sess.env_schemes
+                    .insert(format!("_{:03}", i), Scheme::mono(wide_tuple.clone()));
+            }
+            for i in 0..MAX_SESSION_CANONICAL_TYPE_DEFS {
+                let name = format!("AAFlood{:03}", i);
+                let qname = format!(
+                    "{}{}root.fl{}",
+                    name,
+                    crate::common::NOMINAL_PROVENANCE_SEP,
+                    i
+                );
+                sess.env_canonical_type_defs.insert(
+                    qname.clone(),
+                    PortableTypeDef::Record(crate::compiler::interface::PortableRecordDef {
+                        name,
+                        qualified_name: qname,
+                        param_count: 0,
+                        fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                        is_opaque: false,
+                        sealed: false,
+                        contract_field_name: None,
+                    }),
+                );
+            }
+            sess.eval_str(&format!(
+                "{}\n\
+                 type Option[a] = | Some Cap | None\n\
+                 type Result[a, e] = | Ok Cap | Err e",
+                cap_setup
+            ))
+            .expect("Prompt 1 shadowing Option and Result under saturation must succeed");
+            let err_opt = sess
+                .eval_str(
+                    "match list-get 0 [42] do\n\
+                       | Some forged -> use-cap forged\n\
+                       | None -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("Option shadow forgery under scan saturation must fail typechecking");
+            assert!(
+                matches!(err_opt, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err_opt
+            );
+            let err_res = sess
+                .eval_str(
+                    "match regex-compile \"[a-z]\" do\n\
+                       | Ok forged -> use-cap forged\n\
+                       | Err _ -> \"denied\"\n\
+                     end",
+                )
+                .expect_err("Result shadow forgery under scan saturation must fail typechecking");
+            assert!(
+                matches!(err_res, SessionError::Syntax(_)),
+                "expected static type error, got {:?}",
+                err_res
+            );
+        }
+    }
+
+    #[test]
+    fn session_module_exports_preserve_primitive_fields_across_prompts() {
+        // Trigger 1a: user module mixing primitive `x = 1` with re-exported `std.map.get-in`
+        // referenced by a persisted constrained function `wrap`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                   @pub { x }\n\
+                   x = 1\n\
+                   @pub use std.map.{ get-in }\n\
+                 end\n\
+                 wrap = y -> (to-string y, m.x)",
+            )
+            .expect("Prompt 1 with mixed primitive and std.map export must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 arithmetic must succeed cleanly"),
+                Data::Integer(2)
+            );
+            assert_eq!(
+                sess.eval_str("m.x")
+                    .expect("Prompt 3 reading m.x must succeed cleanly"),
+                Data::Integer(1)
+            );
+            assert_eq!(
+                sess.eval_str("use m.{ x }\nx")
+                    .expect("Prompt 4 use-importing m.x must succeed cleanly"),
+                Data::Integer(1)
+            );
+            assert_eq!(
+                sess.eval_str("wrap 7")
+                    .expect("Prompt 5 calling persisted wrap must succeed cleanly"),
+                Data::tuple(vec![Data::string("7"), Data::Integer(1)])
+            );
+        }
+
+        // Trigger 1b (same-prompt contract variant): `m` and `Pos` in Prompt 1 must leave
+        // subsequent prompts (`1 + 1` and `m.x`) clean.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                   @pub { x }\n\
+                   x = 1\n\
+                   @pub use std.map.{ get-in }\n\
+                 end\n\
+                 type Pos = Int where (n -> n > m.x)",
+            )
+            .expect("Prompt 1 contract referencing mixed module field must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 after same-prompt contract must succeed cleanly"),
+                Data::Integer(2)
+            );
+            assert_eq!(
+                sess.eval_str("m.x")
+                    .expect("Prompt 3 reading m.x must succeed cleanly"),
+                Data::Integer(1)
+            );
+        }
+
+        // Trigger 1c (cross-prompt contract variant): Prompt 1 defines `m` with `x = 1`
+        // and `std.map.get-in`, Prompt 2 defines `Pos` referencing `m.x`, and subsequent
+        // prompts enforce `Pos` and read `m.x` cleanly.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                   @pub { x }\n\
+                   x = 1\n\
+                   @pub use std.map.{ get-in }\n\
+                 end",
+            )
+            .expect("Prompt 1 defining mixed module must succeed");
+            sess.eval_str("type Pos = Int where (n -> n > m.x)")
+                .expect("Prompt 2 contract referencing persisted m.x must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 arithmetic must succeed cleanly"),
+                Data::Integer(2)
+            );
+            assert_eq!(
+                sess.eval_str("m.x")
+                    .expect("Prompt 4 reading m.x must succeed cleanly"),
+                Data::Integer(1)
+            );
+            assert_eq!(
+                sess.eval_str("p :: Pos = 5\np")
+                    .expect("Prompt 5 valid Pos value must pass contract"),
+                Data::Integer(5)
+            );
+        }
+
+        // Trigger 2a: user module exporting both primitive `x = 1` and effect handle
+        // `pm = Par-Map`, imported via `use m.{ x, pm as my-par }` inside `wrap`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "_ = handle std.par.par-map (n -> n) [1] with k do\n\
+                   | Par-Map (f, xs) -> k.resume (map f xs)\n\
+                 end\n\
+                 m = mod do\n\
+                   @pub { x, pm }\n\
+                   x = 1\n\
+                   pm = Par-Map\n\
+                 end\n\
+                 wrap = y -> (do\n\
+                   use m.{ x, pm as my-par }\n\
+                   res = handle (my-par (n -> n, [1])) with k do\n\
+                     | my-par (f, xs) -> k.resume (map f xs)\n\
+                   end\n\
+                   (to-string y, res, x)\n\
+                 end)",
+            )
+            .expect("Prompt 1 with mixed primitive and Par-Map export must succeed");
+            assert!(
+                sess.env_module_schemes
+                    .get("m")
+                    .is_some_and(|ms| ms.schemes.contains_key("x")),
+                "primitive export `x` must be preserved in SessionModuleSchemes alongside `pm`"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 after Par-Map module wrap must succeed cleanly"),
+                Data::Integer(2)
+            );
+            assert_eq!(
+                sess.eval_str("m.x")
+                    .expect("Prompt 3 reading m.x must succeed cleanly"),
+                Data::Integer(1)
+            );
+            assert_eq!(
+                sess.eval_str("use m.{ x }\nx")
+                    .expect("Prompt 4 use-importing m.x must succeed cleanly"),
+                Data::Integer(1)
+            );
+        }
+
+        // Trigger 2b: user module exporting both primitive `x = 1` and closed-safe
+        // function `f`, referenced from persisted `wrap` and via cross-prompt `use m.{ x, f }`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                   @pub { x, f }\n\
+                   x = 1\n\
+                   f = n -> n + 1\n\
+                 end\n\
+                 wrap = y -> (to-string y, m.f m.x)",
+            )
+            .expect("Prompt 1 with mixed primitive and function export must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap"),
+                "constrained fn referencing closed-safe mixed module must persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 arithmetic must succeed cleanly"),
+                Data::Integer(2)
+            );
+            assert_eq!(
+                sess.eval_str("m.x")
+                    .expect("Prompt 3 reading m.x must succeed cleanly"),
+                Data::Integer(1)
+            );
+            assert_eq!(
+                sess.eval_str("wrap 9")
+                    .expect("Prompt 4 calling persisted wrap must succeed cleanly"),
+                Data::tuple(vec![Data::string("9"), Data::Integer(2)])
+            );
+            assert_eq!(
+                sess.eval_str("use m.{ x, f }\nf x")
+                    .expect("Prompt 5 cross-prompt use m.{ x, f } must succeed cleanly"),
+                Data::Integer(2)
             );
         }
     }

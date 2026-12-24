@@ -207,11 +207,11 @@ pub(super) enum ModuleOrigin {
     LocalUser(u64),
 }
 
-/// Arbitrary-depth static export table for a statically known module binding
-/// (inline `mod do ... end`, file module, `HostModule`, or separately compiled
-/// [`ModuleInterface`](crate::compiler::interface::ModuleInterface)).
+/// Shared immutable payload of a [`ModuleExports`] table so retagging module
+/// provenance aliases shares export maps in `O(1)` time and memory without
+/// cloning.
 #[derive(Debug, Clone, Default)]
-struct ModuleExports {
+struct ModuleExportsData {
     pub schemes: HashMap<String, Scheme>,
     pub traits: ModuleTraitExports,
     pub nested: HashMap<String, Arc<ModuleExports>>,
@@ -236,8 +236,54 @@ struct ModuleExports {
     /// Cached summary bit: `true` iff this module or any transitive nested
     /// submodule exports `std.map` nested-path combinators (`1..=4`).
     pub has_std_map_path_in_subtree: bool,
+}
+
+/// Arbitrary-depth static export table for a statically known module binding
+/// (inline `mod do ... end`, file module, `HostModule`, or separately compiled
+/// [`ModuleInterface`](crate::compiler::interface::ModuleInterface)).
+#[derive(Debug, Clone, Default)]
+struct ModuleExports {
+    data: Arc<ModuleExportsData>,
     /// Provenance stamped at module construction time.
-    pub(super) origin: ModuleOrigin,
+    origin: ModuleOrigin,
+}
+
+impl ModuleExports {
+    fn new(data: ModuleExportsData, origin: ModuleOrigin) -> Self {
+        Self {
+            data: Arc::new(data),
+            origin,
+        }
+    }
+
+    fn from_schemes(schemes: HashMap<String, Scheme>) -> Self {
+        Self::new(
+            ModuleExportsData {
+                schemes,
+                ..ModuleExportsData::default()
+            },
+            ModuleOrigin::BuiltinOrEnv,
+        )
+    }
+
+    #[inline]
+    fn data_mut(&mut self) -> &mut ModuleExportsData {
+        Arc::make_mut(&mut self.data)
+    }
+
+    #[inline]
+    fn data_ptr(&self) -> usize {
+        Arc::as_ptr(&self.data) as usize
+    }
+}
+
+impl core::ops::Deref for ModuleExports {
+    type Target = ModuleExportsData;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
 }
 
 /// Per-imported-module substitution context preserving sharing of unquantified
@@ -2345,7 +2391,7 @@ impl Unifier {
     /// active capture frame's `start_next_mod_export_id` watermark.
     pub(in crate::compiler::unify) fn retag_user_module_origin(
         &mut self,
-        mut exports: Arc<ModuleExports>,
+        exports: Arc<ModuleExports>,
         parent_origin: Option<ModuleOrigin>,
     ) -> Arc<ModuleExports> {
         let target_origin = match (exports.origin, parent_origin) {
@@ -2366,10 +2412,13 @@ impl Unifier {
             }
             _ => None,
         };
-        if let Some(new_origin) = target_origin {
-            Arc::make_mut(&mut exports).origin = new_origin;
+        match target_origin {
+            Some(new_origin) => Arc::new(ModuleExports {
+                data: Arc::clone(&exports.data),
+                origin: new_origin,
+            }),
+            None => exports,
         }
-        exports
     }
 
     /// Returns the oldest non-builtin [`ModuleOrigin`] encountered along
@@ -4254,10 +4303,7 @@ impl Unifier {
                                     }
                                     unifier.scopes.modules.insert(
                                         sym,
-                                        Arc::new(ModuleExports {
-                                            schemes: field_schemes,
-                                            ..ModuleExports::default()
-                                        }),
+                                        Arc::new(ModuleExports::from_schemes(field_schemes)),
                                     );
                                 }
                             }
@@ -4306,7 +4352,10 @@ impl Unifier {
                                         .get(&sym)
                                         .cloned()
                                         .unwrap_or_else(|| Arc::new(ModuleExports::default()));
-                                    Arc::make_mut(&mut entry).schemes.extend(imported);
+                                    Arc::make_mut(&mut entry)
+                                        .data_mut()
+                                        .schemes
+                                        .extend(imported);
                                     unifier.scopes.modules.insert(sym, entry);
                                 }
                                 if !mod_scheme_map.is_empty() {
@@ -4380,7 +4429,7 @@ impl Unifier {
                                         .get(&sym)
                                         .cloned()
                                         .unwrap_or_else(|| Arc::new(ModuleExports::default()));
-                                    let inner = Arc::make_mut(&mut entry);
+                                    let inner = Arc::make_mut(&mut entry).data_mut();
                                     for (eff_name, eff_scheme) in root_effect_schemes {
                                         inner.schemes.insert(eff_name, eff_scheme);
                                     }
@@ -4413,7 +4462,7 @@ impl Unifier {
                                         .get(&sym)
                                         .cloned()
                                         .unwrap_or_else(|| Arc::new(ModuleExports::default()));
-                                    let inner = Arc::make_mut(&mut entry);
+                                    let inner = Arc::make_mut(&mut entry).data_mut();
                                     inner.has_contracts_in_subtree |=
                                         std_exports.has_contracts_in_subtree;
                                     inner.has_std_map_path_in_subtree |=
@@ -4655,7 +4704,35 @@ impl Unifier {
         let mut import_budget = (self.limits.resolve_type_budget / 2).min(MAX_SESSION_IMPORT_COST);
         let mut canonical_imported = 0usize;
         let mut any_inserted = false;
+        // Seed canonical built-in definitions first, exempt from user
+        // cardinality and import-budget caps so early-lexicographical user
+        // definitions can never starve built-in nominal identity checks.
         for (qname, ptdef) in imported_canonical_type_defs {
+            if qname.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+                || is_sentinel_or_reserved_qname(qname)
+                || matches!(
+                    ptdef,
+                    PortableTypeDef::Contract { .. }
+                        | PortableTypeDef::Record(PortableRecordDef {
+                            contract_field_name: Some(_),
+                            ..
+                        })
+                )
+                || portable_type_def_has_generative_effects(ptdef)
+            {
+                continue;
+            }
+            let tdef = TypeDef::from_portable(ptdef, None, &[]);
+            self.scopes
+                .canonical_type_defs
+                .entry(qname.clone())
+                .or_insert(tdef);
+            any_inserted = true;
+        }
+        for (qname, ptdef) in imported_canonical_type_defs {
+            if !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
+                continue;
+            }
             if canonical_imported >= MAX_SESSION_CANONICAL_TYPE_DEFS {
                 break;
             }
@@ -4737,11 +4814,13 @@ impl Unifier {
                 _ => Vec::new(),
             };
             let qname = tdef.qualified_name();
+            let is_builtin_canonical = !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP);
             if !is_sentinel_or_reserved_qname(qname)
-                && (self.scopes.canonical_type_defs.contains_key(qname)
+                && (is_builtin_canonical
+                    || self.scopes.canonical_type_defs.contains_key(qname)
                     || canonical_imported < MAX_SESSION_CANONICAL_TYPE_DEFS)
             {
-                if !self.scopes.canonical_type_defs.contains_key(qname) {
+                if !is_builtin_canonical && !self.scopes.canonical_type_defs.contains_key(qname) {
                     canonical_imported += 1;
                 }
                 self.scopes
@@ -4782,14 +4861,16 @@ impl Unifier {
         let has_std_map_path_in_subtree = smods.truncated_opaque
             || !smods.std_map_path_exports.is_empty()
             || nested.values().any(|sub| sub.has_std_map_path_in_subtree);
-        Arc::new(ModuleExports {
-            schemes,
-            nested,
-            std_map_path_exports: smods.std_map_path_exports.clone(),
-            has_std_map_path_in_subtree,
-            origin: ModuleOrigin::PersistedUser,
-            ..ModuleExports::default()
-        })
+        Arc::new(ModuleExports::new(
+            ModuleExportsData {
+                schemes,
+                nested,
+                std_map_path_exports: smods.std_map_path_exports.clone(),
+                has_std_map_path_in_subtree,
+                ..ModuleExportsData::default()
+            },
+            ModuleOrigin::PersistedUser,
+        ))
     }
 
     /// Semantically checks whether a value of type `ty` may hold or alias
@@ -7087,14 +7168,16 @@ impl Unifier {
                     let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
                     let closed_safe = self.scheme_is_session_closed_safe(&resolved);
                     let persistable = Self::scheme_is_persistable_shape(&resolved);
-                    if closed_safe && (may_hold_opaque || persistable) {
+                    if closed_safe {
                         schemes.insert(fname.clone(), resolved);
                     } else if may_hold_opaque {
                         *degraded = true;
                         schemes.insert(fname.clone(), Scheme::mono(std_map_path_module_ty()));
-                    } else if !closed_safe && persistable {
+                    } else if persistable {
                         *degraded = true;
                         schemes.insert(fname.clone(), Scheme::mono(opaque_session_value_ty()));
+                    } else {
+                        *degraded = true;
                     }
                 }
                 Err(_) => {
@@ -13135,5 +13218,103 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 label
             );
         }
+    }
+
+    #[test]
+    fn retag_user_module_origin_shares_payload_in_constant_time() {
+        use crate::{common::Source, prelude::typecheck_with_prelude};
+
+        let meta = HoistMeta::default();
+        let mut unifier = Unifier::new(&meta);
+
+        let mut schemes = HashMap::new();
+        for i in 0..64 {
+            schemes.insert(format!("f{}", i), Scheme::mono(Ty::Int));
+        }
+        let orig = Arc::new(ModuleExports::from_schemes(schemes));
+        assert_eq!(orig.origin, ModuleOrigin::BuiltinOrEnv);
+
+        let local_a = unifier.retag_user_module_origin(Arc::clone(&orig), None);
+        let local_b = unifier.retag_user_module_origin(Arc::clone(&orig), None);
+        let persisted = unifier
+            .retag_user_module_origin(Arc::clone(&orig), Some(ModuleOrigin::PersistedUser));
+
+        assert!(
+            Arc::ptr_eq(&orig.data, &local_a.data),
+            "retagging BuiltinOrEnv to LocalUser must share ModuleExportsData without cloning"
+        );
+        assert!(
+            Arc::ptr_eq(&orig.data, &local_b.data),
+            "distinct retagged aliases must share the same underlying ModuleExportsData"
+        );
+        assert!(
+            Arc::ptr_eq(&orig.data, &persisted.data),
+            "retagging to PersistedUser must share ModuleExportsData without cloning"
+        );
+        assert_eq!(orig.origin, ModuleOrigin::BuiltinOrEnv);
+        assert_ne!(local_a.origin, ModuleOrigin::BuiltinOrEnv);
+        assert_ne!(local_a.origin, local_b.origin);
+        assert_eq!(persisted.origin, ModuleOrigin::PersistedUser);
+        assert_eq!(orig.data_ptr(), local_a.data_ptr());
+        assert_eq!(orig.data_ptr(), persisted.data_ptr());
+
+        // End-to-end check: hundreds of `std.os` aliases typecheck cleanly in O(N)
+        // without deep-cloning the `std.os` export table on each assignment.
+        let mut src = String::new();
+        for i in 0..256 {
+            src.push_str(&format!("a{} = std.os\n", i));
+        }
+        src.push_str("a255.default-proc");
+        typecheck_with_prelude(Source::source(&src))
+            .expect("256 std.os aliases must typecheck cleanly without cloning amplification");
+    }
+
+    #[test]
+    fn extract_session_module_exports_marks_degraded_on_unpersisted_non_closed_field() {
+        use crate::common::Source;
+
+        let meta = HoistMeta::default();
+        let mut unifier = Unifier::new(&meta);
+        let source = Source::source("");
+        let span = Span::point(&source, 0);
+        let unbound_tv = match unifier.fresh_ty_var(VarKind::Any) {
+            Ty::Var(id) => id,
+            _ => unreachable!("fresh_ty_var returns Ty::Var"),
+        };
+
+        let mut schemes = HashMap::new();
+        schemes.insert("ok_int".to_string(), Scheme::mono(Ty::Int));
+        schemes.insert(
+            "bad_prim".to_string(),
+            Scheme {
+                ty_vars: Vec::new(),
+                row_vars: Vec::new(),
+                homogeneous_rows: Vec::new(),
+                lacks_rows: Vec::new(),
+                record_constraints: vec![(unbound_tv, RecordConstraint::default())],
+                trait_bounds: Vec::new(),
+                escape_sink_ty_vars: Vec::new(),
+                escape_sink_row_vars: Vec::new(),
+                ty: Ty::Int,
+            },
+        );
+        let exports = ModuleExports::from_schemes(schemes);
+        let mut budget = 10_000;
+        let mut degraded = false;
+        let extracted = unifier
+            .extract_session_module_exports(&exports, &mut budget, &span, 0, &mut degraded)
+            .expect("module with ok_int must extract");
+        assert!(
+            extracted.schemes.contains_key("ok_int"),
+            "closed-safe primitive field must be preserved in SessionModuleSchemes"
+        );
+        assert!(
+            !extracted.schemes.contains_key("bad_prim"),
+            "non-closed-safe primitive field must not be persisted verbatim"
+        );
+        assert!(
+            degraded,
+            "omitting any non-closed-safe field must mark module exports degraded fail-closed"
+        );
     }
 }

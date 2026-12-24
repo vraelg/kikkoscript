@@ -3276,7 +3276,7 @@ impl Unifier {
         if depth > super::MAX_TY_WALK_DEPTH {
             return Ok(());
         }
-        let ptr = exports as *const super::ModuleExports as usize;
+        let ptr = exports.data_ptr();
         if !seen_mods.insert(ptr) {
             return Ok(());
         }

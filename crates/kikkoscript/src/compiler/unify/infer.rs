@@ -3191,7 +3191,7 @@ impl Unifier {
         if !exports.has_contracts_in_subtree {
             return Ok(());
         }
-        let ptr = Arc::as_ptr(exports) as usize;
+        let ptr = exports.data_ptr();
         if !seen.insert(ptr) {
             return Ok(());
         }
@@ -4322,7 +4322,7 @@ impl Unifier {
                         }
                     }
                     for sub in nested.values() {
-                        let ptr = Arc::as_ptr(sub) as usize;
+                        let ptr = sub.data_ptr();
                         if seen.insert(ptr) {
                             collect_exported_adts(
                                 &sub.traits,
@@ -4395,18 +4395,20 @@ impl Unifier {
         };
         Ok((
             mod_ty,
-            Arc::new(super::ModuleExports {
-                schemes: export_schemes,
-                traits: mod_traits,
-                nested: nested_modules,
-                internal_contracts,
-                is_pure_init,
-                expose_types_to_outer: sm.type_exports.is_none(),
-                has_contracts_in_subtree,
-                std_map_path_exports,
-                has_std_map_path_in_subtree,
+            Arc::new(super::ModuleExports::new(
+                super::ModuleExportsData {
+                    schemes: export_schemes,
+                    traits: mod_traits,
+                    nested: nested_modules,
+                    internal_contracts,
+                    is_pure_init,
+                    expose_types_to_outer: sm.type_exports.is_none(),
+                    has_contracts_in_subtree,
+                    std_map_path_exports,
+                    has_std_map_path_in_subtree,
+                },
                 origin,
-            }),
+            )),
         ))
     }
 
@@ -4414,7 +4416,7 @@ impl Unifier {
     /// a module's exported `impl`s (`effect_tags`, `target_template`, and
     /// `constraints`), exported `types`, exported `traits`, and exported
     /// `effect_aliases` across the module and every reachable submodule in
-    /// `nested`, deduplicated by `Arc::as_ptr`, depth-capped at
+    /// `nested`, deduplicated by `ModuleExports::data_ptr`, depth-capped at
     /// `MAX_TY_WALK_DEPTH`, and metered against `MAX_UNIFY_STEPS`.
     #[allow(clippy::too_many_arguments)]
     fn collect_module_tree_escaping_eff_tags(
@@ -4510,7 +4512,7 @@ impl Unifier {
             }
         }
         for sub in nested.values() {
-            let ptr = Arc::as_ptr(sub) as usize;
+            let ptr = sub.data_ptr();
             if !seen_mods.insert(ptr) {
                 continue;
             }

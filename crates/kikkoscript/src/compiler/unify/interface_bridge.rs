@@ -27,7 +27,8 @@ use crate::{
 use super::{
     collect_wrapper_param_syms,
     traits::{ImplDef, ModuleTraitExports, TraitDef},
-    AdtDef, DictAccess, ModuleExports, ModuleImportCtx, ModuleOrigin, RecordDef, RowVarState,
+    AdtDef, DictAccess, ModuleExports, ModuleExportsData, ModuleImportCtx, ModuleOrigin, RecordDef,
+    RowVarState,
     TraitPlan, TyVarState, TypeDef, TypedSideTable, Unifier,
 };
 
@@ -437,10 +438,7 @@ impl Unifier {
                                         }
                                         self.scopes.modules.insert(
                                             sym,
-                                            Arc::new(ModuleExports {
-                                                schemes: field_schemes,
-                                                ..ModuleExports::default()
-                                            }),
+                                            Arc::new(ModuleExports::from_schemes(field_schemes)),
                                         );
                                     }
                                 }
@@ -826,18 +824,20 @@ impl Unifier {
             || nested.values().any(|sub| sub.has_contracts_in_subtree);
         let has_std_map_path_in_subtree = !std_map_path_exports.is_empty()
             || nested.values().any(|sub| sub.has_std_map_path_in_subtree);
-        Arc::new(ModuleExports {
-            schemes,
-            traits,
-            nested,
-            internal_contracts,
-            is_pure_init: iface.is_pure_init,
-            expose_types_to_outer: false,
-            has_contracts_in_subtree,
-            std_map_path_exports,
-            has_std_map_path_in_subtree,
-            origin: ModuleOrigin::BuiltinOrEnv,
-        })
+        Arc::new(ModuleExports::new(
+            ModuleExportsData {
+                schemes,
+                traits,
+                nested,
+                internal_contracts,
+                is_pure_init: iface.is_pure_init,
+                expose_types_to_outer: false,
+                has_contracts_in_subtree,
+                std_map_path_exports,
+                has_std_map_path_in_subtree,
+            },
+            ModuleOrigin::BuiltinOrEnv,
+        ))
     }
 
     fn open_interface_top_level(
