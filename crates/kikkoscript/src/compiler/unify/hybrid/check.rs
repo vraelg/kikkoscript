@@ -1240,6 +1240,15 @@ impl Unifier {
             unreachable!()
         };
         if let Some(payload_exp) = self.adt_ctor_payload_ty(adt_name, args, tag, &expr.span)? {
+            if let Some(local_adt_name) = self.scopes.ctor_to_adt.get(tag) {
+                if let Some(def) = self.scopes.type_defs.get(local_adt_name) {
+                    Self::record_session_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        local_adt_name,
+                        def,
+                    );
+                }
+            }
             if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
                 let checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
                 if !checks.is_empty() {

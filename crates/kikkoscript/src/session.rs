@@ -877,10 +877,19 @@ fn portable_type_def_qname(def: &PortableTypeDef) -> &str {
     }
 }
 
+fn portable_type_def_is_sealed(def: &PortableTypeDef) -> bool {
+    match def {
+        PortableTypeDef::Adt(adt) => adt.is_opaque && adt.sealed,
+        PortableTypeDef::Record(rec) => rec.is_opaque && rec.sealed,
+        PortableTypeDef::Alias { .. } | PortableTypeDef::Contract { .. } => false,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DeclSourceEntry {
     id: usize,
-    source: Arc<Source>,
+    expanded: Arc<Spanned<crate::construct::token::TokenTree>>,
+    source_text: Arc<str>,
     has_trait: bool,
     constrained_fns: Vec<String>,
 }
@@ -890,7 +899,7 @@ struct ContractedDeclRecord {
     decl_src_id: usize,
     ordinal: usize,
     pinned_qname: String,
-    dep_local_qnames: BTreeMap<String, String>,
+    dep_local_qnames: BTreeMap<String, (String, bool)>,
     sealed_stub: Option<PortableTypeDef>,
 }
 
@@ -898,7 +907,7 @@ struct ContractedDeclRecord {
 struct ImplDeclRecord {
     decl_src_id: usize,
     ordinal: usize,
-    dep_local_qnames: BTreeMap<String, String>,
+    dep_local_qnames: BTreeMap<String, (String, bool)>,
 }
 
 /// Persistent incremental evaluation environment holding evaluated top-level
@@ -1211,11 +1220,14 @@ impl Session {
         self.rebind_in_progress = false;
     }
 
-    fn current_local_type_qname(&self, name: &str) -> Option<&str> {
+    fn current_local_type_state(&self, name: &str) -> Option<(&str, bool)> {
         if let Some(c) = self.active_contracted_decls.get(name) {
-            Some(c.pinned_qname.as_str())
+            Some((c.pinned_qname.as_str(), false))
         } else if let Some(ptdef) = self.env_type_defs.get(name) {
-            Some(portable_type_def_qname(ptdef))
+            Some((
+                portable_type_def_qname(ptdef),
+                portable_type_def_is_sealed(ptdef),
+            ))
         } else {
             None
         }
@@ -1266,18 +1278,19 @@ impl Session {
             let is_base = base_prelude
                 .decl_sources
                 .iter()
-                .any(|b| b.source.contents == decl.source.contents);
+                .any(|b| b.source_text == decl.source_text);
             if !is_base
                 && !self
                     .decl_sources
                     .iter()
-                    .any(|d| d.source.contents == decl.source.contents)
+                    .any(|d| d.source_text == decl.source_text)
             {
                 let new_id = self.next_decl_src_id;
                 self.next_decl_src_id = self.next_decl_src_id.wrapping_add(1);
                 self.decl_sources.push(DeclSourceEntry {
                     id: new_id,
-                    source: Arc::clone(&decl.source),
+                    expanded: Arc::clone(&decl.expanded),
+                    source_text: Arc::clone(&decl.source_text),
                     has_trait: decl.has_trait,
                     constrained_fns: decl.constrained_fns.clone(),
                 });
@@ -1663,6 +1676,7 @@ impl Session {
         let allow_macros = self.allow_user_macros || source.is_builtin_std();
         let (expanded, new_macros) =
             Expander::expand_with_options(tree, &self.macros, false, allow_macros)?;
+        let expanded_saved = expanded.clone();
 
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
         let user_ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
@@ -1999,24 +2013,22 @@ impl Session {
                     if let Some(ref stub) = crec.sealed_stub {
                         suspended_contract_stubs.push((crec.pinned_qname.clone(), stub.clone()));
                     }
-                } else {
-                    pinned_type_qnames.insert(cname.clone(), crec.pinned_qname.clone());
                 }
             }
         }
 
         // Replay persisted `trait`, active `impl`, active contracted `TypeDecl`,
-        // and constrained polymorphic function declarations in exact
-        // chronological order (never replaying non-contracted `TypeDecl`s).
+        // and constrained polymorphic function declarations directly from their
+        // frozen post-expansion `TokenTree`s in exact chronological order
+        // (immune to subsequent `macro` redefinitions, never replaying
+        // non-contracted `TypeDecl`s).
         let mut hist_decl_stmts: Vec<Spanned<AST>> = Vec::new();
         if needs_typecheck && !self.decl_sources.is_empty() {
             let mut hist_impl_counter = 0usize;
             let mut hist_contract_counter = 0usize;
             for decl_entry in &self.decl_sources {
-                let d_toks = Lexer::lex(Arc::clone(&decl_entry.source))?;
-                let d_tree = Reader::read(d_toks)?;
-                let (d_expanded, _) = Expander::expand_with_env(d_tree, &self.macros)?;
-                let d_ast = Parser::parse_with_symbols(d_expanded, &mut symbols)?;
+                let d_ast =
+                    Parser::parse_with_symbols((*decl_entry.expanded).clone(), &mut symbols)?;
                 let d_stmts = AST::into_block_stmts(d_ast);
                 let d_sym_to_name: HashMap<SharedSymbol, String> =
                     symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
@@ -2043,13 +2055,19 @@ impl Session {
                                 }
                                 let ord = d_contract_ordinal;
                                 d_contract_ordinal += 1;
-                                let is_active = !suspended_contract_names.contains(&td.name)
-                                    && self.active_contracted_decls.get(&td.name).is_some_and(
-                                        |rec| rec.decl_src_id == decl_entry.id && rec.ordinal == ord,
-                                    );
-                                if !is_active {
+                                let active_pinned_qname = if suspended_contract_names
+                                    .contains(&td.name)
+                                {
+                                    None
+                                } else {
+                                    self.active_contracted_decls.get(&td.name).and_then(|rec| {
+                                        (rec.decl_src_id == decl_entry.id && rec.ordinal == ord)
+                                            .then(|| rec.pinned_qname.clone())
+                                    })
+                                };
+                                let Some(pinned_qname) = active_pinned_qname else {
                                     continue;
-                                }
+                                };
                                 if let TypeDeclBody::Contract {
                                     ref mut check_sym,
                                     ref mut check_field_name,
@@ -2063,6 +2081,7 @@ impl Session {
                                     hist_contract_counter += 1;
                                     *check_sym = intern_sym(&mut symbols, &uniq_name);
                                     *check_field_name = uniq_name;
+                                    pinned_type_qnames.insert(td.name.clone(), pinned_qname);
                                     hist_decl_stmts
                                         .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
                                 } else if let TypeDeclBody::Record {
@@ -2077,6 +2096,7 @@ impl Session {
                                     hist_contract_counter += 1;
                                     c.check_sym = intern_sym(&mut symbols, &uniq_name);
                                     c.check_field_name = uniq_name;
+                                    pinned_type_qnames.insert(td.name.clone(), pinned_qname);
                                     hist_decl_stmts
                                         .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
                                 }
@@ -2451,7 +2471,7 @@ impl Session {
         let mut active_new_contracts = Vec::new();
         let mut retired_new_contracts: Vec<(String, String, Option<PortableTypeDef>)> = Vec::new();
         for c in extracted_schemes.contracted_type_decls {
-            if c.has_generative_effects {
+            if c.has_generative_effects || c.dep_overflowed {
                 retired_new_contracts.push((c.name, c.pinned_qname, c.sealed_stub));
             } else {
                 active_new_contracts.push(c);
@@ -2470,7 +2490,8 @@ impl Session {
             self.next_decl_src_id = self.next_decl_src_id.wrapping_add(1);
             self.decl_sources.push(DeclSourceEntry {
                 id,
-                source: Arc::clone(&source),
+                expanded: Arc::new(expanded_saved),
+                source_text: Arc::from(source.contents.as_str()),
                 has_trait: prompt_has_trait_decl,
                 constrained_fns: constrained_for_entry,
             });
@@ -2597,17 +2618,21 @@ impl Session {
             }
         }
         // Retire any active contracted `TypeDecl` shadowed by a non-contracted
-        // type or whose local type dependency changed provenance (to fixpoint),
-        // preserving its sealed canonical stub in `env_canonical_type_defs`.
+        // type or whose local type dependency changed provenance or sealed
+        // status (to fixpoint), preserving its sealed canonical stub in
+        // `env_canonical_type_defs`.
         loop {
             let to_retire: Vec<String> = self
                 .active_contracted_decls
                 .iter()
                 .filter(|(cname, crec)| {
                     self.env_type_defs.contains_key(*cname)
-                        || crec.dep_local_qnames.iter().any(|(dep, expected_qname)| {
-                            self.current_local_type_qname(dep) != Some(expected_qname.as_str())
-                        })
+                        || crec.dep_local_qnames.iter().any(
+                            |(dep, (expected_qname, expected_sealed))| {
+                                self.current_local_type_state(dep)
+                                    != Some((expected_qname.as_str(), *expected_sealed))
+                            },
+                        )
                 })
                 .map(|(cname, _)| cname.clone())
                 .collect();
@@ -2624,12 +2649,16 @@ impl Session {
             }
         }
         // Retire any `impl` whose target or body local type dependency changed
-        // provenance so old impls never silently attach to unrelated new types.
+        // provenance or sealed status so old impls never silently attach to
+        // unrelated or newly sealed types.
         let active_impls = core::mem::take(&mut self.active_impl_decls);
         for irec in active_impls {
-            let deps_valid = irec.dep_local_qnames.iter().all(|(dep, expected_qname)| {
-                self.current_local_type_qname(dep) == Some(expected_qname.as_str())
-            });
+            let deps_valid = irec.dep_local_qnames.iter().all(
+                |(dep, (expected_qname, expected_sealed))| {
+                    self.current_local_type_state(dep)
+                        == Some((expected_qname.as_str(), *expected_sealed))
+                },
+            );
             if deps_valid {
                 self.active_impl_decls.push(irec);
             }
@@ -2895,6 +2924,10 @@ impl Session {
                     }
                     PortableTypeExpr::Constrained { has_fields, ty, .. } => {
                         for hf in has_fields {
+                            *steps = steps.saturating_add(1);
+                            if *steps > MAX_PRUNE_STEPS {
+                                break;
+                            }
                             for (_, fte) in &hf.fields {
                                 stack.push(fte);
                             }
@@ -5868,6 +5901,619 @@ mod tests {
             assert!(
                 sess.eval_str("E ()").is_err(),
                 "R5-A-L1 Prompt 3 calling shadowed E as effect must fail statically"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r6_frozen_macro_replay_and_pinned_qname_gating_regressions() {
+        // R6-A-C1 / R6-B-C1 Trigger A: macro redefined to `Lit ()` followed by user
+        // `record P = { x :: String }; str-len p1.x` must fail static typechecking.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "macro def-p = [kw] -> Form [\n\
+                     kw, Label \"P\", Op \"=\",\n\
+                     Brace [[Iden \"x\", Op \"::\", Label \"Int\"]],\n\
+                     Iden \"where\",\n\
+                     Form [Iden \"p\", Op \"->\", Iden \"p\", Op \".\", Iden \"x\", Op \">\", Lit 0]\n\
+                 ]\n\
+                 def-p record\n\
+                 p1 = P { x = 5 }",
+            )
+            .expect("R6-A-C1 Trigger A Prompt 1 must succeed");
+            sess.eval_str("macro def-p = [_] -> Lit ()")
+                .expect("R6-A-C1 Trigger A Prompt 2 macro redefinition must succeed");
+            assert!(
+                sess.eval_str(
+                    "record P = { x :: String }\n\
+                     str-len p1.x",
+                )
+                .is_err(),
+                "R6-A-C1 Trigger A: user record P must never steal pinned qname of p1"
+            );
+            assert_eq!(
+                sess.eval_str("p1.x + 1")
+                    .expect("R6-A-C1 Trigger A: p1.x must remain Int"),
+                Data::Integer(6)
+            );
+        }
+
+        // R6-A-C1 / R6-B-C1 Trigger B: macro redefined to `record P = { x :: String } where (_ -> true)`
+        // must never alter frozen replay of original `P = { x :: Int } where (p -> p.x > 0)`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "macro def-p = [kw] -> Form [\n\
+                     kw, Label \"P\", Op \"=\",\n\
+                     Brace [[Iden \"x\", Op \"::\", Label \"Int\"]],\n\
+                     Iden \"where\",\n\
+                     Form [Iden \"p\", Op \"->\", Iden \"p\", Op \".\", Iden \"x\", Op \">\", Lit 0]\n\
+                 ]\n\
+                 def-p record\n\
+                 p1 = P { x = 5 }",
+            )
+            .expect("R6-A-C1 Trigger B Prompt 1 must succeed");
+            sess.eval_str(
+                "macro def-p = [kw] -> Form [\n\
+                     kw, Label \"P\", Op \"=\",\n\
+                     Brace [[Iden \"x\", Op \"::\", Label \"String\"]],\n\
+                     Iden \"where\",\n\
+                     Form [Iden \"_\", Op \"->\", Lit true]\n\
+                 ]",
+            )
+            .expect("R6-A-C1 Trigger B Prompt 2 macro redefinition must succeed");
+            assert!(
+                sess.eval_str("str-len p1.x").is_err(),
+                "R6-A-C1 Trigger B: redefined macro must not change replayed P field type to String"
+            );
+            assert!(
+                sess.eval_str("P { x = -1 }").is_err(),
+                "R6-A-C1 Trigger B: replayed P must retain original contract predicate"
+            );
+            assert_eq!(
+                sess.eval_str("p1.x + 1")
+                    .expect("R6-A-C1 Trigger B: p1.x must still project as Int"),
+                Data::Integer(6)
+            );
+        }
+
+        // R6-A-C1 / R6-B-C1 Trigger C: macro redefined to unseal `opaque record Secret`
+        // must fail static typechecking.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { Secret, make }\n\
+                     opaque record Secret = { x :: Int }\n\
+                     make = () -> Secret { x = 42 }\n\
+                 end\n\
+                 use m.{ Secret }\n\
+                 macro def-wrap = [kw] -> Form [\n\
+                     kw, Label \"Wrap\", Op \"=\",\n\
+                     Brace [[Iden \"s\", Op \"::\", Label \"Secret\"]],\n\
+                     Iden \"where\",\n\
+                     Form [Iden \"_\", Op \"->\", Lit true]\n\
+                 ]\n\
+                 def-wrap record\n\
+                 w = Wrap { s = m.make () }",
+            )
+            .expect("R6-A-C1 Trigger C Prompt 1 must succeed");
+            sess.eval_str(
+                "macro def-wrap = [kw] -> Form [\n\
+                     kw, Label \"Wrap\", Op \"=\",\n\
+                     Brace [[Iden \"s\", Op \"::\", Brace [[Iden \"x\", Op \"::\", Label \"Int\"]]]],\n\
+                     Iden \"where\",\n\
+                     Form [Iden \"_\", Op \"->\", Lit true]\n\
+                 ]",
+            )
+            .expect("R6-A-C1 Trigger C Prompt 2 macro redefinition must succeed");
+            assert!(
+                sess.eval_str("w.s.x").is_err(),
+                "R6-A-C1 Trigger C: redefined macro must not unseal opaque Secret inside Wrap"
+            );
+            assert!(
+                sess.eval_str(
+                    "record Secret = { x :: Int }\n\
+                     w.s.x",
+                )
+                .is_err(),
+                "R6-A-C1 Trigger C: shadowing Secret must not unseal w.s"
+            );
+
+            // Also verify redefining a macro that originally expanded to an `opaque record`
+            // contract to drop `opaque` never unseals or mutates it on replay.
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str(
+                    "macro def-sec = [op, kw] -> Form [\n\
+                         op, kw, Label \"Secret\", Op \"=\",\n\
+                         Brace [[Iden \"x\", Op \"::\", Label \"Int\"]],\n\
+                         Iden \"where\",\n\
+                         Form [Iden \"s\", Op \"->\", Iden \"s\", Op \".\", Iden \"x\", Op \">\", Lit 0]\n\
+                     ]\n\
+                     def-sec opaque record\n\
+                     s1 = Secret { x = 42 }",
+                )
+                .expect("R6-A-C1 Trigger C2 Prompt 1 must succeed");
+            sess2
+                .eval_str(
+                    "macro def-sec = [_, kw] -> Form [\n\
+                         kw, Label \"Secret\", Op \"=\",\n\
+                         Brace [[Iden \"x\", Op \"::\", Label \"String\"]],\n\
+                         Iden \"where\",\n\
+                         Form [Iden \"_\", Op \"->\", Lit true]\n\
+                     ]",
+                )
+                .expect("R6-A-C1 Trigger C2 Prompt 2 macro redefinition must succeed");
+            assert!(
+                sess2.eval_str("str-len s1.x").is_err(),
+                "R6-A-C1 Trigger C2: redefined macro must not mutate frozen opaque Secret contract"
+            );
+            assert!(
+                sess2.eval_str("Secret { x = -1 }").is_err(),
+                "R6-A-C1 Trigger C2: frozen opaque Secret contract must still reject x = -1"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r6_live_dep_capture_and_same_prompt_shadowing_regressions() {
+        // R6-A-C2 / R6-B-M1: same-prompt shadowing after contracted TypeDecl and after impl.
+        {
+            // Single-prompt variant: `Tag` declared, used in `Checked`, then shadowed in same prompt.
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 type Checked = Int where (x -> (Tag { k = x }).k > -10)\n\
+                 record Tag = { s :: String }",
+            )
+            .expect("R6-A-C2 single-prompt contract + shadow must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "R6-A-C2 single-prompt shadowed contract must be retired on commit"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R6-A-C2 Prompt 2 after retired contract must succeed"),
+                Data::Integer(2)
+            );
+
+            // Two-prompt variant: Prompt 1 defines `Tag`, Prompt 2 defines `Checked` then shadows `Tag`.
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str("record Tag = { k :: Int }")
+                .expect("R6-A-C2 two-prompt Prompt 1 must succeed");
+            sess2
+                .eval_str(
+                    "type Checked = Int where (x -> (Tag { k = x }).k > -10)\n\
+                     record Tag = { k :: Int }",
+                )
+                .expect("R6-A-C2 two-prompt Prompt 2 must succeed");
+            assert!(
+                !sess2.active_contracted_decls.contains_key("Checked"),
+                "R6-A-C2 two-prompt same-shape shadowed contract must be retired on commit"
+            );
+            assert_eq!(
+                sess2
+                    .eval_str("1 + 1")
+                    .expect("R6-A-C2 two-prompt Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+
+            // Impl variant: `impl Check for Int` uses `Tag`, then `Tag` is shadowed in same prompt.
+            let mut sess3 = Session::with_prelude().expect("prelude session");
+            sess3
+                .eval_str(
+                    "trait Check[a] do chk :: a -> Bool end\n\
+                     record Tag = { k :: Int }\n\
+                     impl Check for Int do chk = x -> (Tag { k = x }).k > 0 end\n\
+                     record Tag = { s :: String }",
+                )
+                .expect("R6-A-C2 impl + same-prompt shadow must succeed");
+            assert_eq!(
+                sess3
+                    .eval_str("1 + 1")
+                    .expect("R6-A-C2 Prompt 2 after retired impl must succeed"),
+                Data::Integer(2)
+            );
+            assert!(
+                sess3.eval_str("chk 1").is_err(),
+                "R6-A-C2 retired impl must no longer be active on Prompt 2"
+            );
+        }
+
+        // R6-A-C3 Trigger A: 4100-element list inside `where` predicate must still capture `Tag`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let ones = vec!["1"; 4100].join(", ");
+            let prompt1 = format!(
+                "record Tag = {{ k :: Int }}\n\
+                 type Checked = Int where (x -> do\n\
+                     _xs = [{}]\n\
+                     (Tag {{ k = x }}).k > 0\n\
+                 end)",
+                ones
+            );
+            sess.eval_str(&prompt1)
+                .expect("R6-A-C3 Trigger A Prompt 1 with 4100-element list must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Checked")
+                    .is_some_and(|rec| rec.dep_local_qnames.contains_key("Tag")),
+                "R6-A-C3 Trigger A: Tag must be captured past 4100 list elements"
+            );
+            sess.eval_str("record Tag = { s :: String }")
+                .expect("R6-A-C3 Trigger A Prompt 2 shadowing Tag must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "R6-A-C3 Trigger A: Checked must retire when Tag is shadowed"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R6-A-C3 Trigger A Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R6-A-C3 Trigger B & R6-B-M2: local `type Local = Pos` and local `record Local` inside
+        // contract predicate / impl body must capture outer `Pos` without spuriously capturing `Local`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type Pos = Int where (x -> x > 0)\n\
+                 type Checked = Int where (x -> do\n\
+                     type Local = Pos\n\
+                     record Helper = { v :: Int }\n\
+                     y :: Local = x\n\
+                     (Helper { v = y }).v > 0\n\
+                 end)",
+            )
+            .expect("R6-A-C3 Trigger B Prompt 1 must succeed");
+            let crec = sess
+                .active_contracted_decls
+                .get("Checked")
+                .expect("Checked must remain active when Pos is intact");
+            assert!(
+                crec.dep_local_qnames.contains_key("Pos"),
+                "R6-A-C3 Trigger B: outer Pos referenced by local alias must be captured"
+            );
+            assert!(
+                !crec.dep_local_qnames.contains_key("Local")
+                    && !crec.dep_local_qnames.contains_key("Helper"),
+                "R6-B-M2: locally declared types must not be recorded as outer deps"
+            );
+            assert_eq!(
+                sess.eval_str("c :: Checked = 5\nc")
+                    .expect("R6-B-M2: Checked with local helpers must stay usable on Prompt 2"),
+                Data::Integer(5)
+            );
+            assert!(
+                sess.eval_str("c2 :: Checked = -1\nc2").is_err(),
+                "R6-A-C3 Trigger B: Checked must reject negative input on Prompt 2"
+            );
+            sess.eval_str("type Pos = String")
+                .expect("R6-A-C3 Trigger B Prompt 3 shadowing Pos must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "R6-A-C3 Trigger B: shadowing Pos must retire Checked"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R6-A-C3 Trigger B Prompt 4 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R6-A-M2 & R6-B-M2: transparent alias `impl To-String for MyAlias` and local helper
+        // inside `impl` method body must stay active across prompts and retire only when shadowed.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Inner = { x :: Int }\n\
+                 type MyAlias = Inner\n\
+                 impl To-String for MyAlias do\n\
+                     to-string = r -> do\n\
+                         record LocalBox = { n :: Int }\n\
+                         \"inner:\" ~ to-string (LocalBox { n = r.x }).n\n\
+                     end\n\
+                 end",
+            )
+            .expect("R6-A-M2 Prompt 1 must succeed");
+            assert_eq!(
+                sess.eval_str("to-string (Inner { x = 42 })")
+                    .expect("R6-A-M2 Prompt 2 must dispatch through transparent alias impl"),
+                Data::string("inner:42")
+            );
+            sess.eval_str("type MyAlias = String")
+                .expect("R6-A-M2 Prompt 3 shadowing MyAlias must succeed");
+            assert!(
+                sess.eval_str("to-string (Inner { x = 42 })").is_err(),
+                "R6-A-M2 Prompt 4 shadowing MyAlias must retire impl"
+            );
+        }
+
+        // Nested scope shadowing + exit inside `where` predicate must still capture outer `Tag`
+        // when referenced after the inner scope exits.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 type Checked = Int where (x -> do\n\
+                     _ = (() -> do\n\
+                         record Tag = { s :: String }\n\
+                         (Tag { s = \"local\" }).s\n\
+                     end) ()\n\
+                     (Tag { k = x }).k > 0\n\
+                 end)",
+            )
+            .expect("nested shadow + exit Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Checked")
+                    .is_some_and(|rec| rec.dep_local_qnames.contains_key("Tag")),
+                "outer Tag used after inner lambda scope exits must still be captured"
+            );
+            sess.eval_str("record Tag = { z :: String }")
+                .expect("nested shadow + exit Prompt 2 shadowing Tag must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "Checked must retire when outer Tag is shadowed"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("nested shadow + exit Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // ADT constructor in check mode (`check_expr_named_ctor_call`) inside a contract
+        // predicate must capture the owning outer ADT and retire when shadowed.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type Wrap = | Boxed Int\n\
+                 type Checked = Int where (x -> do\n\
+                     b :: Wrap = Boxed x\n\
+                     match b do | Boxed n -> n > 0 end\n\
+                 end)",
+            )
+            .expect("ADT check-mode Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Checked")
+                    .is_some_and(|rec| rec.dep_local_qnames.contains_key("Wrap")),
+                "ADT constructor in check mode must capture outer Wrap"
+            );
+            sess.eval_str("type Wrap = | Boxed String")
+                .expect("ADT check-mode Prompt 2 shadowing Wrap must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "Checked must retire when outer ADT Wrap is shadowed"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("ADT check-mode Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // Dep capture overflow (> 256 distinct outer types) must fail closed for both
+        // contracted `TypeDecl`s and `impl`s.
+        {
+            let mut setup = String::new();
+            let mut refs = String::new();
+            for i in 0..257 {
+                setup.push_str(&format!("record Dep{} = {{ v :: Int }}\n", i));
+                refs.push_str(&format!("    _d{} = Dep{} {{ v = x }}\n", i, i));
+            }
+            let prompt1 = format!(
+                "{}\n\
+                 trait Many[a] do many :: a -> Bool end\n\
+                 type ManyChecked = Int where (x -> do\n\
+                 {}\n\
+                     x > 0\n\
+                 end)\n\
+                 impl Many for Int do\n\
+                     many = x -> do\n\
+                 {}\n\
+                         x > 0\n\
+                     end\n\
+                 end",
+                setup, refs, refs
+            );
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(&prompt1)
+                .expect("dep overflow Prompt 1 must evaluate cleanly");
+            assert!(
+                !sess.active_contracted_decls.contains_key("ManyChecked"),
+                "contract referencing > 256 outer types must fail closed and not persist"
+            );
+            assert!(
+                sess.eval_str("many 1").is_err(),
+                "impl referencing > 256 outer types must fail closed and not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 2 after overflow fail-closed must succeed"),
+                Data::Integer(2)
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r6_transitive_effects_sealed_retire_and_scoping_regressions() {
+        // R6-A-H1 Trigger A: generative effect `record X` inside contracted `Outer` and `impl`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect Ask\n\
+                 record X = { run :: () -> Int can Ask, n :: Int }\n\
+                 record Outer = { x :: X } where (o -> o.x.n > 0)",
+            )
+            .expect("R6-A-H1 Trigger A contract Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Outer"),
+                "R6-A-H1 Trigger A: Outer referencing generative-effect X must retire on commit"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R6-A-H1 Trigger A contract Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            let mut sess_impl = Session::with_prelude().expect("prelude session");
+            sess_impl
+                .eval_str(
+                    "effect Ask\n\
+                     record X = { run :: () -> Int can Ask, n :: Int }\n\
+                     impl To-String for X do to-string = x -> to-string x.n end",
+                )
+                .expect("R6-A-H1 Trigger A impl Prompt 1 must succeed");
+            assert_eq!(
+                sess_impl
+                    .eval_str("1 + 1")
+                    .expect("R6-A-H1 Trigger A impl Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R6-A-H1 Trigger B: module-imported contracted `use m.{ X }` inside `Outer` and `impl`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { X, make }\n\
+                     record X = { n :: Int } where (x -> x.n > 0)\n\
+                     make = n -> X { n = n }\n\
+                 end\n\
+                 use m.{ X }\n\
+                 record Outer = { x :: X } where (o -> o.x.n > 0)",
+            )
+            .expect("R6-A-H1 Trigger B contract Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Outer"),
+                "R6-A-H1 Trigger B: Outer referencing sealed-on-commit module contract X must retire"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R6-A-H1 Trigger B contract Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            let mut sess_impl = Session::with_prelude().expect("prelude session");
+            sess_impl
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { X, make }\n\
+                         record X = { n :: Int } where (x -> x.n > 0)\n\
+                         make = n -> X { n = n }\n\
+                     end\n\
+                     use m.{ X }\n\
+                     impl To-String for X do to-string = x -> to-string x.n end",
+                )
+                .expect("R6-A-H1 Trigger B impl Prompt 1 must succeed");
+            assert_eq!(
+                sess_impl
+                    .eval_str("1 + 1")
+                    .expect("R6-A-H1 Trigger B impl Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            // Positive control: already-sealed `opaque record Secret` impl stays active.
+            let mut sess_pos = Session::with_prelude().expect("prelude session");
+            sess_pos
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { Secret, make }\n\
+                         opaque record Secret = { n :: Int }\n\
+                         make = () -> Secret { n = 7 }\n\
+                     end\n\
+                     use m.{ Secret }\n\
+                     impl To-String for Secret do to-string = _ -> \"secret\" end",
+                )
+                .expect("R6-A-H1 positive control Prompt 1 must succeed");
+            assert_eq!(
+                sess_pos
+                    .eval_str("to-string (m.make ())")
+                    .expect("R6-A-H1 positive control Prompt 2 must still dispatch impl"),
+                Data::string("secret")
+            );
+        }
+
+        // R6-A-M1: non-persisted contract inside top-level `do ... end` must never be treated
+        // as an active top-level contract or leave dangling canonical references.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "_ = do\n\
+                     type Pos = Int where (x -> x > 0)\n\
+                     ()\n\
+                 end\n\
+                 type AliasPos = Pos\n\
+                 record BoxPos = { p :: Pos }",
+            )
+            .expect("R6-A-M1 Prompt 1 must succeed");
+            assert!(
+                !sess.env_type_defs.contains_key("AliasPos"),
+                "R6-A-M1: AliasPos referencing block-scoped Pos must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R6-A-M1 Prompt 2 must succeed with no dangling Pos"),
+                Data::Integer(2)
+            );
+            assert!(
+                sess.eval_str("x :: AliasPos = -5\nx").is_err(),
+                "R6-A-M1: AliasPos must not remain usable across prompts"
+            );
+            assert!(
+                sess.eval_str("BoxPos { p = -5 }").is_err(),
+                "R6-A-M1: BoxPos referencing block-scoped Pos must be sealed across prompts"
+            );
+        }
+
+        // R6-B-M4: 256 non-contracted types + shadowing `T` on the 257th statement must
+        // still evict stale `env_type_defs["T"]` and retire shadowed `active_contracted_decls["T"]`.
+        {
+            let mut decls = String::new();
+            for i in 0..256 {
+                decls.push_str(&format!("record Filler{} = {{ v :: Int }}\n", i));
+            }
+            decls.push_str("record T = { s :: String }\n");
+
+            // Case 1: old `T` in `env_type_defs`.
+            let mut sess1 = Session::with_prelude().expect("prelude session");
+            sess1
+                .eval_str("record T = { x :: Int }")
+                .expect("R6-B-M4 Case 1 Prompt 1 must succeed");
+            sess1
+                .eval_str(&decls)
+                .expect("R6-B-M4 Case 1 Prompt 2 with 257 types must succeed");
+            assert!(
+                !sess1.env_type_defs.contains_key("T"),
+                "R6-B-M4 Case 1: overflowed 257th type T must evict stale env_type_defs[T]"
+            );
+            assert!(
+                sess1.eval_str("T { x = 1 }").is_err(),
+                "R6-B-M4 Case 1: stale old T definition must not survive past 256-type cap"
+            );
+
+            // Case 2: old contracted `T` in `active_contracted_decls`.
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str("record T = { x :: Int } where (t -> t.x > 0)")
+                .expect("R6-B-M4 Case 2 Prompt 1 must succeed");
+            sess2
+                .eval_str(&decls)
+                .expect("R6-B-M4 Case 2 Prompt 2 with 257 types must succeed");
+            assert!(
+                !sess2.active_contracted_decls.contains_key("T"),
+                "R6-B-M4 Case 2: overflowed 257th type T must retire shadowed contracted T"
+            );
+            assert!(
+                sess2.eval_str("T { x = 1 }").is_err(),
+                "R6-B-M4 Case 2: retired contracted T must not remain active on Prompt 3"
             );
         }
     }

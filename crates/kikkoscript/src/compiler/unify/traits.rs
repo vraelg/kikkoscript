@@ -1327,6 +1327,30 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<(), Syntax> {
+        let capture_impl =
+            self.is_session_root_level() && !decl.dict_field_name.starts_with("__impl_hist_");
+        if capture_impl {
+            self.push_session_dep_capture(None);
+        }
+        let res = self.infer_impl_inner(decl, eff, span);
+        if capture_impl {
+            if let Some(frame) = self.pop_session_dep_capture() {
+                if res.is_ok() {
+                    self.scopes
+                        .session_impl_deps
+                        .insert(decl.dict_field_name.clone(), (frame.deps, frame.overflowed));
+                }
+            }
+        }
+        res
+    }
+
+    fn infer_impl_inner(
+        &mut self,
+        decl: &ImplDecl<Spanned<SST>, UniqueSymbol>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
         // Validate method names match the trait definition 1-to-1 while
         // borrowing `self.traits.trait_defs`, and debit the clone cost before
         // copying `TraitDef`.

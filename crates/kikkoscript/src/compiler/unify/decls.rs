@@ -252,6 +252,11 @@ impl Unifier {
                             &te.span,
                         ));
                     };
+                    Self::record_session_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        name,
+                        def,
+                    );
                     let (kind_label, param_count, is_transparent, is_contract) = match def {
                         TypeDef::Adt(adt) => ("Type", adt.param_count, false, false),
                         TypeDef::Record(rec) => ("Record", rec.param_count, false, false),
@@ -930,12 +935,16 @@ impl Unifier {
                     },
                 }
                 let (qname_cost, action) = {
-                    let Some(def) = self
-                        .scopes
-                        .canonical_type_defs
-                        .get(name)
-                        .or_else(|| self.scopes.type_defs.get(name))
-                    else {
+                    let def = if let Some(cdef) = self.scopes.canonical_type_defs.get(name) {
+                        cdef
+                    } else if let Some(tdef) = self.scopes.type_defs.get(name) {
+                        Self::record_session_dep_lookup_on(
+                            &mut self.scopes.session_dep_capture_stack,
+                            name,
+                            tdef,
+                        );
+                        tdef
+                    } else {
                         let display = crate::common::nominal_display_name(name);
                         return Err(Syntax::error(
                             &format!(
@@ -1203,6 +1212,38 @@ impl Unifier {
         }
     }
 
+    /// Returns `true` strictly when `td` is a replayed historical session
+    /// contracted `TypeDecl` (`__contract_hist_*`).
+    pub(super) fn is_hist_contract_type_decl(
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+    ) -> bool {
+        match &td.body {
+            TypeDeclBody::Contract {
+                check_field_name, ..
+            } => check_field_name.starts_with("__contract_hist_"),
+            TypeDeclBody::Record {
+                contract: Some(c), ..
+            } => c.check_field_name.starts_with("__contract_hist_"),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` strictly when `td` is a newly declared user contracted
+    /// `TypeDecl` (not a replayed `__contract_hist_*` declaration).
+    pub(super) fn is_user_contract_type_decl(
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+    ) -> bool {
+        match &td.body {
+            TypeDeclBody::Contract {
+                check_field_name, ..
+            } => !check_field_name.starts_with("__contract_hist_"),
+            TypeDeclBody::Record {
+                contract: Some(c), ..
+            } => !c.check_field_name.starts_with("__contract_hist_"),
+            _ => false,
+        }
+    }
+
     /// Builds the provenance-qualified canonical identifier for a type declared
     /// in the active module (`"Name"` for built-in `prelude`/`std.*`,
     /// `"Name\x1froot.t<next_top_type_id>"` for REPL session top-level types,
@@ -1210,13 +1251,18 @@ impl Unifier {
     /// and `"Name\x1f<prefix>.s<decl_scope_id>"` for nested lexical scopes),
     /// disambiguating any same-scope redeclaration already present in
     /// `canonical_type_defs`.
-    pub(super) fn qualify_type_name(&mut self, name: &str) -> String {
+    ///
+    /// Consults `pinned_type_qnames` strictly when `is_hist_contract` is `true`
+    /// so user-written `TypeDecl`s can never steal or consume a pinned qname.
+    pub(super) fn qualify_type_name(&mut self, name: &str, is_hist_contract: bool) -> String {
         if self.local_decl_scope_depth() == 0
             && self.scopes.session_top_type_mode
             && self.scopes.module_provenance_prefix == "root"
         {
-            if let Some(pinned) = self.scopes.pinned_type_qnames.remove(name) {
-                return pinned;
+            if is_hist_contract {
+                if let Some(pinned) = self.scopes.pinned_type_qnames.remove(name) {
+                    return pinned;
+                }
             }
             loop {
                 let idx = self.scopes.next_top_type_id;
@@ -1647,6 +1693,11 @@ impl Unifier {
                 let qname = if !self_decl.0.is_empty() && name == self_decl.0 {
                     String::from(self_decl.1)
                 } else if let Some(def) = self.scopes.type_defs.get(&name) {
+                    Self::record_session_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        &name,
+                        def,
+                    );
                     def.qualified_name().to_string()
                 } else {
                     name
@@ -1795,7 +1846,8 @@ impl Unifier {
                 span,
             ));
         }
-        let qualified_name = self.qualify_type_name(&td.name);
+        let qualified_name =
+            self.qualify_type_name(&td.name, Self::is_hist_contract_type_decl(td));
         let stub = TypeDef::Adt(AdtDef {
             name: td.name.clone(),
             qualified_name: qualified_name.clone(),
@@ -1817,7 +1869,8 @@ impl Unifier {
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
         span: &Span,
     ) -> Result<String, Syntax> {
-        let qualified_name = self.qualify_type_name(&td.name);
+        let qualified_name =
+            self.qualify_type_name(&td.name, Self::is_hist_contract_type_decl(td));
         self.register_type_decl_with_qname(td, span, &qualified_name)?;
         Ok(qualified_name)
     }
@@ -5241,7 +5294,14 @@ impl Unifier {
         span: &Span,
     ) -> Result<InstantiatedRecord, Syntax> {
         let rec = match self.scopes.type_defs.get(name) {
-            Some(TypeDef::Record(def)) => def.clone(),
+            Some(tdef @ TypeDef::Record(def)) => {
+                Self::record_session_dep_lookup_on(
+                    &mut self.scopes.session_dep_capture_stack,
+                    name,
+                    tdef,
+                );
+                def.clone()
+            }
             _ => {
                 if self.scopes.ctor_to_adt.contains_key(name) {
                     return Err(Syntax::error(
@@ -5388,9 +5448,14 @@ impl Unifier {
             let Some(adt_name) = self.scopes.ctor_to_adt.get(tag) else {
                 return Ok(None);
             };
-            let Some(TypeDef::Adt(def)) = self.scopes.type_defs.get(adt_name) else {
+            let Some(tdef @ TypeDef::Adt(def)) = self.scopes.type_defs.get(adt_name) else {
                 return Ok(None);
             };
+            Self::record_session_dep_lookup_on(
+                &mut self.scopes.session_dep_capture_stack,
+                adt_name,
+                tdef,
+            );
             if def.is_opaque && def.sealed {
                 return Err(Syntax::error(
                     &format!(

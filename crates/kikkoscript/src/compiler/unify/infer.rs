@@ -361,10 +361,33 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        self.register_type_decl(td, span)?;
-        self.validate_type_decl(td, span)?;
-        self.infer_contract_decl(td, eff, span)?;
-        Ok(Ty::Unit)
+        let capture_contract = self.is_session_root_level() && Self::is_user_contract_type_decl(td);
+        if capture_contract {
+            self.push_session_dep_capture(Some(td.name.clone()));
+        }
+        let res = (|| -> Result<Ty, Syntax> {
+            self.register_type_decl(td, span)?;
+            self.validate_type_decl(td, span)?;
+            self.infer_contract_decl(td, eff, span)?;
+            Ok(Ty::Unit)
+        })();
+        if capture_contract {
+            if let Some(frame) = self.pop_session_dep_capture() {
+                if res.is_ok() {
+                    if let Some(qname) = self
+                        .scopes
+                        .type_defs
+                        .get(&td.name)
+                        .map(|d| d.qualified_name().to_string())
+                    {
+                        self.scopes
+                            .session_contract_deps
+                            .insert(qname, (frame.deps, frame.overflowed));
+                    }
+                }
+            }
+        }
+        res
     }
 
     #[inline(never)]
@@ -1213,32 +1236,55 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if let Some(qname) = qname {
-            // Preserve immutability of `canonical_type_defs[qname]`:
-            // re-lower against Pass-2 `type_defs` and reuse `qname`
-            // only when structurally identical to the Pass-1b
-            // canonical definition. Whenever an intervening `use` or
-            // duplicate `type` changed a referenced type, allocate a
-            // fresh unique `qname2` so prior nominal references stay
-            // immutable and distinct.
-            let pass2_def = self.build_type_def_with_qname(td, span, qname)?;
-            let existing_matches = self
-                .scopes
-                .canonical_type_defs
-                .get(qname)
-                .is_some_and(|existing| existing.structurally_equal(&pass2_def));
-            if existing_matches {
-                self.activate_type_def(&td.name, pass2_def);
-            } else {
-                let fresh_qname = self.qualify_type_name(&td.name);
-                self.register_type_decl_with_qname(td, span, &fresh_qname)?;
-            }
-        } else {
-            let _ = self.register_type_decl(td, span)?;
+        let capture_contract = self.is_session_root_level() && Self::is_user_contract_type_decl(td);
+        if capture_contract {
+            self.push_session_dep_capture(Some(td.name.clone()));
         }
-        self.validate_type_decl(td, span)?;
-        self.infer_contract_decl(td, eff, span)?;
-        Ok(())
+        let res = (|| -> Result<(), Syntax> {
+            if let Some(qname) = qname {
+                // Preserve immutability of `canonical_type_defs[qname]`:
+                // re-lower against Pass-2 `type_defs` and reuse `qname`
+                // only when structurally identical to the Pass-1b
+                // canonical definition. Whenever an intervening `use` or
+                // duplicate `type` changed a referenced type, allocate a
+                // fresh unique `qname2` so prior nominal references stay
+                // immutable and distinct.
+                let pass2_def = self.build_type_def_with_qname(td, span, qname)?;
+                let existing_matches = self
+                    .scopes
+                    .canonical_type_defs
+                    .get(qname)
+                    .is_some_and(|existing| existing.structurally_equal(&pass2_def));
+                if existing_matches {
+                    self.activate_type_def(&td.name, pass2_def);
+                } else {
+                    let fresh_qname = self.qualify_type_name(&td.name, false);
+                    self.register_type_decl_with_qname(td, span, &fresh_qname)?;
+                }
+            } else {
+                let _ = self.register_type_decl(td, span)?;
+            }
+            self.validate_type_decl(td, span)?;
+            self.infer_contract_decl(td, eff, span)?;
+            Ok(())
+        })();
+        if capture_contract {
+            if let Some(frame) = self.pop_session_dep_capture() {
+                if res.is_ok() {
+                    if let Some(final_qname) = self
+                        .scopes
+                        .type_defs
+                        .get(&td.name)
+                        .map(|d| d.qualified_name().to_string())
+                    {
+                        self.scopes
+                            .session_contract_deps
+                            .insert(final_qname, (frame.deps, frame.overflowed));
+                    }
+                }
+            }
+        }
+        res
     }
 
     #[inline(never)]
