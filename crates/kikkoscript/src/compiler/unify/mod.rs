@@ -8150,7 +8150,11 @@ impl Unifier {
                     field_row_map,
                     eff_row_map,
                 );
-                if self.scopes.canonical_type_defs.contains_key("Option") {
+                if let Some(tdef) = self.scopes.canonical_type_defs.get("Option") {
+                    Self::record_session_canonical_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        tdef,
+                    );
                     Ty::Named(name.clone(), vec![inner])
                 } else {
                     self.option_ty(inner)
@@ -8171,14 +8175,22 @@ impl Unifier {
                     field_row_map,
                     eff_row_map,
                 );
-                if self.scopes.canonical_type_defs.contains_key("Result") {
+                if let Some(tdef) = self.scopes.canonical_type_defs.get("Result") {
+                    Self::record_session_canonical_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        tdef,
+                    );
                     Ty::Named(name.clone(), vec![ok, err])
                 } else {
                     self.result_ty(ok, err)
                 }
             }
             Ty::Named(name, args) if name == "Tcp-Read" && args.is_empty() => {
-                if self.scopes.canonical_type_defs.contains_key("Tcp-Read") {
+                if let Some(tdef) = self.scopes.canonical_type_defs.get("Tcp-Read") {
+                    Self::record_session_canonical_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        tdef,
+                    );
                     Ty::Named(name.clone(), Vec::new())
                 } else {
                     if !self.scopes.session_dep_capture_stack.is_empty() {
@@ -12709,5 +12721,210 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 .contains("__repl_result"),
             "Pass 2 tuple __repl_result tail must not appear in replayable_constrained_fn_names"
         );
+    }
+
+    #[test]
+    fn refresh_host_effect_ty_records_canonical_deps_for_known_builtin_types() {
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+        u.scopes.session_dep_capture_enabled = true;
+
+        let sep = crate::common::NOMINAL_PROVENANCE_SEP;
+        let opt_qname = format!("Option{}host.0", sep);
+        let res_qname = format!("Result{}host.1", sep);
+        let tcp_qname = format!("Tcp-Read{}host.2", sep);
+
+        u.scopes.canonical_type_defs.insert(
+            "Option".to_string(),
+            TypeDef::Adt(AdtDef {
+                name: "Option".to_string(),
+                qualified_name: opt_qname.clone(),
+                param_count: 1,
+                constructors: BTreeMap::new(),
+                ctor_order: Vec::new(),
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+        u.scopes.canonical_type_defs.insert(
+            "Result".to_string(),
+            TypeDef::Adt(AdtDef {
+                name: "Result".to_string(),
+                qualified_name: res_qname.clone(),
+                param_count: 2,
+                constructors: BTreeMap::new(),
+                ctor_order: Vec::new(),
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+        u.scopes.canonical_type_defs.insert(
+            "Tcp-Read".to_string(),
+            TypeDef::Adt(AdtDef {
+                name: "Tcp-Read".to_string(),
+                qualified_name: tcp_qname.clone(),
+                param_count: 0,
+                constructors: BTreeMap::new(),
+                ctor_order: Vec::new(),
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+
+        u.push_session_dep_capture(None, None);
+        let ty = Ty::Tuple(vec![
+            Ty::Named("Option".to_string(), vec![Ty::Int]),
+            Ty::Named("Result".to_string(), vec![Ty::Int, Ty::String]),
+            Ty::Named("Tcp-Read".to_string(), Vec::new()),
+        ]);
+        let refreshed = u.refresh_host_effect_ty(&ty, false);
+        assert_eq!(refreshed, ty);
+        let frame = u
+            .pop_session_dep_capture()
+            .expect("session dep capture frame");
+        assert!(!frame.overflowed);
+        assert_eq!(frame.canonical_deps.get(&opt_qname), Some(&false));
+        assert_eq!(frame.canonical_deps.get(&res_qname), Some(&false));
+        assert_eq!(frame.canonical_deps.get(&tcp_qname), Some(&false));
+    }
+
+    #[test]
+    fn shapeless_record_destructured_module_and_trait_pub_reexport_succeed() {
+        use crate::common::{Source, Spanned};
+        use crate::compiler::{Desugarer, Hoister, Lexer, Parser, Reader};
+        use crate::construct::tree::{Base, Pattern, AST};
+
+        let parse_block_stmts =
+            |code: &str, syms: &mut HashMap<String, SharedSymbol>| -> Vec<Spanned<AST>> {
+                let tokens = Lexer::lex(Source::source(code)).expect("lex");
+                let tree = Reader::read(tokens).expect("read");
+                let ast = Parser::parse_with_symbols(tree, syms).expect("parse");
+                AST::into_block_stmts(ast)
+            };
+
+        // 1. Record-destructured submodule `{ inner } = outer; reexp = mod do @pub { Foo }; use inner.{ Foo } end`
+        //    (where `Hoister` does not track a `ModuleShape` for `inner` across `Pattern::Record`).
+        {
+            let mut syms: HashMap<String, SharedSymbol> = HashMap::new();
+            let mut stmts = parse_block_stmts(
+                "outer = mod do\n\
+                   @pub { inner }\n\
+                   inner = mod do\n\
+                     @pub { Foo, foo-op }\n\
+                     trait Foo[a] do foo-op :: a -> String end\n\
+                   end\n\
+                 end",
+                &mut syms,
+            );
+            let rest = parse_block_stmts(
+                "reexp = mod do\n\
+                   @pub { Foo }\n\
+                   use inner.{ Foo }\n\
+                 end\n\
+                 use reexp.{ Foo }\n\
+                 use inner.{ foo-op }\n\
+                 impl Foo for Int do foo-op = _ -> \"ok\" end\n\
+                 foo-op 1",
+                &mut syms,
+            );
+            let outer_sym = *syms.get("outer").expect("outer sym");
+            let inner_sym = *syms.get("inner").expect("inner sym");
+            let span = stmts[0].span.clone();
+            let destruct = Spanned::new(
+                AST::Base(Base::assign(
+                    Spanned::new(
+                        Pattern::Record {
+                            name: None,
+                            fields: vec![(
+                                "inner".to_string(),
+                                Spanned::new(Pattern::Symbol(inner_sym), span.clone()),
+                            )],
+                            open: true,
+                        },
+                        span.clone(),
+                    ),
+                    Spanned::new(AST::Base(Base::Symbol(outer_sym)), span.clone()),
+                )),
+                span.clone(),
+            );
+            stmts.push(destruct);
+            stmts.extend(rest);
+
+            let full_ast = Spanned::new(AST::Base(Base::Block(stmts)), span);
+            let cst = Desugarer::desugar(full_ast).expect("desugar");
+            let (sst, _scope, hoist_meta) = Hoister::hoist_with_meta(cst, syms).expect("hoist");
+            let inferred = Unifier::check(&sst, &hoist_meta)
+                .expect("record-destructured submodule trait re-export must type-check");
+            assert_eq!(inferred.scheme.ty, Ty::String);
+        }
+
+        // 2. Direct `{ Foo } = m1` record destructuring re-export (`reexp = mod do @pub { Foo }; { Foo } = m1 end`),
+        //    both fresh and when `Foo` already exists in outer scope (`prev.is_some()`).
+        for with_outer_use in [false, true] {
+            let mut syms: HashMap<String, SharedSymbol> = HashMap::new();
+            let prefix = if with_outer_use {
+                "m1 = mod do\n\
+                   @pub { Foo, foo-op }\n\
+                   trait Foo[a] do foo-op :: a -> String end\n\
+                 end\n\
+                 use m1.{ Foo }"
+            } else {
+                "m1 = mod do\n\
+                   @pub { Foo, foo-op }\n\
+                   trait Foo[a] do foo-op :: a -> String end\n\
+                 end"
+            };
+            let mut stmts = parse_block_stmts(prefix, &mut syms);
+            let mut reexp_stmts = parse_block_stmts(
+                "reexp = mod do\n\
+                   @pub { Foo }\n\
+                   use m1.{ Foo }\n\
+                 end\n\
+                 use reexp.{ Foo }\n\
+                 use m1.{ foo-op }\n\
+                 impl Foo for Int do foo-op = _ -> \"direct\" end\n\
+                 foo-op 1",
+                &mut syms,
+            );
+            let m1_sym = *syms.get("m1").expect("m1 sym");
+            let foo_sym = *syms.get("Foo").expect("Foo sym");
+            let span = stmts[0].span.clone();
+            // Replace `use m1.{ Foo }` inside `reexp` with direct `Pattern::Record` `{ Foo } = m1`.
+            let mut replaced = false;
+            if let AST::Base(Base::Assign(_, expr)) = &mut reexp_stmts[0].item {
+                if let AST::Base(Base::Module(body, _)) = &mut expr.item {
+                    if let AST::Base(Base::Block(mod_stmts)) = &mut body.item {
+                        let direct_destruct = Spanned::new(
+                            AST::Base(Base::assign(
+                                Spanned::new(
+                                    Pattern::Record {
+                                        name: None,
+                                        fields: vec![(
+                                            "Foo".to_string(),
+                                            Spanned::new(Pattern::Symbol(foo_sym), span.clone()),
+                                        )],
+                                        open: true,
+                                    },
+                                    span.clone(),
+                                ),
+                                Spanned::new(AST::Base(Base::Symbol(m1_sym)), span.clone()),
+                            )),
+                            span.clone(),
+                        );
+                        *mod_stmts.last_mut().expect("use stmt") = direct_destruct;
+                        replaced = true;
+                    }
+                }
+            }
+            assert!(replaced, "must rewrite module body use statement");
+            stmts.extend(reexp_stmts);
+
+            let full_ast = Spanned::new(AST::Base(Base::Block(stmts)), span);
+            let cst = Desugarer::desugar(full_ast).expect("desugar");
+            let (sst, _scope, hoist_meta) = Hoister::hoist_with_meta(cst, syms).expect("hoist");
+            let inferred = Unifier::check(&sst, &hoist_meta)
+                .expect("direct record-destructured trait re-export must type-check");
+            assert_eq!(inferred.scheme.ty, Ty::String);
+        }
     }
 }

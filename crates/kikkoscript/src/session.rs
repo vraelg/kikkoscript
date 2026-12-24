@@ -13292,6 +13292,12 @@ mod tests {
                 sess.active_constrained_fns.contains_key("wrap"),
                 "constrained fn using loaded std.grammar Grammar-Opts must persist"
             );
+            assert!(
+                sess.active_constrained_fns
+                    .get("wrap")
+                    .is_some_and(|rec| rec.dep_local_qnames.contains_key("Grammar-Opts")),
+                "grammar_opts_ty must record Grammar-Opts in wrap dep_local_qnames"
+            );
             sess.eval_str("type Grammar-Opts = Int")
                 .expect("Prompt 2 redefining Grammar-Opts must succeed");
             assert!(
@@ -13305,11 +13311,10 @@ mod tests {
             );
         }
 
-        // 3a. Local nominal `record Grammar-Opts` with `o` constructed outside `wrap` (so only
-        //     `grammar_opts_ty` resolves local `Grammar-Opts` inside `wrap`): `wrap` persists on
-        //     Prompt 1, cleanly retires when Prompt 2 redefines `type Grammar-Opts = String`
-        //     (even though `o` keeps the old canonical `Grammar-Opts` alive), and Prompt 3
-        //     `1 + 1` succeeds cleanly.
+        // 3a. User-shadowed nominal `record Grammar-Opts` with `o` constructed outside `wrap`:
+        //     `grammar_opts_ty` resolves the exact provenance-qualified `Grammar-Opts` and
+        //     overflows session capture fail-closed so `wrap` does not persist across prompts,
+        //     keeping Prompt 2 (`type Grammar-Opts = String`) and Prompt 3 (`1 + 1`) clean.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
@@ -13317,23 +13322,13 @@ mod tests {
                  o = Grammar-Opts { a = 1 }\n\
                  wrap = x -> (to-string x, grammar-parse-opts o)",
             )
-            .expect("Prompt 1 with local record Grammar-Opts must succeed");
+            .expect("Prompt 1 with user-shadowed record Grammar-Opts must succeed");
             assert!(
-                sess.active_constrained_fns.contains_key("wrap"),
-                "constrained fn with Grammar-Opts, Parse-Node, Parse-Error in scope must persist"
-            );
-            assert!(
-                sess.active_constrained_fns
-                    .get("wrap")
-                    .is_some_and(|rec| rec.dep_local_qnames.contains_key("Grammar-Opts")),
-                "grammar_opts_ty must record Grammar-Opts in wrap dep_local_qnames"
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "constrained fn using user-shadowed Grammar-Opts must fail closed and not persist"
             );
             sess.eval_str("type Grammar-Opts = String")
                 .expect("Prompt 2 redefining Grammar-Opts must succeed");
-            assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "redefining Grammar-Opts must retire dependent constrained fn wrap"
-            );
             assert_eq!(
                 sess.eval_str("1 + 1")
                     .expect("Prompt 3 must succeed cleanly"),
@@ -13394,6 +13389,361 @@ mod tests {
                     .expect("Prompt 4 must succeed cleanly"),
                 Data::Integer(2)
             );
+        }
+    }
+
+    #[test]
+    fn session_builtin_type_exact_qname_and_user_shadow_isolation() {
+        // 1. Local `record Json = { a :: Int }` inside `wrap`, followed by top-level
+        //    `record Json = { b :: String }` on Prompt 2 and `1 + 1` on Prompt 3.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap = x -> (do\n\
+                   record Json = { a :: Int }\n\
+                   j = Json { a = 1 }\n\
+                   (to-string x, json-stringify j)\n\
+                 end)",
+            )
+            .expect("Prompt 1 with local record Json inside wrap must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "user-shadowed local record Json inside wrap must fail closed"
+            );
+            sess.eval_str("record Json = { b :: String }")
+                .expect("Prompt 2 declaring top-level record Json must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 2. Top-level `record Json = { a :: Int }` used with `json-stringify`, followed by
+        //    a private module `record Json = { b :: String }` on Prompt 2 and `1 + 1` on Prompt 3.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Json = { a :: Int }\n\
+                 j = Json { a = 1 }\n\
+                 wrap = x -> (to-string x, json-stringify j)",
+            )
+            .expect("Prompt 1 with top-level record Json must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "user-shadowed top-level record Json must fail closed"
+            );
+            sess.eval_str(
+                "m = mod do\n\
+                   @pub { mk }\n\
+                   record Json = { b :: String }\n\
+                   mk = () -> Json { b = \"x\" }\n\
+                 end\n\
+                 v = m.mk ()",
+            )
+            .expect("Prompt 2 declaring private module record Json must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 3. Top-level `record Json = { a :: Int }` followed by lazy `use std.json.{ parse }`
+        //    on Prompt 2 and `1 + 1` on Prompt 3.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Json = { a :: Int }\n\
+                 j = Json { a = 1 }\n\
+                 wrap = x -> (to-string x, json-stringify j)",
+            )
+            .expect("Prompt 1 with top-level record Json must succeed");
+            sess.eval_str("use std.json.{ parse }")
+                .expect("Prompt 2 loading std.json must succeed cleanly");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 4. Same-prompt competing `record Json` definitions still unify cleanly with
+        //    `json-stringify` because exact provenance-qualified nominal identity is emitted.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "record Json = { a :: Int }\n\
+                     j = Json { a = 1 }\n\
+                     m = mod do\n\
+                       @pub { mk }\n\
+                       record Json = { b :: String }\n\
+                       mk = () -> Json { b = \"x\" }\n\
+                     end\n\
+                     v = m.mk ()\n\
+                     f = () -> json-stringify j\n\
+                     1 + 1",
+                )
+                .expect("same-prompt competing record Json definitions must not trigger ambiguity");
+            assert_eq!(res, Data::Integer(2));
+        }
+
+        // 5. User-shadowed `record II = { a :: Int }` followed by lazy `use std.ii.{ parse }`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record II = { a :: Int }\n\
+                 v = II { a = 1 }\n\
+                 wrap = x -> (to-string x, ii-stringify v)",
+            )
+            .expect("Prompt 1 with user-shadowed record II must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap"),
+                "user-shadowed record II must fail closed"
+            );
+            sess.eval_str("use std.ii.{ parse }")
+                .expect("Prompt 2 loading std.ii must succeed cleanly");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 6. Positive checks: real prelude `Option` and loaded canonical `std.json` `Json` /
+        //    `std.ii` `II` persist constrained functions cleanly across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("wrap = x -> (to-string x, list-get 0 [x])")
+                .expect("Prompt 1 with prelude Option via list-get must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap"),
+                "constrained fn using prelude Option must persist"
+            );
+            let res = sess
+                .eval_str("(wrap 1, wrap \"hi\")")
+                .expect("Prompt 2 polymorphic calls to persisted wrap must succeed");
+            assert!(matches!(res, Data::Tuple(ref elems) if elems.len() == 2));
+
+            sess.eval_str(
+                "use std.json.{ parse }\n\
+                 wrap_j = x -> (to-string x, json-stringify Json-Null)\n\
+                 wrap_p = x -> (to-string x, json-parse \"{}\")",
+            )
+            .expect("Prompt 3 with canonical std.json Json must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap_j")
+                    && sess.active_constrained_fns.contains_key("wrap_p"),
+                "constrained fns using canonical std.json Json must persist"
+            );
+            let jres = sess
+                .eval_str("(wrap_j 1, wrap_j \"a\", wrap_p 2, wrap_p \"b\")")
+                .expect("Prompt 4 polymorphic calls to persisted std.json wraps must succeed");
+            assert!(matches!(jres, Data::Tuple(ref elems) if elems.len() == 4));
+
+            sess.eval_str(
+                "use std.ii.{ parse }\n\
+                 wrap_ii = x -> (to-string x, ii-stringify II-Unit)",
+            )
+            .expect("Prompt 5 with canonical std.ii II must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap_ii"),
+                "constrained fn using canonical std.ii II must persist"
+            );
+            let iires = sess
+                .eval_str("(wrap_ii 1, wrap_ii \"ok\")")
+                .expect("Prompt 6 polymorphic calls to persisted wrap_ii must succeed");
+            assert!(matches!(iires, Data::Tuple(ref elems) if elems.len() == 2));
+        }
+    }
+
+    #[test]
+    fn session_module_shapeless_pub_trait_reexport_regressions() {
+        // 1a. Re-exporting `std.pred.Accepts` via `@pub { Accepts }; use std.pred.{ Accepts }`
+        //     where `Hoister` lacks a static `ModuleShape` for `std.pred`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "my_pred = mod do\n\
+                       @pub { Accepts }\n\
+                       use std.pred.{ Accepts }\n\
+                     end\n\
+                     use my_pred.{ Accepts }\n\
+                     record P = { n :: Int }\n\
+                     impl Accepts for [P, Int] do\n\
+                       accepts = p x -> p.n == x\n\
+                     end\n\
+                     (5 ~~ P { n = 5 }, 4 ~~ P { n = 5 })",
+                )
+                .expect("re-exporting std.pred.Accepts via @pub must succeed");
+            assert_eq!(
+                res,
+                Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)])
+            );
+        }
+
+        // 1b. Re-exporting `std.pred.Accepts` via `@pub use std.pred.{ Accepts }`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "my_pred = mod do\n\
+                       @pub use std.pred.{ Accepts }\n\
+                     end\n\
+                     use my_pred.{ Accepts }\n\
+                     record P = { n :: Int }\n\
+                     impl Accepts for [P, Int] do\n\
+                       accepts = p x -> p.n == x\n\
+                     end\n\
+                     5 ~~ P { n = 5 }",
+                )
+                .expect("re-exporting std.pred.Accepts via @pub use must succeed");
+            assert_eq!(res, Data::Boolean(true));
+        }
+
+        // 1c. Outer `use std.pred.{ Accepts }` beforehand (exercising `prev.is_some()` and
+        //     nested-module early-return `import_trait_def_budgeted`).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "use std.pred.{ Accepts }\n\
+                     my_pred = mod do\n\
+                       @pub { Accepts }\n\
+                       use std.pred.{ Accepts }\n\
+                     end\n\
+                     outer_wrap = mod do\n\
+                       @pub { inner_pred }\n\
+                       use std.pred.{ Accepts }\n\
+                       inner_pred = mod do\n\
+                         @pub { Accepts }\n\
+                         use std.pred.{ Accepts }\n\
+                       end\n\
+                     end\n\
+                     use my_pred.{ Accepts }\n\
+                     use outer_wrap.inner_pred.{ Accepts }\n\
+                     record P = { n :: Int }\n\
+                     impl Accepts for [P, Int] do\n\
+                       accepts = p x -> p.n == x\n\
+                     end\n\
+                     5 ~~ P { n = 5 }",
+                )
+                .expect("re-exporting Accepts when already in outer scope must succeed");
+            assert_eq!(res, Data::Boolean(true));
+        }
+
+        // 1d. Renamed `use std.pred.{ Accepts as MyAccepts }` + `@pub { MyAccepts }`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "my_pred = mod do\n\
+                       @pub { MyAccepts }\n\
+                       use std.pred.{ Accepts as MyAccepts }\n\
+                     end\n\
+                     use my_pred.{ MyAccepts }\n\
+                     record P = { n :: Int }\n\
+                     impl MyAccepts for [P, Int] do\n\
+                       accepts = p x -> p.n == x\n\
+                     end\n\
+                     5 ~~ P { n = 5 }",
+                )
+                .expect("renamed Accepts re-export via @pub must succeed");
+            assert_eq!(res, Data::Boolean(true));
+        }
+
+        // 1e. Renamed at `@pub` (`@pub { Accepts as ExportedAccepts }; use std.pred.{ Accepts }`).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "my_pred = mod do\n\
+                       @pub { Accepts as ExportedAccepts }\n\
+                       use std.pred.{ Accepts }\n\
+                     end\n\
+                     use my_pred.{ ExportedAccepts }\n\
+                     record P = { n :: Int }\n\
+                     impl ExportedAccepts for [P, Int] do\n\
+                       accepts = p x -> p.n == x\n\
+                     end\n\
+                     5 ~~ P { n = 5 }",
+                )
+                .expect("renaming shapeless imported trait at @pub must succeed");
+            assert_eq!(res, Data::Boolean(true));
+        }
+
+        // 2a. Submodule extracted from shapeless `std` (`use std.{ pred }` and `p = std.pred`),
+        //     plus chained re-export through a module whose `ModuleShape` has `Accepts` only in
+        //     runtime `exports` and not in `type_exports`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "use std.{ pred }\n\
+                     p = std.pred\n\
+                     reexp1 = mod do\n\
+                       @pub { Accepts }\n\
+                       use pred.{ Accepts }\n\
+                     end\n\
+                     reexp2 = mod do\n\
+                       @pub { Accepts }\n\
+                       use p.{ Accepts }\n\
+                     end\n\
+                     reexp3 = mod do\n\
+                       @pub { Accepts }\n\
+                       use reexp1.{ Accepts }\n\
+                     end\n\
+                     use reexp2.{ Accepts }\n\
+                     use reexp3.{ Accepts }\n\
+                     record P = { n :: Int }\n\
+                     impl Accepts for [P, Int] do\n\
+                       accepts = r x -> r.n == x\n\
+                     end\n\
+                     5 ~~ P { n = 5 }",
+                )
+                .expect("re-exporting trait through shapeless submodule and chained module must succeed");
+            assert_eq!(res, Data::Boolean(true));
+        }
+
+        // 3. Cross-namespace isolation remains enforced on the shapeless `std.pred` path for
+        //    private method imports (`accepts`), renamed trait imports (`Accepts as PrivAcc`),
+        //    constrained-fn bound imports (`matches`), and `effect Accepts`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let res = sess
+                .eval_str(
+                    "trait Accepts[a] do my-op :: a -> String end\n\
+                     m_method = mod do\n\
+                       @pub { Accepts }\n\
+                       use std.pred.{ accepts }\n\
+                       type Accepts = Int\n\
+                     end\n\
+                     m_rename = mod do\n\
+                       @pub { Accepts }\n\
+                       use std.pred.{ Accepts as PrivAcc }\n\
+                       type Accepts = Int\n\
+                     end\n\
+                     m_bound = mod do\n\
+                       @pub { Accepts }\n\
+                       use std.pred.{ matches }\n\
+                       type Accepts = Int\n\
+                     end\n\
+                     m_eff = mod do\n\
+                       @pub { Accepts }\n\
+                       use std.pred.{ accepts }\n\
+                       effect Accepts = (Condition)\n\
+                     end\n\
+                     use m_method.{ Accepts }\n\
+                     use m_rename.{ Accepts }\n\
+                     use m_bound.{ Accepts }\n\
+                     use m_eff.{ Accepts }\n\
+                     impl Accepts for Int do my-op = _ -> \"isolated\" end\n\
+                     my-op 1",
+                )
+                .expect("shapeless private trait imports must not leak foreign trait Accepts");
+            assert_eq!(res, Data::string("isolated"));
         }
     }
 }

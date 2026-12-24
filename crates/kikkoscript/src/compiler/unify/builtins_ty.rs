@@ -520,37 +520,21 @@ impl Unifier {
                 pure_fn(self, Ty::List(Box::new(a)), Ty::Int)
             }
             Builtin::JsonParse | Builtin::JsonParseExact => {
-                let json_ty = if self.has_session_tracked_type_def("Json") {
-                    Ty::Named("Json".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
+                let json_ty = self.named_or_fresh("Json");
                 let res = self.result_ty(json_ty, Ty::String);
                 pure_fn(self, Ty::String, res)
             }
             Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
-                let json_ty = if self.has_session_tracked_type_def("Json") {
-                    Ty::Named("Json".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
+                let json_ty = self.named_or_fresh("Json");
                 pure_fn(self, json_ty, Ty::String)
             }
             Builtin::IIParse => {
-                let ii_ty = if self.has_session_tracked_type_def("II") {
-                    Ty::Named("II".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
+                let ii_ty = self.named_or_fresh("II");
                 let res = self.result_ty(ii_ty, Ty::String);
                 pure_fn(self, Ty::String, res)
             }
             Builtin::IIStringify | Builtin::IIStringifyPretty => {
-                let ii_ty = if self.has_session_tracked_type_def("II") {
-                    Ty::Named("II".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
+                let ii_ty = self.named_or_fresh("II");
                 pure_fn(self, ii_ty, Ty::String)
             }
             Builtin::IIFormat => {
@@ -796,31 +780,12 @@ impl Unifier {
         }
     }
 
-    /// Checks whether `name` is currently bound in `type_defs` while recording
-    /// a session local-type dependency when present or overflowing active
-    /// session capture frames fail-closed when absent (so a later prompt
-    /// declaring or importing `name` cannot alter this built-in's inferred
-    /// signature during replay).
-    fn has_session_tracked_type_def(&mut self, name: &str) -> bool {
-        if let Some(def) = self.scopes.type_defs.get(name) {
-            Self::record_session_dep_lookup_on(
-                &mut self.scopes.session_dep_capture_stack,
-                name,
-                def,
-            );
-            true
-        } else {
-            if !self.scopes.session_dep_capture_stack.is_empty() {
-                self.mark_session_dep_capture_overflow();
-            }
-            false
-        }
-    }
-
-    /// Resolves `name` from `type_defs` (falling back to `canonical_type_defs`)
-    /// while recording a session local-type dependency when bound in
-    /// `type_defs` or overflowing active session capture frames fail-closed
-    /// when absent from `type_defs`.
+    /// Resolves `name` from `type_defs` (falling back to `canonical_type_defs`),
+    /// returning its exact `qualified_name` while recording session local-type
+    /// and canonical-type dependencies when bound in `type_defs`.
+    /// Overflows active session capture frames fail-closed when `name` is
+    /// absent from `type_defs` or resolves to a provenance-qualified user shadow
+    /// rather than the canonical built-in definition.
     fn lookup_session_tracked_builtin_type_qname(&mut self, name: &str) -> Option<String> {
         if let Some(def) = self.scopes.type_defs.get(name) {
             Self::record_session_dep_lookup_on(
@@ -828,22 +793,35 @@ impl Unifier {
                 name,
                 def,
             );
-            return Some(def.qualified_name().to_string());
+            Self::record_session_canonical_dep_lookup_on(
+                &mut self.scopes.session_dep_capture_stack,
+                def,
+            );
+            let qname = def.qualified_name().to_string();
+            if !self.scopes.session_dep_capture_stack.is_empty()
+                && (qname != name || qname.contains(crate::common::NOMINAL_PROVENANCE_SEP))
+            {
+                self.mark_session_dep_capture_overflow();
+            }
+            return Some(qname);
         }
         if !self.scopes.session_dep_capture_stack.is_empty() {
             self.mark_session_dep_capture_overflow();
         }
-        self.scopes
-            .canonical_type_defs
-            .get(name)
-            .map(|def| def.qualified_name().to_string())
+        self.scopes.canonical_type_defs.get(name).map(|def| {
+            Self::record_session_canonical_dep_lookup_on(
+                &mut self.scopes.session_dep_capture_stack,
+                def,
+            );
+            def.qualified_name().to_string()
+        })
     }
 
     /// Nominal `Option a` when declared in scope (standard prelude), falling back
     /// to a structural variant only for bare prelude-less compiler unit tests.
     pub(super) fn option_ty(&mut self, inner: Ty) -> Ty {
-        if self.has_session_tracked_type_def("Option") {
-            Ty::Named("Option".to_string(), vec![inner])
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Option") {
+            Ty::Named(qname, vec![inner])
         } else {
             let mut fields = BTreeMap::new();
             fields.insert("Some".to_string(), inner);
@@ -856,8 +834,8 @@ impl Unifier {
     /// Nominal `Result a e` when declared in scope (standard prelude), falling back
     /// to a structural variant only for bare prelude-less compiler unit tests.
     pub(super) fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
-        if self.has_session_tracked_type_def("Result") {
-            Ty::Named("Result".to_string(), vec![ok, err])
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Result") {
+            Ty::Named(qname, vec![ok, err])
         } else {
             let mut fields = BTreeMap::new();
             fields.insert("Ok".to_string(), ok);

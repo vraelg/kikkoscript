@@ -1905,6 +1905,11 @@ impl Unifier {
                             &pat.span,
                         )?;
                     }
+                    if self.local_decl_scope_depth() == 0 {
+                        if let Some(frame) = self.scopes.local_imported_traits_stack.last_mut() {
+                            frame.insert(local_trait_name.clone());
+                        }
+                    }
                     if tdef.name != local_trait_name
                         && imported_trait_names.insert(tdef.name.clone())
                     {
@@ -3454,7 +3459,8 @@ impl Unifier {
         let mod_exit_cost = 1usize
             .saturating_add(sm.exports.len())
             .saturating_add(local_declared_types.len())
-            .saturating_add(local_declared_traits.len());
+            .saturating_add(local_declared_traits.len())
+            .saturating_add(local_imported_traits.len());
         self.limits.unify_steps = self.limits.unify_steps.saturating_add(mod_exit_cost);
         if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
             self.maybe_clear_effect_mut_logs();
@@ -3609,7 +3615,7 @@ impl Unifier {
             .map(|(tname, _)| tname.clone())
             .collect();
         let mut mod_declared_trait_names: HashSet<String> = local_declared_traits.clone();
-        mod_declared_trait_names.extend(local_imported_traits);
+        mod_declared_trait_names.extend(local_imported_traits.iter().cloned());
         let mut canonical_is_new: HashMap<String, bool> = HashMap::new();
         for rec in self.scopes.decl_undo_stack.get(mod_undo_len..).unwrap_or(&[]) {
             match &rec.entry {
@@ -3960,6 +3966,32 @@ impl Unifier {
                         }
                     }
                 }
+                if !local_imported_traits.is_empty() {
+                    for (exported_name, unique) in &sm.exports {
+                        let local_name = self
+                            .scopes
+                            .symbol_names
+                            .get(unique)
+                            .map(String::as_str)
+                            .unwrap_or(exported_name.as_str());
+                        if local_imported_traits.contains(local_name)
+                            && !mod_traits.traits.contains_key(exported_name)
+                        {
+                            if let Some(tdef) = self.traits.trait_defs.get(local_name) {
+                                let cost = Self::trait_def_clone_cost_capped(
+                                    tdef,
+                                    self.limits.resolve_type_budget.saturating_add(1),
+                                );
+                                Self::debit_resolve_type_budget(
+                                    &mut self.limits.resolve_type_budget,
+                                    cost,
+                                    &sm.body.span,
+                                )?;
+                                mod_traits.traits.insert(exported_name.clone(), tdef.clone());
+                            }
+                        }
+                    }
+                }
                 Ok(())
             })();
             if let Err(err) = export_budget_res {
@@ -3976,6 +4008,22 @@ impl Unifier {
             // types and new effect aliases while restoring outer-scope bindings
             // and never leaking `use`-imported dependency types outward.
             let inline_budget_res: Result<(), Syntax> = (|| {
+                for tname in &local_imported_traits {
+                    if !mod_traits.traits.contains_key(tname) {
+                        if let Some(tdef) = self.traits.trait_defs.get(tname) {
+                            let cost = Self::trait_def_clone_cost_capped(
+                                tdef,
+                                self.limits.resolve_type_budget.saturating_add(1),
+                            );
+                            Self::debit_resolve_type_budget(
+                                &mut self.limits.resolve_type_budget,
+                                cost,
+                                &sm.body.span,
+                            )?;
+                            mod_traits.traits.insert(tname.clone(), tdef.clone());
+                        }
+                    }
+                }
                 for aname in &new_effect_alias_names {
                     if let Some(tags) = self.effects.effect_aliases.get(aname) {
                         let base_cost = Self::effect_tags_clone_cost_capped(
