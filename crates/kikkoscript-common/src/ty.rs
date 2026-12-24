@@ -1575,11 +1575,14 @@ pub const BUILTIN_TYPE_NAMES: &[(&str, usize)] = &[
     ("Map", 2),
 ];
 
-/// Returns `true` if `name` is a reserved built-in type name that cannot be
-/// shadowed by user `type`, `record`, or `trait` declarations.
+/// Returns `true` if `name` is a reserved built-in or compiler-internal type
+/// name that cannot be shadowed by user `type`, `record`, `trait`, or `use`
+/// declarations.
 #[inline]
 pub fn is_reserved_builtin_type_name(name: &str) -> bool {
     builtin_type_arity(name).is_some()
+        || name.starts_with("__")
+        || name.contains(NOMINAL_PROVENANCE_SEP)
 }
 
 /// Returns the expected type-argument arity if `name` is a reserved built-in

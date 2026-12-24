@@ -92,7 +92,7 @@ pub(crate) struct ExternalCheckOutput {
 }
 
 impl TypeDef {
-    fn to_portable(&self) -> PortableTypeDef {
+    pub(super) fn to_portable(&self) -> PortableTypeDef {
         match self {
             TypeDef::Adt(adt) => PortableTypeDef::Adt(PortableAdtDef {
                 name: adt.name.clone(),
@@ -142,7 +142,7 @@ impl TypeDef {
         }
     }
 
-    fn from_portable(
+    pub(super) fn from_portable(
         p: &PortableTypeDef,
         root_sym: Option<UniqueSymbol>,
         path: &[String],

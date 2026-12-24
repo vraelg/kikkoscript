@@ -1254,6 +1254,11 @@ impl Unifier {
     ///   built-in or when strictly unambiguous across `canonical_type_defs`,
     ///   failing closed (`None`) if two distinct definitions share the bare name.
     pub(super) fn lookup_canonical_type_def(&self, name: &str) -> Option<&TypeDef> {
+        if name == super::STD_MAP_PATH_MODULE_TY_NAME
+            || name == super::OPAQUE_SESSION_VALUE_TY_NAME
+        {
+            return None;
+        }
         if let Some(exact) = self.scopes.canonical_type_defs.get(name) {
             return Some(exact);
         }

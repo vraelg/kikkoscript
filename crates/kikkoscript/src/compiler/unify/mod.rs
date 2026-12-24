@@ -244,18 +244,35 @@ struct ModuleImportCtx {
     pub free_escape_sink_row_vars: BTreeSet<RowVarId>,
 }
 
+const _: () = assert!(crate::common::NOMINAL_PROVENANCE_SEP == '\x1f');
+
 /// Opaque nominal type name assigned to `std.map` and any module exporting
 /// `std.map` nested-path combinators (kinds `1..=3`) so structural record
 /// operations (`record-merge`, `record-to-map`, `{ ..m, ... }`, record
 /// patterns, and polymorphic field extraction) are rejected statically instead
 /// of observing a closed record that omits runtime-present keys.
-pub(crate) const STD_MAP_PATH_MODULE_TY_NAME: &str = "__StdMapPathModule";
+/// Qualified with `NOMINAL_PROVENANCE_SEP` so user declarations and macros can
+/// never forge or match it.
+pub(crate) const STD_MAP_PATH_MODULE_TY_NAME: &str = "__StdMapPathModule\x1f<builtin>";
+
+/// Uncallable opaque nominal sentinel used by REPL `Session`'s runtime-value
+/// fallback (`infer_data_template_ty`) whenever an un-persisted closure,
+/// lambda, builtin, or unknown tag payload appears inside a `Data::Record`,
+/// preventing synthesis of unconstrained `Ty::Var(0)` (`forall a. a`).
+pub(crate) const OPAQUE_SESSION_VALUE_TY_NAME: &str = "__OpaqueSessionValue\x1f<builtin>";
 
 /// Synthetic built-in source path used by REPL `Session` when unpacking
 /// persisted user-imported `std.map` nested-path bindings from `__repl_env`
 /// so they keep path-fn tracking without authenticating as `<prelude>`
 /// bindings such as `not` or `std`.
 pub(crate) const REPL_STD_MAP_PATH_SOURCE: &str = "<repl-std-map-path>";
+
+type ImportedSessionTypeEntry = (String, (TypeDef, Vec<(String, String)>));
+
+/// Maximum number of top-level imported types extracted per REPL prompt.
+const MAX_SESSION_IMPORTED_TYPES: usize = 256;
+/// Maximum number of transitive canonical type definitions persisted per REPL prompt.
+const MAX_SESSION_CANONICAL_TYPE_DEFS: usize = 512;
 
 pub(crate) fn has_std_map_path_exports(exports: &HashMap<String, u8>) -> bool {
     exports.values().any(|&k| (1..=3).contains(&k))
@@ -265,52 +282,23 @@ pub(crate) fn std_map_path_module_ty() -> Ty {
     Ty::Named(STD_MAP_PATH_MODULE_TY_NAME.to_string(), Vec::new())
 }
 
-pub(crate) fn ty_mentions_std_map_path_module(ty: &Ty) -> bool {
-    let mut stack = vec![ty];
-    let mut steps = 0usize;
-    while let Some(cur) = stack.pop() {
-        steps += 1;
-        if steps > 4096 {
-            return true;
-        }
-        match cur {
-            Ty::Named(name, args) => {
-                if name == STD_MAP_PATH_MODULE_TY_NAME {
-                    return true;
-                }
-                for a in args {
-                    stack.push(a);
-                }
-            }
-            Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(e),
-            Ty::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                stack.push(arg);
-                stack.push(ret);
-            }
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                for x in xs {
-                    stack.push(x);
-                }
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut fr = row;
-                while let FieldRow::Extend { ty, tail, .. } = fr {
-                    steps += 1;
-                    if steps > 4096 {
-                        return true;
-                    }
-                    stack.push(ty);
-                    fr = tail;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+pub(crate) fn opaque_session_value_ty() -> Ty {
+    Ty::Named(OPAQUE_SESSION_VALUE_TY_NAME.to_string(), Vec::new())
+}
+
+/// Returns `true` when `qname` belongs to built-in `prelude`/`std.*` (no
+/// provenance separator) or a top-level REPL `TypeDecl` replayed via
+/// `decl_sources` (`"Name\x1froot"` or `"Name\x1froot.<digits>"`), so
+/// persisting inline-module canonical definitions never collides with or bumps
+/// replayed top-level provenance IDs.
+fn is_top_level_or_builtin_qname(qname: &str) -> bool {
+    let Some((_, prov)) = qname.split_once(crate::common::NOMINAL_PROVENANCE_SEP) else {
+        return true;
+    };
+    prov == "root"
+        || prov
+            .strip_prefix("root.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Persisted polymorphic function and submodule schemes carried across REPL
@@ -325,15 +313,42 @@ pub(crate) struct SessionModuleSchemes {
     /// forcing fail-closed opaque typing across prompts instead of falling
     /// back to structural runtime-value inference.
     pub truncated_opaque: bool,
+    /// Resolved imported types persisted on the synthetic `"__repl_env"` entry
+    /// so subsequent prompts restore imported inline-module types without
+    /// raw-AST `TypeDecl` replay.
+    pub imported_type_defs: BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
+    /// Supporting provenance-qualified canonical `PortableTypeDef`s referenced
+    /// by `imported_type_defs` (populated on the synthetic `"__repl_env"` entry).
+    pub imported_canonical_type_defs:
+        BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
 }
 
-/// Extracted top-level user schemes and module schemes produced by a session
-/// type-checking pass.
+/// Extracted top-level user schemes, imported types, and ground-truth binding
+/// metadata produced by a session type-checking pass.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionExtractedSchemes {
     pub value_schemes: HashMap<String, Scheme>,
     pub module_schemes: HashMap<String, SessionModuleSchemes>,
     pub std_map_path_exports: HashMap<String, u8>,
+    pub imported_type_defs: BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
+    pub imported_canonical_type_defs:
+        BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
+    /// Imported type names that could not be persisted safely (for example,
+    /// contracted aliases) and must clear any stale entry in `Session::env_type_defs`.
+    pub unpersisted_imported_type_names: HashSet<String>,
+    /// Exported top-level binding names whose active hoisted `UniqueSymbol` is
+    /// mutable (`mut`), providing ground truth for `Session::mutable_names`.
+    pub top_level_mut_names: HashSet<String>,
+    /// Exported top-level binding names bound by user statements in this prompt
+    /// (excluding synthetic `__repl_env` unpacks), providing ground truth for
+    /// commit reconciliation.
+    pub top_level_rebound_names: HashSet<String>,
+    /// Exported binding names whose fail-closed `__StdMapPathModule` sentinel
+    /// was triggered solely by an unbound type variable (for example, an
+    /// unconstrained effect call `cached = Ask ()` or `mut xs = []`), allowing
+    /// `Session` to lift the sentinel when the evaluated runtime `Data` is a
+    /// safe scalar primitive or empty collection.
+    pub unbound_var_only_fallbacks: HashSet<String>,
 }
 
 /// ADT constructor visibility policy applied when checking whether a nominal
@@ -2864,6 +2879,8 @@ impl Unifier {
                                     let mut imported_mods: Vec<(String, Arc<ModuleExports>)> =
                                         Vec::new();
                                     let mut root_path_exports: Vec<(String, u8)> = Vec::new();
+                                    let mut root_trait_types: Vec<ImportedSessionTypeEntry> =
+                                        Vec::new();
                                     for (mname, smods) in mod_scheme_map {
                                         if mname == env_param_name {
                                             root_path_exports.extend(
@@ -2872,6 +2889,16 @@ impl Unifier {
                                                     .iter()
                                                     .map(|(k, &v)| (k.clone(), v)),
                                             );
+                                            if !smods.imported_type_defs.is_empty()
+                                                || !smods.imported_canonical_type_defs.is_empty()
+                                            {
+                                                root_trait_types.extend(
+                                                    unifier.import_session_type_defs(
+                                                        &smods.imported_type_defs,
+                                                        &smods.imported_canonical_type_defs,
+                                                    ),
+                                                );
+                                            }
                                         } else {
                                             imported_mods.push((
                                                 mname.clone(),
@@ -2892,6 +2919,9 @@ impl Unifier {
                                     for (k, kind) in root_path_exports {
                                         inner.has_std_map_path_in_subtree = true;
                                         inner.std_map_path_exports.insert(k, kind);
+                                    }
+                                    for (tname, entry_val) in root_trait_types {
+                                        inner.traits.types.insert(tname, entry_val);
                                     }
                                     for (mname, sub_exports) in imported_mods {
                                         inner.has_std_map_path_in_subtree |=
@@ -3009,6 +3039,86 @@ impl Unifier {
         ))
     }
 
+    fn import_session_type_defs(
+        &mut self,
+        imported_type_defs: &BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
+        imported_canonical_type_defs: &BTreeMap<
+            String,
+            crate::compiler::interface::PortableTypeDef,
+        >,
+    ) -> Vec<ImportedSessionTypeEntry> {
+        use crate::compiler::interface::{PortableRecordDef, PortableTypeDef};
+
+        let mut any_inserted = false;
+        for (qname, ptdef) in imported_canonical_type_defs {
+            if qname == STD_MAP_PATH_MODULE_TY_NAME
+                || qname == OPAQUE_SESSION_VALUE_TY_NAME
+                || crate::common::is_reserved_builtin_type_name(
+                    crate::common::nominal_display_name(qname),
+                )
+                || matches!(
+                    ptdef,
+                    PortableTypeDef::Contract { .. }
+                        | PortableTypeDef::Record(PortableRecordDef {
+                            contract_field_name: Some(_),
+                            ..
+                        })
+                )
+            {
+                continue;
+            }
+            let tdef = TypeDef::from_portable(ptdef, None, &[]);
+            self.scopes
+                .canonical_type_defs
+                .entry(qname.clone())
+                .or_insert(tdef);
+            any_inserted = true;
+        }
+
+        let mut env_types: Vec<ImportedSessionTypeEntry> = Vec::new();
+        for (local_name, ptdef) in imported_type_defs {
+            if crate::common::is_reserved_builtin_type_name(local_name)
+                || matches!(
+                    ptdef,
+                    PortableTypeDef::Contract { .. }
+                        | PortableTypeDef::Record(PortableRecordDef {
+                            contract_field_name: Some(_),
+                            ..
+                        })
+                )
+            {
+                continue;
+            }
+            let tdef = TypeDef::from_portable(ptdef, None, &[]);
+            let ctors: Vec<(String, String)> = match &tdef {
+                TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => adt
+                    .ctor_order
+                    .iter()
+                    .map(|c| (c.clone(), local_name.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let qname = tdef.qualified_name();
+            if !is_top_level_or_builtin_qname(qname) {
+                self.scopes
+                    .canonical_type_defs
+                    .entry(qname.to_string())
+                    .or_insert_with(|| tdef.clone());
+            }
+            self.scopes.type_defs.insert(local_name.clone(), tdef.clone());
+            for (ctor, adt) in &ctors {
+                self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());
+            }
+            env_types.push((local_name.clone(), (tdef, ctors)));
+            any_inserted = true;
+        }
+
+        if any_inserted {
+            self.bump_variance_epoch();
+        }
+        env_types
+    }
+
     fn import_session_module_schemes(
         &mut self,
         smods: &SessionModuleSchemes,
@@ -3025,7 +3135,8 @@ impl Unifier {
                 self.import_session_module_schemes(sub_mods, ctx),
             );
         }
-        let has_std_map_path_in_subtree = !smods.std_map_path_exports.is_empty()
+        let has_std_map_path_in_subtree = smods.truncated_opaque
+            || !smods.std_map_path_exports.is_empty()
             || nested.values().any(|sub| sub.has_std_map_path_in_subtree);
         Arc::new(ModuleExports {
             schemes,
@@ -3036,98 +3147,642 @@ impl Unifier {
         })
     }
 
+    /// Semantically checks whether a value of type `ty` may hold or alias
+    /// `__StdMapPathModule` (or an opaque supertype such as `not Int`,
+    /// `Int | not Int`, a type variable, a missing/opaque nominal type, or any
+    /// compound/nominal container transitively containing one).
+    /// Uses cycle tracking and a bounded step budget that fails closed to `true`.
+    pub(crate) fn ty_may_contain_std_map_path_module(&self, ty: &Ty) -> bool {
+        self.ty_may_contain_std_map_path_module_inner(ty, true)
+    }
+
+    fn ty_may_contain_std_map_path_module_inner(&self, ty: &Ty, count_ty_vars: bool) -> bool {
+        const MAX_STEPS: usize = 4096;
+        let mut ty_stack: Vec<&Ty> = vec![ty];
+        let mut pte_stack: Vec<(&PortableTypeExpr, usize)> = Vec::new();
+        let mut visited_named: HashSet<String> = HashSet::new();
+        let mut visited_vars: HashSet<TyVarId> = HashSet::new();
+        let mut visited_rows: HashSet<RowVarId> = HashSet::new();
+        let mut steps = 0usize;
+
+        fn push_type_def<'a>(
+            def: &'a TypeDef,
+            pte_stack: &mut Vec<(&'a PortableTypeExpr, usize)>,
+        ) -> bool {
+            match def {
+                TypeDef::Adt(adt) => {
+                    if adt.is_opaque && adt.sealed {
+                        return true;
+                    }
+                    for payload in adt.constructors.values().flatten() {
+                        pte_stack.push((payload, adt.param_count));
+                    }
+                    false
+                }
+                TypeDef::Record(rec) => {
+                    if rec.is_opaque && rec.sealed {
+                        return true;
+                    }
+                    for (_, fte) in &rec.fields {
+                        pte_stack.push((fte, rec.param_count));
+                    }
+                    false
+                }
+                TypeDef::Alias {
+                    param_count,
+                    target,
+                    ..
+                } => {
+                    pte_stack.push((target, *param_count));
+                    false
+                }
+                TypeDef::Contract {
+                    param_count, base, ..
+                } => {
+                    pte_stack.push((base, *param_count));
+                    false
+                }
+            }
+        }
+
+        while !ty_stack.is_empty() || !pte_stack.is_empty() {
+            if let Some(cur) = ty_stack.pop() {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return true;
+                }
+                match cur {
+                    Ty::Named(qname, args) => {
+                        if qname == STD_MAP_PATH_MODULE_TY_NAME
+                            || qname == OPAQUE_SESSION_VALUE_TY_NAME
+                        {
+                            return true;
+                        }
+                        for a in args {
+                            ty_stack.push(a);
+                        }
+                        if crate::common::builtin_type_arity(qname).is_none()
+                            && visited_named.insert(qname.clone())
+                        {
+                            let def_opt = self
+                                .lookup_canonical_type_def(qname)
+                                .or_else(|| self.scopes.type_defs.get(qname));
+                            let Some(def) = def_opt else {
+                                return true;
+                            };
+                            if push_type_def(def, &mut pte_stack) {
+                                return true;
+                            }
+                        }
+                    }
+                    Ty::Neg(_) | Ty::Skolem(_, _) => return true,
+                    Ty::Var(id) => {
+                        if visited_vars.insert(*id) {
+                            match self.arena.ty_vars.get(id.0) {
+                                Some(TyVarState::Link(next)) => ty_stack.push(next),
+                                _ => {
+                                    if count_ty_vars {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ty::List(e) | Ty::Set(e) => ty_stack.push(e),
+                    Ty::Map(k, v) => {
+                        ty_stack.push(k);
+                        ty_stack.push(v);
+                    }
+                    Ty::Function { arg, ret, .. } => {
+                        ty_stack.push(arg);
+                        ty_stack.push(ret);
+                    }
+                    Ty::EffectHandle { .. } => {}
+                    Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                        for x in xs {
+                            ty_stack.push(x);
+                        }
+                    }
+                    Ty::Record(row) | Ty::Variant(row) => {
+                        let mut fr = row;
+                        loop {
+                            steps += 1;
+                            if steps > MAX_STEPS {
+                                return true;
+                            }
+                            match fr {
+                                FieldRow::Empty => break,
+                                FieldRow::Extend { ty, tail, .. } => {
+                                    ty_stack.push(ty);
+                                    fr = tail;
+                                }
+                                FieldRow::Var(rv) => {
+                                    if !visited_rows.insert(*rv) {
+                                        break;
+                                    }
+                                    match self.arena.row_vars.get(rv.0) {
+                                        Some(RowVarState::LinkField(next)) => fr = next,
+                                        _ => {
+                                            if count_ty_vars {
+                                                return true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ty::Unit
+                    | Ty::Int
+                    | Ty::Float
+                    | Ty::Rat
+                    | Ty::Bool
+                    | Ty::String
+                    | Ty::Keyword
+                    | Ty::Bytes
+                    | Ty::FloatArray
+                    | Ty::Regex
+                    | Ty::Never
+                    | Ty::Singleton(_) => {}
+                    _ => return true,
+                }
+            } else if let Some((pte, param_count)) = pte_stack.pop() {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return true;
+                }
+                match pte {
+                    PortableTypeExpr::Neg(_) | PortableTypeExpr::Wildcard => return true,
+                    PortableTypeExpr::Var(idx) => {
+                        if (*idx as usize) >= param_count && count_ty_vars {
+                            return true;
+                        }
+                    }
+                    PortableTypeExpr::Named(name, args) => {
+                        if name == STD_MAP_PATH_MODULE_TY_NAME
+                            || name == OPAQUE_SESSION_VALUE_TY_NAME
+                        {
+                            return true;
+                        }
+                        for a in args {
+                            pte_stack.push((a, param_count));
+                        }
+                        if crate::common::builtin_type_arity(name).is_none()
+                            && visited_named.insert(name.clone())
+                        {
+                            let def_opt = self
+                                .lookup_canonical_type_def(name)
+                                .or_else(|| self.scopes.type_defs.get(name));
+                            let Some(def) = def_opt else {
+                                return true;
+                            };
+                            if push_type_def(def, &mut pte_stack) {
+                                return true;
+                            }
+                        }
+                    }
+                    PortableTypeExpr::Record { fields, open } => {
+                        if *open {
+                            return true;
+                        }
+                        for (_, fte) in fields {
+                            pte_stack.push((fte, param_count));
+                        }
+                    }
+                    PortableTypeExpr::List(inner) => pte_stack.push((inner, param_count)),
+                    PortableTypeExpr::Tuple(xs)
+                    | PortableTypeExpr::Union(xs)
+                    | PortableTypeExpr::Intersection(xs) => {
+                        for x in xs {
+                            pte_stack.push((x, param_count));
+                        }
+                    }
+                    PortableTypeExpr::Function { arg, ret, .. } => {
+                        pte_stack.push((arg, param_count));
+                        pte_stack.push((ret, param_count));
+                    }
+                    PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                        for hf in has_fields {
+                            for (_, fte) in &hf.fields {
+                                pte_stack.push((fte, param_count));
+                            }
+                        }
+                        pte_stack.push((ty, param_count));
+                    }
+                    PortableTypeExpr::Unit
+                    | PortableTypeExpr::Int
+                    | PortableTypeExpr::Float
+                    | PortableTypeExpr::Bool
+                    | PortableTypeExpr::String
+                    | PortableTypeExpr::Never
+                    | PortableTypeExpr::LitBool(_)
+                    | PortableTypeExpr::LitInt(_)
+                    | PortableTypeExpr::LitString(_)
+                    | PortableTypeExpr::LitKeyword(_) => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn collect_portable_type_expr_named_refs(
+        pte: &PortableTypeExpr,
+        out: &mut Vec<String>,
+        budget: &mut usize,
+    ) -> bool {
+        let mut stack: Vec<&PortableTypeExpr> = vec![pte];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > 4096 || *budget == 0 {
+                *budget = 0;
+                return false;
+            }
+            *budget -= 1;
+            match cur {
+                PortableTypeExpr::Named(name, args) => {
+                    let cost = Self::ty_str_cost(name);
+                    if cost > *budget {
+                        *budget = 0;
+                        return false;
+                    }
+                    *budget -= cost;
+                    out.push(name.clone());
+                    for a in args {
+                        stack.push(a);
+                    }
+                }
+                PortableTypeExpr::List(e) | PortableTypeExpr::Neg(e) => stack.push(e),
+                PortableTypeExpr::Tuple(xs)
+                | PortableTypeExpr::Union(xs)
+                | PortableTypeExpr::Intersection(xs) => {
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                PortableTypeExpr::Record { fields, .. } => {
+                    for (_, fte) in fields {
+                        stack.push(fte);
+                    }
+                }
+                PortableTypeExpr::Function { arg, ret, .. } => {
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                    for hf in has_fields {
+                        for (_, fte) in &hf.fields {
+                            stack.push(fte);
+                        }
+                    }
+                    stack.push(ty);
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Collects the transitive closure of canonical `PortableTypeDef`s reachable
+    /// from `root_def`, returning `None` (fail closed) if `root_def` or any
+    /// transitively referenced definition carries a boundary contract or if
+    /// collection exceeds the export budget or cap.
+    fn collect_type_def_closure(
+        &self,
+        root_def: &TypeDef,
+        budget: &mut usize,
+    ) -> Option<BTreeMap<String, crate::compiler::interface::PortableTypeDef>> {
+        let mut worklist: Vec<&TypeDef> = vec![root_def];
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(root_def.qualified_name().to_string());
+        let mut collected: BTreeMap<String, crate::compiler::interface::PortableTypeDef> =
+            BTreeMap::new();
+
+        while let Some(def) = worklist.pop() {
+            if matches!(
+                def,
+                TypeDef::Contract { .. }
+                    | TypeDef::Record(RecordDef {
+                        contract: Some(_),
+                        ..
+                    })
+            ) {
+                return None;
+            }
+            let def_cost = cost::type_def_cost_capped(def, &[], (*budget).saturating_add(1));
+            if def_cost > *budget {
+                *budget = 0;
+                return None;
+            }
+            *budget -= def_cost;
+
+            let qname = def.qualified_name();
+            if !is_top_level_or_builtin_qname(qname) {
+                if collected.len() >= MAX_SESSION_CANONICAL_TYPE_DEFS {
+                    return None;
+                }
+                collected.insert(qname.to_string(), def.to_portable());
+            }
+
+            let mut refs: Vec<String> = Vec::new();
+            match def {
+                TypeDef::Adt(adt) => {
+                    for payload in adt.constructors.values().flatten() {
+                        if !Self::collect_portable_type_expr_named_refs(payload, &mut refs, budget) {
+                            return None;
+                        }
+                    }
+                }
+                TypeDef::Record(rec) => {
+                    for (_, fte) in &rec.fields {
+                        if !Self::collect_portable_type_expr_named_refs(fte, &mut refs, budget) {
+                            return None;
+                        }
+                    }
+                }
+                TypeDef::Alias { target, .. } => {
+                    if !Self::collect_portable_type_expr_named_refs(target, &mut refs, budget) {
+                        return None;
+                    }
+                }
+                TypeDef::Contract { .. } => return None,
+            }
+
+            for rname in refs {
+                if crate::common::builtin_type_arity(&rname).is_some()
+                    || rname == STD_MAP_PATH_MODULE_TY_NAME
+                    || rname == OPAQUE_SESSION_VALUE_TY_NAME
+                {
+                    continue;
+                }
+                if !visited.insert(rname.clone()) {
+                    continue;
+                }
+                if let Some(sub_def) = self.scopes.canonical_type_defs.get(&rname) {
+                    worklist.push(sub_def);
+                } else if rname.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
+                    return None;
+                } else if let Some(sub_def) = self.lookup_canonical_type_def(&rname) {
+                    worklist.push(sub_def);
+                }
+            }
+        }
+        Some(collected)
+    }
+
+    /// Builds a sealed opaque `PortableTypeDef` stub for a nominal `Record` or
+    /// `Adt` that carries or transitively references a boundary contract,
+    /// preserving nominal type identity across prompts while blocking unguarded
+    /// construction or destructuring.
+    fn seal_contracted_type_def(
+        def: &TypeDef,
+        budget: &mut usize,
+    ) -> Option<crate::compiler::interface::PortableTypeDef> {
+        use crate::compiler::interface::{PortableAdtDef, PortableRecordDef, PortableTypeDef};
+        match def {
+            TypeDef::Record(rec) => {
+                let cost = Self::ty_str_cost(&rec.name)
+                    .saturating_add(Self::ty_str_cost(&rec.qualified_name));
+                if cost > *budget {
+                    *budget = 0;
+                    return None;
+                }
+                *budget -= cost;
+                Some(PortableTypeDef::Record(PortableRecordDef {
+                    name: rec.name.clone(),
+                    qualified_name: rec.qualified_name.clone(),
+                    param_count: rec.param_count,
+                    fields: Vec::new(),
+                    is_opaque: true,
+                    sealed: true,
+                    contract_field_name: None,
+                }))
+            }
+            TypeDef::Adt(adt) => {
+                let cost = Self::ty_str_cost(&adt.name)
+                    .saturating_add(Self::ty_str_cost(&adt.qualified_name));
+                if cost > *budget {
+                    *budget = 0;
+                    return None;
+                }
+                *budget -= cost;
+                Some(PortableTypeDef::Adt(PortableAdtDef {
+                    name: adt.name.clone(),
+                    qualified_name: adt.qualified_name.clone(),
+                    param_count: adt.param_count,
+                    constructors: BTreeMap::new(),
+                    ctor_order: Vec::new(),
+                    is_opaque: true,
+                    sealed: true,
+                }))
+            }
+            TypeDef::Alias { .. } | TypeDef::Contract { .. } => None,
+        }
+    }
+
     fn extract_session_schemes(
         &self,
         target: &Spanned<SST>,
         meta: &HoistMeta,
         export_names: &[String],
     ) -> SessionExtractedSchemes {
+        use crate::construct::tree::Base;
         let wanted_set: HashSet<&str> = export_names.iter().map(String::as_str).collect();
-        if wanted_set.is_empty() {
-            return SessionExtractedSchemes::default();
-        }
+        let is_env_sym = |expr: &SST| {
+            matches!(
+                expr,
+                SST::Base(Base::Symbol(sym))
+                    if meta.symbol_names.get(sym).map(String::as_str) == Some("__repl_env")
+            )
+        };
+        let is_env_unpack_rhs = |rhs: &SST| {
+            matches!(rhs, SST::Base(Base::Field(outer, _)) if is_env_sym(&outer.item))
+        };
+
         let mut top_syms: HashMap<String, UniqueSymbol> = HashMap::new();
-        let collect_pat_syms =
-            |pat: &Pattern<UniqueSymbol>, out: &mut HashMap<String, UniqueSymbol>| {
-                let mut stack = vec![pat];
-                while let Some(cur) = stack.pop() {
-                    match cur {
-                        Pattern::Symbol(sym) => {
-                            if let Some(name) = meta.symbol_names.get(sym) {
-                                if wanted_set.contains(name.as_str()) {
-                                    out.insert(name.clone(), *sym);
+        let mut rebound_names: HashSet<String> = HashSet::new();
+        let mut imported_type_names: Vec<String> = Vec::new();
+        let mut imported_type_set: HashSet<String> = HashSet::new();
+
+        let record_imported_type = |local_name: &str,
+                                    names: &mut Vec<String>,
+                                    set: &mut HashSet<String>| {
+            if names.len() >= MAX_SESSION_IMPORTED_TYPES
+                || crate::common::is_reserved_builtin_type_name(local_name)
+            {
+                return;
+            }
+            if set.insert(local_name.to_string()) {
+                names.push(local_name.to_string());
+            }
+        };
+
+        let collect_pat_syms = |pat: &Pattern<UniqueSymbol>,
+                                out: &mut HashMap<String, UniqueSymbol>,
+                                rebound: Option<&mut HashSet<String>>| {
+            let mut rebound = rebound;
+            let mut stack = vec![pat];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    Pattern::Symbol(sym) => {
+                        if let Some(name) = meta.symbol_names.get(sym) {
+                            if wanted_set.contains(name.as_str()) {
+                                out.insert(name.clone(), *sym);
+                                if let Some(ref mut rb) = rebound {
+                                    rb.insert(name.clone());
                                 }
                             }
                         }
-                        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
-                            stack.push(&inner.item);
-                        }
-                        Pattern::As(alias, inner) => {
-                            if let Some(name) = meta.symbol_names.get(&alias.item) {
-                                if wanted_set.contains(name.as_str()) {
-                                    out.insert(name.clone(), alias.item);
-                                }
-                            }
-                            stack.push(&inner.item);
-                        }
-                        Pattern::Tuple(xs) => {
-                            for x in xs {
-                                stack.push(&x.item);
-                            }
-                        }
-                        Pattern::List { head, rest } => {
-                            for x in head {
-                                stack.push(&x.item);
-                            }
-                            if let Some(r) = rest {
-                                stack.push(&r.item);
-                            }
-                        }
-                        Pattern::Record { fields, .. } => {
-                            for (_, f) in fields {
-                                stack.push(&f.item);
-                            }
-                        }
-                        Pattern::Or(alts) => {
-                            for a in alts {
-                                stack.push(&a.item);
-                            }
-                        }
-                        Pattern::Wildcard | Pattern::Lit(_) => {}
                     }
+                    Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+                        stack.push(&inner.item);
+                    }
+                    Pattern::As(alias, inner) => {
+                        if let Some(name) = meta.symbol_names.get(&alias.item) {
+                            if wanted_set.contains(name.as_str()) {
+                                out.insert(name.clone(), alias.item);
+                                if let Some(ref mut rb) = rebound {
+                                    rb.insert(name.clone());
+                                }
+                            }
+                        }
+                        stack.push(&inner.item);
+                    }
+                    Pattern::Tuple(xs) => {
+                        for x in xs {
+                            stack.push(&x.item);
+                        }
+                    }
+                    Pattern::List { head, rest } => {
+                        for x in head {
+                            stack.push(&x.item);
+                        }
+                        if let Some(r) = rest {
+                            stack.push(&r.item);
+                        }
+                    }
+                    Pattern::Record { fields, .. } => {
+                        for (_, f) in fields {
+                            stack.push(&f.item);
+                        }
+                    }
+                    Pattern::Or(alts) => {
+                        for a in alts {
+                            stack.push(&a.item);
+                        }
+                    }
+                    Pattern::Wildcard | Pattern::Lit(_) => {}
                 }
-            };
-        if let SST::Base(crate::construct::tree::Base::Block(stmts)) = &target.item {
+            }
+        };
+
+        if let SST::Base(Base::Block(stmts)) = &target.item {
             for stmt in stmts {
                 match &stmt.item {
-                    SST::Base(crate::construct::tree::Base::Assign(pat, _)) => {
-                        collect_pat_syms(&pat.item, &mut top_syms);
+                    SST::Base(Base::Assign(pat, rhs)) => {
+                        let rb = if is_env_unpack_rhs(&rhs.item) {
+                            None
+                        } else {
+                            Some(&mut rebound_names)
+                        };
+                        collect_pat_syms(&pat.item, &mut top_syms, rb);
                     }
-                    SST::Base(crate::construct::tree::Base::Block(inner))
+                    SST::Base(Base::Effect(sym, name)) => {
+                        if wanted_set.contains(name.as_str()) {
+                            top_syms.insert(name.clone(), *sym);
+                            rebound_names.insert(name.clone());
+                        }
+                    }
+                    SST::Base(Base::TypeDecl(td)) => {
+                        if imported_type_set.remove(&td.name) {
+                            imported_type_names.retain(|n| n != &td.name);
+                        }
+                    }
+                    SST::Base(Base::TypeUse(tu)) => {
+                        if !is_env_sym(&tu.0.item) {
+                            for (_, local_name) in &tu.1 {
+                                record_imported_type(
+                                    local_name,
+                                    &mut imported_type_names,
+                                    &mut imported_type_set,
+                                );
+                            }
+                        }
+                    }
+                    SST::Base(Base::Block(inner))
                         if inner.len() == 2
-                            && matches!(
-                                &inner[0].item,
-                                SST::Base(crate::construct::tree::Base::TypeUse(_))
-                            ) =>
+                            && matches!(&inner[0].item, SST::Base(Base::TypeUse(_))) =>
                     {
-                        if let SST::Base(crate::construct::tree::Base::Assign(pat, _)) =
-                            &inner[1].item
-                        {
-                            collect_pat_syms(&pat.item, &mut top_syms);
+                        if let SST::Base(Base::TypeUse(tu)) = &inner[0].item {
+                            if !is_env_sym(&tu.0.item) {
+                                for (_, local_name) in &tu.1 {
+                                    record_imported_type(
+                                        local_name,
+                                        &mut imported_type_names,
+                                        &mut imported_type_set,
+                                    );
+                                }
+                            }
+                        }
+                        if let SST::Base(Base::Assign(pat, _)) = &inner[1].item {
+                            collect_pat_syms(&pat.item, &mut top_syms, Some(&mut rebound_names));
                         }
                     }
                     _ => {}
                 }
             }
         }
-        let mut out = SessionExtractedSchemes::default();
+
+        let mut out = SessionExtractedSchemes {
+            top_level_rebound_names: rebound_names,
+            ..SessionExtractedSchemes::default()
+        };
         let mut budget = MAX_UNIFY_STEPS;
+
+        for local_name in imported_type_names {
+            let Some(def) = self.scopes.type_defs.get(&local_name) else {
+                continue;
+            };
+            if let Some(closure) = self.collect_type_def_closure(def, &mut budget) {
+                let def_cost = cost::type_def_cost_capped(def, &[], budget.saturating_add(1))
+                    .saturating_add(Self::ty_str_cost(&local_name));
+                if def_cost > budget {
+                    budget = 0;
+                    out.unpersisted_imported_type_names.insert(local_name);
+                    continue;
+                }
+                budget -= def_cost;
+                let portable = def.to_portable();
+                out.imported_type_defs.insert(local_name, portable);
+                for (qname, cdef) in closure {
+                    if out.imported_canonical_type_defs.len() >= MAX_SESSION_CANONICAL_TYPE_DEFS {
+                        break;
+                    }
+                    out.imported_canonical_type_defs.insert(qname, cdef);
+                }
+            } else if let Some(sealed_stub) = Self::seal_contracted_type_def(def, &mut budget) {
+                let qname = def.qualified_name().to_string();
+                if !is_top_level_or_builtin_qname(&qname)
+                    && out.imported_canonical_type_defs.len() < MAX_SESSION_CANONICAL_TYPE_DEFS
+                {
+                    out.imported_canonical_type_defs
+                        .insert(qname, sealed_stub.clone());
+                }
+                out.imported_type_defs.insert(local_name, sealed_stub);
+            } else {
+                out.unpersisted_imported_type_names.insert(local_name);
+            }
+        }
+
         for (name, sym) in top_syms {
             if self.traits.trait_plan.constrained_syms.contains(&sym) {
                 continue;
             }
             let is_mut = self.scopes.mutable_symbols.contains(&sym);
-            if !is_mut {
+            if is_mut {
+                out.top_level_mut_names.insert(name.clone());
+            } else {
                 if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
                     out.std_map_path_exports.insert(name.clone(), kind);
                 }
@@ -3151,19 +3806,34 @@ impl Unifier {
                 }
                 match self.resolve_scheme_for_export(sch, &mut budget, &target.span) {
                     Ok(resolved) => {
-                        let mentions_opaque = ty_mentions_std_map_path_module(&resolved.ty);
+                        let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
+                        let closed_safe = Self::scheme_is_session_closed_safe(&resolved);
+                        let var_only_opaque = may_hold_opaque
+                            && !self
+                                .ty_may_contain_std_map_path_module_inner(&resolved.ty, false);
                         if is_mut {
-                            if mentions_opaque {
-                                if Self::scheme_is_session_persistable(&resolved) {
+                            if may_hold_opaque {
+                                if closed_safe
+                                    && resolved.ty_vars.is_empty()
+                                    && resolved.row_vars.is_empty()
+                                {
                                     out.value_schemes.insert(name, resolved);
                                 } else {
+                                    if var_only_opaque {
+                                        out.unbound_var_only_fallbacks.insert(name.clone());
+                                    }
                                     out.value_schemes
                                         .insert(name, Scheme::mono(std_map_path_module_ty()));
                                 }
                             }
-                        } else if Self::scheme_is_session_persistable(&resolved) {
+                        } else if closed_safe
+                            && (may_hold_opaque || Self::scheme_is_persistable_shape(&resolved))
+                        {
                             out.value_schemes.insert(name, resolved);
-                        } else if mentions_opaque {
+                        } else if may_hold_opaque {
+                            if var_only_opaque {
+                                out.unbound_var_only_fallbacks.insert(name.clone());
+                            }
                             out.value_schemes
                                 .insert(name, Scheme::mono(std_map_path_module_ty()));
                         }
@@ -3199,9 +3869,13 @@ impl Unifier {
             }
             match self.resolve_scheme_for_export(sch, budget, span) {
                 Ok(resolved) => {
-                    if Self::scheme_is_session_persistable(&resolved) {
+                    let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
+                    let closed_safe = Self::scheme_is_session_closed_safe(&resolved);
+                    if closed_safe
+                        && (may_hold_opaque || Self::scheme_is_persistable_shape(&resolved))
+                    {
                         schemes.insert(fname.clone(), resolved);
-                    } else if ty_mentions_std_map_path_module(&resolved.ty) {
+                    } else if may_hold_opaque {
                         schemes.insert(fname.clone(), Scheme::mono(std_map_path_module_ty()));
                     }
                 }
@@ -3246,22 +3920,19 @@ impl Unifier {
                 nested,
                 std_map_path_exports,
                 truncated_opaque: false,
+                imported_type_defs: BTreeMap::new(),
+                imported_canonical_type_defs: BTreeMap::new(),
             })
         }
     }
 
-    /// Returns `true` when `scheme` is a closed polymorphic/monomorphic
-    /// function, escape-sink, or opaque `std.map` path-module scheme safe to
-    /// persist across REPL `Session` turns without leaking free arena
-    /// variables, Skolems, or non-builtin generative effect IDs.
-    fn scheme_is_session_persistable(scheme: &Scheme) -> bool {
+    /// Returns `true` when `scheme` is a closed scheme safe to persist across
+    /// REPL `Session` turns without leaking free arena variables, Skolems, or
+    /// non-builtin generative effect IDs.
+    fn scheme_is_session_closed_safe(scheme: &Scheme) -> bool {
         if !scheme.trait_bounds.is_empty() {
             return false;
         }
-        let mut is_persistable_kind = matches!(scheme.ty, Ty::Function { .. })
-            || matches!(&scheme.ty, Ty::Intersection(ms) if !ms.is_empty() && ms.iter().all(|m| matches!(m, Ty::Function { .. })))
-            || !scheme.escape_sink_ty_vars.is_empty()
-            || !scheme.escape_sink_row_vars.is_empty();
         let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|&(id, _)| id).collect();
         let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
         let mut ty_stack: Vec<&Ty> = vec![&scheme.ty];
@@ -3341,15 +4012,7 @@ impl Unifier {
                     ty_stack.push(k);
                     ty_stack.push(v);
                 }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                    for x in xs {
-                        ty_stack.push(x);
-                    }
-                }
-                Ty::Named(name, xs) => {
-                    if name == STD_MAP_PATH_MODULE_TY_NAME {
-                        is_persistable_kind = true;
-                    }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
                     for x in xs {
                         ty_stack.push(x);
                     }
@@ -3357,7 +4020,55 @@ impl Unifier {
                 _ => {}
             }
         }
-        is_persistable_kind
+        true
+    }
+
+    /// Returns `true` when `scheme`'s shape warrants persisting across REPL
+    /// turns (functions, escape-sink annotations, nominal types, records,
+    /// negations, unions, intersections, or containers holding them).
+    fn scheme_is_persistable_shape(scheme: &Scheme) -> bool {
+        if !scheme.escape_sink_ty_vars.is_empty() || !scheme.escape_sink_row_vars.is_empty() {
+            return true;
+        }
+        let mut stack: Vec<&Ty> = vec![&scheme.ty];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > 4096 {
+                return true;
+            }
+            match cur {
+                Ty::Function { .. }
+                | Ty::Named(_, _)
+                | Ty::Record(_)
+                | Ty::Neg(_)
+                | Ty::Union(_)
+                | Ty::Intersection(_) => return true,
+                Ty::List(e) | Ty::Set(e) => stack.push(e),
+                Ty::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                Ty::Tuple(xs) => {
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                Ty::Variant(row) => {
+                    let mut fr = row;
+                    while let FieldRow::Extend { ty, tail, .. } = fr {
+                        steps += 1;
+                        if steps > 4096 {
+                            return true;
+                        }
+                        stack.push(ty);
+                        fr = tail;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     pub(super) fn verify_residual_host_effects(
@@ -7759,5 +8470,71 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 msg
             );
         }
+    }
+
+    #[test]
+    fn w12a_r3_unforgeable_sentinel_and_truncated_opaque_subtree_propagation() {
+        use crate::common::{is_reserved_builtin_type_name, NOMINAL_PROVENANCE_SEP};
+
+        // R3-A-H1: sentinel names are provenance-qualified and rejected by reserved checks.
+        assert!(STD_MAP_PATH_MODULE_TY_NAME.contains(NOMINAL_PROVENANCE_SEP));
+        assert!(OPAQUE_SESSION_VALUE_TY_NAME.contains(NOMINAL_PROVENANCE_SEP));
+        assert!(is_reserved_builtin_type_name("__StdMapPathModule"));
+        assert!(is_reserved_builtin_type_name(STD_MAP_PATH_MODULE_TY_NAME));
+        assert!(is_reserved_builtin_type_name("__OpaqueSessionValue"));
+        assert!(is_reserved_builtin_type_name(OPAQUE_SESSION_VALUE_TY_NAME));
+        assert!(is_reserved_builtin_type_name("Fake\x1f<builtin>"));
+        assert!(is_reserved_builtin_type_name("__CustomInternal"));
+        assert!(!is_reserved_builtin_type_name("NormalType"));
+
+        // `lookup_canonical_type_def` always short-circuits internal sentinels to `None`.
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+        u.scopes.canonical_type_defs.insert(
+            STD_MAP_PATH_MODULE_TY_NAME.to_string(),
+            TypeDef::Record(RecordDef {
+                name: "__StdMapPathModule".to_string(),
+                qualified_name: STD_MAP_PATH_MODULE_TY_NAME.to_string(),
+                param_count: 0,
+                fields: vec![("get-in".to_string(), PortableTypeExpr::Int)],
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            }),
+        );
+        assert!(
+            u.lookup_canonical_type_def(STD_MAP_PATH_MODULE_TY_NAME)
+                .is_none(),
+            "lookup_canonical_type_def must never resolve STD_MAP_PATH_MODULE_TY_NAME"
+        );
+        assert!(
+            u.lookup_canonical_type_def(OPAQUE_SESSION_VALUE_TY_NAME)
+                .is_none(),
+            "lookup_canonical_type_def must never resolve OPAQUE_SESSION_VALUE_TY_NAME"
+        );
+
+        // R3-A-L1 / R3-B-L2: truncated_opaque propagates into `has_std_map_path_in_subtree`.
+        let truncated = SessionModuleSchemes {
+            truncated_opaque: true,
+            ..SessionModuleSchemes::default()
+        };
+        let mut import_ctx = ModuleImportCtx::default();
+        let imported = u.import_session_module_schemes(&truncated, &mut import_ctx);
+        assert!(
+            imported.has_std_map_path_in_subtree,
+            "truncated_opaque module must set has_std_map_path_in_subtree"
+        );
+
+        // R3-A-H3 / R3-B-H2: semantic `ty_may_contain_std_map_path_module` checks.
+        assert!(u.ty_may_contain_std_map_path_module(&std_map_path_module_ty()));
+        assert!(u.ty_may_contain_std_map_path_module(&Ty::neg(Ty::Int)));
+        assert!(u.ty_may_contain_std_map_path_module(&Ty::union(vec![Ty::Int, Ty::neg(Ty::Int)])));
+        assert!(u.ty_may_contain_std_map_path_module(&Ty::Var(TyVarId(999))));
+        assert!(u.ty_may_contain_std_map_path_module(&Ty::Named(
+            "MissingNominal\x1froot".to_string(),
+            Vec::new(),
+        )));
+        assert!(!u.ty_may_contain_std_map_path_module(&Ty::Int));
+        assert!(!u.ty_may_contain_std_map_path_module(&Ty::List(Box::new(Ty::String))));
     }
 }

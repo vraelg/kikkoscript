@@ -32,15 +32,23 @@ use crate::{
 pub(crate) const DEP_PARAM_PREFIX: &str = "__kikko_dep_";
 
 /// Returns `true` if `name` falls inside the compiler's reserved synthetic
-/// identifier namespace (`__kikko_*` or `__repl_env`).
+/// identifier namespace (`__kikko_*`, `__repl_env`, internal opaque sentinel
+/// type names, or names containing `NOMINAL_PROVENANCE_SEP`).
 /// Rejected in guest source parsing and host global registration so user code
-/// can never spoof synthetic wrapper parameters or alias dependency records
-/// (while preserving compiler-synthesized `<name>#mod` sibling references and
-/// hygienic macro gensyms like `foo#m2`, since `#` cannot be lexed in user
-/// identifiers and host global registration separately rejects `#`).
+/// can never spoof synthetic wrapper parameters, alias dependency records, or
+/// forge internal nominal sentinel types (while preserving compiler-synthesized
+/// `<name>#mod` sibling references and hygienic macro gensyms like `foo#m2`,
+/// since `#` cannot be lexed in user identifiers and host global registration
+/// separately rejects `#`).
 #[inline]
 pub(crate) fn is_reserved_compiler_ident(name: &str) -> bool {
-    name.starts_with("__kikko_") || name == "__repl_env"
+    name.starts_with("__kikko_")
+        || name == "__repl_env"
+        || name == "__StdMapPathModule"
+        || name == "__OpaqueSessionValue"
+        || name == crate::compiler::unify::STD_MAP_PATH_MODULE_TY_NAME
+        || name == crate::compiler::unify::OPAQUE_SESSION_VALUE_TY_NAME
+        || name.contains(crate::common::NOMINAL_PROVENANCE_SEP)
 }
 
 /// Format / compiler schema tag mixed into every [`ModuleId`] digest so format

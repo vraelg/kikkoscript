@@ -1198,7 +1198,8 @@ pub(crate) fn run_proc_bounded_with_timeout(
 
 /// Normalizes a subprocess working directory path by stripping trailing path
 /// separators and redundant `.` (`Component::CurDir`) segments while preserving
-/// `/` roots, standalone `.`, and Windows drive roots (`"C:\\"` / `"C:/"`) so
+/// `/` roots, standalone `.`, Windows drive roots (`"C:\\"` / `"C:/"`), and
+/// verbatim Windows drive roots (`"\\\\?\\C:\\"` / `"//?/C:/"`) so
 /// `fs::symlink_metadata` inspects symlinked directories themselves instead of
 /// dereferencing them via trailing `/` or `/.`.
 #[cfg(feature = "std")]
@@ -1211,7 +1212,12 @@ fn normalize_exec_cwd_path(cwd: &str) -> std::path::PathBuf {
     let mut s = cwd;
     while s.len() > 1 && s.ends_with(std::path::is_separator) {
         let bytes = s.as_bytes();
-        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let is_drive_root = bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_verbatim_drive_root = bytes.len() == 7
+            && (bytes.starts_with(b"\\\\?\\") || bytes.starts_with(b"//?/"))
+            && bytes[4].is_ascii_alphabetic()
+            && bytes[5] == b':';
+        if is_drive_root || is_verbatim_drive_root {
             return PathBuf::from(s);
         }
         s = &s[..s.len() - 1];
@@ -1579,6 +1585,23 @@ mod tests {
         assert_eq!(normalize_exec_cwd_path("C:/"), PathBuf::from("C:/"));
         assert_eq!(normalize_exec_cwd_path("C:///"), PathBuf::from("C:/"));
         assert_eq!(normalize_exec_cwd_path("C:\\"), PathBuf::from("C:\\"));
+        assert_eq!(
+            normalize_exec_cwd_path("\\\\?\\C:\\"),
+            PathBuf::from("\\\\?\\C:\\")
+        );
+        assert_eq!(
+            normalize_exec_cwd_path("//?/C:/"),
+            PathBuf::from("//?/C:/")
+        );
+        assert_eq!(
+            normalize_exec_cwd_path("//?/C:///"),
+            PathBuf::from("//?/C:/")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_exec_cwd_path("\\\\?\\C:\\\\\\"),
+            PathBuf::from("\\\\?\\C:\\")
+        );
     }
 
     #[cfg(unix)]

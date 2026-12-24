@@ -872,6 +872,15 @@ impl Unifier {
             let mt = &exports.traits;
             let span = &module_expr.span;
             for (orig_name, local_name) in imports {
+                if crate::common::is_reserved_builtin_type_name(local_name) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot import type as reserved built-in type name `{}`",
+                            local_name
+                        ),
+                        span,
+                    ));
+                }
                 if let Some(tdef) = mt.traits.get(orig_name) {
                     self.import_trait_def_budgeted(local_name.clone(), tdef, span)?;
                 }
@@ -1922,12 +1931,10 @@ impl Unifier {
                 if let Some(field_scheme) = mod_exports.schemes.get(field).cloned() {
                     if field_scheme.trait_bounds.is_empty() || pat.span.source().is_builtin_std() {
                         if pat.span.source().is_builtin_std() {
-                            if pat.span.source().path_str() != super::REPL_STD_MAP_PATH_SOURCE {
-                                self.register_builtin_std_binding(
-                                    sym,
-                                    pat.span.source().path_str(),
-                                );
-                            }
+                            self.register_builtin_std_binding(
+                                sym,
+                                pat.span.source().path_str(),
+                            );
                             if let Some(kind) = std_map_kind {
                                 self.scopes.std_map_path_fns.insert(sym, kind);
                             }
@@ -2449,9 +2456,7 @@ impl Unifier {
             self.env_insert(sym, Scheme::mono(boxed_ty));
         }
 
-        if pat.span.source().is_builtin_std()
-            && pat.span.source().path_str() != super::REPL_STD_MAP_PATH_SOURCE
-        {
+        if pat.span.source().is_builtin_std() {
             self.register_builtin_std_binding(sym, pat.span.source().path_str());
         }
         if !is_mut && ty_ann.is_none() && self.is_std_map_module_expr(expr) {
@@ -3937,6 +3942,9 @@ impl Unifier {
     }
 
     fn register_builtin_std_binding(&mut self, sym: UniqueSymbol, source_path: &str) {
+        if source_path == super::REPL_STD_MAP_PATH_SOURCE {
+            return;
+        }
         let Some(name) = self.scopes.symbol_names.get(&sym).map(|s| s.as_str()) else {
             return;
         };

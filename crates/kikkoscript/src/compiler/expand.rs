@@ -2323,6 +2323,30 @@ fn encode_spanned_tree<'a>(
     ])
 }
 
+/// Validates that a macro-decoded `Label` name matches `Lexer` `Token::Label`
+/// rules: non-empty, starting with an uppercase alphabetic character, and
+/// containing only alphanumeric characters, `_`, or `-` followed by an
+/// alphanumeric character (rejecting `__...`, `\x1f`, whitespace, and NUL).
+fn is_valid_macro_label_name(name: &str) -> bool {
+    let mut chars = name.chars().peekable();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() && first.is_uppercase()) {
+        return false;
+    }
+    while let Some(ch) = chars.next() {
+        if ch.is_alphanumeric() || ch == '_' {
+            continue;
+        }
+        if ch == '-' && chars.peek().is_some_and(|next| next.is_alphanumeric()) {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 /// Decodes a KikkoScript [`Data`] value returned by a macro into a [`RawTree`].
 ///
 /// Accepts bare `TokenTree` labels (`Iden "x"`, `Block [...]`, ...), spanned
@@ -2468,6 +2492,15 @@ fn decode_raw_tree(
                                 is_macro_origin,
                             }
                         } else {
+                            if !is_valid_macro_label_name(&name) {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "`Label` name `{}` must start with an uppercase alphabetic character and contain only valid label characters",
+                                        name
+                                    ),
+                                    call_span,
+                                ));
+                            }
                             RawKind::Label {
                                 name,
                                 is_macro_origin,
@@ -5012,5 +5045,59 @@ __internal.secret-mac 41
             compile_token_tree(expanded_leak).is_err(),
             "private __internal submodule macro must not be callable downstream"
         );
+    }
+
+    #[test]
+    fn w12a_r3_macro_label_decode_rejects_unforgeable_and_invalid_names() {
+        // R3-A-H1 Trigger B: a macro synthesizing `Label "__StdMapPathModule"` must
+        // fail cleanly during macro decode before Parser or Unifier ever run.
+        let forge_src = r#"
+macro forge = _ -> Form [
+    Iden "record",
+    Label "__StdMapPathModule",
+    Op "=",
+    Brace [[Iden "get-in", Op "::", Label "Int"]]
+]
+forge ()
+"#;
+        let err = Expander::expand(read_src(forge_src))
+            .expect_err("macro synthesizing Label __StdMapPathModule must fail at macro decode");
+        assert!(
+            err.to_string().contains("uppercase alphabetic"),
+            "unexpected macro label decode error: {}",
+            err
+        );
+
+        // Reject empty, lowercase, whitespace, provenance-separator, NUL, and trailing-dash labels.
+        let src = Source::source("test");
+        let call_span = Span::point(&src, 0);
+        for bad in [
+            "",
+            "__StdMapPathModule",
+            "__StdMapPathModule\x1f<builtin>",
+            "Fake\x1f<builtin>",
+            "lowercase",
+            "Bad Label",
+            "Bad\0Label",
+            "Bad-",
+            "Bad--Name",
+        ] {
+            let mut remaining = 64usize;
+            let data = Data::label("Label", Data::string(bad));
+            assert!(
+                decode_raw_tree(data, &[], &call_span, false, &mut remaining, 0).is_err(),
+                "invalid macro Label `{:?}` must fail decode",
+                bad
+            );
+        }
+
+        // Valid Lexer-conforming PascalCase and Title-Kebab labels still decode cleanly.
+        for good in ["Some", "Zero-Div", "Server_Cfg", "A1-B2"] {
+            let mut remaining = 64usize;
+            let data = Data::label("Label", Data::string(good));
+            let raw = decode_raw_tree(data, &[], &call_span, false, &mut remaining, 0)
+                .expect("valid macro Label must decode");
+            assert!(matches!(raw.kind, RawKind::Label { ref name, .. } if name == good));
+        }
     }
 }
