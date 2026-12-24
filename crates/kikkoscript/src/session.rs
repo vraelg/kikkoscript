@@ -21,11 +21,12 @@ use crate::{
     },
     compat::*,
     compiler::{
-        ast_contains_effect_or_signal, compile_session_wrapper, typecheck_ast,
+        ast_any, ast_contains_effect_or_signal, compile_session_wrapper, typecheck_ast,
         interface::{PortableTypeDef, PortableTypeExpr},
         unify::{
             has_std_map_path_exports, opaque_session_value_ty, std_map_path_module_ty,
-            SessionModuleSchemes, MAX_SESSION_CANONICAL_TYPE_DEFS, REPL_STD_MAP_PATH_SOURCE,
+            SessionModuleSchemes, SessionProvenance, MAX_SESSION_CANONICAL_TYPE_DEFS,
+            REPL_STD_MAP_PATH_SOURCE,
         },
         Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
@@ -867,6 +868,39 @@ pub fn is_balanced_input(input: &str) -> bool {
 /// Default VM instruction step budget used by [`Session::sandbox`].
 pub const SESSION_SANDBOX_STEPS: usize = 5_000_000;
 
+fn portable_type_def_qname(def: &PortableTypeDef) -> &str {
+    match def {
+        PortableTypeDef::Adt(adt) => &adt.qualified_name,
+        PortableTypeDef::Record(rec) => &rec.qualified_name,
+        PortableTypeDef::Alias { qualified_name, .. } => qualified_name,
+        PortableTypeDef::Contract { qualified_name, .. } => qualified_name,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeclSourceEntry {
+    id: usize,
+    source: Arc<Source>,
+    has_trait: bool,
+    constrained_fns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ContractedDeclRecord {
+    decl_src_id: usize,
+    ordinal: usize,
+    pinned_qname: String,
+    dep_local_qnames: BTreeMap<String, String>,
+    sealed_stub: Option<PortableTypeDef>,
+}
+
+#[derive(Debug, Clone)]
+struct ImplDeclRecord {
+    decl_src_id: usize,
+    ordinal: usize,
+    dep_local_qnames: BTreeMap<String, String>,
+}
+
 /// Persistent incremental evaluation environment holding evaluated top-level
 /// bindings, explicit `mut` tracking, and compiled compile-time macros.
 #[derive(Debug, Clone)]
@@ -874,10 +908,19 @@ pub struct Session {
     values: BTreeMap<String, Data>,
     mutable_names: HashSet<String>,
     macros: MacroModule,
-    /// Committed declaration prompt sources containing `type`, `trait`, `impl`,
-    /// or constrained polymorphic function definitions, re-parsed into each
-    /// prompt's symbol table when static trait elaboration is needed.
-    decl_sources: Vec<Arc<Source>>,
+    /// Committed declaration prompt sources containing `trait`, active `impl`,
+    /// active contracted `TypeDecl`, or constrained polymorphic function
+    /// definitions, replayed in chronological order when static checking runs.
+    decl_sources: Vec<DeclSourceEntry>,
+    /// Monotonic identifier assigned to each committed [`DeclSourceEntry`].
+    next_decl_src_id: usize,
+    /// Active top-level contracted `TypeDecl`s keyed by local type name,
+    /// tracking their pinned canonical provenance, local type dependencies, and
+    /// sealed fallback stub used upon retirement.
+    active_contracted_decls: BTreeMap<String, ContractedDeclRecord>,
+    /// Active top-level `impl` declarations tracked with their referenced local
+    /// type provenances so shadowed target types retire stale `impl`s cleanly.
+    active_impl_decls: Vec<ImplDeclRecord>,
     /// Maps declared ADT constructor names (`"Boxed-Val"`) to their ADT name (`"Boxed"`).
     adt_ctors: HashMap<String, String>,
     /// Trait and trait-method names currently declared in the session.
@@ -893,9 +936,9 @@ pub struct Session {
     /// Persisted module-export schemes (recursively across nested submodules)
     /// for user-defined `mod do ... end` values in the session.
     env_module_schemes: HashMap<String, SessionModuleSchemes>,
-    /// Persisted resolved imported types (`use m.{ T }`) stored as portable
-    /// type definitions so subsequent prompts restore exact module-scoped types
-    /// without raw-AST `TypeDecl` replay.
+    /// Persisted resolved non-contracted top-level and imported types stored as
+    /// immutable portable type definitions so subsequent prompts restore exact
+    /// types without raw-AST `TypeDecl` replay.
     env_type_defs: BTreeMap<String, PortableTypeDef>,
     /// Supporting provenance-qualified canonical `PortableTypeDef`s referenced
     /// by `env_type_defs`, `env_schemes`, and `env_module_schemes`.
@@ -911,6 +954,14 @@ pub struct Session {
     /// declaration-scope provenance tags (`root.s<N>`) across all prompts
     /// (reset only in [`Session::clear`]).
     next_decl_scope_id: usize,
+    /// Monotonic counter generating globally disjoint top-level REPL type
+    /// provenance tags (`root.t<N>`) across all prompts (reset only in
+    /// [`Session::clear`]).
+    next_top_type_id: usize,
+    /// Monotonic counter generating globally disjoint generative `EffectTag` IDs
+    /// (`>= 100`) across all prompts (reset in [`Session::clear`] and
+    /// [`Session::reset_with_prelude`]).
+    next_effect_id: u64,
     /// Committed declaration sources kept purely for zero-execution static
     /// `:type` inference across prompts, paired with the live top-level
     /// function name when the prompt was a single pure function definition.
@@ -948,6 +999,9 @@ impl Default for Session {
             mutable_names: HashSet::new(),
             macros: MacroModule::default(),
             decl_sources: Vec::new(),
+            next_decl_src_id: 0,
+            active_contracted_decls: BTreeMap::new(),
+            active_impl_decls: Vec::new(),
             adt_ctors: HashMap::new(),
             trait_bound_names: HashSet::new(),
             constrained_fn_names: HashSet::new(),
@@ -959,6 +1013,8 @@ impl Default for Session {
             env_unconstrained_effects: HashSet::new(),
             next_local_mod_id: 0,
             next_decl_scope_id: 0,
+            next_top_type_id: 0,
+            next_effect_id: 100,
             type_history: Vec::new(),
             prelude_names: HashSet::new(),
             std_map_path_names: HashMap::new(),
@@ -1036,6 +1092,9 @@ impl Session {
                     })
                     .expect("built-in prelude.kk must evaluate cleanly into Session");
                 session.env_schemes = crate::prelude::prelude_binding_schemes();
+                session
+                    .env_unconstrained_effects
+                    .retain(|k| !session.env_schemes.contains_key(k));
                 session.prelude_names = session.values.keys().cloned().collect();
                 session.live_fn_defs.clear();
                 Box::new(session)
@@ -1054,6 +1113,9 @@ impl Session {
                 }
             })?;
             session.env_schemes = crate::prelude::prelude_binding_schemes();
+            session
+                .env_unconstrained_effects
+                .retain(|k| !session.env_schemes.contains_key(k));
             session.prelude_names = session.values.keys().cloned().collect();
             session.live_fn_defs.clear();
             Ok(session)
@@ -1126,6 +1188,9 @@ impl Session {
         self.mutable_names.clear();
         self.macros = MacroModule::default();
         self.decl_sources.clear();
+        self.next_decl_src_id = 0;
+        self.active_contracted_decls.clear();
+        self.active_impl_decls.clear();
         self.adt_ctors.clear();
         self.trait_bound_names.clear();
         self.constrained_fn_names.clear();
@@ -1137,11 +1202,117 @@ impl Session {
         self.env_unconstrained_effects.clear();
         self.next_local_mod_id = 0;
         self.next_decl_scope_id = 0;
+        self.next_top_type_id = 0;
+        self.next_effect_id = 100;
         self.type_history.clear();
         self.prelude_names.clear();
         self.std_map_path_names.clear();
         self.live_fn_defs.clear();
         self.rebind_in_progress = false;
+    }
+
+    fn current_local_type_qname(&self, name: &str) -> Option<&str> {
+        if let Some(c) = self.active_contracted_decls.get(name) {
+            Some(c.pinned_qname.as_str())
+        } else if let Some(ptdef) = self.env_type_defs.get(name) {
+            Some(portable_type_def_qname(ptdef))
+        } else {
+            None
+        }
+    }
+
+    fn merge_std_snapshot(
+        &mut self,
+        base_prelude: &Session,
+        cached: &Session,
+        merged_std_fields: &mut BTreeMap<String, Data>,
+    ) {
+        if let Some(Data::Record(std_rec)) = cached.values.get("std") {
+            for (sub_k, sub_v) in std_rec.iter() {
+                merged_std_fields
+                    .entry(sub_k.clone())
+                    .or_insert_with(|| sub_v.clone());
+            }
+        }
+        for (k, v) in &cached.values {
+            if k != "std"
+                && !base_prelude.values.contains_key(k)
+                && !self.values.contains_key(k)
+            {
+                self.values.insert(k.clone(), v.clone());
+                self.prelude_names.insert(k.clone());
+            }
+        }
+        self.next_local_mod_id = self.next_local_mod_id.max(cached.next_local_mod_id);
+        self.next_decl_scope_id = self.next_decl_scope_id.max(cached.next_decl_scope_id);
+        self.next_top_type_id = self.next_top_type_id.max(cached.next_top_type_id);
+        self.next_effect_id = self.next_effect_id.max(cached.next_effect_id);
+        for (tname, ptdef) in &cached.env_type_defs {
+            if !base_prelude.env_type_defs.contains_key(tname)
+                && !self.env_type_defs.contains_key(tname)
+                && !self.active_contracted_decls.contains_key(tname)
+            {
+                self.env_type_defs.insert(tname.clone(), ptdef.clone());
+            }
+        }
+        for (qname, ptdef) in &cached.env_canonical_type_defs {
+            if !base_prelude.env_canonical_type_defs.contains_key(qname) {
+                self.env_canonical_type_defs
+                    .entry(qname.clone())
+                    .or_insert_with(|| ptdef.clone());
+            }
+        }
+        for decl in &cached.decl_sources {
+            let is_base = base_prelude
+                .decl_sources
+                .iter()
+                .any(|b| b.source.contents == decl.source.contents);
+            if !is_base
+                && !self
+                    .decl_sources
+                    .iter()
+                    .any(|d| d.source.contents == decl.source.contents)
+            {
+                let new_id = self.next_decl_src_id;
+                self.next_decl_src_id = self.next_decl_src_id.wrapping_add(1);
+                self.decl_sources.push(DeclSourceEntry {
+                    id: new_id,
+                    source: Arc::clone(&decl.source),
+                    has_trait: decl.has_trait,
+                    constrained_fns: decl.constrained_fns.clone(),
+                });
+                for (cname, crec) in &cached.active_contracted_decls {
+                    if crec.decl_src_id == decl.id
+                        && !self.active_contracted_decls.contains_key(cname)
+                        && !self.env_type_defs.contains_key(cname)
+                    {
+                        let mut remapped = crec.clone();
+                        remapped.decl_src_id = new_id;
+                        self.active_contracted_decls.insert(cname.clone(), remapped);
+                    }
+                }
+                for irec in &cached.active_impl_decls {
+                    if irec.decl_src_id == decl.id {
+                        let mut remapped = irec.clone();
+                        remapped.decl_src_id = new_id;
+                        self.active_impl_decls.push(remapped);
+                    }
+                }
+            }
+        }
+        for (ctor, adt_name) in &cached.adt_ctors {
+            if !base_prelude.adt_ctors.contains_key(ctor) {
+                self.adt_ctors.insert(ctor.clone(), adt_name.clone());
+            }
+        }
+        if let Some(std_macs) = cached.macros.submodules.get("std") {
+            let entry = self
+                .macros
+                .submodules
+                .entry("std".to_string())
+                .or_default();
+            merge_macro_module(entry, std_macs.clone());
+        }
     }
 
     /// Resets this session back to a clean standard prelude environment while
@@ -1420,49 +1591,7 @@ impl Session {
                         continue;
                     }
                     let cached = Self::cached_std_session(single_need);
-                    if let Some(Data::Record(std_rec)) = cached.values.get("std") {
-                        for (sub_k, sub_v) in std_rec.iter() {
-                            merged_std_fields
-                                .entry(sub_k.clone())
-                                .or_insert_with(|| sub_v.clone());
-                        }
-                    }
-                    for (k, v) in &cached.values {
-                        if k != "std"
-                            && !base_prelude.values.contains_key(k)
-                            && !self.values.contains_key(k)
-                        {
-                            self.values.insert(k.clone(), v.clone());
-                            self.prelude_names.insert(k.clone());
-                        }
-                    }
-                    self.next_local_mod_id = self.next_local_mod_id.max(cached.next_local_mod_id);
-                    self.next_decl_scope_id =
-                        self.next_decl_scope_id.max(cached.next_decl_scope_id);
-                    for decl in &cached.decl_sources {
-                        let is_base = base_prelude
-                            .decl_sources
-                            .iter()
-                            .any(|b| b.contents == decl.contents);
-                        if !is_base
-                            && !self.decl_sources.iter().any(|d| d.contents == decl.contents)
-                        {
-                            self.decl_sources.push(Arc::clone(decl));
-                        }
-                    }
-                    for (ctor, adt_name) in &cached.adt_ctors {
-                        if !base_prelude.adt_ctors.contains_key(ctor) {
-                            self.adt_ctors.insert(ctor.clone(), adt_name.clone());
-                        }
-                    }
-                    if let Some(std_macs) = cached.macros.submodules.get("std") {
-                        let entry = self
-                            .macros
-                            .submodules
-                            .entry("std".to_string())
-                            .or_default();
-                        merge_macro_module(entry, std_macs.clone());
-                    }
+                    self.merge_std_snapshot(&base_prelude, &cached, &mut merged_std_fields);
                 }
             }
             #[cfg(not(feature = "std"))]
@@ -1492,49 +1621,7 @@ impl Session {
                         None,
                         &mut default_handler,
                     )?;
-                    if let Some(Data::Record(std_rec)) = isolated.values.get("std") {
-                        for (sub_k, sub_v) in std_rec.iter() {
-                            merged_std_fields
-                                .entry(sub_k.clone())
-                                .or_insert_with(|| sub_v.clone());
-                        }
-                    }
-                    for (k, v) in &isolated.values {
-                        if k != "std"
-                            && !base_prelude.values.contains_key(k)
-                            && !self.values.contains_key(k)
-                        {
-                            self.values.insert(k.clone(), v.clone());
-                            self.prelude_names.insert(k.clone());
-                        }
-                    }
-                    self.next_local_mod_id = self.next_local_mod_id.max(isolated.next_local_mod_id);
-                    self.next_decl_scope_id =
-                        self.next_decl_scope_id.max(isolated.next_decl_scope_id);
-                    for decl in &isolated.decl_sources {
-                        let is_base = base_prelude
-                            .decl_sources
-                            .iter()
-                            .any(|b| b.contents == decl.contents);
-                        if !is_base
-                            && !self.decl_sources.iter().any(|d| d.contents == decl.contents)
-                        {
-                            self.decl_sources.push(Arc::clone(decl));
-                        }
-                    }
-                    for (ctor, adt_name) in &isolated.adt_ctors {
-                        if !base_prelude.adt_ctors.contains_key(ctor) {
-                            self.adt_ctors.insert(ctor.clone(), adt_name.clone());
-                        }
-                    }
-                    if let Some(std_macs) = isolated.macros.submodules.get("std") {
-                        let entry = self
-                            .macros
-                            .submodules
-                            .entry("std".to_string())
-                            .or_default();
-                        merge_macro_module(entry, std_macs.clone());
-                    }
+                    self.merge_std_snapshot(&base_prelude, &isolated, &mut merged_std_fields);
                 }
             }
             self.values
@@ -1616,7 +1703,9 @@ impl Session {
         let mut top_level_type_decl_names: Vec<String> = Vec::new();
         let mut new_adt_ctors: Vec<(String, String)> = Vec::new();
         let mut new_trait_names: Vec<String> = Vec::new();
-        let mut introduced_decls = false;
+        let mut prompt_has_any_type_decl = false;
+        let mut prompt_has_trait_decl = false;
+        let mut prompt_has_effect_alias = false;
         let mut prompt_has_traits = false;
         let mut prompt_has_contracts = false;
         let mut prompt_has_use_or_mod = false;
@@ -1691,10 +1780,10 @@ impl Session {
                     newly_bound.insert(name.clone(), false);
                 }
                 AST::Base(Base::EffectAlias(_, _)) => {
-                    introduced_decls = true;
+                    prompt_has_effect_alias = true;
                 }
                 AST::Base(Base::Trait(decl)) => {
-                    introduced_decls = true;
+                    prompt_has_trait_decl = true;
                     prompt_has_traits = true;
                     new_std_map_path_imports.remove(&decl.name);
                     local_mod_exports.remove(&decl.name);
@@ -1706,7 +1795,7 @@ impl Session {
                     }
                 }
                 AST::Base(Base::TypeDecl(td)) => {
-                    introduced_decls = true;
+                    prompt_has_any_type_decl = true;
                     top_level_type_decl_names.push(td.name.clone());
                     if td.is_opaque
                         || matches!(
@@ -1728,7 +1817,6 @@ impl Session {
                     }
                 }
                 AST::Base(Base::Impl(_)) => {
-                    introduced_decls = true;
                     prompt_has_traits = true;
                 }
                 AST::Base(Base::Use(spec)) => {
@@ -1844,6 +1932,16 @@ impl Session {
 
         let prompt_has_effects_or_signals =
             stmts.iter().any(|s| ast_contains_effect_or_signal(&s.item));
+        let prompt_has_decl_use_or_mod = stmts.iter().any(|s| {
+            ast_any(&s.item, |a| {
+                matches!(
+                    a,
+                    AST::Base(
+                        Base::Module(_, _) | Base::Use(_) | Base::TypeUse(_) | Base::TypeDecl(_)
+                    )
+                )
+            })
+        });
 
         let loaded_std = self.loaded_std_needs();
         let needs_trait_context = prompt_has_traits
@@ -1851,8 +1949,10 @@ impl Session {
             || self.has_persisted_contracts;
         let needs_typecheck = needs_trait_context
             || prompt_has_effects_or_signals
-            || introduced_decls
+            || prompt_has_any_type_decl
+            || prompt_has_effect_alias
             || prompt_has_use_or_mod
+            || prompt_has_decl_use_or_mod
             || !self.decl_sources.is_empty()
             || !self.env_schemes.is_empty()
             || !self.env_module_schemes.is_empty()
@@ -1862,24 +1962,66 @@ impl Session {
             || !self.std_map_path_names.is_empty()
             || loaded_std.any();
 
-        // Re-parse persisted top-level `type`, `trait`, `impl`, and constrained
-        // function declarations directly into this prompt's `symbols` table
-        // whenever type-checking is active so `Ty::Named` schemes and static
-        // trait elaboration resolve accurately in both `Session::new()` and
-        // `Session::with_prelude()`.
-        let mut hist_type_decls: Vec<Spanned<AST>> = Vec::new();
-        let mut hist_trait_and_impl_decls: Vec<Spanned<AST>> = Vec::new();
+        // Suspend any active contracted `TypeDecl` whose referenced local type
+        // dependency is declared at top level in this prompt so Pass 1a
+        // hoisting cannot re-lower the old contract against the new type; pass
+        // its sealed canonical stub instead for the duration of this check.
+        let mut suspended_contract_names: HashSet<String> = HashSet::new();
+        if needs_typecheck && !top_level_type_decl_names.is_empty() {
+            let prompt_type_set: HashSet<&str> = top_level_type_decl_names
+                .iter()
+                .map(String::as_str)
+                .collect();
+            loop {
+                let mut added = false;
+                for (cname, crec) in &self.active_contracted_decls {
+                    if suspended_contract_names.contains(cname) {
+                        continue;
+                    }
+                    if crec.dep_local_qnames.keys().any(|dep| {
+                        prompt_type_set.contains(dep.as_str())
+                            || suspended_contract_names.contains(dep)
+                    }) {
+                        suspended_contract_names.insert(cname.clone());
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+        let mut pinned_type_qnames: HashMap<String, String> = HashMap::new();
+        let mut suspended_contract_stubs: Vec<(String, PortableTypeDef)> = Vec::new();
+        if needs_typecheck {
+            for (cname, crec) in &self.active_contracted_decls {
+                if suspended_contract_names.contains(cname) {
+                    if let Some(ref stub) = crec.sealed_stub {
+                        suspended_contract_stubs.push((crec.pinned_qname.clone(), stub.clone()));
+                    }
+                } else {
+                    pinned_type_qnames.insert(cname.clone(), crec.pinned_qname.clone());
+                }
+            }
+        }
+
+        // Replay persisted `trait`, active `impl`, active contracted `TypeDecl`,
+        // and constrained polymorphic function declarations in exact
+        // chronological order (never replaying non-contracted `TypeDecl`s).
+        let mut hist_decl_stmts: Vec<Spanned<AST>> = Vec::new();
         if needs_typecheck && !self.decl_sources.is_empty() {
             let mut hist_impl_counter = 0usize;
             let mut hist_contract_counter = 0usize;
-            for decl_src in &self.decl_sources {
-                let d_toks = Lexer::lex(Arc::clone(decl_src))?;
+            for decl_entry in &self.decl_sources {
+                let d_toks = Lexer::lex(Arc::clone(&decl_entry.source))?;
                 let d_tree = Reader::read(d_toks)?;
                 let (d_expanded, _) = Expander::expand_with_env(d_tree, &self.macros)?;
                 let d_ast = Parser::parse_with_symbols(d_expanded, &mut symbols)?;
                 let d_stmts = AST::into_block_stmts(d_ast);
                 let d_sym_to_name: HashMap<SharedSymbol, String> =
                     symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
+                let mut d_contract_ordinal = 0usize;
+                let mut d_impl_ordinal = 0usize;
                 for s in d_stmts {
                     if matches!(
                         s.item,
@@ -1888,6 +2030,26 @@ impl Session {
                         let s_span = s.span;
                         match s.item.into_parts() {
                             crate::construct::tree::AstParts::Base(Base::TypeDecl(mut td)) => {
+                                let is_contracted = matches!(
+                                    td.body,
+                                    TypeDeclBody::Contract { .. }
+                                        | TypeDeclBody::Record {
+                                            contract: Some(_),
+                                            ..
+                                        }
+                                );
+                                if !is_contracted {
+                                    continue;
+                                }
+                                let ord = d_contract_ordinal;
+                                d_contract_ordinal += 1;
+                                let is_active = !suspended_contract_names.contains(&td.name)
+                                    && self.active_contracted_decls.get(&td.name).is_some_and(
+                                        |rec| rec.decl_src_id == decl_entry.id && rec.ordinal == ord,
+                                    );
+                                if !is_active {
+                                    continue;
+                                }
                                 if let TypeDeclBody::Contract {
                                     ref mut check_sym,
                                     ref mut check_field_name,
@@ -1895,13 +2057,13 @@ impl Session {
                                 } = td.body
                                 {
                                     let uniq_name = format!(
-                                        "__contract_{}_hist_{}",
-                                        td.name, hist_contract_counter
+                                        "__contract_hist_{}_{}",
+                                        hist_contract_counter, td.name
                                     );
                                     hist_contract_counter += 1;
                                     *check_sym = intern_sym(&mut symbols, &uniq_name);
                                     *check_field_name = uniq_name;
-                                    hist_trait_and_impl_decls
+                                    hist_decl_stmts
                                         .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
                                 } else if let TypeDeclBody::Record {
                                     contract: Some(ref mut c),
@@ -1909,28 +2071,38 @@ impl Session {
                                 } = td.body
                                 {
                                     let uniq_name = format!(
-                                        "__contract_{}_hist_{}",
-                                        td.name, hist_contract_counter
+                                        "__contract_hist_{}_{}",
+                                        hist_contract_counter, td.name
                                     );
                                     hist_contract_counter += 1;
                                     c.check_sym = intern_sym(&mut symbols, &uniq_name);
                                     c.check_field_name = uniq_name;
-                                    hist_trait_and_impl_decls
-                                        .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
-                                } else {
-                                    hist_type_decls
+                                    hist_decl_stmts
                                         .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
                                 }
                             }
                             crate::construct::tree::AstParts::Base(Base::Impl(mut imp)) => {
+                                let ord = d_impl_ordinal;
+                                d_impl_ordinal += 1;
+                                let is_active = self.active_impl_decls.iter().any(|rec| {
+                                    rec.decl_src_id == decl_entry.id
+                                        && rec.ordinal == ord
+                                        && !rec
+                                            .dep_local_qnames
+                                            .keys()
+                                            .any(|dep| suspended_contract_names.contains(dep))
+                                });
+                                if !is_active {
+                                    continue;
+                                }
                                 let uniq_name = format!(
-                                    "__impl_{}_hist_{}",
-                                    imp.trait_name, hist_impl_counter
+                                    "__impl_hist_{}_{}",
+                                    hist_impl_counter, imp.trait_name
                                 );
                                 hist_impl_counter += 1;
                                 imp.dict_sym = intern_sym(&mut symbols, &uniq_name);
                                 imp.dict_field_name = uniq_name;
-                                hist_trait_and_impl_decls
+                                hist_decl_stmts
                                     .push(Spanned::new(AST::Base(Base::Impl(imp)), s_span));
                             }
                             _ => unreachable!(),
@@ -1938,7 +2110,7 @@ impl Session {
                         continue;
                     }
                     match &s.item {
-                        AST::Base(Base::Trait(_)) => hist_trait_and_impl_decls.push(s),
+                        AST::Base(Base::Trait(_)) => hist_decl_stmts.push(s),
                         AST::Base(Base::Assign(pat, _)) => {
                             let mut unwrapped = &pat.item;
                             while let Pattern::Typed(inner, _) = unwrapped {
@@ -1949,7 +2121,7 @@ impl Session {
                                     if self.constrained_fn_names.contains(name)
                                         && !top_level_lambda_defs.contains(name)
                                     {
-                                        hist_trait_and_impl_decls.push(s);
+                                        hist_decl_stmts.push(s);
                                     }
                                 }
                             }
@@ -1962,10 +2134,9 @@ impl Session {
 
         // Build wrapper lambda:
         // `__repl_env -> {
-        //     <persisted type decls>
         //     <unpack persisted bindings>
-        //     <persisted trait/impl/constrained fn decls>
-        //     <re-activate persisted imported module types>
+        //     <re-activate persisted immutable non-contracted types>
+        //     <persisted trait/impl/active contracted decls/constrained fns>
         //     <user statements>
         //     (__repl_result, { <updated bindings> })
         // }`
@@ -1973,7 +2144,6 @@ impl Session {
         let res_sym = intern_sym(&mut symbols, "__repl_result");
 
         let mut wrapper_stmts: Vec<Spanned<AST>> = Vec::new();
-        wrapper_stmts.extend(hist_type_decls);
         let prelude_pat_span =
             crate::common::Span::point(&crate::prelude::prelude_source(), 0);
         let mut repl_std_map_path_span: Option<crate::common::Span> = None;
@@ -2015,7 +2185,6 @@ impl Session {
             };
             wrapper_stmts.push(Spanned::new(AST::Base(bind_node), user_span.clone()));
         }
-        wrapper_stmts.extend(hist_trait_and_impl_decls);
         if needs_typecheck && !self.env_type_defs.is_empty() {
             let env_ref = Spanned::new(AST::Base(Base::Symbol(env_sym)), user_span.clone());
             let imports: Vec<(String, String)> = self
@@ -2028,6 +2197,7 @@ impl Session {
                 user_span.clone(),
             ));
         }
+        wrapper_stmts.extend(hist_decl_stmts);
 
         let last_stmt = stmts.pop().unwrap();
         wrapper_stmts.extend(stmts);
@@ -2083,13 +2253,26 @@ impl Session {
         let mut global_tys = BTreeMap::new();
         let mut std_bundle_iface = None;
         let mut env_module_schemes_storage = None;
+        let filtered_unconstrained_effects: HashSet<String> = self
+            .env_unconstrained_effects
+            .iter()
+            .filter(|n| {
+                !self.trait_bound_names.contains(*n) && !self.constrained_fn_names.contains(*n)
+            })
+            .cloned()
+            .collect();
         let effective_env_module_schemes = if needs_typecheck
             && (!self.std_map_path_names.is_empty()
                 || !self.env_type_defs.is_empty()
                 || !self.env_canonical_type_defs.is_empty()
-                || !self.env_unconstrained_effects.is_empty())
+                || !suspended_contract_stubs.is_empty()
+                || !filtered_unconstrained_effects.is_empty())
         {
             let mut map = self.env_module_schemes.clone();
+            let mut canonical_defs = self.env_canonical_type_defs.clone();
+            for (qname, stub) in suspended_contract_stubs {
+                canonical_defs.entry(qname).or_insert(stub);
+            }
             map.insert(
                 "__repl_env".to_string(),
                 SessionModuleSchemes {
@@ -2098,8 +2281,8 @@ impl Session {
                     std_map_path_exports: self.std_map_path_names.clone(),
                     truncated_opaque: false,
                     imported_type_defs: self.env_type_defs.clone(),
-                    imported_canonical_type_defs: self.env_canonical_type_defs.clone(),
-                    unconstrained_effect_names: self.env_unconstrained_effects.clone(),
+                    imported_canonical_type_defs: canonical_defs,
+                    unconstrained_effect_names: filtered_unconstrained_effects,
                 },
             );
             env_module_schemes_storage.insert(map)
@@ -2143,6 +2326,15 @@ impl Session {
                 ),
             );
         }
+        let initial_provenance = SessionProvenance {
+            next_local_mod_id: self.next_local_mod_id,
+            next_decl_scope_id: self.next_decl_scope_id,
+            next_top_type_id: self.next_top_type_id,
+            next_effect_id: self.next_effect_id,
+            is_session: true,
+            is_builtin_std: source.is_builtin_std(),
+            pinned_type_qnames: Some(&pinned_type_qnames),
+        };
         let (outer_lambda, newly_constrained, extracted_schemes) = compile_session_wrapper(
             wrapper_stmts,
             export_names,
@@ -2156,7 +2348,7 @@ impl Session {
             std_bundle_iface.as_ref(),
             float_spans,
             needs_typecheck,
-            (self.next_local_mod_id, self.next_decl_scope_id),
+            initial_provenance,
         )?;
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
             Data::Closure(c) => *c,
@@ -2225,6 +2417,10 @@ impl Session {
             self.next_decl_scope_id = self
                 .next_decl_scope_id
                 .max(extracted_schemes.next_decl_scope_id);
+            self.next_top_type_id = self.next_top_type_id.max(extracted_schemes.next_top_type_id);
+            self.next_effect_id = self
+                .next_effect_id
+                .max(extracted_schemes.next_effect_id.max(100));
         }
 
         let mut newly_constrained_user: Vec<String> = Vec::new();
@@ -2242,18 +2438,46 @@ impl Session {
             self.adt_ctors.insert(ctor, adt);
         }
         for tname in new_trait_names {
-            self.trait_bound_names.insert(tname);
+            self.trait_bound_names.insert(tname.clone());
+            self.env_unconstrained_effects.remove(&tname);
+            self.env_schemes.remove(&tname);
+            self.env_module_schemes.remove(&tname);
+            self.std_map_path_names.remove(&tname);
+            self.prelude_names.remove(&tname);
         }
         if prompt_has_contracts {
             self.has_persisted_contracts = true;
         }
-        let had_decl_to_persist = introduced_decls || !newly_constrained_user.is_empty();
+        let mut active_new_contracts = Vec::new();
+        let mut retired_new_contracts: Vec<(String, String, Option<PortableTypeDef>)> = Vec::new();
+        for c in extracted_schemes.contracted_type_decls {
+            if c.has_generative_effects {
+                retired_new_contracts.push((c.name, c.pinned_qname, c.sealed_stub));
+            } else {
+                active_new_contracts.push(c);
+            }
+        }
+        let had_replayable_decl = prompt_has_trait_decl
+            || !active_new_contracts.is_empty()
+            || !extracted_schemes.impl_decls.is_empty()
+            || !newly_constrained_user.is_empty();
+        let constrained_for_entry = newly_constrained_user.clone();
         for cname in newly_constrained_user {
             self.constrained_fn_names.insert(cname);
         }
-        if had_decl_to_persist {
-            self.decl_sources.push(Arc::clone(&source));
-        }
+        let committed_decl_src_id = if had_replayable_decl {
+            let id = self.next_decl_src_id;
+            self.next_decl_src_id = self.next_decl_src_id.wrapping_add(1);
+            self.decl_sources.push(DeclSourceEntry {
+                id,
+                source: Arc::clone(&source),
+                has_trait: prompt_has_trait_decl,
+                constrained_fns: constrained_for_entry,
+            });
+            Some(id)
+        } else {
+            None
+        };
 
         let has_rebound_bindings = if needs_typecheck {
             !extracted_schemes.top_level_rebound_names.is_empty()
@@ -2262,11 +2486,15 @@ impl Session {
         };
         let introduced_bindings = has_rebound_bindings
             || !new_macros.is_empty()
-            || introduced_decls
+            || prompt_has_any_type_decl
+            || prompt_has_effect_alias
+            || had_replayable_decl
             || !extracted_schemes.imported_type_defs.is_empty();
         let pure_live_fn_name = if single_stmt
             && top_level_lambda_defs.len() == 1
-            && !had_decl_to_persist
+            && !had_replayable_decl
+            && !prompt_has_any_type_decl
+            && !prompt_has_effect_alias
             && new_macros.is_empty()
         {
             top_level_lambda_defs.iter().next().and_then(|fname| {
@@ -2287,16 +2515,46 @@ impl Session {
                 self.values.insert(k.clone(), v.clone());
             }
         }
-        // Reconcile persisted imported module types against top-level
-        // declarations and the hoisted/typechecked `TypeUse` ground truth.
-        for tname in top_level_type_decl_names {
-            self.env_type_defs.remove(&tname);
-        }
+        // Reconcile persisted immutable non-contracted types, canonical defs,
+        // and active contracted / `impl` declarations.
         for tname in extracted_schemes.unpersisted_imported_type_names {
-            self.env_type_defs.remove(&tname);
+            if let Some(old_def) = self.env_type_defs.remove(&tname) {
+                self.env_canonical_type_defs
+                    .entry(portable_type_def_qname(&old_def).to_string())
+                    .or_insert(old_def);
+            }
+            if let Some(retired) = self.active_contracted_decls.remove(&tname) {
+                if let Some(stub) = retired.sealed_stub {
+                    self.env_canonical_type_defs
+                        .insert(retired.pinned_qname, stub);
+                }
+            }
+        }
+        for tname in extracted_schemes.shadowed_by_contract_names {
+            if let Some(old_def) = self.env_type_defs.remove(&tname) {
+                self.env_canonical_type_defs
+                    .entry(portable_type_def_qname(&old_def).to_string())
+                    .or_insert(old_def);
+            }
         }
         for (qname, ptdef) in extracted_schemes.imported_canonical_type_defs {
             self.env_canonical_type_defs.insert(qname, ptdef);
+        }
+        for (cname, qname, stub) in retired_new_contracts {
+            if let Some(retired) = self.active_contracted_decls.remove(&cname) {
+                if let Some(old_stub) = retired.sealed_stub {
+                    self.env_canonical_type_defs
+                        .insert(retired.pinned_qname, old_stub);
+                }
+            }
+            if let Some(stub) = stub {
+                self.env_canonical_type_defs.insert(qname, stub.clone());
+                if let Some(old_def) = self.env_type_defs.insert(cname, stub) {
+                    self.env_canonical_type_defs
+                        .entry(portable_type_def_qname(&old_def).to_string())
+                        .or_insert(old_def);
+                }
+            }
         }
         for (local_name, ptdef) in extracted_schemes.imported_type_defs {
             if let PortableTypeDef::Adt(ref adt) = ptdef {
@@ -2306,8 +2564,95 @@ impl Session {
                     }
                 }
             }
-            self.env_type_defs.insert(local_name, ptdef);
+            if let Some(old_def) = self.env_type_defs.insert(local_name, ptdef) {
+                self.env_canonical_type_defs
+                    .entry(portable_type_def_qname(&old_def).to_string())
+                    .or_insert(old_def);
+            }
         }
+        if let Some(decl_src_id) = committed_decl_src_id {
+            for c in active_new_contracts {
+                if let Some(old_rec) = self.active_contracted_decls.insert(
+                    c.name,
+                    ContractedDeclRecord {
+                        decl_src_id,
+                        ordinal: c.ordinal,
+                        pinned_qname: c.pinned_qname,
+                        dep_local_qnames: c.dep_local_qnames,
+                        sealed_stub: c.sealed_stub,
+                    },
+                ) {
+                    if let Some(stub) = old_rec.sealed_stub {
+                        self.env_canonical_type_defs
+                            .insert(old_rec.pinned_qname, stub);
+                    }
+                }
+            }
+            for imp in extracted_schemes.impl_decls {
+                self.active_impl_decls.push(ImplDeclRecord {
+                    decl_src_id,
+                    ordinal: imp.ordinal,
+                    dep_local_qnames: imp.dep_local_qnames,
+                });
+            }
+        }
+        // Retire any active contracted `TypeDecl` shadowed by a non-contracted
+        // type or whose local type dependency changed provenance (to fixpoint),
+        // preserving its sealed canonical stub in `env_canonical_type_defs`.
+        loop {
+            let to_retire: Vec<String> = self
+                .active_contracted_decls
+                .iter()
+                .filter(|(cname, crec)| {
+                    self.env_type_defs.contains_key(*cname)
+                        || crec.dep_local_qnames.iter().any(|(dep, expected_qname)| {
+                            self.current_local_type_qname(dep) != Some(expected_qname.as_str())
+                        })
+                })
+                .map(|(cname, _)| cname.clone())
+                .collect();
+            if to_retire.is_empty() {
+                break;
+            }
+            for cname in to_retire {
+                if let Some(retired) = self.active_contracted_decls.remove(&cname) {
+                    if let Some(stub) = retired.sealed_stub {
+                        self.env_canonical_type_defs
+                            .insert(retired.pinned_qname, stub);
+                    }
+                }
+            }
+        }
+        // Retire any `impl` whose target or body local type dependency changed
+        // provenance so old impls never silently attach to unrelated new types.
+        let active_impls = core::mem::take(&mut self.active_impl_decls);
+        for irec in active_impls {
+            let deps_valid = irec.dep_local_qnames.iter().all(|(dep, expected_qname)| {
+                self.current_local_type_qname(dep) == Some(expected_qname.as_str())
+            });
+            if deps_valid {
+                self.active_impl_decls.push(irec);
+            }
+        }
+        for crec in self.active_contracted_decls.values() {
+            self.env_canonical_type_defs.remove(&crec.pinned_qname);
+        }
+        // Drop `DeclSourceEntry`s whose contracts, impls, and constrained
+        // functions have all been retired or superseded.
+        let live_decl_src_ids: HashSet<usize> = self
+            .active_contracted_decls
+            .values()
+            .map(|r| r.decl_src_id)
+            .chain(self.active_impl_decls.iter().map(|r| r.decl_src_id))
+            .collect();
+        self.decl_sources.retain(|entry| {
+            entry.has_trait
+                || live_decl_src_ids.contains(&entry.id)
+                || entry
+                    .constrained_fns
+                    .iter()
+                    .any(|f| self.constrained_fn_names.contains(f))
+        });
 
         // Ground-truth commit reconciliation over every binding committed into
         // `self.values`. When type-checking ran, rely strictly on Pass 1's
@@ -2404,6 +2749,7 @@ impl Session {
         for eff_name in extracted_schemes.unconstrained_effect_names {
             if !self.mutable_names.contains(&eff_name)
                 && !self.constrained_fn_names.contains(&eff_name)
+                && !self.trait_bound_names.contains(&eff_name)
                 && !self.env_schemes.contains_key(&eff_name)
             {
                 self.env_unconstrained_effects.insert(eff_name);
@@ -2758,8 +3104,18 @@ impl Session {
                 &mut steps,
             );
         }
-        self.env_canonical_type_defs
-            .retain(|k, _| reachable.contains(k));
+        let live_env_qnames: HashMap<&str, &PortableTypeDef> = self
+            .env_type_defs
+            .values()
+            .map(|d| (portable_type_def_qname(d), d))
+            .collect();
+        self.env_canonical_type_defs.retain(|k, v| {
+            reachable.contains(k)
+                && match live_env_qnames.get(k.as_str()) {
+                    Some(env_def) => *env_def != v,
+                    None => true,
+                }
+        });
     }
 }
 
@@ -2849,6 +3205,29 @@ fn clone_inline_mod_summary_budgeted(
     Some(summary.clone())
 }
 
+type LexicalModFrame<'a> = (
+    &'a HashSet<String>,
+    &'a HashMap<String, InlineModExportSummary>,
+);
+
+fn resolve_lexical_mod<'a>(
+    root: &str,
+    runtime_names: &'a HashSet<String>,
+    local_nested: &'a HashMap<String, InlineModExportSummary>,
+    enclosing: &[LexicalModFrame<'a>],
+    outer_mods: &'a HashMap<String, InlineModExportSummary>,
+) -> Option<&'a InlineModExportSummary> {
+    if runtime_names.contains(root) {
+        return local_nested.get(root);
+    }
+    for &(frame_runtime, frame_nested) in enclosing.iter().rev() {
+        if frame_runtime.contains(root) {
+            return frame_nested.get(root);
+        }
+    }
+    outer_mods.get(root)
+}
+
 /// Analyzes direct top-level statements of an inline `mod do ... end` body in
 /// forward order (without descending into nested `Base::Block`s) and returns
 /// strictly type-only exported names honoring `@pub` and `@pub use` rules.
@@ -2861,7 +3240,7 @@ fn analyze_inline_module_exports(
     outer_mods: &HashMap<String, InlineModExportSummary>,
 ) -> InlineModExportSummary {
     let mut steps = 0usize;
-    analyze_inline_module_exports_inner(body, vis, sym_to_name, outer_mods, &mut steps, 0)
+    analyze_inline_module_exports_inner(body, vis, sym_to_name, outer_mods, &[], &mut steps, 0)
         .unwrap_or_default()
 }
 
@@ -2870,6 +3249,7 @@ fn analyze_inline_module_exports_inner(
     vis: crate::construct::tree::ModuleVisibility,
     sym_to_name: &HashMap<SharedSymbol, String>,
     outer_mods: &HashMap<String, InlineModExportSummary>,
+    enclosing: &[LexicalModFrame<'_>],
     steps: &mut usize,
     depth: usize,
 ) -> Option<InlineModExportSummary> {
@@ -2905,11 +3285,16 @@ fn analyze_inline_module_exports_inner(
                     if let Some(name) = sym_to_name.get(sym) {
                         if let AST::Base(Base::Module(sub_body, sub_vis)) = &rhs.item {
                             if depth < MAX_INLINE_MOD_ANALYSIS_DEPTH {
+                                let mut child_enclosing: Vec<LexicalModFrame<'_>> =
+                                    Vec::with_capacity(enclosing.len() + 1);
+                                child_enclosing.extend_from_slice(enclosing);
+                                child_enclosing.push((&runtime_names, &local_nested));
                                 let sub_summary = analyze_inline_module_exports_inner(
                                     &sub_body.item,
                                     *sub_vis,
                                     sym_to_name,
                                     outer_mods,
+                                    &child_enclosing,
                                     steps,
                                     depth + 1,
                                 )?;
@@ -2920,11 +3305,13 @@ fn analyze_inline_module_exports_inner(
                         } else if let Some((root, segs)) =
                             extract_ast_mod_path(&rhs.item, sym_to_name)
                         {
-                            let mut src = if runtime_names.contains(root) {
-                                local_nested.get(root)
-                            } else {
-                                outer_mods.get(root)
-                            };
+                            let mut src = resolve_lexical_mod(
+                                root,
+                                &runtime_names,
+                                &local_nested,
+                                enclosing,
+                                outer_mods,
+                            );
                             for seg in segs {
                                 src = src.and_then(|m| m.nested.get(seg));
                             }
@@ -2979,11 +3366,13 @@ fn analyze_inline_module_exports_inner(
                 }
             }
             AST::Base(Base::Use(spec)) => {
-                let mut src_mod = if runtime_names.contains(&spec.root_name) {
-                    local_nested.get(&spec.root_name)
-                } else {
-                    outer_mods.get(&spec.root_name)
-                };
+                let mut src_mod = resolve_lexical_mod(
+                    &spec.root_name,
+                    &runtime_names,
+                    &local_nested,
+                    enclosing,
+                    outer_mods,
+                );
                 for seg in &spec.path {
                     src_mod = src_mod.and_then(|m| m.nested.get(&seg.item));
                 }
@@ -4862,6 +5251,623 @@ mod tests {
                 sess.eval_str("x :: Option[Int] = std.map.get-in [] { :a 1 }\nx")
                     .is_err(),
                 "std.map empty-path guard must remain intact after type-only `Foo as std` import"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r5_generative_effects_monotonic_and_nominal_typedef_regressions() {
+        // R5-B-C1 Trigger A: `effect Ask` + `record Runner = { run :: () -> Int can Ask }`
+        // + `r1 = m1.make ()` -> Prompt 3 handler trying to steal `std.map` and call
+        // `m.get-in [] { :a 1 }` must fail statically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { Ask, make }\n\
+                     effect Ask\n\
+                     record Runner = { run :: () -> Int can Ask }\n\
+                     make = () -> Runner { run = () -> do _ = Ask std.map\n 1 end }\n\
+                 end",
+            )
+            .expect("R5-B-C1 Trigger A Prompt 1 must succeed");
+            assert!(
+                sess.eval_str("r1 = m1.make ()").is_err(),
+                "R5-B-C1 Trigger A Prompt 2 calling m1.make with generative-effect Runner must fail closed"
+            );
+
+            // Also test when `r1` is created on Prompt 1 itself alongside `m1`.
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str(
+                    "m1 = mod do\n\
+                         @pub { Ask, make }\n\
+                         effect Ask\n\
+                         record Runner = { run :: () -> Int can Ask }\n\
+                         make = () -> Runner { run = () -> do _ = Ask std.map\n 1 end }\n\
+                     end\n\
+                     r1 = m1.make ()",
+                )
+                .expect("R5-B-C1 Trigger A combined Prompt 1 must succeed");
+            assert!(
+                sess2
+                    .eval_str(
+                        "effect Ask\n\
+                         handle (r1.run ()) with k do\n\
+                             | Ask m -> do\n\
+                                 _ :: Option[Int] = m.get-in [] { :a 1 }\n\
+                                 k.resume ()\n\
+                             end\n\
+                         end",
+                    )
+                    .is_err(),
+                "R5-B-C1 Trigger A handler stealing std.map across prompts must fail statically"
+            );
+        }
+
+        // R5-B-C1 Trigger B: same with `42` -> Prompt 3 `Ask (s :: String) -> str-len s`
+        // must fail statically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { Ask, make }\n\
+                     effect Ask\n\
+                     record Runner = { run :: () -> Int can Ask }\n\
+                     make = () -> Runner { run = () -> do _ = Ask 42\n 1 end }\n\
+                 end\n\
+                 r1 = m1.make ()",
+            )
+            .expect("R5-B-C1 Trigger B Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "effect Ask\n\
+                     handle (r1.run ()) with k do\n\
+                         | Ask (s :: String) -> do _ = str-len s\n k.resume () end\n\
+                     end",
+                )
+                .is_err(),
+                "R5-B-C1 Trigger B handler confusing Int 42 as String must fail statically"
+            );
+        }
+
+        // R5-B-C1 Trigger C: `effect Ask` handled on Prompt 1 + `r1 = m1.make ()`
+        // -> Prompt 2 fresh `effect Ask` + `pure-lie` must fail statically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { Ask, make, run-ask }\n\
+                     effect Ask\n\
+                     record Runner = { run :: () -> Int can Ask }\n\
+                     make = () -> Runner { run = () -> (Ask ()) + 1 }\n\
+                     run-ask = r -> handle (r.run ()) with k do | Ask () -> k.resume 41 end\n\
+                 end\n\
+                 r1 = m1.make ()\n\
+                 _ = m1.run-ask r1",
+            )
+            .expect("R5-B-C1 Trigger C Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "effect Ask\n\
+                     pure-lie = () -> handle (r1.run ()) with k do\n\
+                         | Ask () -> k.resume \"oops\"\n\
+                     end\n\
+                     pure-lie ()",
+                )
+                .is_err(),
+                "R5-B-C1 Trigger C Prompt 2 fresh Ask handler must fail statically"
+            );
+        }
+
+        // R5-A-C1 Trigger A (record and ADT): top-level `effect E` + `record Cb` / `type Box`
+        // carrying `Int -> Int can E` cannot confuse types across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect E\n\
+                 record Cb = { f :: Int -> Int can E }",
+            )
+            .expect("R5-A-C1 Trigger A Prompt 1 must succeed");
+            assert!(
+                sess.eval_str("cb = Cb { f = x -> (E x) + 1 }").is_err(),
+                "R5-A-C1 Trigger A Prompt 2 constructing generative-effect Cb across prompts must fail statically"
+            );
+
+            let mut sess_combined = Session::with_prelude().expect("prelude session");
+            sess_combined
+                .eval_str(
+                    "effect E\n\
+                     record Cb = { f :: Int -> Int can E }\n\
+                     cb = Cb { f = x -> (E x) + 1 }",
+                )
+                .expect("R5-A-C1 Trigger A combined Prompt 1 must succeed");
+            assert!(
+                sess_combined
+                    .eval_str(
+                        "effect E\n\
+                         handle (cb.f 42) with k do\n\
+                             | E s -> k.resume (str-len s)\n\
+                         end",
+                    )
+                    .is_err(),
+                "R5-A-C1 Trigger A Prompt 2 handling cb.f with mismatched E must fail statically"
+            );
+
+            let mut sess_adt = Session::with_prelude().expect("prelude session");
+            sess_adt
+                .eval_str(
+                    "effect E\n\
+                     type Box = | Wrap (Int -> Int can E)\n\
+                     b = Wrap (x -> (E x) + 1)",
+                )
+                .expect("R5-A-C1 Trigger A ADT Prompt 1 must succeed");
+            assert!(
+                sess_adt
+                    .eval_str("b2 = Wrap (x -> (E x) + 1)")
+                    .is_err(),
+                "R5-A-C1 Trigger A ADT Wrap carrying generative effect must be sealed across prompts"
+            );
+            assert!(
+                sess_adt
+                    .eval_str(
+                        "effect E\n\
+                         match b do\n\
+                             | Wrap f -> handle (f 42) with k do | E s -> k.resume (str-len s) end\n\
+                         end",
+                    )
+                    .is_err(),
+                "R5-A-C1 Trigger A ADT match and handle with mismatched E must fail statically"
+            );
+        }
+
+        // R5-A-C1 Trigger B: `effect E; m = mod do @pub { Cb, run }; ... end; use m.{ Cb }`
+        // -> Prompt 2 fresh `effect E; m.run (Cb { ... })` must fail statically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect E\n\
+                 m = mod do\n\
+                     @pub { Cb, run }\n\
+                     record Cb = { f :: Int -> Int can E }\n\
+                     run :: Cb -> Int = cb -> handle (cb.f 42) with k do\n\
+                         | E n -> k.resume (n + 1)\n\
+                     end\n\
+                 end\n\
+                 use m.{ Cb }",
+            )
+            .expect("R5-A-C1 Trigger B Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "effect E\n\
+                     m.run (Cb { f = x -> (E x) + 1 })",
+                )
+                .is_err(),
+                "R5-A-C1 Trigger B Prompt 2 m.run with fresh E must fail statically"
+            );
+
+            assert!(sess.next_effect_id > 100);
+            sess.clear();
+            assert_eq!(sess.next_effect_id, 100);
+            assert_eq!(sess.next_top_type_id, 0);
+            sess.reset_with_prelude().expect("reset_with_prelude");
+            assert!(sess.next_effect_id >= 100);
+            assert_eq!(sess.next_top_type_id, 0);
+        }
+    }
+
+    #[test]
+    fn w12a_r5_immutable_top_level_typedefs_and_pinned_contracts_regressions() {
+        // R5-A-C2 Trigger A: `use m1.{ T }` -> `record Box = { inner :: T }; b = Box { inner = m1.make () }`
+        // -> `use m2.{ T }` -> `b.inner.x + 1` must fail statically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { T, make }\n\
+                     record T = { x :: String }\n\
+                     make = () -> T { x = \"hello\" }\n\
+                 end\n\
+                 use m1.{ T }",
+            )
+            .expect("R5-A-C2 Trigger A Prompt 1 must succeed");
+            sess.eval_str(
+                "record Box = { inner :: T }\n\
+                 b = Box { inner = m1.make () }",
+            )
+            .expect("R5-A-C2 Trigger A Prompt 2 must succeed");
+            sess.eval_str(
+                "m2 = mod do\n\
+                     @pub { T }\n\
+                     record T = { x :: Int }\n\
+                 end\n\
+                 use m2.{ T }",
+            )
+            .expect("R5-A-C2 Trigger A Prompt 3 must succeed");
+            assert!(
+                sess.eval_str("b.inner.x + 1").is_err(),
+                "R5-A-C2 Trigger A: b.inner.x must retain String type from m1.T"
+            );
+            assert_eq!(
+                sess.eval_str("str-len b.inner.x")
+                    .expect("R5-A-C2 Trigger A: str-len b.inner.x must succeed"),
+                Data::Integer(5)
+            );
+        }
+
+        // R5-A-C2 Trigger B: `use m1.{ Secret }` -> `record Box = { s :: Secret }; b = Box { s = m1.make () }`
+        // -> `record Secret = { x :: Int }; b.s.x` must fail statically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { Secret, make }\n\
+                     opaque record Secret = { x :: Int }\n\
+                     make = () -> Secret { x = 42 }\n\
+                 end\n\
+                 use m1.{ Secret }",
+            )
+            .expect("R5-A-C2 Trigger B Prompt 1 must succeed");
+            sess.eval_str(
+                "record Box = { s :: Secret }\n\
+                 b = Box { s = m1.make () }",
+            )
+            .expect("R5-A-C2 Trigger B Prompt 2 must succeed");
+            assert!(
+                sess.eval_str("record Secret = { x :: Int }\nb.s.x")
+                    .is_err(),
+                "R5-A-C2 Trigger B: shadowing Secret must not unseal b.s in same prompt"
+            );
+            sess.eval_str("record Secret = { x :: Int }")
+                .expect("R5-A-C2 Trigger B Prompt 3 shadowing Secret must succeed");
+            assert!(
+                sess.eval_str("b.s.x").is_err(),
+                "R5-A-C2 Trigger B: shadowing Secret must not unseal b.s on Prompt 4"
+            );
+        }
+
+        // R5-A-C2 Trigger C (both variants): contracted `Tok` shadowed by uncontracted `Tok`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("record Tok = { x :: Int } where (t -> t.x > 0)")
+                .expect("R5-A-C2 Trigger C1 Prompt 1 must succeed");
+            sess.eval_str(
+                "record Tok = { x :: String }\n\
+                 bad = Tok { x = \"pwned\" }",
+            )
+            .expect("R5-A-C2 Trigger C1 Prompt 2 must succeed");
+            assert!(
+                sess.eval_str("bad.x + 1").is_err(),
+                "R5-A-C2 Trigger C1: bad.x must remain String and reject + 1"
+            );
+
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str(
+                    "record Tok = { x :: Int } where (t -> t.x > 0)\n\
+                     good = Tok { x = 5 }\n\
+                     check :: Tok -> Int can Condition = t -> t.x",
+                )
+                .expect("R5-A-C2 Trigger C2 Prompt 1 must succeed");
+            sess2
+                .eval_str(
+                    "record Tok = { x :: Int }\n\
+                     bad = Tok { x = -99 }",
+                )
+                .expect("R5-A-C2 Trigger C2 Prompt 2 must succeed");
+            assert!(
+                sess2.eval_str("check bad").is_err(),
+                "R5-A-C2 Trigger C2: uncontracted Tok must not satisfy contracted Tok parameter"
+            );
+            assert_eq!(
+                sess2
+                    .eval_str("check good")
+                    .expect("R5-A-C2 Trigger C2: original contracted good value must still pass check"),
+                Data::Integer(5)
+            );
+        }
+
+        // R5-A-C2 Contracted Trigger A: `use m1.{ T }` -> `record Box = { inner :: T } where (b -> true); b = Box { inner = m1.make () }`
+        // -> `use m2.{ T }` (and top-level `record T = { x :: Int }`) -> `b.inner.x + 1` must fail statically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m1 = mod do\n\
+                     @pub { T, make }\n\
+                     record T = { x :: String }\n\
+                     make = () -> T { x = \"hello\" }\n\
+                 end\n\
+                 use m1.{ T }",
+            )
+            .expect("R5-A-C2 Contracted Trigger A Prompt 1 must succeed");
+            sess.eval_str(
+                "record Box = { inner :: T } where (b -> true)\n\
+                 b = Box { inner = m1.make () }",
+            )
+            .expect("R5-A-C2 Contracted Trigger A Prompt 2 must succeed");
+            assert!(
+                sess.eval_str(
+                    "m2 = mod do\n\
+                         @pub { T }\n\
+                         record T = { x :: Int }\n\
+                     end\n\
+                     use m2.{ T }\n\
+                     b.inner.x + 1",
+                )
+                .is_err(),
+                "R5-A-C2 Contracted Trigger A same-prompt use m2.T must reject b.inner.x + 1"
+            );
+            sess.eval_str(
+                "m2 = mod do\n\
+                     @pub { T }\n\
+                     record T = { x :: Int }\n\
+                 end\n\
+                 use m2.{ T }",
+            )
+            .expect("R5-A-C2 Contracted Trigger A Prompt 3 must succeed");
+            assert!(
+                sess.eval_str("b.inner.x + 1").is_err(),
+                "R5-A-C2 Contracted Trigger A Prompt 4 must reject b.inner.x + 1"
+            );
+
+            // Same with top-level `record T = { x :: Int }` shadowing `m1.T`.
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str(
+                    "m1 = mod do\n\
+                         @pub { T, make }\n\
+                         record T = { x :: String }\n\
+                         make = () -> T { x = \"hello\" }\n\
+                     end\n\
+                     use m1.{ T }\n\
+                     record Box = { inner :: T } where (b -> true)\n\
+                     b = Box { inner = m1.make () }",
+                )
+                .expect("R5-A-C2 Contracted Trigger A top-level shadow Prompt 1 must succeed");
+            assert!(
+                sess2
+                    .eval_str("record T = { x :: Int }\nb.inner.x + 1")
+                    .is_err(),
+                "R5-A-C2 Contracted Trigger A top-level record T shadow must reject b.inner.x + 1"
+            );
+            sess2
+                .eval_str("record T = { x :: Int }")
+                .expect("R5-A-C2 Contracted Trigger A top-level record T Prompt 2 must succeed");
+            assert!(
+                sess2.eval_str("b.inner.x + 1").is_err(),
+                "R5-A-C2 Contracted Trigger A top-level record T Prompt 3 must reject b.inner.x + 1"
+            );
+        }
+
+        // Positive tests: `record Point` + `impl To-String for Point` across prompts,
+        // safe `impl` retirement when `Point` is shadowed, unshadowed contracted `Pos`,
+        // top-level non-sealed `opaque record`, and shadowing prelude `Option`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("record Point = { x :: Int }")
+                .expect("Prompt 1 record Point must succeed");
+            sess.eval_str("impl To-String for Point do to-string = p -> \"pt:\" ~ to-string p.x end")
+                .expect("Prompt 2 impl To-String for Point must succeed");
+            assert_eq!(
+                sess.eval_str("to-string (Point { x = 1 })")
+                    .expect("Prompt 3 to-string (Point { x = 1 }) must succeed"),
+                Data::string("pt:1")
+            );
+            sess.eval_str("record Point = { x :: String }")
+                .expect("Prompt 4 shadowing Point must succeed cleanly");
+            assert!(
+                sess.eval_str("to-string (Point { x = \"hi\" })").is_err(),
+                "Prompt 5 old Point impl must not attach to newly shadowed Point"
+            );
+            sess.eval_str("impl To-String for Point do to-string = p -> \"str:\" ~ p.x end")
+                .expect("Prompt 6 new impl To-String for shadowed Point must succeed");
+            assert_eq!(
+                sess.eval_str("to-string (Point { x = \"hi\" })")
+                    .expect("Prompt 7 new impl for shadowed Point must succeed"),
+                Data::string("str:hi")
+            );
+
+            // Unshadowed contracted `Pos` enforces contract across Prompt 1 -> 2 -> 3.
+            sess.eval_str("record Pos = { x :: Int } where (p -> p.x > 0)")
+                .expect("contracted Pos Prompt 1 must succeed");
+            assert!(
+                sess.eval_str("Pos { x = -1 }").is_err(),
+                "contracted Pos Prompt 2 must reject x = -1"
+            );
+            assert_eq!(
+                sess.eval_str("p = Pos { x = 5 }\np.x")
+                    .expect("contracted Pos Prompt 2 valid x = 5 must succeed"),
+                Data::Integer(5)
+            );
+            assert!(
+                sess.eval_str("Pos { x = -2 }").is_err(),
+                "contracted Pos Prompt 3 must still reject x = -2"
+            );
+            assert_eq!(
+                sess.eval_str("p.x + 1")
+                    .expect("contracted Pos Prompt 3 field projection on persisted p must succeed"),
+                Data::Integer(6)
+            );
+
+            // Top-level non-contracted `opaque record` stays unsealed across root prompts.
+            sess.eval_str("opaque record Key = { id :: Int }\nk = Key { id = 42 }")
+                .expect("top-level opaque record Prompt 1 must succeed");
+            assert_eq!(
+                sess.eval_str("k.id + (Key { id = 8 }).id")
+                    .expect("top-level opaque record must remain usable on Prompt 2"),
+                Data::Integer(50)
+            );
+
+            // Shadowing prelude `Option` cleanly retires prelude's `impl To-String for Option[a]`.
+            sess.eval_str("type Option = | MyOpt Int")
+                .expect("shadowing prelude Option must succeed");
+            assert_eq!(
+                sess.eval_str("match (MyOpt 9) do | MyOpt n -> n + 1 end")
+                    .expect("user-shadowed Option must work on next prompt"),
+                Data::Integer(10)
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r5_bare_session_lexical_frames_and_trait_effect_shadow_regressions() {
+        // R5-A-M1: bare `Session::new()` runs static typechecking for nested `TypeDecl` / `mod` / `use`.
+        {
+            let mut sess = Session::new();
+            assert!(
+                sess.eval_str(
+                    "v = do\n\
+                         record Token = { x :: Int }\n\
+                         Token { x = \"wrong\" }\n\
+                     end",
+                )
+                .is_err(),
+                "R5-A-M1 bare Session::new() must reject invalid nested Token field type on Prompt 1"
+            );
+
+            sess.eval_str(
+                "v = do\n\
+                     record Token = { x :: Int }\n\
+                     Token { x = 1 }\n\
+                 end",
+            )
+            .expect("R5-A-M1 valid nested Token on Prompt 1 must succeed");
+
+            assert!(
+                sess.eval_str(
+                    "do\n\
+                         record Token = { x :: String }\n\
+                         f :: Token -> String = t -> t.x\n\
+                         f v\n\
+                     end",
+                )
+                .is_err(),
+                "R5-A-M1 Prompt 2 fresh nested Token must stay disjoint from Prompt 1 Token"
+            );
+
+            // Scope-closing lambda `Token` and sealed module `opaque record` in bare
+            // `Session::new()` must reject `record-merge` on Prompt 2 statically.
+            let mut sess_scoped = Session::new();
+            sess_scoped
+                .eval_str(
+                    "v = (() -> do\n\
+                         record Token = { x :: Int }\n\
+                         Token { x = 1 }\n\
+                     end) ()",
+                )
+                .expect("R5-A-M1 lambda-scoped Token on Prompt 1 must succeed");
+            let scoped_merge_err = sess_scoped
+                .eval_str(
+                    "type Dummy = Int\n\
+                     record Patch = { y :: Int }\n\
+                     record-merge (Patch { y = 1 }) v",
+                )
+                .expect_err("R5-A-M1 Prompt 2 record-merge on lambda-scoped Token must fail statically");
+            assert!(
+                !scoped_merge_err.to_string().contains("Anonymous record literals"),
+                "R5-A-M1 lambda-scoped merge must fail with a static type error, got: {}",
+                scoped_merge_err
+            );
+
+            let mut sess_mod = Session::new();
+            sess_mod
+                .eval_str(
+                    "v = do\n\
+                         m = mod do\n\
+                             @pub { make }\n\
+                             opaque record Secret = { x :: Int }\n\
+                             make = () -> Secret { x = 1 }\n\
+                         end\n\
+                         m.make ()\n\
+                     end",
+                )
+                .expect("R5-A-M1 nested opaque module value on Prompt 1 must succeed");
+            let mod_merge_err = sess_mod
+                .eval_str(
+                    "type Dummy = Int\n\
+                     record Patch = { y :: Int }\n\
+                     record-merge (Patch { y = 1 }) v",
+                )
+                .expect_err("R5-A-M1 Prompt 2 record-merge on nested opaque Secret must fail statically");
+            assert!(
+                !mod_merge_err.to_string().contains("Anonymous record literals"),
+                "R5-A-M1 nested opaque merge must fail with a static type error, got: {}",
+                mod_merge_err
+            );
+        }
+
+        // R5-B-M1: lexical parent frame layering in `analyze_inline_module_exports_inner`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("v = 1")
+                .expect("R5-B-M1 Prompt 1 must succeed");
+            sess.eval_str(
+                "inner = mod do\n\
+                     @pub { T }\n\
+                     type T = | T Int\n\
+                 end\n\
+                 outer = mod do\n\
+                     inner = mod do\n\
+                         @pub { x as T }\n\
+                         x = 99\n\
+                     end\n\
+                     sub = mod do\n\
+                         @pub use inner.{ T }\n\
+                     end\n\
+                     @pub { sub }\n\
+                 end\n\
+                 use outer.sub.{ T as v }",
+            )
+            .expect("R5-B-M1 Prompt 2 must succeed");
+            assert_eq!(
+                sess.eval_str("v")
+                    .expect("R5-B-M1 Prompt 3 must observe v == 99"),
+                Data::Integer(99)
+            );
+
+            // 3-level nesting (`outer` -> `mid` -> `sub`) also respects lexical parent frames.
+            sess.eval_str(
+                "outer3 = mod do\n\
+                     inner = mod do\n\
+                         @pub { x as T }\n\
+                         x = 123\n\
+                     end\n\
+                     mid = mod do\n\
+                         sub = mod do\n\
+                             @pub use inner.{ T }\n\
+                         end\n\
+                         @pub { sub }\n\
+                     end\n\
+                     @pub { mid }\n\
+                 end\n\
+                 use outer3.mid.sub.{ T as v3 }",
+            )
+            .expect("R5-B-M1 3-level nested prompt must succeed");
+            assert_eq!(
+                sess.eval_str("v3")
+                    .expect("R5-B-M1 3-level nested Prompt 3 must observe v3 == 123"),
+                Data::Integer(123)
+            );
+        }
+
+        // R5-A-L1: clear `env_unconstrained_effects` when shadowed by `trait` or trait method.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("effect E")
+                .expect("R5-A-L1 Prompt 1 effect E must succeed");
+            sess.eval_str("trait E[a] do m :: a -> Int end")
+                .expect("R5-A-L1 Prompt 2 trait E shadowing effect E must succeed");
+            assert!(
+                !sess.env_unconstrained_effects.contains("E"),
+                "R5-A-L1 trait E must clear E from env_unconstrained_effects"
+            );
+            assert!(
+                sess.eval_str("f :: Int -> Int can E = x -> x").is_err(),
+                "R5-A-L1 Prompt 3 effect annotation `can E` after shadowing by trait E must fail statically"
+            );
+            assert!(
+                sess.eval_str("E ()").is_err(),
+                "R5-A-L1 Prompt 3 calling shadowed E as effect must fail statically"
             );
         }
     }

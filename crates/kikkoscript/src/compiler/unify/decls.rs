@@ -1205,11 +1205,33 @@ impl Unifier {
 
     /// Builds the provenance-qualified canonical identifier for a type declared
     /// in the active module (`"Name"` for built-in `prelude`/`std.*`,
+    /// `"Name\x1froot.t<next_top_type_id>"` for REPL session top-level types,
     /// `"Name\x1f<module_provenance_prefix>"` for user modules and inline `mod`s,
     /// and `"Name\x1f<prefix>.s<decl_scope_id>"` for nested lexical scopes),
     /// disambiguating any same-scope redeclaration already present in
     /// `canonical_type_defs`.
-    pub(super) fn qualify_type_name(&self, name: &str) -> String {
+    pub(super) fn qualify_type_name(&mut self, name: &str) -> String {
+        if self.local_decl_scope_depth() == 0
+            && self.scopes.session_top_type_mode
+            && self.scopes.module_provenance_prefix == "root"
+        {
+            if let Some(pinned) = self.scopes.pinned_type_qnames.remove(name) {
+                return pinned;
+            }
+            loop {
+                let idx = self.scopes.next_top_type_id;
+                self.scopes.next_top_type_id = idx.wrapping_add(1);
+                let candidate = format!(
+                    "{}{}root.t{}",
+                    name,
+                    crate::common::NOMINAL_PROVENANCE_SEP,
+                    idx
+                );
+                if !self.scopes.canonical_type_defs.contains_key(&candidate) {
+                    return candidate;
+                }
+            }
+        }
         let base = if self.local_decl_scope_depth() > 0 {
             let prefix = if self.scopes.module_provenance_prefix.is_empty() {
                 "root"

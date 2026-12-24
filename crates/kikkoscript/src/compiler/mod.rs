@@ -295,7 +295,7 @@ pub(crate) fn compile_session_wrapper(
     env_std_bundle: Option<&interface::ModuleInterface>,
     float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
     force_typecheck: bool,
-    initial_provenance: (usize, usize),
+    initial_provenance: unify::SessionProvenance<'_>,
 ) -> Result<(Arc<Lambda>, Vec<String>, unify::SessionExtractedSchemes), Syntax> {
     let build_lambda = |mut stmts: Vec<Spanned<AST>>,
                         exports: &[String],
@@ -448,7 +448,7 @@ pub(crate) fn compile_session_wrapper(
 
 /// Iteratively tests whether any node in `ast` satisfies `pred` without
 /// consuming native call stack frames.
-fn ast_any(ast: &AST, mut pred: impl FnMut(&AST) -> bool) -> bool {
+pub(crate) fn ast_any(ast: &AST, mut pred: impl FnMut(&AST) -> bool) -> bool {
     let mut stack: Vec<&AST> = vec![ast];
     while let Some(cur) = stack.pop() {
         if pred(cur) {

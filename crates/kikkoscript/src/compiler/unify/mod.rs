@@ -289,19 +289,247 @@ pub(crate) fn opaque_session_value_ty() -> Ty {
     Ty::Named(OPAQUE_SESSION_VALUE_TY_NAME.to_string(), Vec::new())
 }
 
-/// Returns `true` when `qname` belongs to built-in `prelude`/`std.*` (no
-/// provenance separator) or a top-level REPL `TypeDecl` replayed via
-/// `decl_sources` (`"Name\x1froot"` or `"Name\x1froot.<digits>"`), so
-/// persisting inline-module canonical definitions never collides with or bumps
-/// replayed top-level provenance IDs.
-fn is_top_level_or_builtin_qname(qname: &str) -> bool {
-    let Some((_, prov)) = qname.split_once(crate::common::NOMINAL_PROVENANCE_SEP) else {
-        return true;
-    };
-    prov == "root"
-        || prov
-            .strip_prefix("root.")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+#[inline]
+fn is_sentinel_or_reserved_qname(qname: &str) -> bool {
+    qname == STD_MAP_PATH_MODULE_TY_NAME
+        || qname == OPAQUE_SESSION_VALUE_TY_NAME
+        || crate::common::is_reserved_builtin_type_name(
+            crate::common::nominal_display_name(qname),
+        )
+}
+
+#[inline]
+fn is_builtin_effect_tag_name(name: &str) -> bool {
+    name == "Condition"
+        || name == "Warning"
+        || name.starts_with("raise ")
+        || name.starts_with("warn ")
+}
+
+fn portable_effect_row_has_generative_effects(
+    eff: &crate::compiler::interface::PortableEffectRow,
+    steps: &mut usize,
+    max_steps: usize,
+) -> bool {
+    if let Some(resolved_tags) = &eff.resolved_tags {
+        for tag in resolved_tags {
+            *steps = steps.saturating_add(1);
+            if *steps > max_steps {
+                return true;
+            }
+            if tag.id >= 100 {
+                return true;
+            }
+        }
+        false
+    } else {
+        for tag_name in &eff.tags {
+            *steps = steps.saturating_add(1);
+            if *steps > max_steps {
+                return true;
+            }
+            if !is_builtin_effect_tag_name(tag_name) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn portable_type_expr_has_generative_effects(
+    root: &PortableTypeExpr,
+    steps: &mut usize,
+    max_steps: usize,
+) -> bool {
+    let mut stack: Vec<&PortableTypeExpr> = vec![root];
+    while let Some(cur) = stack.pop() {
+        *steps = steps.saturating_add(1);
+        if *steps > max_steps {
+            return true;
+        }
+        match cur {
+            PortableTypeExpr::Function { arg, ret, effects } => {
+                if let Some(eff) = effects {
+                    if portable_effect_row_has_generative_effects(eff, steps, max_steps) {
+                        return true;
+                    }
+                }
+                stack.push(arg);
+                stack.push(ret);
+            }
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                for c in constraints {
+                    *steps = steps.saturating_add(1);
+                    if *steps > max_steps {
+                        return true;
+                    }
+                    if let Some(eff) = &c.effect {
+                        if portable_effect_row_has_generative_effects(eff, steps, max_steps) {
+                            return true;
+                        }
+                    }
+                }
+                for hf in has_fields {
+                    for (_, fte) in &hf.fields {
+                        stack.push(fte);
+                    }
+                }
+                stack.push(ty);
+            }
+            PortableTypeExpr::Named(_, args) => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            PortableTypeExpr::List(e) | PortableTypeExpr::Neg(e) => stack.push(e),
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fte) in fields {
+                    stack.push(fte);
+                }
+            }
+            PortableTypeExpr::Unit
+            | PortableTypeExpr::Int
+            | PortableTypeExpr::Float
+            | PortableTypeExpr::Bool
+            | PortableTypeExpr::String
+            | PortableTypeExpr::Wildcard
+            | PortableTypeExpr::Var(_)
+            | PortableTypeExpr::Never
+            | PortableTypeExpr::LitBool(_)
+            | PortableTypeExpr::LitInt(_)
+            | PortableTypeExpr::LitString(_)
+            | PortableTypeExpr::LitKeyword(_) => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` when any `PortableTypeExpr` inside `def` references a
+/// generative effect tag (`tag.id >= 100`) or an unresolved non-builtin effect
+/// tag name, failing closed to `true` if traversal exceeds its step budget.
+fn portable_type_def_has_generative_effects(
+    def: &crate::compiler::interface::PortableTypeDef,
+) -> bool {
+    use crate::compiler::interface::PortableTypeDef;
+    const MAX_STEPS: usize = 4096;
+    let mut steps = 0usize;
+    match def {
+        PortableTypeDef::Adt(adt) => {
+            for payload in adt.constructors.values().flatten() {
+                if portable_type_expr_has_generative_effects(payload, &mut steps, MAX_STEPS) {
+                    return true;
+                }
+            }
+            false
+        }
+        PortableTypeDef::Record(rec) => {
+            for (_, fte) in &rec.fields {
+                if portable_type_expr_has_generative_effects(fte, &mut steps, MAX_STEPS) {
+                    return true;
+                }
+            }
+            false
+        }
+        PortableTypeDef::Alias { target, .. } => {
+            portable_type_expr_has_generative_effects(target, &mut steps, MAX_STEPS)
+        }
+        PortableTypeDef::Contract { base, .. } => {
+            portable_type_expr_has_generative_effects(base, &mut steps, MAX_STEPS)
+        }
+    }
+}
+
+/// Returns `true` when any `PortableTypeExpr` inside `def` references a
+/// generative effect tag (`tag.id >= 100`) or an unresolved non-builtin effect
+/// tag name, failing closed to `true` if traversal exceeds its step budget.
+fn type_def_has_generative_effects(def: &TypeDef) -> bool {
+    const MAX_STEPS: usize = 4096;
+    let mut steps = 0usize;
+    match def {
+        TypeDef::Adt(adt) => {
+            for payload in adt.constructors.values().flatten() {
+                if portable_type_expr_has_generative_effects(payload, &mut steps, MAX_STEPS) {
+                    return true;
+                }
+            }
+            false
+        }
+        TypeDef::Record(rec) => {
+            for (_, fte) in &rec.fields {
+                if portable_type_expr_has_generative_effects(fte, &mut steps, MAX_STEPS) {
+                    return true;
+                }
+            }
+            false
+        }
+        TypeDef::Alias { target, .. } => {
+            portable_type_expr_has_generative_effects(target, &mut steps, MAX_STEPS)
+        }
+        TypeDef::Contract { base, .. } => {
+            portable_type_expr_has_generative_effects(base, &mut steps, MAX_STEPS)
+        }
+    }
+}
+
+/// Monotonic provenance counters and pinned contracted-declaration canonical
+/// names passed into [`Unifier::check_session_with_env_schemes`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionProvenance<'a> {
+    pub next_local_mod_id: usize,
+    pub next_decl_scope_id: usize,
+    pub next_top_type_id: usize,
+    pub next_effect_id: u64,
+    pub is_session: bool,
+    pub is_builtin_std: bool,
+    pub pinned_type_qnames: Option<&'a HashMap<String, String>>,
+}
+
+impl SessionProvenance<'static> {
+    pub(crate) const fn non_session() -> Self {
+        Self {
+            next_local_mod_id: 0,
+            next_decl_scope_id: 0,
+            next_top_type_id: 0,
+            next_effect_id: 100,
+            is_session: false,
+            is_builtin_std: false,
+            pinned_type_qnames: None,
+        }
+    }
+}
+
+/// Ground-truth metadata extracted for a newly declared top-level contracted
+/// `TypeDecl` so `Session` replays it with its exact pinned provenance and
+/// retires it into a sealed canonical stub if shadowed or if any referenced
+/// local type changes provenance.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedContractedDecl {
+    pub name: String,
+    pub ordinal: usize,
+    pub pinned_qname: String,
+    pub dep_local_qnames: BTreeMap<String, String>,
+    pub sealed_stub: Option<crate::compiler::interface::PortableTypeDef>,
+    pub has_generative_effects: bool,
+}
+
+/// Ground-truth metadata extracted for a newly declared top-level `impl` so
+/// `Session` retires the `impl` if any referenced target or body local type
+/// changes provenance on a subsequent prompt.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedImplDecl {
+    pub ordinal: usize,
+    pub dep_local_qnames: BTreeMap<String, String>,
 }
 
 /// Persisted polymorphic function and submodule schemes carried across REPL
@@ -343,6 +571,14 @@ pub(crate) struct SessionExtractedSchemes {
     /// Imported type names that could not be persisted safely (for example,
     /// contracted aliases) and must clear any stale entry in `Session::env_type_defs`.
     pub unpersisted_imported_type_names: HashSet<String>,
+    /// Top-level type names whose surviving declaration in this prompt is a
+    /// contracted `TypeDecl`, requiring `Session` to clear any prior entry in
+    /// `env_type_defs` (preserving it in `env_canonical_type_defs` if still live).
+    pub shadowed_by_contract_names: HashSet<String>,
+    /// Newly declared active top-level contracted `TypeDecl`s from this prompt.
+    pub contracted_type_decls: Vec<ExtractedContractedDecl>,
+    /// Newly declared top-level `impl` blocks from this prompt.
+    pub impl_decls: Vec<ExtractedImplDecl>,
     /// Exported top-level binding names whose active hoisted `UniqueSymbol` is
     /// mutable (`mut`), providing ground truth for `Session::mutable_names`.
     pub top_level_mut_names: HashSet<String>,
@@ -363,6 +599,10 @@ pub(crate) struct SessionExtractedSchemes {
     pub next_local_mod_id: usize,
     /// Monotonic nested declaration-scope provenance counter after type-checking this prompt.
     pub next_decl_scope_id: usize,
+    /// Monotonic top-level REPL type provenance counter after type-checking this prompt.
+    pub next_top_type_id: usize,
+    /// Monotonic generative effect tag ID counter after type-checking this prompt.
+    pub next_effect_id: u64,
 }
 
 /// ADT constructor visibility policy applied when checking whether a nominal
@@ -1090,6 +1330,15 @@ struct TypeEnv {
     module_provenance_prefix: String,
     /// Monotonic counter generating distinct provenance tags for inline `mod` blocks.
     next_local_mod_id: usize,
+    /// Monotonic counter generating globally disjoint top-level REPL type
+    /// provenance tags (`root.t<N>`) across prompts.
+    next_top_type_id: usize,
+    /// `true` when checking a user REPL `Session` prompt so top-level `TypeDecl`s
+    /// receive monotonic `root.t<N>` provenance (or reuse a pinned qname).
+    session_top_type_mode: bool,
+    /// Pinned `local_name -> canonical_qname` map consumed once by replayed
+    /// active contracted `TypeDecl`s so their provenance never drifts across turns.
+    pinned_type_qnames: HashMap<String, String>,
     /// Stack of `(bare_name, qualified_name)` pairs declared inside each active
     /// `mod do ... end` body so opaque sealing covers every locally declared
     /// canonical type even when its bare name is later shadowed by another
@@ -1319,6 +1568,9 @@ impl Unifier {
                 variance_cache: None,
                 module_provenance_prefix: String::from("root"),
                 next_local_mod_id: 0,
+                next_top_type_id: 0,
+                session_top_type_mode: false,
+                pinned_type_qnames: HashMap::new(),
                 local_declared_types_stack: Vec::new(),
                 local_declared_traits_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
@@ -2748,7 +3000,7 @@ impl Unifier {
         env_module_schemes: &HashMap<String, SessionModuleSchemes>,
         std_bundle: Option<&crate::compiler::interface::ModuleInterface>,
         extract_names: Option<&[String]>,
-        initial_provenance: (usize, usize),
+        initial_provenance: SessionProvenance<'_>,
     ) -> Result<
         (
             InferredType,
@@ -2790,7 +3042,7 @@ impl Unifier {
                 host_effect_sigs,
                 env_opt,
                 None,
-                (0, 0),
+                SessionProvenance::non_session(),
             )?;
         Ok((inferred, floats, plan, next_sym))
     }
@@ -2808,7 +3060,7 @@ impl Unifier {
             Option<&crate::compiler::interface::ModuleInterface>,
         )>,
         extract_names: Option<&[String]>,
-        initial_provenance: (usize, usize),
+        initial_provenance: SessionProvenance<'_>,
     ) -> Result<
         (
             InferredType,
@@ -2820,8 +3072,18 @@ impl Unifier {
         Syntax,
     > {
         let mut unifier = Unifier::new(meta);
-        unifier.scopes.next_local_mod_id = initial_provenance.0;
-        unifier.scopes.next_decl_scope_id = initial_provenance.1;
+        unifier.scopes.next_local_mod_id = initial_provenance.next_local_mod_id;
+        unifier.scopes.next_decl_scope_id = initial_provenance.next_decl_scope_id;
+        unifier.scopes.next_top_type_id = initial_provenance.next_top_type_id;
+        unifier.scopes.session_top_type_mode =
+            initial_provenance.is_session && !initial_provenance.is_builtin_std;
+        if initial_provenance.is_builtin_std {
+            unifier.scopes.module_provenance_prefix = String::new();
+        }
+        if let Some(pinned) = initial_provenance.pinned_type_qnames {
+            unifier.scopes.pinned_type_qnames = pinned.clone();
+        }
+        unifier.effects.next_effect_id = initial_provenance.next_effect_id.max(100);
 
         let root_eff = unifier.fresh_effect_row();
         let target = if !global_tys.is_empty()
@@ -3225,11 +3487,7 @@ impl Unifier {
             if canonical_imported >= MAX_SESSION_CANONICAL_TYPE_DEFS {
                 break;
             }
-            if qname == STD_MAP_PATH_MODULE_TY_NAME
-                || qname == OPAQUE_SESSION_VALUE_TY_NAME
-                || crate::common::is_reserved_builtin_type_name(
-                    crate::common::nominal_display_name(qname),
-                )
+            if is_sentinel_or_reserved_qname(qname)
                 || matches!(
                     ptdef,
                     PortableTypeDef::Contract { .. }
@@ -3238,6 +3496,7 @@ impl Unifier {
                             ..
                         })
                 )
+                || portable_type_def_has_generative_effects(ptdef)
             {
                 continue;
             }
@@ -3272,6 +3531,7 @@ impl Unifier {
                             ..
                         })
                 )
+                || portable_type_def_has_generative_effects(ptdef)
             {
                 continue;
             }
@@ -3299,7 +3559,7 @@ impl Unifier {
                 _ => Vec::new(),
             };
             let qname = tdef.qualified_name();
-            if !is_top_level_or_builtin_qname(qname)
+            if !is_sentinel_or_reserved_qname(qname)
                 && (self.scopes.canonical_type_defs.contains_key(qname)
                     || canonical_imported < MAX_SESSION_CANONICAL_TYPE_DEFS)
             {
@@ -3636,6 +3896,16 @@ impl Unifier {
                                         }
                                     }
                                 }
+                            } else {
+                                for tag_name in &eff.tags {
+                                    steps += 1;
+                                    if steps > MAX_STEPS {
+                                        return true;
+                                    }
+                                    if !is_builtin_effect_tag_name(tag_name) {
+                                        return true;
+                                    }
+                                }
                             }
                             if matches!(
                                 eff.tail,
@@ -3646,8 +3916,59 @@ impl Unifier {
                             }
                         }
                     }
-                    PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                    PortableTypeExpr::Constrained {
+                        constraints,
+                        has_fields,
+                        ty,
+                    } => {
+                        for c in constraints {
+                            steps += 1;
+                            if steps > MAX_STEPS {
+                                return true;
+                            }
+                            if let Some(eff) = &c.effect {
+                                if let Some(resolved_tags) = &eff.resolved_tags {
+                                    for tag in resolved_tags {
+                                        steps += 1;
+                                        if steps > MAX_STEPS {
+                                            return true;
+                                        }
+                                        if tag.id >= 100 && visited_effects.insert(tag.clone()) {
+                                            if let Some((eff_arg, eff_ret, _)) =
+                                                self.effects.effect_tag_handles.get(tag)
+                                            {
+                                                ty_stack.push(eff_arg);
+                                                ty_stack.push(eff_ret);
+                                            } else {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for tag_name in &eff.tags {
+                                        steps += 1;
+                                        if steps > MAX_STEPS {
+                                            return true;
+                                        }
+                                        if !is_builtin_effect_tag_name(tag_name) {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                if matches!(
+                                    eff.tail,
+                                    crate::compiler::interface::PortableEffectTail::OpenVar(_)
+                                ) && count_ty_vars
+                                {
+                                    return true;
+                                }
+                            }
+                        }
                         for hf in has_fields {
+                            steps += 1;
+                            if steps > MAX_STEPS {
+                                return true;
+                            }
                             for (_, fte) in &hf.fields {
                                 pte_stack.push((fte, param_count));
                             }
@@ -3730,28 +4051,37 @@ impl Unifier {
 
     /// Collects the transitive closure of canonical `PortableTypeDef`s reachable
     /// from `root_def`, returning `None` (fail closed) if `root_def` or any
-    /// transitively referenced definition carries a boundary contract or if
-    /// collection exceeds the export budget or cap.
+    /// transitively referenced definition carries generative effects, carries a
+    /// non-top-level boundary contract, or exceeds the export budget or cap.
     fn collect_type_def_closure(
         &self,
         root_def: &TypeDef,
+        active_top_contract_qnames: &HashSet<String>,
         budget: &mut usize,
     ) -> Option<BTreeMap<String, crate::compiler::interface::PortableTypeDef>> {
+        let root_qname = root_def.qualified_name();
         let mut worklist: Vec<&TypeDef> = vec![root_def];
         let mut visited: HashSet<String> = HashSet::new();
-        visited.insert(root_def.qualified_name().to_string());
+        visited.insert(root_qname.to_string());
         let mut collected: BTreeMap<String, crate::compiler::interface::PortableTypeDef> =
             BTreeMap::new();
 
         while let Some(def) = worklist.pop() {
-            if matches!(
+            if type_def_has_generative_effects(def) {
+                return None;
+            }
+            let qname = def.qualified_name();
+            let is_contracted = matches!(
                 def,
                 TypeDef::Contract { .. }
                     | TypeDef::Record(RecordDef {
                         contract: Some(_),
                         ..
                     })
-            ) {
+            );
+            if is_contracted
+                && (qname == root_qname || !active_top_contract_qnames.contains(qname))
+            {
                 return None;
             }
             let def_cost = cost::type_def_cost_capped(def, &[], (*budget).saturating_add(1));
@@ -3761,8 +4091,7 @@ impl Unifier {
             }
             *budget -= def_cost;
 
-            let qname = def.qualified_name();
-            if !is_top_level_or_builtin_qname(qname) {
+            if !is_contracted && !is_sentinel_or_reserved_qname(qname) {
                 if collected.len() >= MAX_SESSION_CANONICAL_TYPE_DEFS {
                     return None;
                 }
@@ -3790,7 +4119,11 @@ impl Unifier {
                         return None;
                     }
                 }
-                TypeDef::Contract { .. } => return None,
+                TypeDef::Contract { base, .. } => {
+                    if !Self::collect_portable_type_expr_named_refs(base, &mut refs, budget) {
+                        return None;
+                    }
+                }
             }
 
             for rname in refs {
@@ -3931,10 +4264,12 @@ impl Unifier {
         &self,
         local_name: String,
         def: &TypeDef,
+        active_top_contract_qnames: &HashSet<String>,
         out: &mut SessionExtractedSchemes,
         budget: &mut usize,
     ) {
-        if let Some(closure) = self.collect_type_def_closure(def, budget) {
+        if let Some(closure) = self.collect_type_def_closure(def, active_top_contract_qnames, budget)
+        {
             let new_keys = closure
                 .keys()
                 .filter(|k| !out.imported_canonical_type_defs.contains_key(*k))
@@ -3963,7 +4298,7 @@ impl Unifier {
             }
         } else {
             let qname = def.qualified_name().to_string();
-            let needs_canonical = !is_top_level_or_builtin_qname(&qname)
+            let needs_canonical = !is_sentinel_or_reserved_qname(&qname)
                 && !out.imported_canonical_type_defs.contains_key(&qname);
             if (!needs_canonical
                 || out.imported_canonical_type_defs.len() < MAX_SESSION_CANONICAL_TYPE_DEFS)
@@ -4013,12 +4348,7 @@ impl Unifier {
                     for a in args {
                         ty_stack.push(a);
                     }
-                    if !is_top_level_or_builtin_qname(qname)
-                        && qname != STD_MAP_PATH_MODULE_TY_NAME
-                        && qname != OPAQUE_SESSION_VALUE_TY_NAME
-                        && crate::common::builtin_type_arity(qname).is_none()
-                        && seen.insert(qname.clone())
-                    {
+                    if !is_sentinel_or_reserved_qname(qname) && seen.insert(qname.clone()) {
                         let cost = Self::ty_str_cost(qname);
                         if cost > *budget {
                             *budget = 0;
@@ -4061,13 +4391,427 @@ impl Unifier {
         true
     }
 
+    fn collect_type_expr_dep_qnames(
+        surface: &crate::construct::tree::TypeExpr,
+        resolved: &PortableTypeExpr,
+        self_name: &str,
+        out: &mut BTreeMap<String, String>,
+        steps: &mut usize,
+    ) {
+        use crate::construct::tree::TypeExpr;
+        const MAX_STEPS: usize = 4096;
+        let mut stack: Vec<(&TypeExpr, &PortableTypeExpr)> = vec![(surface, resolved)];
+        while let Some((s, r)) = stack.pop() {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_STEPS {
+                break;
+            }
+            match (s, r) {
+                (TypeExpr::Named(local_name, s_args), PortableTypeExpr::Named(qname, r_args)) => {
+                    if local_name != self_name
+                        && crate::common::builtin_type_arity(local_name).is_none()
+                    {
+                        out.entry(local_name.clone())
+                            .or_insert_with(|| qname.clone());
+                    }
+                    for (sa, ra) in s_args.iter().zip(r_args.iter()) {
+                        stack.push((&sa.item, ra));
+                    }
+                }
+                (TypeExpr::List(se), PortableTypeExpr::List(re))
+                | (TypeExpr::Neg(se), PortableTypeExpr::Neg(re)) => {
+                    stack.push((&se.item, re));
+                }
+                (TypeExpr::Tuple(sxs), PortableTypeExpr::Tuple(rxs))
+                | (TypeExpr::Union(sxs), PortableTypeExpr::Union(rxs))
+                | (TypeExpr::Intersection(sxs), PortableTypeExpr::Intersection(rxs)) => {
+                    for (sx, rx) in sxs.iter().zip(rxs.iter()) {
+                        stack.push((&sx.item, rx));
+                    }
+                }
+                (
+                    TypeExpr::Record { fields: sfs, .. },
+                    PortableTypeExpr::Record { fields: rfs, .. },
+                ) => {
+                    for ((_, sv), (_, rv)) in sfs.iter().zip(rfs.iter()) {
+                        stack.push((&sv.item, rv));
+                    }
+                }
+                (
+                    TypeExpr::Function {
+                        arg: sa, ret: sr, ..
+                    },
+                    PortableTypeExpr::Function {
+                        arg: ra, ret: rr, ..
+                    },
+                ) => {
+                    stack.push((&sa.item, ra));
+                    stack.push((&sr.item, rr));
+                }
+                (
+                    TypeExpr::Constrained {
+                        has_fields: shf,
+                        ty: sty,
+                        ..
+                    },
+                    PortableTypeExpr::Constrained {
+                        has_fields: rhf,
+                        ty: rty,
+                        ..
+                    },
+                ) => {
+                    for (sh, rh) in shf.iter().zip(rhf.iter()) {
+                        for ((_, sv), (_, rv)) in sh.fields.iter().zip(rh.fields.iter()) {
+                            stack.push((&sv.item, rv));
+                        }
+                    }
+                    stack.push((&sty.item, rty));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_local_type_dep(
+        &self,
+        local_name: &str,
+        self_name: &str,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        if local_name == self_name
+            || crate::common::builtin_type_arity(local_name).is_some()
+            || out.contains_key(local_name)
+        {
+            return;
+        }
+        let qname = self
+            .scopes
+            .type_defs
+            .get(local_name)
+            .map(|d| d.qualified_name().to_string())
+            .unwrap_or_default();
+        out.insert(local_name.to_string(), qname);
+    }
+
+    fn collect_surface_type_expr_deps(
+        &self,
+        te: &crate::construct::tree::TypeExpr,
+        self_name: &str,
+        out: &mut BTreeMap<String, String>,
+        steps: &mut usize,
+    ) {
+        use crate::construct::tree::TypeExpr;
+        const MAX_STEPS: usize = 4096;
+        let mut stack: Vec<&TypeExpr> = vec![te];
+        while let Some(cur) = stack.pop() {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_STEPS {
+                break;
+            }
+            match cur {
+                TypeExpr::Named(local_name, args) => {
+                    self.record_local_type_dep(local_name, self_name, out);
+                    for a in args {
+                        stack.push(&a.item);
+                    }
+                }
+                TypeExpr::List(e) | TypeExpr::Neg(e) => stack.push(&e.item),
+                TypeExpr::Tuple(xs) | TypeExpr::Union(xs) | TypeExpr::Intersection(xs) => {
+                    for x in xs {
+                        stack.push(&x.item);
+                    }
+                }
+                TypeExpr::Record { fields, .. } => {
+                    for (_, fte) in fields {
+                        stack.push(&fte.item);
+                    }
+                }
+                TypeExpr::Function { arg, ret, .. } => {
+                    stack.push(&arg.item);
+                    stack.push(&ret.item);
+                }
+                TypeExpr::Constrained { has_fields, ty, .. } => {
+                    for hf in has_fields {
+                        for (_, fte) in &hf.fields {
+                            stack.push(&fte.item);
+                        }
+                    }
+                    stack.push(&ty.item);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_impl_target_dep_qnames(
+        &self,
+        surface: &crate::construct::tree::TypeExpr,
+        resolved: &Ty,
+        out: &mut BTreeMap<String, String>,
+        steps: &mut usize,
+    ) {
+        use crate::construct::tree::TypeExpr;
+        const MAX_STEPS: usize = 4096;
+        let mut stack: Vec<(&TypeExpr, &Ty)> = vec![(surface, resolved)];
+        while let Some((s, r)) = stack.pop() {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_STEPS {
+                break;
+            }
+            match (s, r) {
+                (TypeExpr::Named(local_name, s_args), Ty::Named(qname, r_args)) => {
+                    if crate::common::builtin_type_arity(local_name).is_none() {
+                        out.entry(local_name.clone())
+                            .or_insert_with(|| qname.clone());
+                    }
+                    for (sa, ra) in s_args.iter().zip(r_args.iter()) {
+                        stack.push((&sa.item, ra));
+                    }
+                    if s_args.len() > r_args.len() {
+                        for sa in &s_args[r_args.len()..] {
+                            self.collect_surface_type_expr_deps(&sa.item, "", out, steps);
+                        }
+                    }
+                }
+                (TypeExpr::List(se), Ty::List(re)) | (TypeExpr::Neg(se), Ty::Neg(re)) => {
+                    stack.push((&se.item, re));
+                }
+                (TypeExpr::Named(name, s_args), Ty::List(re))
+                    if name == "List" && s_args.len() == 1 =>
+                {
+                    stack.push((&s_args[0].item, re));
+                }
+                (TypeExpr::Named(name, s_args), Ty::Set(re))
+                    if name == "Set" && s_args.len() == 1 =>
+                {
+                    stack.push((&s_args[0].item, re));
+                }
+                (TypeExpr::Named(name, s_args), Ty::Map(rk, rv))
+                    if name == "Map" && s_args.len() == 2 =>
+                {
+                    stack.push((&s_args[0].item, rk));
+                    stack.push((&s_args[1].item, rv));
+                }
+                (TypeExpr::Tuple(sxs), Ty::Tuple(rxs))
+                | (TypeExpr::Union(sxs), Ty::Union(rxs))
+                | (TypeExpr::Intersection(sxs), Ty::Intersection(rxs)) => {
+                    for (sx, rx) in sxs.iter().zip(rxs.iter()) {
+                        stack.push((&sx.item, rx));
+                    }
+                }
+                (
+                    TypeExpr::Function {
+                        arg: sa, ret: sr, ..
+                    },
+                    Ty::Function {
+                        arg: ra, ret: rr, ..
+                    },
+                ) => {
+                    stack.push((&sa.item, ra));
+                    stack.push((&sr.item, rr));
+                }
+                (other_surface, _) => {
+                    self.collect_surface_type_expr_deps(other_surface, "", out, steps);
+                }
+            }
+        }
+    }
+
+    fn collect_pattern_type_deps(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        self_name: &str,
+        out: &mut BTreeMap<String, String>,
+        steps: &mut usize,
+    ) {
+        const MAX_STEPS: usize = 4096;
+        let mut stack: Vec<&Pattern<UniqueSymbol>> = vec![pat];
+        while let Some(cur) = stack.pop() {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_STEPS {
+                break;
+            }
+            match cur {
+                Pattern::Typed(inner, te) => {
+                    self.collect_surface_type_expr_deps(&te.item, self_name, out, steps);
+                    stack.push(&inner.item);
+                }
+                Pattern::Record { name, fields, .. } => {
+                    if let Some(rname) = name {
+                        self.record_local_type_dep(rname, self_name, out);
+                    }
+                    for (_, fpat) in fields {
+                        stack.push(&fpat.item);
+                    }
+                }
+                Pattern::Label(tag, inner) => {
+                    if let Some(adt_name) = self.scopes.ctor_to_adt.get(tag) {
+                        self.record_local_type_dep(adt_name, self_name, out);
+                    }
+                    stack.push(&inner.item);
+                }
+                Pattern::As(_, inner) => stack.push(&inner.item),
+                Pattern::Tuple(xs) | Pattern::Or(xs) => {
+                    for x in xs {
+                        stack.push(&x.item);
+                    }
+                }
+                Pattern::List { head, rest } => {
+                    for x in head {
+                        stack.push(&x.item);
+                    }
+                    if let Some(r) = rest {
+                        stack.push(&r.item);
+                    }
+                }
+                Pattern::Symbol(_) | Pattern::Wildcard | Pattern::Lit(_) => {}
+            }
+        }
+    }
+
+    fn collect_sst_type_deps(
+        &self,
+        root: &Spanned<SST>,
+        self_name: &str,
+        out: &mut BTreeMap<String, String>,
+        steps: &mut usize,
+    ) {
+        use crate::construct::tree::Base;
+        const MAX_STEPS: usize = 4096;
+        let mut stack: Vec<&SST> = vec![&root.item];
+        while let Some(cur) = stack.pop() {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_STEPS {
+                break;
+            }
+            match cur {
+                SST::ScopedLambda(l) | SST::ScopedDefer(l) => {
+                    self.collect_pattern_type_deps(&l.arg.item, self_name, out, steps);
+                    stack.push(&l.body.item);
+                }
+                SST::ScopedModule(m) => {
+                    stack.push(&m.body.item);
+                }
+                SST::ScopedHandle(h) => {
+                    stack.push(&h.body.item);
+                    for a in &h.arms {
+                        if let crate::construct::tree::HandleArmMatch::Effect(eff) = &a.matcher {
+                            stack.push(&eff.item);
+                        }
+                        self.collect_pattern_type_deps(&a.pattern.item, self_name, out, steps);
+                        if let Some(g) = &a.guard {
+                            stack.push(&g.item);
+                        }
+                        stack.push(&a.body.item);
+                    }
+                }
+                SST::ScopedRestart(r) => {
+                    stack.push(&r.body.item);
+                    for a in &r.arms {
+                        stack.push(&a.body.item);
+                    }
+                }
+                SST::Base(base) => match base {
+                    Base::TypeAscribe(e, te) => {
+                        self.collect_surface_type_expr_deps(&te.item, self_name, out, steps);
+                        stack.push(&e.item);
+                    }
+                    Base::NominalRecord(name, fs) => {
+                        self.record_local_type_dep(name, self_name, out);
+                        for (_, v) in fs {
+                            stack.push(&v.item);
+                        }
+                    }
+                    Base::NominalRecordUpdate(name, b, fs) => {
+                        self.record_local_type_dep(name, self_name, out);
+                        stack.push(&b.item);
+                        for (_, v) in fs {
+                            stack.push(&v.item);
+                        }
+                    }
+                    Base::Label(_, tag) => {
+                        if let Some(adt_name) = self.scopes.ctor_to_adt.get(tag) {
+                            self.record_local_type_dep(adt_name, self_name, out);
+                        }
+                    }
+                    Base::Assign(pat, e) | Base::DeclareMut(pat, e) => {
+                        self.collect_pattern_type_deps(&pat.item, self_name, out, steps);
+                        stack.push(&e.item);
+                    }
+                    Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                        for x in xs {
+                            stack.push(&x.item);
+                        }
+                    }
+                    Base::Record(fs) => {
+                        for (_, v) in fs {
+                            stack.push(&v.item);
+                        }
+                    }
+                    Base::RecordUpdate(b, fs) => {
+                        stack.push(&b.item);
+                        for (_, v) in fs {
+                            stack.push(&v.item);
+                        }
+                    }
+                    Base::Field(e, _)
+                    | Base::UnaryOp(_, e)
+                    | Base::Module(e, _)
+                    | Base::Raise(e)
+                    | Base::Warn(e)
+                    | Base::Defer(e)
+                    | Base::MutAssign(_, e) => stack.push(&e.item),
+                    Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                        stack.push(&a.item);
+                        stack.push(&b.item);
+                    }
+                    Base::If(c, t, e) => {
+                        stack.push(&c.item);
+                        stack.push(&t.item);
+                        stack.push(&e.item);
+                    }
+                    Base::Match(s, arms) => {
+                        stack.push(&s.item);
+                        for a in arms {
+                            self.collect_pattern_type_deps(&a.pattern.item, self_name, out, steps);
+                            if let Some(g) = &a.guard {
+                                stack.push(&g.item);
+                            }
+                            stack.push(&a.body.item);
+                        }
+                    }
+                    Base::Handle { body, arms, .. } => {
+                        stack.push(&body.item);
+                        for a in arms {
+                            if let crate::construct::tree::HandleArmKind::Effect(eff) = &a.kind {
+                                stack.push(&eff.item);
+                            }
+                            self.collect_pattern_type_deps(&a.pattern.item, self_name, out, steps);
+                            if let Some(g) = &a.guard {
+                                stack.push(&g.item);
+                            }
+                            stack.push(&a.body.item);
+                        }
+                    }
+                    Base::Restart { body, arms } => {
+                        stack.push(&body.item);
+                        for a in arms {
+                            stack.push(&a.body.item);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
     fn extract_session_schemes(
         &self,
         target: &Spanned<SST>,
         meta: &HoistMeta,
         export_names: &[String],
     ) -> SessionExtractedSchemes {
-        use crate::construct::tree::Base;
+        use crate::construct::tree::{Base, ImplDecl, TypeDecl, TypeDeclBody};
         let wanted_set: HashSet<&str> = export_names.iter().map(String::as_str).collect();
         let is_env_sym = |expr: &SST| {
             matches!(
@@ -4085,15 +4829,27 @@ impl Unifier {
         let mut rebound_names: HashSet<String> = HashSet::new();
         let mut imported_type_names: Vec<String> = Vec::new();
         let mut imported_type_set: HashSet<String> = HashSet::new();
+        let mut user_contracted_decls: BTreeMap<
+            String,
+            (usize, &TypeDecl<Spanned<SST>, UniqueSymbol>),
+        > = BTreeMap::new();
+        let mut user_impl_decls: Vec<(usize, &ImplDecl<Spanned<SST>, UniqueSymbol>)> = Vec::new();
+        let mut user_contract_ordinal = 0usize;
+        let mut user_impl_ordinal = 0usize;
 
         let record_imported_type = |local_name: &str,
                                     names: &mut Vec<String>,
-                                    set: &mut HashSet<String>| {
+                                    set: &mut HashSet<String>,
+                                    contracted: &mut BTreeMap<
+            String,
+            (usize, &TypeDecl<Spanned<SST>, UniqueSymbol>),
+        >| {
             if names.len() >= MAX_SESSION_IMPORTED_TYPES
                 || crate::common::is_reserved_builtin_type_name(local_name)
             {
                 return;
             }
+            contracted.remove(local_name);
             if set.insert(local_name.to_string()) {
                 names.push(local_name.to_string());
             }
@@ -4177,8 +4933,38 @@ impl Unifier {
                         }
                     }
                     SST::Base(Base::TypeDecl(td)) => {
-                        if imported_type_set.remove(&td.name) {
-                            imported_type_names.retain(|n| n != &td.name);
+                        let hist_contract_field = match &td.body {
+                            TypeDeclBody::Contract {
+                                check_field_name, ..
+                            } => Some(check_field_name.as_str()),
+                            TypeDeclBody::Record {
+                                contract: Some(c), ..
+                            } => Some(c.check_field_name.as_str()),
+                            _ => None,
+                        };
+                        if let Some(cf) = hist_contract_field {
+                            if !cf.starts_with("__contract_hist_") {
+                                let ord = user_contract_ordinal;
+                                user_contract_ordinal += 1;
+                                if imported_type_set.remove(&td.name) {
+                                    imported_type_names.retain(|n| n != &td.name);
+                                }
+                                user_contracted_decls.insert(td.name.clone(), (ord, td.as_ref()));
+                            }
+                        } else {
+                            record_imported_type(
+                                &td.name,
+                                &mut imported_type_names,
+                                &mut imported_type_set,
+                                &mut user_contracted_decls,
+                            );
+                        }
+                    }
+                    SST::Base(Base::Impl(imp)) => {
+                        if !imp.dict_field_name.starts_with("__impl_hist_") {
+                            let ord = user_impl_ordinal;
+                            user_impl_ordinal += 1;
+                            user_impl_decls.push((ord, imp.as_ref()));
                         }
                     }
                     SST::Base(Base::TypeUse(tu)) => {
@@ -4188,6 +4974,7 @@ impl Unifier {
                                     local_name,
                                     &mut imported_type_names,
                                     &mut imported_type_set,
+                                    &mut user_contracted_decls,
                                 );
                             }
                         }
@@ -4203,6 +4990,7 @@ impl Unifier {
                                         local_name,
                                         &mut imported_type_names,
                                         &mut imported_type_set,
+                                        &mut user_contracted_decls,
                                     );
                                 }
                             }
@@ -4216,19 +5004,152 @@ impl Unifier {
             }
         }
 
+        let mut active_top_contract_qnames: HashSet<String> = HashSet::new();
+        for def in self.scopes.type_defs.values() {
+            let is_live_top_contract = match def {
+                TypeDef::Contract {
+                    check_access: DictAccess::Local(sym),
+                    ..
+                } => !self.scopes.dead_mod_syms.contains_key(sym),
+                TypeDef::Record(RecordDef {
+                    contract: Some((DictAccess::Local(sym), _)),
+                    ..
+                }) => !self.scopes.dead_mod_syms.contains_key(sym),
+                _ => false,
+            };
+            if is_live_top_contract && !type_def_has_generative_effects(def) {
+                active_top_contract_qnames.insert(def.qualified_name().to_string());
+            }
+        }
+
         let mut out = SessionExtractedSchemes {
             top_level_rebound_names: rebound_names,
             next_local_mod_id: self.scopes.next_local_mod_id,
             next_decl_scope_id: self.scopes.next_decl_scope_id,
+            next_top_type_id: self.scopes.next_top_type_id,
+            next_effect_id: self.effects.next_effect_id,
             ..SessionExtractedSchemes::default()
         };
         let mut budget = MAX_UNIFY_STEPS;
+
+        for (name, (ordinal, td)) in user_contracted_decls {
+            let Some(def) = self.scopes.type_defs.get(&name) else {
+                continue;
+            };
+            let is_contracted = matches!(
+                def,
+                TypeDef::Contract { .. }
+                    | TypeDef::Record(RecordDef {
+                        contract: Some(_),
+                        ..
+                    })
+            );
+            if !is_contracted {
+                continue;
+            }
+            let pinned_qname = def.qualified_name().to_string();
+            let mut dep_local_qnames: BTreeMap<String, String> = BTreeMap::new();
+            let mut dep_steps = 0usize;
+            match (&td.body, def) {
+                (
+                    TypeDeclBody::Contract {
+                        base: sbase,
+                        predicate,
+                        ..
+                    },
+                    TypeDef::Contract { base: rbase, .. },
+                ) => {
+                    Self::collect_type_expr_dep_qnames(
+                        &sbase.item,
+                        rbase,
+                        &name,
+                        &mut dep_local_qnames,
+                        &mut dep_steps,
+                    );
+                    self.collect_sst_type_deps(predicate, &name, &mut dep_local_qnames, &mut dep_steps);
+                }
+                (
+                    TypeDeclBody::Record {
+                        fields: sfields,
+                        contract: Some(c),
+                    },
+                    TypeDef::Record(rrec),
+                ) => {
+                    for ((_, sfte), (_, rfte)) in sfields.iter().zip(rrec.fields.iter()) {
+                        Self::collect_type_expr_dep_qnames(
+                            &sfte.item,
+                            rfte,
+                            &name,
+                            &mut dep_local_qnames,
+                            &mut dep_steps,
+                        );
+                    }
+                    self.collect_sst_type_deps(
+                        &c.predicate,
+                        &name,
+                        &mut dep_local_qnames,
+                        &mut dep_steps,
+                    );
+                }
+                _ => {}
+            }
+            let has_generative_effects = type_def_has_generative_effects(def);
+            let sealed_stub = Self::seal_contracted_type_def(def, &mut budget);
+            out.shadowed_by_contract_names.insert(name.clone());
+            out.contracted_type_decls.push(ExtractedContractedDecl {
+                name,
+                ordinal,
+                pinned_qname,
+                dep_local_qnames,
+                sealed_stub,
+                has_generative_effects,
+            });
+        }
+
+        for (ordinal, imp) in user_impl_decls {
+            let mut dep_local_qnames: BTreeMap<String, String> = BTreeMap::new();
+            let mut dep_steps = 0usize;
+            if let Some(impl_def) = self
+                .traits
+                .impl_defs
+                .iter()
+                .rev()
+                .find(|d| d.dict_field_name == imp.dict_field_name)
+            {
+                self.collect_impl_target_dep_qnames(
+                    &imp.target.item,
+                    &impl_def.target_template,
+                    &mut dep_local_qnames,
+                    &mut dep_steps,
+                );
+            } else {
+                self.collect_surface_type_expr_deps(
+                    &imp.target.item,
+                    "",
+                    &mut dep_local_qnames,
+                    &mut dep_steps,
+                );
+            }
+            for (_, _, body) in &imp.methods {
+                self.collect_sst_type_deps(body, "", &mut dep_local_qnames, &mut dep_steps);
+            }
+            out.impl_decls.push(ExtractedImplDecl {
+                ordinal,
+                dep_local_qnames,
+            });
+        }
 
         for local_name in imported_type_names {
             let Some(def) = self.scopes.type_defs.get(&local_name) else {
                 continue;
             };
-            self.try_insert_session_imported_type(local_name, def, &mut out, &mut budget);
+            self.try_insert_session_imported_type(
+                local_name,
+                def,
+                &active_top_contract_qnames,
+                &mut out,
+                &mut budget,
+            );
         }
 
         for (name, sym) in top_syms {
@@ -4263,7 +5184,7 @@ impl Unifier {
                 match self.resolve_scheme_for_export(sch, &mut budget, &target.span) {
                     Ok(resolved) => {
                         let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
-                        let closed_safe = Self::scheme_is_session_closed_safe(&resolved);
+                        let closed_safe = self.scheme_is_session_closed_safe(&resolved);
                         let persistable = Self::scheme_is_persistable_shape(&resolved);
                         let var_only_opaque = may_hold_opaque
                             && !self
@@ -4276,7 +5197,7 @@ impl Unifier {
                                 {
                                     out.value_schemes.insert(name, resolved);
                                 } else if may_hold_opaque {
-                                    if var_only_opaque {
+                                    if var_only_opaque && !persistable {
                                         out.unbound_var_only_fallbacks.insert(name.clone());
                                     }
                                     out.value_schemes
@@ -4293,7 +5214,7 @@ impl Unifier {
                         } else if closed_safe && (may_hold_opaque || persistable) {
                             out.value_schemes.insert(name, resolved);
                         } else if may_hold_opaque {
-                            if var_only_opaque {
+                            if var_only_opaque && !persistable {
                                 out.unbound_var_only_fallbacks.insert(name.clone());
                             }
                             out.value_schemes
@@ -4312,10 +5233,10 @@ impl Unifier {
             }
         }
 
-        // Collect canonical `PortableTypeDef` closures for every non-top-level,
-        // non-builtin `Ty::Named` referenced by any persisted value or module
-        // scheme so subsequent prompts preserve benign field access and exact
-        // semantic opacity checks.
+        // Collect canonical `PortableTypeDef` closures for every non-sentinel,
+        // non-reserved-builtin `Ty::Named` referenced by any persisted value or
+        // module scheme so subsequent prompts preserve benign field access and
+        // exact semantic opacity checks.
         let mut scheme_named_refs: Vec<String> = Vec::new();
         let mut seen_scheme_refs: HashSet<String> = HashSet::new();
         let mut val_keys: Vec<&String> = out.value_schemes.keys().collect();
@@ -4370,7 +5291,9 @@ impl Unifier {
             }
         }
         for qname in scheme_named_refs {
-            if out.imported_canonical_type_defs.contains_key(&qname) {
+            if out.imported_canonical_type_defs.contains_key(&qname)
+                || active_top_contract_qnames.contains(&qname)
+            {
                 continue;
             }
             if budget == 0 {
@@ -4379,7 +5302,9 @@ impl Unifier {
             let Some(def) = self.scopes.canonical_type_defs.get(&qname) else {
                 continue;
             };
-            if let Some(closure) = self.collect_type_def_closure(def, &mut budget) {
+            if let Some(closure) =
+                self.collect_type_def_closure(def, &active_top_contract_qnames, &mut budget)
+            {
                 let new_keys = closure
                     .keys()
                     .filter(|k| !out.imported_canonical_type_defs.contains_key(*k))
@@ -4427,7 +5352,7 @@ impl Unifier {
             match self.resolve_scheme_for_export(sch, budget, span) {
                 Ok(resolved) => {
                     let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
-                    let closed_safe = Self::scheme_is_session_closed_safe(&resolved);
+                    let closed_safe = self.scheme_is_session_closed_safe(&resolved);
                     let persistable = Self::scheme_is_persistable_shape(&resolved);
                     if closed_safe && (may_hold_opaque || persistable) {
                         schemes.insert(fname.clone(), resolved);
@@ -4487,14 +5412,40 @@ impl Unifier {
 
     /// Returns `true` when `scheme` is a closed scheme safe to persist across
     /// REPL `Session` turns without leaking free arena variables, Skolems, or
-    /// non-builtin generative effect IDs.
-    fn scheme_is_session_closed_safe(scheme: &Scheme) -> bool {
+    /// non-builtin generative effect IDs (including transitively inside
+    /// nominal `TypeDef` bodies, even when sealed opaque).
+    fn scheme_is_session_closed_safe(&self, scheme: &Scheme) -> bool {
+        const MAX_STEPS: usize = 4096;
         if !scheme.trait_bounds.is_empty() {
             return false;
         }
         let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|&(id, _)| id).collect();
         let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
         let mut ty_stack: Vec<&Ty> = vec![&scheme.ty];
+        let mut pte_stack: Vec<&PortableTypeExpr> = Vec::new();
+        let mut visited_named: HashSet<String> = HashSet::new();
+
+        fn push_type_def_all<'a>(def: &'a TypeDef, pte_stack: &mut Vec<&'a PortableTypeExpr>) {
+            match def {
+                TypeDef::Adt(adt) => {
+                    for payload in adt.constructors.values().flatten() {
+                        pte_stack.push(payload);
+                    }
+                }
+                TypeDef::Record(rec) => {
+                    for (_, fte) in &rec.fields {
+                        pte_stack.push(fte);
+                    }
+                }
+                TypeDef::Alias { target, .. } => {
+                    pte_stack.push(target);
+                }
+                TypeDef::Contract { base, .. } => {
+                    pte_stack.push(base);
+                }
+            }
+        }
+
         for (tv, rc) in &scheme.record_constraints {
             if !bound_ty.contains(tv) {
                 return false;
@@ -4518,84 +5469,192 @@ impl Unifier {
             }
         }
         let mut steps = 0usize;
-        while let Some(cur) = ty_stack.pop() {
-            steps += 1;
-            if steps > 4096 {
-                return false;
-            }
-            match cur {
-                Ty::Var(id) => {
-                    if !bound_ty.contains(id) {
-                        return false;
-                    }
+        while !ty_stack.is_empty() || !pte_stack.is_empty() {
+            if let Some(cur) = ty_stack.pop() {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return false;
                 }
-                Ty::Skolem(_, _) => return false,
-                Ty::EffectHandle { tag, arg, ret } => {
-                    if tag.id >= 100 {
-                        return false;
-                    }
-                    ty_stack.push(arg);
-                    ty_stack.push(ret);
-                }
-                Ty::Function { arg, ret, effect } => {
-                    ty_stack.push(arg);
-                    ty_stack.push(ret);
-                    let mut er = effect;
-                    loop {
-                        steps += 1;
-                        if steps > 4096 {
+                match cur {
+                    Ty::Var(id) => {
+                        if !bound_ty.contains(id) {
                             return false;
                         }
-                        match er {
-                            EffectRow::Empty => break,
-                            EffectRow::Extend { tag, tail } => {
-                                if tag.id >= 100 {
-                                    return false;
-                                }
-                                er = tail;
-                            }
-                            EffectRow::Var(rv) => {
-                                if !bound_row.contains(rv) {
-                                    return false;
-                                }
-                                break;
-                            }
-                        }
                     }
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut fr = row;
-                    loop {
-                        steps += 1;
-                        if steps > 4096 {
+                    Ty::Skolem(_, _) => return false,
+                    Ty::EffectHandle { tag, arg, ret } => {
+                        if tag.id >= 100 {
                             return false;
                         }
-                        match fr {
-                            FieldRow::Empty => break,
-                            FieldRow::Extend { ty, tail, .. } => {
-                                ty_stack.push(ty);
-                                fr = tail;
+                        ty_stack.push(arg);
+                        ty_stack.push(ret);
+                    }
+                    Ty::Function { arg, ret, effect } => {
+                        ty_stack.push(arg);
+                        ty_stack.push(ret);
+                        let mut er = effect;
+                        loop {
+                            steps += 1;
+                            if steps > MAX_STEPS {
+                                return false;
                             }
-                            FieldRow::Var(rv) => {
-                                if !bound_row.contains(rv) {
-                                    return false;
+                            match er {
+                                EffectRow::Empty => break,
+                                EffectRow::Extend { tag, tail } => {
+                                    if tag.id >= 100 {
+                                        return false;
+                                    }
+                                    er = tail;
                                 }
-                                break;
+                                EffectRow::Var(rv) => {
+                                    if !bound_row.contains(rv) {
+                                        return false;
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => ty_stack.push(e),
-                Ty::Map(k, v) => {
-                    ty_stack.push(k);
-                    ty_stack.push(v);
-                }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
-                    for x in xs {
-                        ty_stack.push(x);
+                    Ty::Record(row) | Ty::Variant(row) => {
+                        let mut fr = row;
+                        loop {
+                            steps += 1;
+                            if steps > MAX_STEPS {
+                                return false;
+                            }
+                            match fr {
+                                FieldRow::Empty => break,
+                                FieldRow::Extend { ty, tail, .. } => {
+                                    ty_stack.push(ty);
+                                    fr = tail;
+                                }
+                                FieldRow::Var(rv) => {
+                                    if !bound_row.contains(rv) {
+                                        return false;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => ty_stack.push(e),
+                    Ty::Map(k, v) => {
+                        ty_stack.push(k);
+                        ty_stack.push(v);
+                    }
+                    Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                        for x in xs {
+                            ty_stack.push(x);
+                        }
+                    }
+                    Ty::Named(qname, xs) => {
+                        for x in xs {
+                            ty_stack.push(x);
+                        }
+                        if qname != STD_MAP_PATH_MODULE_TY_NAME
+                            && qname != OPAQUE_SESSION_VALUE_TY_NAME
+                            && crate::common::builtin_type_arity(qname).is_none()
+                            && visited_named.insert(qname.clone())
+                        {
+                            if let Some(def) = self
+                                .lookup_canonical_type_def(qname)
+                                .or_else(|| self.scopes.type_defs.get(qname))
+                            {
+                                push_type_def_all(def, &mut pte_stack);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            } else if let Some(pte) = pte_stack.pop() {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return false;
+                }
+                match pte {
+                    PortableTypeExpr::Function { arg, ret, effects } => {
+                        if let Some(eff) = effects {
+                            if portable_effect_row_has_generative_effects(
+                                eff,
+                                &mut steps,
+                                MAX_STEPS,
+                            ) {
+                                return false;
+                            }
+                        }
+                        pte_stack.push(arg);
+                        pte_stack.push(ret);
+                    }
+                    PortableTypeExpr::Constrained {
+                        constraints,
+                        has_fields,
+                        ty,
+                    } => {
+                        for c in constraints {
+                            steps += 1;
+                            if steps > MAX_STEPS {
+                                return false;
+                            }
+                            if let Some(eff) = &c.effect {
+                                if portable_effect_row_has_generative_effects(
+                                    eff,
+                                    &mut steps,
+                                    MAX_STEPS,
+                                ) {
+                                    return false;
+                                }
+                            }
+                        }
+                        for hf in has_fields {
+                            for (_, fte) in &hf.fields {
+                                pte_stack.push(fte);
+                            }
+                        }
+                        pte_stack.push(ty);
+                    }
+                    PortableTypeExpr::Named(dep_qname, dep_args) => {
+                        for a in dep_args {
+                            pte_stack.push(a);
+                        }
+                        if dep_qname != STD_MAP_PATH_MODULE_TY_NAME
+                            && dep_qname != OPAQUE_SESSION_VALUE_TY_NAME
+                            && crate::common::builtin_type_arity(dep_qname).is_none()
+                            && visited_named.insert(dep_qname.clone())
+                        {
+                            if let Some(def) = self
+                                .lookup_canonical_type_def(dep_qname)
+                                .or_else(|| self.scopes.type_defs.get(dep_qname))
+                            {
+                                push_type_def_all(def, &mut pte_stack);
+                            }
+                        }
+                    }
+                    PortableTypeExpr::List(e) | PortableTypeExpr::Neg(e) => pte_stack.push(e),
+                    PortableTypeExpr::Tuple(xs)
+                    | PortableTypeExpr::Union(xs)
+                    | PortableTypeExpr::Intersection(xs) => {
+                        for x in xs {
+                            pte_stack.push(x);
+                        }
+                    }
+                    PortableTypeExpr::Record { fields, .. } => {
+                        for (_, fte) in fields {
+                            pte_stack.push(fte);
+                        }
+                    }
+                    PortableTypeExpr::Unit
+                    | PortableTypeExpr::Int
+                    | PortableTypeExpr::Float
+                    | PortableTypeExpr::Bool
+                    | PortableTypeExpr::String
+                    | PortableTypeExpr::Wildcard
+                    | PortableTypeExpr::Var(_)
+                    | PortableTypeExpr::Never
+                    | PortableTypeExpr::LitBool(_)
+                    | PortableTypeExpr::LitInt(_)
+                    | PortableTypeExpr::LitString(_)
+                    | PortableTypeExpr::LitKeyword(_) => {}
+                }
             }
         }
         true
@@ -9259,9 +10318,11 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 );
             }
             let mut budget = MAX_UNIFY_STEPS;
+            let no_contracts = HashSet::new();
             u.try_insert_session_imported_type(
                 "Outer".to_string(),
                 &outer_def,
+                &no_contracts,
                 &mut out,
                 &mut budget,
             );
@@ -9311,6 +10372,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
         // R4-B-L2: `scheme_is_session_closed_safe` checks constraint keys and
         // meters `EffectRow::Extend` and `FieldRow::Extend` traversal steps.
         {
+            let u = Unifier::new(&meta);
             let free_rc = Scheme {
                 ty_vars: Vec::new(),
                 row_vars: Vec::new(),
@@ -9323,7 +10385,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 ty: Ty::Int,
             };
             assert!(
-                !Unifier::scheme_is_session_closed_safe(&free_rc),
+                !u.scheme_is_session_closed_safe(&free_rc),
                 "unbound record_constraints key must fail scheme_is_session_closed_safe"
             );
 
@@ -9339,7 +10401,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 ty: Ty::Int,
             };
             assert!(
-                !Unifier::scheme_is_session_closed_safe(&free_hom),
+                !u.scheme_is_session_closed_safe(&free_hom),
                 "unbound homogeneous_rows key must fail scheme_is_session_closed_safe"
             );
 
@@ -9355,7 +10417,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 ty: Ty::Int,
             };
             assert!(
-                !Unifier::scheme_is_session_closed_safe(&free_lacks),
+                !u.scheme_is_session_closed_safe(&free_lacks),
                 "unbound lacks_rows key must fail scheme_is_session_closed_safe"
             );
 
@@ -9372,7 +10434,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 effect: deep_eff,
             });
             assert!(
-                !Unifier::scheme_is_session_closed_safe(&deep_eff_scheme),
+                !u.scheme_is_session_closed_safe(&deep_eff_scheme),
                 "EffectRow::Extend chain exceeding 4096 steps must fail closed"
             );
 
@@ -9386,8 +10448,186 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             }
             let deep_row_scheme = Scheme::mono(Ty::Record(deep_row));
             assert!(
-                !Unifier::scheme_is_session_closed_safe(&deep_row_scheme),
+                !u.scheme_is_session_closed_safe(&deep_row_scheme),
                 "FieldRow::Extend chain exceeding 4096 steps must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r5_generative_effects_in_typedefs_and_unresolved_effect_rows() {
+        use crate::common::{EffectTag, NOMINAL_PROVENANCE_SEP};
+        use crate::compiler::interface::{
+            PortableEffectRow, PortableEffectTail, PortableTraitConstraint, PortableTypeExpr,
+        };
+
+        let meta = HoistMeta::default();
+
+        // R5-A-C1 / R5-B-C1: `scheme_is_session_closed_safe` rejects nominal TypeDefs
+        // (including sealed opaque records and transitive references) carrying generative
+        // effects or unresolved non-builtin effect tags, and `import_session_type_defs`
+        // skips them as defense-in-depth.
+        {
+            let mut u = Unifier::new(&meta);
+            let runner_qname = format!("Runner{}root.m0", NOMINAL_PROVENANCE_SEP);
+            let wrapper_qname = format!("Wrap{}root.m0", NOMINAL_PROVENANCE_SEP);
+            let eff_fn = PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Unit),
+                ret: Box::new(PortableTypeExpr::Int),
+                effects: Some(PortableEffectRow {
+                    tags: vec!["Ask".to_string()],
+                    resolved_tags: Some(vec![EffectTag::user(100, "Ask")]),
+                    tail: PortableEffectTail::Closed,
+                }),
+            };
+            let sealed_runner = TypeDef::Record(RecordDef {
+                name: "Runner".to_string(),
+                qualified_name: runner_qname.clone(),
+                param_count: 0,
+                fields: vec![("run".to_string(), eff_fn)],
+                is_opaque: true,
+                sealed: true,
+                contract: None,
+            });
+            let wrapper_def = TypeDef::Record(RecordDef {
+                name: "Wrap".to_string(),
+                qualified_name: wrapper_qname.clone(),
+                param_count: 0,
+                fields: vec![(
+                    "inner".to_string(),
+                    PortableTypeExpr::Named(runner_qname.clone(), Vec::new()),
+                )],
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            });
+            u.scopes
+                .canonical_type_defs
+                .insert(runner_qname.clone(), sealed_runner.clone());
+            u.scopes
+                .canonical_type_defs
+                .insert(wrapper_qname.clone(), wrapper_def.clone());
+
+            assert!(
+                !u.scheme_is_session_closed_safe(&Scheme::mono(Ty::Named(
+                    runner_qname.clone(),
+                    Vec::new()
+                ))),
+                "sealed opaque record carrying generative effect tag must fail closed_safe"
+            );
+            assert!(
+                !u.scheme_is_session_closed_safe(&Scheme::mono(Ty::Named(
+                    wrapper_qname.clone(),
+                    Vec::new()
+                ))),
+                "record transitively referencing generative effect TypeDef must fail closed_safe"
+            );
+
+            let mut budget = MAX_UNIFY_STEPS;
+            assert!(
+                u.collect_type_def_closure(&wrapper_def, &HashSet::new(), &mut budget)
+                    .is_none(),
+                "collect_type_def_closure must fail closed when any reachable TypeDef has generative effects"
+            );
+
+            let mut u2 = Unifier::new(&meta);
+            let bad_portable = sealed_runner.to_portable();
+            assert!(portable_type_def_has_generative_effects(&bad_portable));
+            let mut canonical = BTreeMap::new();
+            canonical.insert(runner_qname.clone(), bad_portable.clone());
+            let mut top = BTreeMap::new();
+            top.insert("Runner".to_string(), bad_portable);
+            let imported = u2.import_session_type_defs(&top, &canonical);
+            assert!(
+                imported.is_empty() && u2.scopes.canonical_type_defs.is_empty(),
+                "import_session_type_defs must reject PortableTypeDefs with generative effects"
+            );
+        }
+
+        // R5-A-L2: `ty_may_contain_std_map_path_module_inner` fails closed on unresolved
+        // non-builtin effect tags and inspects `PortableTypeExpr::Constrained` constraint effects.
+        {
+            let mut u = Unifier::new(&meta);
+            let unresolved_qname = format!("Unres{}root.m0", NOMINAL_PROVENANCE_SEP);
+            u.scopes.canonical_type_defs.insert(
+                unresolved_qname.clone(),
+                TypeDef::Record(RecordDef {
+                    name: "Unres".to_string(),
+                    qualified_name: unresolved_qname.clone(),
+                    param_count: 0,
+                    fields: vec![(
+                        "f".to_string(),
+                        PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Unit),
+                            ret: Box::new(PortableTypeExpr::Int),
+                            effects: Some(PortableEffectRow {
+                                tags: vec!["Ask".to_string()],
+                                resolved_tags: None,
+                                tail: PortableEffectTail::Closed,
+                            }),
+                        },
+                    )],
+                    is_opaque: false,
+                    sealed: false,
+                    contract: None,
+                }),
+            );
+            assert!(
+                u.ty_may_contain_std_map_path_module_inner(
+                    &Ty::Named(unresolved_qname.clone(), Vec::new()),
+                    false,
+                ),
+                "unresolved non-builtin effect tag in PortableTypeExpr::Function must fail closed"
+            );
+            assert!(
+                !u.scheme_is_session_closed_safe(&Scheme::mono(Ty::Named(
+                    unresolved_qname,
+                    Vec::new()
+                ))),
+                "unresolved non-builtin effect tag in TypeDef must fail scheme_is_session_closed_safe"
+            );
+
+            let constrained_qname = format!("Constr{}root.m0", NOMINAL_PROVENANCE_SEP);
+            u.scopes.canonical_type_defs.insert(
+                constrained_qname.clone(),
+                TypeDef::Record(RecordDef {
+                    name: "Constr".to_string(),
+                    qualified_name: constrained_qname.clone(),
+                    param_count: 0,
+                    fields: vec![(
+                        "c".to_string(),
+                        PortableTypeExpr::Constrained {
+                            constraints: vec![PortableTraitConstraint {
+                                trait_name: "Tr".to_string(),
+                                type_vars: vec![0],
+                                effect: Some(PortableEffectRow {
+                                    tags: vec!["Ask".to_string()],
+                                    resolved_tags: Some(vec![EffectTag::user(105, "Ask")]),
+                                    tail: PortableEffectTail::Closed,
+                                }),
+                            }],
+                            has_fields: Vec::new(),
+                            ty: Box::new(PortableTypeExpr::Int),
+                        },
+                    )],
+                    is_opaque: false,
+                    sealed: false,
+                    contract: None,
+                }),
+            );
+            assert!(
+                u.ty_may_contain_std_map_path_module_inner(
+                    &Ty::Named(constrained_qname.clone(), Vec::new()),
+                    false,
+                ),
+                "generative effect tag on PortableTypeExpr::Constrained constraint must fail closed"
+            );
+            assert!(
+                !u.scheme_is_session_closed_safe(&Scheme::mono(Ty::Named(
+                    constrained_qname,
+                    Vec::new()
+                ))),
+                "generative effect tag on PortableTypeExpr::Constrained constraint must fail closed_safe"
             );
         }
     }
