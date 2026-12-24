@@ -14,6 +14,7 @@ impl Unifier {
     /// first and the data subject last, with any `Condition` effect attached to
     /// the final arrow so partial application remains pure.
     pub(super) fn infer_builtin(&mut self, builtin: Builtin) -> Ty {
+        self.record_session_builtin_ref(builtin.name());
         let pure_fn = |u: &mut Self, arg: Ty, ret: Ty| Ty::Function {
             arg: Box::new(arg),
             ret: Box::new(ret),

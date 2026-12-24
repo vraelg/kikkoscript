@@ -524,6 +524,7 @@ pub(in crate::compiler::unify) struct CapturedSessionDeps {
     pub(in crate::compiler::unify) ctor_deps: BTreeMap<String, String>,
     pub(in crate::compiler::unify) canonical_deps: BTreeMap<String, bool>,
     pub(in crate::compiler::unify) referenced_syms: BTreeSet<UniqueSymbol>,
+    pub(in crate::compiler::unify) referenced_builtins: BTreeSet<&'static str>,
     pub(in crate::compiler::unify) overflowed: bool,
 }
 
@@ -537,6 +538,7 @@ pub(in crate::compiler::unify) struct SessionDepCaptureFrame {
     pub(in crate::compiler::unify) ctor_deps: BTreeMap<String, String>,
     pub(in crate::compiler::unify) canonical_deps: BTreeMap<String, bool>,
     pub(in crate::compiler::unify) referenced_syms: BTreeSet<UniqueSymbol>,
+    pub(in crate::compiler::unify) referenced_builtins: BTreeSet<&'static str>,
     pub(in crate::compiler::unify) locally_declared: HashMap<String, usize>,
     pub(in crate::compiler::unify) locally_declared_ctors: HashMap<String, usize>,
     pub(in crate::compiler::unify) locally_declared_effect_aliases: HashMap<String, usize>,
@@ -555,6 +557,7 @@ impl SessionDepCaptureFrame {
             ctor_deps: self.ctor_deps,
             canonical_deps: self.canonical_deps,
             referenced_syms: self.referenced_syms,
+            referenced_builtins: self.referenced_builtins,
             overflowed: self.overflowed,
         }
     }
@@ -1498,9 +1501,6 @@ struct TypeEnv {
     /// Top-level `UniqueSymbol`s bound in the session root hoist scope so
     /// session dependency capture records every outer root symbol reference.
     session_root_syms: HashSet<UniqueSymbol>,
-    /// `true` if the pre-inference root-scope walk exceeded its step budget,
-    /// forcing fail-closed retirement of captured session declarations.
-    session_root_walk_overflowed: bool,
     /// Stack of `(bare_name, qualified_name)` pairs declared inside each active
     /// `mod do ... end` body so opaque sealing covers every locally declared
     /// canonical type even when its bare name is later shadowed by another
@@ -1509,6 +1509,10 @@ struct TypeEnv {
     /// Stack of trait names declared inside each active `mod do ... end` body so
     /// shadowed or renamed `@pub` traits are exported accurately.
     local_declared_traits_stack: Vec<HashSet<String>>,
+    /// Stack of trait names imported via `use` at top level of each active
+    /// `mod do ... end` body so `@pub` trait re-exports succeed even when
+    /// duplicate-origin trait imports take the O(1) fast path.
+    local_imported_traits_stack: Vec<HashSet<String>>,
     /// Reverse index from ADT constructor name (`"Leaf"`) to owning ADT (`"Tree"`).
     ctor_to_adt: HashMap<String, String>,
     /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
@@ -1751,9 +1755,9 @@ impl Unifier {
                 session_unpersisted_leaked_type_bindings: HashMap::new(),
                 session_unpersisted_leaked_ctors: HashMap::new(),
                 session_root_syms: HashSet::new(),
-                session_root_walk_overflowed: false,
                 local_declared_types_stack: Vec::new(),
                 local_declared_traits_stack: Vec::new(),
+                local_imported_traits_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
                 mut_sym_contracts: TrailMap::new(),
                 contract_sym_to_qname: TrailMap::new(),
@@ -1834,6 +1838,7 @@ impl Unifier {
                 ctor_deps: BTreeMap::new(),
                 canonical_deps: BTreeMap::new(),
                 referenced_syms: BTreeSet::new(),
+                referenced_builtins: BTreeSet::new(),
                 locally_declared: HashMap::new(),
                 locally_declared_ctors: HashMap::new(),
                 locally_declared_effect_aliases: HashMap::new(),
@@ -2000,6 +2005,31 @@ impl Unifier {
         }
     }
 
+    #[inline]
+    pub(in crate::compiler::unify) fn record_session_builtin_ref(&mut self, name: &'static str) {
+        if self.scopes.session_dep_capture_stack.is_empty() {
+            return;
+        }
+        Self::record_session_builtin_ref_slow(&mut self.scopes.session_dep_capture_stack, name);
+    }
+
+    #[inline(never)]
+    fn record_session_builtin_ref_slow(
+        stack: &mut [SessionDepCaptureFrame],
+        name: &'static str,
+    ) {
+        for frame in stack.iter_mut() {
+            if frame.overflowed || frame.referenced_builtins.contains(name) {
+                continue;
+            }
+            if frame.referenced_builtins.len() >= MAX_SESSION_IMPORTED_TYPES {
+                frame.overflowed = true;
+            } else {
+                frame.referenced_builtins.insert(name);
+            }
+        }
+    }
+
     pub(in crate::compiler::unify) fn record_session_captured_deps_on(
         stack: &mut [SessionDepCaptureFrame],
         captured: &CapturedSessionDeps,
@@ -2089,6 +2119,19 @@ impl Unifier {
                     break;
                 }
                 frame.referenced_syms.insert(sym);
+            }
+            if frame.overflowed {
+                continue;
+            }
+            for &bname in &captured.referenced_builtins {
+                if frame.referenced_builtins.contains(bname) {
+                    continue;
+                }
+                if frame.referenced_builtins.len() >= MAX_SESSION_IMPORTED_TYPES {
+                    frame.overflowed = true;
+                    break;
+                }
+                frame.referenced_builtins.insert(bname);
             }
         }
     }
@@ -5886,6 +5929,27 @@ impl Unifier {
         let is_env_unpack_rhs = |rhs: &SST| {
             matches!(rhs, SST::Base(Base::Field(outer, _)) if is_env_sym(&outer.item))
         };
+        let synthetic_repl_result_sym: Option<UniqueSymbol> = match &target.item {
+            SST::Base(Base::Block(stmts)) => stmts.last().and_then(|last| match &last.item {
+                SST::Base(Base::Tuple(elems)) if elems.len() == 2 => {
+                    match (&elems[0].item, &elems[1].item) {
+                        (SST::Base(Base::Symbol(rs)), SST::Base(Base::Record(_)))
+                            if meta.symbol_names.get(rs).map(String::as_str)
+                                == Some("__repl_result") =>
+                        {
+                            Some(*rs)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }),
+            _ => None,
+        };
+        let is_synthetic_session_sym = |sym: UniqueSymbol, name: &str| -> bool {
+            crate::compiler::interface::is_reserved_compiler_ident(name)
+                || synthetic_repl_result_sym == Some(sym)
+        };
 
         let mut all_top_syms: HashMap<String, UniqueSymbol> = HashMap::new();
         let mut env_unpack_syms: HashMap<String, UniqueSymbol> = HashMap::new();
@@ -5967,7 +6031,11 @@ impl Unifier {
                             unwrapped = &inner.item;
                         }
                         match unwrapped {
-                            Pattern::Symbol(sym) => {
+                            Pattern::Symbol(sym)
+                                if !meta.use_import_syms.contains(sym)
+                                    && !self.scopes.mutable_symbols.contains(sym)
+                                    && synthetic_repl_result_sym != Some(*sym) =>
+                            {
                                 if stmt_idx >= hist_stmt_count {
                                     directly_replayable_assign_ordinals
                                         .insert(*sym, stmt_idx - hist_stmt_count);
@@ -5984,7 +6052,7 @@ impl Unifier {
                             if is_env_unpack {
                                 env_unpack_syms.insert(name.clone(), sym);
                             } else if stmt_idx >= hist_stmt_count
-                                && !name.starts_with("__")
+                                && !is_synthetic_session_sym(sym, name)
                                 && env_unpack_syms.get(name) != Some(&sym)
                             {
                                 shadowed_value_names.insert(name.clone());
@@ -6003,6 +6071,7 @@ impl Unifier {
                                 let is_hist_replayable_constrained = stmt_idx < hist_stmt_count
                                     && is_direct_root_stmt
                                     && direct_sym == Some(sym)
+                                    && !meta.use_import_syms.contains(&sym)
                                     && self.traits.trait_plan.fn_dict_params.contains_key(&sym)
                                     && !self.traits.session_tainted_constrained_syms.contains(&sym)
                                     && !self
@@ -6025,7 +6094,7 @@ impl Unifier {
                     stmt_idx,
                     is_direct_root_stmt,
                 } => {
-                    if stmt_idx >= hist_stmt_count && !name.starts_with("__") {
+                    if stmt_idx >= hist_stmt_count && !is_synthetic_session_sym(sym, name) {
                         shadowed_value_names.insert(name.to_string());
                     }
                     if let Some(prev) = all_top_syms.insert(name.to_string(), sym) {
@@ -6048,7 +6117,9 @@ impl Unifier {
                     stmt_idx,
                     is_direct_root_stmt,
                 } => {
-                    if stmt_idx >= hist_stmt_count && !decl.name.starts_with("__") {
+                    if stmt_idx >= hist_stmt_count
+                        && !is_synthetic_session_sym(decl.sym.item, &decl.name)
+                    {
                         shadowed_value_names.insert(decl.name.clone());
                     }
                     if let Some(prev) = all_top_syms.insert(decl.name.clone(), decl.sym.item) {
@@ -6061,7 +6132,9 @@ impl Unifier {
                         unexported_top_syms.insert(decl.sym.item);
                     }
                     for m in &decl.methods {
-                        if stmt_idx >= hist_stmt_count && !m.name.starts_with("__") {
+                        if stmt_idx >= hist_stmt_count
+                            && !is_synthetic_session_sym(m.sym.item, &m.name)
+                        {
                             shadowed_value_names.insert(m.name.clone());
                         }
                         if let Some(prev) = all_top_syms.insert(m.name.clone(), m.sym.item) {
@@ -6158,7 +6231,7 @@ impl Unifier {
                     }
                 }
             });
-        let walk_overflowed = self.scopes.session_root_walk_overflowed || !extract_walk_ok;
+        let walk_overflowed = !extract_walk_ok;
         if walk_overflowed {
             let mut out = SessionExtractedSchemes {
                 next_local_mod_id: self.scopes.next_local_mod_id,
@@ -6420,7 +6493,7 @@ impl Unifier {
                     let Some(name) = meta.symbol_names.get(&sym) else {
                         return false;
                     };
-                    if name.starts_with("__") {
+                    if is_synthetic_session_sym(sym, name) {
                         return false;
                     }
                     all_top_syms
@@ -6429,7 +6502,10 @@ impl Unifier {
                         || top_syms
                             .get(name)
                             .is_some_and(|&final_sym| final_sym != sym)
-                })
+                }) || captured
+                    .referenced_builtins
+                    .iter()
+                    .any(|&bname| all_top_syms.contains_key(bname) || top_syms.contains_key(bname))
             };
         let extract_dep_value_names =
             |captured: &CapturedSessionDeps, self_sym: Option<UniqueSymbol>| -> BTreeSet<String> {
@@ -6441,10 +6517,13 @@ impl Unifier {
                     let Some(name) = meta.symbol_names.get(&sym) else {
                         continue;
                     };
-                    if name.starts_with("__") {
+                    if is_synthetic_session_sym(sym, name) {
                         continue;
                     }
                     dep_names.insert(name.clone());
+                }
+                for &bname in &captured.referenced_builtins {
+                    dep_names.insert(bname.to_string());
                 }
                 dep_names
             };

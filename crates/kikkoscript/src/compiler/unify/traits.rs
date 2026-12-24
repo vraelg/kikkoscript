@@ -2316,6 +2316,11 @@ impl Unifier {
                 if self.wanted_may_hit_escape_sink_impl(&wc) {
                     self.note_wanted_escape_sink(&wc, &target)?;
                 }
+                if self.traits.wanted_stack.len() == 1
+                    && !self.scopes.session_dep_capture_stack.is_empty()
+                {
+                    self.mark_session_dep_capture_overflow();
+                }
                 if let Some(parent) = self.traits.wanted_stack.last_mut() {
                     parent.push(wc);
                     continue;

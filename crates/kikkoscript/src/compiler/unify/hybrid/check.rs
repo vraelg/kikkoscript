@@ -183,6 +183,7 @@ impl Unifier {
             (SST::Base(Base::Call(fun, arg)), Ty::Map(k_exp, v_exp))
                 if matches!(&fun.item, SST::Base(Base::Builtin(Builtin::MapFrom))) =>
             {
+                self.record_session_builtin_ref(Builtin::MapFrom.name());
                 let entry_ty = Ty::Tuple(vec![(**k_exp).clone(), (**v_exp).clone()]);
                 self.check_expr(arg, &Ty::List(Box::new(entry_ty)), eff)
             }
@@ -197,6 +198,7 @@ impl Unifier {
                         )
                 ) =>
             {
+                self.record_session_builtin_ref(Builtin::MapAssoc.name());
                 if let SST::Base(Base::Call(f1, val_expr)) = &f2.item {
                     if let SST::Base(Base::Call(_, key_expr)) = &f1.item {
                         self.check_expr(key_expr, k_exp, eff)?;
@@ -213,6 +215,7 @@ impl Unifier {
             (SST::Base(Base::Call(fun, arg)), Ty::Set(elem_exp))
                 if matches!(&fun.item, SST::Base(Base::Builtin(Builtin::SetFrom))) =>
             {
+                self.record_session_builtin_ref(Builtin::SetFrom.name());
                 self.check_expr(arg, &Ty::List(elem_exp.clone()), eff)
             }
             // Structural `record-to-map` lifts heterogeneous closed records OR
@@ -220,6 +223,7 @@ impl Unifier {
             (SST::Base(Base::Call(fun, arg)), Ty::Map(k_exp, v_exp))
                 if matches!(&fun.item, SST::Base(Base::Builtin(Builtin::RecordToMap))) =>
             {
+                self.record_session_builtin_ref(Builtin::RecordToMap.name());
                 self.check_expr_record_to_map(arg, k_exp, v_exp, eff, &expr.span)
             }
             // Spine-based bidirectional polymorphic call checking: unwinds curried
@@ -1612,6 +1616,9 @@ impl Unifier {
             SST::Base(Base::Call(fun, arg))
                 if matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.scopes.prelude_not_sym == Some(*s)) =>
             {
+                if let SST::Base(Base::Symbol(s)) = &fun.item {
+                    self.record_session_sym_ref(*s);
+                }
                 let arg_ty = self.refine_expr_ty_shallow(arg, eff)?;
                 let w_arg = self.widen_singleton_or_refinement_metered(&arg_ty, &arg.span)?;
                 self.unify(&w_arg, &Ty::Bool, &arg.span)?;
