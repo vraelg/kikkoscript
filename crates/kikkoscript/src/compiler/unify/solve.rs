@@ -546,7 +546,7 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let (row_fields, row_tail) = self.flatten_field_row(variant_row);
-        let adt_constructors = {
+        let (clone_cost, adt_constructors, canon_dep) = {
             let Some(def) = self.lookup_canonical_type_def(adt_name) else {
                 if self.limits.silent_mismatch_depth > 0 {
                     return Err(Syntax::error("Type mismatch", span));
@@ -618,23 +618,31 @@ impl Unifier {
                     ));
                 }
             }
+            let canon_dep = (!self.scopes.session_dep_capture_stack.is_empty()
+                && adt_def
+                    .qualified_name
+                    .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+            .then(|| (adt_def.qualified_name.clone(), adt_def.is_opaque && adt_def.sealed));
             let clone_cost = Self::type_def_clone_cost_capped(
                 def,
                 self.limits.resolve_type_budget.saturating_add(1),
             );
             if clone_cost > self.limits.resolve_type_budget {
-                (clone_cost, BTreeMap::new())
+                (clone_cost, BTreeMap::new(), canon_dep)
             } else {
-                (clone_cost, adt_def.constructors.clone())
+                (clone_cost, adt_def.constructors.clone(), canon_dep)
             }
         };
-        Self::debit_resolve_type_budget(
-            &mut self.limits.resolve_type_budget,
-            adt_constructors.0,
-            span,
-        )?;
+        if let Some((qname, is_sealed)) = canon_dep {
+            Self::record_session_canonical_dep_qname_on(
+                &mut self.scopes.session_dep_capture_stack,
+                &qname,
+                is_sealed,
+            );
+        }
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, clone_cost, span)?;
 
-        for (ctor_name, payload_opt) in &adt_constructors.1 {
+        for (ctor_name, payload_opt) in &adt_constructors {
             let adt_payload = match payload_opt {
                 None => Ty::Unit,
                 Some(pte) => self.resolve_portable_type_expr(pte, args, None, span)?,
@@ -664,16 +672,28 @@ impl Unifier {
         let b = self.prune_ty(host_ty);
         match (a, b) {
             (Ty::Named(rname, rargs), Ty::Record(host_row)) => {
-                let rec_fields_pte = match self.lookup_canonical_type_def(&rname) {
+                let (rec_fields_pte, canon_dep) = match self.lookup_canonical_type_def(&rname) {
                     Some(TypeDef::Record(rdef))
                         if !(rdef.is_opaque && rdef.sealed)
                             && rdef.contract.is_none()
                             && rdef.param_count == rargs.len() =>
                     {
-                        Some(rdef.fields.clone())
+                        let canon_dep = (!self.scopes.session_dep_capture_stack.is_empty()
+                            && rdef
+                                .qualified_name
+                                .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+                        .then(|| (rdef.qualified_name.clone(), false));
+                        (Some(rdef.fields.clone()), canon_dep)
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
+                if let Some((qname, is_sealed)) = canon_dep {
+                    Self::record_session_canonical_dep_qname_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        &qname,
+                        is_sealed,
+                    );
+                }
                 if let Some(rdef_fields) = rec_fields_pte {
                     {
                         let mut rec_fields = BTreeMap::new();
@@ -735,17 +755,29 @@ impl Unifier {
             (Ty::Record(script_row), Ty::Named(rname, rargs))
                 if !rname.contains(crate::common::NOMINAL_PROVENANCE_SEP) =>
             {
-                let rec_fields_pte = match self.lookup_canonical_type_def(&rname) {
+                let (rec_fields_pte, canon_dep) = match self.lookup_canonical_type_def(&rname) {
                     Some(TypeDef::Record(rdef))
                         if !rdef.is_opaque
                             && !rdef.sealed
                             && rdef.contract.is_none()
                             && rdef.param_count == rargs.len() =>
                     {
-                        Some(rdef.fields.clone())
+                        let canon_dep = (!self.scopes.session_dep_capture_stack.is_empty()
+                            && rdef
+                                .qualified_name
+                                .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+                        .then(|| (rdef.qualified_name.clone(), false));
+                        (Some(rdef.fields.clone()), canon_dep)
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
+                if let Some((qname, is_sealed)) = canon_dep {
+                    Self::record_session_canonical_dep_qname_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        &qname,
+                        is_sealed,
+                    );
+                }
                 if let Some(rdef_fields) = rec_fields_pte {
                     {
                         let mut host_fields = BTreeMap::new();
@@ -865,23 +897,38 @@ impl Unifier {
                     },
                     Other,
                 }
-                let target = match self.lookup_canonical_type_def(n) {
+                let (target, canon_dep) = match self.lookup_canonical_type_def(n) {
                     Some(TypeDef::Record(rdef)) => {
                         let is_sealed = rdef.is_opaque && rdef.sealed;
+                        let canon_dep = (!self.scopes.session_dep_capture_stack.is_empty()
+                            && rdef
+                                .qualified_name
+                                .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+                        .then(|| (rdef.qualified_name.clone(), is_sealed));
                         let fields = if is_sealed || rdef.param_count != args.len() {
                             Vec::new()
                         } else {
                             rdef.fields.clone()
                         };
-                        RecordCheckTarget::Record {
-                            is_sealed,
-                            param_count: rdef.param_count,
-                            name: rdef.name.clone(),
-                            fields,
-                        }
+                        (
+                            RecordCheckTarget::Record {
+                                is_sealed,
+                                param_count: rdef.param_count,
+                                name: rdef.name.clone(),
+                                fields,
+                            },
+                            canon_dep,
+                        )
                     }
-                    _ => RecordCheckTarget::Other,
+                    _ => (RecordCheckTarget::Other, None),
                 };
+                if let Some((qname, is_sealed)) = canon_dep {
+                    Self::record_session_canonical_dep_qname_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        &qname,
+                        is_sealed,
+                    );
+                }
                 match target {
                     RecordCheckTarget::Record {
                         is_sealed,

@@ -1241,17 +1241,19 @@ impl Unifier {
         };
         if let Some(payload_exp) = self.adt_ctor_payload_ty(adt_name, args, tag, &expr.span)? {
             if let Some(local_adt_name) = self.scopes.ctor_to_adt.get(tag) {
-                if let Some(def) = self.scopes.type_defs.get(local_adt_name) {
-                    Self::record_session_dep_lookup_on(
-                        &mut self.scopes.session_dep_capture_stack,
-                        local_adt_name,
-                        def,
-                    );
-                    Self::record_session_ctor_dep_lookup_on(
-                        &mut self.scopes.session_dep_capture_stack,
-                        tag,
-                        def,
-                    );
+                if let Some(def @ TypeDef::Adt(adt)) = self.scopes.type_defs.get(local_adt_name) {
+                    if adt.constructors.contains_key(tag) && adt.qualified_name == adt_name {
+                        Self::record_session_dep_lookup_on(
+                            &mut self.scopes.session_dep_capture_stack,
+                            local_adt_name,
+                            def,
+                        );
+                        Self::record_session_ctor_dep_lookup_on(
+                            &mut self.scopes.session_dep_capture_stack,
+                            tag,
+                            def,
+                        );
+                    }
                 }
             }
             if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {

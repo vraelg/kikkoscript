@@ -27,8 +27,8 @@ use crate::{
 use super::{
     collect_wrapper_param_syms,
     traits::{ImplDef, ModuleTraitExports, TraitDef},
-    AdtDef, DictAccess, ModuleExports, ModuleImportCtx, RecordDef, RowVarState, TraitPlan,
-    TyVarState, TypeDef, TypedSideTable, Unifier,
+    AdtDef, DictAccess, ModuleExports, ModuleImportCtx, ModuleOrigin, RecordDef, RowVarState,
+    TraitPlan, TyVarState, TypeDef, TypedSideTable, Unifier,
 };
 
 type ExternalCheckRaw = (
@@ -836,6 +836,7 @@ impl Unifier {
             has_contracts_in_subtree,
             std_map_path_exports,
             has_std_map_path_in_subtree,
+            origin: ModuleOrigin::BuiltinOrEnv,
         })
     }
 

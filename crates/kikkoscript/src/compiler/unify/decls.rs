@@ -5563,14 +5563,21 @@ impl Unifier {
             Record(Vec<(String, PortableTypeExpr)>),
         }
         let mut budget_hit = false;
-        let extracted = {
+        let (extracted, canon_dep) = {
             let Some(def) = self.lookup_canonical_type_def(type_name) else {
                 return (None, false);
             };
             let cost = Self::type_def_clone_cost_capped(def, budget.saturating_add(1));
+            let capture = !self.scopes.session_dep_capture_stack.is_empty();
             match def {
                 TypeDef::Adt(adt) => {
-                    if (adt.is_opaque && adt.sealed) || adt.param_count != type_args.len() {
+                    let is_sealed = adt.is_opaque && adt.sealed;
+                    let canon_dep = (capture
+                        && adt
+                            .qualified_name
+                            .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+                    .then(|| (adt.qualified_name.clone(), is_sealed));
+                    let res = if is_sealed || adt.param_count != type_args.len() {
                         None
                     } else if cost > budget {
                         budget_hit = true;
@@ -5582,21 +5589,36 @@ impl Unifier {
                             ctors.push((ctor_name.clone(), payload_opt));
                         }
                         Some((cost, ExhaustTarget::Adt(ctors)))
-                    }
+                    };
+                    (res, canon_dep)
                 }
                 TypeDef::Record(rec) => {
-                    if (rec.is_opaque && rec.sealed) || rec.param_count != type_args.len() {
+                    let is_sealed = rec.is_opaque && rec.sealed;
+                    let canon_dep = (capture
+                        && rec
+                            .qualified_name
+                            .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+                    .then(|| (rec.qualified_name.clone(), is_sealed));
+                    let res = if is_sealed || rec.param_count != type_args.len() {
                         None
                     } else if cost > budget {
                         budget_hit = true;
                         None
                     } else {
                         Some((cost, ExhaustTarget::Record(rec.fields.clone())))
-                    }
+                    };
+                    (res, canon_dep)
                 }
-                _ => None,
+                _ => (None, None),
             }
         };
+        if let Some((qname, is_sealed)) = canon_dep {
+            Self::record_session_canonical_dep_qname_on(
+                &mut self.scopes.session_dep_capture_stack,
+                &qname,
+                is_sealed,
+            );
+        }
         if budget_hit {
             self.limits.resolve_type_budget = 0;
             return (None, true);

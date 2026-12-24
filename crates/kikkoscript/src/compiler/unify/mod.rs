@@ -196,6 +196,17 @@ impl<'a> ResolveMode<'a> {
     }
 }
 
+/// Static provenance of a [`ModuleExports`] table used during REPL session
+/// dependency capture to distinguish built-in/environment modules from
+/// persisted cross-prompt user modules and inline user `mod` blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ModuleOrigin {
+    #[default]
+    BuiltinOrEnv,
+    PersistedUser,
+    LocalUser(u64),
+}
+
 /// Arbitrary-depth static export table for a statically known module binding
 /// (inline `mod do ... end`, file module, `HostModule`, or separately compiled
 /// [`ModuleInterface`](crate::compiler::interface::ModuleInterface)).
@@ -225,6 +236,8 @@ struct ModuleExports {
     /// Cached summary bit: `true` iff this module or any transitive nested
     /// submodule exports `std.map` nested-path combinators (`1..=4`).
     pub has_std_map_path_in_subtree: bool,
+    /// Provenance stamped at module construction time.
+    pub(super) origin: ModuleOrigin,
 }
 
 /// Per-imported-module substitution context preserving sharing of unquantified
@@ -490,7 +503,7 @@ pub(in crate::compiler::unify) struct SessionDepCaptureFrame {
     pub(in crate::compiler::unify) locally_declared: HashMap<String, usize>,
     pub(in crate::compiler::unify) locally_declared_ctors: HashMap<String, usize>,
     pub(in crate::compiler::unify) locally_declared_qnames: HashSet<String>,
-    pub(in crate::compiler::unify) locally_declared_mod_syms: HashSet<UniqueSymbol>,
+    pub(in crate::compiler::unify) start_next_mod_export_id: u64,
     pub(in crate::compiler::unify) start_next_effect_id: u64,
     pub(in crate::compiler::unify) overflowed: bool,
 }
@@ -1356,6 +1369,9 @@ struct TypeEnv {
     module_provenance_prefix: String,
     /// Monotonic counter generating distinct provenance tags for inline `mod` blocks.
     next_local_mod_id: usize,
+    /// Monotonic counter stamping each inline user `ModuleExports` with a unique
+    /// `ModuleOrigin::LocalUser(id)` (starting at `1`).
+    next_mod_export_id: u64,
     /// Monotonic counter generating globally disjoint top-level REPL type
     /// provenance tags (`root.t<N>`) across prompts.
     next_top_type_id: usize,
@@ -1607,6 +1623,7 @@ impl Unifier {
                 variance_cache: None,
                 module_provenance_prefix: String::from("root"),
                 next_local_mod_id: 0,
+                next_mod_export_id: 1,
                 next_top_type_id: 0,
                 session_top_type_mode: false,
                 session_dep_capture_enabled: false,
@@ -1685,7 +1702,7 @@ impl Unifier {
                 locally_declared: HashMap::new(),
                 locally_declared_ctors: HashMap::new(),
                 locally_declared_qnames: HashSet::new(),
-                locally_declared_mod_syms: HashSet::new(),
+                start_next_mod_export_id: self.scopes.next_mod_export_id,
                 start_next_effect_id: self.effects.next_effect_id,
                 overflowed: false,
             });
@@ -1833,14 +1850,22 @@ impl Unifier {
     }
 
     #[inline]
-    pub(in crate::compiler::unify) fn record_session_effect_tag_lookup(&mut self, tag: &EffectTag) {
-        if !self.scopes.session_dep_capture_stack.is_empty() && tag.id >= 100 {
-            for frame in &mut self.scopes.session_dep_capture_stack {
-                if tag.id < frame.start_next_effect_id {
+    fn record_session_effect_tag_id_on(stack: &mut [SessionDepCaptureFrame], tag_id: u64) {
+        if !stack.is_empty() && tag_id >= 100 {
+            for frame in stack.iter_mut() {
+                if tag_id < frame.start_next_effect_id {
                     frame.overflowed = true;
                 }
             }
         }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn record_session_effect_tag_lookup(&mut self, tag: &EffectTag) {
+        Self::record_session_effect_tag_id_on(
+            &mut self.scopes.session_dep_capture_stack,
+            tag.id,
+        );
     }
 
     pub(in crate::compiler::unify) fn record_session_effect_names(&mut self, names: &[String]) {
@@ -1849,21 +1874,40 @@ impl Unifier {
         }
         for name in names {
             if let Some(tag) = self.effects.effect_tags_by_name.get(name) {
-                if tag.id >= 100 {
-                    for frame in &mut self.scopes.session_dep_capture_stack {
-                        if tag.id < frame.start_next_effect_id {
-                            frame.overflowed = true;
-                        }
-                    }
-                }
+                Self::record_session_effect_tag_id_on(
+                    &mut self.scopes.session_dep_capture_stack,
+                    tag.id,
+                );
             } else if let Some(expanded) = self.effects.effect_aliases.get(name) {
                 for tag in expanded {
-                    if tag.id >= 100 {
-                        for frame in &mut self.scopes.session_dep_capture_stack {
-                            if tag.id < frame.start_next_effect_id {
-                                frame.overflowed = true;
-                            }
-                        }
+                    Self::record_session_effect_tag_id_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        tag.id,
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn record_outer_user_module_use(
+        &mut self,
+        exports: &ModuleExports,
+    ) {
+        if self.scopes.session_dep_capture_stack.is_empty() {
+            return;
+        }
+        match exports.origin {
+            ModuleOrigin::BuiltinOrEnv => {}
+            ModuleOrigin::PersistedUser => {
+                for frame in &mut self.scopes.session_dep_capture_stack {
+                    frame.overflowed = true;
+                }
+            }
+            ModuleOrigin::LocalUser(id) => {
+                for frame in &mut self.scopes.session_dep_capture_stack {
+                    if id < frame.start_next_mod_export_id {
+                        frame.overflowed = true;
                     }
                 }
             }
@@ -1871,37 +1915,181 @@ impl Unifier {
     }
 
     #[inline]
-    pub(in crate::compiler::unify) fn is_builtin_or_env_mod_sym(
-        &self,
-        root_sym: UniqueSymbol,
-    ) -> bool {
-        self.scopes.std_root_sym == Some(root_sym)
-            || self.scopes.std_map_mod_syms.contains(&root_sym)
-            || self
-                .scopes
-                .symbol_names
-                .get(&root_sym)
-                .map(String::as_str)
-                == Some("__repl_env")
-    }
-
-    #[inline]
-    pub(in crate::compiler::unify) fn note_local_mod_sym_for_capture(
-        &mut self,
-        sym: UniqueSymbol,
-        source_root: Option<UniqueSymbol>,
-    ) {
+    pub(in crate::compiler::unify) fn record_session_ty_deps(&mut self, root_ty: &Ty) {
         if self.scopes.session_dep_capture_stack.is_empty() {
             return;
         }
-        let is_builtin = source_root.is_some_and(|r| self.is_builtin_or_env_mod_sym(r));
-        for frame in &mut self.scopes.session_dep_capture_stack {
-            let is_local = match source_root {
-                None => true,
-                Some(r) => is_builtin || frame.locally_declared_mod_syms.contains(&r),
-            };
-            if is_local {
-                frame.locally_declared_mod_syms.insert(sym);
+        Self::record_session_ty_deps_slow(
+            &self.arena,
+            &self.scopes.canonical_type_defs,
+            &mut self.scopes.session_dep_capture_stack,
+            root_ty,
+        );
+    }
+
+    #[inline(never)]
+    fn record_session_ty_deps_slow<'a>(
+        arena: &'a InferArena,
+        canonical_type_defs: &'a BTreeMap<String, TypeDef>,
+        stack: &mut [SessionDepCaptureFrame],
+        root_ty: &'a Ty,
+    ) {
+        const MAX_STEPS: usize = 4096;
+        let mut steps = 0usize;
+        let mut ty_stack: Vec<&'a Ty> = vec![root_ty];
+        let mut visited_vars: HashSet<TyVarId> = HashSet::new();
+        let mut visited_rows: HashSet<RowVarId> = HashSet::new();
+        let mut visited_named: HashSet<&'a str> = HashSet::new();
+
+        macro_rules! mark_overflow_and_return {
+            () => {{
+                for frame in stack.iter_mut() {
+                    frame.overflowed = true;
+                }
+                return;
+            }};
+        }
+
+        while let Some(cur) = ty_stack.pop() {
+            steps = steps.saturating_add(1);
+            if steps > MAX_STEPS {
+                mark_overflow_and_return!();
+            }
+            match cur {
+                Ty::Var(id) => {
+                    if visited_vars.insert(*id) {
+                        match arena.ty_vars.get(id.0) {
+                            Some(TyVarState::Link(next)) => {
+                                ty_stack.push(next);
+                            }
+                            Some(TyVarState::Unbound {
+                                record: Some(rc), ..
+                            }) => {
+                                let next_steps = steps.saturating_add(rc.fields.len());
+                                if next_steps > MAX_STEPS {
+                                    mark_overflow_and_return!();
+                                }
+                                for fty in rc.fields.values() {
+                                    ty_stack.push(fty);
+                                }
+                                if let Some(hty) = rc.homogeneous.as_ref() {
+                                    ty_stack.push(hty);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ty::EffectHandle { tag, arg, ret } => {
+                    Self::record_session_effect_tag_id_on(stack, tag.id);
+                    ty_stack.push(arg);
+                    ty_stack.push(ret);
+                }
+                Ty::Function { arg, ret, effect } => {
+                    ty_stack.push(arg);
+                    ty_stack.push(ret);
+                    let mut er = effect;
+                    loop {
+                        steps = steps.saturating_add(1);
+                        if steps > MAX_STEPS {
+                            mark_overflow_and_return!();
+                        }
+                        match er {
+                            EffectRow::Empty => break,
+                            EffectRow::Extend { tag, tail } => {
+                                Self::record_session_effect_tag_id_on(stack, tag.id);
+                                er = tail;
+                            }
+                            EffectRow::Var(rv) => {
+                                if !visited_rows.insert(*rv) {
+                                    break;
+                                }
+                                match arena.row_vars.get(rv.0) {
+                                    Some(RowVarState::LinkEffect(next)) => er = next,
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::Named(qname, args) => {
+                    if qname.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+                        && visited_named.insert(qname.as_str())
+                    {
+                        if let Some(def) = canonical_type_defs.get(qname) {
+                            Self::record_session_canonical_dep_lookup_on(stack, def);
+                        }
+                    }
+                    let next_steps = steps.saturating_add(args.len());
+                    if next_steps > MAX_STEPS {
+                        mark_overflow_and_return!();
+                    }
+                    for a in args {
+                        ty_stack.push(a);
+                    }
+                }
+                Ty::List(inner) | Ty::Set(inner) | Ty::Neg(inner) => {
+                    ty_stack.push(inner);
+                }
+                Ty::Map(k, v) => {
+                    ty_stack.push(k);
+                    ty_stack.push(v);
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                    let next_steps = steps.saturating_add(xs.len());
+                    if next_steps > MAX_STEPS {
+                        mark_overflow_and_return!();
+                    }
+                    for x in xs {
+                        ty_stack.push(x);
+                    }
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let mut fr = row;
+                    loop {
+                        steps = steps.saturating_add(1);
+                        if steps > MAX_STEPS {
+                            mark_overflow_and_return!();
+                        }
+                        match fr {
+                            FieldRow::Empty => break,
+                            FieldRow::Extend { ty, tail, .. } => {
+                                ty_stack.push(ty);
+                                fr = tail;
+                            }
+                            FieldRow::Var(rv) => {
+                                if !visited_rows.insert(*rv) {
+                                    break;
+                                }
+                                match arena.row_vars.get(rv.0) {
+                                    Some(RowVarState::LinkField(next)) => fr = next,
+                                    Some(RowVarState::UnboundField {
+                                        homogeneous: Some(hty),
+                                        ..
+                                    }) => {
+                                        ty_stack.push(hty);
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::Unit
+                | Ty::Int
+                | Ty::Float
+                | Ty::Rat
+                | Ty::Bool
+                | Ty::String
+                | Ty::Keyword
+                | Ty::Bytes
+                | Ty::FloatArray
+                | Ty::Regex
+                | Ty::Never
+                | Ty::Singleton(_)
+                | Ty::Skolem(_, _) => {}
+                _ => mark_overflow_and_return!(),
             }
         }
     }
@@ -3985,6 +4173,7 @@ impl Unifier {
             nested,
             std_map_path_exports: smods.std_map_path_exports.clone(),
             has_std_map_path_in_subtree,
+            origin: ModuleOrigin::PersistedUser,
             ..ModuleExports::default()
         })
     }
@@ -5111,6 +5300,19 @@ impl Unifier {
 
         let mut active_top_contract_qnames: HashSet<String> = HashSet::new();
         let mut active_user_contract_candidates: Vec<String> = Vec::new();
+        let mut gen_eff_cache: HashMap<String, bool> = HashMap::new();
+        let mut has_gen_eff = |def: &TypeDef| -> bool {
+            if type_def_is_sealed(def) {
+                return false;
+            }
+            let qname = def.qualified_name();
+            if let Some(&cached) = gen_eff_cache.get(qname) {
+                return cached;
+            }
+            let val = self.type_def_has_generative_effects(def);
+            gen_eff_cache.insert(qname.to_string(), val);
+            val
+        };
         for (local_name, def) in &self.scopes.type_defs {
             let local_contract_info = match def {
                 TypeDef::Contract {
@@ -5138,7 +5340,7 @@ impl Unifier {
                     .session_contract_deps
                     .get(def.qualified_name())
                     .is_some_and(|c| !c.overflowed);
-            if (is_hist || is_persisting_user) && !self.type_def_has_generative_effects(def) {
+            if (is_hist || is_persisting_user) && !has_gen_eff(def) {
                 let qname = def.qualified_name().to_string();
                 active_top_contract_qnames.insert(qname.clone());
                 if is_persisting_user {
@@ -5152,9 +5354,17 @@ impl Unifier {
         // will retire on commit (due to shadowed local types, shadowed
         // constructors, record-shadowed struct variants, generative-effect
         // degradation, or transitive contract retirement) is excluded first.
+        const MAX_FIXPOINT_STEPS: usize = 8_192;
+        let mut fixpoint_steps = 0usize;
+        let mut fixpoint_overflowed = false;
         loop {
             let mut removed = false;
             for qname in &active_user_contract_candidates {
+                fixpoint_steps = fixpoint_steps.saturating_add(1);
+                if fixpoint_steps > MAX_FIXPOINT_STEPS {
+                    fixpoint_overflowed = true;
+                    break;
+                }
                 if !active_top_contract_qnames.contains(qname) {
                     continue;
                 }
@@ -5163,67 +5373,101 @@ impl Unifier {
                     removed = true;
                     continue;
                 };
-                let deps_ok = captured.deps.iter().all(
-                    |(dep_local, (expected_qname, expected_sealed))| {
-                        if overflowed_imported_types.contains(dep_local) {
-                            return false;
+                let mut deps_ok = true;
+                for (dep_local, (expected_qname, expected_sealed)) in &captured.deps {
+                    fixpoint_steps = fixpoint_steps.saturating_add(1);
+                    if fixpoint_steps > MAX_FIXPOINT_STEPS {
+                        fixpoint_overflowed = true;
+                        break;
+                    }
+                    if overflowed_imported_types.contains(dep_local) {
+                        deps_ok = false;
+                        break;
+                    }
+                    let Some(cur_def) = self.scopes.type_defs.get(dep_local) else {
+                        deps_ok = false;
+                        break;
+                    };
+                    if cur_def.qualified_name() != expected_qname.as_str()
+                        || type_def_is_sealed(cur_def) != *expected_sealed
+                    {
+                        deps_ok = false;
+                        break;
+                    }
+                    let is_contracted = matches!(
+                        cur_def,
+                        TypeDef::Contract { .. }
+                            | TypeDef::Record(RecordDef {
+                                contract: Some(_),
+                                ..
+                            })
+                    );
+                    if is_contracted {
+                        if !active_top_contract_qnames.contains(expected_qname) {
+                            deps_ok = false;
+                            break;
                         }
-                        let Some(cur_def) = self.scopes.type_defs.get(dep_local) else {
-                            return false;
-                        };
-                        if cur_def.qualified_name() != expected_qname.as_str()
-                            || type_def_is_sealed(cur_def) != *expected_sealed
-                        {
-                            return false;
+                    } else if !*expected_sealed && has_gen_eff(cur_def) {
+                        deps_ok = false;
+                        break;
+                    }
+                }
+                if fixpoint_overflowed {
+                    break;
+                }
+                let mut ctors_ok = deps_ok;
+                if ctors_ok {
+                    for (ctor, expected_adt_qname) in &captured.ctor_deps {
+                        fixpoint_steps = fixpoint_steps.saturating_add(1);
+                        if fixpoint_steps > MAX_FIXPOINT_STEPS {
+                            fixpoint_overflowed = true;
+                            break;
                         }
-                        let is_contracted = matches!(
-                            cur_def,
-                            TypeDef::Contract { .. }
-                                | TypeDef::Record(RecordDef {
-                                    contract: Some(_),
-                                    ..
-                                })
-                        );
-                        if is_contracted {
-                            if !active_top_contract_qnames.contains(expected_qname) {
-                                return false;
-                            }
-                        } else if !*expected_sealed
-                            && self.type_def_has_generative_effects(cur_def)
-                        {
-                            return false;
-                        }
-                        true
-                    },
-                );
-                let ctors_ok = deps_ok
-                    && captured.ctor_deps.iter().all(|(ctor, expected_adt_qname)| {
                         if matches!(self.scopes.type_defs.get(ctor), Some(TypeDef::Record(_))) {
-                            return false;
+                            ctors_ok = false;
+                            break;
                         }
                         let Some(adt_local) = self.scopes.ctor_to_adt.get(ctor) else {
-                            return false;
+                            ctors_ok = false;
+                            break;
                         };
                         if overflowed_imported_types.contains(adt_local) {
-                            return false;
+                            ctors_ok = false;
+                            break;
                         }
-                        match self.scopes.type_defs.get(adt_local) {
+                        let ok = match self.scopes.type_defs.get(adt_local) {
                             Some(tdef @ TypeDef::Adt(adt)) => {
                                 !(adt.is_opaque && adt.sealed)
                                     && adt.qualified_name == *expected_adt_qname
                                     && adt.constructors.contains_key(ctor)
-                                    && !self.type_def_has_generative_effects(tdef)
+                                    && !has_gen_eff(tdef)
                             }
                             _ => false,
+                        };
+                        if !ok {
+                            ctors_ok = false;
+                            break;
                         }
-                    });
-                let canon_ok = ctors_ok
-                    && captured.canonical_deps.iter().all(|(cqname, expected_sealed)| {
+                    }
+                }
+                if fixpoint_overflowed {
+                    break;
+                }
+                let mut canon_ok = ctors_ok;
+                if canon_ok {
+                    for (cqname, expected_sealed) in &captured.canonical_deps {
+                        fixpoint_steps = fixpoint_steps.saturating_add(1);
+                        if fixpoint_steps > MAX_FIXPOINT_STEPS {
+                            fixpoint_overflowed = true;
+                            break;
+                        }
                         let Some(cur_def) = self.scopes.canonical_type_defs.get(cqname) else {
-                            return false;
+                            canon_ok = false;
+                            break;
                         };
                         if type_def_is_sealed(cur_def) != *expected_sealed {
-                            return false;
+                            canon_ok = false;
+                            break;
                         }
                         let is_contracted = matches!(
                             cur_def,
@@ -5235,19 +5479,28 @@ impl Unifier {
                         );
                         if is_contracted {
                             if !active_top_contract_qnames.contains(cqname) {
-                                return false;
+                                canon_ok = false;
+                                break;
                             }
-                        } else if !*expected_sealed
-                            && self.type_def_has_generative_effects(cur_def)
-                        {
-                            return false;
+                        } else if !*expected_sealed && has_gen_eff(cur_def) {
+                            canon_ok = false;
+                            break;
                         }
-                        true
-                    });
+                    }
+                }
+                if fixpoint_overflowed {
+                    break;
+                }
                 if !canon_ok {
                     active_top_contract_qnames.remove(qname);
                     removed = true;
                 }
+            }
+            if fixpoint_overflowed {
+                for qname in &active_user_contract_candidates {
+                    active_top_contract_qnames.remove(qname);
+                }
+                break;
             }
             if !removed {
                 break;
@@ -5298,7 +5551,7 @@ impl Unifier {
                     overflowed: true,
                     ..CapturedSessionDeps::default()
                 });
-            let has_generative_effects = self.type_def_has_generative_effects(def);
+            let has_generative_effects = has_gen_eff(def);
             let sealed_stub = Self::seal_contracted_type_def(def, &mut budget);
             out.shadowed_by_contract_names.insert(name.clone());
             out.contracted_type_decls.push(ExtractedContractedDecl {

@@ -4967,17 +4967,21 @@ impl Unifier {
                                     def,
                                 );
                             } else if let Some(adt_name) = self.scopes.ctor_to_adt.get(rec_name) {
-                                if let Some(def) = self.scopes.type_defs.get(adt_name) {
-                                    Self::record_session_dep_lookup_on(
-                                        &mut self.scopes.session_dep_capture_stack,
-                                        adt_name,
-                                        def,
-                                    );
-                                    Self::record_session_ctor_dep_lookup_on(
-                                        &mut self.scopes.session_dep_capture_stack,
-                                        rec_name,
-                                        def,
-                                    );
+                                if let Some(def @ TypeDef::Adt(adt)) =
+                                    self.scopes.type_defs.get(adt_name)
+                                {
+                                    if adt.constructors.contains_key(rec_name) {
+                                        Self::record_session_dep_lookup_on(
+                                            &mut self.scopes.session_dep_capture_stack,
+                                            adt_name,
+                                            def,
+                                        );
+                                        Self::record_session_ctor_dep_lookup_on(
+                                            &mut self.scopes.session_dep_capture_stack,
+                                            rec_name,
+                                            def,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4987,17 +4991,21 @@ impl Unifier {
                     }
                     Pattern::Label(tag, inner) => {
                         if let Some(adt_name) = self.scopes.ctor_to_adt.get(tag) {
-                            if let Some(def) = self.scopes.type_defs.get(adt_name) {
-                                Self::record_session_dep_lookup_on(
-                                    &mut self.scopes.session_dep_capture_stack,
-                                    adt_name,
-                                    def,
-                                );
-                                Self::record_session_ctor_dep_lookup_on(
-                                    &mut self.scopes.session_dep_capture_stack,
-                                    tag,
-                                    def,
-                                );
+                            if let Some(def @ TypeDef::Adt(adt)) =
+                                self.scopes.type_defs.get(adt_name)
+                            {
+                                if adt.constructors.contains_key(tag) {
+                                    Self::record_session_dep_lookup_on(
+                                        &mut self.scopes.session_dep_capture_stack,
+                                        adt_name,
+                                        def,
+                                    );
+                                    Self::record_session_ctor_dep_lookup_on(
+                                        &mut self.scopes.session_dep_capture_stack,
+                                        tag,
+                                        def,
+                                    );
+                                }
                             }
                         }
                         pat_stack.push(&inner.item);
@@ -5069,12 +5077,33 @@ impl Unifier {
                         ty,
                     } => {
                         for c in constraints {
+                            steps = steps.saturating_add(1);
+                            if steps > MAX_PAT_STEPS {
+                                for frame in &mut self.scopes.session_dep_capture_stack {
+                                    frame.overflowed = true;
+                                }
+                                return;
+                            }
                             if let Some(eff_spec) = &c.effect {
                                 self.record_session_effect_names(&eff_spec.tags);
                             }
                         }
                         for hf in has_fields {
+                            steps = steps.saturating_add(1);
+                            if steps > MAX_PAT_STEPS {
+                                for frame in &mut self.scopes.session_dep_capture_stack {
+                                    frame.overflowed = true;
+                                }
+                                return;
+                            }
                             for (_, fte) in &hf.fields {
+                                steps = steps.saturating_add(1);
+                                if steps > MAX_PAT_STEPS {
+                                    for frame in &mut self.scopes.session_dep_capture_stack {
+                                        frame.overflowed = true;
+                                    }
+                                    return;
+                                }
                                 ty_stack.push(&fte.item);
                             }
                         }

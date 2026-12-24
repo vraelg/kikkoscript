@@ -2424,11 +2424,14 @@ impl Unifier {
             if self.traits.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
-            let matched = self.match_impl_target(
+            let mut matched_canon_deps = Vec::new();
+            let capture_deps = !self.scopes.session_dep_capture_stack.is_empty();
+            let matched = self.match_impl_target_inner(
                 &self.traits.impl_defs[idx].target_template,
                 self.traits.impl_defs[idx].param_count,
                 self.traits.impl_defs[idx].effect_param_count,
                 &target,
+                capture_deps.then_some(&mut matched_canon_deps),
             );
             if let Some((bindings, matched_effs)) = matched {
                 let access = self.traits.impl_defs[idx].access.clone();
@@ -2484,6 +2487,19 @@ impl Unifier {
                     }
                 }
                 if all_ok {
+                    if capture_deps {
+                        for (qname, is_sealed) in &matched_canon_deps {
+                            Self::record_session_canonical_dep_qname_on(
+                                &mut self.scopes.session_dep_capture_stack,
+                                qname,
+                                *is_sealed,
+                            );
+                        }
+                        self.record_session_ty_deps(&target);
+                        for tag in &eff_tags {
+                            self.record_session_effect_tag_lookup(tag);
+                        }
+                    }
                     if let Some(w_eff) = wanted_eff {
                         let impl_eff = combine_impl_effect_row(
                             eff_tags,
@@ -2617,19 +2633,34 @@ impl Unifier {
 
         // 3. Check whether any in-scope `impl Accepts` matches `(pat, val)`.
         let target_tuple = Ty::Tuple(vec![pat.clone(), val.clone()]);
+        let mut matched_canon_deps = Vec::new();
+        let capture_deps = !self.scopes.session_dep_capture_stack.is_empty();
         let matches_any_impl = self.traits.impl_defs.iter().any(|imp| {
-            imp.trait_name == "Accepts"
-                && self
-                    .match_impl_target(
-                        &imp.target_template,
-                        imp.param_count,
-                        imp.effect_param_count,
-                        &target_tuple,
-                    )
-                    .is_some()
+            if imp.trait_name != "Accepts" {
+                return false;
+            }
+            matched_canon_deps.clear();
+            self.match_impl_target_inner(
+                &imp.target_template,
+                imp.param_count,
+                imp.effect_param_count,
+                &target_tuple,
+                capture_deps.then_some(&mut matched_canon_deps),
+            )
+            .is_some()
         });
         if !matches_any_impl {
             return Ok(false);
+        }
+        if capture_deps {
+            for (qname, is_sealed) in &matched_canon_deps {
+                Self::record_session_canonical_dep_qname_on(
+                    &mut self.scopes.session_dep_capture_stack,
+                    qname,
+                    *is_sealed,
+                );
+            }
+            self.record_session_ty_deps(&target_tuple);
         }
 
         let wanted_eff = accepts_has_eff.then(|| eff.clone());
@@ -3743,6 +3774,17 @@ impl Unifier {
         eff_param_count: usize,
         target: &Ty,
     ) -> Option<(Vec<Ty>, Vec<Option<EffectRow>>)> {
+        self.match_impl_target_inner(template, param_count, eff_param_count, target, None)
+    }
+
+    fn match_impl_target_inner(
+        &self,
+        template: &Ty,
+        param_count: usize,
+        eff_param_count: usize,
+        target: &Ty,
+        mut canon_deps: Option<&mut Vec<(String, bool)>>,
+    ) -> Option<(Vec<Ty>, Vec<Option<EffectRow>>)> {
         let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
         let mut eff_bindings: Vec<Option<EffectRow>> = vec![None; eff_param_count];
         let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
@@ -3753,6 +3795,7 @@ impl Unifier {
             bindings: &mut [Option<Ty>],
             eff_bindings: &mut [Option<EffectRow>],
             ctx: &mut RepWalkCtx,
+            canon_deps: &mut Option<&mut Vec<(String, bool)>>,
         ) -> bool {
             if !ctx.tick() {
                 return false;
@@ -3782,27 +3825,43 @@ impl Unifier {
                 (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 == s2,
                 (Ty::List(a), Ty::List(b))
                 | (Ty::Set(a), Ty::Set(b))
-                | (Ty::Neg(a), Ty::Neg(b)) => go(u, a, b, bindings, eff_bindings, ctx),
+                | (Ty::Neg(a), Ty::Neg(b)) => {
+                    go(u, a, b, bindings, eff_bindings, ctx, canon_deps)
+                }
                 (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                    go(u, k1, k2, bindings, eff_bindings, ctx)
-                        && go(u, v1, v2, bindings, eff_bindings, ctx)
+                    go(u, k1, k2, bindings, eff_bindings, ctx, canon_deps)
+                        && go(u, v1, v2, bindings, eff_bindings, ctx, canon_deps)
                 }
                 (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
                     .iter()
                     .zip(ys.iter())
-                    .all(|(x, y)| go(u, x, y, bindings, eff_bindings, ctx)),
-                (Ty::Union(xs), Ty::Union(ys)) => {
-                    match_unordered_set(u, xs, ys, true, bindings, eff_bindings, ctx)
-                }
-                (Ty::Intersection(xs), Ty::Intersection(ys)) => {
-                    match_unordered_set(u, xs, ys, false, bindings, eff_bindings, ctx)
-                }
+                    .all(|(x, y)| go(u, x, y, bindings, eff_bindings, ctx, canon_deps)),
+                (Ty::Union(xs), Ty::Union(ys)) => match_unordered_set(
+                    u,
+                    xs,
+                    ys,
+                    true,
+                    bindings,
+                    eff_bindings,
+                    ctx,
+                    canon_deps,
+                ),
+                (Ty::Intersection(xs), Ty::Intersection(ys)) => match_unordered_set(
+                    u,
+                    xs,
+                    ys,
+                    false,
+                    bindings,
+                    eff_bindings,
+                    ctx,
+                    canon_deps,
+                ),
                 (Ty::Named(n1, a1), Ty::Named(n2, a2))
                     if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
                 {
                     a1.iter()
                         .zip(a2.iter())
-                        .all(|(x, y)| go(u, x, y, bindings, eff_bindings, ctx))
+                        .all(|(x, y)| go(u, x, y, bindings, eff_bindings, ctx, canon_deps))
                 }
                 (Ty::Record(r1), Ty::Named(n2, a2)) => {
                     let (f1, t1) = r1.flatten();
@@ -3812,8 +3871,17 @@ impl Unifier {
                     let Some(super::TypeDef::Record(rdef)) = u.lookup_canonical_type_def(n2) else {
                         return false;
                     };
-                    if (rdef.is_opaque && rdef.sealed) || rdef.param_count != a2.len() {
+                    let is_sealed = rdef.is_opaque && rdef.sealed;
+                    if is_sealed || rdef.param_count != a2.len() {
                         return false;
+                    }
+                    if let Some(deps) = canon_deps.as_deref_mut() {
+                        if rdef
+                            .qualified_name
+                            .contains(crate::common::NOMINAL_PROVENANCE_SEP)
+                        {
+                            deps.push((rdef.qualified_name.clone(), is_sealed));
+                        }
                     }
                     for (k, v1) in &f1 {
                         let Some((_, fte)) = rdef.fields.iter().find(|(fk, _)| fk == k) else {
@@ -3822,7 +3890,7 @@ impl Unifier {
                         let Some(v2) = u.resolve_portable_ty_pure(fte, a2, 0, ctx) else {
                             return false;
                         };
-                        if !go(u, v1, &v2, bindings, eff_bindings, ctx) {
+                        if !go(u, v1, &v2, bindings, eff_bindings, ctx, canon_deps) {
                             return false;
                         }
                     }
@@ -3838,7 +3906,7 @@ impl Unifier {
                         let Some(v2) = f2.get(k) else {
                             return false;
                         };
-                        if !go(u, v1, v2, bindings, eff_bindings, ctx) {
+                        if !go(u, v1, v2, bindings, eff_bindings, ctx, canon_deps) {
                             return false;
                         }
                     }
@@ -3856,8 +3924,8 @@ impl Unifier {
                         effect: e2,
                     },
                 ) => {
-                    if !go(u, a1, a2, bindings, eff_bindings, ctx)
-                        || !go(u, r1, r2, bindings, eff_bindings, ctx)
+                    if !go(u, a1, a2, bindings, eff_bindings, ctx, canon_deps)
+                        || !go(u, r1, r2, bindings, eff_bindings, ctx, canon_deps)
                     {
                         return false;
                     }
@@ -3875,6 +3943,7 @@ impl Unifier {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn match_unordered_set(
             u: &Unifier,
             xs: &[Ty],
@@ -3883,13 +3952,14 @@ impl Unifier {
             bindings: &mut [Option<Ty>],
             eff_bindings: &mut [Option<EffectRow>],
             ctx: &mut RepWalkCtx,
+            canon_deps: &mut Option<&mut Vec<(String, bool)>>,
         ) -> bool {
             if xs.len() > 8 || ys.len() > 8 {
                 return xs.len() == ys.len()
                     && xs
                         .iter()
                         .zip(ys.iter())
-                        .all(|(x, y)| go(u, x, y, bindings, eff_bindings, ctx));
+                        .all(|(x, y)| go(u, x, y, bindings, eff_bindings, ctx, canon_deps));
             }
             let mut fixed_xs: Vec<&Ty> = Vec::new();
             let mut unbound_vars: Vec<usize> = Vec::new();
@@ -3923,6 +3993,7 @@ impl Unifier {
                 eff_bindings: &mut [Option<EffectRow>],
                 budget: &mut usize,
                 ctx: &mut RepWalkCtx,
+                canon_deps: &mut Option<&mut Vec<(String, bool)>>,
             ) -> bool {
                 if *budget == 0 || ctx.budget == 0 {
                     return false;
@@ -3980,11 +4051,12 @@ impl Unifier {
                 }
                 let saved_b = bindings.to_vec();
                 let saved_e = eff_bindings.to_vec();
+                let saved_cd = canon_deps.as_ref().map(|d| d.len());
                 for j in 0..ys.len() {
                     if used[j] {
                         continue;
                     }
-                    if go(u, fixed_xs[fi], &ys[j], bindings, eff_bindings, ctx) {
+                    if go(u, fixed_xs[fi], &ys[j], bindings, eff_bindings, ctx, canon_deps) {
                         used[j] = true;
                         if bt(
                             u,
@@ -3998,6 +4070,7 @@ impl Unifier {
                             eff_bindings,
                             budget,
                             ctx,
+                            canon_deps,
                         ) {
                             return true;
                         }
@@ -4005,6 +4078,9 @@ impl Unifier {
                     }
                     bindings.clone_from_slice(&saved_b);
                     eff_bindings.clone_from_slice(&saved_e);
+                    if let (Some(d), Some(n)) = (canon_deps.as_deref_mut(), saved_cd) {
+                        d.truncate(n);
+                    }
                 }
                 false
             }
@@ -4020,10 +4096,19 @@ impl Unifier {
                 eff_bindings,
                 &mut budget,
                 ctx,
+                canon_deps,
             )
         }
 
-        if !go(self, template, target, &mut bindings, &mut eff_bindings, &mut ctx) {
+        if !go(
+            self,
+            template,
+            target,
+            &mut bindings,
+            &mut eff_bindings,
+            &mut ctx,
+            &mut canon_deps,
+        ) {
             return None;
         }
         let ty_vec: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<_>>>()?;

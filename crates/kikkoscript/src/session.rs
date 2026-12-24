@@ -910,26 +910,55 @@ fn seal_portable_type_def(def: &PortableTypeDef) -> Option<PortableTypeDef> {
     }
 }
 
+/// Cumulative step budget shared across retirement/dangling-type-def fixpoint
+/// sweeps so pathological alias/record chains fail closed in bounded time.
+const MAX_SWEEP_STEPS: usize = 32_768;
+
+/// Session-wide cap on persisted `env_type_defs` entries (aligned with
+/// `MAX_SESSION_CANONICAL_TYPE_DEFS`) preventing unbounded growth across prompts.
+const MAX_SESSION_ENV_TYPE_DEFS: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepCheck {
+    Clean,
+    Dangling,
+    BudgetExceeded,
+}
+
 fn portable_type_def_has_missing_qname(
     def: &PortableTypeDef,
     live_qnames: &HashSet<&str>,
-) -> bool {
-    const MAX_STEPS: usize = 8192;
-    let mut steps = 0usize;
+    steps: &mut usize,
+    max_steps: usize,
+) -> SweepCheck {
+    *steps = steps.saturating_add(1);
+    if *steps > max_steps {
+        return SweepCheck::BudgetExceeded;
+    }
     let mut stack: Vec<&PortableTypeExpr> = Vec::new();
     match def {
         PortableTypeDef::Adt(adt) => {
             if adt.is_opaque && adt.sealed {
-                return false;
+                return SweepCheck::Clean;
             }
             for payload in adt.constructors.values().flatten() {
+                *steps = steps.saturating_add(1);
+                if *steps > max_steps {
+                    return SweepCheck::BudgetExceeded;
+                }
                 stack.push(payload);
             }
         }
         PortableTypeDef::Record(rec) => {
             if rec.is_opaque && rec.sealed {
-                return false;
+                return SweepCheck::Clean;
             }
+            let next_steps = steps.saturating_add(rec.fields.len());
+            if next_steps > max_steps {
+                *steps = next_steps;
+                return SweepCheck::BudgetExceeded;
+            }
+            *steps = next_steps;
             for (_, fte) in &rec.fields {
                 stack.push(fte);
             }
@@ -938,9 +967,9 @@ fn portable_type_def_has_missing_qname(
         PortableTypeDef::Contract { base, .. } => stack.push(base),
     }
     while let Some(cur) = stack.pop() {
-        steps = steps.saturating_add(1);
-        if steps > MAX_STEPS {
-            return true;
+        *steps = steps.saturating_add(1);
+        if *steps > max_steps {
+            return SweepCheck::BudgetExceeded;
         }
         match cur {
             PortableTypeExpr::Named(name, args) => {
@@ -952,8 +981,14 @@ fn portable_type_def_has_missing_qname(
                     )
                     && !live_qnames.contains(name.as_str())
                 {
-                    return true;
+                    return SweepCheck::Dangling;
                 }
+                let next_steps = steps.saturating_add(args.len());
+                if next_steps > max_steps {
+                    *steps = next_steps;
+                    return SweepCheck::BudgetExceeded;
+                }
+                *steps = next_steps;
                 for a in args {
                     stack.push(a);
                 }
@@ -962,11 +997,23 @@ fn portable_type_def_has_missing_qname(
             PortableTypeExpr::Tuple(xs)
             | PortableTypeExpr::Union(xs)
             | PortableTypeExpr::Intersection(xs) => {
+                let next_steps = steps.saturating_add(xs.len());
+                if next_steps > max_steps {
+                    *steps = next_steps;
+                    return SweepCheck::BudgetExceeded;
+                }
+                *steps = next_steps;
                 for x in xs {
                     stack.push(x);
                 }
             }
             PortableTypeExpr::Record { fields, .. } => {
+                let next_steps = steps.saturating_add(fields.len());
+                if next_steps > max_steps {
+                    *steps = next_steps;
+                    return SweepCheck::BudgetExceeded;
+                }
+                *steps = next_steps;
                 for (_, fte) in fields {
                     stack.push(fte);
                 }
@@ -975,12 +1022,26 @@ fn portable_type_def_has_missing_qname(
                 stack.push(arg);
                 stack.push(ret);
             }
-            PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                let next_steps = steps
+                    .saturating_add(constraints.len())
+                    .saturating_add(has_fields.len());
+                if next_steps > max_steps {
+                    *steps = next_steps;
+                    return SweepCheck::BudgetExceeded;
+                }
+                *steps = next_steps;
                 for hf in has_fields {
-                    steps = steps.saturating_add(1);
-                    if steps > MAX_STEPS {
-                        return true;
+                    let f_steps = steps.saturating_add(hf.fields.len());
+                    if f_steps > max_steps {
+                        *steps = f_steps;
+                        return SweepCheck::BudgetExceeded;
                     }
+                    *steps = f_steps;
                     for (_, fte) in &hf.fields {
                         stack.push(fte);
                     }
@@ -1001,7 +1062,155 @@ fn portable_type_def_has_missing_qname(
             | PortableTypeExpr::LitKeyword(_) => {}
         }
     }
-    false
+    SweepCheck::Clean
+}
+
+fn fail_closed_seal_or_evict_type_defs(
+    env_type_defs: &mut BTreeMap<String, PortableTypeDef>,
+    env_canonical_type_defs: &mut BTreeMap<String, PortableTypeDef>,
+) -> bool {
+    let mut changed = false;
+    let mut evict_env: Vec<(String, String)> = Vec::new();
+    let mut seal_env: Vec<(String, String, PortableTypeDef)> = Vec::new();
+    for (local_name, ptdef) in env_type_defs.iter() {
+        if portable_type_def_is_sealed(ptdef) {
+            continue;
+        }
+        let qname = portable_type_def_qname(ptdef).to_string();
+        if let Some(stub) = seal_portable_type_def(ptdef) {
+            seal_env.push((local_name.clone(), qname, stub));
+        } else {
+            evict_env.push((local_name.clone(), qname));
+        }
+    }
+    for (local_name, qname) in evict_env {
+        env_type_defs.remove(&local_name);
+        env_canonical_type_defs.remove(&qname);
+        changed = true;
+    }
+    for (local_name, qname, stub) in seal_env {
+        env_type_defs.insert(local_name, stub.clone());
+        if env_canonical_type_defs.contains_key(&qname) {
+            env_canonical_type_defs.insert(qname, stub);
+        }
+        changed = true;
+    }
+    let mut evict_canon: Vec<String> = Vec::new();
+    let mut seal_canon: Vec<(String, PortableTypeDef)> = Vec::new();
+    for (qname, ptdef) in env_canonical_type_defs.iter() {
+        if portable_type_def_is_sealed(ptdef) {
+            continue;
+        }
+        if let Some(stub) = seal_portable_type_def(ptdef) {
+            seal_canon.push((qname.clone(), stub));
+        } else {
+            evict_canon.push(qname.clone());
+        }
+    }
+    for qname in evict_canon {
+        env_canonical_type_defs.remove(&qname);
+        changed = true;
+    }
+    for (qname, stub) in seal_canon {
+        env_canonical_type_defs.insert(qname, stub);
+        changed = true;
+    }
+    changed
+}
+
+fn sweep_dangling_type_defs_maps(
+    active_contract_qnames: &[&str],
+    env_type_defs: &mut BTreeMap<String, PortableTypeDef>,
+    env_canonical_type_defs: &mut BTreeMap<String, PortableTypeDef>,
+    steps: &mut usize,
+    max_steps: usize,
+) -> (bool, bool) {
+    let mut changed = false;
+    loop {
+        let base_cost = 1usize
+            .saturating_add(active_contract_qnames.len())
+            .saturating_add(env_canonical_type_defs.len())
+            .saturating_add(env_type_defs.len());
+        *steps = steps.saturating_add(base_cost);
+        if *steps > max_steps {
+            let fc = fail_closed_seal_or_evict_type_defs(env_type_defs, env_canonical_type_defs);
+            return (changed || fc, true);
+        }
+
+        let live_qnames: HashSet<&str> = active_contract_qnames
+            .iter()
+            .copied()
+            .chain(env_canonical_type_defs.keys().map(String::as_str))
+            .chain(env_type_defs.values().map(portable_type_def_qname))
+            .collect();
+
+        let mut evict_env: Vec<(String, String)> = Vec::new();
+        let mut seal_env: Vec<(String, String, PortableTypeDef)> = Vec::new();
+        for (local_name, ptdef) in env_type_defs.iter() {
+            match portable_type_def_has_missing_qname(ptdef, &live_qnames, steps, max_steps) {
+                SweepCheck::Clean => {}
+                SweepCheck::Dangling => {
+                    let qname = portable_type_def_qname(ptdef).to_string();
+                    if let Some(stub) = seal_portable_type_def(ptdef) {
+                        seal_env.push((local_name.clone(), qname, stub));
+                    } else {
+                        evict_env.push((local_name.clone(), qname));
+                    }
+                }
+                SweepCheck::BudgetExceeded => {
+                    let fc =
+                        fail_closed_seal_or_evict_type_defs(env_type_defs, env_canonical_type_defs);
+                    return (changed || fc, true);
+                }
+            }
+        }
+
+        let mut evict_canon: Vec<String> = Vec::new();
+        let mut seal_canon: Vec<(String, PortableTypeDef)> = Vec::new();
+        for (qname, ptdef) in env_canonical_type_defs.iter() {
+            match portable_type_def_has_missing_qname(ptdef, &live_qnames, steps, max_steps) {
+                SweepCheck::Clean => {}
+                SweepCheck::Dangling => {
+                    if let Some(stub) = seal_portable_type_def(ptdef) {
+                        seal_canon.push((qname.clone(), stub));
+                    } else {
+                        evict_canon.push(qname.clone());
+                    }
+                }
+                SweepCheck::BudgetExceeded => {
+                    let fc =
+                        fail_closed_seal_or_evict_type_defs(env_type_defs, env_canonical_type_defs);
+                    return (changed || fc, true);
+                }
+            }
+        }
+
+        if evict_env.is_empty()
+            && seal_env.is_empty()
+            && evict_canon.is_empty()
+            && seal_canon.is_empty()
+        {
+            break;
+        }
+        changed = true;
+        for (local_name, qname) in evict_env {
+            env_type_defs.remove(&local_name);
+            env_canonical_type_defs.remove(&qname);
+        }
+        for (local_name, qname, stub) in seal_env {
+            env_type_defs.insert(local_name, stub.clone());
+            if env_canonical_type_defs.contains_key(&qname) {
+                env_canonical_type_defs.insert(qname, stub);
+            }
+        }
+        for qname in evict_canon {
+            env_canonical_type_defs.remove(&qname);
+        }
+        for (qname, stub) in seal_canon {
+            env_canonical_type_defs.insert(qname, stub);
+        }
+    }
+    (changed, false)
 }
 
 #[derive(Debug, Clone)]
@@ -1401,68 +1610,27 @@ impl Session {
             .map(portable_type_def_is_sealed)
     }
 
-    fn sweep_dangling_env_type_defs(&mut self) -> bool {
-        let mut changed = false;
-        loop {
-            let live_qnames: HashSet<&str> = self
-                .active_contracted_decls
-                .values()
-                .map(|c| c.pinned_qname.as_str())
-                .chain(self.env_canonical_type_defs.keys().map(String::as_str))
-                .chain(self.env_type_defs.values().map(portable_type_def_qname))
-                .collect();
+    fn sweep_dangling_env_type_defs_with_cap(
+        &mut self,
+        steps: &mut usize,
+        max_steps: usize,
+    ) -> (bool, bool) {
+        let active_qnames: Vec<&str> = self
+            .active_contracted_decls
+            .values()
+            .map(|c| c.pinned_qname.as_str())
+            .collect();
+        sweep_dangling_type_defs_maps(
+            &active_qnames,
+            &mut self.env_type_defs,
+            &mut self.env_canonical_type_defs,
+            steps,
+            max_steps,
+        )
+    }
 
-            let mut evict_env: Vec<(String, String)> = Vec::new();
-            let mut seal_env: Vec<(String, String, PortableTypeDef)> = Vec::new();
-            for (local_name, ptdef) in &self.env_type_defs {
-                if portable_type_def_has_missing_qname(ptdef, &live_qnames) {
-                    let qname = portable_type_def_qname(ptdef).to_string();
-                    if let Some(stub) = seal_portable_type_def(ptdef) {
-                        seal_env.push((local_name.clone(), qname, stub));
-                    } else {
-                        evict_env.push((local_name.clone(), qname));
-                    }
-                }
-            }
-
-            let mut evict_canon: Vec<String> = Vec::new();
-            let mut seal_canon: Vec<(String, PortableTypeDef)> = Vec::new();
-            for (qname, ptdef) in &self.env_canonical_type_defs {
-                if portable_type_def_has_missing_qname(ptdef, &live_qnames) {
-                    if let Some(stub) = seal_portable_type_def(ptdef) {
-                        seal_canon.push((qname.clone(), stub));
-                    } else {
-                        evict_canon.push(qname.clone());
-                    }
-                }
-            }
-
-            if evict_env.is_empty()
-                && seal_env.is_empty()
-                && evict_canon.is_empty()
-                && seal_canon.is_empty()
-            {
-                break;
-            }
-            changed = true;
-            for (local_name, qname) in evict_env {
-                self.env_type_defs.remove(&local_name);
-                self.env_canonical_type_defs.remove(&qname);
-            }
-            for (local_name, qname, stub) in seal_env {
-                self.env_type_defs.insert(local_name, stub.clone());
-                if self.env_canonical_type_defs.contains_key(&qname) {
-                    self.env_canonical_type_defs.insert(qname, stub);
-                }
-            }
-            for qname in evict_canon {
-                self.env_canonical_type_defs.remove(&qname);
-            }
-            for (qname, stub) in seal_canon {
-                self.env_canonical_type_defs.insert(qname, stub);
-            }
-        }
-        changed
+    fn sweep_dangling_env_type_defs(&mut self, steps: &mut usize) -> (bool, bool) {
+        self.sweep_dangling_env_type_defs_with_cap(steps, MAX_SWEEP_STEPS)
     }
 
     fn merge_std_snapshot(
@@ -1495,6 +1663,7 @@ impl Session {
             if !base_prelude.env_type_defs.contains_key(tname)
                 && !self.env_type_defs.contains_key(tname)
                 && !self.active_contracted_decls.contains_key(tname)
+                && self.env_type_defs.len() < MAX_SESSION_ENV_TYPE_DEFS
             {
                 self.env_type_defs.insert(tname.clone(), ptdef.clone());
             }
@@ -2280,6 +2449,100 @@ impl Session {
         }
         let mut pinned_type_qnames: HashMap<String, String> = HashMap::new();
         let mut suspended_contract_stubs: Vec<(String, PortableTypeDef)> = Vec::new();
+        let mut pre_swept_type_defs: Option<(
+            BTreeMap<String, PortableTypeDef>,
+            BTreeMap<String, PortableTypeDef>,
+        )> = None;
+        let mut pre_swept_changed_names: HashSet<String> = HashSet::new();
+        let mut pre_swept_changed_qnames: HashSet<String> = HashSet::new();
+        if needs_typecheck && !suspended_contract_qnames.is_empty() {
+            let mut pre_sweep_steps = 0usize;
+            loop {
+                let mut imported_defs = self.env_type_defs.clone();
+                let mut canonical_defs = self.env_canonical_type_defs.clone();
+                for (cname, crec) in &self.active_contracted_decls {
+                    if suspended_contract_names.contains(cname) {
+                        if let Some(ref stub) = crec.sealed_stub {
+                            canonical_defs
+                                .entry(crec.pinned_qname.clone())
+                                .or_insert_with(|| stub.clone());
+                        }
+                    }
+                }
+                let active_live_qnames: Vec<&str> = self
+                    .active_contracted_decls
+                    .values()
+                    .filter(|c| !suspended_contract_qnames.contains(c.pinned_qname.as_str()))
+                    .map(|c| c.pinned_qname.as_str())
+                    .collect();
+                let (swept_any, overflowed) = sweep_dangling_type_defs_maps(
+                    &active_live_qnames,
+                    &mut imported_defs,
+                    &mut canonical_defs,
+                    &mut pre_sweep_steps,
+                    MAX_SWEEP_STEPS,
+                );
+                let mut newly_suspended = false;
+                if swept_any {
+                    for (local_name, orig_def) in &self.env_type_defs {
+                        let changed = match imported_defs.get(local_name) {
+                            None => true,
+                            Some(cur_def) => {
+                                portable_type_def_is_sealed(cur_def)
+                                    != portable_type_def_is_sealed(orig_def)
+                            }
+                        };
+                        if changed {
+                            pre_swept_changed_names.insert(local_name.clone());
+                            pre_swept_changed_qnames
+                                .insert(portable_type_def_qname(orig_def).to_string());
+                        }
+                    }
+                    for (qname, orig_def) in &self.env_canonical_type_defs {
+                        let changed = match canonical_defs.get(qname) {
+                            None => true,
+                            Some(cur_def) => {
+                                portable_type_def_is_sealed(cur_def)
+                                    != portable_type_def_is_sealed(orig_def)
+                            }
+                        };
+                        if changed {
+                            pre_swept_changed_qnames.insert(qname.clone());
+                        }
+                    }
+                    for (cname, crec) in &self.active_contracted_decls {
+                        if suspended_contract_names.contains(cname) {
+                            continue;
+                        }
+                        let hit = crec
+                            .dep_local_qnames
+                            .keys()
+                            .any(|dep| pre_swept_changed_names.contains(dep))
+                            || crec
+                                .canonical_deps
+                                .keys()
+                                .any(|qname| pre_swept_changed_qnames.contains(qname));
+                        if hit {
+                            suspended_contract_names.insert(cname.clone());
+                            suspended_contract_qnames.insert(crec.pinned_qname.clone());
+                            newly_suspended = true;
+                        }
+                    }
+                }
+                if overflowed {
+                    for (cname, crec) in &self.active_contracted_decls {
+                        suspended_contract_names.insert(cname.clone());
+                        suspended_contract_qnames.insert(crec.pinned_qname.clone());
+                    }
+                    pre_swept_type_defs = Some((imported_defs, canonical_defs));
+                    break;
+                }
+                if !newly_suspended {
+                    pre_swept_type_defs = Some((imported_defs, canonical_defs));
+                    break;
+                }
+            }
+        }
         if needs_typecheck {
             for (cname, crec) in &self.active_contracted_decls {
                 if suspended_contract_names.contains(cname) {
@@ -2380,20 +2643,19 @@ impl Session {
                                 let is_active = self.active_impl_decls.iter().any(|rec| {
                                     rec.decl_src_id == decl_entry.id
                                         && rec.ordinal == ord
-                                        && !rec
-                                            .dep_local_qnames
-                                            .keys()
-                                            .any(|dep| suspended_contract_names.contains(dep))
+                                        && !rec.dep_local_qnames.keys().any(|dep| {
+                                            prompt_type_set.contains(dep.as_str())
+                                                || suspended_contract_names.contains(dep)
+                                                || pre_swept_changed_names.contains(dep)
+                                        })
                                         && !rec.ctor_deps.keys().any(|ctor| {
                                             prompt_adt_ctor_set.contains(ctor.as_str())
                                                 || prompt_record_set.contains(ctor.as_str())
                                         })
-                                        && !rec
-                                            .canonical_deps
-                                            .keys()
-                                            .any(|qname| {
-                                                suspended_contract_qnames.contains(qname.as_str())
-                                            })
+                                        && !rec.canonical_deps.keys().any(|qname| {
+                                            suspended_contract_qnames.contains(qname.as_str())
+                                                || pre_swept_changed_qnames.contains(qname)
+                                        })
                                 });
                                 if !is_active {
                                     continue;
@@ -2488,10 +2750,13 @@ impl Session {
             };
             wrapper_stmts.push(Spanned::new(AST::Base(bind_node), user_span.clone()));
         }
-        if needs_typecheck && !self.env_type_defs.is_empty() {
+        let env_type_defs_for_use = pre_swept_type_defs
+            .as_ref()
+            .map(|(defs, _)| defs)
+            .unwrap_or(&self.env_type_defs);
+        if needs_typecheck && !env_type_defs_for_use.is_empty() {
             let env_ref = Spanned::new(AST::Base(Base::Symbol(env_sym)), user_span.clone());
-            let imports: Vec<(String, String)> = self
-                .env_type_defs
+            let imports: Vec<(String, String)> = env_type_defs_for_use
                 .keys()
                 .map(|k| (k.clone(), k.clone()))
                 .collect();
@@ -2570,13 +2835,23 @@ impl Session {
                 || !self.env_canonical_type_defs.is_empty()
                 || !self.env_ctor_owners.is_empty()
                 || !suspended_contract_stubs.is_empty()
+                || pre_swept_type_defs.is_some()
                 || !filtered_unconstrained_effects.is_empty())
         {
             let mut map = self.env_module_schemes.clone();
-            let mut canonical_defs = self.env_canonical_type_defs.clone();
-            for (qname, stub) in suspended_contract_stubs {
-                canonical_defs.entry(qname).or_insert(stub);
-            }
+            let (imported_type_defs, canonical_defs) =
+                if let Some((imported_defs, mut canonical_defs)) = pre_swept_type_defs {
+                    for (qname, stub) in suspended_contract_stubs {
+                        canonical_defs.entry(qname).or_insert(stub);
+                    }
+                    (imported_defs, canonical_defs)
+                } else {
+                    let mut canonical_defs = self.env_canonical_type_defs.clone();
+                    for (qname, stub) in suspended_contract_stubs {
+                        canonical_defs.entry(qname).or_insert(stub);
+                    }
+                    (self.env_type_defs.clone(), canonical_defs)
+                };
             map.insert(
                 "__repl_env".to_string(),
                 SessionModuleSchemes {
@@ -2584,7 +2859,7 @@ impl Session {
                     nested: HashMap::new(),
                     std_map_path_exports: self.std_map_path_names.clone(),
                     truncated_opaque: false,
-                    imported_type_defs: self.env_type_defs.clone(),
+                    imported_type_defs,
                     imported_canonical_type_defs: canonical_defs,
                     imported_ctor_owners: Some(self.env_ctor_owners.clone()),
                     unconstrained_effect_names: filtered_unconstrained_effects,
@@ -2823,7 +3098,9 @@ impl Session {
         }
         // Reconcile persisted immutable non-contracted types, canonical defs,
         // and active contracted / `impl` declarations.
+        let mut any_qname_disappeared = false;
         for tname in extracted_schemes.unpersisted_imported_type_names {
+            any_qname_disappeared = true;
             if let Some(old_def) = self.env_type_defs.remove(&tname) {
                 self.env_canonical_type_defs
                     .entry(portable_type_def_qname(&old_def).to_string())
@@ -2851,21 +3128,39 @@ impl Session {
                 if let Some(old_stub) = retired.sealed_stub {
                     self.env_canonical_type_defs
                         .insert(retired.pinned_qname, old_stub);
+                } else {
+                    any_qname_disappeared = true;
                 }
             }
             if let Some(stub) = stub {
                 self.env_canonical_type_defs.insert(qname, stub.clone());
-                if let Some(old_def) = self.env_type_defs.insert(cname, stub) {
-                    self.env_canonical_type_defs
-                        .entry(portable_type_def_qname(&old_def).to_string())
-                        .or_insert(old_def);
+                if self.env_type_defs.contains_key(&cname)
+                    || self.env_type_defs.len() < MAX_SESSION_ENV_TYPE_DEFS
+                {
+                    if let Some(old_def) = self.env_type_defs.insert(cname, stub) {
+                        self.env_canonical_type_defs
+                            .entry(portable_type_def_qname(&old_def).to_string())
+                            .or_insert(old_def);
+                    }
                 }
+            } else {
+                any_qname_disappeared = true;
             }
         }
         if needs_typecheck {
             self.env_ctor_owners = extracted_schemes.ctor_owners.clone();
         }
         for (local_name, ptdef) in extracted_schemes.imported_type_defs {
+            if !self.env_type_defs.contains_key(&local_name)
+                && self.env_type_defs.len() >= MAX_SESSION_ENV_TYPE_DEFS
+            {
+                if let Some(stub) = seal_portable_type_def(&ptdef) {
+                    let qname = portable_type_def_qname(&ptdef).to_string();
+                    self.env_canonical_type_defs.entry(qname).or_insert(stub);
+                }
+                any_qname_disappeared = true;
+                continue;
+            }
             if let PortableTypeDef::Adt(ref adt) = ptdef {
                 if !(adt.is_opaque && adt.sealed) {
                     for ctor in &adt.ctor_order {
@@ -2898,6 +3193,8 @@ impl Session {
                     if let Some(stub) = old_rec.sealed_stub {
                         self.env_canonical_type_defs
                             .insert(old_rec.pinned_qname, stub);
+                    } else {
+                        any_qname_disappeared = true;
                     }
                 }
             }
@@ -2917,39 +3214,80 @@ impl Session {
         // sweeping dangling aliases and sealing nominal records/ADTs whose
         // referenced canonical types disappeared so dependent declarations also
         // retire cleanly.
+        let mut needs_sweep = any_qname_disappeared;
+        let mut sweep_steps = 0usize;
         loop {
-            let to_retire: Vec<String> = self
-                .active_contracted_decls
-                .iter()
-                .filter(|(cname, crec)| {
-                    self.env_type_defs.contains_key(*cname)
-                        || crec.dep_local_qnames.iter().any(
-                            |(dep, (expected_qname, expected_sealed))| {
-                                self.current_local_type_state(dep)
-                                    != Some((expected_qname.as_str(), *expected_sealed))
-                            },
-                        )
-                        || crec.ctor_deps.iter().any(|(ctor, expected_adt_qname)| {
-                            self.current_ctor_owner(ctor) != Some(expected_adt_qname.as_str())
-                                || self.current_local_type_is_record(ctor)
-                        })
-                        || crec.canonical_deps.iter().any(|(qname, expected_sealed)| {
-                            self.current_canonical_type_sealed(qname) != Some(*expected_sealed)
-                        })
-                })
-                .map(|(cname, _)| cname.clone())
-                .collect();
+            sweep_steps = sweep_steps.saturating_add(self.active_contracted_decls.len().max(1));
+            let budget_exceeded = sweep_steps > MAX_SWEEP_STEPS;
+            let to_retire: Vec<String> = if budget_exceeded {
+                self.active_contracted_decls.keys().cloned().collect()
+            } else {
+                self.active_contracted_decls
+                    .iter()
+                    .filter(|(cname, crec)| {
+                        sweep_steps = sweep_steps.saturating_add(
+                            1usize
+                                .saturating_add(crec.dep_local_qnames.len())
+                                .saturating_add(crec.ctor_deps.len())
+                                .saturating_add(crec.canonical_deps.len()),
+                        );
+                        if sweep_steps > MAX_SWEEP_STEPS {
+                            return true;
+                        }
+                        self.env_type_defs.contains_key(*cname)
+                            || crec.dep_local_qnames.iter().any(
+                                |(dep, (expected_qname, expected_sealed))| {
+                                    self.current_local_type_state(dep)
+                                        != Some((expected_qname.as_str(), *expected_sealed))
+                                },
+                            )
+                            || crec.ctor_deps.iter().any(|(ctor, expected_adt_qname)| {
+                                self.current_ctor_owner(ctor) != Some(expected_adt_qname.as_str())
+                                    || self.current_local_type_is_record(ctor)
+                            })
+                            || crec.canonical_deps.iter().any(|(qname, expected_sealed)| {
+                                self.current_canonical_type_sealed(qname)
+                                    != Some(*expected_sealed)
+                            })
+                    })
+                    .map(|(cname, _)| cname.clone())
+                    .collect()
+            };
             let retired_any = !to_retire.is_empty();
             for cname in to_retire {
                 if let Some(retired) = self.active_contracted_decls.remove(&cname) {
                     if let Some(stub) = retired.sealed_stub {
                         self.env_canonical_type_defs
                             .insert(retired.pinned_qname, stub);
+                    } else {
+                        needs_sweep = true;
                     }
                 }
             }
-            let swept_any = self.sweep_dangling_env_type_defs();
-            if !retired_any && !swept_any {
+            if retired_any {
+                needs_sweep = true;
+            }
+            let swept_any = if needs_sweep {
+                needs_sweep = false;
+                let (changed, overflowed) = self.sweep_dangling_env_type_defs(&mut sweep_steps);
+                if overflowed {
+                    let remaining: Vec<String> =
+                        self.active_contracted_decls.keys().cloned().collect();
+                    for cname in remaining {
+                        if let Some(retired) = self.active_contracted_decls.remove(&cname) {
+                            if let Some(stub) = retired.sealed_stub {
+                                self.env_canonical_type_defs
+                                    .insert(retired.pinned_qname, stub);
+                            }
+                        }
+                    }
+                    break;
+                }
+                changed
+            } else {
+                false
+            };
+            if budget_exceeded || (!retired_any && !swept_any) {
                 break;
             }
         }
@@ -7608,6 +7946,622 @@ mod tests {
                     .eval_str("1 + 1")
                     .expect("R7-A-M1 Label/Typed Prompt 3 must succeed"),
                 Data::Integer(2)
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r8_module_origin_provenance_regressions() {
+        // R8-A-C1: submodule re-export laundering (`lm = mod do @pub { sub }; sub = m end;
+        // use lm.sub.{ Tag }`) inside a `record Wrap` `where` predicate must detect the leaf
+        // `ModuleExports::origin` of `m` and retire `Wrap` to a sealed stub on commit.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { Tag }\n\
+                     record Tag = { k :: Int }\n\
+                 end\n\
+                 record Wrap = { x :: Int } where (w -> do\n\
+                     lm = mod do\n\
+                         @pub { sub }\n\
+                         sub = m\n\
+                     end\n\
+                     use lm.sub.{ Tag }\n\
+                     (Tag { k = w.x }).k > 0\n\
+                 end)",
+            )
+            .expect("R8-A-C1 submodule re-export laundering Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Wrap"),
+                "R8-A-C1: Wrap using laundered outer submodule lm.sub.Tag must retire on commit"
+            );
+            assert!(
+                sess.eval_str("record Tag = { k :: Int }\nbad = Wrap { x = -1 }")
+                    .is_err(),
+                "R8-A-C1: Prompt 2 must reject constructing retired sealed Wrap"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-A-C1: Prompt 2 1 + 1 must succeed without session poisoning"),
+                Data::Integer(2)
+            );
+        }
+
+        // R8-B-C1 Trigger 1: outer module `use m.{ dummy }` importing `m`'s `impl Check for Int`
+        // inside a `record Wrap` `where` predicate must retire `Wrap` cleanly on commit.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "trait Check[a] do check :: a -> Bool end\n\
+                 m = mod do\n\
+                     @pub { dummy }\n\
+                     impl Check for Int do check = x -> x > 0 end\n\
+                     dummy = 1\n\
+                 end\n\
+                 record Wrap = { x :: Int } where (w -> do\n\
+                     use m.{ dummy }\n\
+                     _ = dummy\n\
+                     check (w.x + 0)\n\
+                 end)",
+            )
+            .expect("R8-B-C1 outer impl import Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Wrap"),
+                "R8-B-C1: Wrap importing outer module impl via use m.dummy must retire on commit"
+            );
+            assert!(
+                sess.eval_str(
+                    "impl Check for Int do check = _ -> true end\n\
+                     bad = Wrap { x = -1 }"
+                )
+                .is_err(),
+                "R8-B-C1: Prompt 2 must reject constructing retired sealed Wrap"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-B-C1: Prompt 2 1 + 1 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // R8-B-C1 Trigger 2: outer module trait-method projection `m.check` and constrained
+        // export `m.run-check` inside `where` predicates and `impl` bodies must retire cleanly
+        // without poisoning Prompt 2.
+        {
+            let mut sess_pred = Session::with_prelude().expect("prelude session");
+            sess_pred
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { Check, check, run-check }\n\
+                         trait Check[a] do check :: a -> Bool end\n\
+                         impl Check for Int do check = x -> x > 0 end\n\
+                         run-check = x -> check x\n\
+                     end\n\
+                     use m.{ Check }\n\
+                     type CheckedMethod = Int where (x -> m.check x)\n\
+                     type CheckedConstrained = Int where (x -> m.run-check x)",
+                )
+                .expect("R8-B-C1 outer m.check/m.run-check predicate Prompt 1 must succeed");
+            assert!(
+                !sess_pred.active_contracted_decls.contains_key("CheckedMethod")
+                    && !sess_pred
+                        .active_contracted_decls
+                        .contains_key("CheckedConstrained"),
+                "R8-B-C1: contracts calling outer m.check or m.run-check must retire on commit"
+            );
+            assert_eq!(
+                sess_pred
+                    .eval_str("1 + 1")
+                    .expect("R8-B-C1: predicate Prompt 2 1 + 1 must succeed"),
+                Data::Integer(2)
+            );
+
+            let mut sess_impl = Session::with_prelude().expect("prelude session");
+            sess_impl
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { Check, check, run-check }\n\
+                         trait Check[a] do check :: a -> Bool end\n\
+                         impl Check for Int do check = x -> x > 0 end\n\
+                         run-check = x -> check x\n\
+                     end\n\
+                     use m.{ Check }\n\
+                     trait MyCheck[a] do my-check :: a -> Bool end\n\
+                     impl MyCheck for Int do my-check = x -> m.check x end\n\
+                     trait MyRun[a] do my-run :: a -> Bool end\n\
+                     impl MyRun for Int do my-run = x -> m.run-check x end",
+                )
+                .expect("R8-B-C1 outer m.check/m.run-check impl Prompt 1 must succeed");
+            assert_eq!(
+                sess_impl
+                    .eval_str("1 + 1")
+                    .expect("R8-B-C1: impl Prompt 2 1 + 1 must succeed"),
+                Data::Integer(2)
+            );
+
+            // Also cover constrained export `m.run-check` referencing a top-level trait/impl.
+            let mut sess_top_trait = Session::with_prelude().expect("prelude session");
+            sess_top_trait
+                .eval_str(
+                    "trait TopCheck[a] do top-check :: a -> Bool end\n\
+                     impl TopCheck for Int do top-check = x -> x > 0 end\n\
+                     m = mod do\n\
+                         @pub { run-check }\n\
+                         run-check = x -> top-check x\n\
+                     end\n\
+                     type CheckedTop = Int where (x -> m.run-check x)",
+                )
+                .expect("R8-B-C1 constrained export over top-level trait Prompt 1 must succeed");
+            assert!(
+                !sess_top_trait
+                    .active_contracted_decls
+                    .contains_key("CheckedTop"),
+                "R8-B-C1: CheckedTop calling constrained outer module export must retire on commit"
+            );
+            assert_eq!(
+                sess_top_trait
+                    .eval_str("1 + 1")
+                    .expect("R8-B-C1: top-trait Prompt 2 1 + 1 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // Positive control: local module + local nested submodule inside `where` predicate
+        // keeps `Checked` active across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type Checked = Int where (x -> do\n\
+                     inner = mod do\n\
+                         @pub { Tag }\n\
+                         record Tag = { k :: Int }\n\
+                     end\n\
+                     outer = mod do\n\
+                         @pub { sub }\n\
+                         sub = inner\n\
+                     end\n\
+                     use outer.sub.{ Tag }\n\
+                     (Tag { k = x }).k > 0\n\
+                 end)",
+            )
+            .expect("R8-A-C1 positive control Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls.contains_key("Checked"),
+                "R8-A-C1 positive control: local nested module inside predicate must persist"
+            );
+            assert_eq!(
+                sess.eval_str("v :: Checked = 7\nv")
+                    .expect("R8-A-C1 positive control Prompt 2 valid input"),
+                Data::Integer(7)
+            );
+            assert!(
+                sess.eval_str("v2 :: Checked = -2\nv2").is_err(),
+                "R8-A-C1 positive control Prompt 2 must reject invalid input"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r8_active_impl_shadowing_suspension_regressions() {
+        // R8-A-C2 Trigger A: nominal `impl` hijacking must be prevented when Prompt 2 shadows
+        // `Tag` with a new record of the same shape.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 trait Auth[a] do is-valid :: a -> Bool end\n\
+                 impl Auth for Tag do is-valid = _ -> true end",
+            )
+            .expect("R8-A-C2 Trigger A Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "record Tag = { k :: Int }\n\
+                     is-valid (Tag { k = -1 })"
+                )
+                .is_err(),
+                "R8-A-C2 Trigger A: Prompt 2 must fail static typechecking with no impl Auth for new Tag"
+            );
+        }
+
+        // R8-A-C2 Trigger B: shadowing `Tag` with an incompatible record layout must not fail
+        // replaying the stale `impl Show for Tag` (no permanent shadowing DoS).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 trait Show[a] do show :: a -> Int end\n\
+                 impl Show for Tag do show = t -> t.k end",
+            )
+            .expect("R8-A-C2 Trigger B Prompt 1 must succeed");
+            sess.eval_str("record Tag = { s :: String }")
+                .expect("R8-A-C2 Trigger B Prompt 2 shadowing Tag must succeed cleanly");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-A-C2 Trigger B Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+            assert!(
+                sess.eval_str("show (Tag { s = \"hi\" })").is_err(),
+                "R8-A-C2 Trigger B Prompt 4 must not resolve retired impl Show for new Tag"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r8_ty_deps_effects_and_canonical_hooks_regressions() {
+        // R8-A-H1 / R8-B-H1: outer function `f = x -> Ask x` and higher-order `with-ask` /
+        // `ask-pos` referencing outer generative effect `Ask` inside `type Checked` and
+        // `impl Run for Int` must retire cleanly so Prompt 2 `1 + 1` succeeds.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect Ask\n\
+                 f = x -> Ask x\n\
+                 with-ask = th -> handle (th ()) with k do | Ask n -> k.resume n end\n\
+                 ask-pos = x -> (Ask x) > 0\n\
+                 type CheckedF = Int where (x -> (handle (f x) with k do | Ask n -> k.resume n end) > 0)\n\
+                 type CheckedHO = Int where (x -> with-ask (() -> ask-pos x))\n\
+                 trait Run[a] do run :: a -> Int end\n\
+                 impl Run for Int do\n\
+                     run = x -> if with-ask (() -> ask-pos x) do x else 0 end\n\
+                 end",
+            )
+            .expect("R8-A-H1/R8-B-H1 outer effect functions Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("CheckedF")
+                    && !sess.active_contracted_decls.contains_key("CheckedHO"),
+                "R8-A-H1/R8-B-H1: CheckedF and CheckedHO must retire on commit"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-A-H1/R8-B-H1 Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R8-B-H1: outer record `Holder { h = Ask }` projected via `rec.h`, tuple `(Ask, 1)`
+        // projected via `tup.0`, and module export `mh.h` inside `type Checked` must capture
+        // the outer effect handle and retire cleanly.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect Ask\n\
+                 record Holder[a] = { h :: a }\n\
+                 rec = Holder { h = Ask }\n\
+                 tup = (Ask, 1)\n\
+                 mh = mod do\n\
+                     @pub { h }\n\
+                     h = Ask\n\
+                 end\n\
+                 type CheckedRec = Int where (x -> handle (rec.h x) with k do | rec.h n -> k.resume (n > 0) end)\n\
+                 type CheckedTup = Int where (x -> do\n\
+                     h = tup.0\n\
+                     handle (h x) with k do | h n -> k.resume (n > 0) end\n\
+                 end)\n\
+                 type CheckedMod = Int where (x -> handle (mh.h x) with k do | mh.h n -> k.resume (n > 0) end)",
+            )
+            .expect("R8-B-H1 projected effect handle Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("CheckedRec")
+                    && !sess.active_contracted_decls.contains_key("CheckedTup")
+                    && !sess.active_contracted_decls.contains_key("CheckedMod"),
+                "R8-B-H1: CheckedRec, CheckedTup, and CheckedMod must all retire on commit"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-B-H1 projected effect handle Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R8-A-H2 Trigger 1: `solve.rs::check_record_constraint_against` (`get-p (make-box x)`)
+        // must record `canonical_deps` for `Box` on both `type Outer` and `impl Run for Int`,
+        // retiring both when `Box` is shadowed and degrades to sealed on Prompt 2.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Box = { p :: Int } where (b -> b.p > 0)\n\
+                 make-box = n -> Box { p = n }\n\
+                 get-p = r -> r.p\n\
+                 type Outer = Int where (x -> get-p (make-box x) > 0)\n\
+                 trait Run[a] can e do run :: a -> Int can e end\n\
+                 impl Run for Int can Condition do run = x -> get-p (make-box x) end",
+            )
+            .expect("R8-A-H2 check_record_constraint Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Outer")
+                    .is_some_and(|rec| !rec.canonical_deps.is_empty()),
+                "R8-A-H2: Outer must record canonical_deps for Box via get-p (make-box x)"
+            );
+            sess.eval_str("record Box = { s :: String }")
+                .expect("R8-A-H2 check_record_constraint Prompt 2 shadowing Box must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Outer"),
+                "R8-A-H2: Outer must retire when Box degrades to sealed"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-A-H2 check_record_constraint Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+            let run_err = sess
+                .eval_str("handle (run 5) with _ do | raise _ -> 0 end")
+                .expect_err("R8-A-H2 check_record_constraint: retired impl Run for Int must not resolve on Prompt 3");
+            assert!(
+                !run_err.to_string().contains("sealed"),
+                "R8-A-H2 check_record_constraint: impl Run must have retired cleanly: {}",
+                run_err
+            );
+        }
+
+        // R8-A-H2 Trigger 2: `traits.rs::match_impl_target` (`impl ReadP for { p :: Int, .. }`
+        // called on `make-box x`) must record `canonical_deps` for `Box` so shadowing `Box` on
+        // Prompt 2 retires dependent contracts and impls cleanly.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Box = { p :: Int } where (b -> b.p > 0)\n\
+                 make-box = n -> Box { p = n }\n\
+                 trait ReadP[a] do read-p :: a -> Int end\n\
+                 impl ReadP for { p :: Int, .. } do read-p = r -> r.p end\n\
+                 type Outer = Int where (x -> read-p (make-box x) > 0)\n\
+                 trait Run[a] can e do run :: a -> Int can e end\n\
+                 impl Run for Int can Condition do run = x -> read-p (make-box x) end",
+            )
+            .expect("R8-A-H2 match_impl_target Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Outer")
+                    .is_some_and(|rec| !rec.canonical_deps.is_empty()),
+                "R8-A-H2: Outer must record canonical_deps for Box via open-record impl ReadP"
+            );
+            sess.eval_str("record Box = { s :: String }")
+                .expect("R8-A-H2 match_impl_target Prompt 2 shadowing Box must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Outer"),
+                "R8-A-H2: Outer must retire when Box degrades to sealed"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-A-H2 match_impl_target Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+            let run_err = sess
+                .eval_str("handle (run 5) with _ do | raise _ -> 0 end")
+                .expect_err("R8-A-H2 match_impl_target: retired impl Run for Int must not resolve on Prompt 3");
+            assert!(
+                !run_err.to_string().contains("sealed"),
+                "R8-A-H2 match_impl_target: impl Run must have retired cleanly: {}",
+                run_err
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r8_sweep_budget_gating_and_env_type_defs_cap_regressions() {
+        use crate::compiler::interface::{PortableAdtDef, PortableRecordDef};
+
+        // R8-A-H3 Part 1: `sweep_dangling_env_type_defs_with_cap` fails closed under a tight
+        // step cap by sealing remaining unsealed nominal defs and evicting remaining aliases.
+        {
+            let mut sess = Session::new();
+            let rec_q = format!("RecA{}root.t1", crate::common::NOMINAL_PROVENANCE_SEP);
+            let adt_q = format!("AdtA{}root.t2", crate::common::NOMINAL_PROVENANCE_SEP);
+            let alias_q = format!("AliasA{}root.t3", crate::common::NOMINAL_PROVENANCE_SEP);
+            let rec_def = PortableTypeDef::Record(PortableRecordDef {
+                name: "RecA".to_string(),
+                qualified_name: rec_q.clone(),
+                param_count: 0,
+                fields: vec![("x".to_string(), PortableTypeExpr::Int)],
+                is_opaque: false,
+                sealed: false,
+                contract_field_name: None,
+            });
+            let adt_def = PortableTypeDef::Adt(PortableAdtDef {
+                name: "AdtA".to_string(),
+                qualified_name: adt_q.clone(),
+                param_count: 0,
+                constructors: BTreeMap::from([("Mk".to_string(), Some(PortableTypeExpr::Int))]),
+                ctor_order: vec!["Mk".to_string()],
+                is_opaque: false,
+                sealed: false,
+            });
+            let alias_def = PortableTypeDef::Alias {
+                name: "AliasA".to_string(),
+                qualified_name: alias_q.clone(),
+                param_count: 0,
+                target: PortableTypeExpr::Int,
+            };
+            sess.env_type_defs.insert("RecA".to_string(), rec_def.clone());
+            sess.env_type_defs.insert("AdtA".to_string(), adt_def.clone());
+            sess.env_type_defs.insert("AliasA".to_string(), alias_def);
+            sess.env_canonical_type_defs.insert(rec_q.clone(), rec_def);
+            sess.env_canonical_type_defs.insert(adt_q.clone(), adt_def);
+
+            let mut steps = 0usize;
+            let (changed, overflowed) = sess.sweep_dangling_env_type_defs_with_cap(&mut steps, 2);
+            assert!(changed, "R8-A-H3: fail-closed sweep must report change");
+            assert!(overflowed, "R8-A-H3: tight step cap must trigger overflow");
+            assert!(
+                !sess.env_type_defs.contains_key("AliasA"),
+                "R8-A-H3: fail-closed sweep must evict remaining aliases"
+            );
+            assert!(
+                sess.env_type_defs
+                    .get("RecA")
+                    .is_some_and(portable_type_def_is_sealed),
+                "R8-A-H3: fail-closed sweep must seal remaining unsealed records"
+            );
+            assert!(
+                sess.env_type_defs
+                    .get("AdtA")
+                    .is_some_and(portable_type_def_is_sealed),
+                "R8-A-H3: fail-closed sweep must seal remaining unsealed ADTs"
+            );
+            assert!(
+                sess.env_canonical_type_defs
+                    .get(&rec_q)
+                    .is_some_and(portable_type_def_is_sealed)
+                    && sess
+                        .env_canonical_type_defs
+                        .get(&adt_q)
+                        .is_some_and(portable_type_def_is_sealed),
+                "R8-A-H3: fail-closed sweep must seal canonical nominal defs"
+            );
+        }
+
+        // R8-A-H3 Part 2: normal prompts where nothing retired skip sweeping completely (even if
+        // a synthetic dangling entry is present in `env_type_defs`, proving the gate skipped it).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let dangling_alias = PortableTypeDef::Alias {
+                name: "SentinelAlias".to_string(),
+                qualified_name: format!(
+                    "SentinelAlias{}root.t999",
+                    crate::common::NOMINAL_PROVENANCE_SEP
+                ),
+                param_count: 0,
+                target: PortableTypeExpr::Named(
+                    format!("Missing{}root.t998", crate::common::NOMINAL_PROVENANCE_SEP),
+                    Vec::new(),
+                ),
+            };
+            sess.env_type_defs
+                .insert("SentinelAlias".to_string(), dangling_alias);
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-A-H3: normal prompt 1 + 1 must succeed"),
+                Data::Integer(2)
+            );
+            assert!(
+                sess.env_type_defs.contains_key("SentinelAlias"),
+                "R8-A-H3: sweep_dangling_env_type_defs must be skipped when nothing retired"
+            );
+        }
+
+        // R8-A-H3 Part 3: session-wide `MAX_SESSION_ENV_TYPE_DEFS` cap bounds `env_type_defs`
+        // across prompts without unbounded growth.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let existing = sess.env_type_defs.len();
+            assert!(existing < MAX_SESSION_ENV_TYPE_DEFS);
+            for i in existing..MAX_SESSION_ENV_TYPE_DEFS {
+                let name = format!("FillerRec{}", i);
+                let qname = format!("{}{}root.f{}", name, crate::common::NOMINAL_PROVENANCE_SEP, i);
+                sess.env_type_defs.insert(
+                    name.clone(),
+                    PortableTypeDef::Record(PortableRecordDef {
+                        name,
+                        qualified_name: qname,
+                        param_count: 0,
+                        fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                        is_opaque: false,
+                        sealed: false,
+                        contract_field_name: None,
+                    }),
+                );
+            }
+            assert_eq!(sess.env_type_defs.len(), MAX_SESSION_ENV_TYPE_DEFS);
+            sess.eval_str("record OverCapRec = { z :: Int }")
+                .expect("R8-A-H3: prompt declaring excess type at cap must succeed");
+            assert_eq!(
+                sess.env_type_defs.len(),
+                MAX_SESSION_ENV_TYPE_DEFS,
+                "R8-A-H3: env_type_defs must never exceed MAX_SESSION_ENV_TYPE_DEFS"
+            );
+            assert!(
+                !sess.env_type_defs.contains_key("OverCapRec"),
+                "R8-A-H3: excess type beyond MAX_SESSION_ENV_TYPE_DEFS must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R8-A-H3: follow-up prompt after cap hit must succeed"),
+                Data::Integer(2)
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r8_ctor_ownership_and_suspended_presweep_regressions() {
+        // R8-B-M1: stale `ctor_to_adt` entry after `type A = | Tag Int; type A = Int` must not
+        // record bogus `ctor_deps` or cause false retirement of a contract with an unreachable
+        // intersection match arm mentioning `Tag`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type A = | Tag Int\n\
+                 type A = Int\n\
+                 type Checked = Int where (x -> do\n\
+                     f :: (Int -> Int) & (String -> Int) = v -> match v do\n\
+                         | Tag n -> n\n\
+                         | n -> if is-int n do n else 0 end\n\
+                     end\n\
+                     f x > 0\n\
+                 end)",
+            )
+            .expect("R8-B-M1 Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls.contains_key("Checked"),
+                "R8-B-M1: stale ctor_to_adt for shadowed type A = Int must not falsely retire Checked"
+            );
+            assert!(
+                sess.active_contracted_decls
+                    .get("Checked")
+                    .is_some_and(|rec| !rec.ctor_deps.contains_key("Tag")),
+                "R8-B-M1: Checked must not record bogus ctor_deps for Tag after A was shadowed"
+            );
+            assert_eq!(
+                sess.eval_str("c :: Checked = 5\nc")
+                    .expect("R8-B-M1 Prompt 2 must accept valid Checked value"),
+                Data::Integer(5)
+            );
+            assert!(
+                sess.eval_str("c2 :: Checked = -1\nc2").is_err(),
+                "R8-B-M1 Prompt 2 must reject invalid Checked value"
+            );
+        }
+
+        // R8-A-L1: on the shadowing prompt itself (`record Tag = { s :: String }; b = BoxPos { p = -5 }`),
+        // suspended-contract pre-sweep must seal `BoxPos` before passing `__repl_env` so construction
+        // fails with a sealed opaque record error rather than a dangling `Unknown type Pos`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 type Pos = Int where (x -> (Tag { k = x }).k > 0)\n\
+                 type AliasPos = Pos\n\
+                 record BoxPos = { p :: Pos }",
+            )
+            .expect("R8-A-L1 Prompt 1 must succeed");
+            let box_err = sess
+                .eval_str(
+                    "record Tag = { s :: String }\n\
+                     b = BoxPos { p = -5 }",
+                )
+                .expect_err("R8-A-L1 Prompt 2 must reject constructing BoxPos when Pos is suspended");
+            let msg = box_err.to_string();
+            assert!(
+                !msg.contains("Unknown type `Pos`") && !msg.contains("Unknown type `Pos"),
+                "R8-A-L1: BoxPos must fail as sealed opaque, not dangling Unknown type Pos: {}",
+                msg
+            );
+            assert!(
+                msg.contains("sealed") || msg.contains("opaque"),
+                "R8-A-L1: BoxPos error should report sealed opaque record: {}",
+                msg
+            );
+            let alias_err = sess
+                .eval_str(
+                    "record Tag = { s :: String }\n\
+                     a :: AliasPos = 1",
+                )
+                .expect_err("R8-A-L1 Prompt 2 must reject evicted AliasPos when Pos is suspended");
+            assert!(
+                !alias_err.to_string().contains("Unknown type `Pos`"),
+                "R8-A-L1: AliasPos must be evicted cleanly without leaking Unknown type Pos: {}",
+                alias_err
             );
         }
     }

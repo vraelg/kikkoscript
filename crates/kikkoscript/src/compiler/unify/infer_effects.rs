@@ -470,6 +470,11 @@ impl Unifier {
                     };
                     match self.prune_ty(&eff_handle_ty) {
                         Ty::EffectHandle { tag, arg, ret } => {
+                            if !self.scopes.session_dep_capture_stack.is_empty() {
+                                self.record_session_effect_tag_lookup(&tag);
+                                self.record_session_ty_deps(&arg);
+                                self.record_session_ty_deps(&ret);
+                            }
                             let mut bound = Vec::new();
                             if let Err(err) = self.bind_pattern(&arm.pattern, &arg, &mut bound, true) {
                                 if entered_skolem_level {

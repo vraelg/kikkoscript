@@ -208,11 +208,7 @@ impl Unifier {
             )
         })?;
         let ty = self.instantiate_at_site(sym, &scheme, span)?;
-        if !self.scopes.session_dep_capture_stack.is_empty() {
-            if let Ty::EffectHandle { tag, .. } = self.prune_ty(&ty) {
-                self.record_session_effect_tag_lookup(&tag);
-            }
-        }
+        self.record_session_ty_deps(&ty);
         Ok(ty)
     }
 
@@ -660,63 +656,73 @@ impl Unifier {
         }
         // Preserve polymorphic schemes (and trait constraints) when projecting
         // directly from a statically known module (e.g. `m.id 1`, `m.describe 42`).
-        if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
-            if let Some(ref mut st) = self.trackers.side_table {
-                st.field_resolutions.insert(
-                    span.key(),
-                    super::RawFieldResolution::ModuleExport {
-                        field: field.to_string(),
-                        scheme: scheme.clone(),
-                    },
-                );
-            }
-            if scheme.trait_bounds.is_empty() {
-                let inst_ty = self.instantiate(&scheme, span)?;
-                if !self.scopes.session_dep_capture_stack.is_empty() {
-                    if let Ty::EffectHandle { tag, .. } = self.prune_ty(&inst_ty) {
-                        self.record_session_effect_tag_lookup(&tag);
-                    }
+        if let Some(exports) = self.lookup_module_exports(rec).cloned() {
+            if let Some(scheme) = exports.schemes.get(field).cloned() {
+                if let Some(ref mut st) = self.trackers.side_table {
+                    st.field_resolutions.insert(
+                        span.key(),
+                        super::RawFieldResolution::ModuleExport {
+                            field: field.to_string(),
+                            scheme: scheme.clone(),
+                        },
+                    );
                 }
-                return Ok(inst_ty);
-            }
-            let (inst_ty, ty_subst, row_subst) = self.instantiate_core(&scheme, span)?;
-            let is_trait_method = self
-                .lookup_module_exports(rec)
-                .and_then(|exports| exports.traits.method_to_trait.get(field).cloned());
-            let field_key = span.key();
-            if let Some((trait_name, method_name)) = is_trait_method {
-                let bound = &scheme.trait_bounds[0];
-                let inst_bound_ty = super::traits::instantiate_bound_target(bound, &ty_subst);
-                let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
-                let cid = self.push_wanted_constraint(
-                    trait_name,
-                    inst_bound_ty,
-                    inst_eff,
-                    span.clone(),
-                    Some(method_name.clone()),
-                    Some(inst_ty.clone()),
-                );
-                self.traits.trait_plan
-                    .field_method_sites
-                    .insert(field_key, (method_name, super::DictExpr::Deferred(cid)));
-            } else {
-                let mut args = Vec::with_capacity(scheme.trait_bounds.len());
-                for bound in &scheme.trait_bounds {
+                let is_trait_method = exports.traits.method_to_trait.get(field).cloned();
+                if scheme.trait_bounds.is_empty() {
+                    let inst_ty = self.instantiate(&scheme, span)?;
+                    if !self.scopes.session_dep_capture_stack.is_empty() {
+                        if is_trait_method.is_some() {
+                            self.record_outer_user_module_use(&exports);
+                        }
+                        self.record_session_ty_deps(&inst_ty);
+                    }
+                    return Ok(inst_ty);
+                }
+                let (inst_ty, ty_subst, row_subst) = self.instantiate_core(&scheme, span)?;
+                if !self.scopes.session_dep_capture_stack.is_empty() {
+                    self.record_outer_user_module_use(&exports);
+                    self.record_session_ty_deps(&inst_ty);
+                }
+                let field_key = span.key();
+                if let Some((trait_name, method_name)) = is_trait_method {
+                    let bound = &scheme.trait_bounds[0];
                     let inst_bound_ty = super::traits::instantiate_bound_target(bound, &ty_subst);
                     let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                     let cid = self.push_wanted_constraint(
-                        bound.trait_name.clone(),
+                        trait_name,
                         inst_bound_ty,
                         inst_eff,
                         span.clone(),
-                        None,
+                        Some(method_name.clone()),
                         Some(inst_ty.clone()),
                     );
-                    args.push(super::DictExpr::Deferred(cid));
+                    self.traits
+                        .trait_plan
+                        .field_method_sites
+                        .insert(field_key, (method_name, super::DictExpr::Deferred(cid)));
+                } else {
+                    let mut args = Vec::with_capacity(scheme.trait_bounds.len());
+                    for bound in &scheme.trait_bounds {
+                        let inst_bound_ty =
+                            super::traits::instantiate_bound_target(bound, &ty_subst);
+                        let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
+                        let cid = self.push_wanted_constraint(
+                            bound.trait_name.clone(),
+                            inst_bound_ty,
+                            inst_eff,
+                            span.clone(),
+                            None,
+                            Some(inst_ty.clone()),
+                        );
+                        args.push(super::DictExpr::Deferred(cid));
+                    }
+                    self.traits
+                        .trait_plan
+                        .field_call_sites
+                        .insert(field_key, args);
                 }
-                self.traits.trait_plan.field_call_sites.insert(field_key, args);
+                return Ok(inst_ty);
             }
-            return Ok(inst_ty);
         }
         if let Ok(tuple_idx) = field.parse::<usize>() {
             let rec_ty = self.infer(rec, eff)?;
@@ -733,6 +739,7 @@ impl Unifier {
                     elem_ty
                 }
             };
+            self.record_session_ty_deps(&elem_ty);
             if let Some(ref mut st) = self.trackers.side_table {
                 st.field_resolutions.insert(
                     span.key(),
@@ -751,6 +758,7 @@ impl Unifier {
             span,
         )?;
         self.unify(&rec_ty, &expected, span)?;
+        self.record_session_ty_deps(&field_ty);
         self.trackers.field_access_sites
             .push((span.key(), rec_ty, field.to_string()));
         if let Some(ref mut st) = self.trackers.side_table {
@@ -998,16 +1006,8 @@ impl Unifier {
             // `SessionModuleSchemes`, so importing them inside a top-level
             // session contract or `impl` from an outer user module fails closed
             // and retires cleanly on commit rather than poisoning later prompts.
-            if imported_any_decl && !self.scopes.session_dep_capture_stack.is_empty() {
-                if let Some((root_sym, _)) = mod_path {
-                    if !self.is_builtin_or_env_mod_sym(root_sym) {
-                        for frame in &mut self.scopes.session_dep_capture_stack {
-                            if !frame.locally_declared_mod_syms.contains(&root_sym) {
-                                frame.overflowed = true;
-                            }
-                        }
-                    }
-                }
+            if imported_any_decl {
+                self.record_outer_user_module_use(&exports);
             }
         }
         Ok(Ty::Unit)
@@ -1043,10 +1043,6 @@ impl Unifier {
             cur = cur.nested.get(seg)?;
         }
         Some(cur)
-    }
-
-    pub(super) fn lookup_module_field_scheme(&self, rec: &Spanned<SST>, field: &str) -> Option<Scheme> {
-        self.lookup_module_exports(rec)?.schemes.get(field).cloned()
     }
 
     pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str, span: &Span) {
@@ -1702,6 +1698,20 @@ impl Unifier {
         }
         let mod_path = Self::extract_module_path(&expr.item);
         let mt = &mod_exports.traits;
+        if !self.scopes.session_dep_capture_stack.is_empty() {
+            let has_trait_or_constrained = !mt.traits.is_empty()
+                || !mt.method_to_trait.is_empty()
+                || !mt.impls.is_empty()
+                || field_pats.iter().any(|(field, _)| {
+                    mod_exports
+                        .schemes
+                        .get(field)
+                        .is_some_and(|s| !s.trait_bounds.is_empty())
+                });
+            if has_trait_or_constrained {
+                self.record_outer_user_module_use(&mod_exports);
+            }
+        }
         let mut imported_trait_names: HashSet<String> = HashSet::new();
         for (field, sub_pat) in field_pats {
             if let Pattern::Symbol(local_sym) = sub_pat.item {
@@ -1711,8 +1721,8 @@ impl Unifier {
                     .iter()
                     .map(|b| b.trait_name.clone())
                     .collect();
+                self.record_session_ty_deps(&scheme.ty);
                 if let Ty::EffectHandle { tag, .. } = self.prune_ty(&scheme.ty) {
-                    self.record_session_effect_tag_lookup(&tag);
                     let local_eff_name = self
                         .scopes
                         .symbol_names
@@ -1783,10 +1793,6 @@ impl Unifier {
                 }
                 if let Some(sub_mod) = mod_exports.nested.get(field) {
                     self.register_live_module(local_sym, sub_mod.clone());
-                    self.note_local_mod_sym_for_capture(
-                        local_sym,
-                        mod_path.as_ref().map(|(r, _)| *r),
-                    );
                 } else {
                     self.note_non_module_binding(local_sym);
                 }
@@ -2046,12 +2052,16 @@ impl Unifier {
                                 .trait_method_syms
                                 .insert(sym, (tname.clone(), mname.clone()));
                         }
+                        if !self.scopes.session_dep_capture_stack.is_empty() {
+                            if mod_exports.traits.method_to_trait.contains_key(field)
+                                || !field_scheme.trait_bounds.is_empty()
+                            {
+                                self.record_outer_user_module_use(&mod_exports);
+                            }
+                            self.record_session_ty_deps(&field_scheme.ty);
+                        }
                         if let Some(sub) = mod_exports.nested.get(field) {
                             self.register_live_module(sym, sub.clone());
-                            self.note_local_mod_sym_for_capture(
-                                sym,
-                                Self::extract_module_path(&rec.item).map(|(r, _)| r),
-                            );
                         }
                         self.env_insert(sym, field_scheme);
                         return true;
@@ -2576,12 +2586,6 @@ impl Unifier {
                         )?;
                     }
                     self.register_live_module(sym, exports);
-                    let source_root = if matches!(&expr.item, SST::ScopedModule(_)) {
-                        None
-                    } else {
-                        Self::extract_module_path(&expr.item).map(|(r, _)| r)
-                    };
-                    self.note_local_mod_sym_for_capture(sym, source_root);
                 }
             }
         }
@@ -3911,6 +3915,13 @@ impl Unifier {
         } else {
             Ty::Unit
         };
+        let origin = if is_builtin_std {
+            super::ModuleOrigin::BuiltinOrEnv
+        } else {
+            let id = self.scopes.next_mod_export_id;
+            self.scopes.next_mod_export_id = id.saturating_add(1);
+            super::ModuleOrigin::LocalUser(id)
+        };
         Ok((
             mod_ty,
             Arc::new(super::ModuleExports {
@@ -3923,6 +3934,7 @@ impl Unifier {
                 has_contracts_in_subtree,
                 std_map_path_exports,
                 has_std_map_path_in_subtree,
+                origin,
             }),
         ))
     }
