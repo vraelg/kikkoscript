@@ -1230,6 +1230,7 @@ struct ContractedDeclRecord {
     dep_local_qnames: BTreeMap<String, (String, bool)>,
     ctor_deps: BTreeMap<String, String>,
     canonical_deps: BTreeMap<String, bool>,
+    dep_value_names: BTreeSet<String>,
     sealed_stub: Option<PortableTypeDef>,
 }
 
@@ -1240,14 +1241,17 @@ struct ImplDeclRecord {
     dep_local_qnames: BTreeMap<String, (String, bool)>,
     ctor_deps: BTreeMap<String, String>,
     canonical_deps: BTreeMap<String, bool>,
+    dep_value_names: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ConstrainedFnRecord {
     decl_src_id: usize,
+    ordinal: usize,
     dep_local_qnames: BTreeMap<String, (String, bool)>,
     ctor_deps: BTreeMap<String, String>,
     canonical_deps: BTreeMap<String, bool>,
+    dep_value_names: BTreeSet<String>,
 }
 
 /// Persistent incremental evaluation environment holding evaluated top-level
@@ -1271,9 +1275,10 @@ pub struct Session {
     /// type provenances so shadowed target types retire stale `impl`s cleanly.
     active_impl_decls: Vec<ImplDeclRecord>,
     /// Active top-level constrained polymorphic functions tracked with their
-    /// referenced local type, constructor, and canonical type dependencies so
-    /// shadowed or retired types suspend and retire stale constrained fns cleanly.
-    active_constrained_fns: HashMap<String, ConstrainedFnRecord>,
+    /// referenced local type, constructor, canonical type, and outer value
+    /// dependencies so shadowed or retired dependencies suspend and retire
+    /// stale constrained fns cleanly.
+    active_constrained_fns: BTreeMap<String, ConstrainedFnRecord>,
     /// Maps declared ADT constructor names (`"Boxed-Val"`) to their ADT name (`"Boxed"`).
     adt_ctors: HashMap<String, String>,
     /// Trait and trait-method names currently declared in the session.
@@ -1359,7 +1364,7 @@ impl Default for Session {
             next_decl_src_id: 0,
             active_contracted_decls: BTreeMap::new(),
             active_impl_decls: Vec::new(),
-            active_constrained_fns: HashMap::new(),
+            active_constrained_fns: BTreeMap::new(),
             adt_ctors: HashMap::new(),
             trait_bound_names: HashSet::new(),
             constrained_fn_names: HashSet::new(),
@@ -1647,6 +1652,7 @@ impl Session {
         self.sweep_dangling_env_type_defs_with_cap(steps, MAX_SWEEP_STEPS)
     }
 
+    #[cfg(test)]
     fn pre_sweep_suspended_type_defs_with_cap(
         &self,
         suspended_contract_names: &mut HashSet<String>,
@@ -1660,6 +1666,29 @@ impl Session {
         bool,
     ) {
         let mut pre_sweep_steps = 0usize;
+        self.pre_sweep_suspended_type_defs_with_steps(
+            suspended_contract_names,
+            suspended_contract_qnames,
+            pre_swept_changed_names,
+            pre_swept_changed_qnames,
+            &mut pre_sweep_steps,
+            max_steps,
+        )
+    }
+
+    fn pre_sweep_suspended_type_defs_with_steps(
+        &self,
+        suspended_contract_names: &mut HashSet<String>,
+        suspended_contract_qnames: &mut HashSet<String>,
+        pre_swept_changed_names: &mut HashSet<String>,
+        pre_swept_changed_qnames: &mut HashSet<String>,
+        pre_sweep_steps: &mut usize,
+        max_steps: usize,
+    ) -> (
+        BTreeMap<String, PortableTypeDef>,
+        BTreeMap<String, PortableTypeDef>,
+        bool,
+    ) {
         loop {
             let mut imported_defs = self.env_type_defs.clone();
             let mut canonical_defs = self.env_canonical_type_defs.clone();
@@ -1682,15 +1711,15 @@ impl Session {
                 &active_live_qnames,
                 &mut imported_defs,
                 &mut canonical_defs,
-                &mut pre_sweep_steps,
+                pre_sweep_steps,
                 max_steps,
             );
             let mut newly_suspended = false;
             let mut pre_sweep_overflowed = overflowed;
             if swept_any && !pre_sweep_overflowed {
                 for (local_name, orig_def) in &self.env_type_defs {
-                    pre_sweep_steps = pre_sweep_steps.saturating_add(1);
-                    if pre_sweep_steps > max_steps {
+                    *pre_sweep_steps = pre_sweep_steps.saturating_add(1);
+                    if *pre_sweep_steps > max_steps {
                         pre_sweep_overflowed = true;
                         break;
                     }
@@ -1709,8 +1738,8 @@ impl Session {
                 }
                 if !pre_sweep_overflowed {
                     for (qname, orig_def) in &self.env_canonical_type_defs {
-                        pre_sweep_steps = pre_sweep_steps.saturating_add(1);
-                        if pre_sweep_steps > max_steps {
+                        *pre_sweep_steps = pre_sweep_steps.saturating_add(1);
+                        if *pre_sweep_steps > max_steps {
                             pre_sweep_overflowed = true;
                             break;
                         }
@@ -1730,9 +1759,9 @@ impl Session {
             if !pre_sweep_overflowed {
                 loop {
                     let mut added_closure = false;
-                    pre_sweep_steps = pre_sweep_steps
+                    *pre_sweep_steps = pre_sweep_steps
                         .saturating_add(self.active_contracted_decls.len().max(1));
-                    if pre_sweep_steps > max_steps {
+                    if *pre_sweep_steps > max_steps {
                         pre_sweep_overflowed = true;
                         break;
                     }
@@ -1740,12 +1769,12 @@ impl Session {
                         if suspended_contract_names.contains(cname) {
                             continue;
                         }
-                        pre_sweep_steps = pre_sweep_steps.saturating_add(
+                        *pre_sweep_steps = pre_sweep_steps.saturating_add(
                             1usize
                                 .saturating_add(crec.dep_local_qnames.len())
                                 .saturating_add(crec.canonical_deps.len()),
                         );
-                        if pre_sweep_steps > max_steps {
+                        if *pre_sweep_steps > max_steps {
                             pre_sweep_overflowed = true;
                             break;
                         }
@@ -2559,13 +2588,15 @@ impl Session {
             || !self.std_map_path_names.is_empty()
             || loaded_std.any();
 
-        // Suspend any active contracted `TypeDecl` whose referenced local type,
-        // constructor, struct variant, or canonical dependency is conflicted by
-        // a top-level declaration in this prompt so Pass 1a/1b hoisting cannot
-        // re-lower the old contract against the new definition; pass its sealed
-        // canonical stub instead for the duration of this check.
+        // Suspend any active contracted `TypeDecl`, `impl`, or constrained
+        // polymorphic function whose referenced local type, constructor, struct
+        // variant, canonical dependency, or outer value binding is conflicted
+        // by a top-level declaration or rebind in this prompt (computed jointly
+        // to fixpoint under `MAX_SWEEP_STEPS`), passing sealed canonical stubs
+        // for suspended contracts during type checking.
         let mut suspended_contract_names: HashSet<String> = HashSet::new();
         let mut suspended_contract_qnames: HashSet<String> = HashSet::new();
+        let mut suspended_constrained_fns: HashSet<String> = HashSet::new();
         let prompt_type_set: HashSet<&str> = top_level_type_decl_names
             .iter()
             .map(String::as_str)
@@ -2578,36 +2609,15 @@ impl Session {
             .iter()
             .map(|(ctor, _)| ctor.as_str())
             .collect();
-        if needs_typecheck && !top_level_type_decl_names.is_empty() {
-            loop {
-                let mut added = false;
-                for (cname, crec) in &self.active_contracted_decls {
-                    if suspended_contract_names.contains(cname) {
-                        continue;
-                    }
-                    let local_hit = crec.dep_local_qnames.keys().any(|dep| {
-                        prompt_type_set.contains(dep.as_str())
-                            || suspended_contract_names.contains(dep)
-                    });
-                    let ctor_hit = crec.ctor_deps.keys().any(|ctor| {
-                        prompt_adt_ctor_set.contains(ctor.as_str())
-                            || prompt_record_set.contains(ctor.as_str())
-                    });
-                    let canon_hit = crec
-                        .canonical_deps
-                        .keys()
-                        .any(|qname| suspended_contract_qnames.contains(qname.as_str()));
-                    if local_hit || ctor_hit || canon_hit {
-                        suspended_contract_names.insert(cname.clone());
-                        suspended_contract_qnames.insert(crec.pinned_qname.clone());
-                        added = true;
-                    }
-                }
-                if !added {
-                    break;
-                }
-            }
-        }
+        let prompt_trait_set: HashSet<&str> = new_trait_names
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let prompt_value_rebind_set: HashSet<&str> = newly_bound
+            .keys()
+            .map(String::as_str)
+            .chain(new_trait_names.iter().map(String::as_str))
+            .collect();
         let mut pinned_type_qnames: HashMap<String, String> = HashMap::new();
         let mut suspended_contract_stubs: Vec<(String, PortableTypeDef)> = Vec::new();
         let mut pre_swept_type_defs: Option<(
@@ -2617,17 +2627,145 @@ impl Session {
         let mut pre_swept_changed_names: HashSet<String> = HashSet::new();
         let mut pre_swept_changed_qnames: HashSet<String> = HashSet::new();
         let mut pre_sweep_overflowed = false;
-        if needs_typecheck && !suspended_contract_qnames.is_empty() {
-            let (imported_defs, canonical_defs, overflowed) = self
-                .pre_sweep_suspended_type_defs_with_cap(
-                    &mut suspended_contract_names,
-                    &mut suspended_contract_qnames,
-                    &mut pre_swept_changed_names,
-                    &mut pre_swept_changed_qnames,
-                    MAX_SWEEP_STEPS,
-                );
-            pre_sweep_overflowed = overflowed;
-            pre_swept_type_defs = Some((imported_defs, canonical_defs));
+        let has_suspend_triggers = !top_level_type_decl_names.is_empty()
+            || !newly_bound.is_empty()
+            || !new_trait_names.is_empty();
+        if needs_typecheck && has_suspend_triggers {
+            let mut suspend_steps = 0usize;
+            let mut last_swept_contract_count = 0usize;
+            loop {
+                let mut added = false;
+                for (cname, crec) in &self.active_contracted_decls {
+                    if suspended_contract_names.contains(cname) {
+                        continue;
+                    }
+                    suspend_steps = suspend_steps.saturating_add(
+                        1usize
+                            .saturating_add(crec.dep_local_qnames.len())
+                            .saturating_add(crec.ctor_deps.len())
+                            .saturating_add(crec.canonical_deps.len())
+                            .saturating_add(crec.dep_value_names.len()),
+                    );
+                    if suspend_steps > MAX_SWEEP_STEPS {
+                        pre_sweep_overflowed = true;
+                        break;
+                    }
+                    let local_hit = crec.dep_local_qnames.keys().any(|dep| {
+                        prompt_type_set.contains(dep.as_str())
+                            || suspended_contract_names.contains(dep)
+                            || pre_swept_changed_names.contains(dep)
+                    });
+                    let ctor_hit = crec.ctor_deps.keys().any(|ctor| {
+                        prompt_adt_ctor_set.contains(ctor.as_str())
+                            || prompt_record_set.contains(ctor.as_str())
+                    });
+                    let canon_hit = crec.canonical_deps.keys().any(|qname| {
+                        suspended_contract_qnames.contains(qname.as_str())
+                            || pre_swept_changed_qnames.contains(qname)
+                    });
+                    let val_hit = crec.dep_value_names.iter().any(|dep| {
+                        prompt_value_rebind_set.contains(dep.as_str())
+                            || suspended_constrained_fns.contains(dep)
+                    });
+                    if local_hit || ctor_hit || canon_hit || val_hit {
+                        suspended_contract_names.insert(cname.clone());
+                        suspended_contract_qnames.insert(crec.pinned_qname.clone());
+                        added = true;
+                    }
+                }
+                if !pre_sweep_overflowed && suspended_contract_qnames.len() > last_swept_contract_count {
+                    let prev_contract_count = suspended_contract_qnames.len();
+                    let prev_changed_count =
+                        pre_swept_changed_names.len() + pre_swept_changed_qnames.len();
+                    let (imported_defs, canonical_defs, overflowed) = self
+                        .pre_sweep_suspended_type_defs_with_steps(
+                            &mut suspended_contract_names,
+                            &mut suspended_contract_qnames,
+                            &mut pre_swept_changed_names,
+                            &mut pre_swept_changed_qnames,
+                            &mut suspend_steps,
+                            MAX_SWEEP_STEPS,
+                        );
+                    pre_swept_type_defs = Some((imported_defs, canonical_defs));
+                    last_swept_contract_count = suspended_contract_qnames.len();
+                    if overflowed {
+                        pre_sweep_overflowed = true;
+                    } else if suspended_contract_qnames.len() > prev_contract_count
+                        || pre_swept_changed_names.len() + pre_swept_changed_qnames.len()
+                            > prev_changed_count
+                    {
+                        added = true;
+                    }
+                }
+                if !pre_sweep_overflowed {
+                    for (fname, rec) in &self.active_constrained_fns {
+                        if suspended_constrained_fns.contains(fname) {
+                            continue;
+                        }
+                        suspend_steps = suspend_steps.saturating_add(
+                            1usize
+                                .saturating_add(rec.dep_local_qnames.len())
+                                .saturating_add(rec.ctor_deps.len())
+                                .saturating_add(rec.canonical_deps.len())
+                                .saturating_add(rec.dep_value_names.len()),
+                        );
+                        if suspend_steps > MAX_SWEEP_STEPS {
+                            pre_sweep_overflowed = true;
+                            break;
+                        }
+                        let self_trait_hit = prompt_trait_set.contains(fname.as_str());
+                        let local_hit = rec.dep_local_qnames.keys().any(|dep| {
+                            prompt_type_set.contains(dep.as_str())
+                                || suspended_contract_names.contains(dep)
+                                || pre_swept_changed_names.contains(dep)
+                        });
+                        let ctor_hit = rec.ctor_deps.keys().any(|ctor| {
+                            prompt_adt_ctor_set.contains(ctor.as_str())
+                                || prompt_record_set.contains(ctor.as_str())
+                        });
+                        let canon_hit = rec.canonical_deps.keys().any(|qname| {
+                            suspended_contract_qnames.contains(qname.as_str())
+                                || pre_swept_changed_qnames.contains(qname)
+                        });
+                        let val_hit = rec.dep_value_names.iter().any(|dep| {
+                            prompt_value_rebind_set.contains(dep.as_str())
+                                || suspended_constrained_fns.contains(dep)
+                        });
+                        if self_trait_hit || local_hit || ctor_hit || canon_hit || val_hit {
+                            suspended_constrained_fns.insert(fname.clone());
+                            added = true;
+                        }
+                    }
+                }
+                if pre_sweep_overflowed {
+                    for (cname, crec) in &self.active_contracted_decls {
+                        suspended_contract_names.insert(cname.clone());
+                        suspended_contract_qnames.insert(crec.pinned_qname.clone());
+                    }
+                    for fname in &self.constrained_fn_names {
+                        suspended_constrained_fns.insert(fname.clone());
+                    }
+                    for fname in self.active_constrained_fns.keys() {
+                        suspended_constrained_fns.insert(fname.clone());
+                    }
+                    if pre_swept_type_defs.is_none()
+                        && (!self.env_type_defs.is_empty()
+                            || !self.env_canonical_type_defs.is_empty())
+                    {
+                        let mut imported_defs = self.env_type_defs.clone();
+                        let mut canonical_defs = self.env_canonical_type_defs.clone();
+                        fail_closed_seal_or_evict_type_defs(
+                            &mut imported_defs,
+                            &mut canonical_defs,
+                        );
+                        pre_swept_type_defs = Some((imported_defs, canonical_defs));
+                    }
+                    break;
+                }
+                if !added {
+                    break;
+                }
+            }
         }
         if needs_typecheck {
             for (cname, crec) in &self.active_contracted_decls {
@@ -2635,32 +2773,6 @@ impl Session {
                     if let Some(ref stub) = crec.sealed_stub {
                         suspended_contract_stubs.push((crec.pinned_qname.clone(), stub.clone()));
                     }
-                }
-            }
-        }
-
-        let mut suspended_constrained_fns: HashSet<String> = HashSet::new();
-        if needs_typecheck && !self.constrained_fn_names.is_empty() {
-            for fname in &self.constrained_fn_names {
-                let suspended = if pre_sweep_overflowed {
-                    true
-                } else if let Some(rec) = self.active_constrained_fns.get(fname) {
-                    rec.dep_local_qnames.keys().any(|dep| {
-                        prompt_type_set.contains(dep.as_str())
-                            || suspended_contract_names.contains(dep)
-                            || pre_swept_changed_names.contains(dep)
-                    }) || rec.ctor_deps.keys().any(|ctor| {
-                        prompt_adt_ctor_set.contains(ctor.as_str())
-                            || prompt_record_set.contains(ctor.as_str())
-                    }) || rec.canonical_deps.keys().any(|qname| {
-                        suspended_contract_qnames.contains(qname.as_str())
-                            || pre_swept_changed_qnames.contains(qname)
-                    })
-                } else {
-                    false
-                };
-                if suspended {
-                    suspended_constrained_fns.insert(fname.clone());
                 }
             }
         }
@@ -2682,7 +2794,7 @@ impl Session {
                     symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
                 let mut d_contract_ordinal = 0usize;
                 let mut d_impl_ordinal = 0usize;
-                for s in d_stmts {
+                for (d_stmt_idx, s) in d_stmts.into_iter().enumerate() {
                     if matches!(
                         s.item,
                         AST::Base(Base::TypeDecl(_) | Base::Impl(_))
@@ -2769,6 +2881,10 @@ impl Session {
                                                 suspended_contract_qnames.contains(qname.as_str())
                                                     || pre_swept_changed_qnames.contains(qname)
                                             })
+                                            && !rec.dep_value_names.iter().any(|dep| {
+                                                prompt_value_rebind_set.contains(dep.as_str())
+                                                    || suspended_constrained_fns.contains(dep)
+                                            })
                                     });
                                 if !is_active {
                                     continue;
@@ -2799,10 +2915,12 @@ impl Session {
                                     if self.constrained_fn_names.contains(name)
                                         && !suspended_constrained_fns.contains(name)
                                         && !top_level_lambda_defs.contains(name)
-                                        && self
-                                            .active_constrained_fns
-                                            .get(name)
-                                            .is_none_or(|rec| rec.decl_src_id == decl_entry.id)
+                                        && self.active_constrained_fns.get(name).is_some_and(
+                                            |rec| {
+                                                rec.decl_src_id == decl_entry.id
+                                                    && rec.ordinal == d_stmt_idx
+                                            },
+                                        )
                                     {
                                         hist_decl_stmts.push(s);
                                     }
@@ -3140,7 +3258,9 @@ impl Session {
         for (ctor, adt) in new_adt_ctors {
             self.adt_ctors.insert(ctor, adt);
         }
+        let mut rebound_value_names: HashSet<String> = HashSet::new();
         for tname in new_trait_names {
+            rebound_value_names.insert(tname.clone());
             self.trait_bound_names.insert(tname.clone());
             self.constrained_fn_names.remove(&tname);
             self.active_constrained_fns.remove(&tname);
@@ -3151,6 +3271,9 @@ impl Session {
             self.prelude_names.remove(&tname);
         }
         if needs_typecheck {
+            for sname in &extracted_schemes.top_level_shadowed_names {
+                rebound_value_names.insert(sname.clone());
+            }
             for rname in &extracted_schemes.top_level_rebound_names {
                 if !newly_constrained_seen.contains(rname) {
                     self.constrained_fn_names.remove(rname);
@@ -3159,6 +3282,7 @@ impl Session {
             }
         } else {
             for rname in newly_bound.keys() {
+                rebound_value_names.insert(rname.clone());
                 if !newly_constrained_seen.contains(rname) {
                     self.constrained_fn_names.remove(rname);
                     self.active_constrained_fns.remove(rname);
@@ -3346,6 +3470,7 @@ impl Session {
                         dep_local_qnames: c.dep_local_qnames,
                         ctor_deps: c.ctor_deps,
                         canonical_deps: c.canonical_deps,
+                        dep_value_names: c.dep_value_names,
                         sealed_stub: c.sealed_stub,
                     },
                 ) {
@@ -3364,6 +3489,7 @@ impl Session {
                     dep_local_qnames: imp.dep_local_qnames,
                     ctor_deps: imp.ctor_deps,
                     canonical_deps: imp.canonical_deps,
+                    dep_value_names: imp.dep_value_names,
                 });
             }
             for cfn in extracted_schemes.constrained_fn_decls {
@@ -3371,19 +3497,27 @@ impl Session {
                     cfn.name,
                     ConstrainedFnRecord {
                         decl_src_id,
+                        ordinal: cfn.ordinal,
                         dep_local_qnames: cfn.dep_local_qnames,
                         ctor_deps: cfn.ctor_deps,
                         canonical_deps: cfn.canonical_deps,
+                        dep_value_names: cfn.dep_value_names,
                     },
                 );
             }
         }
-        // Retire any active contracted `TypeDecl` or `impl` shadowed by a
-        // non-contracted type or whose local type, constructor, or canonical
-        // dependency changed provenance, ownership, or sealed status (to
+        // Retire any active contracted `TypeDecl`, `impl`, or constrained
+        // polymorphic function shadowed by a non-contracted type or whose local
+        // type, constructor, canonical, or outer value dependency changed
+        // provenance, ownership, sealed status, or binding identity (to
         // fixpoint), sweeping dangling aliases and sealing nominal records/ADTs
         // whose referenced canonical types disappeared.
-        self.reconcile_active_decls_and_type_defs(any_qname_disappeared, false);
+        self.reconcile_active_decls_and_type_defs(
+            any_qname_disappeared,
+            false,
+            &rebound_value_names,
+            committed_decl_src_id,
+        );
 
         // Ground-truth commit reconciliation over every binding committed into
         // `self.values`. When type-checking ran, rely strictly on Pass 1's
@@ -3487,7 +3621,8 @@ impl Session {
             }
         }
         if self.prune_canonical_type_defs() {
-            self.reconcile_active_decls_and_type_defs(true, true);
+            let empty_rebounds = HashSet::new();
+            self.reconcile_active_decls_and_type_defs(true, true, &empty_rebounds, None);
         }
         merge_macro_module(&mut self.macros, new_macros);
         if introduced_bindings {
@@ -3577,21 +3712,25 @@ impl Session {
         }
     }
 
-    /// Retires active contracted `TypeDecl`s and `impl`s whose local type,
-    /// constructor, or canonical dependencies changed or disappeared, sweeps
-    /// dangling `env_type_defs` / `env_canonical_type_defs` to fixpoint under
+    /// Retires active contracted `TypeDecl`s, `impl`s, and constrained
+    /// polymorphic functions whose local type, constructor, canonical, or outer
+    /// value dependencies changed or disappeared, sweeps dangling
+    /// `env_type_defs` / `env_canonical_type_defs` to fixpoint under
     /// `MAX_SWEEP_STEPS`, and cleans up `env_ctor_owners` and `decl_sources`.
     fn reconcile_active_decls_and_type_defs(
         &mut self,
         initial_needs_sweep: bool,
         respect_canonical_cap: bool,
+        rebound_value_names: &HashSet<String>,
+        newly_committed_decl_src_id: Option<usize>,
     ) {
         let mut needs_sweep = initial_needs_sweep;
         let mut sweep_steps = 0usize;
         let mut overflowed_budget = false;
+        let mut retired_cfn_names: HashSet<String> = HashSet::new();
         loop {
             sweep_steps = sweep_steps.saturating_add(self.active_contracted_decls.len().max(1));
-            let budget_exceeded = sweep_steps > MAX_SWEEP_STEPS;
+            let mut budget_exceeded = sweep_steps > MAX_SWEEP_STEPS;
             if budget_exceeded {
                 overflowed_budget = true;
             }
@@ -3605,11 +3744,15 @@ impl Session {
                             1usize
                                 .saturating_add(crec.dep_local_qnames.len())
                                 .saturating_add(crec.ctor_deps.len())
-                                .saturating_add(crec.canonical_deps.len()),
+                                .saturating_add(crec.canonical_deps.len())
+                                .saturating_add(crec.dep_value_names.len()),
                         );
                         if sweep_steps > MAX_SWEEP_STEPS {
+                            overflowed_budget = true;
                             return true;
                         }
+                        let is_from_earlier =
+                            Some(crec.decl_src_id) != newly_committed_decl_src_id;
                         self.env_type_defs.contains_key(*cname)
                             || crec.dep_local_qnames.iter().any(
                                 |(dep, (expected_qname, expected_sealed))| {
@@ -3625,11 +3768,18 @@ impl Session {
                                 self.current_canonical_type_sealed(qname)
                                     != Some(*expected_sealed)
                             })
+                            || crec.dep_value_names.iter().any(|dep| {
+                                retired_cfn_names.contains(dep)
+                                    || (is_from_earlier && rebound_value_names.contains(dep))
+                            })
                     })
                     .map(|(cname, _)| cname.clone())
                     .collect()
             };
-            let retired_any = !to_retire.is_empty();
+            if overflowed_budget {
+                budget_exceeded = true;
+            }
+            let retired_any_contract = !to_retire.is_empty();
             for cname in to_retire {
                 if let Some(retired) = self.active_contracted_decls.remove(&cname) {
                     if let Some(stub) = retired.sealed_stub {
@@ -3649,45 +3799,100 @@ impl Session {
                     }
                 }
             }
-            if retired_any {
+            if retired_any_contract {
                 needs_sweep = true;
             }
-            let swept_any = if needs_sweep {
+            let swept_any = if needs_sweep && !overflowed_budget {
                 needs_sweep = false;
                 let (changed, overflowed) = self.sweep_dangling_env_type_defs(&mut sweep_steps);
                 if overflowed {
                     overflowed_budget = true;
-                    let remaining: Vec<String> =
-                        self.active_contracted_decls.keys().cloned().collect();
-                    for cname in remaining {
-                        if let Some(retired) = self.active_contracted_decls.remove(&cname) {
-                            if let Some(stub) = retired.sealed_stub {
-                                if !respect_canonical_cap
-                                    || self
-                                        .env_canonical_type_defs
-                                        .contains_key(&retired.pinned_qname)
-                                    || self.env_canonical_type_defs.len()
-                                        < MAX_SESSION_CANONICAL_TYPE_DEFS
-                                {
-                                    self.env_canonical_type_defs
-                                        .insert(retired.pinned_qname, stub);
-                                }
-                            }
-                        }
-                    }
-                    break;
+                    budget_exceeded = true;
                 }
                 changed
             } else {
                 false
             };
-            if budget_exceeded || (!retired_any && !swept_any) {
+            let mut retired_any_cfn = false;
+            if !overflowed_budget && !self.active_constrained_fns.is_empty() {
+                let cfns_to_retire: Vec<String> = self
+                    .active_constrained_fns
+                    .iter()
+                    .filter(|(_, crec)| {
+                        sweep_steps = sweep_steps.saturating_add(
+                            1usize
+                                .saturating_add(crec.dep_local_qnames.len())
+                                .saturating_add(crec.ctor_deps.len())
+                                .saturating_add(crec.canonical_deps.len())
+                                .saturating_add(crec.dep_value_names.len()),
+                        );
+                        if sweep_steps > MAX_SWEEP_STEPS {
+                            overflowed_budget = true;
+                            return true;
+                        }
+                        let is_from_earlier =
+                            Some(crec.decl_src_id) != newly_committed_decl_src_id;
+                        let deps_valid = crec.dep_local_qnames.iter().all(
+                            |(dep, (expected_qname, expected_sealed))| {
+                                self.current_local_type_state(dep)
+                                    == Some((expected_qname.as_str(), *expected_sealed))
+                            },
+                        ) && crec.ctor_deps.iter().all(|(ctor, expected_adt_qname)| {
+                            self.current_ctor_owner(ctor) == Some(expected_adt_qname.as_str())
+                                && !self.current_local_type_is_record(ctor)
+                        }) && crec.canonical_deps.iter().all(|(qname, expected_sealed)| {
+                            self.current_canonical_type_sealed(qname) == Some(*expected_sealed)
+                        }) && crec.dep_value_names.iter().all(|dep| {
+                            !retired_cfn_names.contains(dep)
+                                && (!is_from_earlier || !rebound_value_names.contains(dep))
+                        });
+                        !deps_valid
+                    })
+                    .map(|(fname, _)| fname.clone())
+                    .collect();
+                if overflowed_budget {
+                    budget_exceeded = true;
+                }
+                for fname in cfns_to_retire {
+                    self.active_constrained_fns.remove(&fname);
+                    self.constrained_fn_names.remove(&fname);
+                    retired_cfn_names.insert(fname);
+                    retired_any_cfn = true;
+                }
+            }
+            if budget_exceeded || overflowed_budget {
+                let remaining_contracts: Vec<String> =
+                    self.active_contracted_decls.keys().cloned().collect();
+                for cname in remaining_contracts {
+                    if let Some(retired) = self.active_contracted_decls.remove(&cname) {
+                        if let Some(stub) = retired.sealed_stub {
+                            if !respect_canonical_cap
+                                || self
+                                    .env_canonical_type_defs
+                                    .contains_key(&retired.pinned_qname)
+                                || self.env_canonical_type_defs.len()
+                                    < MAX_SESSION_CANONICAL_TYPE_DEFS
+                            {
+                                self.env_canonical_type_defs
+                                    .insert(retired.pinned_qname, stub);
+                            }
+                        }
+                    }
+                }
+                let remaining_cfns = core::mem::take(&mut self.active_constrained_fns);
+                for fname in remaining_cfns.keys() {
+                    self.constrained_fn_names.remove(fname);
+                }
+                break;
+            }
+            if !retired_any_contract && !swept_any && !retired_any_cfn {
                 break;
             }
         }
-        // Retire any `impl` whose target or body local type, constructor, or
-        // canonical dependency changed provenance, ownership, or sealed status
-        // so old impls never silently attach to unrelated or newly sealed types.
+        // Retire any `impl` whose target or body local type, constructor,
+        // canonical, or outer value dependency changed provenance, ownership,
+        // sealed status, or binding identity so old impls never silently attach
+        // to unrelated or newly sealed types or rebound bindings.
         let active_impls = core::mem::take(&mut self.active_impl_decls);
         if !overflowed_budget {
             for irec in active_impls {
@@ -3695,11 +3900,13 @@ impl Session {
                     1usize
                         .saturating_add(irec.dep_local_qnames.len())
                         .saturating_add(irec.ctor_deps.len())
-                        .saturating_add(irec.canonical_deps.len()),
+                        .saturating_add(irec.canonical_deps.len())
+                        .saturating_add(irec.dep_value_names.len()),
                 );
                 if sweep_steps > MAX_SWEEP_STEPS {
                     break;
                 }
+                let is_from_earlier = Some(irec.decl_src_id) != newly_committed_decl_src_id;
                 let deps_valid = irec.dep_local_qnames.iter().all(
                     |(dep, (expected_qname, expected_sealed))| {
                         self.current_local_type_state(dep)
@@ -3710,44 +3917,12 @@ impl Session {
                         && !self.current_local_type_is_record(ctor)
                 }) && irec.canonical_deps.iter().all(|(qname, expected_sealed)| {
                     self.current_canonical_type_sealed(qname) == Some(*expected_sealed)
+                }) && irec.dep_value_names.iter().all(|dep| {
+                    !retired_cfn_names.contains(dep)
+                        && (!is_from_earlier || !rebound_value_names.contains(dep))
                 });
                 if deps_valid {
                     self.active_impl_decls.push(irec);
-                }
-            }
-        }
-        let active_cfns = core::mem::take(&mut self.active_constrained_fns);
-        if overflowed_budget {
-            for fname in active_cfns.keys() {
-                self.constrained_fn_names.remove(fname);
-            }
-        } else {
-            for (fname, crec) in active_cfns {
-                sweep_steps = sweep_steps.saturating_add(
-                    1usize
-                        .saturating_add(crec.dep_local_qnames.len())
-                        .saturating_add(crec.ctor_deps.len())
-                        .saturating_add(crec.canonical_deps.len()),
-                );
-                if sweep_steps > MAX_SWEEP_STEPS {
-                    self.constrained_fn_names.remove(&fname);
-                    continue;
-                }
-                let deps_valid = crec.dep_local_qnames.iter().all(
-                    |(dep, (expected_qname, expected_sealed))| {
-                        self.current_local_type_state(dep)
-                            == Some((expected_qname.as_str(), *expected_sealed))
-                    },
-                ) && crec.ctor_deps.iter().all(|(ctor, expected_adt_qname)| {
-                    self.current_ctor_owner(ctor) == Some(expected_adt_qname.as_str())
-                        && !self.current_local_type_is_record(ctor)
-                }) && crec.canonical_deps.iter().all(|(qname, expected_sealed)| {
-                    self.current_canonical_type_sealed(qname) == Some(*expected_sealed)
-                });
-                if deps_valid {
-                    self.active_constrained_fns.insert(fname, crec);
-                } else {
-                    self.constrained_fn_names.remove(&fname);
                 }
             }
         }
@@ -9552,6 +9727,7 @@ mod tests {
                     dep_local_qnames: BTreeMap::new(),
                     ctor_deps: BTreeMap::new(),
                     canonical_deps: filler_canon,
+                    dep_value_names: BTreeSet::new(),
                     sealed_stub: None,
                 },
             );
@@ -11101,6 +11277,810 @@ mod tests {
                     .env_canonical_type_defs
                     .contains_key("DropOrphan@root.t88"),
                 "R11-A-L1: DropOrphan must still be evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn session_constrained_fn_ordinal_skips_shadowed_earlier_assignments() {
+        // 1. Type shadowed between earlier and winning constrained fn assignments.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type Local = Int\n\
+                 f = x -> (to-string x, 1 :: Local)\n\
+                 type Local = String\n\
+                 f = x -> (to-string x, \"ok\" :: Local)",
+            )
+            .expect("Prompt 1 with shadowed Local and f must succeed");
+            assert_eq!(
+                sess.eval_str("f 1")
+                    .expect("Prompt 2 must replay only the winning second f"),
+                Data::tuple(vec![Data::string("1"), Data::string("ok")])
+            );
+        }
+
+        // 2. Non-direct leaked binding referenced only by shadowed earlier assignment.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "_ = do\n\
+                     leaked = 1\n\
+                     ()\n\
+                 end\n\
+                 wrap = leaked\n\
+                 wrap = x -> to-string x",
+            )
+            .expect("Prompt 1 with shadowed wrap referencing leaked binding must succeed");
+            assert_eq!(
+                sess.eval_str("wrap 42")
+                    .expect("Prompt 2 must not replay shadowed wrap = leaked"),
+                Data::string("42")
+            );
+        }
+
+        // 3. Side effect in shadowed earlier assignment must not replay on Prompt 2.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "mut n = 0\n\
+                 wrap = do\n\
+                     n := n + 1\n\
+                     1\n\
+                 end\n\
+                 wrap = x -> to-string x",
+            )
+            .expect("Prompt 1 with side-effecting shadowed wrap must succeed");
+            assert_eq!(
+                sess.eval_str("n")
+                    .expect("Prompt 2 reading n must succeed without replaying side effect"),
+                Data::Integer(1)
+            );
+            assert_eq!(
+                sess.eval_str("(wrap 42, n)")
+                    .expect("Prompt 3 calling wrap must keep n at 1"),
+                Data::tuple(vec![Data::string("42"), Data::Integer(1)])
+            );
+        }
+
+        // 4. Unpersisted use-imported helper referenced only by shadowed earlier f.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { T, foo }\n\
+                     type T = Int\n\
+                     foo = x -> (to-string x, 1 :: T)\n\
+                 end\n\
+                 use m.{ T, foo }\n\
+                 f = x -> foo x\n\
+                 f = x -> to-string x",
+            )
+            .expect("Prompt 1 with use-imported helper in shadowed f must succeed");
+            assert_eq!(
+                sess.eval_str("f 1")
+                    .expect("Prompt 2 must replay only the winning f"),
+                Data::string("1")
+            );
+        }
+    }
+
+    #[test]
+    fn session_overflowed_accepts_impl_and_shadowed_accepts_trait_do_not_poison() {
+        // 1. Overflowed direct-root `impl Accepts` must enter session_use_impl_indices so
+        //    subsequent contract checking does not mistake it for a persisted impl.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let base_impls = sess.active_impl_decls.len();
+            sess.eval_str(
+                "use std.pred.{ Accepts }\n\
+                 record Tag = { n :: Int }\n\
+                 impl Accepts for [Tag, Int] do accepts = t v -> t.n == v end\n\
+                 type C = Int where (x -> do\n\
+                     g = p -> v -> v ~~ p\n\
+                     x > 0\n\
+                 end)\n\
+                 type C2 = Int where (x -> do\n\
+                     g = p -> v -> v ~~ p\n\
+                     g (Tag { n = 1 }) x\n\
+                 end)",
+            )
+            .expect("Prompt 1 with unpersisted std.pred.Accepts impl and contract must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("C")
+                    && !sess.active_contracted_decls.contains_key("C2")
+                    && sess.active_impl_decls.len() == base_impls,
+                "contracts and overflowed impl relying on unpersisted Accepts must retire cleanly"
+            );
+            assert_eq!(
+                sess.eval_str("1")
+                    .expect("Prompt 2 must succeed cleanly without session poisoning"),
+                Data::Integer(1)
+            );
+        }
+
+        // 2. Constrained-fn variant relying on unpersisted `use std.pred.{ Accepts }` and overflowed impl.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "use std.pred.{ Accepts }\n\
+                 record Tag = { n :: Int }\n\
+                 impl Accepts for [Tag, Int] do accepts = t v -> t.n == v end\n\
+                 wrap = p -> v -> v ~~ p",
+            )
+            .expect("Prompt 1 constrained-fn variant must succeed");
+            assert!(
+                !sess.constrained_fn_names.contains("wrap")
+                    && !sess.active_constrained_fns.contains_key("wrap"),
+                "constrained fn relying on unpersisted Accepts must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1")
+                    .expect("Prompt 2 after constrained-fn variant must succeed"),
+                Data::Integer(1)
+            );
+        }
+
+        // 3. Pure persisted `trait Accepts` shadowed by unpersisted `use std.pred.{ Accepts }`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "trait Accepts[p, v] = do accepts :: p -> v -> Bool end\n\
+                 record Tag = { n :: Int }\n\
+                 impl Accepts for [Tag, Int] do accepts = t v -> t.n == v end\n\
+                 use std.pred.{ Accepts }\n\
+                 type C = Int where (x -> do\n\
+                     g = p -> v -> v ~~ p\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 pure trait Accepts shadowed by std.pred.Accepts must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("C"),
+                "contract elaborated under shadowed unpersisted std.pred.Accepts must retire"
+            );
+            assert_eq!(
+                sess.eval_str("1")
+                    .expect("Prompt 2 after shadowed pure Accepts must succeed"),
+                Data::Integer(1)
+            );
+        }
+
+        // 4. Module-imported `impl Accepts` without `trait Accepts` in scope (`None` branch).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { Tag, dummy }\n\
+                     use std.pred.{ Accepts }\n\
+                     record Tag = { n :: Int }\n\
+                     impl Accepts for [Tag, Int] do accepts = t v -> t.n == v end\n\
+                     dummy = 1\n\
+                 end\n\
+                 use m.{ Tag, dummy }\n\
+                 type C = Int where (x -> do\n\
+                     g = p -> v -> v ~~ p\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 with use-imported Accepts impl without Accepts trait must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("C"),
+                "contract relying only on unpersisted use-imported Accepts impl must retire"
+            );
+            assert_eq!(
+                sess.eval_str("1")
+                    .expect("Prompt 2 after use-imported Accepts impl must succeed"),
+                Data::Integer(1)
+            );
+        }
+    }
+
+    #[test]
+    fn session_non_direct_root_assign_and_effect_alias_in_constrained_fn_overflow() {
+        // 1. Non-direct root `x = 999` inside non-expansive `do ... end` RHS of constrained fn
+        //    must not persist and poison `mut x = 1` on Prompt 2.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap = do\n\
+                     x = 999\n\
+                     y -> to-string y\n\
+                 end",
+            )
+            .expect("Prompt 1 with non-direct root assign in wrap must succeed");
+            assert!(
+                !sess.constrained_fn_names.contains("wrap")
+                    && !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap containing non-direct root assign must not persist"
+            );
+            sess.eval_str("mut x = 1")
+                .expect("Prompt 2 declaring mut x = 1 must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("Prompt 3 must succeed cleanly"),
+                Data::Integer(2)
+            );
+        }
+
+        // 2. Non-direct root `x = 999` must not shadow Prompt 2's `x = "hello"` on Prompt 3.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap = do\n\
+                     x = 999\n\
+                     y -> to-string y\n\
+                 end",
+            )
+            .expect("Prompt 1 must succeed");
+            sess.eval_str("x = \"hello\"")
+                .expect("Prompt 2 binding x = hello must succeed");
+            assert_eq!(
+                sess.eval_str("x ~ \"_\"")
+                    .expect("Prompt 3 using x as String must succeed"),
+                Data::string("hello_")
+            );
+        }
+
+        // 3. Non-direct root `effect MyEff = (Condition)` inside constrained fn RHS must overflow.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap = do\n\
+                     effect MyEff = (Condition)\n\
+                     y -> to-string y\n\
+                 end",
+            )
+            .expect("Prompt 1 with non-direct root effect alias in wrap must succeed");
+            assert!(
+                !sess.constrained_fn_names.contains("wrap")
+                    && !sess.active_constrained_fns.contains_key("wrap"),
+                "wrap containing non-direct root effect alias must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 4. Non-direct root `use m.{ T }` inside constrained fn RHS must overflow.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { T }\n\
+                     record T = { n :: Int }\n\
+                 end\n\
+                 wrap = do\n\
+                     use m.{ T }\n\
+                     y -> to-string y\n\
+                 end",
+            )
+            .expect("Prompt 1 with non-direct root use inside wrap must succeed");
+            assert!(
+                !sess.constrained_fn_names.contains("wrap")
+                    && !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.env_type_defs.contains_key("T"),
+                "wrap containing non-direct root use must not persist wrap or T"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 5. Positive test: local binding inside lambda body IS scoped and persists polymorphically.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap = x -> do\n\
+                     local = 999\n\
+                     to-string x\n\
+                 end",
+            )
+            .expect("Prompt 1 with lambda-local binding must succeed");
+            assert!(
+                sess.constrained_fn_names.contains("wrap")
+                    && sess.active_constrained_fns.contains_key("wrap"),
+                "wrap with lambda-local binding must persist"
+            );
+            assert_eq!(
+                sess.eval_str("(wrap 42, wrap \"ok\")")
+                    .expect("Prompt 2 polymorphic calls to wrap must succeed"),
+                Data::tuple(vec![Data::string("42"), Data::string("ok")])
+            );
+        }
+    }
+
+    #[test]
+    fn session_dep_value_names_suspend_and_retire_across_rebinds_and_shadowing() {
+        // 1. Constrained fn depending on constrained fn rebound to Int.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap1 = x -> to-string x\n\
+                 wrap2 = x -> wrap1 x",
+            )
+            .expect("Prompt 1 must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap1")
+                    && sess.active_constrained_fns.contains_key("wrap2"),
+                "both wrap1 and wrap2 must persist after Prompt 1"
+            );
+            sess.eval_str("wrap1 = 42")
+                .expect("Prompt 2 rebinding wrap1 to 42 must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap1")
+                    && !sess.active_constrained_fns.contains_key("wrap2")
+                    && !sess.constrained_fn_names.contains("wrap2"),
+                "rebinding wrap1 must retire dependent wrap2"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 2. Constrained fn depending on constrained fn rebound to incompatible lambda.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap1 = x -> to-string x\n\
+                 wrap2 = x -> (wrap1 x) ~ \"_\"",
+            )
+            .expect("Prompt 1 must succeed");
+            sess.eval_str("wrap1 = x -> x + 1")
+                .expect("Prompt 2 rebinding wrap1 to Int -> Int must suspend wrap2 and succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap2")
+                    && !sess.constrained_fn_names.contains("wrap2"),
+                "rebinding wrap1 to incompatible lambda must retire wrap2"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 3. Constrained fn, contract, and impl depending on regular outer helper rebound to String.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let base_impls = sess.active_impl_decls.len();
+            sess.eval_str(
+                "helper = x -> x + 1\n\
+                 record Boxed = { n :: Int }\n\
+                 type Pos = Int where (x -> helper x > 0)\n\
+                 impl To-String for Boxed do to-string = b -> to-string (helper b.n) end\n\
+                 wrap = x -> do\n\
+                     _ = to-string x\n\
+                     helper 1\n\
+                 end",
+            )
+            .expect("Prompt 1 with helper deps must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap")
+                    && sess.active_contracted_decls.contains_key("Pos")
+                    && sess.active_impl_decls.len() > base_impls,
+                "wrap, Pos, and impl must persist after Prompt 1"
+            );
+            sess.eval_str("helper = \"str\"")
+                .expect("Prompt 2 rebinding helper to String must suspend and succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.constrained_fn_names.contains("wrap")
+                    && !sess.active_contracted_decls.contains_key("Pos")
+                    && sess.active_impl_decls.len() == base_impls,
+                "rebinding helper must retire wrap, Pos, and Boxed impl"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 4. Same-prompt later shadowing of helper captured by constrained fn, contract, and impl.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let base_impls = sess.active_impl_decls.len();
+            sess.eval_str(
+                "helper = x -> x + 1\n\
+                 record Boxed = { n :: Int }\n\
+                 type Pos = Int where (x -> helper x > 0)\n\
+                 impl To-String for Boxed do to-string = b -> to-string (helper b.n) end\n\
+                 wrap = x -> do\n\
+                     _ = to-string x\n\
+                     helper 1\n\
+                 end\n\
+                 helper = \"str\"",
+            )
+            .expect("Prompt 1 with same-prompt helper shadowing must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.constrained_fn_names.contains("wrap")
+                    && !sess.active_contracted_decls.contains_key("Pos")
+                    && sess.active_impl_decls.len() == base_impls,
+                "same-prompt shadowed helper must prevent persistence of wrap, Pos, and Boxed impl"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 5. Prelude trait method shadowing (`to-string = 42`) and prelude value shadowing (`map = 42`).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("wrap = x -> to-string x")
+                .expect("Prompt 1 must succeed");
+            sess.eval_str("to-string = 42")
+                .expect("Prompt 2 shadowing to-string must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.constrained_fn_names.contains("wrap"),
+                "shadowing to-string must retire wrap"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "wrap = x -> do\n\
+                     _ = to-string x\n\
+                     map (y -> y + 1) [1]\n\
+                 end",
+            )
+            .expect("Prompt 1 using prelude map must succeed");
+            sess.eval_str("map = 42")
+                .expect("Prompt 2 shadowing prelude map must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.constrained_fn_names.contains("wrap"),
+                "shadowing prelude map must retire wrap"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 6. Positive mut test: `n := 2` preserves wrap, then rebinding `n = "str"` retires wrap.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "mut n = 1\n\
+                 wrap = x -> do\n\
+                     _ = to-string x\n\
+                     n\n\
+                 end",
+            )
+            .expect("Prompt 1 with mut n and wrap must succeed");
+            sess.eval_str("n := 2")
+                .expect("Prompt 2 mutating n via := must succeed");
+            assert!(
+                sess.active_constrained_fns.contains_key("wrap"),
+                "pure := mutation must not retire wrap"
+            );
+            assert_eq!(
+                sess.eval_str("wrap \"ok\"")
+                    .expect("Prompt 3 calling wrap after := must succeed"),
+                Data::Integer(2)
+            );
+            sess.eval_str("mut n = \"str\"")
+                .expect("Prompt 4 rebinding mut n to String must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.constrained_fn_names.contains("wrap"),
+                "rebinding mut n to String must retire wrap"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 5 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 7. Non-direct root rebind `do helper = "str" end` on Prompt 2 retires dependent decls.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let base_impls = sess.active_impl_decls.len();
+            sess.eval_str(
+                "helper = x -> x + 1\n\
+                 record Boxed = { n :: Int }\n\
+                 type Pos = Int where (x -> helper x > 0)\n\
+                 impl To-String for Boxed do to-string = b -> to-string (helper b.n) end\n\
+                 wrap = x -> do\n\
+                     _ = to-string x\n\
+                     helper 1\n\
+                 end",
+            )
+            .expect("Prompt 1 must succeed");
+            sess.eval_str(
+                "_ = do\n\
+                     helper = \"str\"\n\
+                     ()\n\
+                 end",
+            )
+            .expect("Prompt 2 non-direct root rebind of helper must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.constrained_fn_names.contains("wrap")
+                    && !sess.active_contracted_decls.contains_key("Pos")
+                    && sess.active_impl_decls.len() == base_impls,
+                "non-direct root rebind of helper must retire wrap, Pos, and Boxed impl"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+    }
+
+    #[test]
+    fn session_outer_effect_alias_references_are_tainted_scope_accurately() {
+        // 1. Contract referencing unpersisted outer `effect MyEff = (Condition)`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect MyEff = (Condition)\n\
+                 type C = Int where (x -> do\n\
+                     f :: (Int -> Int can MyEff) = y -> y\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 contract referencing outer effect alias must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("C"),
+                "contract referencing outer effect alias must retire"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 2. Constrained fn referencing unpersisted outer `effect MyEff = (Condition)`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect MyEff = (Condition)\n\
+                 wrap = x -> do\n\
+                     f :: (Int -> Int can MyEff) = y -> y\n\
+                     to-string x\n\
+                 end",
+            )
+            .expect("Prompt 1 constrained fn referencing outer effect alias must succeed");
+            assert!(
+                !sess.active_constrained_fns.contains_key("wrap")
+                    && !sess.constrained_fn_names.contains("wrap"),
+                "constrained fn referencing outer effect alias must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 3. Impl referencing unpersisted outer `effect MyEff = (Condition)`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let base_impls = sess.active_impl_decls.len();
+            sess.eval_str(
+                "effect MyEff = (Condition)\n\
+                 record Boxed = { n :: Int }\n\
+                 impl To-String for Boxed do\n\
+                     to-string = b -> do\n\
+                         f :: (Int -> Int can MyEff) = y -> y\n\
+                         to-string b.n\n\
+                     end\n\
+                 end",
+            )
+            .expect("Prompt 1 impl referencing outer effect alias must succeed");
+            assert_eq!(
+                sess.active_impl_decls.len(),
+                base_impls,
+                "impl referencing outer effect alias must not persist"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // 4. Inner-scope shadow exits before `can MyEff`: must NOT fool local-alias tracking.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect MyEff = (Condition)\n\
+                 type C = Int where (x -> do\n\
+                     _ = (_ -> do\n\
+                         effect MyEff = (Warning)\n\
+                         ()\n\
+                     end) ()\n\
+                     f :: (Int -> Int can MyEff) = y -> y\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 inner-lambda shadow before outer effect alias ref must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("C"),
+                "inner-lambda shadow must unwind on scope exit so outer MyEff reference retires C"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect MyEff = (Condition)\n\
+                 type C = Int where (x -> do\n\
+                     _ = if true do\n\
+                         effect MyEff = (Warning)\n\
+                         ()\n\
+                     else\n\
+                         ()\n\
+                     end\n\
+                     f :: (Int -> Int can MyEff) = y -> y\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 inner-if shadow before outer effect alias ref must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("C"),
+                "inner-if shadow must unwind on branch exit so outer MyEff reference retires C"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect MyEff = (Condition)\n\
+                 type C = Int where (x -> do\n\
+                     effect LocalEff = (MyEff)\n\
+                     f :: (Int -> Int can LocalEff) = y -> y\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 local alias expanding outer effect alias must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("C"),
+                "local effect alias whose RHS expands outer MyEff must retire C"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1").expect("Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect MyEff = (Condition)\n\
+                 type C = Int where (x -> do\n\
+                     _ = do\n\
+                         effect MyEff = (Warning)\n\
+                         ()\n\
+                     end\n\
+                     f :: (Int -> Int can MyEff) = y -> y\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 inner-do shadow before MyEff ref must succeed");
+            assert!(
+                sess.active_contracted_decls.contains_key("C"),
+                "flat inner do-block local effect alias stays in contract scope so C may persist"
+            );
+            assert_eq!(
+                sess.eval_str("5 :: C").expect("Prompt 2 must accept valid C"),
+                Data::Integer(5)
+            );
+        }
+
+        // 5. Positive test: purely local effect alias inside contract persists cleanly.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type C = Int where (x -> do\n\
+                     effect LocalEff = (Condition)\n\
+                     f :: (Int -> Int can LocalEff) = y -> y\n\
+                     x > 0\n\
+                 end)",
+            )
+            .expect("Prompt 1 purely local effect alias in contract must succeed");
+            assert!(
+                sess.active_contracted_decls.contains_key("C"),
+                "contract using only its own local effect alias must persist"
+            );
+            assert_eq!(
+                sess.eval_str("5 :: C").expect("Prompt 2 must accept valid C"),
+                Data::Integer(5)
+            );
+        }
+    }
+
+    #[test]
+    fn session_non_lowered_two_use_block_does_not_persist_type() {
+        // 1. Two separate `use` statements from different modules inside `do ... end`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { T }\n\
+                     record T = { n :: Int }\n\
+                 end\n\
+                 other = mod do\n\
+                     @pub { x }\n\
+                     x = 1\n\
+                 end\n\
+                 do\n\
+                     use m.{ T }\n\
+                     use other.{ x }\n\
+                 end\n\
+                 ()",
+            )
+            .expect("Prompt 1 with do-wrapped two-module use must succeed");
+            assert!(
+                !sess.env_type_defs.contains_key("T"),
+                "do-wrapped separate use statements must not persist T into env_type_defs"
+            );
+            assert!(
+                sess.eval_str("T { n = 1 }").is_err(),
+                "Prompt 2 referencing unpersisted T must fail statically"
+            );
+        }
+
+        // 2. Two separate `use` statements from the SAME module inside `do ... end` (distinct spans).
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { T, x }\n\
+                     record T = { n :: Int }\n\
+                     x = 1\n\
+                 end\n\
+                 do\n\
+                     use m.{ T }\n\
+                     use m.{ x }\n\
+                 end\n\
+                 ()",
+            )
+            .expect("Prompt 1 with do-wrapped same-module two-use block must succeed");
+            assert!(
+                !sess.env_type_defs.contains_key("T"),
+                "do-wrapped separate use statements from same module must not persist T"
+            );
+            assert!(
+                sess.eval_str("T { n = 1 }").is_err(),
+                "Prompt 2 referencing unpersisted T must fail statically"
+            );
+        }
+
+        // 3. Positive test: genuine direct-root `use m.{ T, x }` still persists T.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { T, x }\n\
+                     record T = { n :: Int }\n\
+                     x = 1\n\
+                 end\n\
+                 use m.{ T, x }\n\
+                 ()",
+            )
+            .expect("Prompt 1 direct root use m.{ T, x } must succeed");
+            assert!(
+                sess.env_type_defs.contains_key("T"),
+                "direct root use m.{{ T, x }} must persist T"
+            );
+            assert_eq!(
+                sess.eval_str("(T { n = 7 }).n")
+                    .expect("Prompt 2 using persisted T must succeed"),
+                Data::Integer(7)
             );
         }
     }

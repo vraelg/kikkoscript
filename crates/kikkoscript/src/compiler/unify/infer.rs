@@ -107,10 +107,22 @@ impl Unifier {
                     unreachable!("DeclareMut and MutAssign are lowered to Assign during hoisting")
                 }
                 Base::Effect(sym, name) => {
+                    if !is_direct_root_stmt
+                        && self.is_session_root_decl_scope()
+                        && !self.scopes.session_dep_capture_stack.is_empty()
+                    {
+                        self.mark_session_dep_capture_overflow();
+                    }
                     self.register_effect_decl(*sym, name, span);
                     Ok(Ty::Unit)
                 }
                 Base::EffectAlias(name, row) => {
+                    if !is_direct_root_stmt
+                        && self.is_session_root_decl_scope()
+                        && !self.scopes.session_dep_capture_stack.is_empty()
+                    {
+                        self.mark_session_dep_capture_overflow();
+                    }
                     self.register_effect_alias(name, row, span)?;
                     Ok(Ty::Unit)
                 }
@@ -1058,6 +1070,12 @@ impl Unifier {
             // and retires cleanly on commit rather than poisoning later prompts.
             if imported_any_decl {
                 self.record_outer_user_module_use(&exports);
+                if !is_direct_root_stmt
+                    && self.is_session_root_decl_scope()
+                    && !self.scopes.session_dep_capture_stack.is_empty()
+                {
+                    self.mark_session_dep_capture_overflow();
+                }
             }
         }
         Ok(Ty::Unit)
@@ -1206,11 +1224,23 @@ impl Unifier {
         // against the exact same generative `EffectTag`.
         for stmt in stmts {
             if let SST::Base(Base::Effect(sym, name)) = &stmt.item {
+                if !is_session_root_block
+                    && self.is_session_root_decl_scope()
+                    && !self.scopes.session_dep_capture_stack.is_empty()
+                {
+                    self.mark_session_dep_capture_overflow();
+                }
                 self.register_effect_decl(*sym, name, &stmt.span);
             }
         }
         for stmt in stmts {
             if let SST::Base(Base::EffectAlias(name, row)) = &stmt.item {
+                if !is_session_root_block
+                    && self.is_session_root_decl_scope()
+                    && !self.scopes.session_dep_capture_stack.is_empty()
+                {
+                    self.mark_session_dep_capture_overflow();
+                }
                 self.register_effect_alias(name, row, &stmt.span)?;
             }
         }
@@ -1575,6 +1605,12 @@ impl Unifier {
                     if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
                         if let Some(sym) = single_pattern_sym(&pat.item) {
                             if fg_state.forward_syms.remove(&sym) {
+                                if !is_session_root_block
+                                    && self.is_session_root_decl_scope()
+                                    && !self.scopes.session_dep_capture_stack.is_empty()
+                                {
+                                    self.mark_session_dep_capture_overflow();
+                                }
                                 if let Err(err) = self.infer_block_forward_assign(
                                     sym, pat, expr, &stmt.span, eff, fg_state,
                                 ) {
@@ -1739,6 +1775,12 @@ impl Unifier {
         eff: &EffectRow,
         is_direct_root_stmt: bool,
     ) -> Result<(), Syntax> {
+        if !is_direct_root_stmt
+            && self.is_session_root_decl_scope()
+            && !self.scopes.session_dep_capture_stack.is_empty()
+        {
+            self.mark_session_dep_capture_overflow();
+        }
         if let Pattern::Record {
             name: None,
             fields: ref field_pats,
@@ -2666,7 +2708,7 @@ impl Unifier {
                         let has_persisted_impl =
                             self.traits.impl_defs.iter().enumerate().any(|(idx, imp)| {
                                 imp.trait_name == "Accepts"
-                                    && !self.traits.session_use_impl_indices.contains(&idx)
+                                    && self.is_persisted_session_impl(idx, imp)
                             });
                         !has_given && !has_persisted_impl
                     } else {
@@ -5042,6 +5084,9 @@ impl Unifier {
                 {
                     return Ok(None);
                 }
+                if let Some((root_sym, _)) = Self::extract_module_path(&callee.item) {
+                    self.record_session_sym_ref(root_sym);
+                }
                 let path_ty = self.infer(path_expr, eff)?;
                 let key_elem = self.fresh_ty_var(VarKind::Any);
                 self.unify(
@@ -5066,6 +5111,9 @@ impl Unifier {
 
             // 4. `deep-merge override base`
             if self.classify_std_map_path_callee(callee) == Some(4) {
+                if let Some((root_sym, _)) = Self::extract_module_path(&callee.item) {
+                    self.record_session_sym_ref(root_sym);
+                }
                 let ov_ty = self.infer(path_expr, eff)?;
                 let base_ty = self.infer(arg, eff)?;
                 let k_ov = self.fresh_ty_var(VarKind::Any);
@@ -5120,6 +5168,9 @@ impl Unifier {
                     {
                         return Ok(None);
                     }
+                    if let Some((root_sym, _)) = Self::extract_module_path(&callee.item) {
+                        self.record_session_sym_ref(root_sym);
+                    }
                     let path_ty = self.infer(path_expr, eff)?;
                     let key_elem = self.fresh_ty_var(VarKind::Any);
                     self.unify(
@@ -5162,6 +5213,9 @@ impl Unifier {
             if let SST::Base(Base::Call(f1, fallback_expr)) = &f2.item {
                 if let SST::Base(Base::Call(callee, path_expr)) = &f1.item {
                     if self.classify_std_map_path_callee(callee) == Some(3) {
+                        if let Some((root_sym, _)) = Self::extract_module_path(&callee.item) {
+                            self.record_session_sym_ref(root_sym);
+                        }
                         let path_ty = self.infer(path_expr, eff)?;
                         let key_elem = self.fresh_ty_var(VarKind::Any);
                         self.unify(

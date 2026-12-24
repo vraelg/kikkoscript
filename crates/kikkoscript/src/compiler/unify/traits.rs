@@ -1118,30 +1118,30 @@ impl Unifier {
         Ok(())
     }
 
+    #[inline]
+    pub(super) fn is_persisted_session_impl(&self, idx: usize, imp: &ImplDef) -> bool {
+        !self.traits.session_use_impl_indices.contains(&idx)
+            && self
+                .scopes
+                .session_impl_deps
+                .get(&imp.dict_field_name)
+                .is_none_or(|c| !c.overflowed)
+    }
+
     /// Returns `Some((2, has_effect_param))` when the 2-parameter `Accepts`
     /// smartmatch trait (or at least one `impl Accepts` / given `Accepts` dict)
     /// is in lexical scope.
     ///
     /// When a REPL session dependency capture frame is active and `Accepts`
     /// availability succeeds solely via an unpersisted session `TraitDef` or
-    /// solely via unpersisted `session_use_impl_indices` (with no persisted
-    /// `Accepts` `TraitDef`, non-use `impl Accepts`, or local `GivenDict`),
-    /// marks the capture frame overflowed so the dependent declaration retires
-    /// cleanly instead of breaking subsequent prompts.
+    /// solely via unpersisted `impl`s (with no persisted `Accepts` `TraitDef`,
+    /// persisted `impl Accepts`, or local `GivenDict`), marks the capture frame
+    /// overflowed so the dependent declaration retires cleanly instead of
+    /// breaking subsequent prompts.
     pub(super) fn accepts_trait_arity_and_eff(&mut self) -> Option<(usize, bool)> {
         let (res, unpersisted_only) = if let Some(td) = self.traits.trait_defs.get("Accepts") {
             if td.param_count == 2 {
-                let has_given = self
-                    .traits
-                    .given_dicts
-                    .iter()
-                    .any(|g| g.trait_name == "Accepts");
-                let has_persisted_impl = self.traits.impl_defs.iter().enumerate().any(|(idx, i)| {
-                    i.trait_name == "Accepts"
-                        && !self.traits.session_use_impl_indices.contains(&idx)
-                });
-                let unpersisted_only = td.is_unpersisted_session_trait()
-                    && (!td.has_effect_param || (!has_given && !has_persisted_impl));
+                let unpersisted_only = td.is_unpersisted_session_trait();
                 (Some((2, td.has_effect_param)), unpersisted_only)
             } else {
                 (None, false)
@@ -1156,11 +1156,11 @@ impl Unifier {
             let mut has_unpersisted_impl = false;
             for (idx, imp) in self.traits.impl_defs.iter().enumerate() {
                 if imp.trait_name == "Accepts" {
-                    if self.traits.session_use_impl_indices.contains(&idx) {
-                        has_unpersisted_impl = true;
-                    } else {
+                    if self.is_persisted_session_impl(idx, imp) {
                         has_persisted_impl = true;
                         break;
+                    } else {
+                        has_unpersisted_impl = true;
                     }
                 }
             }
@@ -1407,6 +1407,7 @@ impl Unifier {
         is_direct_root_stmt: bool,
     ) -> Result<(), Syntax> {
         let capture_impl = is_direct_root_stmt && self.is_session_root_level();
+        let pre_impl_len = self.traits.impl_defs.len();
         if capture_impl {
             self.push_session_dep_capture(None, None);
         }
@@ -1414,6 +1415,11 @@ impl Unifier {
         if capture_impl {
             if let Some(frame) = self.pop_session_dep_capture() {
                 if res.is_ok() {
+                    if frame.overflowed {
+                        for idx in pre_impl_len..self.traits.impl_defs.len() {
+                            self.traits.session_use_impl_indices.insert(idx);
+                        }
+                    }
                     self.scopes
                         .session_impl_deps
                         .insert(decl.dict_field_name.clone(), frame.into_captured());

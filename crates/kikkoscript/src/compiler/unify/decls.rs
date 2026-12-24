@@ -2642,6 +2642,7 @@ impl Unifier {
                             tags.insert(tag);
                         } else if let Some(expanded) = self.effects.effect_aliases.get(other).cloned()
                         {
+                            self.record_session_effect_alias_lookup(other);
                             for t in expanded {
                                 self.record_session_effect_tag_lookup(&t);
                                 tags.insert(t);
