@@ -5584,6 +5584,15 @@ impl Unifier {
             let Some(tdef @ TypeDef::Adt(def)) = self.scopes.type_defs.get(adt_name) else {
                 return Ok(None);
             };
+            if def.is_opaque && def.sealed {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot construct or pattern-match opaque type `{}` outside its defining module",
+                        def.name
+                    ),
+                    span,
+                ));
+            }
             Self::record_session_dep_lookup_on(
                 &mut self.scopes.session_dep_capture_stack,
                 adt_name,
@@ -5594,15 +5603,6 @@ impl Unifier {
                 tag,
                 tdef,
             );
-            if def.is_opaque && def.sealed {
-                return Err(Syntax::error(
-                    &format!(
-                        "Cannot construct or pattern-match opaque type `{}` outside its defining module",
-                        def.name
-                    ),
-                    span,
-                ));
-            }
             let budget = self.limits.resolve_type_budget;
             let cap = budget.saturating_add(1);
             let payload_ref = def.constructors.get(tag).and_then(|opt| opt.as_ref());
@@ -6115,5 +6115,56 @@ mod w12a_decls_tests {
             err.reason()
         );
         assert_eq!(u_low.limits.resolve_type_budget, 0);
+    }
+
+    #[test]
+    fn w12a_r10_b_l3_sealed_opaque_adt_ctor_does_not_record_session_deps() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let mut constructors = BTreeMap::new();
+        constructors.insert("Hidden".to_string(), Some(PortableTypeExpr::Int));
+        let adt_def = AdtDef {
+            name: "Secret".to_string(),
+            qualified_name: "Secret@root.m0".to_string(),
+            param_count: 0,
+            is_opaque: true,
+            sealed: true,
+            constructors,
+            ctor_order: vec!["Hidden".to_string()],
+        };
+        u.scopes
+            .type_defs
+            .insert("Secret".to_string(), TypeDef::Adt(adt_def.clone()));
+        u.scopes
+            .canonical_type_defs
+            .insert("Secret@root.m0".to_string(), TypeDef::Adt(adt_def));
+        u.scopes
+            .ctor_to_adt
+            .insert("Hidden".to_string(), "Secret".to_string());
+
+        u.push_session_dep_capture(Some("Checked".to_string()), None);
+        let err = u
+            .instantiate_adt_ctor("Hidden", &span)
+            .expect_err("sealed opaque ADT constructor must fail");
+        assert!(
+            err.reason().contains("opaque"),
+            "unexpected error reason: {}",
+            err.reason()
+        );
+        let frame = u
+            .pop_session_dep_capture()
+            .expect("session dep capture frame must be present");
+        let captured = frame.into_captured();
+        assert!(
+            captured.deps.is_empty(),
+            "R10-B-L3: failed sealed opaque ADT lookup must not record deps"
+        );
+        assert!(
+            captured.ctor_deps.is_empty(),
+            "R10-B-L3: failed sealed opaque ADT lookup must not record ctor_deps"
+        );
     }
 }

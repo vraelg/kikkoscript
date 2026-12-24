@@ -1292,6 +1292,9 @@ impl Unifier {
                 frame.insert(decl.name.clone());
             }
         }
+        if self.is_session_root_decl_scope() {
+            self.scopes.session_use_imported_traits.remove(&decl.name);
+        }
         let origin_id = self.traits.next_trait_origin_id;
         self.traits.next_trait_origin_id = self.traits.next_trait_origin_id.saturating_add(1);
         self.insert_scoped_trait_def(
@@ -1351,6 +1354,19 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<(), Syntax> {
+        if self.is_session_root_level()
+            && (self
+                .scopes
+                .session_use_imported_traits
+                .contains(&decl.trait_name)
+                || decl.constraints.iter().any(|c| {
+                    self.scopes
+                        .session_use_imported_traits
+                        .contains(&c.trait_name)
+                }))
+        {
+            self.mark_session_dep_capture_overflow();
+        }
         // Validate method names match the trait definition 1-to-1 while
         // borrowing `self.traits.trait_defs`, and debit the clone cost before
         // copying `TraitDef`.
@@ -2059,7 +2075,7 @@ impl Unifier {
             self.traits.active_self_impls.pop();
             self.traits.given_dicts.truncate(prev_givens_len);
             if let Err(err) = check_res {
-                self.traits.impl_defs.truncate(pre_impl_len);
+                self.truncate_impl_defs(pre_impl_len);
                 // Ensure wanted_stack and smartmatch_stack are balanced on early error.
                 while self.traits.wanted_stack.len() > wanted_depth_before {
                     self.pop_wanted_frame();
@@ -2488,6 +2504,9 @@ impl Unifier {
                 }
                 if all_ok {
                     if capture_deps {
+                        if self.traits.session_use_impl_indices.contains(&idx) {
+                            self.mark_session_dep_capture_overflow();
+                        }
                         for (qname, is_sealed) in &matched_canon_deps {
                             Self::record_session_canonical_dep_qname_on(
                                 &mut self.scopes.session_dep_capture_stack,

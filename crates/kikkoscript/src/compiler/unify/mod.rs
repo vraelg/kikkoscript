@@ -640,6 +640,11 @@ pub(crate) struct SessionExtractedSchemes {
     /// (excluding synthetic `__repl_env` unpacks), providing ground truth for
     /// commit reconciliation.
     pub top_level_rebound_names: HashSet<String>,
+    /// Exported top-level constrained polymorphic function names that are
+    /// directly replayable from `decl_sources` (bound by top-level
+    /// `Base::Assign(Pattern::Symbol(_), _)` with dictionary parameters and
+    /// without unpersisted `use`-imported trait bounds).
+    pub replayable_constrained_fn_names: HashSet<String>,
     /// Exported binding names whose fail-closed `__StdMapPathModule` sentinel
     /// was triggered solely by an unbound type variable (for example, an
     /// unconstrained effect call `cached = Ask ()` or `mut xs = []`), allowing
@@ -1414,6 +1419,9 @@ struct TypeEnv {
     /// Top-level `UniqueSymbol`s bound directly in the session root block so
     /// session dependency capture records only outer top-level symbol references.
     session_root_syms: HashSet<UniqueSymbol>,
+    /// Trait names currently bound at session root level via an unpersisted
+    /// `use` statement (cleared if shadowed by a later top-level `Base::Trait`).
+    pub(super) session_use_imported_traits: HashSet<String>,
     /// Stack of `(bare_name, qualified_name)` pairs declared inside each active
     /// `mod do ... end` body so opaque sealing covers every locally declared
     /// canonical type even when its bare name is later shadowed by another
@@ -1472,6 +1480,9 @@ struct TraitCtx {
     trait_method_syms: HashMap<UniqueSymbol, (String, String)>,
     /// In-scope static `impl` declarations (ordered lexically).
     impl_defs: Vec<ImplDef>,
+    /// Indices into `impl_defs` that were imported at session root level via
+    /// an unpersisted `use` statement (`std.pred`, `std.spec`, or user modules).
+    pub(super) session_use_impl_indices: HashSet<usize>,
     /// Per-module stack capturing `@pub use` re-exported impl dictionaries bound
     /// to local symbols even when the same-origin impl was already imported into
     /// `impl_defs` via a prior non-pub `use` or enclosing scope.
@@ -1652,6 +1663,7 @@ impl Unifier {
                 session_contract_deps: HashMap::new(),
                 session_impl_deps: HashMap::new(),
                 session_root_syms: HashSet::new(),
+                session_use_imported_traits: HashSet::new(),
                 local_declared_types_stack: Vec::new(),
                 local_declared_traits_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
@@ -1670,6 +1682,7 @@ impl Unifier {
                 trait_defs: HashMap::new(),
                 trait_method_syms: HashMap::new(),
                 impl_defs: Vec::new(),
+                session_use_impl_indices: HashSet::new(),
                 reexported_impls_stack: Vec::new(),
                 given_dicts: Vec::new(),
                 active_self_impls: Vec::new(),
@@ -1704,6 +1717,17 @@ impl Unifier {
             && self.local_decl_scope_depth() == 0
             && self.scopes.module_decl_base_stack.is_empty()
             && self.effects.effect_scope_stack.is_empty()
+    }
+
+    /// Returns `true` when declarations/imports install into the session root
+    /// declaration scope (including `Base::Block` wrappers such as `[TypeUse, Assign]`
+    /// lowered from `use`, which push an effect scope without pushing a lexical
+    /// declaration scope).
+    #[inline]
+    pub(in crate::compiler::unify) fn is_session_root_decl_scope(&self) -> bool {
+        self.scopes.session_dep_capture_enabled
+            && self.local_decl_scope_depth() == 0
+            && self.scopes.module_decl_base_stack.is_empty()
     }
 
     #[inline]
@@ -1743,6 +1767,16 @@ impl Unifier {
     pub(in crate::compiler::unify) fn mark_session_dep_capture_overflow(&mut self) {
         for frame in &mut self.scopes.session_dep_capture_stack {
             frame.overflowed = true;
+        }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn truncate_impl_defs(&mut self, len: usize) {
+        self.traits.impl_defs.truncate(len);
+        if !self.traits.session_use_impl_indices.is_empty() {
+            self.traits
+                .session_use_impl_indices
+                .retain(|&idx| idx < len);
         }
     }
 
@@ -2892,7 +2926,7 @@ impl Unifier {
         }
         self.maybe_clear_effect_mut_logs();
 
-        self.traits.impl_defs.truncate(mark.impls_len);
+        self.truncate_impl_defs(mark.impls_len);
         self.replay_decl_scope_undo_to(mark.undo_len, popped_depth);
         self.retire_live_mod_syms_from(mark.live_mod_syms_len);
         if resolve_local && resolve_res.is_ok() {
@@ -5343,8 +5377,11 @@ impl Unifier {
             matches!(rhs, SST::Base(Base::Field(outer, _)) if is_env_sym(&outer.item))
         };
 
+        let mut all_top_syms: HashMap<String, UniqueSymbol> = HashMap::new();
         let mut top_syms: HashMap<String, UniqueSymbol> = HashMap::new();
         let mut shadowed_top_syms: HashSet<UniqueSymbol> = HashSet::new();
+        let mut unexported_top_syms: HashSet<UniqueSymbol> = HashSet::new();
+        let mut directly_replayable_assign_syms: HashSet<UniqueSymbol> = HashSet::new();
         let mut direct_effect_decl_syms: HashMap<String, UniqueSymbol> = HashMap::new();
         let mut rebound_names: HashSet<String> = HashSet::new();
         let mut imported_type_names: Vec<String> = Vec::new();
@@ -5357,6 +5394,16 @@ impl Unifier {
         let mut user_impl_decls: Vec<(usize, &ImplDecl<Spanned<SST>, UniqueSymbol>)> = Vec::new();
         let mut user_contract_ordinal = 0usize;
         let mut user_impl_ordinal = 0usize;
+
+        let uses_unpersisted_trait = |sym: UniqueSymbol| -> bool {
+            self.scopes.env.get(&sym).is_some_and(|sch| {
+                sch.trait_bounds.iter().any(|b| {
+                    self.scopes
+                        .session_use_imported_traits
+                        .contains(&b.trait_name)
+                })
+            })
+        };
 
         let record_imported_type = |local_name: &str,
                                     names: &mut Vec<String>,
@@ -5384,8 +5431,12 @@ impl Unifier {
         };
 
         let collect_pat_syms = |pat: &Pattern<UniqueSymbol>,
+                                is_env_unpack: bool,
+                                direct_sym: Option<UniqueSymbol>,
+                                all_syms: &mut HashMap<String, UniqueSymbol>,
                                 out: &mut HashMap<String, UniqueSymbol>,
                                 shadowed: &mut HashSet<UniqueSymbol>,
+                                unexported: &mut HashSet<UniqueSymbol>,
                                 rebound: Option<&mut HashSet<String>>| {
             let mut rebound = rebound;
             let mut stack = vec![pat];
@@ -5393,16 +5444,26 @@ impl Unifier {
                 match cur {
                     Pattern::Symbol(sym) => {
                         if let Some(name) = meta.symbol_names.get(sym) {
-                            if wanted_set.contains(name.as_str()) {
-                                if let Some(prev) = out.insert(name.clone(), *sym) {
-                                    if prev != *sym {
-                                        shadowed.insert(prev);
-                                    }
+                            if let Some(prev) = all_syms.insert(name.clone(), *sym) {
+                                if prev != *sym {
+                                    shadowed.insert(prev);
                                 }
+                            }
+                            if wanted_set.contains(name.as_str()) {
+                                out.insert(name.clone(), *sym);
                                 if let Some(ref mut rb) = rebound {
                                     rb.insert(name.clone());
                                 }
+                            } else if !is_env_unpack {
+                                let is_hist_replayable_constrained = direct_sym == Some(*sym)
+                                    && self.traits.trait_plan.fn_dict_params.contains_key(sym)
+                                    && !uses_unpersisted_trait(*sym);
+                                if !is_hist_replayable_constrained {
+                                    unexported.insert(*sym);
+                                }
                             }
+                        } else if !is_env_unpack {
+                            unexported.insert(*sym);
                         }
                     }
                     Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
@@ -5410,16 +5471,21 @@ impl Unifier {
                     }
                     Pattern::As(alias, inner) => {
                         if let Some(name) = meta.symbol_names.get(&alias.item) {
-                            if wanted_set.contains(name.as_str()) {
-                                if let Some(prev) = out.insert(name.clone(), alias.item) {
-                                    if prev != alias.item {
-                                        shadowed.insert(prev);
-                                    }
+                            if let Some(prev) = all_syms.insert(name.clone(), alias.item) {
+                                if prev != alias.item {
+                                    shadowed.insert(prev);
                                 }
+                            }
+                            if wanted_set.contains(name.as_str()) {
+                                out.insert(name.clone(), alias.item);
                                 if let Some(ref mut rb) = rebound {
                                     rb.insert(name.clone());
                                 }
+                            } else if !is_env_unpack {
+                                unexported.insert(alias.item);
                             }
+                        } else if !is_env_unpack {
+                            unexported.insert(alias.item);
                         }
                         stack.push(&inner.item);
                     }
@@ -5455,22 +5521,66 @@ impl Unifier {
             for stmt in stmts {
                 match &stmt.item {
                     SST::Base(Base::Assign(pat, rhs)) => {
-                        let rb = if is_env_unpack_rhs(&rhs.item) {
+                        let is_env_unpack = is_env_unpack_rhs(&rhs.item);
+                        let direct_sym = if is_env_unpack {
+                            None
+                        } else {
+                            let mut unwrapped = &pat.item;
+                            while let Pattern::Typed(inner, _) = unwrapped {
+                                unwrapped = &inner.item;
+                            }
+                            match unwrapped {
+                                Pattern::Symbol(sym) => {
+                                    directly_replayable_assign_syms.insert(*sym);
+                                    Some(*sym)
+                                }
+                                _ => None,
+                            }
+                        };
+                        let rb = if is_env_unpack {
                             None
                         } else {
                             Some(&mut rebound_names)
                         };
-                        collect_pat_syms(&pat.item, &mut top_syms, &mut shadowed_top_syms, rb);
+                        collect_pat_syms(
+                            &pat.item,
+                            is_env_unpack,
+                            direct_sym,
+                            &mut all_top_syms,
+                            &mut top_syms,
+                            &mut shadowed_top_syms,
+                            &mut unexported_top_syms,
+                            rb,
+                        );
                     }
                     SST::Base(Base::Effect(sym, name)) => {
+                        if let Some(prev) = all_top_syms.insert(name.clone(), *sym) {
+                            if prev != *sym {
+                                shadowed_top_syms.insert(prev);
+                            }
+                        }
                         if wanted_set.contains(name.as_str()) {
-                            if let Some(prev) = top_syms.insert(name.clone(), *sym) {
-                                if prev != *sym {
+                            top_syms.insert(name.clone(), *sym);
+                            direct_effect_decl_syms.insert(name.clone(), *sym);
+                            rebound_names.insert(name.clone());
+                        } else {
+                            unexported_top_syms.insert(*sym);
+                        }
+                    }
+                    SST::Base(Base::Trait(td)) => {
+                        if let Some(prev) = all_top_syms.insert(td.name.clone(), td.sym.item) {
+                            if prev != td.sym.item {
+                                shadowed_top_syms.insert(prev);
+                            }
+                        }
+                        top_syms.remove(&td.name);
+                        for m in &td.methods {
+                            if let Some(prev) = all_top_syms.insert(m.name.clone(), m.sym.item) {
+                                if prev != m.sym.item {
                                     shadowed_top_syms.insert(prev);
                                 }
                             }
-                            direct_effect_decl_syms.insert(name.clone(), *sym);
-                            rebound_names.insert(name.clone());
+                            top_syms.remove(&m.name);
                         }
                     }
                     SST::Base(Base::TypeDecl(td)) => {
@@ -5540,12 +5650,22 @@ impl Unifier {
                                 }
                             }
                         }
-                        if let SST::Base(Base::Assign(pat, _)) = &inner[1].item {
+                        if let SST::Base(Base::Assign(pat, rhs)) = &inner[1].item {
+                            let is_env_unpack = is_env_unpack_rhs(&rhs.item);
+                            let rb = if is_env_unpack {
+                                None
+                            } else {
+                                Some(&mut rebound_names)
+                            };
                             collect_pat_syms(
                                 &pat.item,
+                                is_env_unpack,
+                                None,
+                                &mut all_top_syms,
                                 &mut top_syms,
                                 &mut shadowed_top_syms,
-                                Some(&mut rebound_names),
+                                &mut unexported_top_syms,
+                                rb,
                             );
                         }
                     }
@@ -5572,16 +5692,36 @@ impl Unifier {
         }
         let mut budget = MAX_UNIFY_STEPS;
         let mut degraded_top_syms: HashSet<UniqueSymbol> = shadowed_top_syms;
+        degraded_top_syms.extend(unexported_top_syms);
 
         let mut top_sym_entries: Vec<(String, UniqueSymbol)> = top_syms.into_iter().collect();
         top_sym_entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, sym) in top_sym_entries {
-            if self.traits.trait_plan.constrained_syms.contains(&sym) {
+            let is_constrained = self.traits.trait_plan.constrained_syms.contains(&sym)
+                || self
+                    .scopes
+                    .env
+                    .get(&sym)
+                    .is_some_and(|sch| !sch.trait_bounds.is_empty());
+            if is_constrained {
+                let is_replayable_constrained = directly_replayable_assign_syms.contains(&sym)
+                    && self.traits.trait_plan.fn_dict_params.contains_key(&sym)
+                    && !uses_unpersisted_trait(sym);
+                if is_replayable_constrained {
+                    out.replayable_constrained_fn_names.insert(name);
+                } else {
+                    degraded_top_syms.insert(sym);
+                }
                 continue;
             }
             let is_mut = self.scopes.mutable_symbols.contains(&sym);
             if is_mut {
                 out.top_level_mut_names.insert(name.clone());
+                if self.scopes.modules.contains_key(&sym)
+                    || self.scopes.dead_mod_syms.contains_key(&sym)
+                {
+                    degraded_top_syms.insert(sym);
+                }
             } else {
                 if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
                     out.std_map_path_exports.insert(name.clone(), kind);
@@ -5611,14 +5751,13 @@ impl Unifier {
                 }
             }
             if let Some(sch) = self.scopes.env.get(&sym) {
-                if !sch.trait_bounds.is_empty() {
-                    continue;
-                }
                 match self.resolve_scheme_for_export(sch, &mut budget, &target.span) {
                     Ok(resolved) => {
                         let may_hold_opaque = self.ty_may_contain_std_map_path_module(&resolved.ty);
                         let closed_safe = self.scheme_is_session_closed_safe(&resolved);
                         let persistable = Self::scheme_is_persistable_shape(&resolved);
+                        let has_non_collection_persistable =
+                            Self::scheme_has_non_collection_persistable_shape(&resolved);
                         let var_only_opaque = may_hold_opaque
                             && !self
                                 .ty_may_contain_std_map_path_module_inner(&resolved.ty, false);
@@ -5631,7 +5770,7 @@ impl Unifier {
                                     out.value_schemes.insert(name, resolved);
                                 } else if may_hold_opaque {
                                     degraded_top_syms.insert(sym);
-                                    if var_only_opaque && !persistable {
+                                    if var_only_opaque && !has_non_collection_persistable {
                                         out.unbound_var_only_fallbacks.insert(name.clone());
                                     }
                                     out.value_schemes
@@ -5650,7 +5789,7 @@ impl Unifier {
                             out.value_schemes.insert(name, resolved);
                         } else if may_hold_opaque {
                             degraded_top_syms.insert(sym);
-                            if var_only_opaque && !persistable {
+                            if var_only_opaque && !has_non_collection_persistable {
                                 out.unbound_var_only_fallbacks.insert(name.clone());
                             }
                             out.value_schemes
@@ -6409,9 +6548,21 @@ impl Unifier {
 
     /// Returns `true` when `scheme`'s shape warrants persisting across REPL
     /// turns (functions, effect handles, escape-sink annotations, nominal
-    /// types, records, negations, unions, intersections, or containers holding
-    /// them).
+    /// types, records, negations, unions, intersections, singletons, variants,
+    /// or collections).
     fn scheme_is_persistable_shape(scheme: &Scheme) -> bool {
+        Self::scheme_has_persistable_shape_inner(scheme, true)
+    }
+
+    /// Returns `true` when `scheme` contains a non-collection persistable shape
+    /// (excluding bare `List`/`Set`/`Map` wrappers whose element/key/value
+    /// types are unconstrained type variables, so empty `mut xs = []` can lift
+    /// its unbound-variable sentinel cleanly when runtime `Data` is empty).
+    fn scheme_has_non_collection_persistable_shape(scheme: &Scheme) -> bool {
+        Self::scheme_has_persistable_shape_inner(scheme, false)
+    }
+
+    fn scheme_has_persistable_shape_inner(scheme: &Scheme, include_collections: bool) -> bool {
         if !scheme.escape_sink_ty_vars.is_empty() || !scheme.escape_sink_row_vars.is_empty() {
             return true;
         }
@@ -6429,26 +6580,25 @@ impl Unifier {
                 | Ty::Record(_)
                 | Ty::Neg(_)
                 | Ty::Union(_)
-                | Ty::Intersection(_) => return true,
-                Ty::List(e) | Ty::Set(e) => stack.push(e),
+                | Ty::Intersection(_)
+                | Ty::Singleton(_)
+                | Ty::Variant(_) => return true,
+                Ty::List(e) | Ty::Set(e) => {
+                    if include_collections {
+                        return true;
+                    }
+                    stack.push(e);
+                }
                 Ty::Map(k, v) => {
+                    if include_collections {
+                        return true;
+                    }
                     stack.push(k);
                     stack.push(v);
                 }
                 Ty::Tuple(xs) => {
                     for x in xs {
                         stack.push(x);
-                    }
-                }
-                Ty::Variant(row) => {
-                    let mut fr = row;
-                    while let FieldRow::Extend { ty, tail, .. } = fr {
-                        steps += 1;
-                        if steps > 4096 {
-                            return true;
-                        }
-                        stack.push(ty);
-                        fr = tail;
                     }
                 }
                 _ => {}
@@ -9411,7 +9561,7 @@ impl Unifier {
         if let Some((_, ref mut cands)) = self.effects.closed_eff_candidates {
             cands.truncate(mark.closed_eff_cands_len);
         }
-        self.traits.impl_defs.truncate(mark.impls_len);
+        self.truncate_impl_defs(mark.impls_len);
         self.replay_decl_undo_to(mark.decl_undo_len);
         self.arena.level = mark.level;
         self.arena.trail_depth -= 1;

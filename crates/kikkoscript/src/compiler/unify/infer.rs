@@ -908,6 +908,9 @@ impl Unifier {
             self.limits.resolve_type_budget.saturating_add(1),
         );
         Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, cost, span)?;
+        if self.is_session_root_decl_scope() {
+            self.scopes.session_use_imported_traits.insert(key.clone());
+        }
         self.insert_scoped_trait_def(key, tdef.clone());
         Ok(())
     }
@@ -1887,18 +1890,11 @@ impl Unifier {
                     ));
                 }
             }
-            if self.is_session_root_level()
-                && !matches!(mod_exports.origin, super::ModuleOrigin::BuiltinOrEnv)
-            {
-                self.scopes
-                    .session_impl_deps
-                    .entry(imported_imp.dict_field_name.clone())
-                    .or_insert_with(|| super::CapturedSessionDeps {
-                        overflowed: true,
-                        ..super::CapturedSessionDeps::default()
-                    });
-            }
+            let imp_idx = self.traits.impl_defs.len();
             self.traits.impl_defs.push(imported_imp);
+            if self.is_session_root_decl_scope() {
+                self.traits.session_use_impl_indices.insert(imp_idx);
+            }
         }
         for (qname, field_name, kind) in &mod_exports.internal_contracts {
             if let Some(local_sym) = field_pats.iter().find_map(|(fname, fpat)| {
@@ -1972,6 +1968,53 @@ impl Unifier {
         Ok(true)
     }
 
+    fn record_session_mut_reassign_deps(&mut self, sym: UniqueSymbol, existing_ty: &Ty) {
+        if self.scopes.session_dep_capture_stack.is_empty() {
+            return;
+        }
+        self.record_session_sym_ref(sym);
+        self.record_session_ty_deps(existing_ty);
+        if let Some(checks) = self.scopes.mut_sym_contracts.get(&sym).cloned() {
+            for (cname, access) in checks {
+                if let Some(def) = self.scopes.canonical_type_defs.get(&cname) {
+                    Self::record_session_canonical_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        def,
+                    );
+                } else {
+                    match access {
+                        super::DictAccess::Local(csym) => {
+                            if let Some((qname, _)) =
+                                self.scopes.contract_sym_to_qname.get(&csym)
+                            {
+                                let is_sealed = self
+                                    .scopes
+                                    .canonical_type_defs
+                                    .get(qname)
+                                    .is_some_and(super::type_def_is_sealed);
+                                Self::record_session_canonical_dep_qname_on(
+                                    &mut self.scopes.session_dep_capture_stack,
+                                    qname,
+                                    is_sealed,
+                                );
+                            }
+                        }
+                        super::DictAccess::ModulePath(root, _) => {
+                            self.record_session_sym_ref(root);
+                        }
+                    }
+                    if let Some(def) = self.scopes.type_defs.get(&cname) {
+                        Self::record_session_dep_lookup_on(
+                            &mut self.scopes.session_dep_capture_stack,
+                            &cname,
+                            def,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[inline(never)]
     fn infer_assign_mut_reassign(
         &mut self,
@@ -1982,6 +2025,7 @@ impl Unifier {
         expr: &Spanned<SST>,
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
+        self.record_session_mut_reassign_deps(sym, &existing.ty);
         if self.ty_contains_union(&existing.ty) {
             self.check_expr(expr, &existing.ty, eff)?;
             if let Some(ann) = ty_ann {
@@ -2727,6 +2771,7 @@ impl Unifier {
             for (sym, ty) in bound {
                 self.clamp_levels(&ty, self.arena.level, &pat.span)?;
                 if let Some(existing) = self.scopes.env.get(&sym).cloned() {
+                    self.record_session_mut_reassign_deps(sym, &existing.ty);
                     if self.ty_needs_bidirectional(&existing.ty) || self.ty_needs_bidirectional(&ty) {
                         self.check_subtype(&ty, &existing.ty, &pat.span)?;
                     } else {
@@ -2737,6 +2782,12 @@ impl Unifier {
                             self.add_contract_condition_effect(eff, &pat.span)?;
                             self.push_param_contract_checks(sym, &checks);
                         }
+                    }
+                    // Any reassignment invalidates prior static module/path metadata for `sym`.
+                    self.scopes.std_map_mod_syms.remove(&sym);
+                    self.scopes.std_map_path_fns.remove(&sym);
+                    if self.scopes.modules.remove(&sym).is_some() {
+                        self.scopes.dead_mod_syms.insert(sym, ());
                     }
                 } else {
                     let stored = if self.scopes.mutable_symbols.contains(&sym)
@@ -3100,7 +3151,7 @@ impl Unifier {
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
             self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
-            self.traits.impl_defs.truncate(prev_impls_len);
+            self.truncate_impl_defs(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
@@ -3142,7 +3193,7 @@ impl Unifier {
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
             self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
-            self.traits.impl_defs.truncate(prev_impls_len);
+            self.truncate_impl_defs(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
@@ -3154,7 +3205,7 @@ impl Unifier {
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
             self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
-            self.traits.impl_defs.truncate(prev_impls_len);
+            self.truncate_impl_defs(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
@@ -3175,7 +3226,7 @@ impl Unifier {
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
             self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
-            self.traits.impl_defs.truncate(prev_impls_len);
+            self.truncate_impl_defs(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
             return Err(Syntax::error(
                 "Type inference exceeded unification complexity limit (module exports too large)",
@@ -3248,7 +3299,7 @@ impl Unifier {
                         self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
                         self.retire_live_mod_syms_from(pre_mod_live_mod_len);
                         self.scopes.module_decl_base_stack.pop();
-                        self.traits.impl_defs.truncate(prev_impls_len);
+                        self.truncate_impl_defs(prev_impls_len);
                         self.replay_decl_undo_to(mod_undo_len);
                         return Err(err);
                     }
@@ -3378,7 +3429,7 @@ impl Unifier {
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
             self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
-            self.traits.impl_defs.truncate(prev_impls_len);
+            self.truncate_impl_defs(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
@@ -3472,10 +3523,13 @@ impl Unifier {
             }
         }
         let mut seen_export_impl_syms: HashSet<UniqueSymbol> = HashSet::new();
-        mod_traits.impls = self
-            .traits
-            .impl_defs
-            .split_off(prev_impls_len)
+        let popped_impls = self.traits.impl_defs.split_off(prev_impls_len);
+        if !self.traits.session_use_impl_indices.is_empty() {
+            self.traits
+                .session_use_impl_indices
+                .retain(|&idx| idx < prev_impls_len);
+        }
+        mod_traits.impls = popped_impls
             .into_iter()
             .chain(reexported_impls)
             .filter_map(|mut imp| match imp.access {
@@ -3634,7 +3688,7 @@ impl Unifier {
                 self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
                 self.retire_live_mod_syms_from(pre_mod_live_mod_len);
                 self.scopes.module_decl_base_stack.pop();
-                self.traits.impl_defs.truncate(prev_impls_len);
+                self.truncate_impl_defs(prev_impls_len);
                 self.replay_decl_undo_to(mod_undo_len);
                 return Err(err);
             }
@@ -3725,7 +3779,7 @@ impl Unifier {
                 self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
                 self.retire_live_mod_syms_from(pre_mod_live_mod_len);
                 self.scopes.module_decl_base_stack.pop();
-                self.traits.impl_defs.truncate(prev_impls_len);
+                self.truncate_impl_defs(prev_impls_len);
                 self.replay_decl_undo_to(mod_undo_len);
                 return Err(err);
             }
