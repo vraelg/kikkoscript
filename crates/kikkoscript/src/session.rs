@@ -22,7 +22,11 @@ use crate::{
     compat::*,
     compiler::{
         ast_contains_effect_or_signal, compile_session_wrapper, typecheck_ast,
-        unify::SessionModuleSchemes, Expander, Lexer, MacroModule, Parser, Reader, Syntax,
+        unify::{
+            has_std_map_path_exports, std_map_path_module_ty, ty_mentions_std_map_path_module,
+            SessionModuleSchemes, REPL_STD_MAP_PATH_SOURCE,
+        },
+        Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
     construct::{
         symbol::SharedSymbol,
@@ -1064,6 +1068,9 @@ impl Session {
     }
 
     fn loaded_std_needs(&self) -> StdNeeds {
+        if !self.prelude_names.contains("std") {
+            return StdNeeds::default();
+        }
         match self.values.get("std") {
             Some(Data::Record(rec)) => StdNeeds {
                 concurrency: rec.contains_key("concurrency"),
@@ -1347,7 +1354,9 @@ impl Session {
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
         let is_builtin_std = source.is_builtin_std();
-        let req_std = if is_builtin_std {
+        let std_shadowed_by_user =
+            self.values.contains_key("std") && !self.prelude_names.contains("std");
+        let req_std = if is_builtin_std || std_shadowed_by_user {
             StdNeeds::default()
         } else {
             tokens_std_needs(&tokens)
@@ -1566,6 +1575,10 @@ impl Session {
         // `f: T = pat -> ...`).
         let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
         let mut new_std_map_path_imports: HashMap<String, u8> = HashMap::new();
+        let mut local_mod_type_decls: HashMap<
+            String,
+            HashMap<String, crate::construct::tree::TypeDecl<Spanned<AST>, SharedSymbol>>,
+        > = HashMap::new();
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
         let mut new_adt_ctors: Vec<(String, String)> = Vec::new();
         let mut new_trait_names: Vec<String> = Vec::new();
@@ -1583,9 +1596,20 @@ impl Session {
                     while let Pattern::Typed(inner, _) = unwrapped {
                         unwrapped = &inner.item;
                     }
-                    if let (Pattern::Symbol(sym), AST::Lambda(_)) = (unwrapped, &rhs.item) {
+                    if let Pattern::Symbol(sym) = unwrapped {
                         if let Some(name) = sym_to_name.get(sym) {
-                            top_level_lambda_defs.insert(name.clone());
+                            if matches!(&rhs.item, AST::Lambda(_)) {
+                                top_level_lambda_defs.insert(name.clone());
+                            } else if let AST::Base(Base::Module(body, _)) = &rhs.item {
+                                let tds = collect_inline_module_type_decls(&body.item, &sym_to_name);
+                                if !tds.is_empty() {
+                                    local_mod_type_decls.insert(name.clone(), tds);
+                                } else {
+                                    local_mod_type_decls.remove(name);
+                                }
+                            } else {
+                                local_mod_type_decls.remove(name);
+                            }
                         }
                     }
                     let mut stmt_bound: BTreeMap<String, bool> = BTreeMap::new();
@@ -1668,8 +1692,36 @@ impl Session {
                             }
                         }
                         UseItems::Named(entries) => {
+                            let local_type_map = if spec.path.is_empty() {
+                                local_mod_type_decls.get(&spec.root_name)
+                            } else {
+                                None
+                            };
                             for (orig_field, local_sym) in entries {
                                 if let Some(name) = sym_to_name.get(&local_sym.item) {
+                                    if let Some(td) =
+                                        local_type_map.and_then(|m| m.get(orig_field))
+                                    {
+                                        if !td.is_opaque
+                                            && !matches!(
+                                                td.body,
+                                                TypeDeclBody::Contract { .. }
+                                                    | TypeDeclBody::Record {
+                                                        contract: Some(_),
+                                                        ..
+                                                    }
+                                            )
+                                        {
+                                            introduced_decls = true;
+                                            if let TypeDeclBody::Adt(variants) = &td.body {
+                                                for v in variants {
+                                                    new_adt_ctors
+                                                        .push((v.name.clone(), name.clone()));
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     newly_bound.insert(name.clone(), false);
                                     let kind = if is_builtin_std_map {
                                         match orig_field.as_str() {
@@ -1721,6 +1773,10 @@ impl Session {
                 let d_stmts = AST::into_block_stmts(d_ast);
                 let d_sym_to_name: HashMap<SharedSymbol, String> =
                     symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
+                let mut d_mod_type_decls: HashMap<
+                    String,
+                    HashMap<String, crate::construct::tree::TypeDecl<Spanned<AST>, SharedSymbol>>,
+                > = HashMap::new();
                 for s in d_stmts {
                     if matches!(
                         s.item,
@@ -1780,17 +1836,60 @@ impl Session {
                     }
                     match &s.item {
                         AST::Base(Base::Trait(_)) => hist_trait_and_impl_decls.push(s),
-                        AST::Base(Base::Assign(pat, _)) => {
+                        AST::Base(Base::Assign(pat, rhs)) => {
                             let mut unwrapped = &pat.item;
                             while let Pattern::Typed(inner, _) = unwrapped {
                                 unwrapped = &inner.item;
                             }
                             if let Pattern::Symbol(psym) = unwrapped {
                                 if let Some(name) = d_sym_to_name.get(psym) {
+                                    if let AST::Base(Base::Module(body, _)) = &rhs.item {
+                                        let tds = collect_inline_module_type_decls(
+                                            &body.item,
+                                            &d_sym_to_name,
+                                        );
+                                        if !tds.is_empty() {
+                                            d_mod_type_decls.insert(name.clone(), tds);
+                                        } else {
+                                            d_mod_type_decls.remove(name);
+                                        }
+                                    } else {
+                                        d_mod_type_decls.remove(name);
+                                    }
                                     if self.constrained_fn_names.contains(name)
                                         && !top_level_lambda_defs.contains(name)
                                     {
                                         hist_trait_and_impl_decls.push(s);
+                                    }
+                                }
+                            }
+                        }
+                        AST::Base(Base::Use(spec)) if spec.path.is_empty() => {
+                            if let (UseItems::Named(entries), Some(mod_tds)) =
+                                (&spec.items, d_mod_type_decls.get(&spec.root_name))
+                            {
+                                for (orig_field, local_sym) in entries {
+                                    if let (Some(td), Some(local_name)) = (
+                                        mod_tds.get(orig_field),
+                                        d_sym_to_name.get(&local_sym.item),
+                                    ) {
+                                        if !td.is_opaque
+                                            && !matches!(
+                                                td.body,
+                                                TypeDeclBody::Contract { .. }
+                                                    | TypeDeclBody::Record {
+                                                        contract: Some(_),
+                                                        ..
+                                                    }
+                                            )
+                                        {
+                                            let mut imported_td = td.clone();
+                                            imported_td.name = local_name.clone();
+                                            hist_type_decls.push(Spanned::new(
+                                                AST::Base(Base::TypeDecl(Box::new(imported_td))),
+                                                s.span.clone(),
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -1816,6 +1915,14 @@ impl Session {
         wrapper_stmts.extend(hist_type_decls);
         let prelude_pat_span =
             crate::common::Span::point(&crate::prelude::prelude_source(), 0);
+        let repl_std_map_path_span = if self.std_map_path_names.is_empty() {
+            None
+        } else {
+            Some(crate::common::Span::point(
+                &Source::builtin_std("", REPL_STD_MAP_PATH_SOURCE),
+                0,
+            ))
+        };
         for name in self.values.keys() {
             // Skip pre-loading names redefined as top-level functions or
             // re-injected as static traits/constrained functions.
@@ -1832,10 +1939,12 @@ impl Session {
                 AST::Base(Base::field(env_ref, name.clone())),
                 user_span.clone(),
             );
-            let pat_span = if self.prelude_names.contains(name)
-                || self.std_map_path_names.contains_key(name)
-            {
+            let pat_span = if self.prelude_names.contains(name) {
                 prelude_pat_span.clone()
+            } else if self.std_map_path_names.contains_key(name) {
+                repl_std_map_path_span
+                    .clone()
+                    .expect("repl_std_map_path_span initialized when std_map_path_names non-empty")
             } else {
                 user_span.clone()
             };
@@ -1900,11 +2009,13 @@ impl Session {
         }
         let export_names: Vec<String> = export_names_map.into_keys().collect();
 
+        let loaded_std = self.loaded_std_needs();
         let needs_typecheck = needs_trait_context
             || prompt_has_effects_or_signals
             || !self.env_schemes.is_empty()
             || !self.env_module_schemes.is_empty()
-            || !self.std_map_path_names.is_empty();
+            || !self.std_map_path_names.is_empty()
+            || loaded_std.any();
         let mut global_tys = BTreeMap::new();
         let mut std_bundle_iface = None;
         let mut env_module_schemes_storage = None;
@@ -1917,6 +2028,7 @@ impl Session {
                     schemes: HashMap::new(),
                     nested: HashMap::new(),
                     std_map_path_exports: self.std_map_path_names.clone(),
+                    truncated_opaque: false,
                 },
             );
             env_module_schemes_storage.insert(map)
@@ -1933,7 +2045,6 @@ impl Session {
                     self.prelude_names.contains("std"),
                 ),
             );
-            let loaded_std = self.loaded_std_needs();
             if loaded_std.any() {
                 let std_mods = crate::prelude::cached_std_modules(loaded_std);
                 std_bundle_iface = Some(crate::prelude::build_std_bundle_interface(&std_mods));
@@ -2083,7 +2194,11 @@ impl Session {
             }
         }
         for (name, scheme) in extracted_schemes.value_schemes {
-            if !self.mutable_names.contains(&name) && !self.constrained_fn_names.contains(&name) {
+            let keep_mut_opaque = self.mutable_names.contains(&name)
+                && ty_mentions_std_map_path_module(&scheme.ty);
+            if (!self.mutable_names.contains(&name) || keep_mut_opaque)
+                && !self.constrained_fn_names.contains(&name)
+            {
                 self.env_schemes.insert(name, scheme);
             }
         }
@@ -2191,6 +2306,46 @@ fn intern_sym(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> Shared
     }
 }
 
+fn collect_inline_module_type_decls(
+    body: &AST,
+    sym_to_name: &HashMap<SharedSymbol, String>,
+) -> HashMap<String, crate::construct::tree::TypeDecl<Spanned<AST>, SharedSymbol>> {
+    let mut type_decls = HashMap::new();
+    let mut runtime_names = HashSet::new();
+    let mut stack = vec![body];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            AST::Base(Base::Block(xs)) => {
+                for stmt in xs {
+                    stack.push(&stmt.item);
+                }
+            }
+            AST::Base(Base::TypeDecl(td)) => {
+                type_decls.insert(td.name.clone(), (**td).clone());
+            }
+            AST::Base(Base::Assign(pat, _)) | AST::Base(Base::DeclareMut(pat, _)) => {
+                let mut names = BTreeMap::new();
+                collect_pattern_names(&pat.item, sym_to_name, false, &mut names);
+                runtime_names.extend(names.into_keys());
+            }
+            AST::Base(Base::Effect(_, name)) => {
+                runtime_names.insert(name.clone());
+            }
+            AST::Base(Base::Trait(decl)) => {
+                runtime_names.insert(decl.name.clone());
+                for m in &decl.methods {
+                    runtime_names.insert(m.name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    for rn in runtime_names {
+        type_decls.remove(&rn);
+    }
+    type_decls
+}
+
 fn collect_pattern_names(
     pattern: &Pattern<SharedSymbol>,
     sym_to_name: &HashMap<SharedSymbol, String>,
@@ -2278,12 +2433,12 @@ fn infer_module_data_template_ty(
     adt_ctors: &HashMap<String, String>,
     smods: &SessionModuleSchemes,
 ) -> Ty {
+    if smods.truncated_opaque || has_std_map_path_exports(&smods.std_map_path_exports) {
+        return std_map_path_module_ty();
+    }
     if let Data::Record(map) = data {
         let mut fields = BTreeMap::new();
         for (k, v) in map.iter() {
-            if matches!(smods.std_map_path_exports.get(k), Some(1..=3)) {
-                continue;
-            }
             let fty = if let Some(sub) = smods.nested.get(k) {
                 infer_module_data_template_ty(v, adt_ctors, sub)
             } else {
@@ -2305,26 +2460,7 @@ fn infer_std_root_template_ty(
         let mut fields = BTreeMap::new();
         for (k, v) in map.iter() {
             let fty = if k == "map" {
-                if let Data::Record(map_mod) = v {
-                    let sub_fields = map_mod
-                        .iter()
-                        .filter(|(mk, _)| {
-                            !matches!(
-                                mk.as_str(),
-                                "get-in"
-                                    | "map-get-in"
-                                    | "assoc-in"
-                                    | "map-assoc-in"
-                                    | "update-in"
-                                    | "map-update-in"
-                            )
-                        })
-                        .map(|(mk, mv)| (mk.clone(), infer_data_template_ty(mv, adt_ctors)))
-                        .collect();
-                    Ty::Record(FieldRow::from_fields(sub_fields, None))
-                } else {
-                    infer_data_template_ty(v, adt_ctors)
-                }
+                std_map_path_module_ty()
             } else {
                 infer_data_template_ty(v, adt_ctors)
             };
@@ -2755,6 +2891,238 @@ mod tests {
             assert!(
                 sess.eval_str("f = mgi\nf").is_err(),
                 "bare mgi must be rejected on Prompt 3"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r2_session_h3_b_h1_and_m1_regressions() {
+        // R2-A-H3 (trigger 1): `use std.map.{ get-in as not }` must NOT hijack `prelude_not_sym`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("use std.map.{ get-in as not }")
+                .expect("aliasing get-in as not must succeed");
+            assert!(
+                sess.eval_str("b :: Bool = not true\nb").is_err(),
+                "aliased get-in named `not` must not typecheck as Bool negation"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = not [] { :a 1 }\nx")
+                    .is_err(),
+                "aliased get-in named `not` must reject empty-path Option[Int]"
+            );
+            assert!(
+                sess.eval_str("f = not\nf").is_err(),
+                "bare aliased get-in named `not` must be rejected"
+            );
+            assert_eq!(
+                sess.eval_str("not [:a] { :a 1 } |> map-option inc")
+                    .expect("aliased get-in named `not` must still work as get-in")
+                    .to_string(),
+                "Some 2"
+            );
+        }
+
+        // R2-A-H3 (trigger 2): `use std.map.{ get-in as std }` and `deep-merge as std`
+        // must NOT authenticate `std` as `std_root_sym`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("use std.map.{ get-in as std }")
+                .expect("aliasing get-in as std must succeed");
+            assert_eq!(
+                sess.eval_str("std [:a] { :a 5 } |> map-option inc")
+                    .expect("aliased get-in named `std` must work as get-in")
+                    .to_string(),
+                "Some 6"
+            );
+            assert!(
+                sess.eval_str("std.map").is_err(),
+                "aliased get-in named `std` must not authenticate as std_root_sym"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = std [] { :a 1 }\nx")
+                    .is_err(),
+                "aliased get-in named `std` must reject empty-path Option[Int]"
+            );
+
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str("use std.map.{ deep-merge as std }")
+                .expect("aliasing deep-merge as std must succeed");
+            assert!(
+                sess2
+                    .eval_str("x :: Option[Int] = std.map.get-in [:a] { :a 1 }\nx")
+                    .is_err(),
+                "aliased deep-merge named `std` must not authenticate as std_root_sym"
+            );
+        }
+
+        // R2-B-H1: mixed type+value `use m.{ Tag, get-in as gi }` unwraps `[TypeUse, Assign]`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { Tag, get-in }\n\
+                     type Tag = | Tag Int\n\
+                     use std.map.{ get-in }\n\
+                 end\n\
+                 use m.{ Tag, get-in as gi }",
+            )
+            .expect("mixed type and value use import must succeed on Prompt 1");
+
+            assert_eq!(
+                sess.eval_str("gi [:a] { :a 1 } |> map-option inc")
+                    .expect("valid gi call must succeed on Prompt 2")
+                    .to_string(),
+                "Some 2"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = gi [] { :a 1 }\nx")
+                    .is_err(),
+                "gi [] :: Option[Int] must fail statically on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("f = gi\nf").is_err(),
+                "bare f = gi must fail statically on Prompt 2"
+            );
+            assert_eq!(
+                sess.eval_str("Tag 42")
+                    .expect("imported Tag constructor must still work on Prompt 2")
+                    .to_string(),
+                "Tag 42"
+            );
+        }
+
+        // R2-A-M1 (part 1): opaque values `sm = id std.map`, `w = Wrap { m = std.map }`,
+        // and `mut ms = id std.map` persist opaque types across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Wrap[a] = { m :: a }\n\
+                 record Patch = { get-in :: Int }\n\
+                 id = x -> x\n\
+                 sm = id std.map\n\
+                 w = Wrap { m = std.map }\n\
+                 t = (std.map, 41)\n\
+                 mut ms = id std.map",
+            )
+            .expect("binding opaque std.map values must succeed on Prompt 1");
+
+            assert_eq!(
+                sess.eval_str("t.1 + 1")
+                    .expect("non-opaque tuple sibling must still work on Prompt 2"),
+                Data::Integer(42)
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = t.0.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "t.0.get-in [] must be rejected statically on Prompt 2"
+            );
+
+            assert!(
+                sess.eval_str("x :: Option[Int] = sm.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "sm.get-in [] must be rejected statically on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = w.m.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "w.m.get-in [] must be rejected statically on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = ms.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "mut ms.get-in [] must be rejected statically on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("record-merge sm (Patch { get-in = 42 })")
+                    .is_err(),
+                "record-merge sm must be rejected statically on Prompt 2"
+            );
+            assert!(
+                sess.eval_str("record-merge w.m (Patch { get-in = 42 })")
+                    .is_err(),
+                "record-merge w.m must be rejected statically on Prompt 2"
+            );
+        }
+
+        // R2-A-M1 (part 2): bare `Session::new()` lazy-loading `std.map` typechecks
+        // and persists module and path-fn schemes across prompts.
+        {
+            let mut sess = Session::new();
+            sess.eval_str("use std.map as sm")
+                .expect("Session::new() use std.map as sm must succeed on Prompt 1");
+            sess.eval_str("use std.map.{ assoc-in as ai }")
+                .expect("Session::new() use std.map.{ assoc-in as ai } must succeed on Prompt 2");
+
+            assert_eq!(
+                sess.eval_str("sm.get-in [:a] { :a 1 }")
+                    .expect("sm.get-in [:a] must succeed on Prompt 3")
+                    .to_string(),
+                "Some 1"
+            );
+            assert_eq!(
+                sess.eval_str("ai [:a, :b] 7 { :a { :b 1 } } |> sm.get-in [:a, :b]")
+                    .expect("ai and sm.get-in must succeed on Prompt 3")
+                    .to_string(),
+                "Some 7"
+            );
+            assert!(
+                sess.eval_str("x :: Option[Int] = sm.get-in [] { :a 1 }\nx")
+                    .is_err(),
+                "Session::new() sm.get-in [] :: Option[Int] must fail statically on Prompt 3"
+            );
+            assert!(
+                sess.eval_str(
+                    "match (sm.get-in [] { :a 1 }) do\n\
+                         | Some n -> n + 1\n\
+                         | None -> 0\n\
+                     end",
+                )
+                .is_err(),
+                "Session::new() unsound match on sm.get-in [] must fail statically on Prompt 3"
+            );
+            assert!(
+                sess.eval_str("f = ai\nf").is_err(),
+                "Session::new() bare ai must fail statically on Prompt 3"
+            );
+        }
+
+        // R2-A-M1 (part 3): deeply nested module (> 32 levels wrapping `@pub use std.map.{ get-in }`)
+        // fails closed across Prompt 1 -> Prompt 2 instead of falling back to `infer_data_template_ty`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            let mut src = String::from("m0 = mod do\n    @pub use std.map.{ get-in }\nend\n");
+            for i in 0..34 {
+                src.push_str(&format!(
+                    "m{} = mod do\n    @pub {{ sub }}\n    sub = m{}\nend\n",
+                    i + 1,
+                    i
+                ));
+            }
+            sess.eval_str(&src)
+                .expect("35-level nested module wrapping std.map.get-in must evaluate on Prompt 1");
+
+            let mut access = String::from("m34");
+            for _ in 0..34 {
+                access.push_str(".sub");
+            }
+            let unsound = format!("x :: Option[Int] = {}.get-in [] {{ :a 1 }}\nx", access);
+            assert!(
+                sess.eval_str(&unsound).is_err(),
+                "deeply nested >32-level module must fail closed on Prompt 2"
+            );
+            let merge_deep = format!(
+                "record Patch = {{ get-in :: Int }}\nrecord-merge {} (Patch {{ get-in = 42 }})",
+                access
+            );
+            let merge_err = sess
+                .eval_str(&merge_deep)
+                .expect_err("record-merge on >32-level nested module leaf must fail closed on Prompt 2");
+            assert!(
+                !merge_err.to_string().contains("Anonymous record literals"),
+                "unexpected anonymous record syntax error: {}",
+                merge_err
             );
         }
     }

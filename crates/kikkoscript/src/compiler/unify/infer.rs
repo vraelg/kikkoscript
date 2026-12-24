@@ -1593,10 +1593,11 @@ impl Unifier {
             return Ok(false);
         };
         for (field, sub_pat) in field_pats {
-            if !matches!(sub_pat.item, Pattern::Symbol(_))
-                || !mod_exports.schemes.contains_key(field)
-            {
-                return Ok(false);
+            match sub_pat.item {
+                Pattern::Symbol(local_sym)
+                    if !self.scopes.mutable_symbols.contains(&local_sym)
+                        && mod_exports.schemes.contains_key(field) => {}
+                _ => return Ok(false),
             }
         }
         let mod_path = Self::extract_module_path(&expr.item);
@@ -1894,6 +1895,12 @@ impl Unifier {
                 .contract_assign_sites
                 .insert(pat.span.key(), checks);
         }
+        // Any reassignment invalidates prior static module/path metadata for `sym`.
+        self.scopes.std_map_mod_syms.remove(&sym);
+        self.scopes.std_map_path_fns.remove(&sym);
+        if self.scopes.modules.remove(&sym).is_some() {
+            self.scopes.dead_mod_syms.insert(sym, ());
+        }
         Ok(())
     }
 
@@ -1915,7 +1922,12 @@ impl Unifier {
                 if let Some(field_scheme) = mod_exports.schemes.get(field).cloned() {
                     if field_scheme.trait_bounds.is_empty() || pat.span.source().is_builtin_std() {
                         if pat.span.source().is_builtin_std() {
-                            self.register_builtin_std_binding(sym, pat.span.source().path_str());
+                            if pat.span.source().path_str() != super::REPL_STD_MAP_PATH_SOURCE {
+                                self.register_builtin_std_binding(
+                                    sym,
+                                    pat.span.source().path_str(),
+                                );
+                            }
                             if let Some(kind) = std_map_kind {
                                 self.scopes.std_map_path_fns.insert(sym, kind);
                             }
@@ -2437,18 +2449,30 @@ impl Unifier {
             self.env_insert(sym, Scheme::mono(boxed_ty));
         }
 
-        if pat.span.source().is_builtin_std() {
+        if pat.span.source().is_builtin_std()
+            && pat.span.source().path_str() != super::REPL_STD_MAP_PATH_SOURCE
+        {
             self.register_builtin_std_binding(sym, pat.span.source().path_str());
         }
-        if self.is_std_map_module_expr(expr) {
+        if !is_mut && ty_ann.is_none() && self.is_std_map_module_expr(expr) {
             self.scopes.std_map_mod_syms.insert(sym);
         }
-        if let Some(exports) = mod_exports_out {
-            if exports.has_contracts_in_subtree {
-                let mut seen_mods: HashSet<usize> = HashSet::new();
-                self.rebind_module_contracts_recursive(sym, &[], &exports, &mut seen_mods, &pat.span)?;
+        if ty_ann.is_none() {
+            if let Some(exports) = mod_exports_out {
+                if !is_mut || !exports.has_std_map_path_in_subtree {
+                    if exports.has_contracts_in_subtree {
+                        let mut seen_mods: HashSet<usize> = HashSet::new();
+                        self.rebind_module_contracts_recursive(
+                            sym,
+                            &[],
+                            &exports,
+                            &mut seen_mods,
+                            &pat.span,
+                        )?;
+                    }
+                    self.register_live_module(sym, exports);
+                }
             }
-            self.register_live_module(sym, exports);
         }
         Ok(())
     }
@@ -2488,12 +2512,18 @@ impl Unifier {
                 self.trackers.pending_inter_arm_spans = prev_spans;
                 res
             } else {
+                let allow_mod_exports = |exports: &super::ModuleExports| {
+                    ty_ann.is_none() && (!is_mut || !exports.has_std_map_path_in_subtree)
+                };
                 match &expr.item {
                     SST::ScopedModule(sm) => self
                         .infer_module_detailed(sm, eff, true)
-                        .map(|(ty, exports)| (ty, Some(exports))),
+                        .map(|(ty, exports)| (ty, allow_mod_exports(&exports).then_some(exports))),
                     SST::Base(Base::Symbol(_)) | SST::Base(Base::Field(_, _)) => {
-                        let existing_mod = self.lookup_module_exports(expr).cloned();
+                        let existing_mod = self
+                            .lookup_module_exports(expr)
+                            .filter(|e| allow_mod_exports(e))
+                            .cloned();
                         self.infer(expr, eff).map(|ty| (ty, existing_mod))
                     }
                     _ => self.infer(expr, eff).map(|ty| (ty, None)),
@@ -3032,6 +3062,21 @@ impl Unifier {
         let is_std_map_mod = is_builtin_std
             && matches!(sm.body.span.source().path_str(), "<std.map>" | "<std>")
             && sm.exports.iter().any(|(n, _)| n == "map-get-in");
+        let has_path_exports = sm.exports.iter().any(|(name, unique)| {
+            let kind = self
+                .scopes
+                .std_map_path_fns
+                .get(unique)
+                .copied()
+                .or_else(|| {
+                    if is_std_map_mod {
+                        Self::std_map_path_fn_kind(name)
+                    } else {
+                        None
+                    }
+                });
+            matches!(kind, Some(1..=3))
+        });
 
         for (name, unique) in &sm.exports {
             let scheme = self
@@ -3055,13 +3100,15 @@ impl Unifier {
             if let Some(kind) = std_map_kind {
                 std_map_path_exports.insert(name.clone(), kind);
             }
-            // Exclude nested-path combinators (kinds 1..=3) from the structural
-            // module record type so passing `std.map` or a re-exporting module
-            // through a generic function or record destructuring cannot extract
-            // an unsound 1-level HM scheme. Direct module-qualified calls and
-            // `use` imports still resolve through `export_schemes` and
+            // Modules exporting nested-path combinators (kinds 1..=3) receive
+            // the opaque nominal type `__StdMapPathModule` instead of a
+            // structural `Ty::Record` so passing `std.map` or a re-exporting
+            // module through structural record operations (`record-merge`,
+            // `record-to-map`, `{ ..m }`, destructuring, or polymorphic
+            // projection) is rejected statically while direct module-qualified
+            // calls and `use` imports still resolve via `export_schemes` and
             // `std_map_path_exports`.
-            if build_record_ty && !matches!(std_map_kind, Some(1..=3)) {
+            if build_record_ty && !has_path_exports {
                 let field_ty = match self.instantiate(&scheme, &sm.body.span) {
                     Ok(ty) => ty,
                     Err(err) => {
@@ -3734,9 +3781,17 @@ impl Unifier {
             || nested_modules
                 .values()
                 .any(|sub| sub.has_contracts_in_subtree);
+        let has_std_map_path_in_subtree = !std_map_path_exports.is_empty()
+            || nested_modules
+                .values()
+                .any(|sub| sub.has_std_map_path_in_subtree);
 
         let mod_ty = if build_record_ty {
-            Ty::Record(FieldRow::from_fields(record_fields, None))
+            if super::has_std_map_path_exports(&std_map_path_exports) {
+                super::std_map_path_module_ty()
+            } else {
+                Ty::Record(FieldRow::from_fields(record_fields, None))
+            }
         } else {
             Ty::Unit
         };
@@ -3751,6 +3806,7 @@ impl Unifier {
                 expose_types_to_outer: sm.type_exports.is_none(),
                 has_contracts_in_subtree,
                 std_map_path_exports,
+                has_std_map_path_in_subtree,
             }),
         ))
     }

@@ -1196,7 +1196,6 @@ pub(crate) fn run_proc_bounded_with_timeout(
     })
 }
 
-/// Strips trailing path separators from `cwd` while preserving root `"/"` and
 /// Normalizes a subprocess working directory path by stripping trailing path
 /// separators and redundant `.` (`Component::CurDir`) segments while preserving
 /// `/` roots, standalone `.`, and Windows drive roots (`"C:\\"` / `"C:/"`) so
@@ -1218,16 +1217,14 @@ fn normalize_exec_cwd_path(cwd: &str) -> std::path::PathBuf {
         s = &s[..s.len() - 1];
     }
     let mut out = PathBuf::new();
-    let mut saw_non_curdir = false;
     for comp in Path::new(s).components() {
         match comp {
             Component::CurDir => {
-                if !saw_non_curdir && out.as_os_str().is_empty() {
+                if out.as_os_str().is_empty() {
                     out.push(comp);
                 }
             }
             other => {
-                saw_non_curdir = true;
                 out.push(other);
             }
         }
@@ -1249,28 +1246,56 @@ pub(crate) fn validate_exec_cwd(
     allowed_roots: Option<&[std::path::PathBuf]>,
 ) -> Result<std::path::PathBuf, ProcError> {
     use std::fs;
+    use std::path::{Component, Path, PathBuf};
 
     if cwd.bytes().any(|b| b == 0) {
         return Err(ProcError::Denied(format!("{} cwd contains NUL byte", op)));
     }
     let clean_cwd = normalize_exec_cwd_path(cwd);
-    let cwd_path = clean_cwd.as_path();
-    let lmeta = fs::symlink_metadata(cwd_path).map_err(|err| {
-        ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
-    })?;
-    if lmeta.file_type().is_symlink() {
-        return Err(ProcError::Denied(format!(
-            "{} cwd '{}' cannot be a symlink",
-            op, cwd
-        )));
+    let check_prefix = |path: &Path| -> Result<(), ProcError> {
+        let meta = fs::symlink_metadata(path).map_err(|err| {
+            ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ProcError::Denied(format!(
+                "{} cwd '{}' cannot be a symlink",
+                op, cwd
+            )));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(ProcError::SpawnFailed(format!(
+                "{} cwd '{}' is not a directory",
+                op, cwd
+            )));
+        }
+        Ok(())
+    };
+    let mut collapsed = PathBuf::new();
+    for comp in clean_cwd.components() {
+        match comp {
+            Component::ParentDir => {
+                if !collapsed.as_os_str().is_empty() {
+                    check_prefix(&collapsed)?;
+                }
+                if matches!(collapsed.components().next_back(), Some(Component::Normal(_))) {
+                    collapsed.pop();
+                    if !collapsed.as_os_str().is_empty() {
+                        check_prefix(&collapsed)?;
+                    }
+                } else if !matches!(collapsed.components().next_back(), Some(Component::RootDir)) {
+                    collapsed.push(Component::ParentDir);
+                }
+            }
+            other => {
+                collapsed.push(other);
+            }
+        }
     }
-    if !lmeta.file_type().is_dir() {
-        return Err(ProcError::SpawnFailed(format!(
-            "{} cwd '{}' is not a directory",
-            op, cwd
-        )));
+    if collapsed.as_os_str().is_empty() && !clean_cwd.as_os_str().is_empty() {
+        collapsed.push(Component::CurDir);
     }
-    let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
+    check_prefix(&collapsed)?;
+    let canon_cwd = fs::canonicalize(&collapsed).map_err(|err| {
         ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
     })?;
     if let Some(roots) = allowed_roots {
@@ -1605,6 +1630,62 @@ mod tests {
         assert!(validate_exec_cwd(".", "Exec-Proc", None).is_ok());
         assert!(validate_exec_cwd("/", "Exec-Proc", None).is_ok());
         assert!(validate_exec_cwd("", "Exec-Proc", None).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_exec_cwd_rejects_parent_dir_symlink_traversal() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_kernel_validate_exec_cwd_parent_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_sub = base.join("real_dir").join("sub");
+        let real_deep = real_sub.join("deep");
+        fs::create_dir_all(&real_deep).unwrap();
+        let real_file = base.join("real_file");
+        fs::write(&real_file, b"x").unwrap();
+
+        let link_dir = base.join("link_dir");
+        symlink(base.join("real_dir"), &link_dir).unwrap();
+
+        for raw in [
+            format!("{}/..", link_dir.display()),
+            format!("{}/../", link_dir.display()),
+            format!("{}/../.", link_dir.display()),
+            format!("{}/sub/..", link_dir.display()),
+            format!("{}/sub/../", link_dir.display()),
+            format!("{}/sub/../..", link_dir.display()),
+            format!("{}/sub/deep/../..", link_dir.display()),
+        ] {
+            let err = validate_exec_cwd(&raw, "Exec-Proc", None)
+                .expect_err("parent-dir traversal across symlink cwd must be rejected");
+            match err {
+                ProcError::Denied(msg) => assert!(
+                    msg.contains("cannot be a symlink"),
+                    "unexpected denied message for {}: {}",
+                    raw,
+                    msg
+                ),
+                other => panic!("expected ProcError::Denied for {}, got {:?}", raw, other),
+            }
+        }
+
+        // Real parent-dir traversal resolves cleanly, while traversing through a file fails.
+        let real_up = format!("{}/..", real_sub.display());
+        let ok = validate_exec_cwd(&real_up, "Exec-Proc", None)
+            .expect("real subdir parent traversal must succeed");
+        assert_eq!(ok, fs::canonicalize(base.join("real_dir")).unwrap());
+
+        let file_up = format!("{}/..", real_file.display());
+        assert!(
+            validate_exec_cwd(&file_up, "Exec-Proc", None).is_err(),
+            "parent traversal through a regular file must fail"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

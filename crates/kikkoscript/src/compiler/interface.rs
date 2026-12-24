@@ -548,7 +548,7 @@ pub struct ModuleInterface {
     /// `2 = map-assoc-in`, `3 = map-update-in`, `4 = deep-merge`) preserved
     /// across separate compilation so literal-path typing and soundness hold
     /// for cross-module imports and re-exports.
-    pub std_map_path_exports: BTreeMap<String, u8>,
+    pub(crate) std_map_path_exports: BTreeMap<String, u8>,
     /// `true` iff initializing this module has zero top-level `mut` bindings,
     /// zero top-level `effect` declarations, and zero effectful top-level calls.
     pub is_pure_init: bool,

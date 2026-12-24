@@ -605,7 +605,7 @@ fn separate_compilation_preserves_std_map_path_exports_and_soundness() {
     let dir = TempDir::new("std_map_path_exports");
     dir.write(
         "helper.kk",
-        "@pub use std.map.{ get-in, assoc-in, update-in }\n",
+        "@pub use std.map.{ get-in, assoc-in, update-in, select-map }\n",
     );
     dir.write(
         "main.kk",
@@ -616,6 +616,9 @@ use helper.{ get-in as hgi }
 a = helper.get-in [:a, :b] { :a { :b 41 } } |> map-option inc
 b = helper.assoc-in [:a, :b] 7 { :a { :b 1 } } |> helper.get-in [:a, :b]
 c = helper.update-in [:a, :b] 0 inc { :a { :b 9 } } |> hgi [:a, :b]
+spec = Map-Select-Spec { required = [:k], defaults = {} }
+d = helper.select-map spec { :k 1 }
+_ = d
 (a, b, c)
 "#,
     );
@@ -650,8 +653,8 @@ c = helper.update-in [:a, :b] 0 inc { :a { :b 9 } } |> hgi [:a, :b]
             "use helper\nextract = r -> r.get-in\nextract helper\n",
         ),
         (
-            "structural record pattern destructuring on helper",
-            "use helper\nmatch helper do\n    | { get-in = g } -> g [] { :a 1 }\n    | _ -> None\nend\n",
+            "nominal record pattern match on helper",
+            "use helper\nrecord Map-Like = { get-in :: Int }\nmatch helper do\n    | Map-Like { get-in = g } -> g\n    | _ -> 0\nend\n",
         ),
         (
             "unsound empty-path ascription through renamed import from helper",
@@ -660,6 +663,42 @@ c = helper.update-in [:a, :b] 0 inc { :a { :b 9 } } |> hgi [:a, :b]
         (
             "bare renamed import from helper",
             "use helper.{ get-in as hgi }\nf = hgi\nf\n",
+        ),
+        (
+            "record-merge helper as override",
+            "use helper\nrecord Patch = { get-in :: Int }\nrecord-merge helper (Patch { get-in = 42 })\n",
+        ),
+        (
+            "record-merge helper as base",
+            "use helper\nrecord Patch = { get-in :: Int }\nrecord-merge (Patch { get-in = 42 }) helper\n",
+        ),
+        (
+            "record-merge (id helper)",
+            "use helper\nrecord Patch = { get-in :: Int }\nid = x -> x\nrecord-merge (id helper) (Patch { get-in = 42 })\n",
+        ),
+        (
+            "record-to-map helper",
+            "use helper\nrecord-to-map helper\n",
+        ),
+        (
+            "nominal record update spread on helper",
+            "use helper\nrecord Tagged = { tag :: Int }\nTagged { ..helper, tag = 1 }\n",
+        ),
+        (
+            "record-merge std.map as override",
+            "use helper\nrecord Patch = { get-in :: Int }\nrecord-merge std.map (Patch { get-in = 42 })\n",
+        ),
+        (
+            "record-merge (id std.map)",
+            "use helper\nrecord Patch = { get-in :: Int }\nid = x -> x\nrecord-merge (id std.map) (Patch { get-in = 42 })\n",
+        ),
+        (
+            "record-to-map std.map",
+            "use helper\nrecord-to-map std.map\n",
+        ),
+        (
+            "nominal record update spread on std.map",
+            "use helper\nrecord Tagged = { tag :: Int }\nTagged { ..std.map, tag = 1 }\n",
         ),
     ];
 
@@ -670,8 +709,9 @@ c = helper.update-in [:a, :b] 0 inc { :a { :b 9 } } |> hgi [:a, :b]
             .expect_err(&format!("separate compilation must statically reject {}", label));
         let msg = err.to_string();
         assert!(
-            !msg.contains("referenced before assignment"),
-            "{} failed with unbound variable instead of static type error: {}",
+            !msg.contains("referenced before assignment")
+                && !msg.contains("Anonymous record literals"),
+            "{} failed with unexpected syntax/unbound error instead of static type error: {}",
             label,
             msg
         );

@@ -222,6 +222,9 @@ struct ModuleExports {
     /// `2 = map-assoc-in`, `3 = map-update-in`, `4 = deep-merge`) tracked so
     /// module re-exports preserve static literal-path typing and soundness.
     pub std_map_path_exports: HashMap<String, u8>,
+    /// Cached summary bit: `true` iff this module or any transitive nested
+    /// submodule exports `std.map` nested-path combinators (`1..=4`).
+    pub has_std_map_path_in_subtree: bool,
 }
 
 /// Per-imported-module substitution context preserving sharing of unquantified
@@ -241,6 +244,75 @@ struct ModuleImportCtx {
     pub free_escape_sink_row_vars: BTreeSet<RowVarId>,
 }
 
+/// Opaque nominal type name assigned to `std.map` and any module exporting
+/// `std.map` nested-path combinators (kinds `1..=3`) so structural record
+/// operations (`record-merge`, `record-to-map`, `{ ..m, ... }`, record
+/// patterns, and polymorphic field extraction) are rejected statically instead
+/// of observing a closed record that omits runtime-present keys.
+pub(crate) const STD_MAP_PATH_MODULE_TY_NAME: &str = "__StdMapPathModule";
+
+/// Synthetic built-in source path used by REPL `Session` when unpacking
+/// persisted user-imported `std.map` nested-path bindings from `__repl_env`
+/// so they keep path-fn tracking without authenticating as `<prelude>`
+/// bindings such as `not` or `std`.
+pub(crate) const REPL_STD_MAP_PATH_SOURCE: &str = "<repl-std-map-path>";
+
+pub(crate) fn has_std_map_path_exports(exports: &HashMap<String, u8>) -> bool {
+    exports.values().any(|&k| (1..=3).contains(&k))
+}
+
+pub(crate) fn std_map_path_module_ty() -> Ty {
+    Ty::Named(STD_MAP_PATH_MODULE_TY_NAME.to_string(), Vec::new())
+}
+
+pub(crate) fn ty_mentions_std_map_path_module(ty: &Ty) -> bool {
+    let mut stack = vec![ty];
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return true;
+        }
+        match cur {
+            Ty::Named(name, args) => {
+                if name == STD_MAP_PATH_MODULE_TY_NAME {
+                    return true;
+                }
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(e),
+            Ty::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                stack.push(arg);
+                stack.push(ret);
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut fr = row;
+                while let FieldRow::Extend { ty, tail, .. } = fr {
+                    steps += 1;
+                    if steps > 4096 {
+                        return true;
+                    }
+                    stack.push(ty);
+                    fr = tail;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Persisted polymorphic function and submodule schemes carried across REPL
 /// `Session` prompts so cross-turn calls preserve exact types and escape-sink
 /// tracking.
@@ -249,6 +321,10 @@ pub(crate) struct SessionModuleSchemes {
     pub schemes: HashMap<String, Scheme>,
     pub nested: HashMap<String, SessionModuleSchemes>,
     pub std_map_path_exports: HashMap<String, u8>,
+    /// `true` when extraction hit the nesting depth or export budget limit,
+    /// forcing fail-closed opaque typing across prompts instead of falling
+    /// back to structural runtime-value inference.
+    pub truncated_opaque: bool,
 }
 
 /// Extracted top-level user schemes and module schemes produced by a session
@@ -2814,9 +2890,12 @@ impl Unifier {
                                         .unwrap_or_else(|| Arc::new(ModuleExports::default()));
                                     let inner = Arc::make_mut(&mut entry);
                                     for (k, kind) in root_path_exports {
+                                        inner.has_std_map_path_in_subtree = true;
                                         inner.std_map_path_exports.insert(k, kind);
                                     }
                                     for (mname, sub_exports) in imported_mods {
+                                        inner.has_std_map_path_in_subtree |=
+                                            sub_exports.has_std_map_path_in_subtree;
                                         inner.nested.insert(mname, sub_exports);
                                     }
                                     unifier.scopes.modules.insert(sym, entry);
@@ -2839,6 +2918,8 @@ impl Unifier {
                                     let inner = Arc::make_mut(&mut entry);
                                     inner.has_contracts_in_subtree |=
                                         std_exports.has_contracts_in_subtree;
+                                    inner.has_std_map_path_in_subtree |=
+                                        std_exports.has_std_map_path_in_subtree;
                                     inner.nested.insert("std".to_string(), std_exports);
                                     unifier.scopes.modules.insert(sym, entry);
                                 }
@@ -2944,10 +3025,13 @@ impl Unifier {
                 self.import_session_module_schemes(sub_mods, ctx),
             );
         }
+        let has_std_map_path_in_subtree = !smods.std_map_path_exports.is_empty()
+            || nested.values().any(|sub| sub.has_std_map_path_in_subtree);
         Arc::new(ModuleExports {
             schemes,
             nested,
             std_map_path_exports: smods.std_map_path_exports.clone(),
+            has_std_map_path_in_subtree,
             ..ModuleExports::default()
         })
     }
@@ -3015,37 +3099,79 @@ impl Unifier {
             };
         if let SST::Base(crate::construct::tree::Base::Block(stmts)) = &target.item {
             for stmt in stmts {
-                if let SST::Base(crate::construct::tree::Base::Assign(pat, _)) = &stmt.item {
-                    collect_pat_syms(&pat.item, &mut top_syms);
+                match &stmt.item {
+                    SST::Base(crate::construct::tree::Base::Assign(pat, _)) => {
+                        collect_pat_syms(&pat.item, &mut top_syms);
+                    }
+                    SST::Base(crate::construct::tree::Base::Block(inner))
+                        if inner.len() == 2
+                            && matches!(
+                                &inner[0].item,
+                                SST::Base(crate::construct::tree::Base::TypeUse(_))
+                            ) =>
+                    {
+                        if let SST::Base(crate::construct::tree::Base::Assign(pat, _)) =
+                            &inner[1].item
+                        {
+                            collect_pat_syms(&pat.item, &mut top_syms);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         let mut out = SessionExtractedSchemes::default();
         let mut budget = MAX_UNIFY_STEPS;
         for (name, sym) in top_syms {
-            if self.scopes.mutable_symbols.contains(&sym)
-                || self.traits.trait_plan.constrained_syms.contains(&sym)
-            {
+            if self.traits.trait_plan.constrained_syms.contains(&sym) {
                 continue;
             }
-            if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
-                out.std_map_path_exports.insert(name.clone(), kind);
-            }
-            if let Some(mod_exports) = self.scopes.modules.get(&sym) {
-                if let Some(extracted_mod) =
-                    self.extract_session_module_exports(mod_exports, &mut budget, &target.span, 0)
-                {
-                    out.module_schemes.insert(name.clone(), extracted_mod);
+            let is_mut = self.scopes.mutable_symbols.contains(&sym);
+            if !is_mut {
+                if let Some(&kind) = self.scopes.std_map_path_fns.get(&sym) {
+                    out.std_map_path_exports.insert(name.clone(), kind);
+                }
+                if let Some(mod_exports) = self.scopes.modules.get(&sym) {
+                    if let Some(extracted_mod) =
+                        self.extract_session_module_exports(mod_exports, &mut budget, &target.span, 0)
+                    {
+                        if extracted_mod.truncated_opaque {
+                            out.module_schemes.insert(name.clone(), extracted_mod);
+                            out.value_schemes
+                                .insert(name, Scheme::mono(std_map_path_module_ty()));
+                            continue;
+                        }
+                        out.module_schemes.insert(name.clone(), extracted_mod);
+                    }
                 }
             }
             if let Some(sch) = self.scopes.env.get(&sym) {
                 if !sch.trait_bounds.is_empty() {
                     continue;
                 }
-                if let Ok(resolved) = self.resolve_scheme_for_export(sch, &mut budget, &target.span)
-                {
-                    if Self::scheme_is_session_persistable(&resolved) {
-                        out.value_schemes.insert(name, resolved);
+                match self.resolve_scheme_for_export(sch, &mut budget, &target.span) {
+                    Ok(resolved) => {
+                        let mentions_opaque = ty_mentions_std_map_path_module(&resolved.ty);
+                        if is_mut {
+                            if mentions_opaque {
+                                if Self::scheme_is_session_persistable(&resolved) {
+                                    out.value_schemes.insert(name, resolved);
+                                } else {
+                                    out.value_schemes
+                                        .insert(name, Scheme::mono(std_map_path_module_ty()));
+                                }
+                            }
+                        } else if Self::scheme_is_session_persistable(&resolved) {
+                            out.value_schemes.insert(name, resolved);
+                        } else if mentions_opaque {
+                            out.value_schemes
+                                .insert(name, Scheme::mono(std_map_path_module_ty()));
+                        }
+                    }
+                    Err(_) => {
+                        budget = 0;
+                        out.value_schemes
+                            .insert(name, Scheme::mono(std_map_path_module_ty()));
                     }
                 }
             }
@@ -3061,16 +3187,30 @@ impl Unifier {
         depth: usize,
     ) -> Option<SessionModuleSchemes> {
         if depth > 32 || *budget == 0 {
-            return None;
+            return Some(SessionModuleSchemes {
+                truncated_opaque: true,
+                ..SessionModuleSchemes::default()
+            });
         }
         let mut schemes = HashMap::new();
         for (fname, sch) in &exports.schemes {
             if !sch.trait_bounds.is_empty() {
                 continue;
             }
-            if let Ok(resolved) = self.resolve_scheme_for_export(sch, budget, span) {
-                if Self::scheme_is_session_persistable(&resolved) {
-                    schemes.insert(fname.clone(), resolved);
+            match self.resolve_scheme_for_export(sch, budget, span) {
+                Ok(resolved) => {
+                    if Self::scheme_is_session_persistable(&resolved) {
+                        schemes.insert(fname.clone(), resolved);
+                    } else if ty_mentions_std_map_path_module(&resolved.ty) {
+                        schemes.insert(fname.clone(), Scheme::mono(std_map_path_module_ty()));
+                    }
+                }
+                Err(_) => {
+                    *budget = 0;
+                    return Some(SessionModuleSchemes {
+                        truncated_opaque: true,
+                        ..SessionModuleSchemes::default()
+                    });
                 }
             }
         }
@@ -3079,6 +3219,9 @@ impl Unifier {
             if let Some(sub) =
                 self.extract_session_module_exports(sub_exports, budget, span, depth + 1)
             {
+                if sub.truncated_opaque {
+                    schemes.insert(sub_name.clone(), Scheme::mono(std_map_path_module_ty()));
+                }
                 nested.insert(sub_name.clone(), sub);
             }
         }
@@ -3087,7 +3230,10 @@ impl Unifier {
             let cost = Self::ty_str_cost(fname);
             if cost > *budget {
                 *budget = 0;
-                return None;
+                return Some(SessionModuleSchemes {
+                    truncated_opaque: true,
+                    ..SessionModuleSchemes::default()
+                });
             }
             *budget -= cost;
             std_map_path_exports.insert(fname.clone(), kind);
@@ -3099,22 +3245,23 @@ impl Unifier {
                 schemes,
                 nested,
                 std_map_path_exports,
+                truncated_opaque: false,
             })
         }
     }
 
     /// Returns `true` when `scheme` is a closed polymorphic/monomorphic
-    /// function or escape-sink scheme safe to persist across REPL `Session`
-    /// turns without leaking free arena variables, Skolems, or non-builtin
-    /// generative effect IDs.
+    /// function, escape-sink, or opaque `std.map` path-module scheme safe to
+    /// persist across REPL `Session` turns without leaking free arena
+    /// variables, Skolems, or non-builtin generative effect IDs.
     fn scheme_is_session_persistable(scheme: &Scheme) -> bool {
-        let is_fn_or_sink = matches!(scheme.ty, Ty::Function { .. })
+        if !scheme.trait_bounds.is_empty() {
+            return false;
+        }
+        let mut is_persistable_kind = matches!(scheme.ty, Ty::Function { .. })
             || matches!(&scheme.ty, Ty::Intersection(ms) if !ms.is_empty() && ms.iter().all(|m| matches!(m, Ty::Function { .. })))
             || !scheme.escape_sink_ty_vars.is_empty()
             || !scheme.escape_sink_row_vars.is_empty();
-        if !is_fn_or_sink || !scheme.trait_bounds.is_empty() {
-            return false;
-        }
         let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|&(id, _)| id).collect();
         let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
         let mut ty_stack: Vec<&Ty> = vec![&scheme.ty];
@@ -3194,7 +3341,15 @@ impl Unifier {
                     ty_stack.push(k);
                     ty_stack.push(v);
                 }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                    for x in xs {
+                        ty_stack.push(x);
+                    }
+                }
+                Ty::Named(name, xs) => {
+                    if name == STD_MAP_PATH_MODULE_TY_NAME {
+                        is_persistable_kind = true;
+                    }
                     for x in xs {
                         ty_stack.push(x);
                     }
@@ -3202,7 +3357,7 @@ impl Unifier {
                 _ => {}
             }
         }
-        true
+        is_persistable_kind
     }
 
     pub(super) fn verify_residual_host_effects(
@@ -7470,6 +7625,139 @@ mod r14_l2_tests {
                 "unbound tail behind RowVarState::LinkEffect in tb.eff_var must be clamped to max_level"
             ),
             other => panic!("expected UnboundEffect for tail_rv, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn w12a_r2_opaque_std_map_path_module_and_mutable_annotated_guards() {
+        use crate::{
+            common::Source,
+            prelude::{compile_with_prelude, typecheck_with_prelude},
+            vm::fiber::Fiber,
+        };
+
+        // Positive: direct std.map, aliased std.map, named imports, std.json.get-in,
+        // and std.ii.get-in continue to work cleanly.
+        let ok_src = r#"
+use std.map.{ select-map as sm-sel, get-in as sm-gi }
+use std.map as sm
+
+spec-a = Map-Select-Spec { required = [:a], defaults = {} }
+spec-k = Map-Select-Spec { required = [:k], defaults = {} }
+a = std.map.select-map spec-a { :a 1 }
+b = std.map.get-in [:a] { :a 10 } |> map-option inc
+c = sm.get-in [:a, :b] { :a { :b 20 } } |> map-option inc
+d = sm.select-map spec-k { :k 2 }
+e = sm-sel spec-k { :k 3 }
+f = sm-gi [:x] { :x 30 } |> map-option inc
+j = std.json.get-in ["a"] (Json-Obj { "a" (Json-Int 4) })
+ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
+(b, c, f, j, ii, a, d, e)
+"#;
+        let closure = compile_with_prelude(Source::source(ok_src))
+            .expect("valid std.map, std.json, and std.ii calls must typecheck");
+        let val = Fiber::init(closure)
+            .with_step_budget(500_000)
+            .eval()
+            .expect("valid std.map, std.json, and std.ii calls must evaluate");
+        assert!(val.to_string().contains("Some 11"));
+        assert!(val.to_string().contains("Some 21"));
+        assert!(val.to_string().contains("Some 31"));
+
+        // R2-A-H1: structural operations on `std.map` or re-exporting user modules
+        // must all be rejected statically because they carry `__StdMapPathModule`.
+        let h1_cases = [
+            (
+                "record-merge std.map override",
+                "record Patch = { get-in :: Int }\nrecord-merge std.map (Patch { get-in = 42 })",
+            ),
+            (
+                "record-merge override std.map",
+                "record Patch = { get-in :: Int }\nrecord-merge (Patch { get-in = 42 }) std.map",
+            ),
+            (
+                "record-merge (id std.map)",
+                "record Patch = { get-in :: Int }\nid = x -> x\nrecord-merge (id std.map) (Patch { get-in = 42 })",
+            ),
+            (
+                "record-merge user re-export module",
+                "record Patch = { get-in :: Int }\nu = mod do\n    @pub use std.map.{ get-in }\nend\nrecord-merge u (Patch { get-in = 42 })",
+            ),
+            (
+                "record-to-map user re-export module",
+                "u = mod do\n    @pub use std.map.{ get-in }\nend\nrecord-to-map u",
+            ),
+            (
+                "nominal record update spread on std.map",
+                "record Tagged = { tag :: Int }\nTagged { ..std.map, tag = 1 }",
+            ),
+            (
+                "field projection on (id std.map)",
+                "id = x -> x\n(id std.map).get-in [:a] { :a 1 }",
+            ),
+            (
+                "polymorphic field extraction on std.map",
+                "extract = r -> r.get-in\nextract std.map",
+            ),
+            (
+                "nominal record pattern match on std.map",
+                "record Map-Like = { get-in :: Int }\nmatch std.map do\n    | Map-Like { get-in = g } -> g\n    | _ -> 0\nend",
+            ),
+            (
+                "structural has-fields function applied to std.map",
+                "extract :: (r has { get-in :: a }) => r -> a\nextract = r -> r.get-in\nextract std.map",
+            ),
+            (
+                "record-merge (id std).map",
+                "record Patch = { get-in :: Int }\nid = x -> x\nrecord-merge (id std).map (Patch { get-in = 42 })",
+            ),
+        ];
+        for (label, src) in h1_cases {
+            let err = typecheck_with_prelude(Source::source(src))
+                .expect_err(&format!("R2-A-H1 case must fail statically: {}", label));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("Anonymous record literals"),
+                "R2-A-H1 case `{}` failed due to anonymous record syntax instead of opaque type: {}",
+                label,
+                msg
+            );
+        }
+
+        // R2-A-H2: mutable or explicitly type-annotated bindings must never enter
+        // `std_map_mod_syms`, `std_map_path_fns`, or live module tables.
+        let h2_cases = [
+            (
+                "mutable user module alias reassigned to empty record",
+                "record Empty = {}\nu = mod do\n    @pub use std.map.{ get-in }\nend\nmut r = u\nr := Empty {}\nr.get-in [:a] { :a 1 }",
+            ),
+            (
+                "mutable top-annotated std.map alias reassigned to spoofed record",
+                "record Spoof = { get-in :: List[Keyword] -> Map[Keyword, Int] -> String }\nmut sm :: (Int | not Int) = std.map\nsm := Spoof { get-in = _ _ -> \"NOT AN OPTION\" }\nx :: Option[Int] = sm.get-in [:a] { :a 1 }\nx",
+            ),
+            (
+                "mutable top-annotated user module alias reassigned to spoofed record",
+                "record Spoof = { get-in :: List[Keyword] -> Map[Keyword, Int] -> String }\nu = mod do\n    @pub use std.map.{ get-in }\nend\nmut r :: (Int | not Int) = u\nr := Spoof { get-in = _ _ -> \"NOT AN OPTION\" }\nx :: Option[Int] = r.get-in [:a] { :a 1 }\nx",
+            ),
+            (
+                "mutable std.map alias without annotation",
+                "mut sm = std.map\nsm.get-in [:a] { :a 1 }",
+            ),
+            (
+                "immutable top-annotated std.map alias",
+                "sm :: (Int | not Int) = std.map\nsm.get-in [:a] { :a 1 }",
+            ),
+        ];
+        for (label, src) in h2_cases {
+            let err = typecheck_with_prelude(Source::source(src))
+                .expect_err(&format!("R2-A-H2 case must fail statically: {}", label));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("Anonymous record literals"),
+                "R2-A-H2 case `{}` failed due to anonymous record syntax instead of guard: {}",
+                label,
+                msg
+            );
         }
     }
 }

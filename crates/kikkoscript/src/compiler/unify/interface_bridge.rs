@@ -661,19 +661,24 @@ impl Unifier {
         sym: UniqueSymbol,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        let Some(entries) = self.scopes.modules.get(&sym).map(|e| {
-            e.schemes
-                .iter()
-                .filter(|(k, _)| !matches!(e.std_map_path_exports.get(k.as_str()), Some(1..=3)))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<Vec<_>>()
-        }) else {
+        let Some(exports) = self.scopes.modules.get(&sym).cloned() else {
             return Ok(Ty::Record(FieldRow::Empty));
         };
+        if super::has_std_map_path_exports(&exports.std_map_path_exports) {
+            return Ok(super::std_map_path_module_ty());
+        }
         let mut fields = BTreeMap::new();
-        for (name, scheme) in entries {
-            let fty = self.instantiate(&scheme, span)?;
-            fields.insert(name, fty);
+        for (name, scheme) in &exports.schemes {
+            let fty = if exports
+                .nested
+                .get(name)
+                .is_some_and(|sub| super::has_std_map_path_exports(&sub.std_map_path_exports))
+            {
+                super::std_map_path_module_ty()
+            } else {
+                self.instantiate(scheme, span)?
+            };
+            fields.insert(name.clone(), fty);
         }
         Ok(Ty::Record(FieldRow::from_fields(fields, None)))
     }
@@ -819,6 +824,8 @@ impl Unifier {
         let has_contracts_in_subtree = !traits.contracts.is_empty()
             || !internal_contracts.is_empty()
             || nested.values().any(|sub| sub.has_contracts_in_subtree);
+        let has_std_map_path_in_subtree = !std_map_path_exports.is_empty()
+            || nested.values().any(|sub| sub.has_std_map_path_in_subtree);
         Arc::new(ModuleExports {
             schemes,
             traits,
@@ -828,6 +835,7 @@ impl Unifier {
             expose_types_to_outer: false,
             has_contracts_in_subtree,
             std_map_path_exports,
+            has_std_map_path_in_subtree,
         })
     }
 
