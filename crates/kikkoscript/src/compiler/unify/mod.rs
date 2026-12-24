@@ -467,17 +467,31 @@ pub(in crate::compiler::unify) fn type_def_is_sealed(def: &TypeDef) -> bool {
 /// Captured outer local type dependency table mapping `local_name -> (qname, is_sealed)`.
 pub(crate) type SessionDepMap = BTreeMap<String, (String, bool)>;
 
-/// Captured `(deps, overflowed)` pair for a top-level session contracted `TypeDecl` or `impl`.
-pub(in crate::compiler::unify) type CapturedSessionDeps = (SessionDepMap, bool);
+/// Captured outer dependency sets for a top-level session contracted `TypeDecl`
+/// or `impl`, tracking local type bindings, ADT constructors, provenance-qualified
+/// canonical types, and fail-closed overflow / outer-effect / outer-module status.
+#[derive(Debug, Clone, Default)]
+pub(in crate::compiler::unify) struct CapturedSessionDeps {
+    pub(in crate::compiler::unify) deps: SessionDepMap,
+    pub(in crate::compiler::unify) ctor_deps: BTreeMap<String, String>,
+    pub(in crate::compiler::unify) canonical_deps: BTreeMap<String, bool>,
+    pub(in crate::compiler::unify) overflowed: bool,
+}
 
-/// Active outer local type-dependency capture frame pushed while checking a
-/// top-level user contracted `TypeDecl` or top-level user `impl` block in
-/// REPL session mode.
+/// Active outer dependency capture frame pushed while checking a top-level user
+/// contracted `TypeDecl` or top-level user `impl` block in REPL session mode.
 #[derive(Debug, Clone, Default)]
 pub(in crate::compiler::unify) struct SessionDepCaptureFrame {
     pub(in crate::compiler::unify) self_name: Option<String>,
+    pub(in crate::compiler::unify) self_qname: Option<String>,
     pub(in crate::compiler::unify) deps: SessionDepMap,
+    pub(in crate::compiler::unify) ctor_deps: BTreeMap<String, String>,
+    pub(in crate::compiler::unify) canonical_deps: BTreeMap<String, bool>,
     pub(in crate::compiler::unify) locally_declared: HashMap<String, usize>,
+    pub(in crate::compiler::unify) locally_declared_ctors: HashMap<String, usize>,
+    pub(in crate::compiler::unify) locally_declared_qnames: HashSet<String>,
+    pub(in crate::compiler::unify) locally_declared_mod_syms: HashSet<UniqueSymbol>,
+    pub(in crate::compiler::unify) start_next_effect_id: u64,
     pub(in crate::compiler::unify) overflowed: bool,
 }
 
@@ -511,25 +525,30 @@ impl SessionProvenance<'static> {
 /// Ground-truth metadata extracted for a newly declared top-level contracted
 /// `TypeDecl` so `Session` replays it with its exact pinned provenance and
 /// retires it into a sealed canonical stub if shadowed or if any referenced
-/// local type changes provenance or sealed status.
+/// local type, constructor, or canonical type changes provenance or sealed status.
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedContractedDecl {
     pub name: String,
     pub ordinal: usize,
     pub pinned_qname: String,
     pub dep_local_qnames: SessionDepMap,
+    pub ctor_deps: BTreeMap<String, String>,
+    pub canonical_deps: BTreeMap<String, bool>,
     pub sealed_stub: Option<crate::compiler::interface::PortableTypeDef>,
     pub has_generative_effects: bool,
     pub dep_overflowed: bool,
 }
 
 /// Ground-truth metadata extracted for a newly declared top-level `impl` so
-/// `Session` retires the `impl` if any referenced target or body local type
-/// changes provenance or sealed status on a subsequent prompt.
+/// `Session` retires the `impl` if any referenced target or body local type,
+/// constructor, or canonical type changes provenance or sealed status on a
+/// subsequent prompt.
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedImplDecl {
     pub ordinal: usize,
     pub dep_local_qnames: SessionDepMap,
+    pub ctor_deps: BTreeMap<String, String>,
+    pub canonical_deps: BTreeMap<String, bool>,
 }
 
 /// Persisted polymorphic function and submodule schemes carried across REPL
@@ -552,6 +571,10 @@ pub(crate) struct SessionModuleSchemes {
     /// by `imported_type_defs` (populated on the synthetic `"__repl_env"` entry).
     pub imported_canonical_type_defs:
         BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
+    /// Chronological constructor ownership map (`ctor_name -> winning_adt_qname`)
+    /// populated on `"__repl_env"` so `BTreeMap` iteration order in
+    /// `imported_type_defs` never inverts constructor shadowing across prompts.
+    pub imported_ctor_owners: Option<BTreeMap<String, String>>,
     /// Bare unconstrained top-level `effect` declarations carried across REPL
     /// prompts so subsequent prompts allocate fresh monomorphic `EffectHandle`s
     /// registered in `effect_tag_handles` without polymorphic generalization.
@@ -568,6 +591,8 @@ pub(crate) struct SessionExtractedSchemes {
     pub imported_type_defs: BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
     pub imported_canonical_type_defs:
         BTreeMap<String, crate::compiler::interface::PortableTypeDef>,
+    /// End-of-prompt chronological constructor ownership map (`ctor_name -> winning_adt_qname`).
+    pub ctor_owners: BTreeMap<String, String>,
     /// Imported type names that could not be persisted safely (for example,
     /// contracted aliases) and must clear any stale entry in `Session::env_type_defs`.
     pub unpersisted_imported_type_names: HashSet<String>,
@@ -1238,6 +1263,7 @@ impl Default for EffectCtx {
 enum DeclUndoEntry {
     TraitDef(String, Option<TraitDef>),
     TypeDef(String, Option<TypeDef>),
+    TypeDefRebind(String, Option<TypeDef>),
     CanonicalTypeDef(String, Option<TypeDef>),
     CtorToAdt(String, Option<String>),
     EffectAlias(String, Option<Vec<EffectTag>>),
@@ -1643,13 +1669,24 @@ impl Unifier {
     }
 
     #[inline]
-    pub(in crate::compiler::unify) fn push_session_dep_capture(&mut self, self_name: Option<String>) {
+    pub(in crate::compiler::unify) fn push_session_dep_capture(
+        &mut self,
+        self_name: Option<String>,
+        self_qname: Option<String>,
+    ) {
         self.scopes
             .session_dep_capture_stack
             .push(SessionDepCaptureFrame {
                 self_name,
+                self_qname,
                 deps: BTreeMap::new(),
+                ctor_deps: BTreeMap::new(),
+                canonical_deps: BTreeMap::new(),
                 locally_declared: HashMap::new(),
+                locally_declared_ctors: HashMap::new(),
+                locally_declared_qnames: HashSet::new(),
+                locally_declared_mod_syms: HashSet::new(),
+                start_next_effect_id: self.effects.next_effect_id,
                 overflowed: false,
             });
     }
@@ -1706,6 +1743,170 @@ impl Unifier {
     }
 
     #[inline]
+    pub(in crate::compiler::unify) fn record_session_ctor_dep_lookup_on(
+        stack: &mut [SessionDepCaptureFrame],
+        ctor: &str,
+        owner_def: &TypeDef,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        Self::record_session_ctor_dep_lookup_slow(stack, ctor, owner_def);
+    }
+
+    #[inline(never)]
+    fn record_session_ctor_dep_lookup_slow(
+        stack: &mut [SessionDepCaptureFrame],
+        ctor: &str,
+        owner_def: &TypeDef,
+    ) {
+        let qname = owner_def.qualified_name();
+        if is_sentinel_or_reserved_qname(qname) {
+            return;
+        }
+        for frame in stack.iter_mut() {
+            if frame.locally_declared_ctors.contains_key(ctor) {
+                continue;
+            }
+            if !frame.ctor_deps.contains_key(ctor) {
+                if frame.ctor_deps.len() >= MAX_SESSION_IMPORTED_TYPES {
+                    frame.overflowed = true;
+                } else {
+                    frame.ctor_deps.insert(ctor.to_string(), qname.to_string());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn record_session_canonical_dep_lookup_on(
+        stack: &mut [SessionDepCaptureFrame],
+        def: &TypeDef,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        Self::record_session_canonical_dep_qname_slow(
+            stack,
+            def.qualified_name(),
+            type_def_is_sealed(def),
+        );
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn record_session_canonical_dep_qname_on(
+        stack: &mut [SessionDepCaptureFrame],
+        qname: &str,
+        is_sealed: bool,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        Self::record_session_canonical_dep_qname_slow(stack, qname, is_sealed);
+    }
+
+    #[inline(never)]
+    fn record_session_canonical_dep_qname_slow(
+        stack: &mut [SessionDepCaptureFrame],
+        qname: &str,
+        is_sealed: bool,
+    ) {
+        if !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+            || is_sentinel_or_reserved_qname(qname)
+        {
+            return;
+        }
+        for frame in stack.iter_mut() {
+            if frame.self_qname.as_deref() == Some(qname)
+                || frame.locally_declared_qnames.contains(qname)
+            {
+                continue;
+            }
+            if !frame.canonical_deps.contains_key(qname) {
+                if frame.canonical_deps.len() >= MAX_SESSION_IMPORTED_TYPES {
+                    frame.overflowed = true;
+                } else {
+                    frame.canonical_deps.insert(qname.to_string(), is_sealed);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn record_session_effect_tag_lookup(&mut self, tag: &EffectTag) {
+        if !self.scopes.session_dep_capture_stack.is_empty() && tag.id >= 100 {
+            for frame in &mut self.scopes.session_dep_capture_stack {
+                if tag.id < frame.start_next_effect_id {
+                    frame.overflowed = true;
+                }
+            }
+        }
+    }
+
+    pub(in crate::compiler::unify) fn record_session_effect_names(&mut self, names: &[String]) {
+        if self.scopes.session_dep_capture_stack.is_empty() {
+            return;
+        }
+        for name in names {
+            if let Some(tag) = self.effects.effect_tags_by_name.get(name) {
+                if tag.id >= 100 {
+                    for frame in &mut self.scopes.session_dep_capture_stack {
+                        if tag.id < frame.start_next_effect_id {
+                            frame.overflowed = true;
+                        }
+                    }
+                }
+            } else if let Some(expanded) = self.effects.effect_aliases.get(name) {
+                for tag in expanded {
+                    if tag.id >= 100 {
+                        for frame in &mut self.scopes.session_dep_capture_stack {
+                            if tag.id < frame.start_next_effect_id {
+                                frame.overflowed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn is_builtin_or_env_mod_sym(
+        &self,
+        root_sym: UniqueSymbol,
+    ) -> bool {
+        self.scopes.std_root_sym == Some(root_sym)
+            || self.scopes.std_map_mod_syms.contains(&root_sym)
+            || self
+                .scopes
+                .symbol_names
+                .get(&root_sym)
+                .map(String::as_str)
+                == Some("__repl_env")
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn note_local_mod_sym_for_capture(
+        &mut self,
+        sym: UniqueSymbol,
+        source_root: Option<UniqueSymbol>,
+    ) {
+        if self.scopes.session_dep_capture_stack.is_empty() {
+            return;
+        }
+        let is_builtin = source_root.is_some_and(|r| self.is_builtin_or_env_mod_sym(r));
+        for frame in &mut self.scopes.session_dep_capture_stack {
+            let is_local = match source_root {
+                None => true,
+                Some(r) => is_builtin || frame.locally_declared_mod_syms.contains(&r),
+            };
+            if is_local {
+                frame.locally_declared_mod_syms.insert(sym);
+            }
+        }
+    }
+
+    #[inline]
     fn record_decl_undo(&mut self, entry: DeclUndoEntry) {
         let owner_scope_depth =
             (self.local_decl_scope_depth() > 0).then_some(self.scopes.decl_scope_depth);
@@ -1715,10 +1916,21 @@ impl Unifier {
             if !self.scopes.session_dep_capture_stack.is_empty()
                 && (owner_scope_depth.is_some() || owner_mod_depth.is_some())
             {
-                if let DeclUndoEntry::TypeDef(ref name, _) = entry {
-                    for frame in &mut self.scopes.session_dep_capture_stack {
-                        *frame.locally_declared.entry(name.clone()).or_insert(0) += 1;
+                match &entry {
+                    DeclUndoEntry::TypeDef(name, _) => {
+                        for frame in &mut self.scopes.session_dep_capture_stack {
+                            *frame.locally_declared.entry(name.clone()).or_insert(0) += 1;
+                        }
                     }
+                    DeclUndoEntry::CtorToAdt(ctor, _) => {
+                        for frame in &mut self.scopes.session_dep_capture_stack {
+                            *frame
+                                .locally_declared_ctors
+                                .entry(ctor.clone())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                    _ => {}
                 }
             }
             self.scopes.decl_undo_stack.push(DeclUndoRecord {
@@ -1745,8 +1957,9 @@ impl Unifier {
         self.scopes.variance_epoch = self.scopes.variance_epoch.wrapping_add(1);
     }
 
-    /// Records a `type_defs` insertion with automatic undo when inside a nested
-    /// lexical declaration scope or speculative trail.
+    /// Records a genuinely newly declared or imported `type_defs` insertion
+    /// with automatic undo when inside a nested lexical declaration scope or
+    /// speculative trail.
     pub(in crate::compiler::unify) fn insert_scoped_type_def(
         &mut self,
         name: String,
@@ -1755,6 +1968,20 @@ impl Unifier {
         let prev = self.scopes.type_defs.insert(name.clone(), def);
         self.bump_variance_epoch();
         self.record_decl_undo(DeclUndoEntry::TypeDef(name, prev));
+    }
+
+    /// Records an in-place contract-access rebind on `type_defs` with automatic
+    /// undo when inside a nested lexical declaration scope or speculative trail,
+    /// without marking `name` as locally declared in active session-dep capture
+    /// frames.
+    pub(in crate::compiler::unify) fn insert_scoped_type_def_rebind(
+        &mut self,
+        name: String,
+        def: TypeDef,
+    ) {
+        let prev = self.scopes.type_defs.insert(name.clone(), def);
+        self.bump_variance_epoch();
+        self.record_decl_undo(DeclUndoEntry::TypeDefRebind(name, prev));
     }
 
     /// Records a `canonical_type_defs` insertion with automatic undo when inside
@@ -1768,6 +1995,13 @@ impl Unifier {
             .scopes
             .canonical_type_defs
             .insert(qualified_name.clone(), def);
+        if prev.is_none() && !self.scopes.session_dep_capture_stack.is_empty() {
+            for frame in &mut self.scopes.session_dep_capture_stack {
+                frame
+                    .locally_declared_qnames
+                    .insert(qualified_name.clone());
+            }
+        }
         self.bump_variance_epoch();
         self.record_decl_undo(DeclUndoEntry::CanonicalTypeDef(qualified_name, prev));
     }
@@ -1825,7 +2059,7 @@ impl Unifier {
         }
     }
 
-    fn apply_decl_undo_entry(&mut self, entry: DeclUndoEntry) {
+    fn apply_decl_undo_entry(&mut self, entry: DeclUndoEntry, is_scoped: bool) {
         match entry {
             DeclUndoEntry::TraitDef(k, prev) => match prev {
                 Some(v) => {
@@ -1836,7 +2070,7 @@ impl Unifier {
                 }
             },
             DeclUndoEntry::TypeDef(k, prev) => {
-                if !self.scopes.session_dep_capture_stack.is_empty() {
+                if is_scoped && !self.scopes.session_dep_capture_stack.is_empty() {
                     for frame in &mut self.scopes.session_dep_capture_stack {
                         if let Some(cnt) = frame.locally_declared.get_mut(&k) {
                             *cnt = cnt.saturating_sub(1);
@@ -1846,6 +2080,17 @@ impl Unifier {
                         }
                     }
                 }
+                match prev {
+                    Some(v) => {
+                        self.scopes.type_defs.insert(k, v);
+                    }
+                    None => {
+                        self.scopes.type_defs.remove(&k);
+                    }
+                }
+                self.bump_variance_epoch();
+            }
+            DeclUndoEntry::TypeDefRebind(k, prev) => {
                 match prev {
                     Some(v) => {
                         self.scopes.type_defs.insert(k, v);
@@ -1867,14 +2112,26 @@ impl Unifier {
                 }
                 self.bump_variance_epoch();
             }
-            DeclUndoEntry::CtorToAdt(k, prev) => match prev {
-                Some(v) => {
-                    self.scopes.ctor_to_adt.insert(k, v);
+            DeclUndoEntry::CtorToAdt(k, prev) => {
+                if is_scoped && !self.scopes.session_dep_capture_stack.is_empty() {
+                    for frame in &mut self.scopes.session_dep_capture_stack {
+                        if let Some(cnt) = frame.locally_declared_ctors.get_mut(&k) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                frame.locally_declared_ctors.remove(&k);
+                            }
+                        }
+                    }
                 }
-                None => {
-                    self.scopes.ctor_to_adt.remove(&k);
+                match prev {
+                    Some(v) => {
+                        self.scopes.ctor_to_adt.insert(k, v);
+                    }
+                    None => {
+                        self.scopes.ctor_to_adt.remove(&k);
+                    }
                 }
-            },
+            }
             DeclUndoEntry::EffectAlias(k, prev) => match prev {
                 Some(v) => {
                     self.effects.effect_aliases.insert(k, v);
@@ -1975,7 +2232,9 @@ impl Unifier {
     fn replay_decl_undo_to(&mut self, target_len: usize) {
         while self.scopes.decl_undo_stack.len() > target_len {
             if let Some(rec) = self.scopes.decl_undo_stack.pop() {
-                self.apply_decl_undo_entry(rec.entry);
+                let is_scoped =
+                    rec.owner_scope_depth.is_some() || rec.owner_mod_depth.is_some();
+                self.apply_decl_undo_entry(rec.entry, is_scoped);
             }
         }
     }
@@ -1989,7 +2248,7 @@ impl Unifier {
         while self.scopes.decl_undo_stack.len() > target_len {
             if let Some(rec) = self.scopes.decl_undo_stack.pop() {
                 if rec.owner_scope_depth.is_some_and(|d| d >= min_scope_depth) {
-                    self.apply_decl_undo_entry(rec.entry);
+                    self.apply_decl_undo_entry(rec.entry, true);
                 } else {
                     preserved.push(rec);
                 }
@@ -2232,7 +2491,8 @@ impl Unifier {
                                     exiting_qnames.insert(qname.clone());
                                 }
                             }
-                            DeclUndoEntry::TypeDef(key, prev) => {
+                            DeclUndoEntry::TypeDef(key, prev)
+                            | DeclUndoEntry::TypeDefRebind(key, prev) => {
                                 excluded_type_def_keys.insert(key.clone());
                                 // Only the earliest `TypeDef` undo record per
                                 // key survives reverse replay in
@@ -3297,6 +3557,7 @@ impl Unifier {
                                                     unifier.import_session_type_defs(
                                                         &smods.imported_type_defs,
                                                         &smods.imported_canonical_type_defs,
+                                                        smods.imported_ctor_owners.as_ref(),
                                                     ),
                                                 );
                                             }
@@ -3585,6 +3846,7 @@ impl Unifier {
             String,
             crate::compiler::interface::PortableTypeDef,
         >,
+        imported_ctor_owners: Option<&BTreeMap<String, String>>,
     ) -> Vec<ImportedSessionTypeEntry> {
         use crate::compiler::interface::{PortableRecordDef, PortableTypeDef};
 
@@ -3662,6 +3924,12 @@ impl Unifier {
                 TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => adt
                     .ctor_order
                     .iter()
+                    .filter(|c| {
+                        imported_ctor_owners.is_none_or(|owners| {
+                            owners.get(c.as_str()).map(String::as_str)
+                                == Some(adt.qualified_name.as_str())
+                        })
+                    })
                     .map(|c| (c.clone(), local_name.clone()))
                     .collect(),
                 _ => Vec::new(),
@@ -4842,6 +5110,7 @@ impl Unifier {
         }
 
         let mut active_top_contract_qnames: HashSet<String> = HashSet::new();
+        let mut active_user_contract_candidates: Vec<String> = Vec::new();
         for (local_name, def) in &self.scopes.type_defs {
             let local_contract_info = match def {
                 TypeDef::Contract {
@@ -4868,9 +5137,120 @@ impl Unifier {
                     .scopes
                     .session_contract_deps
                     .get(def.qualified_name())
-                    .is_some_and(|(_, overflowed)| !overflowed);
+                    .is_some_and(|c| !c.overflowed);
             if (is_hist || is_persisting_user) && !self.type_def_has_generative_effects(def) {
-                active_top_contract_qnames.insert(def.qualified_name().to_string());
+                let qname = def.qualified_name().to_string();
+                active_top_contract_qnames.insert(qname.clone());
+                if is_persisting_user {
+                    active_user_contract_candidates.push(qname);
+                }
+            }
+        }
+
+        // Filter `active_top_contract_qnames` to fixpoint before exporting
+        // non-contracted types so any same-prompt contracted `TypeDecl` that
+        // will retire on commit (due to shadowed local types, shadowed
+        // constructors, record-shadowed struct variants, generative-effect
+        // degradation, or transitive contract retirement) is excluded first.
+        loop {
+            let mut removed = false;
+            for qname in &active_user_contract_candidates {
+                if !active_top_contract_qnames.contains(qname) {
+                    continue;
+                }
+                let Some(captured) = self.scopes.session_contract_deps.get(qname) else {
+                    active_top_contract_qnames.remove(qname);
+                    removed = true;
+                    continue;
+                };
+                let deps_ok = captured.deps.iter().all(
+                    |(dep_local, (expected_qname, expected_sealed))| {
+                        if overflowed_imported_types.contains(dep_local) {
+                            return false;
+                        }
+                        let Some(cur_def) = self.scopes.type_defs.get(dep_local) else {
+                            return false;
+                        };
+                        if cur_def.qualified_name() != expected_qname.as_str()
+                            || type_def_is_sealed(cur_def) != *expected_sealed
+                        {
+                            return false;
+                        }
+                        let is_contracted = matches!(
+                            cur_def,
+                            TypeDef::Contract { .. }
+                                | TypeDef::Record(RecordDef {
+                                    contract: Some(_),
+                                    ..
+                                })
+                        );
+                        if is_contracted {
+                            if !active_top_contract_qnames.contains(expected_qname) {
+                                return false;
+                            }
+                        } else if !*expected_sealed
+                            && self.type_def_has_generative_effects(cur_def)
+                        {
+                            return false;
+                        }
+                        true
+                    },
+                );
+                let ctors_ok = deps_ok
+                    && captured.ctor_deps.iter().all(|(ctor, expected_adt_qname)| {
+                        if matches!(self.scopes.type_defs.get(ctor), Some(TypeDef::Record(_))) {
+                            return false;
+                        }
+                        let Some(adt_local) = self.scopes.ctor_to_adt.get(ctor) else {
+                            return false;
+                        };
+                        if overflowed_imported_types.contains(adt_local) {
+                            return false;
+                        }
+                        match self.scopes.type_defs.get(adt_local) {
+                            Some(tdef @ TypeDef::Adt(adt)) => {
+                                !(adt.is_opaque && adt.sealed)
+                                    && adt.qualified_name == *expected_adt_qname
+                                    && adt.constructors.contains_key(ctor)
+                                    && !self.type_def_has_generative_effects(tdef)
+                            }
+                            _ => false,
+                        }
+                    });
+                let canon_ok = ctors_ok
+                    && captured.canonical_deps.iter().all(|(cqname, expected_sealed)| {
+                        let Some(cur_def) = self.scopes.canonical_type_defs.get(cqname) else {
+                            return false;
+                        };
+                        if type_def_is_sealed(cur_def) != *expected_sealed {
+                            return false;
+                        }
+                        let is_contracted = matches!(
+                            cur_def,
+                            TypeDef::Contract { .. }
+                                | TypeDef::Record(RecordDef {
+                                    contract: Some(_),
+                                    ..
+                                })
+                        );
+                        if is_contracted {
+                            if !active_top_contract_qnames.contains(cqname) {
+                                return false;
+                            }
+                        } else if !*expected_sealed
+                            && self.type_def_has_generative_effects(cur_def)
+                        {
+                            return false;
+                        }
+                        true
+                    });
+                if !canon_ok {
+                    active_top_contract_qnames.remove(qname);
+                    removed = true;
+                }
+            }
+            if !removed {
+                break;
             }
         }
 
@@ -4883,6 +5263,14 @@ impl Unifier {
             next_effect_id: self.effects.next_effect_id,
             ..SessionExtractedSchemes::default()
         };
+        for (ctor, adt_local) in &self.scopes.ctor_to_adt {
+            if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(adt_local) {
+                if !(adt.is_opaque && adt.sealed) && adt.constructors.contains_key(ctor) {
+                    out.ctor_owners
+                        .insert(ctor.clone(), adt.qualified_name.clone());
+                }
+            }
+        }
         let mut budget = MAX_UNIFY_STEPS;
 
         for (name, (ordinal, _td)) in user_contracted_decls {
@@ -4901,12 +5289,15 @@ impl Unifier {
                 continue;
             }
             let pinned_qname = def.qualified_name().to_string();
-            let (dep_local_qnames, dep_overflowed) = self
+            let captured = self
                 .scopes
                 .session_contract_deps
                 .get(&pinned_qname)
                 .cloned()
-                .unwrap_or_else(|| (BTreeMap::new(), true));
+                .unwrap_or_else(|| CapturedSessionDeps {
+                    overflowed: true,
+                    ..CapturedSessionDeps::default()
+                });
             let has_generative_effects = self.type_def_has_generative_effects(def);
             let sealed_stub = Self::seal_contracted_type_def(def, &mut budget);
             out.shadowed_by_contract_names.insert(name.clone());
@@ -4914,25 +5305,27 @@ impl Unifier {
                 name,
                 ordinal,
                 pinned_qname,
-                dep_local_qnames,
+                dep_local_qnames: captured.deps,
+                ctor_deps: captured.ctor_deps,
+                canonical_deps: captured.canonical_deps,
                 sealed_stub,
                 has_generative_effects,
-                dep_overflowed,
+                dep_overflowed: captured.overflowed,
             });
         }
 
         for (ordinal, imp) in user_impl_decls {
-            let Some((dep_local_qnames, overflowed)) =
-                self.scopes.session_impl_deps.get(&imp.dict_field_name)
-            else {
+            let Some(captured) = self.scopes.session_impl_deps.get(&imp.dict_field_name) else {
                 continue;
             };
-            if *overflowed {
+            if captured.overflowed {
                 continue;
             }
             out.impl_decls.push(ExtractedImplDecl {
                 ordinal,
-                dep_local_qnames: dep_local_qnames.clone(),
+                dep_local_qnames: captured.deps.clone(),
+                ctor_deps: captured.ctor_deps.clone(),
+                canonical_deps: captured.canonical_deps.clone(),
             });
         }
 
@@ -5202,6 +5595,7 @@ impl Unifier {
                 truncated_opaque: false,
                 imported_type_defs: BTreeMap::new(),
                 imported_canonical_type_defs: BTreeMap::new(),
+                imported_ctor_owners: None,
                 unconstrained_effect_names: HashSet::new(),
             })
         }
@@ -10166,7 +10560,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                     }),
                 );
             }
-            let imported = u.import_session_type_defs(&BTreeMap::new(), &canonical);
+            let imported = u.import_session_type_defs(&BTreeMap::new(), &canonical, None);
             assert!(imported.is_empty());
             assert!(
                 u.scopes.canonical_type_defs.len() < canonical.len(),
@@ -10342,7 +10736,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             canonical.insert(runner_qname.clone(), bad_portable.clone());
             let mut top = BTreeMap::new();
             top.insert("Runner".to_string(), bad_portable);
-            let imported = u2.import_session_type_defs(&top, &canonical);
+            let imported = u2.import_session_type_defs(&top, &canonical, None);
             assert!(
                 imported.is_empty() && u2.scopes.canonical_type_defs.is_empty(),
                 "import_session_type_defs must reject PortableTypeDefs with generative effects"

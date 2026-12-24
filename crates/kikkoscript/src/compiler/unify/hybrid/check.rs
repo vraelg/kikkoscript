@@ -1247,6 +1247,11 @@ impl Unifier {
                         local_adt_name,
                         def,
                     );
+                    Self::record_session_ctor_dep_lookup_on(
+                        &mut self.scopes.session_dep_capture_stack,
+                        tag,
+                        def,
+                    );
                 }
             }
             if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
@@ -1980,7 +1985,7 @@ impl Unifier {
         ctor: &str,
         span: &Span,
     ) -> Result<Option<Ty>, Syntax> {
-        let payload_expr = match self.lookup_canonical_type_def(adt_name) {
+        let (payload_expr, canon_dep) = match self.lookup_canonical_type_def(adt_name) {
             Some(TypeDef::Adt(def)) => {
                 if def.is_opaque && def.sealed {
                     return Err(Syntax::error(
@@ -1997,15 +2002,31 @@ impl Unifier {
                 if def.param_count != args.len() {
                     return Ok(None);
                 }
+                let canon_dep = (!self.scopes.session_dep_capture_stack.is_empty()
+                    && def
+                        .qualified_name
+                        .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+                .then(|| (def.qualified_name.clone(), def.is_opaque && def.sealed));
                 match payload_opt {
-                    Some(expr) => expr.clone(),
-                    None => return Ok(Some(Ty::Unit)),
+                    Some(expr) => (Some(expr.clone()), canon_dep),
+                    None => (None, canon_dep),
                 }
             }
             _ => return Ok(None),
         };
-        self.resolve_portable_type_expr(&payload_expr, args, None, span)
-            .map(Some)
+        if let Some((qname, sealed)) = canon_dep {
+            Self::record_session_canonical_dep_qname_on(
+                &mut self.scopes.session_dep_capture_stack,
+                &qname,
+                sealed,
+            );
+        }
+        match payload_expr {
+            Some(expr) => self
+                .resolve_portable_type_expr(&expr, args, None, span)
+                .map(Some),
+            None => Ok(Some(Ty::Unit)),
+        }
     }
 }
 

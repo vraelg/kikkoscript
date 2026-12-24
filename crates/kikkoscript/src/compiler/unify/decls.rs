@@ -382,6 +382,7 @@ impl Unifier {
                                 &c.span,
                             )?;
                         }
+                        self.record_session_effect_names(&eff_spec.tags);
                     }
                     let Some(param_count) = self
                         .traits
@@ -867,6 +868,7 @@ impl Unifier {
                                         Self::ty_str_cost(&tag.name),
                                         span,
                                     )?;
+                                    self.record_session_effect_tag_lookup(tag);
                                 }
                                 resolved.iter().cloned().collect()
                             } else {
@@ -936,6 +938,10 @@ impl Unifier {
                 }
                 let (qname_cost, action) = {
                     let def = if let Some(cdef) = self.scopes.canonical_type_defs.get(name) {
+                        Self::record_session_canonical_dep_lookup_on(
+                            &mut self.scopes.session_dep_capture_stack,
+                            cdef,
+                        );
                         cdef
                     } else if let Some(tdef) = self.scopes.type_defs.get(name) {
                         Self::record_session_dep_lookup_on(
@@ -1122,6 +1128,7 @@ impl Unifier {
                                     Self::ty_str_cost(&tag.name),
                                     span,
                                 )?;
+                                self.record_session_effect_tag_lookup(tag);
                             }
                         } else {
                             for tag_name in &eff_spec.tags {
@@ -1131,6 +1138,7 @@ impl Unifier {
                                     span,
                                 )?;
                             }
+                            self.record_session_effect_names(&eff_spec.tags);
                         }
                     }
                     let Some(param_count) = self
@@ -1390,7 +1398,7 @@ impl Unifier {
         args: &[Ty],
         span: &Span,
     ) -> Result<Option<ResolvedNamedRecord>, Syntax> {
-        let (clone_cost, record_fields, is_sealed) = {
+        let (clone_cost, record_fields, is_sealed, canon_dep) = {
             let Some(def) = self.lookup_canonical_type_def(name) else {
                 return Ok(None);
             };
@@ -1400,14 +1408,27 @@ impl Unifier {
             if rdef.param_count != args.len() {
                 return Ok(None);
             }
+            let sealed = rdef.is_opaque && rdef.sealed;
+            let canon_dep = (!self.scopes.session_dep_capture_stack.is_empty()
+                && rdef
+                    .qualified_name
+                    .contains(crate::common::NOMINAL_PROVENANCE_SEP))
+            .then(|| (rdef.qualified_name.clone(), sealed));
             let budget = self.limits.resolve_type_budget;
             let cost = Self::type_def_clone_cost_capped(def, budget.saturating_add(1));
             if cost > budget {
-                (cost, Vec::new(), false)
+                (cost, Vec::new(), false, canon_dep)
             } else {
-                (cost, rdef.fields.clone(), rdef.is_opaque && rdef.sealed)
+                (cost, rdef.fields.clone(), sealed, canon_dep)
             }
         };
+        if let Some((qname, sealed)) = canon_dep {
+            Self::record_session_canonical_dep_qname_on(
+                &mut self.scopes.session_dep_capture_stack,
+                &qname,
+                sealed,
+            );
+        }
         Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, clone_cost, span)?;
         let mut fields = BTreeMap::new();
         for (fname, fte) in &record_fields {
@@ -2591,7 +2612,7 @@ impl Unifier {
     }
 
     pub(super) fn resolve_effect_tag_names(
-        &self,
+        &mut self,
         names: &[String],
         span: &Span,
     ) -> Result<BTreeSet<EffectTag>, Syntax> {
@@ -2610,11 +2631,14 @@ impl Unifier {
                         tags.insert(EffectTag::warning());
                     }
                     other => {
-                        if let Some(tag) = self.effects.effect_tags_by_name.get(other) {
-                            tags.insert(tag.clone());
-                        } else if let Some(expanded) = self.effects.effect_aliases.get(other) {
+                        if let Some(tag) = self.effects.effect_tags_by_name.get(other).cloned() {
+                            self.record_session_effect_tag_lookup(&tag);
+                            tags.insert(tag);
+                        } else if let Some(expanded) = self.effects.effect_aliases.get(other).cloned()
+                        {
                             for t in expanded {
-                                tags.insert(t.clone());
+                                self.record_session_effect_tag_lookup(&t);
+                                tags.insert(t);
                             }
                         } else {
                             return Err(Syntax::error(
@@ -5454,6 +5478,11 @@ impl Unifier {
             Self::record_session_dep_lookup_on(
                 &mut self.scopes.session_dep_capture_stack,
                 adt_name,
+                tdef,
+            );
+            Self::record_session_ctor_dep_lookup_on(
+                &mut self.scopes.session_dep_capture_stack,
+                tag,
                 tdef,
             );
             if def.is_opaque && def.sealed {

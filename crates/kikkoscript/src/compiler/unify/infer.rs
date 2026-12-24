@@ -207,7 +207,13 @@ impl Unifier {
                 span,
             )
         })?;
-        self.instantiate_at_site(sym, &scheme, span)
+        let ty = self.instantiate_at_site(sym, &scheme, span)?;
+        if !self.scopes.session_dep_capture_stack.is_empty() {
+            if let Ty::EffectHandle { tag, .. } = self.prune_ty(&ty) {
+                self.record_session_effect_tag_lookup(&tag);
+            }
+        }
+        Ok(ty)
     }
 
     #[inline(never)]
@@ -363,7 +369,7 @@ impl Unifier {
     ) -> Result<Ty, Syntax> {
         let capture_contract = self.is_session_root_level() && Self::is_user_contract_type_decl(td);
         if capture_contract {
-            self.push_session_dep_capture(Some(td.name.clone()));
+            self.push_session_dep_capture(Some(td.name.clone()), None);
         }
         let res = (|| -> Result<Ty, Syntax> {
             self.register_type_decl(td, span)?;
@@ -372,7 +378,7 @@ impl Unifier {
             Ok(Ty::Unit)
         })();
         if capture_contract {
-            if let Some(frame) = self.pop_session_dep_capture() {
+            if let Some(mut frame) = self.pop_session_dep_capture() {
                 if res.is_ok() {
                     if let Some(qname) = self
                         .scopes
@@ -380,9 +386,16 @@ impl Unifier {
                         .get(&td.name)
                         .map(|d| d.qualified_name().to_string())
                     {
-                        self.scopes
-                            .session_contract_deps
-                            .insert(qname, (frame.deps, frame.overflowed));
+                        frame.canonical_deps.remove(&qname);
+                        self.scopes.session_contract_deps.insert(
+                            qname,
+                            super::CapturedSessionDeps {
+                                deps: frame.deps,
+                                ctor_deps: frame.ctor_deps,
+                                canonical_deps: frame.canonical_deps,
+                                overflowed: frame.overflowed,
+                            },
+                        );
                     }
                 }
             }
@@ -658,7 +671,13 @@ impl Unifier {
                 );
             }
             if scheme.trait_bounds.is_empty() {
-                return self.instantiate(&scheme, span);
+                let inst_ty = self.instantiate(&scheme, span)?;
+                if !self.scopes.session_dep_capture_stack.is_empty() {
+                    if let Ty::EffectHandle { tag, .. } = self.prune_ty(&inst_ty) {
+                        self.record_session_effect_tag_lookup(&tag);
+                    }
+                }
+                return Ok(inst_ty);
             }
             let (inst_ty, ty_subst, row_subst) = self.instantiate_core(&scheme, span)?;
             let is_trait_method = self
@@ -894,6 +913,7 @@ impl Unifier {
         if let Some(exports) = self.lookup_module_exports(module_expr).cloned() {
             let mt = &exports.traits;
             let span = &module_expr.span;
+            let mut imported_any_decl = false;
             for (orig_name, local_name) in imports {
                 if crate::common::is_reserved_builtin_type_name(local_name) {
                     return Err(Syntax::error(
@@ -905,9 +925,11 @@ impl Unifier {
                     ));
                 }
                 if let Some(tdef) = mt.traits.get(orig_name) {
+                    imported_any_decl = true;
                     self.import_trait_def_budgeted(local_name.clone(), tdef, span)?;
                 }
                 if let Some(tags) = mt.effect_aliases.get(orig_name) {
+                    imported_any_decl = true;
                     let cost = Self::effect_tags_clone_cost_capped(
                         tags,
                         self.limits.resolve_type_budget.saturating_add(1),
@@ -920,6 +942,7 @@ impl Unifier {
                     self.insert_scoped_effect_alias(local_name.clone(), tags.clone());
                 }
                 if let Some((tdef, ctors)) = mt.types.get(orig_name) {
+                    imported_any_decl = true;
                     let def_cost = Self::type_def_clone_cost_capped(
                         tdef,
                         self.limits.resolve_type_budget.saturating_add(1),
@@ -968,6 +991,21 @@ impl Unifier {
                     self.insert_scoped_type_def(local_name.clone(), imported_def);
                     for (ctor, _adt) in ctors {
                         self.insert_scoped_ctor_to_adt(ctor.clone(), local_name.clone());
+                    }
+                }
+            }
+            // User module type/trait/effect-alias exports are not persisted on
+            // `SessionModuleSchemes`, so importing them inside a top-level
+            // session contract or `impl` from an outer user module fails closed
+            // and retires cleanly on commit rather than poisoning later prompts.
+            if imported_any_decl && !self.scopes.session_dep_capture_stack.is_empty() {
+                if let Some((root_sym, _)) = mod_path {
+                    if !self.is_builtin_or_env_mod_sym(root_sym) {
+                        for frame in &mut self.scopes.session_dep_capture_stack {
+                            if !frame.locally_declared_mod_syms.contains(&root_sym) {
+                                frame.overflowed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1238,7 +1276,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let capture_contract = self.is_session_root_level() && Self::is_user_contract_type_decl(td);
         if capture_contract {
-            self.push_session_dep_capture(Some(td.name.clone()));
+            self.push_session_dep_capture(Some(td.name.clone()), qname.cloned());
         }
         let res = (|| -> Result<(), Syntax> {
             if let Some(qname) = qname {
@@ -1269,7 +1307,7 @@ impl Unifier {
             Ok(())
         })();
         if capture_contract {
-            if let Some(frame) = self.pop_session_dep_capture() {
+            if let Some(mut frame) = self.pop_session_dep_capture() {
                 if res.is_ok() {
                     if let Some(final_qname) = self
                         .scopes
@@ -1277,9 +1315,16 @@ impl Unifier {
                         .get(&td.name)
                         .map(|d| d.qualified_name().to_string())
                     {
-                        self.scopes
-                            .session_contract_deps
-                            .insert(final_qname, (frame.deps, frame.overflowed));
+                        frame.canonical_deps.remove(&final_qname);
+                        self.scopes.session_contract_deps.insert(
+                            final_qname,
+                            super::CapturedSessionDeps {
+                                deps: frame.deps,
+                                ctor_deps: frame.ctor_deps,
+                                canonical_deps: frame.canonical_deps,
+                                overflowed: frame.overflowed,
+                            },
+                        );
                     }
                 }
             }
@@ -1667,6 +1712,7 @@ impl Unifier {
                     .map(|b| b.trait_name.clone())
                     .collect();
                 if let Ty::EffectHandle { tag, .. } = self.prune_ty(&scheme.ty) {
+                    self.record_session_effect_tag_lookup(&tag);
                     let local_eff_name = self
                         .scopes
                         .symbol_names
@@ -1737,6 +1783,10 @@ impl Unifier {
                 }
                 if let Some(sub_mod) = mod_exports.nested.get(field) {
                     self.register_live_module(local_sym, sub_mod.clone());
+                    self.note_local_mod_sym_for_capture(
+                        local_sym,
+                        mod_path.as_ref().map(|(r, _)| *r),
+                    );
                 } else {
                     self.note_non_module_binding(local_sym);
                 }
@@ -1895,7 +1945,7 @@ impl Unifier {
                     _ => false,
                 };
                 if changed {
-                    self.insert_scoped_type_def(local_tname, updated);
+                    self.insert_scoped_type_def_rebind(local_tname, updated);
                 }
             }
         }
@@ -1998,6 +2048,10 @@ impl Unifier {
                         }
                         if let Some(sub) = mod_exports.nested.get(field) {
                             self.register_live_module(sym, sub.clone());
+                            self.note_local_mod_sym_for_capture(
+                                sym,
+                                Self::extract_module_path(&rec.item).map(|(r, _)| r),
+                            );
                         }
                         self.env_insert(sym, field_scheme);
                         return true;
@@ -2522,6 +2576,12 @@ impl Unifier {
                         )?;
                     }
                     self.register_live_module(sym, exports);
+                    let source_root = if matches!(&expr.item, SST::ScopedModule(_)) {
+                        None
+                    } else {
+                        Self::extract_module_path(&expr.item).map(|(r, _)| r)
+                    };
+                    self.note_local_mod_sym_for_capture(sym, source_root);
                 }
             }
         }
@@ -2891,7 +2951,7 @@ impl Unifier {
                 }
             };
             if Self::set_contract_access(&mut updated, access, field_name) {
-                self.insert_scoped_type_def(cname.clone(), updated);
+                self.insert_scoped_type_def_rebind(cname.clone(), updated);
             }
         }
         for (sub_name, sub_exports) in &exports.nested {
@@ -3682,9 +3742,12 @@ impl Unifier {
                             });
                         }
                     } else {
-                        self.apply_decl_undo_entry(super::DeclUndoEntry::CanonicalTypeDef(
-                            qname, prev,
-                        ));
+                        let is_scoped = rec.owner_scope_depth.is_some()
+                            || rec.owner_mod_depth.is_some();
+                        self.apply_decl_undo_entry(
+                            super::DeclUndoEntry::CanonicalTypeDef(qname, prev),
+                            is_scoped,
+                        );
                     }
                 }
                 super::DeclUndoEntry::EffectTagByName(name, prev) if is_builtin_std => {
@@ -3697,7 +3760,9 @@ impl Unifier {
                     }
                 }
                 other => {
-                    self.apply_decl_undo_entry(other);
+                    let is_scoped = rec.owner_scope_depth.is_some()
+                        || rec.owner_mod_depth.is_some();
+                    self.apply_decl_undo_entry(other, is_scoped);
                 }
             }
         }

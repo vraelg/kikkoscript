@@ -4935,6 +4935,168 @@ impl Unifier {
         Ok(())
     }
 
+    /// Records outer type, constructor, and effect references appearing inside
+    /// a match arm's pattern during REPL session dependency capture before any
+    /// intersection-arm early skip can bypass `bind_pattern`.
+    fn record_session_pattern_deps(&mut self, root_pat: &Pattern<UniqueSymbol>) {
+        if self.scopes.session_dep_capture_stack.is_empty() {
+            return;
+        }
+        const MAX_PAT_STEPS: usize = 4096;
+        let mut steps = 0usize;
+        let mut pat_stack: Vec<&Pattern<UniqueSymbol>> = vec![root_pat];
+        let mut ty_stack: Vec<&crate::construct::tree::TypeExpr> = Vec::new();
+        while !pat_stack.is_empty() || !ty_stack.is_empty() {
+            steps = steps.saturating_add(1);
+            if steps > MAX_PAT_STEPS {
+                for frame in &mut self.scopes.session_dep_capture_stack {
+                    frame.overflowed = true;
+                }
+                return;
+            }
+            if let Some(pat) = pat_stack.pop() {
+                match pat {
+                    Pattern::Record { name, fields, .. } => {
+                        if let Some(rec_name) = name {
+                            if let Some(def @ TypeDef::Record(_)) =
+                                self.scopes.type_defs.get(rec_name)
+                            {
+                                Self::record_session_dep_lookup_on(
+                                    &mut self.scopes.session_dep_capture_stack,
+                                    rec_name,
+                                    def,
+                                );
+                            } else if let Some(adt_name) = self.scopes.ctor_to_adt.get(rec_name) {
+                                if let Some(def) = self.scopes.type_defs.get(adt_name) {
+                                    Self::record_session_dep_lookup_on(
+                                        &mut self.scopes.session_dep_capture_stack,
+                                        adt_name,
+                                        def,
+                                    );
+                                    Self::record_session_ctor_dep_lookup_on(
+                                        &mut self.scopes.session_dep_capture_stack,
+                                        rec_name,
+                                        def,
+                                    );
+                                }
+                            }
+                        }
+                        for (_, fpat) in fields {
+                            pat_stack.push(&fpat.item);
+                        }
+                    }
+                    Pattern::Label(tag, inner) => {
+                        if let Some(adt_name) = self.scopes.ctor_to_adt.get(tag) {
+                            if let Some(def) = self.scopes.type_defs.get(adt_name) {
+                                Self::record_session_dep_lookup_on(
+                                    &mut self.scopes.session_dep_capture_stack,
+                                    adt_name,
+                                    def,
+                                );
+                                Self::record_session_ctor_dep_lookup_on(
+                                    &mut self.scopes.session_dep_capture_stack,
+                                    tag,
+                                    def,
+                                );
+                            }
+                        }
+                        pat_stack.push(&inner.item);
+                    }
+                    Pattern::Typed(inner, ty_expr) => {
+                        pat_stack.push(&inner.item);
+                        ty_stack.push(&ty_expr.item);
+                    }
+                    Pattern::As(_, inner) => {
+                        pat_stack.push(&inner.item);
+                    }
+                    Pattern::Tuple(elems) | Pattern::Or(elems) => {
+                        for e in elems {
+                            pat_stack.push(&e.item);
+                        }
+                    }
+                    Pattern::List { head, rest } => {
+                        for e in head {
+                            pat_stack.push(&e.item);
+                        }
+                        if let Some(r) = rest {
+                            pat_stack.push(&r.item);
+                        }
+                    }
+                    Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => {}
+                }
+            } else if let Some(te) = ty_stack.pop() {
+                use crate::construct::tree::TypeExpr;
+                match te {
+                    TypeExpr::Named(name, args) => {
+                        if crate::common::builtin_type_arity(name).is_none() {
+                            if let Some(def) = self.scopes.type_defs.get(name) {
+                                Self::record_session_dep_lookup_on(
+                                    &mut self.scopes.session_dep_capture_stack,
+                                    name,
+                                    def,
+                                );
+                            }
+                        }
+                        for a in args {
+                            ty_stack.push(&a.item);
+                        }
+                    }
+                    TypeExpr::List(inner) | TypeExpr::Neg(inner) => {
+                        ty_stack.push(&inner.item);
+                    }
+                    TypeExpr::Tuple(xs)
+                    | TypeExpr::Union(xs)
+                    | TypeExpr::Intersection(xs) => {
+                        for x in xs {
+                            ty_stack.push(&x.item);
+                        }
+                    }
+                    TypeExpr::Record { fields, .. } => {
+                        for (_, fte) in fields {
+                            ty_stack.push(&fte.item);
+                        }
+                    }
+                    TypeExpr::Function { arg, ret, effects } => {
+                        ty_stack.push(&arg.item);
+                        ty_stack.push(&ret.item);
+                        if let Some(eff_spec) = effects {
+                            self.record_session_effect_names(&eff_spec.tags);
+                        }
+                    }
+                    TypeExpr::Constrained {
+                        constraints,
+                        has_fields,
+                        ty,
+                    } => {
+                        for c in constraints {
+                            if let Some(eff_spec) = &c.effect {
+                                self.record_session_effect_names(&eff_spec.tags);
+                            }
+                        }
+                        for hf in has_fields {
+                            for (_, fte) in &hf.fields {
+                                ty_stack.push(&fte.item);
+                            }
+                        }
+                        ty_stack.push(&ty.item);
+                    }
+                    TypeExpr::Unit
+                    | TypeExpr::Int
+                    | TypeExpr::Float
+                    | TypeExpr::Bool
+                    | TypeExpr::String
+                    | TypeExpr::Wildcard
+                    | TypeExpr::Var(_)
+                    | TypeExpr::Never
+                    | TypeExpr::LitBool(_)
+                    | TypeExpr::LitInt(_)
+                    | TypeExpr::LitString(_)
+                    | TypeExpr::LitKeyword(_) => {}
+                }
+            }
+        }
+    }
+
     /// Prepares and enters one arm of `infer_set_match_hybrid`, returning
     /// `Ok(None)` when the arm is skipped as unreachable inside an active
     /// intersection arm.
@@ -4945,6 +5107,9 @@ impl Unifier {
         arm: &MatchArm<Spanned<SST>, UniqueSymbol>,
         eff: &EffectRow,
     ) -> Result<Option<Box<SetArmExec>>, Syntax> {
+        if !self.scopes.session_dep_capture_stack.is_empty() {
+            self.record_session_pattern_deps(&arm.pattern.item);
+        }
         if matches!(st.remaining, Ty::Never) {
             if st.in_inter {
                 return Ok(None);

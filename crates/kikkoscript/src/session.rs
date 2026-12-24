@@ -885,6 +885,125 @@ fn portable_type_def_is_sealed(def: &PortableTypeDef) -> bool {
     }
 }
 
+fn seal_portable_type_def(def: &PortableTypeDef) -> Option<PortableTypeDef> {
+    use crate::compiler::interface::{PortableAdtDef, PortableRecordDef};
+    match def {
+        PortableTypeDef::Record(rec) => Some(PortableTypeDef::Record(PortableRecordDef {
+            name: rec.name.clone(),
+            qualified_name: rec.qualified_name.clone(),
+            param_count: rec.param_count,
+            fields: Vec::new(),
+            is_opaque: true,
+            sealed: true,
+            contract_field_name: None,
+        })),
+        PortableTypeDef::Adt(adt) => Some(PortableTypeDef::Adt(PortableAdtDef {
+            name: adt.name.clone(),
+            qualified_name: adt.qualified_name.clone(),
+            param_count: adt.param_count,
+            constructors: BTreeMap::new(),
+            ctor_order: Vec::new(),
+            is_opaque: true,
+            sealed: true,
+        })),
+        PortableTypeDef::Alias { .. } | PortableTypeDef::Contract { .. } => None,
+    }
+}
+
+fn portable_type_def_has_missing_qname(
+    def: &PortableTypeDef,
+    live_qnames: &HashSet<&str>,
+) -> bool {
+    const MAX_STEPS: usize = 8192;
+    let mut steps = 0usize;
+    let mut stack: Vec<&PortableTypeExpr> = Vec::new();
+    match def {
+        PortableTypeDef::Adt(adt) => {
+            if adt.is_opaque && adt.sealed {
+                return false;
+            }
+            for payload in adt.constructors.values().flatten() {
+                stack.push(payload);
+            }
+        }
+        PortableTypeDef::Record(rec) => {
+            if rec.is_opaque && rec.sealed {
+                return false;
+            }
+            for (_, fte) in &rec.fields {
+                stack.push(fte);
+            }
+        }
+        PortableTypeDef::Alias { target, .. } => stack.push(target),
+        PortableTypeDef::Contract { base, .. } => stack.push(base),
+    }
+    while let Some(cur) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > MAX_STEPS {
+            return true;
+        }
+        match cur {
+            PortableTypeExpr::Named(name, args) => {
+                if name.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+                    && name != crate::compiler::unify::STD_MAP_PATH_MODULE_TY_NAME
+                    && name != crate::compiler::unify::OPAQUE_SESSION_VALUE_TY_NAME
+                    && !crate::common::is_reserved_builtin_type_name(
+                        crate::common::nominal_display_name(name),
+                    )
+                    && !live_qnames.contains(name.as_str())
+                {
+                    return true;
+                }
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            PortableTypeExpr::List(e) | PortableTypeExpr::Neg(e) => stack.push(e),
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fte) in fields {
+                    stack.push(fte);
+                }
+            }
+            PortableTypeExpr::Function { arg, ret, .. } => {
+                stack.push(arg);
+                stack.push(ret);
+            }
+            PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                for hf in has_fields {
+                    steps = steps.saturating_add(1);
+                    if steps > MAX_STEPS {
+                        return true;
+                    }
+                    for (_, fte) in &hf.fields {
+                        stack.push(fte);
+                    }
+                }
+                stack.push(ty);
+            }
+            PortableTypeExpr::Unit
+            | PortableTypeExpr::Int
+            | PortableTypeExpr::Float
+            | PortableTypeExpr::Bool
+            | PortableTypeExpr::String
+            | PortableTypeExpr::Wildcard
+            | PortableTypeExpr::Var(_)
+            | PortableTypeExpr::Never
+            | PortableTypeExpr::LitBool(_)
+            | PortableTypeExpr::LitInt(_)
+            | PortableTypeExpr::LitString(_)
+            | PortableTypeExpr::LitKeyword(_) => {}
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 struct DeclSourceEntry {
     id: usize,
@@ -900,6 +1019,8 @@ struct ContractedDeclRecord {
     ordinal: usize,
     pinned_qname: String,
     dep_local_qnames: BTreeMap<String, (String, bool)>,
+    ctor_deps: BTreeMap<String, String>,
+    canonical_deps: BTreeMap<String, bool>,
     sealed_stub: Option<PortableTypeDef>,
 }
 
@@ -908,6 +1029,8 @@ struct ImplDeclRecord {
     decl_src_id: usize,
     ordinal: usize,
     dep_local_qnames: BTreeMap<String, (String, bool)>,
+    ctor_deps: BTreeMap<String, String>,
+    canonical_deps: BTreeMap<String, bool>,
 }
 
 /// Persistent incremental evaluation environment holding evaluated top-level
@@ -952,6 +1075,10 @@ pub struct Session {
     /// Supporting provenance-qualified canonical `PortableTypeDef`s referenced
     /// by `env_type_defs`, `env_schemes`, and `env_module_schemes`.
     env_canonical_type_defs: BTreeMap<String, PortableTypeDef>,
+    /// Chronological constructor ownership map (`ctor_name -> winning_adt_qname`)
+    /// so lexicographic `BTreeMap` iteration over `env_type_defs` never inverts
+    /// constructor shadowing across prompts.
+    env_ctor_owners: BTreeMap<String, String>,
     /// Bare unconstrained top-level `effect` declarations persisted across
     /// prompts so subsequent prompts allocate fresh monomorphic `EffectHandle`s
     /// registered in `effect_tag_handles` without polymorphic generalization.
@@ -1019,6 +1146,7 @@ impl Default for Session {
             env_module_schemes: HashMap::new(),
             env_type_defs: BTreeMap::new(),
             env_canonical_type_defs: BTreeMap::new(),
+            env_ctor_owners: BTreeMap::new(),
             env_unconstrained_effects: HashSet::new(),
             next_local_mod_id: 0,
             next_decl_scope_id: 0,
@@ -1208,6 +1336,7 @@ impl Session {
         self.env_module_schemes.clear();
         self.env_type_defs.clear();
         self.env_canonical_type_defs.clear();
+        self.env_ctor_owners.clear();
         self.env_unconstrained_effects.clear();
         self.next_local_mod_id = 0;
         self.next_decl_scope_id = 0;
@@ -1231,6 +1360,109 @@ impl Session {
         } else {
             None
         }
+    }
+
+    fn current_ctor_owner(&self, ctor: &str) -> Option<&str> {
+        let owner_qname = self.env_ctor_owners.get(ctor)?;
+        let is_live_unsealed_adt = self.env_type_defs.values().any(|ptdef| {
+            matches!(
+                ptdef,
+                PortableTypeDef::Adt(adt)
+                    if adt.qualified_name == *owner_qname
+                        && !(adt.is_opaque && adt.sealed)
+                        && adt.constructors.contains_key(ctor)
+            )
+        });
+        is_live_unsealed_adt.then_some(owner_qname.as_str())
+    }
+
+    fn current_local_type_is_record(&self, name: &str) -> bool {
+        if let Some(crec) = self.active_contracted_decls.get(name) {
+            matches!(crec.sealed_stub, Some(PortableTypeDef::Record(_)))
+        } else {
+            matches!(self.env_type_defs.get(name), Some(PortableTypeDef::Record(_)))
+        }
+    }
+
+    fn current_canonical_type_sealed(&self, qname: &str) -> Option<bool> {
+        if self
+            .active_contracted_decls
+            .values()
+            .any(|crec| crec.pinned_qname == qname)
+        {
+            return Some(false);
+        }
+        if let Some(ptdef) = self.env_canonical_type_defs.get(qname) {
+            return Some(portable_type_def_is_sealed(ptdef));
+        }
+        self.env_type_defs
+            .values()
+            .find(|d| portable_type_def_qname(d) == qname)
+            .map(portable_type_def_is_sealed)
+    }
+
+    fn sweep_dangling_env_type_defs(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            let live_qnames: HashSet<&str> = self
+                .active_contracted_decls
+                .values()
+                .map(|c| c.pinned_qname.as_str())
+                .chain(self.env_canonical_type_defs.keys().map(String::as_str))
+                .chain(self.env_type_defs.values().map(portable_type_def_qname))
+                .collect();
+
+            let mut evict_env: Vec<(String, String)> = Vec::new();
+            let mut seal_env: Vec<(String, String, PortableTypeDef)> = Vec::new();
+            for (local_name, ptdef) in &self.env_type_defs {
+                if portable_type_def_has_missing_qname(ptdef, &live_qnames) {
+                    let qname = portable_type_def_qname(ptdef).to_string();
+                    if let Some(stub) = seal_portable_type_def(ptdef) {
+                        seal_env.push((local_name.clone(), qname, stub));
+                    } else {
+                        evict_env.push((local_name.clone(), qname));
+                    }
+                }
+            }
+
+            let mut evict_canon: Vec<String> = Vec::new();
+            let mut seal_canon: Vec<(String, PortableTypeDef)> = Vec::new();
+            for (qname, ptdef) in &self.env_canonical_type_defs {
+                if portable_type_def_has_missing_qname(ptdef, &live_qnames) {
+                    if let Some(stub) = seal_portable_type_def(ptdef) {
+                        seal_canon.push((qname.clone(), stub));
+                    } else {
+                        evict_canon.push(qname.clone());
+                    }
+                }
+            }
+
+            if evict_env.is_empty()
+                && seal_env.is_empty()
+                && evict_canon.is_empty()
+                && seal_canon.is_empty()
+            {
+                break;
+            }
+            changed = true;
+            for (local_name, qname) in evict_env {
+                self.env_type_defs.remove(&local_name);
+                self.env_canonical_type_defs.remove(&qname);
+            }
+            for (local_name, qname, stub) in seal_env {
+                self.env_type_defs.insert(local_name, stub.clone());
+                if self.env_canonical_type_defs.contains_key(&qname) {
+                    self.env_canonical_type_defs.insert(qname, stub);
+                }
+            }
+            for qname in evict_canon {
+                self.env_canonical_type_defs.remove(&qname);
+            }
+            for (qname, stub) in seal_canon {
+                self.env_canonical_type_defs.insert(qname, stub);
+            }
+        }
+        changed
     }
 
     fn merge_std_snapshot(
@@ -1316,6 +1548,23 @@ impl Session {
         for (ctor, adt_name) in &cached.adt_ctors {
             if !base_prelude.adt_ctors.contains_key(ctor) {
                 self.adt_ctors.insert(ctor.clone(), adt_name.clone());
+            }
+        }
+        for (ctor, owner_qname) in &cached.env_ctor_owners {
+            if !base_prelude.env_ctor_owners.contains_key(ctor)
+                && !self.env_ctor_owners.contains_key(ctor)
+                && self.env_type_defs.values().any(|ptdef| {
+                    matches!(
+                        ptdef,
+                        PortableTypeDef::Adt(adt)
+                            if adt.qualified_name == *owner_qname
+                                && !(adt.is_opaque && adt.sealed)
+                                && adt.constructors.contains_key(ctor)
+                    )
+                })
+            {
+                self.env_ctor_owners
+                    .insert(ctor.clone(), owner_qname.clone());
             }
         }
         if let Some(std_macs) = cached.macros.submodules.get("std") {
@@ -1715,6 +1964,7 @@ impl Session {
         let mut mod_analysis_steps = 0usize;
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
         let mut top_level_type_decl_names: Vec<String> = Vec::new();
+        let mut top_level_record_decl_names: Vec<String> = Vec::new();
         let mut new_adt_ctors: Vec<(String, String)> = Vec::new();
         let mut new_trait_names: Vec<String> = Vec::new();
         let mut prompt_has_any_type_decl = false;
@@ -1811,6 +2061,9 @@ impl Session {
                 AST::Base(Base::TypeDecl(td)) => {
                     prompt_has_any_type_decl = true;
                     top_level_type_decl_names.push(td.name.clone());
+                    if matches!(td.body, TypeDeclBody::Record { .. }) {
+                        top_level_record_decl_names.push(td.name.clone());
+                    }
                     if td.is_opaque
                         || matches!(
                             td.body,
@@ -1976,27 +2229,47 @@ impl Session {
             || !self.std_map_path_names.is_empty()
             || loaded_std.any();
 
-        // Suspend any active contracted `TypeDecl` whose referenced local type
-        // dependency is declared at top level in this prompt so Pass 1a
-        // hoisting cannot re-lower the old contract against the new type; pass
-        // its sealed canonical stub instead for the duration of this check.
+        // Suspend any active contracted `TypeDecl` whose referenced local type,
+        // constructor, struct variant, or canonical dependency is conflicted by
+        // a top-level declaration in this prompt so Pass 1a/1b hoisting cannot
+        // re-lower the old contract against the new definition; pass its sealed
+        // canonical stub instead for the duration of this check.
         let mut suspended_contract_names: HashSet<String> = HashSet::new();
+        let mut suspended_contract_qnames: HashSet<String> = HashSet::new();
+        let prompt_type_set: HashSet<&str> = top_level_type_decl_names
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let prompt_record_set: HashSet<&str> = top_level_record_decl_names
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let prompt_adt_ctor_set: HashSet<&str> = new_adt_ctors
+            .iter()
+            .map(|(ctor, _)| ctor.as_str())
+            .collect();
         if needs_typecheck && !top_level_type_decl_names.is_empty() {
-            let prompt_type_set: HashSet<&str> = top_level_type_decl_names
-                .iter()
-                .map(String::as_str)
-                .collect();
             loop {
                 let mut added = false;
                 for (cname, crec) in &self.active_contracted_decls {
                     if suspended_contract_names.contains(cname) {
                         continue;
                     }
-                    if crec.dep_local_qnames.keys().any(|dep| {
+                    let local_hit = crec.dep_local_qnames.keys().any(|dep| {
                         prompt_type_set.contains(dep.as_str())
                             || suspended_contract_names.contains(dep)
-                    }) {
+                    });
+                    let ctor_hit = crec.ctor_deps.keys().any(|ctor| {
+                        prompt_adt_ctor_set.contains(ctor.as_str())
+                            || prompt_record_set.contains(ctor.as_str())
+                    });
+                    let canon_hit = crec
+                        .canonical_deps
+                        .keys()
+                        .any(|qname| suspended_contract_qnames.contains(qname.as_str()));
+                    if local_hit || ctor_hit || canon_hit {
                         suspended_contract_names.insert(cname.clone());
+                        suspended_contract_qnames.insert(crec.pinned_qname.clone());
                         added = true;
                     }
                 }
@@ -2111,6 +2384,16 @@ impl Session {
                                             .dep_local_qnames
                                             .keys()
                                             .any(|dep| suspended_contract_names.contains(dep))
+                                        && !rec.ctor_deps.keys().any(|ctor| {
+                                            prompt_adt_ctor_set.contains(ctor.as_str())
+                                                || prompt_record_set.contains(ctor.as_str())
+                                        })
+                                        && !rec
+                                            .canonical_deps
+                                            .keys()
+                                            .any(|qname| {
+                                                suspended_contract_qnames.contains(qname.as_str())
+                                            })
                                 });
                                 if !is_active {
                                     continue;
@@ -2285,6 +2568,7 @@ impl Session {
             && (!self.std_map_path_names.is_empty()
                 || !self.env_type_defs.is_empty()
                 || !self.env_canonical_type_defs.is_empty()
+                || !self.env_ctor_owners.is_empty()
                 || !suspended_contract_stubs.is_empty()
                 || !filtered_unconstrained_effects.is_empty())
         {
@@ -2302,6 +2586,7 @@ impl Session {
                     truncated_opaque: false,
                     imported_type_defs: self.env_type_defs.clone(),
                     imported_canonical_type_defs: canonical_defs,
+                    imported_ctor_owners: Some(self.env_ctor_owners.clone()),
                     unconstrained_effect_names: filtered_unconstrained_effects,
                 },
             );
@@ -2577,11 +2862,16 @@ impl Session {
                 }
             }
         }
+        if needs_typecheck {
+            self.env_ctor_owners = extracted_schemes.ctor_owners.clone();
+        }
         for (local_name, ptdef) in extracted_schemes.imported_type_defs {
             if let PortableTypeDef::Adt(ref adt) = ptdef {
                 if !(adt.is_opaque && adt.sealed) {
                     for ctor in &adt.ctor_order {
-                        self.adt_ctors.insert(ctor.clone(), local_name.clone());
+                        if extracted_schemes.ctor_owners.get(ctor) == Some(&adt.qualified_name) {
+                            self.adt_ctors.insert(ctor.clone(), local_name.clone());
+                        }
                     }
                 }
             }
@@ -2600,6 +2890,8 @@ impl Session {
                         ordinal: c.ordinal,
                         pinned_qname: c.pinned_qname,
                         dep_local_qnames: c.dep_local_qnames,
+                        ctor_deps: c.ctor_deps,
+                        canonical_deps: c.canonical_deps,
                         sealed_stub: c.sealed_stub,
                     },
                 ) {
@@ -2614,13 +2906,17 @@ impl Session {
                     decl_src_id,
                     ordinal: imp.ordinal,
                     dep_local_qnames: imp.dep_local_qnames,
+                    ctor_deps: imp.ctor_deps,
+                    canonical_deps: imp.canonical_deps,
                 });
             }
         }
         // Retire any active contracted `TypeDecl` shadowed by a non-contracted
-        // type or whose local type dependency changed provenance or sealed
-        // status (to fixpoint), preserving its sealed canonical stub in
-        // `env_canonical_type_defs`.
+        // type or whose local type, constructor, or canonical dependency
+        // changed provenance, ownership, or sealed status (to fixpoint),
+        // sweeping dangling aliases and sealing nominal records/ADTs whose
+        // referenced canonical types disappeared so dependent declarations also
+        // retire cleanly.
         loop {
             let to_retire: Vec<String> = self
                 .active_contracted_decls
@@ -2633,12 +2929,17 @@ impl Session {
                                     != Some((expected_qname.as_str(), *expected_sealed))
                             },
                         )
+                        || crec.ctor_deps.iter().any(|(ctor, expected_adt_qname)| {
+                            self.current_ctor_owner(ctor) != Some(expected_adt_qname.as_str())
+                                || self.current_local_type_is_record(ctor)
+                        })
+                        || crec.canonical_deps.iter().any(|(qname, expected_sealed)| {
+                            self.current_canonical_type_sealed(qname) != Some(*expected_sealed)
+                        })
                 })
                 .map(|(cname, _)| cname.clone())
                 .collect();
-            if to_retire.is_empty() {
-                break;
-            }
+            let retired_any = !to_retire.is_empty();
             for cname in to_retire {
                 if let Some(retired) = self.active_contracted_decls.remove(&cname) {
                     if let Some(stub) = retired.sealed_stub {
@@ -2647,10 +2948,14 @@ impl Session {
                     }
                 }
             }
+            let swept_any = self.sweep_dangling_env_type_defs();
+            if !retired_any && !swept_any {
+                break;
+            }
         }
-        // Retire any `impl` whose target or body local type dependency changed
-        // provenance or sealed status so old impls never silently attach to
-        // unrelated or newly sealed types.
+        // Retire any `impl` whose target or body local type, constructor, or
+        // canonical dependency changed provenance, ownership, or sealed status
+        // so old impls never silently attach to unrelated or newly sealed types.
         let active_impls = core::mem::take(&mut self.active_impl_decls);
         for irec in active_impls {
             let deps_valid = irec.dep_local_qnames.iter().all(
@@ -2658,11 +2963,28 @@ impl Session {
                     self.current_local_type_state(dep)
                         == Some((expected_qname.as_str(), *expected_sealed))
                 },
-            );
+            ) && irec.ctor_deps.iter().all(|(ctor, expected_adt_qname)| {
+                self.current_ctor_owner(ctor) == Some(expected_adt_qname.as_str())
+                    && !self.current_local_type_is_record(ctor)
+            }) && irec.canonical_deps.iter().all(|(qname, expected_sealed)| {
+                self.current_canonical_type_sealed(qname) == Some(*expected_sealed)
+            });
             if deps_valid {
                 self.active_impl_decls.push(irec);
             }
         }
+        let env_type_defs_ref = &self.env_type_defs;
+        self.env_ctor_owners.retain(|ctor, owner_qname| {
+            env_type_defs_ref.values().any(|ptdef| {
+                matches!(
+                    ptdef,
+                    PortableTypeDef::Adt(adt)
+                        if adt.qualified_name == *owner_qname
+                            && !(adt.is_opaque && adt.sealed)
+                            && adt.constructors.contains_key(ctor)
+                )
+            })
+        });
         for crec in self.active_contracted_decls.values() {
             self.env_canonical_type_defs.remove(&crec.pinned_qname);
         }
@@ -3114,6 +3436,25 @@ impl Session {
             for subk in sub_keys.into_iter().rev() {
                 if let Some(sub) = smods.nested.get(subk) {
                     mod_stack.push((sub, depth + 1));
+                }
+            }
+        }
+
+        for crec in self.active_contracted_decls.values() {
+            for qname in crec.canonical_deps.keys() {
+                if self.env_canonical_type_defs.contains_key(qname)
+                    && queued.insert(qname.clone())
+                {
+                    worklist.push(qname.clone());
+                }
+            }
+        }
+        for irec in &self.active_impl_decls {
+            for qname in irec.canonical_deps.keys() {
+                if self.env_canonical_type_defs.contains_key(qname)
+                    && queued.insert(qname.clone())
+                {
+                    worklist.push(qname.clone());
                 }
             }
         }
@@ -6514,6 +6855,759 @@ mod tests {
             assert!(
                 sess2.eval_str("T { x = 1 }").is_err(),
                 "R6-B-M4 Case 2: retired contracted T must not remain active on Prompt 3"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r7_ctor_ownership_and_ctor_deps_regressions() {
+        // R7-A-C1 Trigger A (ADT constructor): shadowing `Wrap` must not hijack `Checked`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type A = | Wrap Int\n\
+                 trait Check[a] do check :: a -> Bool end\n\
+                 impl Check for A do check = a -> match a do | Wrap n -> n > 0 end end\n\
+                 record Checked = { x :: Int } where (c -> check (Wrap c.x))",
+            )
+            .expect("R7-A-C1 Trigger A Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Checked")
+                    .is_some_and(|rec| rec.ctor_deps.contains_key("Wrap")),
+                "R7-A-C1 Trigger A: Checked must capture ctor dependency Wrap"
+            );
+            assert!(
+                sess.eval_str(
+                    "type B = | Wrap Int\n\
+                     impl Check for B do check = _ -> true end\n\
+                     c1 = Checked { x = -1 }",
+                )
+                .is_err(),
+                "R7-A-C1 Trigger A: same-prompt Wrap hijack must fail statically"
+            );
+            sess.eval_str(
+                "type B = | Wrap Int\n\
+                 impl Check for B do check = _ -> true end",
+            )
+            .expect("R7-A-C1 Trigger A Prompt 2 shadowing Wrap must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C1 Trigger A: Checked must retire after Wrap is shadowed"
+            );
+            assert!(
+                sess.eval_str("c1 = Checked { x = -1 }").is_err(),
+                "R7-A-C1 Trigger A: retired Checked must fail statically on Prompt 3"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-C1 Trigger A Prompt 4 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R7-A-C1 Trigger A (struct variant shadowed by record): shadowing `Box` with `record Box`
+        // must suspend and retire `Checked`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type A = | Box { k :: Int }\n\
+                 trait Check[a] do check :: a -> Bool end\n\
+                 impl Check for A do check = a -> match a do | Box { k } -> k > 0 end end\n\
+                 record Checked = { x :: Int } where (c -> check (Box { k = c.x }))",
+            )
+            .expect("R7-A-C1 Trigger A struct-variant Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Checked")
+                    .is_some_and(|rec| rec.ctor_deps.contains_key("Box")),
+                "R7-A-C1 Trigger A: Checked must capture struct-variant ctor dep Box"
+            );
+            assert!(
+                sess.eval_str(
+                    "record Box = { k :: Int }\n\
+                     impl Check for Box do check = _ -> true end\n\
+                     c1 = Checked { x = -1 }",
+                )
+                .is_err(),
+                "R7-A-C1 Trigger A: same-prompt record Box hijack must fail statically"
+            );
+            sess.eval_str(
+                "record Box = { k :: Int }\n\
+                 impl Check for Box do check = _ -> true end",
+            )
+            .expect("R7-A-C1 Trigger A struct-variant Prompt 2 shadowing Box must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C1 Trigger A: Checked must retire when record Box shadows struct variant"
+            );
+            assert!(
+                sess.eval_str("c1 = Checked { x = -1 }").is_err(),
+                "R7-A-C1 Trigger A: retired struct-variant Checked must fail statically"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-C1 Trigger A struct-variant Prompt 4 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R7-A-C1 Trigger B: prelude Option::Some / Result::Ok shadowing and user Wrap shadowing
+        // must never brick subsequent prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("type Z-My = | Some Int")
+                .expect("R7-A-C1 Trigger B Prompt 1 declaring Z-My::Some must succeed");
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-C1 Trigger B Prompt 2 must succeed after shadowing Some"),
+                Data::Integer(2)
+            );
+            assert_eq!(
+                sess.eval_str("v :: Z-My = Some 42\nmatch v do | Some n -> n end")
+                    .expect("R7-A-C1 Trigger B Prompt 3 Some 42 must construct Z-My"),
+                Data::Integer(42)
+            );
+
+            // Lexicographically earlier ADT name (`A-My < Option`) shadowing `Some` plus
+            // `Z-Res` shadowing `Result::Ok`.
+            let mut sess_lex = Session::with_prelude().expect("prelude session");
+            sess_lex
+                .eval_str("type A-My = | Some Int\ntype Z-Res = | Ok String")
+                .expect("R7-A-C1 Trigger B A-My/Z-Res Prompt 1 must succeed");
+            assert_eq!(
+                sess_lex
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C1 Trigger B A-My/Z-Res Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+            assert_eq!(
+                sess_lex
+                    .eval_str(
+                        "a :: A-My = Some 9\n\
+                         r :: Z-Res = Ok \"yes\"\n\
+                         (match a do | Some n -> n end, match r do | Ok s -> s end)",
+                    )
+                    .expect("R7-A-C1 Trigger B A-My/Z-Res Prompt 3 must construct user ADTs"),
+                Data::tuple(vec![Data::Integer(9), Data::string("yes")])
+            );
+
+            // Single-prompt user Wrap shadowing.
+            let mut sess_single = Session::with_prelude().expect("prelude session");
+            sess_single
+                .eval_str(
+                    "type A = | Wrap Int\n\
+                     type Checked = Int where (x -> match Wrap x do | Wrap n -> n > 0 end)\n\
+                     type B = | Wrap String",
+                )
+                .expect("R7-A-C1 Trigger B single-prompt Wrap shadow must succeed");
+            assert!(
+                !sess_single.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C1 Trigger B: single-prompt Wrap shadow must retire Checked"
+            );
+            assert_eq!(
+                sess_single
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C1 Trigger B single-prompt Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            // Cross-prompt user Wrap shadowing.
+            let mut sess_cross = Session::with_prelude().expect("prelude session");
+            sess_cross
+                .eval_str(
+                    "type A = | Wrap Int\n\
+                     type Checked = Int where (x -> match Wrap x do | Wrap n -> n > 0 end)",
+                )
+                .expect("R7-A-C1 Trigger B cross-prompt Prompt 1 must succeed");
+            sess_cross
+                .eval_str("type B = | Wrap String")
+                .expect("R7-A-C1 Trigger B cross-prompt Prompt 2 must succeed");
+            assert!(
+                !sess_cross.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C1 Trigger B: cross-prompt Wrap shadow must retire Checked"
+            );
+            assert_eq!(
+                sess_cross
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C1 Trigger B cross-prompt Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R7-A-C1 Trigger C: chronological ctor_to_adt ownership must win over BTreeMap order.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str("type Z = | Wrap Int")
+                .expect("R7-A-C1 Trigger C Prompt 1 must succeed");
+            sess.eval_str("type A = | Wrap String")
+                .expect("R7-A-C1 Trigger C Prompt 2 must succeed");
+            assert_eq!(
+                sess.eval_str("w :: A = Wrap \"hi\"\nmatch w do | Wrap s -> s end")
+                    .expect("R7-A-C1 Trigger C Prompt 3 Wrap \"hi\" must construct A"),
+                Data::string("hi")
+            );
+            assert!(
+                sess.eval_str("Wrap 1").is_err(),
+                "R7-A-C1 Trigger C: shadowed Z::Wrap must not accept Int after A::Wrap"
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r7_rebind_and_outer_module_type_use_regressions() {
+        // R7-A-C2 Trigger A: `use m.{ Tag }` inside `record Wrap` `where` predicate must fail
+        // closed so Prompt 2 cannot hijack `Wrap` with a fresh `record Tag`.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "m = mod do\n\
+                     @pub { Tag }\n\
+                     record Tag = { k :: Int }\n\
+                 end\n\
+                 record Wrap = { x :: Int } where (w -> do\n\
+                     use m.{ Tag }\n\
+                     (Tag { k = w.x }).k > 0\n\
+                 end)",
+            )
+            .expect("R7-A-C2 Trigger A Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Wrap"),
+                "R7-A-C2 Trigger A: Wrap using outer module type m.Tag must retire on commit"
+            );
+            assert!(
+                sess.eval_str(
+                    "record Tag = { k :: Int }\n\
+                     w2 = Wrap { x = 5 }",
+                )
+                .is_err(),
+                "R7-A-C2 Trigger A: Prompt 2 must reject constructing retired sealed Wrap"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-C2 Trigger A Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R7-A-C2 Trigger B: plain `use m.{ Tag }` (and aliased `m2 = m; use m2.{ Tag }`) inside
+        // a `where` predicate or `impl` method must retire cleanly without poisoning Prompt 2,
+        // while a module declared locally inside the predicate still persists.
+        {
+            let mut sess_pred = Session::with_prelude().expect("prelude session");
+            sess_pred
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { Tag }\n\
+                         record Tag = { k :: Int }\n\
+                     end\n\
+                     type Checked = Int where (x -> do\n\
+                         use m.{ Tag }\n\
+                         (Tag { k = x }).k > 0\n\
+                     end)",
+                )
+                .expect("R7-A-C2 Trigger B predicate Prompt 1 must succeed");
+            assert!(
+                !sess_pred.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C2 Trigger B: Checked with outer use m.Tag must retire on commit"
+            );
+            assert_eq!(
+                sess_pred
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C2 Trigger B predicate Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            let mut sess_alias = Session::with_prelude().expect("prelude session");
+            sess_alias
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { Tag }\n\
+                         record Tag = { k :: Int }\n\
+                     end\n\
+                     type Checked = Int where (x -> do\n\
+                         m2 = m\n\
+                         use m2.{ Tag }\n\
+                         (Tag { k = x }).k > 0\n\
+                     end)",
+                )
+                .expect("R7-A-C2 Trigger B aliased-module Prompt 1 must succeed");
+            assert!(
+                !sess_alias.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C2 Trigger B: aliased outer module use m2.Tag must also retire"
+            );
+            assert_eq!(
+                sess_alias
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C2 Trigger B aliased-module Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            let mut sess_impl = Session::with_prelude().expect("prelude session");
+            sess_impl
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { Tag }\n\
+                         record Tag = { k :: Int }\n\
+                     end\n\
+                     trait Check[a] do chk :: a -> Bool end\n\
+                     impl Check for Int do\n\
+                         chk = x -> do\n\
+                             use m.{ Tag }\n\
+                             (Tag { k = x }).k > 0\n\
+                         end\n\
+                     end",
+                )
+                .expect("R7-A-C2 Trigger B impl Prompt 1 must succeed");
+            assert_eq!(
+                sess_impl
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C2 Trigger B impl Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            // Positive control: local module declared inside the `where` predicate persists.
+            let mut sess_local = Session::with_prelude().expect("prelude session");
+            sess_local
+                .eval_str(
+                    "type Checked = Int where (x -> do\n\
+                         lm = mod do\n\
+                             @pub { Tag }\n\
+                             record Tag = { k :: Int }\n\
+                         end\n\
+                         use lm.{ Tag }\n\
+                         (Tag { k = x }).k > 0\n\
+                     end)",
+                )
+                .expect("R7-A-C2 positive control Prompt 1 must succeed");
+            assert!(
+                sess_local.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C2 positive control: local module inside predicate must keep Checked active"
+            );
+            assert_eq!(
+                sess_local
+                    .eval_str("c :: Checked = 5\nc")
+                    .expect("R7-A-C2 positive control Prompt 2 must accept valid input"),
+                Data::Integer(5)
+            );
+            assert!(
+                sess_local.eval_str("c2 :: Checked = -1\nc2").is_err(),
+                "R7-A-C2 positive control Prompt 2 must reject invalid input"
+            );
+        }
+
+        // R7-A-C2 Trigger C: `{ __contract_X_0 } = m` (and `m2 = m` contract rebinding) before
+        // `(X { n = x }).n > 0` inside `where` predicate must not mark outer `X` as locally
+        // declared, so `Checked` retires cleanly when `X` seals on commit.
+        {
+            let mut sess1 = Session::with_prelude().expect("prelude session");
+            sess1
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { X, make }\n\
+                         record X = { n :: Int } where (x -> x.n > 0)\n\
+                         make = n -> X { n = n }\n\
+                     end\n\
+                     use m.{ X }\n\
+                     type Checked = Int where (x -> do\n\
+                         use m.{ __contract_X_0 }\n\
+                         _ = __contract_X_0\n\
+                         (X { n = x }).n > 0\n\
+                     end)",
+                )
+                .expect("R7-A-C2 Trigger C destructure Prompt 1 must succeed");
+            assert!(
+                !sess1.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C2 Trigger C: Checked must retire after destructuring __contract_X_0"
+            );
+            assert_eq!(
+                sess1
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C2 Trigger C destructure Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str(
+                    "m = mod do\n\
+                         @pub { X, make }\n\
+                         record X = { n :: Int } where (x -> x.n > 0)\n\
+                         make = n -> X { n = n }\n\
+                     end\n\
+                     use m.{ X }\n\
+                     type Checked = Int where (x -> do\n\
+                         m2 = m\n\
+                         (X { n = x }).n > 0\n\
+                     end)",
+                )
+                .expect("R7-A-C2 Trigger C module-rebind Prompt 1 must succeed");
+            assert!(
+                !sess2.active_contracted_decls.contains_key("Checked"),
+                "R7-A-C2 Trigger C: Checked must retire after rebinding m2 = m"
+            );
+            assert_eq!(
+                sess2
+                    .eval_str("1 + 1")
+                    .expect("R7-A-C2 Trigger C module-rebind Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r7_fixpoint_contracts_canonical_deps_and_env_sweep_regressions() {
+        // R7-A-H1 Trigger A: same-prompt `TypeDef::Contract` retirement must exclude `Pos` from
+        // `active_top_contract_qnames` so `AliasPos` is evicted and `BoxPos` is sealed cleanly.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 type Pos = Int where (x -> (Tag { k = x }).k > 0)\n\
+                 type AliasPos = Pos\n\
+                 record BoxPos = { p :: Pos }\n\
+                 record Tag = { s :: String }",
+            )
+            .expect("R7-A-H1 Trigger A Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Pos"),
+                "R7-A-H1 Trigger A: Pos must retire in same prompt"
+            );
+            assert!(
+                !sess.env_type_defs.contains_key("AliasPos"),
+                "R7-A-H1 Trigger A: AliasPos referencing retiring Pos must not persist"
+            );
+            assert!(
+                sess.env_type_defs
+                    .get("BoxPos")
+                    .is_some_and(portable_type_def_is_sealed),
+                "R7-A-H1 Trigger A: BoxPos referencing retiring Pos must be sealed"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-H1 Trigger A Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+            assert!(
+                sess.eval_str("a :: AliasPos = 1\na").is_err(),
+                "R7-A-H1 Trigger A: evicted AliasPos must fail cleanly"
+            );
+            let box_err = sess
+                .eval_str("BoxPos { p = -5 }")
+                .expect_err("R7-A-H1 Trigger A: sealed BoxPos must reject construction");
+            assert!(
+                !box_err.to_string().contains("Unknown type `Pos`"),
+                "R7-A-H1 Trigger A: BoxPos must fail as sealed opaque, not dangling Unknown type Pos: {}",
+                box_err
+            );
+        }
+
+        // R7-A-H1 Trigger B: cross-prompt `use m.{ Tag }` retirement must sweep `AliasPos` and
+        // seal `BoxPos` on commit.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 type Pos = Int where (x -> (Tag { k = x }).k > 0)",
+            )
+            .expect("R7-A-H1 Trigger B Prompt 1 must succeed");
+            sess.eval_str(
+                "type AliasPos = Pos\n\
+                 record BoxPos = { p :: Pos }\n\
+                 m = mod do\n\
+                     @pub { Tag }\n\
+                     record Tag = { s :: String }\n\
+                 end\n\
+                 use m.{ Tag }",
+            )
+            .expect("R7-A-H1 Trigger B Prompt 2 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Pos"),
+                "R7-A-H1 Trigger B: Pos must retire when use m.Tag shadows Tag"
+            );
+            assert!(
+                !sess.env_type_defs.contains_key("AliasPos"),
+                "R7-A-H1 Trigger B: post-retirement sweep must evict AliasPos"
+            );
+            assert!(
+                sess.env_type_defs
+                    .get("BoxPos")
+                    .is_some_and(portable_type_def_is_sealed),
+                "R7-A-H1 Trigger B: post-retirement sweep must seal BoxPos"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-H1 Trigger B Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+            let box_err = sess
+                .eval_str("BoxPos { p = -5 }")
+                .expect_err("R7-A-H1 Trigger B: sealed BoxPos must reject construction");
+            assert!(
+                !box_err.to_string().contains("Unknown type `Pos`"),
+                "R7-A-H1 Trigger B: BoxPos must not leak dangling Unknown type Pos: {}",
+                box_err
+            );
+        }
+
+        // R7-A-H1 Trigger C: transitive unsealed-to-sealed `TypeDef::Record` retirement via
+        // `canonical_deps` must retire both dependent contracts and dependent `impl`s.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 type Pos = Int where (x -> (Tag { k = x }).k > 0)\n\
+                 record BoxPos = { p :: Pos }\n\
+                 make-box = n -> BoxPos { p = n }\n\
+                 type Outer = Int where (x -> (make-box x).p > 0)\n\
+                 type AliasBox = BoxPos\n\
+                 impl To-String for AliasBox do to-string = b -> to-string b.p end",
+            )
+            .expect("R7-A-H1 Trigger C Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Outer")
+                    .is_some_and(|rec| !rec.canonical_deps.is_empty()),
+                "R7-A-H1 Trigger C: Outer must capture canonical_deps through make-box field access"
+            );
+            sess.eval_str("record Tag = { s :: String }")
+                .expect("R7-A-H1 Trigger C Prompt 2 shadowing Tag must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Pos")
+                    && !sess.active_contracted_decls.contains_key("Outer"),
+                "R7-A-H1 Trigger C: Pos and transitively dependent Outer must both retire"
+            );
+            assert!(
+                sess.env_type_defs
+                    .get("BoxPos")
+                    .is_some_and(portable_type_def_is_sealed),
+                "R7-A-H1 Trigger C: BoxPos must degrade to sealed stub"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-H1 Trigger C Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+            assert!(
+                sess.eval_str("o :: Outer = 1\no").is_err(),
+                "R7-A-H1 Trigger C: retired Outer must fail statically on Prompt 3"
+            );
+        }
+
+        // R7-A-H1 Trigger D: multi-hop dangling `AliasPos`/`ChainAlias`/`BoxPos`/`BoxChain`
+        // cleanup across prompts leaves zero dangling `Unknown type` leaks.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "record Tag = { k :: Int }\n\
+                 type Pos = Int where (x -> (Tag { k = x }).k > 0)\n\
+                 type AliasPos = Pos\n\
+                 type ChainAlias = AliasPos\n\
+                 record BoxPos = { p :: Pos }\n\
+                 record BoxChain = { c :: ChainAlias }\n\
+                 b0 = BoxPos { p = 5 }",
+            )
+            .expect("R7-A-H1 Trigger D Prompt 1 must succeed");
+            sess.eval_str("record Tag = { s :: String }")
+                .expect("R7-A-H1 Trigger D Prompt 2 shadowing Tag must succeed");
+            assert!(
+                !sess.env_type_defs.contains_key("AliasPos")
+                    && !sess.env_type_defs.contains_key("ChainAlias"),
+                "R7-A-H1 Trigger D: AliasPos and ChainAlias must both be evicted"
+            );
+            assert!(
+                sess.env_type_defs
+                    .get("BoxPos")
+                    .is_some_and(portable_type_def_is_sealed)
+                    && sess
+                        .env_type_defs
+                        .get("BoxChain")
+                        .is_some_and(portable_type_def_is_sealed),
+                "R7-A-H1 Trigger D: BoxPos and BoxChain must both be sealed"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-H1 Trigger D Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+            let field_err = sess
+                .eval_str("b0.p")
+                .expect_err("R7-A-H1 Trigger D: field access on sealed b0 must fail cleanly");
+            assert!(
+                !field_err.to_string().contains("Unknown type `Pos`"),
+                "R7-A-H1 Trigger D: b0.p must fail as sealed opaque, not dangling Unknown type: {}",
+                field_err
+            );
+        }
+    }
+
+    #[test]
+    fn w12a_r7_outer_generative_effects_and_inter_match_arm_regressions() {
+        // R7-A-H2 Trigger 1: outer `effect Ask` handled inside `where` predicate must retire on
+        // commit so Prompt 2 does not fail replaying against an opaque handle.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "effect Ask\n\
+                 type Checked = Int where (x -> handle (Ask x) with k do | Ask n -> k.resume (n > 0) end)",
+            )
+            .expect("R7-A-H2 contract Prompt 1 must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "R7-A-H2: Checked referencing outer effect Ask must retire on commit"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-H2 contract Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R7-A-H2 Trigger 2: outer `effect Ask` handled inside `impl` body OR declared in
+        // `impl ... can Ask` header must retire cleanly without poisoning Prompt 2.
+        {
+            let mut sess_body = Session::with_prelude().expect("prelude session");
+            sess_body
+                .eval_str(
+                    "effect Ask\n\
+                     trait Run[a] do run :: a -> Int end\n\
+                     impl Run for Int do\n\
+                         run = x -> handle (Ask x) with k do | Ask n -> k.resume n end\n\
+                     end",
+                )
+                .expect("R7-A-H2 impl-body Prompt 1 must succeed");
+            assert_eq!(
+                sess_body
+                    .eval_str("1 + 1")
+                    .expect("R7-A-H2 impl-body Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+
+            let mut sess_hdr = Session::with_prelude().expect("prelude session");
+            sess_hdr
+                .eval_str(
+                    "effect Ask\n\
+                     trait Run[a] can e do run :: a -> Int can e end\n\
+                     impl Run for Int can Ask do\n\
+                         run = x -> x + 1\n\
+                     end",
+                )
+                .expect("R7-A-H2 impl-header Prompt 1 must succeed");
+            assert_eq!(
+                sess_hdr
+                    .eval_str("1 + 1")
+                    .expect("R7-A-H2 impl-header Prompt 2 must succeed"),
+                Data::Integer(2)
+            );
+        }
+
+        // R7-A-H2 positive control: locally declared `effect LocalEff` inside a `where` predicate
+        // or `impl` method body stays persisted cleanly across prompts.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type Checked = Int where (x -> do\n\
+                     effect LocalEff\n\
+                     handle (LocalEff x) with k do | LocalEff n -> k.resume (n > 0) end\n\
+                 end)\n\
+                 trait Run[a] do run :: a -> Int end\n\
+                 impl Run for Int do\n\
+                     run = x -> do\n\
+                         effect LocalRun\n\
+                         handle (LocalRun x) with k do | LocalRun n -> k.resume (n + 10) end\n\
+                     end\n\
+                 end",
+            )
+            .expect("R7-A-H2 positive control Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls.contains_key("Checked"),
+                "R7-A-H2 positive control: local effect inside predicate must keep Checked active"
+            );
+            assert_eq!(
+                sess.eval_str("c :: Checked = 5\nrun c")
+                    .expect("R7-A-H2 positive control Prompt 2 must succeed"),
+                Data::Integer(15)
+            );
+            assert!(
+                sess.eval_str("c2 :: Checked = -1\nc2").is_err(),
+                "R7-A-H2 positive control Prompt 2 must reject invalid input"
+            );
+        }
+
+        // R7-A-M1: skipped match arm inside an intersection-typed function in a `where` predicate
+        // must still capture outer struct-variant/label/typed pattern dependencies before
+        // `st.in_inter` early returns.
+        {
+            let mut sess = Session::with_prelude().expect("prelude session");
+            sess.eval_str(
+                "type A = | Tag { k :: Int }\n\
+                 type Checked = Int where (x -> do\n\
+                     f :: (Int -> Int) & (String -> Int) = v -> match v do\n\
+                         | Tag { k } -> k\n\
+                         | n -> if is-int n do n else 0 end\n\
+                     end\n\
+                     f x > 0\n\
+                 end)",
+            )
+            .expect("R7-A-M1 Prompt 1 must succeed");
+            assert!(
+                sess.active_contracted_decls
+                    .get("Checked")
+                    .is_some_and(|rec| {
+                        rec.dep_local_qnames.contains_key("A") && rec.ctor_deps.contains_key("Tag")
+                    }),
+                "R7-A-M1: Checked must capture both A and Tag from skipped intersection match arm"
+            );
+            sess.eval_str("record Tag = { k :: Int }")
+                .expect("R7-A-M1 Prompt 2 shadowing Tag with record must succeed");
+            assert!(
+                !sess.active_contracted_decls.contains_key("Checked"),
+                "R7-A-M1: Checked must retire when record Tag shadows A::Tag"
+            );
+            assert_eq!(
+                sess.eval_str("1 + 1")
+                    .expect("R7-A-M1 Prompt 3 must succeed"),
+                Data::Integer(2)
+            );
+
+            // Also cover `Pattern::Label` and nested `Pattern::Typed` inside skipped intersection arms.
+            let mut sess2 = Session::with_prelude().expect("prelude session");
+            sess2
+                .eval_str(
+                    "type B = | Mk Int\n\
+                     type AliasInt = Int\n\
+                     type Checked2 = Int where (x -> do\n\
+                         f :: (Int -> Int) & (String -> Int) = v -> match v do\n\
+                             | Mk (n :: AliasInt) -> n\n\
+                             | n -> if is-int n do n else 0 end\n\
+                         end\n\
+                         f x > 0\n\
+                     end)",
+                )
+                .expect("R7-A-M1 Label/Typed Prompt 1 must succeed");
+            assert!(
+                sess2
+                    .active_contracted_decls
+                    .get("Checked2")
+                    .is_some_and(|rec| {
+                        rec.dep_local_qnames.contains_key("B")
+                            && rec.dep_local_qnames.contains_key("AliasInt")
+                            && rec.ctor_deps.contains_key("Mk")
+                    }),
+                "R7-A-M1: Checked2 must capture B, AliasInt, and Mk from skipped intersection arms"
+            );
+            sess2
+                .eval_str("type C = | Mk String")
+                .expect("R7-A-M1 Label/Typed Prompt 2 shadowing Mk must succeed");
+            assert!(
+                !sess2.active_contracted_decls.contains_key("Checked2"),
+                "R7-A-M1: Checked2 must retire when Mk is shadowed"
+            );
+            assert_eq!(
+                sess2
+                    .eval_str("1 + 1")
+                    .expect("R7-A-M1 Label/Typed Prompt 3 must succeed"),
+                Data::Integer(2)
             );
         }
     }
