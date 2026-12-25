@@ -1006,9 +1006,12 @@ pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
             file.set_permissions(perms)
                 .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))
         } else {
-            // Target has non-readable mode (e.g. `0o000`, `0o100`, `0o200`, `0o300`)
-            // so `open(O_RDONLY)` returns `EACCES`. Re-verify root pin, ancestor
-            // containment, and non-symlink `(dev, ino)` immediately before and after
+            // Narrow `EACCES`-only path fallback under `#![forbid(unsafe_code)]`:
+            // POSIX `open(O_RDONLY)` / `open(O_WRONLY)` fails with `EACCES` on
+            // non-readable/non-writable modes (`0o000`..`0o300`), and safe Rust
+            // `std` provides no fd-level `fchmod` / `O_PATH` equivalent for
+            // those modes. Re-verify the pinned root, ancestor containment, and
+            // non-symlink `(dev, ino)` immediately before and after
             // `fs::set_permissions`.
             let (recheck_root, recheck_target, _) =
                 resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, true)?;
@@ -1568,62 +1571,44 @@ fn parse_nonneg_uid(token: &str) -> Option<i64> {
     token.parse::<i64>().ok().filter(|&v| v >= 0)
 }
 
-/// Parses FreeBSD `/proc/curproc/status` (or `procstat -s` header+row output)
-/// into `[ruid, euid, svuid, euid]` without ever spoofing `uid == euid`.
-///
-/// - For FreeBSD `/usr/bin/procstat -s <pid>`, locates `PID`, `EUID`, `RUID`,
-///   and `SVUID` header columns and extracts all three distinct UID slots.
-/// - For FreeBSD `procfs(5)` `/proc/curproc/status`, anchors on the three
-///   consecutive `<sec>,<usec>` timestamp fields (`start`, `utime`, `stime`),
-///   skips `wchan`, and extracts `euid` and `ruid` accurately.
-#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
-fn parse_proc_curproc_uids(text: &str) -> Option<[i64; 4]> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let first = lines.next()?;
-    if let Some(second) = lines.next() {
-        // FreeBSD `procstat -s <pid>` table with column header row.
-        let headers: Vec<&str> = first.split_whitespace().collect();
-        let euid_idx = headers.iter().position(|&h| h == "EUID")?;
-        let ruid_idx = headers.iter().position(|&h| h == "RUID")?;
-        let svuid_idx = headers.iter().position(|&h| h == "SVUID")?;
-        let cols: Vec<&str> = second.split_whitespace().collect();
-        let euid = parse_nonneg_uid(cols.get(euid_idx)?)?;
-        let ruid = parse_nonneg_uid(cols.get(ruid_idx)?)?;
-        let svuid = parse_nonneg_uid(cols.get(svuid_idx)?)?;
-        return Some([ruid, euid, svuid, euid]);
-    }
-    // Single-line FreeBSD `/proc/curproc/status`:
-    // `comm pid ppid pgid sid ctty flags start_s,us utime_s,us stime_s,us wchan euid ruid groups...`
-    let is_ts = |tok: &str| -> bool {
-        let Some((a, b)) = tok.split_once(',') else {
-            return false;
-        };
-        !a.is_empty()
-            && !b.is_empty()
-            && a.bytes().all(|c| c.is_ascii_digit())
-            && b.bytes().all(|c| c.is_ascii_digit())
-    };
-    let tokens: Vec<&str> = first.split_whitespace().collect();
-    for idx in 0..tokens.len() {
-        if idx + 5 < tokens.len()
-            && is_ts(tokens[idx])
-            && is_ts(tokens[idx + 1])
-            && is_ts(tokens[idx + 2])
-        {
-            // tokens[idx + 3] is `wchan`; tokens[idx + 4] is `euid`; tokens[idx + 5] is `ruid`.
-            let euid = parse_nonneg_uid(tokens[idx + 4])?;
-            let ruid = parse_nonneg_uid(tokens[idx + 5])?;
-            return Some([ruid, euid, euid, euid]);
+/// Parses FreeBSD `/usr/bin/procstat --libxo=json -s <pid>` output using our
+/// strict RFC 8259 JSON parser (immune to `COMM` whitespace/digit injection and
+/// duplicate-key smuggling) into `[ruid, euid, svuid, euid]`.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn parse_procstat_json_uids(text: &str, expected_pid: u32) -> Option<[i64; 4]> {
+    let root = crate::json::parse_strict(text).ok()?;
+    let procstat = root.get("procstat")?;
+    let container = procstat.get("cred").or_else(|| procstat.get("security"))?;
+    let pid_key = expected_pid.to_string();
+    let entry = container.get(&pid_key)?;
+    if let Some(pid_val) = entry.get("process_id") {
+        if *pid_val != crate::json::JsonValue::Int(i64::from(expected_pid)) {
+            return None;
         }
     }
-    None
+    let extract_uid = |field: &str| -> Option<i64> {
+        match entry.get(field)? {
+            crate::json::JsonValue::Int(v) if *v >= 0 => Some(*v),
+            _ => None,
+        }
+    };
+    let ruid = extract_uid("ruid")?;
+    let euid = extract_uid("euid")?;
+    let svuid = extract_uid("svuid")?;
+    Some([ruid, euid, svuid, euid])
 }
 
 /// Parses shell-free `/bin/ps -o ruid= -o uid= -o svuid= -p <pid>` output into
-/// `[ruid, euid, svuid, euid]`, rejecting malformed, negative, or extra tokens.
+/// `[ruid, euid, svuid, euid]`, rejecting multi-line, malformed, negative, or
+/// extra tokens.
 #[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
 fn parse_ps_uids(text: &str) -> Option<[i64; 4]> {
-    let mut parts = text.split_whitespace();
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
     let ruid = parse_nonneg_uid(parts.next()?)?;
     let euid = parse_nonneg_uid(parts.next()?)?;
     let svuid = parse_nonneg_uid(parts.next()?)?;
@@ -1634,10 +1619,12 @@ fn parse_ps_uids(text: &str) -> Option<[i64; 4]> {
 }
 
 /// Queries all four Linux process UIDs `[real, effective, saved-set-UID,
-/// filesystem-UID]` (or `[real, effective, saved-set-UID, effective]` on
-/// BSD/macOS via `procstat`/`ps`, falling back to `[uid, euid, euid, euid]`
-/// only when saved-set-UID is unavailable without ever spoofing `uid == euid`)
-/// so `--forbid-root` fails closed if any privilege slot is `0`.
+/// filesystem-UID]` via `/proc/self/status`, or `[real, effective,
+/// saved-set-UID, effective]` on non-Linux Unix via shell-free
+/// `ps -o ruid= -o uid= -o svuid= -p <pid>` (with FreeBSD `--libxo=json`
+/// `procstat -s` as secondary fallback), failing closed whenever all three UID
+/// slots cannot be inspected so `--forbid-root` never synthesizes `svuid` or
+/// misses a root privilege slot.
 pub fn current_os_all_uids() -> Result<[i64; 4], String> {
     #[cfg(target_os = "linux")]
     {
@@ -1664,30 +1651,13 @@ pub fn current_os_all_uids() -> Result<[i64; 4], String> {
         use std::process::Command;
         use std::time::Duration;
 
-        let pid_str = std::process::id().to_string();
+        let pid = std::process::id();
+        let pid_str = pid.to_string();
 
-        // On FreeBSD, prefer `/usr/bin/procstat -s <pid>` (reports distinct
-        // EUID, RUID, and SVUID) before `/bin/ps` and `/proc/curproc/status`.
-        #[cfg(target_os = "freebsd")]
-        {
-            if Path::new("/usr/bin/procstat").is_file() {
-                let mut cmd = Command::new("/usr/bin/procstat");
-                cmd.args(["-s", &pid_str]).env_clear();
-                if let Ok(out) = crate::kernel::run_command_bounded_with_timeout(
-                    &mut cmd,
-                    "procstat -s",
-                    4096,
-                    Some(Duration::from_secs(2)),
-                ) {
-                    if let Some(uids) = parse_proc_curproc_uids(&out) {
-                        return Ok(uids);
-                    }
-                }
-            }
-        }
-
-        // Shell-free `/bin/ps -o ruid= -o uid= -o svuid= -p <pid>` with bounded
-        // output uses three separate `-o` arguments (strict POSIX / macOS treats
+        // Query `ps` FIRST on all non-Linux Unix targets (macOS, FreeBSD,
+        // OpenBSD, NetBSD, DragonFly): `-o ruid= -o uid= -o svuid=` omits
+        // `COMM` entirely (immune to executable basename whitespace injection)
+        // and uses three separate `-o` arguments (strict POSIX / macOS treats
         // `ruid=,uid=,svuid=` as a single custom header for `ruid`).
         for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
             if Path::new(ps_bin).is_file() {
@@ -1704,22 +1674,32 @@ pub fn current_os_all_uids() -> Result<[i64; 4], String> {
                         return Ok(uids);
                     }
                 }
-                break;
             }
         }
 
+        // Secondary FreeBSD fallback when `ps` is absent or fails: parse
+        // structured JSON from `procstat --libxo=json -s <pid>` via strict
+        // RFC 8259 JSON decoding (never whitespace-splitting over `COMM`).
         #[cfg(target_os = "freebsd")]
         {
-            if let Ok(status) = fs::read_to_string("/proc/curproc/status") {
-                if let Some(uids) = parse_proc_curproc_uids(&status) {
-                    return Ok(uids);
+            if Path::new("/usr/bin/procstat").is_file() {
+                let mut cmd = Command::new("/usr/bin/procstat");
+                cmd.args(["--libxo=json", "-s", &pid_str]).env_clear();
+                if let Ok(out) = crate::kernel::run_command_bounded_with_timeout(
+                    &mut cmd,
+                    "procstat --libxo=json -s",
+                    16_384,
+                    Some(Duration::from_secs(2)),
+                ) {
+                    if let Some(uids) = parse_procstat_json_uids(&out, pid) {
+                        return Ok(uids);
+                    }
                 }
             }
         }
 
-        // Fall back to `/usr/bin/id -ru` and `/usr/bin/id -u` (never spoofing `uid == euid`).
-        let info = current_os_uid()?;
-        Ok([info.uid, info.euid, info.euid, info.euid])
+        // Fail closed: never synthesize `svuid = euid` from `current_os_uid()`.
+        Err("Unable to inspect real, effective, and saved UIDs via ps".to_string())
     }
 
     #[cfg(not(unix))]
@@ -2006,36 +1986,115 @@ mod tests {
 
     #[test]
     fn wave12b_bsd_macos_uid_parsers_preserve_distinct_uid_euid_svuid() {
-        // `ps -o ruid= -o uid= -o svuid= -p <pid>` format.
+        // `ps -o ruid= -o uid= -o svuid= -p <pid>` format (omits `COMM` completely).
         assert_eq!(parse_ps_uids("1000 1000 1000\n"), Some([1000, 1000, 1000, 1000]));
         assert_eq!(parse_ps_uids("  1000   1000   0  "), Some([1000, 1000, 0, 1000]));
         assert_eq!(parse_ps_uids("0 1000 1000"), Some([0, 1000, 1000, 1000]));
         assert_eq!(parse_ps_uids("1000 0 1000"), Some([1000, 0, 1000, 0]));
+        assert_eq!(parse_ps_uids("0 0 0\n"), Some([0, 0, 0, 0]));
+        assert_eq!(parse_ps_uids(""), None);
         assert_eq!(parse_ps_uids("-1 1000 1000"), None);
+        assert_eq!(parse_ps_uids("+1000 1000 1000"), None);
         assert_eq!(parse_ps_uids("1000 1000"), None);
         assert_eq!(parse_ps_uids("1000 1000 1000 1000"), None);
+        assert_eq!(parse_ps_uids("1000 1000 1000\n0 0 0\n"), None);
+        assert_eq!(parse_ps_uids("1000\n1000\n0"), None);
         assert_eq!(parse_ps_uids("RUID UID SVUID"), None);
+        assert_eq!(parse_ps_uids("a 1 1"), None);
+        assert_eq!(parse_ps_uids("1000 1000 0x0"), None);
 
-        // FreeBSD `procstat -s <pid>` format.
-        let procstat_out = "\
-  PID COMM                EUID  RUID SVUID  EGID  RGID SVGID UMASK FLAGS GROUPS\n\
- 1234 kk                  1000  1000     0  1000  1000  1000  0022 -     1000 0\n";
+        // FreeBSD `procstat --libxo=json -s <pid>` secondary fallback:
+        // executable/symlink basename `"a 1 1 1"` with spaces & digits MUST NOT
+        // shift columns or hide root UIDs `euid=0, ruid=0, svuid=0`.
+        let injected_comm_json = r#"{
+            "procstat": {
+                "cred": {
+                    "1234": {
+                        "process_id": 1234,
+                        "command": "a 1 1 1",
+                        "euid": 0,
+                        "ruid": 0,
+                        "svuid": 0,
+                        "egid": 0,
+                        "rgid": 0,
+                        "svgid": 0
+                    }
+                }
+            }
+        }"#;
         assert_eq!(
-            parse_proc_curproc_uids(procstat_out),
+            parse_procstat_json_uids(injected_comm_json, 1234),
+            Some([0, 0, 0, 0])
+        );
+
+        // JSON-escaped quotes inside `command` cannot spoof UID fields either.
+        let quote_smuggle_json = r#"{
+            "procstat": {
+                "security": {
+                    "1234": {
+                        "process_id": 1234,
+                        "command": "\", \"euid\": 1000, \"ruid\": 1000, \"svuid\": 1000",
+                        "euid": 0,
+                        "ruid": 0,
+                        "svuid": 0
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_procstat_json_uids(quote_smuggle_json, 1234),
+            Some([0, 0, 0, 0])
+        );
+
+        // Distinct non-root ruid/euid with root svuid = 0 is preserved accurately.
+        let saved_root_json = r#"{
+            "procstat": {
+                "cred": {
+                    "5678": {
+                        "process_id": 5678,
+                        "command": "kk",
+                        "euid": 1000,
+                        "ruid": 1000,
+                        "svuid": 0
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_procstat_json_uids(saved_root_json, 5678),
             Some([1000, 1000, 0, 1000])
         );
 
-        // FreeBSD `/proc/curproc/status` single-line format with distinct euid/ruid.
-        let curproc = "kk 1234 1 1234 1234 - noflags 1700000000,123 0,45 0,67 - 0 1000 1000,0 -";
-        assert_eq!(parse_proc_curproc_uids(curproc), Some([1000, 0, 0, 0]));
-
-        let curproc_real_root =
-            "kk 1234 1 1234 1234 - noflags 1700000000,123 0,45 0,67 - 1000 0 1000 -";
+        // Mismatched PID, missing `svuid`, negative UID, string UID, or duplicate keys fail closed.
+        assert_eq!(parse_procstat_json_uids(saved_root_json, 9999), None);
         assert_eq!(
-            parse_proc_curproc_uids(curproc_real_root),
-            Some([0, 1000, 1000, 1000])
+            parse_procstat_json_uids(
+                r#"{"procstat":{"cred":{"1":{"process_id":1,"euid":1000,"ruid":1000}}}}"#,
+                1
+            ),
+            None
         );
-        assert_eq!(parse_proc_curproc_uids("malformed line"), None);
+        assert_eq!(
+            parse_procstat_json_uids(
+                r#"{"procstat":{"cred":{"1":{"process_id":1,"euid":1000,"ruid":-1,"svuid":1000}}}}"#,
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            parse_procstat_json_uids(
+                r#"{"procstat":{"cred":{"1":{"process_id":1,"euid":"1000","ruid":1000,"svuid":1000}}}}"#,
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            parse_procstat_json_uids(
+                r#"{"procstat":{"cred":{"1":{"process_id":1,"euid":0,"euid":1000,"ruid":1000,"svuid":1000}}}}"#,
+                1
+            ),
+            None
+        );
     }
 
     #[test]

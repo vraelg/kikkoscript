@@ -18,7 +18,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -179,10 +179,37 @@ impl TermDriver for MockTermDriver {
 
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const READ_SLICE_DURATION: Duration = Duration::from_millis(100);
+const READER_STOP_TIMEOUT: Duration = Duration::from_millis(300);
+
+struct SignalOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+enum ByteWait {
+    Byte(u8),
+    Eof,
+    Timeout,
+}
+
+fn check_tty_raw_precondition(is_tty: bool, in_raw: bool) -> Result<(), TermError> {
+    if is_tty && !in_raw {
+        return Err(TermError::new(
+            "Term-Read-Event on a TTY requires Term-Enter-Raw first",
+        ));
+    }
+    Ok(())
+}
 
 /// Pure safe-Rust POSIX terminal driver backed by `stty` + `mpsc` byte pump +
 /// ANSI CSI/SS3/UTF-8 decoder, with RAII `Drop` cleanup guaranteeing terminal
-/// restoration and clean reader shutdown even on panics or early exits.
+/// restoration and bounded reader shutdown even on panics or early exits.
 pub struct PosixTermDriver {
     saved_stty: Option<String>,
     in_raw: bool,
@@ -191,6 +218,7 @@ pub struct PosixTermDriver {
     rx: Option<Receiver<Option<u8>>>,
     stop: Option<Arc<AtomicBool>>,
     vtime_raw: Arc<AtomicBool>,
+    reader_done: Option<Arc<(Mutex<bool>, Condvar)>>,
     reader_handle: Option<JoinHandle<()>>,
     last_size: Option<(i64, i64)>,
     last_size_poll: Option<Instant>,
@@ -226,6 +254,7 @@ impl PosixTermDriver {
             rx: None,
             stop: None,
             vtime_raw: Arc::new(AtomicBool::new(false)),
+            reader_done: None,
             reader_handle: None,
             last_size: None,
             last_size_poll: None,
@@ -233,18 +262,28 @@ impl PosixTermDriver {
         }
     }
 
-    fn ensure_reader(&mut self) -> Result<(), String> {
+    fn ensure_reader(&mut self) -> Result<(), TermError> {
         if self.rx.is_some() {
             return Ok(());
         }
+        // Refuse to spawn a background stdin reader on a live canonical TTY:
+        // canonical `read(0)` blocks with `MAX_SCHEDULE_TIMEOUT` and on Linux
+        // is not woken by a later `stty min 0 time 1`.
+        check_tty_raw_precondition(io::stdin().is_terminal(), self.in_raw)?;
         const MAX_TERM_INPUT_QUEUE: usize = 4096;
         let (tx, rx) = mpsc::sync_channel::<Option<u8>>(MAX_TERM_INPUT_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let vtime_flag = Arc::clone(&self.vtime_raw);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_signal = Arc::clone(&done);
         let handle = thread::Builder::new()
             .name("kk-term-stdin".to_string())
             .spawn(move || {
+                // Declared first so Drop notifies waiters only AFTER `stdin`
+                // (`StdinLock`) and `tx` have been released.
+                let _done_guard = SignalOnDrop(done_signal);
+                let tx = tx;
                 let is_tty = io::stdin().is_terminal();
                 let mut stdin = io::stdin().lock();
                 let mut byte = [0u8; 1];
@@ -295,58 +334,118 @@ impl PosixTermDriver {
                     }
                 }
             })
-            .map_err(|e| format!("Unable to spawn terminal stdin reader: {}", e))?;
+            .map_err(|e| TermError::new(format!("Unable to spawn terminal stdin reader: {}", e)))?;
         self.rx = Some(rx);
         self.stop = Some(stop);
+        self.reader_done = Some(done);
         self.reader_handle = Some(handle);
         Ok(())
     }
 
     /// Signals the background stdin reader thread to stop, drops the channel
-    /// receiver to unblock any pending send, and joins the thread when
-    /// `wait_for_exit` is `true` (guaranteed `<= 100 ms` while `VTIME = 1` is
-    /// active) or when the thread has already finished.
-    fn stop_reader(&mut self, wait_for_exit: bool) {
+    /// receiver to unblock any pending send, and when `wait_for_exit` is `true`
+    /// waits up to `timeout` on the completion condvar before joining. If the
+    /// thread has not signaled exit before `timeout` (for example if a child
+    /// altered TTY mode to a blocking read), detaches cleanly without blocking.
+    fn stop_reader_with_timeout(&mut self, wait_for_exit: bool, timeout: Duration) -> bool {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Release);
         }
-        // Drop receiver before joining so a full bounded channel never deadlocks shutdown.
+        // Drop receiver before waiting so a full bounded channel never deadlocks shutdown.
         self.rx.take();
         self.buf.clear();
-        if let Some(handle) = self.reader_handle.take() {
-            if wait_for_exit || handle.is_finished() {
+        let done_signal = self.reader_done.take();
+        let Some(handle) = self.reader_handle.take() else {
+            return true;
+        };
+        if !wait_for_exit {
+            if handle.is_finished() {
                 let _ = handle.join();
+                return true;
             }
+            return false;
+        }
+        let mut exited = handle.is_finished();
+        if !exited {
+            if let Some(done_pair) = done_signal {
+                let (lock, cvar) = &*done_pair;
+                let deadline = Instant::now() + timeout;
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(done, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    done = guard;
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+                exited = *done;
+            }
+        }
+        if exited || handle.is_finished() {
+            let _ = handle.join();
+            true
+        } else {
+            false
         }
     }
 
-    fn next_byte(&mut self, deadline: Option<Instant>) -> Result<Option<u8>, RecvTimeoutError> {
+    fn stop_reader(&mut self, wait_for_exit: bool) -> bool {
+        self.stop_reader_with_timeout(wait_for_exit, READER_STOP_TIMEOUT)
+    }
+
+    fn next_byte(&mut self, deadline: Option<Instant>) -> Result<ByteWait, TermError> {
         if let Some(b) = self.buf.pop_front() {
-            return Ok(Some(b));
+            return Ok(ByteWait::Byte(b));
         }
-        if self.ensure_reader().is_err() {
-            return Err(RecvTimeoutError::Disconnected);
-        }
+        self.ensure_reader()?;
         let Some(ref rx) = self.rx else {
-            return Ok(None);
+            return Ok(ByteWait::Eof);
         };
         match deadline {
             None => match rx.recv() {
-                Ok(opt) => Ok(opt),
-                Err(_) => Ok(None),
+                Ok(Some(b)) => Ok(ByteWait::Byte(b)),
+                Ok(None) | Err(_) => Ok(ByteWait::Eof),
             },
             Some(dl) => {
                 let now = Instant::now();
                 if now >= dl {
                     return match rx.try_recv() {
-                        Ok(opt) => Ok(opt),
-                        Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
-                        Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                        Ok(Some(b)) => Ok(ByteWait::Byte(b)),
+                        Ok(None) | Err(TryRecvError::Disconnected) => Ok(ByteWait::Eof),
+                        Err(TryRecvError::Empty) => Ok(ByteWait::Timeout),
                     };
                 }
-                rx.recv_timeout(dl.saturating_duration_since(now))
+                match rx.recv_timeout(dl.saturating_duration_since(now)) {
+                    Ok(Some(b)) => Ok(ByteWait::Byte(b)),
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => Ok(ByteWait::Eof),
+                    Err(RecvTimeoutError::Timeout) => Ok(ByteWait::Timeout),
+                }
             }
         }
+    }
+
+    fn exit_raw_with<F>(&mut self, run_stty: F) -> Result<(), TermError>
+    where
+        F: FnMut(&[&str]) -> Result<String, String>,
+    {
+        if !self.in_raw {
+            return Ok(());
+        }
+        // Wait bounded time (<= 300 ms) for `kk-term-stdin` to exit and release
+        // `io::stdin().lock()` while `VTIME = 1` is active, then unconditionally
+        // restore `stty` even if the reader timed out so the terminal is never
+        // left stuck in `-isig` raw mode.
+        let _ = self.stop_reader(true);
+        self.vtime_raw.store(false, Ordering::Release);
+        let res = restore_stty_with_fallback(self.saved_stty.as_deref(), run_stty);
+        self.in_raw = false;
+        res.map_err(TermError::from)
     }
 
     fn query_stty_size() -> Result<(i64, i64), String> {
@@ -440,14 +539,9 @@ impl Drop for PosixTermDriver {
             self.in_alt = false;
         }
         if self.in_raw {
-            // Join the reader BEFORE restoring canonical mode so `VTIME = 1`
-            // guarantees `stdin.read` wakes and releases `StdinLock` in <= 100 ms.
-            self.stop_reader(true);
-            self.vtime_raw.store(false, Ordering::Release);
-            let _ = restore_stty_with_fallback(self.saved_stty.as_deref(), Self::run_stty);
-            self.in_raw = false;
+            let _ = self.exit_raw_with(Self::run_stty);
         } else {
-            self.stop_reader(false);
+            let _ = self.stop_reader(false);
         }
     }
 }
@@ -475,17 +569,7 @@ impl TermDriver for PosixTermDriver {
     }
 
     fn exit_raw(&mut self) -> Result<(), TermError> {
-        if !self.in_raw {
-            return Ok(());
-        }
-        // Stop and join `kk-term-stdin` BEFORE restoring canonical `stty` so
-        // `io::stdin().lock()` is released cleanly before `Exec-Interactive`
-        // or `Read-Line` runs.
-        self.stop_reader(true);
-        self.vtime_raw.store(false, Ordering::Release);
-        let res = restore_stty_with_fallback(self.saved_stty.as_deref(), Self::run_stty);
-        self.in_raw = false;
-        res.map_err(TermError::from)
+        self.exit_raw_with(Self::run_stty)
     }
 
     fn enter_alt(&mut self) -> Result<(), TermError> {
@@ -558,6 +642,7 @@ impl TermDriver for PosixTermDriver {
         };
 
         if self.buf.is_empty() {
+            self.ensure_reader()?;
             if let Some((cols, rows)) = self.poll_resize_if_due() {
                 return Ok(TermEvent::Resize(cols, rows));
             }
@@ -569,10 +654,10 @@ impl TermDriver for PosixTermDriver {
                 None => now + READ_SLICE_DURATION,
                 Some(dl) => dl.min(now + READ_SLICE_DURATION),
             };
-            match self.next_byte(Some(slice_dl)) {
-                Ok(Some(b)) => break b,
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => return Ok(TermEvent::Eof),
-                Err(RecvTimeoutError::Timeout) => {
+            match self.next_byte(Some(slice_dl))? {
+                ByteWait::Byte(b) => break b,
+                ByteWait::Eof => return Ok(TermEvent::Eof),
+                ByteWait::Timeout => {
                     if let Some((cols, rows)) = self.poll_resize_if_due() {
                         return Ok(TermEvent::Resize(cols, rows));
                     }
@@ -588,17 +673,15 @@ impl TermDriver for PosixTermDriver {
         if first == 0x1B {
             // Brief 25ms escape-sequence disambiguation window (ESC key vs CSI/SS3/Alt).
             let esc_dl = Some(Instant::now() + Duration::from_millis(25));
-            let Some(second) = (match self.next_byte(esc_dl) {
-                Ok(opt) => opt,
-                Err(_) => return Ok(TermEvent::Key(TermKey::Esc)),
-            }) else {
-                return Ok(TermEvent::Key(TermKey::Esc));
+            let second = match self.next_byte(esc_dl) {
+                Ok(ByteWait::Byte(b)) => b,
+                _ => return Ok(TermEvent::Key(TermKey::Esc)),
             };
             let mut seq = vec![0x1B, second];
             if second == b'[' || second == b'O' {
                 while seq.len() < 16 {
                     let b = match self.next_byte(esc_dl) {
-                        Ok(Some(b)) => b,
+                        Ok(ByteWait::Byte(b)) => b,
                         _ => break,
                     };
                     seq.push(b);
@@ -617,7 +700,7 @@ impl TermDriver for PosixTermDriver {
             let utf_dl = Some(Instant::now() + Duration::from_millis(25));
             for _ in 1..utf8_len {
                 match self.next_byte(utf_dl) {
-                    Ok(Some(b)) => bytes.push(b),
+                    Ok(ByteWait::Byte(b)) => bytes.push(b),
                     _ => break,
                 }
             }
@@ -825,7 +908,11 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<Option<u8>>(4);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_clone = Arc::clone(&done);
         let handle = thread::spawn(move || {
+            let _done_guard = SignalOnDrop(done_clone);
+            let tx = tx;
             while !stop_clone.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -833,15 +920,84 @@ mod tests {
         });
         drv.rx = Some(rx);
         drv.stop = Some(stop.clone());
+        drv.reader_done = Some(done);
         drv.reader_handle = Some(handle);
         drv.buf.push_back(b'x');
 
-        drv.stop_reader(true);
+        assert!(drv.stop_reader(true));
         assert!(stop.load(Ordering::Acquire));
         assert!(drv.rx.is_none());
         assert!(drv.stop.is_none());
+        assert!(drv.reader_done.is_none());
         assert!(drv.reader_handle.is_none());
         assert!(drv.buf.is_empty());
+    }
+
+    #[test]
+    fn tty_read_event_precondition_rejects_canonical_tty_only() {
+        let err = check_tty_raw_precondition(true, false)
+            .expect_err("canonical TTY read_event must require Term-Enter-Raw first");
+        assert!(
+            err.message()
+                .contains("Term-Read-Event on a TTY requires Term-Enter-Raw first"),
+            "unexpected precondition error: {}",
+            err
+        );
+        assert!(check_tty_raw_precondition(true, true).is_ok());
+        assert!(check_tty_raw_precondition(false, false).is_ok());
+        assert!(check_tty_raw_precondition(false, true).is_ok());
+    }
+
+    #[test]
+    fn stop_reader_times_out_bounded_and_exit_raw_restores_stty_unconditionally() {
+        let mut drv = PosixTermDriver::new();
+        let (tx, rx) = mpsc::sync_channel::<Option<u8>>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_clone = Arc::clone(&done);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        // Mock reader that ignores `stop` until `release_tx` unblocks it,
+        // simulating a reader blocked in a canonical kernel `read(0)`.
+        let handle = thread::spawn(move || {
+            let _done_guard = SignalOnDrop(done_clone);
+            let _tx = tx;
+            let _ = release_rx.recv();
+        });
+
+        drv.saved_stty = Some("saved-token".to_string());
+        drv.in_raw = true;
+        drv.vtime_raw.store(true, Ordering::Release);
+        drv.rx = Some(rx);
+        drv.stop = Some(stop.clone());
+        drv.reader_done = Some(done);
+        drv.reader_handle = Some(handle);
+
+        let started = Instant::now();
+        let mut stty_calls: Vec<Vec<String>> = Vec::new();
+        drv.exit_raw_with(|args| {
+            stty_calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(String::new())
+        })
+        .expect("exit_raw_with must restore stty even when reader times out");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+            "expected bounded ~300 ms teardown, took {:?}",
+            elapsed
+        );
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!drv.in_raw);
+        assert!(!drv.vtime_raw.load(Ordering::Acquire));
+        assert!(drv.rx.is_none());
+        assert!(drv.stop.is_none());
+        assert!(drv.reader_done.is_none());
+        assert!(drv.reader_handle.is_none());
+        assert_eq!(stty_calls, vec![vec!["saved-token".to_string()]]);
+
+        // Unblock the detached mock thread so the test exits cleanly with zero leaks.
+        let _ = release_tx.send(());
     }
 
     #[test]

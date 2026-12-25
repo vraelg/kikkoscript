@@ -1266,6 +1266,11 @@ impl io::BufRead for PerCallStdin {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.pos >= self.filled {
             let mut stdin = io::stdin();
+            // Read 1 byte per syscall on interactive TTYs so `Read-Line` stops
+            // at the exact `\n` without trapping unread type-ahead bytes inside
+            // `PerCallStdin::buf` where `PosixTermDriver` (which shares
+            // `std::io::stdin()`) or an `Exec-Interactive` child could not read
+            // them.
             let chunk_len = if stdin.is_terminal() { 1 } else { 8192 };
             if self.buf.len() < chunk_len {
                 self.buf.resize(chunk_len, 0);

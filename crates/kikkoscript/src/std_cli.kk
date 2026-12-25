@@ -200,8 +200,8 @@ std = mod do
             | None -> Ok (map-assoc o.name [val] opt-map)
         end
 
-        finalize-parsed = (info, cmd-path, flags-set, opt-map, pos-args, rest-args) -> do
-            ;; Apply option defaults and verify required options.
+        finalize-parsed = (info, all-opts, cmd-path, flags-set, opt-map, pos-args, rest-args) -> do
+            ;; Apply option defaults and verify required options (including parent options).
             check-opts = (rem, cur-opts) -> match rem do
                 | [] -> Ok cur-opts
                 | [o, ..tail] -> match map-get o.name cur-opts do
@@ -216,7 +216,7 @@ std = mod do
                     end
                 end
             end
-            match check-opts (info.opts, opt-map) do
+            match check-opts (all-opts, opt-map) do
                 | Err msg -> Cli-Err msg
                 | Ok final-opts -> do
                     req-count = count (filter (a -> a.required) info.args)
@@ -251,11 +251,12 @@ std = mod do
             end
         end
 
-        parse-with-path = (spec, cmd-path, argv, init-flags, init-opts) -> match spec do
+        parse-with-path = (spec, cmd-path, argv, init-flags, init-opts, inherited-opts) -> match spec do
             | Cmd-Spec info -> do
+                all-opts = info.opts ++ inherited-opts
                 step = (rem, flags-set, opt-map, pos-args) -> match rem do
-                    | [] -> finalize-parsed (info, cmd-path, flags-set, opt-map, pos-args, [])
-                    | ["--", ..tail] -> finalize-parsed (info, cmd-path, flags-set, opt-map, pos-args, tail)
+                    | [] -> finalize-parsed (info, all-opts, cmd-path, flags-set, opt-map, pos-args, [])
+                    | ["--", ..tail] -> finalize-parsed (info, all-opts, cmd-path, flags-set, opt-map, pos-args, tail)
                     | ["-h" | "--help", .._] -> Cli-Help (format-help spec)
                     | ["-V" | "--version", .._] if not (str-is-empty info.version) ->
                         Cli-Version (info.name ~ " " ~ info.version)
@@ -317,7 +318,7 @@ std = mod do
                     end
                     | [tok, ..tail] -> if is-empty pos-args and not (is-empty info.subcommands) do
                         match find-subcmd (tok, info.subcommands) do
-                            | Some sub -> parse-with-path (sub, [..cmd-path, tok], tail, flags-set, opt-map)
+                            | Some sub -> parse-with-path (sub, [..cmd-path, tok], tail, flags-set, opt-map, all-opts)
                             | None -> if info.subcommand-required do
                                 Cli-Err ("Unknown subcommand `" ~ tok ~ "`")
                             else
@@ -336,7 +337,7 @@ std = mod do
         ;;; `Cli-Version`, or `Cli-Err`.
         parse-args :: Cmd-Spec -> List[String] -> Cli-Outcome
         parse-args = spec argv -> match spec do
-            | Cmd-Spec info -> parse-with-path (spec, [info.name], argv, #{}, {})
+            | Cmd-Spec info -> parse-with-path (spec, [info.name], argv, #{}, {}, [])
         end
 
         ;;; Reads `Os-Args ()` from the host and parses them against `spec`.

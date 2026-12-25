@@ -940,7 +940,16 @@ ok-unwrap (dir-read-file repo "msg.txt")
     }
 
     // Forbidden `--allow-exec-env` keys fail closed on `kk run` end-to-end.
-    for bad_key in ["LD_PRELOAD", "PROMPT_COMMAND", "RESOLV_HOST_CONF", "NIX_CONFIG"] {
+    for bad_key in [
+        "LD_PRELOAD",
+        "PROMPT_COMMAND",
+        "RESOLV_HOST_CONF",
+        "NIX_CONFIG",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "RUSTC_WRAPPER",
+        "OPENSSL_CONF",
+    ] {
         let out = Command::new(kk_bin())
             .args(["run", &format!("--allow-exec-env={}", bad_key)])
             .arg(&script)
@@ -961,4 +970,265 @@ ok-unwrap (dir-read-file repo "msg.txt")
     }
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_read_event_before_raw_and_blocked_reader_teardown_never_deadlock() {
+    let py_check = Command::new("python3")
+        .args(["-c", "import pty, os, select, subprocess, fcntl, termios, struct"])
+        .output();
+    match py_check {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            eprintln!("skipping PTY teardown regression test: python3 or pty module unavailable");
+            return;
+        }
+    }
+
+    let dir = temp_dir("pty_r1_a_h1");
+
+    // 1. Calling `term-read-event 0` before `Term-Enter-Raw ()` on a live PTY
+    //    must fail fast instead of spawning `kk-term-stdin` on a canonical TTY,
+    //    and leave the PTY in cooked canonical mode with zero deadlock.
+    let pre_raw_script = dir.join("pre_raw_read.kk");
+    fs::write(
+        &pre_raw_script,
+        r#"use std.term.{ term-read-event, with-raw-term }
+
+_ = term-read-event 0
+with-raw-term (-> ())
+"#,
+    )
+    .unwrap();
+
+    // 2. Subsequent normal `with-raw-term` (`Term-Enter-Raw ()` -> `Term-Exit-Raw ()`)
+    //    on the same PTY succeeds cleanly and restores canonical termios flags.
+    let raw_roundtrip_script = dir.join("raw_roundtrip.kk");
+    fs::write(
+        &raw_roundtrip_script,
+        r#"use std.io.{ println }
+use std.term.{ with-raw-term, term-read-event }
+
+_ = with-raw-term (-> term-read-event 20)
+println "RAW_ROUNDTRIP_OK"
+"#,
+    )
+    .unwrap();
+
+    // 3. Even if a child process alters PTY mode to blocking `min 1 time 0`
+    //    while `kk-term-stdin` is active inside `with-raw-term`, bounded reader
+    //    teardown (`<= 300 ms`) prevents deadlock and restores `stty` unconditionally.
+    let stty_bin = find_program(&[
+        "/bin/stty",
+        "/usr/bin/stty",
+        "/run/current-system/sw/bin/stty",
+        "stty",
+    ]);
+    let sabotaged_script = dir.join("sabotaged_raw.kk");
+    if let Some(ref stty_path) = stty_bin {
+        fs::write(
+            &sabotaged_script,
+            format!(
+                r#"use std.io.{{ println }}
+use std.os.{{ exec-interactive, default-interactive-proc, sleep-ms }}
+use std.term.{{ with-raw-term, term-read-event }}
+
+stty-rc = with-raw-term (-> do
+    _ = term-read-event 20
+    rc = exec-interactive (Interactive-Proc-Req {{
+        ..default-interactive-proc,
+        argv = ["{stty}", "-icanon", "-echo", "-isig", "min", "1", "time", "0"],
+    }})
+    _ = sleep-ms 150
+    rc
+end)
+match stty-rc do
+    | Ok 0 -> println "SABOTAGED_EXIT_OK"
+    | Ok n -> println ("SABOTAGED_BAD_CODE:" ~ to-string n)
+    | Err _ -> println "SABOTAGED_PROC_ERR"
+end
+"#,
+                stty = stty_path
+            ),
+        )
+        .unwrap();
+    }
+
+    let harness = r#"
+import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
+
+kk_bin = sys.argv[1]
+pre_raw_script = sys.argv[2]
+raw_roundtrip_script = sys.argv[3]
+stty_bin = sys.argv[4]
+sabotaged_script = sys.argv[5]
+
+master_fd, slave_fd = pty.openpty()
+
+def run_on_pty(argv, timeout_s=8.0):
+    proc = subprocess.Popen(
+        argv,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+        start_new_session=True,
+    )
+    buf = bytearray()
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            proc.kill()
+            _, err = proc.communicate(timeout=3)
+            raise RuntimeError(
+                f"deadlock/timeout running {argv!r}; captured={bytes(buf)!r}; stderr={err!r}"
+            )
+        r, _, _ = select.select([master_fd], [], [], min(0.05, rem))
+        if r:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                chunk = b""
+            if chunk:
+                buf.extend(chunk)
+        if proc.poll() is not None:
+            while True:
+                r2, _, _ = select.select([master_fd], [], [], 0.02)
+                if not r2:
+                    break
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            break
+    _, stderr_bytes = proc.communicate(timeout=3)
+    lflag = termios.tcgetattr(slave_fd)[3]
+    cooked_ok = bool(
+        (lflag & termios.ICANON)
+        and (lflag & termios.ECHO)
+        and (lflag & termios.ISIG)
+    )
+    return {
+        "rc": proc.returncode,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        "pty": bytes(buf).decode("utf-8", errors="replace"),
+        "stderr": stderr_bytes.decode("utf-8", errors="replace"),
+        "cooked_ok": cooked_ok,
+    }
+
+try:
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    res = {}
+    res["pre_raw"] = run_on_pty([kk_bin, "run", "--allow-term", pre_raw_script])
+    res["roundtrip"] = run_on_pty([kk_bin, "run", "--allow-term", raw_roundtrip_script])
+    if stty_bin:
+        res["sabotaged"] = run_on_pty([
+            kk_bin,
+            "run",
+            "--allow-term",
+            "--allow-clock",
+            f"--allow-exec-interactive={stty_bin}",
+            sabotaged_script,
+        ])
+    sys.stdout.write(json.dumps(res))
+finally:
+    os.close(slave_fd)
+    os.close(master_fd)
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(harness)
+        .arg(kk_bin())
+        .arg(&pre_raw_script)
+        .arg(&raw_roundtrip_script)
+        .arg(stty_bin.as_deref().unwrap_or(""))
+        .arg(&sabotaged_script)
+        .output()
+        .expect("spawn python3 PTY teardown harness");
+    assert!(
+        out.status.success(),
+        "PTY teardown harness failed:\n{}",
+        combined_output(&out)
+    );
+
+    let parsed = kikkoscript::json::parse(
+        std::str::from_utf8(&out.stdout).expect("UTF-8 json from PTY teardown harness"),
+    )
+    .expect("parse PTY teardown harness json");
+
+    let pre_raw = parsed.get("pre_raw").expect("pre_raw result");
+    let pre_rc = match pre_raw.get("rc") {
+        Some(kikkoscript::json::JsonValue::Int(n)) => *n,
+        other => panic!("unexpected pre_raw rc: {:?}", other),
+    };
+    assert_ne!(
+        pre_rc, 0,
+        "term-read-event before term-enter-raw on TTY must fail cleanly"
+    );
+    let pre_stderr = pre_raw.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        pre_stderr.contains("Term-Read-Event on a TTY requires Term-Enter-Raw first"),
+        "expected raw-mode precondition error, got stderr: {:?}",
+        pre_stderr
+    );
+    assert_eq!(
+        pre_raw.get("cooked_ok"),
+        Some(&kikkoscript::json::JsonValue::Bool(true)),
+        "PTY must remain cooked (ICANON | ECHO | ISIG) after pre-raw error"
+    );
+
+    let roundtrip = parsed.get("roundtrip").expect("roundtrip result");
+    assert_eq!(
+        roundtrip.get("rc"),
+        Some(&kikkoscript::json::JsonValue::Int(0)),
+        "subsequent with-raw-term roundtrip failed: {:?}",
+        roundtrip
+    );
+    assert!(
+        roundtrip
+            .get("pty")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("RAW_ROUNDTRIP_OK\r\n"),
+        "expected RAW_ROUNDTRIP_OK in PTY output: {:?}",
+        roundtrip
+    );
+    assert_eq!(
+        roundtrip.get("cooked_ok"),
+        Some(&kikkoscript::json::JsonValue::Bool(true)),
+        "PTY must be restored to cooked mode after with-raw-term"
+    );
+
+    if stty_bin.is_some() {
+        let sabotaged = parsed.get("sabotaged").expect("sabotaged result");
+        assert_eq!(
+            sabotaged.get("rc"),
+            Some(&kikkoscript::json::JsonValue::Int(0)),
+            "sabotaged raw teardown must exit 0 without deadlock: {:?}",
+            sabotaged
+        );
+        assert!(
+            sabotaged
+                .get("pty")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .contains("SABOTAGED_EXIT_OK\r\n"),
+            "expected SABOTAGED_EXIT_OK in PTY output: {:?}",
+            sabotaged
+        );
+        assert_eq!(
+            sabotaged.get("cooked_ok"),
+            Some(&kikkoscript::json::JsonValue::Bool(true)),
+            "PTY must be restored to cooked mode (ICANON | ECHO | ISIG) even when reader timed out"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

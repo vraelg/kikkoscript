@@ -11,11 +11,16 @@ pub const MAX_CLI_IO_BYTES: usize = 256 * 1024 * 1024;
 /// `--allow-exec-env` and `[build].allow-exec-env`.
 ///
 /// Rejects empty keys, `=`, whitespace, control characters, and dynamic-linker,
-/// shell-startup, resolver, or Nix injection keys (`LD_*`, `DYLD_*`,
-/// `BASH_FUNC_*`, `BASH_ENV`, `ENV`, `IFS`, `PROMPT_COMMAND`, `GCONV_PATH`,
-/// `LOCPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `NIX_*`), while permitting
-/// host-inherited keys such as `PATH`, `HOME`, `LC_*`, `LANG`, `TERM`,
-/// `TMPDIR`, `USER`, and application keys like `KIKKO_*`.
+/// shell-startup, interpreter, OpenSSL/resolver, build-tool, pager, or Nix
+/// code-injection keys (`LD_*`, `DYLD_*`, `BASH_FUNC_*`, `NIX_*`, `BASH_ENV`,
+/// `ENV`, `IFS`, `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `CDPATH`,
+/// `GLOBIGNORE`, `PERL5OPT`, `PERL5LIB`, `PYTHONSTARTUP`, `PYTHONPATH`,
+/// `RUBYOPT`, `NODE_OPTIONS`, `GCONV_PATH`, `LOCPATH`, `HOSTALIASES`,
+/// `RESOLV_HOST_CONF`, `RES_OPTIONS`, `OPENSSL_CONF`, `JAVA_TOOL_OPTIONS`,
+/// `_JAVA_OPTIONS`, `RUSTC_WRAPPER`, `MAKEFLAGS`, `ZDOTDIR`, `SSH_ASKPASS`,
+/// `LESSOPEN`, `LESSCLOSE`), while permitting host-inherited keys such as
+/// `PATH`, `HOME`, `TERM`, `LC_*`, `LANG`, `TMPDIR`, `USER`, `XDG_*`, and
+/// application keys like `KIKKO_*`.
 pub(crate) fn validate_exec_env_key(key: &str) -> Result<(), String> {
     if key.is_empty()
         || key.contains('=')
@@ -34,10 +39,31 @@ pub(crate) fn validate_exec_env_key(key: &str) -> Result<(), String> {
                 | "ENV"
                 | "IFS"
                 | "PROMPT_COMMAND"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "PS4"
+                | "CDPATH"
+                | "GLOBIGNORE"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "RUBYOPT"
+                | "NODE_OPTIONS"
                 | "GCONV_PATH"
                 | "LOCPATH"
                 | "HOSTALIASES"
                 | "RESOLV_HOST_CONF"
+                | "RES_OPTIONS"
+                | "OPENSSL_CONF"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "RUSTC_WRAPPER"
+                | "MAKEFLAGS"
+                | "ZDOTDIR"
+                | "SSH_ASKPASS"
+                | "LESSOPEN"
+                | "LESSCLOSE"
         );
     if forbidden {
         return Err(format!(
@@ -2480,6 +2506,28 @@ mod tests {
             "ENV",
             "IFS",
             "PROMPT_COMMAND",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "PS4",
+            "CDPATH",
+            "GLOBIGNORE",
+            "PERL5OPT",
+            "PERL5LIB",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "RUBYOPT",
+            "NODE_OPTIONS",
+            "OPENSSL_CONF",
+            "RES_OPTIONS",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "RUSTC_WRAPPER",
+            "MAKEFLAGS",
+            "ZDOTDIR",
+            "SSH_ASKPASS",
+            "LESSOPEN",
+            "LESSCLOSE",
+            "node_options",
             "GCONV_PATH",
             "LOCPATH",
             "HOSTALIASES",
@@ -2502,7 +2550,7 @@ mod tests {
         }
         assert!(Cli::parse_args(&s(&[
             "run",
-            "--allow-exec-env=PATH,HOME,LC_ALL,TERM,KIKKO_ONLY",
+            "--allow-exec-env=PATH,HOME,TERM,LC_ALL,LANG,TMPDIR,USER,XDG_CONFIG_HOME,KIKKO_ONLY",
             "app.kk",
         ]))
         .is_ok());

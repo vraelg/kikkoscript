@@ -627,3 +627,132 @@ end
         .expect("std.cli Wave 12B checks must pass");
     assert_eq!(checks, vec![true; 11]);
 }
+
+#[test]
+fn wave12b_std_cli_parent_option_defaults_and_required_apply_on_subcommand() {
+    let checks: Vec<bool> = Host::sandbox(2_000_000)
+        .eval_str_as(
+            r#"
+use std.cli.{ arg-spec, parse-args, get-opt, get-arg }
+
+leaf-cmd = Cmd-Spec (Cmd-Info {
+    name = "apply",
+    version = "",
+    about = "Apply a staged plan",
+    flags = [],
+    opts = [
+        Opt-Spec {
+            name = "format",
+            short = Some "f",
+            value-name = "FMT",
+            required = false,
+            multiple = false,
+            default = Some "json",
+            help = "Leaf output format (shadows parent default)",
+        },
+    ],
+    args = [arg-spec "PLAN" true "Plan path"],
+    subcommands = [],
+    subcommand-required = true,
+})
+
+mid-cmd = Cmd-Spec (Cmd-Info {
+    name = "plan",
+    version = "",
+    about = "Plan commands",
+    flags = [],
+    opts = [
+        Opt-Spec {
+            name = "stage-dir",
+            short = None,
+            value-name = "DIR",
+            required = false,
+            multiple = false,
+            default = Some "/var/tmp/stage",
+            help = "Intermediate parent default option",
+        },
+    ],
+    args = [],
+    subcommands = [leaf-cmd],
+    subcommand-required = true,
+})
+
+root-cmd = Cmd-Spec (Cmd-Info {
+    name = "kikko",
+    version = "1.0.0",
+    about = "Root CLI with parent defaults and required option",
+    flags = [],
+    opts = [
+        Opt-Spec {
+            name = "profile",
+            short = Some "p",
+            value-name = "NAME",
+            required = true,
+            multiple = false,
+            default = None,
+            help = "Required root profile",
+        },
+        Opt-Spec {
+            name = "config",
+            short = Some "c",
+            value-name = "FILE",
+            required = false,
+            multiple = false,
+            default = Some "/etc/kikko.toml",
+            help = "Root config path with default",
+        },
+        Opt-Spec {
+            name = "format",
+            short = None,
+            value-name = "FMT",
+            required = false,
+            multiple = false,
+            default = Some "text",
+            help = "Root format shadowed by leaf",
+        },
+    ],
+    args = [],
+    subcommands = [mid-cmd],
+    subcommand-required = true,
+})
+
+;; 1. Omitting parent `required = true` option fails when descending into a subcommand.
+c-req-missing = match parse-args root-cmd ["plan", "apply", "site.ii"] do
+    | Cli-Err msg -> msg == "Missing required option `--profile`"
+    | _ -> false
+end
+
+;; 2. Supplying parent required option applies grandparent & parent defaults and child override.
+c-defaults-applied = match parse-args root-cmd ["--profile", "prod", "plan", "apply", "site.ii"] do
+    | Cli-Ok p ->
+        p.command == ["kikko", "plan", "apply"]
+            and get-opt "profile" p == Some "prod"
+            and get-opt "config" p == Some "/etc/kikko.toml"
+            and get-opt "stage-dir" p == Some "/var/tmp/stage"
+            and get-opt "format" p == Some "json"
+            and get-arg 0 p == Some "site.ii"
+    | _ -> false
+end
+
+;; 3. Explicitly supplying parent options before subcommand overrides parent defaults.
+c-explicit-override = match parse-args root-cmd ["-p", "staging", "-c", "/tmp/alt.toml", "--format=yaml", "plan", "--stage-dir=/tmp/s", "apply", "site.ii"] do
+    | Cli-Ok p ->
+        get-opt "profile" p == Some "staging"
+            and get-opt "config" p == Some "/tmp/alt.toml"
+            and get-opt "stage-dir" p == Some "/tmp/s"
+            and get-opt "format" p == Some "yaml"
+    | _ -> false
+end
+
+;; 4. Subcommand `--help` still succeeds even when parent has `required = true` options.
+c-sub-help = match parse-args root-cmd ["plan", "apply", "--help"] do
+    | Cli-Help txt -> str-contains "apply" txt
+    | _ -> false
+end
+
+[c-req-missing, c-defaults-applied, c-explicit-override, c-sub-help]
+"#,
+        )
+        .expect("std.cli parent option defaults and required checks must pass");
+    assert_eq!(checks, vec![true; 4]);
+}
