@@ -14,7 +14,6 @@ use std::{
     collections::VecDeque,
     fmt,
     io::{self, IsTerminal, Read, Write},
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
@@ -449,7 +448,7 @@ impl PosixTermDriver {
     }
 
     fn query_stty_size() -> Result<(i64, i64), String> {
-        let out = Self::run_stty(&["size"])?;
+        let out = crate::host_os::run_stty(&["size"])?;
         parse_stty_size(&out).ok_or_else(|| format!("Malformed `stty size` output: {}", out))
     }
 
@@ -478,37 +477,6 @@ impl PosixTermDriver {
         out.write_all(s.as_bytes())
             .and_then(|()| out.flush())
             .map_err(|e| format!("Terminal write error: {}", e))
-    }
-
-    fn resolve_stty_path() -> Result<std::path::PathBuf, String> {
-        for fixed in [
-            "/bin/stty",
-            "/usr/bin/stty",
-            "/run/current-system/sw/bin/stty",
-        ] {
-            let p = std::path::Path::new(fixed);
-            if p.is_file() {
-                return Ok(p.to_path_buf());
-            }
-        }
-        crate::host_os::os_which("stty")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| "Unable to locate `stty` executable".to_string())
-    }
-
-    fn run_stty(args: &[&str]) -> Result<String, String> {
-        let stty_bin = Self::resolve_stty_path()?;
-        let out = Command::new(stty_bin)
-            .args(args)
-            .env_clear()
-            .stdin(std::process::Stdio::inherit())
-            .output()
-            .map_err(|e| format!("Unable to invoke `stty`: {}", e))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("`stty {:?}` failed: {}", args, stderr.trim()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 }
 
@@ -539,7 +507,7 @@ impl Drop for PosixTermDriver {
             self.in_alt = false;
         }
         if self.in_raw {
-            let _ = self.exit_raw_with(Self::run_stty);
+            let _ = self.exit_raw_with(crate::host_os::run_stty);
         } else {
             let _ = self.stop_reader(false);
         }
@@ -551,11 +519,11 @@ impl TermDriver for PosixTermDriver {
         if self.in_raw {
             return Ok(());
         }
-        let saved = Self::run_stty(&["-g"])?;
+        let saved = crate::host_os::run_stty(&["-g"])?;
         // Preserve `OPOST`/`ONLCR` so bare `\n` does not stair-step on Linux VTs,
         // while `min 0 time 1` (100 ms VTIME) lets `kk-term-stdin` check `stop`
         // and exit cleanly on `exit_raw()` / `Drop` without `unsafe` `poll(2)`.
-        Self::run_stty(&[
+        crate::host_os::run_stty(&[
             "-icanon", "-echo", "-isig", "-ixon", "-ixoff", "min", "0", "time", "1",
         ])?;
         self.saved_stty = Some(saved);
@@ -569,7 +537,7 @@ impl TermDriver for PosixTermDriver {
     }
 
     fn exit_raw(&mut self) -> Result<(), TermError> {
-        self.exit_raw_with(Self::run_stty)
+        self.exit_raw_with(crate::host_os::run_stty)
     }
 
     fn enter_alt(&mut self) -> Result<(), TermError> {

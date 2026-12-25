@@ -38,6 +38,19 @@ pub const MAX_CSPRNG_BYTES: usize = 64 * 1024;
 /// Maximum directory entries returned by a single `Dir-List` invocation.
 pub const MAX_DIR_LIST_ENTRIES: usize = 16_384;
 
+/// Maximum directory nesting depth traversed by a single `Dir-Walk` invocation.
+pub const MAX_DIR_WALK_DEPTH: usize = 64;
+
+/// Maximum relative entries returned by a single `Dir-Walk` invocation.
+pub const MAX_DIR_WALK_ENTRIES: usize = 16_384;
+
+/// Maximum cumulative path bytes accumulated across results and queued
+/// directories in a single `Dir-Walk` invocation (4 MiB).
+pub const MAX_DIR_WALK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum password length in bytes accepted by default in `Read-Password`.
+pub const MAX_PASSWORD_BYTES: usize = 4096;
+
 /// Maximum `Fs-Mktemp-Dir` collision retry attempts.
 const MAX_MKTEMP_ATTEMPTS: usize = 8;
 
@@ -273,14 +286,13 @@ impl JailedDirCap {
     pub fn read_only(root: PathBuf, max_read_bytes: usize) -> Self {
         let root = fs::canonicalize(&root).unwrap_or(root);
         let root_dev_ino = pin_root_dev_ino(&root);
-        let rng_seed = init_dir_cap_seed(&root);
         JailedDirCap {
             root,
             root_dev_ino,
             writable: false,
             max_read_bytes: clamp_safe_io_bytes(max_read_bytes),
             max_write_bytes: 0,
-            rng_seed,
+            rng_seed: [0u8; 32],
             rng_counter: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -412,12 +424,29 @@ fn resolve_jailed_target_pinned(
     Ok((canonical_root, cur, false))
 }
 
-/// Classifies `fs::Metadata` (from `symlink_metadata`) into exact POSIX
-/// [`FsStat`] without ever following symlinks.
+/// Converts a [`std::time::SystemTime`] to signed Unix epoch milliseconds,
+/// preserving pre-epoch timestamps cleanly and clamping on extreme ranges.
+fn system_time_to_epoch_ms(t: std::time::SystemTime) -> i64 {
+    use std::time::UNIX_EPOCH;
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+        Err(err) => {
+            let ms = err.duration().as_millis();
+            if ms > i64::MAX as u128 {
+                i64::MIN
+            } else {
+                -(ms as i64)
+            }
+        }
+    }
+}
+
+/// Classifies `fs::Metadata` (from `symlink_metadata` or canonicalized
+/// `metadata`) into exact POSIX [`FsStat`].
 pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
     let ft = meta.file_type();
     #[cfg(unix)]
-    let (kind, mode, uid, gid) = {
+    let (kind, mode, uid, gid, nlink, dev, ino) = {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let kind = if ft.is_symlink() {
             FsEntryKind::Symlink
@@ -441,10 +470,13 @@ pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
             (meta.mode() & 0o7777) as i64,
             meta.uid() as i64,
             meta.gid() as i64,
+            meta.nlink().min(i64::MAX as u64) as i64,
+            meta.dev() as i64,
+            meta.ino() as i64,
         )
     };
     #[cfg(not(unix))]
-    let (kind, mode, uid, gid) = {
+    let (kind, mode, uid, gid, nlink, dev, ino) = {
         let kind = if ft.is_symlink() {
             FsEntryKind::Symlink
         } else if ft.is_dir() {
@@ -459,14 +491,22 @@ pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
             if meta.permissions().readonly() { 0o444 } else { 0o644 },
             0i64,
             0i64,
+            1i64,
+            0i64,
+            0i64,
         )
     };
+    let mtime_ms = meta.modified().map(system_time_to_epoch_ms).unwrap_or(0);
     FsStat {
         kind,
         mode,
         size: meta.len().min(i64::MAX as u64) as i64,
         uid,
         gid,
+        nlink,
+        dev,
+        ino,
+        mtime_ms,
     }
 }
 
@@ -483,20 +523,118 @@ pub(crate) fn lstat_jailed_pinned(
     Ok(metadata_to_fs_stat(&meta))
 }
 
+/// Performs symlink-following `stat` on `rel` strictly confined inside `root`,
+/// verifying that every intermediate path segment and the canonicalized target
+/// stay inside the pinned canonical root (failing closed on any symlink escape
+/// or concurrent root swap).
+pub(crate) fn stat_jailed_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+) -> Result<FsStat, String> {
+    if rel.bytes().any(|b| b == 0) {
+        return Err("Access denied: path contains NUL byte".to_string());
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() || rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(format!(
+            "Access denied: absolute path '{}' is not permitted in sandbox",
+            rel
+        ));
+    }
+    let canonical_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
+
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => components.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Access denied: '{}' escapes sandbox root via disallowed path component",
+                    rel
+                ));
+            }
+        }
+    }
+
+    let resolved = if components.is_empty() {
+        canonical_root.clone()
+    } else {
+        let mut cur = canonical_root.clone();
+        let last_idx = components.len() - 1;
+        for seg in &components[..last_idx] {
+            cur.push(seg);
+            let inter_canon = fs::canonicalize(&cur)
+                .map_err(|err| format!("Unable to traverse '{}': {}", rel, err))?;
+            if !inter_canon.starts_with(&canonical_root) {
+                return Err(format!(
+                    "Access denied: '{}' escapes sandbox root via intermediate symlink",
+                    rel
+                ));
+            }
+            let inter_meta = fs::symlink_metadata(&inter_canon)
+                .map_err(|err| format!("Unable to traverse '{}': {}", rel, err))?;
+            if inter_meta.file_type().is_symlink() || !inter_meta.file_type().is_dir() {
+                return Err(format!(
+                    "Access denied: '{}' has non-directory ancestor",
+                    rel
+                ));
+            }
+            cur = inter_canon;
+        }
+        cur.push(components[last_idx]);
+        let target_canon = fs::canonicalize(&cur)
+            .map_err(|err| format!("Unable to stat '{}': {}", rel, err))?;
+        if !target_canon.starts_with(&canonical_root) {
+            return Err(format!(
+                "Access denied: '{}' resolves outside sandbox root",
+                rel
+            ));
+        }
+        target_canon
+    };
+
+    let recheck_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
+    if recheck_root != canonical_root {
+        return Err(
+            "Access denied: sandbox root directory identity changed concurrently".to_string(),
+        );
+    }
+    // `resolved` is already canonicalized; using `symlink_metadata` here yields
+    // the exact target metadata while failing closed if the entry was swapped
+    // into an escaping symlink concurrently.
+    let meta = fs::symlink_metadata(&resolved)
+        .map_err(|err| format!("Unable to stat '{}': {}", rel, err))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Access denied: '{}' changed concurrently into a symlink during stat",
+            rel
+        ));
+    }
+    let after_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
+    if after_root != canonical_root {
+        return Err(
+            "Access denied: sandbox root directory identity changed concurrently".to_string(),
+        );
+    }
+    Ok(metadata_to_fs_stat(&meta))
+}
+
 #[cfg(test)]
 pub(crate) fn lstat_jailed(root: &Path, rel: &str) -> Result<FsStat, String> {
     lstat_jailed_pinned(root, pin_root_dev_ino(root), rel)
 }
 
-/// Opens and reads raw bytes of a regular file jailed inside `root`, rejecting
-/// symlinks, FIFOs, sockets, devices, directories, ancestor-symlink escapes,
-/// root `(dev, ino)` swaps, and oversized files (`> max_bytes`).
-pub(crate) fn read_jailed_bytes_pinned(
+/// Opens a verified regular file strictly inside `root` with
+/// `O_NOFOLLOW | O_NONBLOCK`, post-open `(dev, ino)` verification, and pinned
+/// root checks so symlinks, FIFOs, sockets, devices, and directories are
+/// rejected before reading.
+fn open_jailed_regular_file_pinned(
     root: &Path,
     pinned_dev_ino: Option<(u64, u64)>,
     rel: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<(fs::File, fs::Metadata), String> {
     let (canonical_root, target, _) =
         resolve_jailed_target_pinned(root, pinned_dev_ino, rel, false)?;
 
@@ -529,7 +667,13 @@ pub(crate) fn read_jailed_bytes_pinned(
         return Err(format!("Access denied: '{}' is not a regular file", rel));
     }
 
-    // Re-verify canonical containment and inode stability post-open.
+    // Re-verify canonical containment, pinned root identity, and inode stability post-open.
+    let recheck_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
+    if recheck_root != canonical_root {
+        return Err(
+            "Access denied: sandbox root directory identity changed concurrently".to_string(),
+        );
+    }
     let post_canonical = fs::canonicalize(&target)
         .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
     if !post_canonical.starts_with(&canonical_root) {
@@ -550,6 +694,20 @@ pub(crate) fn read_jailed_bytes_pinned(
             ));
         }
     }
+
+    Ok((file, meta))
+}
+
+/// Opens and reads raw bytes of a regular file jailed inside `root`, rejecting
+/// symlinks, FIFOs, sockets, devices, directories, ancestor-symlink escapes,
+/// root `(dev, ino)` swaps, and oversized files (`> max_bytes`).
+pub(crate) fn read_jailed_bytes_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let (file, meta) = open_jailed_regular_file_pinned(root, pinned_dev_ino, rel)?;
 
     let max_bytes = clamp_safe_io_bytes(max_bytes);
     if meta.len() > max_bytes as u64 {
@@ -574,6 +732,278 @@ pub(crate) fn read_jailed_bytes_pinned(
         ));
     }
     Ok(buf)
+}
+
+/// Computes the lowercase 64-character hex FIPS 180-4 SHA-256 digest of a
+/// regular file strictly inside `root` by streaming 64 KiB chunks without
+/// loading the entire file into memory.
+pub(crate) fn sha256_hex_jailed_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+) -> Result<String, String> {
+    let (mut file, _) = open_jailed_regular_file_pinned(root, pinned_dev_ino, rel)?;
+    let mut hasher = crate::common::sha256::Sha256::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("Unable to read '{}': {}", rel, err)),
+        }
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// Opens an attenuated [`JailedDirCap`] scoped strictly to an existing real
+/// subdirectory `rel` inside `cap`, inheriting `writable` and byte caps while
+/// rejecting symlinks, non-directories, path escapes, and root swaps.
+pub(crate) fn open_sub_jailed(cap: &JailedDirCap, rel: &str) -> Result<JailedDirCap, String> {
+    let (canonical_root, target, is_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
+    if is_root {
+        return Err("Access denied: subdirectory path must not be the capability root".to_string());
+    }
+    let meta = fs::symlink_metadata(&target)
+        .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Access denied: '{}' is a symlink", rel));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!("Access denied: '{}' is not a directory", rel));
+    }
+    let canonical_sub = fs::canonicalize(&target)
+        .map_err(|err| format!("Unable to canonicalize '{}': {}", rel, err))?;
+    if !canonical_sub.starts_with(&canonical_root) || canonical_sub == canonical_root {
+        return Err(format!(
+            "Access denied: '{}' escapes parent directory capability",
+            rel
+        ));
+    }
+    let recheck_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+    if recheck_root != canonical_root {
+        return Err(
+            "Access denied: parent directory capability root changed concurrently".to_string(),
+        );
+    }
+    #[cfg(unix)]
+    let sub_dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        let post_meta = fs::symlink_metadata(&canonical_sub)
+            .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+        if post_meta.file_type().is_symlink()
+            || !post_meta.file_type().is_dir()
+            || post_meta.dev() != meta.dev()
+            || post_meta.ino() != meta.ino()
+        {
+            return Err(format!(
+                "Access denied: '{}' changed concurrently while opening subdirectory capability",
+                rel
+            ));
+        }
+        Some((post_meta.dev(), post_meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let sub_dev_ino = None;
+
+    let rng_seed = if cap.writable {
+        init_dir_cap_seed(&canonical_sub)
+    } else {
+        [0u8; 32]
+    };
+    Ok(JailedDirCap {
+        root: canonical_sub,
+        root_dev_ino: sub_dev_ino,
+        writable: cap.writable,
+        max_read_bytes: cap.max_read_bytes,
+        max_write_bytes: cap.max_write_bytes,
+        rng_seed,
+        rng_counter: Arc::new(AtomicU64::new(0)),
+    })
+}
+
+/// Attenuates `cap` into a read-only [`JailedDirCap`] over the same pinned
+/// root directory after verifying the root pin.
+pub(crate) fn downgrade_ro_jailed(cap: &JailedDirCap) -> Result<JailedDirCap, String> {
+    let canonical_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+    Ok(JailedDirCap {
+        root: canonical_root,
+        root_dev_ino: cap.root_dev_ino,
+        writable: false,
+        max_read_bytes: cap.max_read_bytes,
+        max_write_bytes: 0,
+        rng_seed: [0u8; 32],
+        rng_counter: Arc::new(AtomicU64::new(0)),
+    })
+}
+
+/// Recursively walks a real directory inside `root` without following symlinks,
+/// bounded by [`MAX_DIR_WALK_DEPTH`], [`MAX_DIR_WALK_ENTRIES`], and
+/// [`MAX_DIR_WALK_BYTES`], returning deterministically sorted POSIX
+/// (`/`-separated) paths relative to the walked start directory.
+pub(crate) fn walk_jailed_dir_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+) -> Result<Vec<String>, String> {
+    walk_jailed_dir_with_limits(
+        root,
+        pinned_dev_ino,
+        rel,
+        MAX_DIR_WALK_DEPTH,
+        MAX_DIR_WALK_ENTRIES,
+        MAX_DIR_WALK_BYTES,
+    )
+}
+
+fn walk_jailed_dir_with_limits(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+    max_depth: usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<Vec<String>, String> {
+    let (canonical_root, start_target, _) =
+        resolve_jailed_target_pinned(root, pinned_dev_ino, rel, true)?;
+    let start_meta = fs::symlink_metadata(&start_target)
+        .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
+    if start_meta.file_type().is_symlink() || !start_meta.file_type().is_dir() {
+        return Err(format!("Access denied: '{}' is not a real directory", rel));
+    }
+
+    let start_rel: String = Path::new(rel)
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Normal(seg) => seg.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+
+    let mut total_bytes: usize = start_rel.len();
+    if total_bytes > max_bytes {
+        return Err(format!(
+            "Access denied: directory walk '{}' exceeded maximum path byte limit ({})",
+            rel, max_bytes
+        ));
+    }
+
+    let mut results: Vec<String> = Vec::new();
+    // Store paths relative to `root` on `stack` so every popped directory is
+    // re-resolved from the pinned root through `resolve_jailed_target_pinned`
+    // (closing concurrent ancestor-symlink swap TOCTOU windows).
+    let mut stack: Vec<(String, usize)> = vec![(start_rel.clone(), 0)];
+
+    while let Some((full_rel, depth)) = stack.pop() {
+        let (cur_root, dir_path, _) =
+            resolve_jailed_target_pinned(root, pinned_dev_ino, &full_rel, true)?;
+        if cur_root != canonical_root {
+            return Err(
+                "Access denied: sandbox root directory identity changed concurrently".to_string(),
+            );
+        }
+        let dir_meta = fs::symlink_metadata(&dir_path)
+            .map_err(|err| format!("Unable to inspect directory during walk '{}': {}", rel, err))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(format!(
+                "Access denied: directory changed concurrently during walk '{}'",
+                rel
+            ));
+        }
+
+        let prefix: &str = if start_rel.is_empty() {
+            full_rel.as_str()
+        } else if full_rel == start_rel {
+            ""
+        } else if let Some(rest) = full_rel
+            .strip_prefix(start_rel.as_str())
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            rest
+        } else {
+            return Err(format!(
+                "Access denied: directory walk '{}' escaped start prefix",
+                rel
+            ));
+        };
+
+        let entries = fs::read_dir(&dir_path)
+            .map_err(|err| format!("Unable to read directory during walk '{}': {}", rel, err))?;
+        for entry in entries {
+            if results.len() >= max_entries {
+                return Err(format!(
+                    "Access denied: directory walk '{}' exceeded maximum entry limit ({})",
+                    rel, max_entries
+                ));
+            }
+            let entry = entry
+                .map_err(|err| format!("Unable to read dir entry during walk '{}': {}", rel, err))?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                format!(
+                    "Access denied: non-UTF-8 directory entry encountered during walk '{}'",
+                    rel
+                )
+            })?;
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+            {
+                return Err(format!(
+                    "Access denied: invalid directory entry name encountered during walk '{}'",
+                    rel
+                ));
+            }
+            let entry_rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", prefix, name)
+            };
+            let child_path = dir_path.join(&name);
+            let child_meta = fs::symlink_metadata(&child_path).map_err(|err| {
+                format!("Unable to inspect '{}' during walk '{}': {}", entry_rel, rel, err)
+            })?;
+            let is_real_dir =
+                !child_meta.file_type().is_symlink() && child_meta.file_type().is_dir();
+            let child_full_rel = if is_real_dir {
+                if depth >= max_depth {
+                    return Err(format!(
+                        "Access denied: directory walk '{}' exceeded maximum nesting depth ({})",
+                        rel, max_depth
+                    ));
+                }
+                Some(if full_rel.is_empty() {
+                    name
+                } else {
+                    format!("{}/{}", full_rel, name)
+                })
+            } else {
+                None
+            };
+            let added_bytes = entry_rel
+                .len()
+                .saturating_add(child_full_rel.as_ref().map_or(0, String::len));
+            let next_bytes = total_bytes.saturating_add(added_bytes);
+            if next_bytes > max_bytes {
+                return Err(format!(
+                    "Access denied: directory walk '{}' exceeded maximum path byte limit ({})",
+                    rel, max_bytes
+                ));
+            }
+            total_bytes = next_bytes;
+            if let Some(next_dir_rel) = child_full_rel {
+                stack.push((next_dir_rel, depth + 1));
+            }
+            results.push(entry_rel);
+        }
+    }
+
+    results.sort();
+    Ok(results)
 }
 
 /// Lists sorted directory entry names inside a jailed directory without
@@ -1403,6 +1833,203 @@ pub fn is_stream_tty(stream: &str) -> Result<bool, String> {
     }
 }
 
+/// Zeroizes a temporary byte buffer before dropping it on error paths.
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = 0;
+    }
+    core::hint::black_box(buf);
+}
+
+/// Reads a single bounded line byte-by-byte (1 byte per `read`) up to
+/// `max_bytes`, trimming a trailing `\r` before `\n` (or EOF), returning
+/// `Ok(None)` on immediate EOF, and draining any remaining bytes of an
+/// oversized line up to `\n` (bounded) before returning `Err`.
+fn read_password_line_from_reader<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    const MAX_OVERSIZE_DRAIN: usize = 64 * 1024;
+    let limit = clamp_safe_io_bytes(max_bytes);
+    let mut buf: Vec<u8> = Vec::with_capacity(limit.min(MAX_PASSWORD_BYTES).saturating_add(1));
+    let mut byte = [0u8; 1];
+    let mut saw_newline = false;
+    let mut oversized = false;
+
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    saw_newline = true;
+                    break;
+                }
+                // Allow at most one trailing `\r` past `limit` in case CRLF arrives.
+                if buf.len() < limit || (buf.len() == limit && byte[0] == b'\r') {
+                    buf.push(byte[0]);
+                } else {
+                    oversized = true;
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                zeroize_bytes(&mut byte);
+                zeroize_bytes(&mut buf);
+                return Err(format!("Read-Password IO error: {}", err));
+            }
+        }
+    }
+
+    if oversized {
+        zeroize_bytes(&mut buf);
+        // Drain the rest of the oversized canonical line so trailing password
+        // bytes do not leak into subsequent stdin reads.
+        for _ in 0..MAX_OVERSIZE_DRAIN {
+            match reader.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        zeroize_bytes(&mut byte);
+        return Err(format!(
+            "Read-Password exceeded maximum limit of {} bytes",
+            limit
+        ));
+    }
+
+    zeroize_bytes(&mut byte);
+
+    if buf.is_empty() && !saw_newline {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    if buf.len() > limit {
+        zeroize_bytes(&mut buf);
+        return Err(format!(
+            "Read-Password exceeded maximum limit of {} bytes",
+            limit
+        ));
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(Some(line)),
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            zeroize_bytes(&mut raw);
+            Err("Read-Password input was not valid UTF-8".to_string())
+        }
+    }
+}
+
+/// Resolves the POSIX `stty` executable from fixed standard system paths,
+/// falling back to absolute-`PATH`-only [`os_which`] lookup.
+pub(crate) fn resolve_stty_path() -> Result<PathBuf, String> {
+    for fixed in [
+        "/bin/stty",
+        "/usr/bin/stty",
+        "/run/current-system/sw/bin/stty",
+    ] {
+        let p = Path::new(fixed);
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+    }
+    os_which("stty")
+        .map(PathBuf::from)
+        .ok_or_else(|| "Unable to locate `stty` executable".to_string())
+}
+
+/// Invokes `stty` with a cleared environment and inherited stdin (the
+/// controlling TTY), returning trimmed stdout on success.
+pub(crate) fn run_stty(args: &[&str]) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let stty_bin = resolve_stty_path()?;
+    let out = Command::new(stty_bin)
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::inherit())
+        .output()
+        .map_err(|err| format!("Unable to invoke `stty`: {}", err))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`stty {:?}` failed: {}", args, stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Reads a single password line from an interactive terminal with echo
+/// disabled, writing `prompt` to stderr and unconditionally restoring saved
+/// `stty` settings via an RAII drop guard. Fails closed when stdin is not a
+/// TTY so piped or redirected input never silently echoes or misreads.
+pub fn read_password_tty(prompt: &str, max_bytes: usize) -> Result<Option<String>, String> {
+    use std::io::IsTerminal;
+
+    const MAX_PROMPT_BYTES: usize = 64 * 1024;
+    if !io::stdin().is_terminal() {
+        return Err("Read-Password requires an interactive terminal (TTY)".to_string());
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(format!(
+            "Read-Password prompt exceeds maximum length ({} bytes)",
+            MAX_PROMPT_BYTES
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        struct SttyEchoGuard {
+            saved: Option<String>,
+        }
+        impl Drop for SttyEchoGuard {
+            fn drop(&mut self) {
+                if let Some(saved) = self.saved.take() {
+                    if run_stty(&[&saved]).is_err() {
+                        let _ = run_stty(&["sane"]);
+                    }
+                }
+            }
+        }
+
+        let saved = run_stty(&["-g"])?;
+        let guard = SttyEchoGuard { saved: Some(saved) };
+        run_stty(&["-echo"])?;
+
+        {
+            let mut err = io::stderr().lock();
+            err.write_all(prompt.as_bytes())
+                .and_then(|()| err.flush())
+                .map_err(|e| format!("Read-Password prompt write error: {}", e))?;
+        }
+
+        let res = {
+            let mut stdin = io::stdin().lock();
+            read_password_line_from_reader(&mut stdin, max_bytes)
+        };
+
+        {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(b"\n").and_then(|()| err.flush());
+        }
+
+        drop(guard);
+        res
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = max_bytes;
+        Err(
+            "Read-Password requires a Unix interactive terminal or a custom Host::with_read_password handler"
+                .to_string(),
+        )
+    }
+}
+
 /// Atomically creates a `0o700` temporary directory under `base_dir` (verifying
 /// `pinned_base` `(dev, ino)` against root swaps) using 128-bit OS CSPRNG hex
 /// suffixes, applying `0o700` via `O_NOFOLLOW` fd `fchmod` on Unix, and
@@ -2140,5 +2767,207 @@ mod tests {
         assert!(!dir_a.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12b_pass2a_fs_stat_extended_open_sub_downgrade_stat_walk_sha256() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        // Pre-epoch and post-epoch timestamp conversions.
+        assert_eq!(system_time_to_epoch_ms(UNIX_EPOCH), 0);
+        assert_eq!(
+            system_time_to_epoch_ms(UNIX_EPOCH + Duration::from_millis(1234)),
+            1234
+        );
+        assert_eq!(
+            system_time_to_epoch_ms(UNIX_EPOCH - Duration::from_millis(500)),
+            -500
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_w12b_pass2a_jail_{}",
+            std::process::id()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "kk_w12b_pass2a_outside_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(base.join("sub/nested")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside-secret").unwrap();
+
+        let cap = JailedDirCap::read_write(base.clone(), 1024, 1024);
+        write_jailed_bytes(&cap, "sub/a.txt", b"alpha", Some(0o644)).unwrap();
+        write_jailed_bytes(&cap, "sub/nested/b.txt", b"beta", Some(0o644)).unwrap();
+
+        // Hardlink bumps `nlink` to 2 and shares `(dev, ino)` with positive `mtime_ms`.
+        fs::hard_link(base.join("sub/a.txt"), base.join("sub/a-hard.txt")).unwrap();
+        let st_a = lstat_jailed_pinned(&cap.root, cap.root_dev_ino, "sub/a.txt").unwrap();
+        let st_h = lstat_jailed_pinned(&cap.root, cap.root_dev_ino, "sub/a-hard.txt").unwrap();
+        assert_eq!(st_a.nlink, 2);
+        assert_eq!(st_a.dev, st_h.dev);
+        assert_eq!(st_a.ino, st_h.ino);
+        assert!(st_a.ino != 0);
+        assert!(st_a.mtime_ms > 0);
+
+        // `dir-open-sub`: attenuates to existing real subdir, rejects escapes/symlinks/files.
+        symlink(base.join("sub"), base.join("sub_link")).unwrap();
+        assert!(open_sub_jailed(&cap, "").is_err());
+        assert!(open_sub_jailed(&cap, ".").is_err());
+        assert!(open_sub_jailed(&cap, "..").is_err());
+        assert!(open_sub_jailed(&cap, "/tmp").is_err());
+        assert!(open_sub_jailed(&cap, "sub\0x").is_err());
+        assert!(open_sub_jailed(&cap, "sub/a.txt").is_err());
+        assert!(open_sub_jailed(&cap, "sub_link").is_err());
+        assert!(open_sub_jailed(&cap, "sub_link/nested").is_err());
+
+        let sub_cap = open_sub_jailed(&cap, "sub").unwrap();
+        assert!(sub_cap.writable);
+        assert_eq!(
+            read_jailed_bytes_pinned(&sub_cap.root, sub_cap.root_dev_ino, "a.txt", 1024).unwrap(),
+            b"alpha"
+        );
+        assert!(
+            read_jailed_bytes_pinned(&sub_cap.root, sub_cap.root_dev_ino, "../sub/a.txt", 1024)
+                .is_err()
+        );
+
+        // `dir-downgrade-ro`: revokes write rights and succeeds idempotently on RO caps.
+        let ro_sub = downgrade_ro_jailed(&sub_cap).unwrap();
+        assert!(!ro_sub.writable);
+        assert_eq!(ro_sub.max_write_bytes, 0);
+        assert!(write_jailed_bytes(&ro_sub, "nope.txt", b"x", None).is_err());
+        assert_eq!(
+            read_jailed_bytes_pinned(&ro_sub.root, ro_sub.root_dev_ino, "a.txt", 1024).unwrap(),
+            b"alpha"
+        );
+        let ro_sub2 = downgrade_ro_jailed(&ro_sub).unwrap();
+        assert!(!ro_sub2.writable);
+        // Sub-cap opened from RO parent inherits RO.
+        let ro_nested = open_sub_jailed(&ro_sub, "nested").unwrap();
+        assert!(!ro_nested.writable);
+        assert!(write_jailed_bytes(&ro_nested, "nope.txt", b"x", None).is_err());
+
+        // `dir-stat`: follows in-jail symlinks, rejects escaping/dangling symlinks.
+        symlink("sub/a.txt", base.join("in_link.txt")).unwrap();
+        symlink(outside.join("secret.txt"), base.join("esc_link.txt")).unwrap();
+        symlink(&outside, base.join("esc_dir")).unwrap();
+        symlink("does_not_exist", base.join("dangling.txt")).unwrap();
+
+        let st_followed = stat_jailed_pinned(&cap.root, cap.root_dev_ino, "in_link.txt").unwrap();
+        assert_eq!(st_followed.kind, FsEntryKind::File);
+        assert_eq!(st_followed.size, 5);
+        assert_eq!(st_followed.ino, st_a.ino);
+        // Intermediate in-jail symlink to dir works.
+        let st_inter = stat_jailed_pinned(&cap.root, cap.root_dev_ino, "sub_link/a.txt").unwrap();
+        assert_eq!(st_inter.kind, FsEntryKind::File);
+        assert_eq!(st_inter.ino, st_a.ino);
+        // Escaping final symlink, escaping intermediate dir symlink, dangling symlink fail closed.
+        assert!(stat_jailed_pinned(&cap.root, cap.root_dev_ino, "esc_link.txt").is_err());
+        assert!(stat_jailed_pinned(&cap.root, cap.root_dev_ino, "esc_dir/secret.txt").is_err());
+        assert!(stat_jailed_pinned(&cap.root, cap.root_dev_ino, "dangling.txt").is_err());
+
+        // `dir-walk`: relative to start dir, deterministic lexicographic order, never follows symlinks.
+        let walked_sub = walk_jailed_dir_pinned(&cap.root, cap.root_dev_ino, "sub").unwrap();
+        assert_eq!(
+            walked_sub,
+            vec!["a-hard.txt", "a.txt", "nested", "nested/b.txt"]
+        );
+        let walked_root = walk_jailed_dir_pinned(&cap.root, cap.root_dev_ino, "").unwrap();
+        assert!(walked_root.contains(&String::from("sub/nested/b.txt")));
+        assert!(walked_root.contains(&String::from("esc_dir")));
+        assert!(!walked_root.iter().any(|p| p.contains("secret.txt")));
+        // Depth, entry, and cumulative path byte limits fail closed, and
+        // symlinked start/ancestor directories are rejected.
+        assert!(
+            walk_jailed_dir_with_limits(&cap.root, cap.root_dev_ino, "sub", 0, 100, MAX_DIR_WALK_BYTES)
+                .is_err()
+        );
+        assert!(
+            walk_jailed_dir_with_limits(&cap.root, cap.root_dev_ino, "sub", 64, 2, MAX_DIR_WALK_BYTES)
+                .is_err()
+        );
+        let byte_cap_err = walk_jailed_dir_with_limits(&cap.root, cap.root_dev_ino, "sub", 64, 100, 20)
+            .expect_err("walk exceeding cumulative path byte cap must fail closed");
+        assert!(
+            byte_cap_err.contains("maximum path byte limit"),
+            "unexpected byte cap error: {}",
+            byte_cap_err
+        );
+        let sym_ancestor_err =
+            walk_jailed_dir_with_limits(&cap.root, cap.root_dev_ino, "sub_link/nested", 64, 100, MAX_DIR_WALK_BYTES)
+                .expect_err("walk traversing symlink ancestor must fail closed");
+        assert!(
+            sym_ancestor_err.contains("symlink ancestor"),
+            "unexpected symlink ancestor error: {}",
+            sym_ancestor_err
+        );
+        assert!(
+            walk_jailed_dir_with_limits(&cap.root, cap.root_dev_ino, "esc_dir", 64, 100, MAX_DIR_WALK_BYTES)
+                .is_err()
+        );
+
+        // Read-only caps skip `/dev/urandom` seeding cleanly.
+        let ro_direct = JailedDirCap::read_only(base.clone(), 1024);
+        assert_eq!(ro_direct.rng_seed, [0u8; 32]);
+        assert_eq!(ro_sub.rng_seed, [0u8; 32]);
+        assert_eq!(ro_nested.rng_seed, [0u8; 32]);
+
+        // `dir-sha256-hex`: streams files larger than both 64 KiB chunk size and `cap.max_read_bytes`.
+        let big_payload = vec![0x5au8; 140_000];
+        fs::write(base.join("big.bin"), &big_payload).unwrap();
+        let expected_hex = crate::common::sha256::Sha256::digest_hex(&big_payload);
+        assert_eq!(
+            sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "big.bin").unwrap(),
+            expected_hex
+        );
+        // Rejects symlinks and directories.
+        assert!(sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "in_link.txt").is_err());
+        assert!(sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "sub").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn wave12b_pass2a_read_password_reader_bounds_and_crlf() {
+        let mut cur = io::Cursor::new(b"secret123\nrest\n");
+        assert_eq!(
+            read_password_line_from_reader(&mut cur, 64).unwrap(),
+            Some(String::from("secret123"))
+        );
+        assert_eq!(
+            read_password_line_from_reader(&mut cur, 64).unwrap(),
+            Some(String::from("rest"))
+        );
+        assert_eq!(read_password_line_from_reader(&mut cur, 64).unwrap(), None);
+
+        // Empty line returns Some(""), CRLF trims `\r`, exact limit + CRLF succeeds.
+        let mut crlf = io::Cursor::new(b"\nabc\r\n");
+        assert_eq!(
+            read_password_line_from_reader(&mut crlf, 3).unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(
+            read_password_line_from_reader(&mut crlf, 3).unwrap(),
+            Some(String::from("abc"))
+        );
+
+        // Oversized password returns Err and drains remainder up to `\n`.
+        let mut over = io::Cursor::new(b"toolongpassword\nnextline\n");
+        let err = read_password_line_from_reader(&mut over, 4).unwrap_err();
+        assert!(err.contains("exceeded maximum limit"), "got: {}", err);
+        assert_eq!(
+            read_password_line_from_reader(&mut over, 16).unwrap(),
+            Some(String::from("nextline"))
+        );
+
+        // Invalid UTF-8 rejected cleanly.
+        let mut bad_utf8 = io::Cursor::new([0xffu8, 0xfe, b'\n']);
+        assert!(read_password_line_from_reader(&mut bad_utf8, 16).is_err());
     }
 }

@@ -61,10 +61,14 @@ impl Fiber {
             | Builtin::BytesPush
             | Builtin::BytesSlice
             | Builtin::BytesXor
+            | Builtin::BytesCtEq
             | Builtin::BytesToHex
             | Builtin::Sha256Bytes
             | Builtin::Sha256Hex
+            | Builtin::HmacSha256
             | Builtin::BytesFromHex
+            | Builtin::Base64Encode
+            | Builtin::Base64Decode
             | Builtin::BytesReadU32Be
             | Builtin::BytesWriteU32Be
             | Builtin::BytesReadU64Be
@@ -220,6 +224,8 @@ impl Fiber {
             | Builtin::IIParse
             | Builtin::IIStringify
             | Builtin::IIStringifyPretty
+            | Builtin::IITryStringify
+            | Builtin::IITryStringifyPretty
             | Builtin::IIFormat
             | Builtin::IsUnit
             | Builtin::IsInt

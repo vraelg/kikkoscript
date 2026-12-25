@@ -38,7 +38,7 @@ type Proc-Error =
     | Proc-Output-Limit String
     | Proc-Io-Error String
 
-;;; POSIX filesystem entry kind returned by `lstat` and `dir-lstat`.
+;;; POSIX filesystem entry kind returned by `lstat`, `dir-lstat`, and `dir-stat`.
 type Fs-Entry-Kind =
     | Fs-File
     | Fs-Dir
@@ -49,13 +49,17 @@ type Fs-Entry-Kind =
     | Fs-Block-Dev
     | Fs-Other
 
-;;; Symlink-safe POSIX file metadata record (`lstat` / `dir-lstat`).
+;;; POSIX file metadata record (`lstat`, `dir-lstat`, `dir-stat`).
 record Fs-Stat = {
     kind :: Fs-Entry-Kind,
     mode :: Int,
     size :: Int,
     uid :: Int,
     gid :: Int,
+    nlink :: Int,
+    dev :: Int,
+    ino :: Int,
+    mtime-ms :: Int,
 }
 
 ;;; Real and effective POSIX user IDs returned by `uid`.
@@ -144,6 +148,11 @@ effect Dir-Path-Query
 effect Dir-Symlink
 effect Dir-Readlink
 effect Dir-Rename
+effect Dir-Open-Sub
+effect Dir-Downgrade-Ro
+effect Dir-Stat
+effect Dir-Walk
+effect Dir-Sha256-Hex
 
 std = mod do
     @pub { os }
@@ -155,10 +164,10 @@ std = mod do
             env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
             args, pid, cwd, which,
             read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir,
-            dir-cap, dir-caps,
-            dir-path, dir-read-file, dir-read-bytes,
+            dir-cap, dir-caps, dir-open-sub, dir-downgrade-ro,
+            dir-path, dir-read-file, dir-read-bytes, dir-sha256-hex,
             dir-write-bytes, dir-write-bytes-sync, dir-write-bytes-mode, dir-write-file,
-            dir-lstat, dir-list, dir-mkdir, dir-mkdir-all,
+            dir-lstat, dir-stat, dir-list, dir-walk, dir-mkdir, dir-mkdir-all,
             dir-chmod, dir-remove, dir-remove-all,
             dir-symlink, dir-readlink, dir-rename,
         }
@@ -554,5 +563,38 @@ std = mod do
         ;;; Atomically renames `from` to `to` within the same writable jailed `Dir-Cap`.
         dir-rename :: Dir-Cap -> String -> String -> Result[(), String] can Dir-Rename
         dir-rename = dir from to -> Dir-Rename (Dir-Rename-Req { dir = dir, from = from, to = to })
+
+        ;;; Opens an attenuated jailed `Dir-Cap` scoped strictly to an existing
+        ;;; real subdirectory `path` inside `dir`, inheriting read/write mode
+        ;;; and byte limits while rejecting symlinks and path escapes.
+        dir-open-sub :: Dir-Cap -> String -> Result[Dir-Cap, String] can Dir-Open-Sub
+        dir-open-sub = dir path -> Dir-Open-Sub (Dir-Path { dir = dir, path = path })
+
+        ;;; Attenuates a jailed `Dir-Cap` into a read-only `Dir-Cap` over the
+        ;;; same pinned root directory (succeeding idempotently on read-only handles).
+        dir-downgrade-ro :: Dir-Cap -> Result[Dir-Cap, String] can Dir-Downgrade-Ro
+        dir-downgrade-ro = dir -> Dir-Downgrade-Ro dir
+
+        ;;; Performs symlink-following `stat` on `path` strictly jailed inside
+        ;;; `dir`, failing closed if any symlink resolves outside the capability root.
+        dir-stat :: Dir-Cap -> String -> Result[Fs-Stat, String] can Dir-Stat
+        dir-stat = dir path -> Dir-Stat (Dir-Path { dir = dir, path = path })
+
+        ;;; Recursively walks a real directory `path` inside a jailed `Dir-Cap`
+        ;;; without following symlinks (bounded to depth 64 and 16,384 entries),
+        ;;; returning deterministically sorted POSIX (`/`-separated) paths
+        ;;; relative to the walked start directory (`""` or `"."` walks the
+        ;;; capability root; e.g. `dir-walk cap "sub"` yields `"a.txt"`,
+        ;;; `"nested/b.txt"`, while `dir-walk cap ""` yields `"sub/a.txt"`,
+        ;;; `"sub/nested/b.txt"`).
+        dir-walk :: Dir-Cap -> String -> Result[List[String], String] can Dir-Walk
+        dir-walk = dir path -> Dir-Walk (Dir-Path { dir = dir, path = path })
+
+        ;;; Computes the lowercase 64-character hexadecimal FIPS 180-4 SHA-256
+        ;;; digest of a regular file inside a jailed `Dir-Cap` by streaming
+        ;;; 64 KiB chunks without loading the file into VM heap memory
+        ;;; (rejecting symlinks, FIFOs, devices, and path escapes).
+        dir-sha256-hex :: Dir-Cap -> String -> Result[String, String] can Dir-Sha256-Hex
+        dir-sha256-hex = dir path -> Dir-Sha256-Hex (Dir-Path { dir = dir, path = path })
     end
 end

@@ -397,9 +397,17 @@ fn wave5_persistent_cache_invalidation_tamper_recovery_and_clean() {
     )
     .unwrap();
 
+    // Isolate from ambient `XDG_CACHE_HOME` / `KK_CACHE_DIR` so this test
+    // deterministically exercises the fallback `<lock_root>/.umibudo/cache/` layout.
+    let kk_local = || {
+        let mut cmd = kk();
+        cmd.env_remove("XDG_CACHE_HOME").env_remove("KK_CACHE_DIR");
+        cmd
+    };
+
     // 1. Cold `kk check` and `kk run` populate `.umibudo/cache/{check,kkb,iface}`.
-    assert!(kk().arg("check").arg(&pkg).output().unwrap().status.success());
-    let run1 = kk().arg("run").arg(&pkg).output().unwrap();
+    assert!(kk_local().arg("check").arg(&pkg).output().unwrap().status.success());
+    let run1 = kk_local().arg("run").arg(&pkg).output().unwrap();
     assert!(run1.status.success());
     assert_eq!(String::from_utf8_lossy(&run1.stdout), "10\n");
 
@@ -411,8 +419,8 @@ fn wave5_persistent_cache_invalidation_tamper_recovery_and_clean() {
     assert!(fs::read_dir(&iface_dir).unwrap().count() >= 1);
 
     // 2. Warm `kk check` and `kk run` succeed using cached artifacts.
-    assert!(kk().arg("check").arg(&pkg).output().unwrap().status.success());
-    let run2 = kk().arg("run").arg(&pkg).output().unwrap();
+    assert!(kk_local().arg("check").arg(&pkg).output().unwrap().status.success());
+    let run2 = kk_local().arg("run").arg(&pkg).output().unwrap();
     assert!(run2.status.success());
     assert_eq!(String::from_utf8_lossy(&run2.stdout), "10\n");
 
@@ -422,14 +430,14 @@ fn wave5_persistent_cache_invalidation_tamper_recovery_and_clean() {
             fs::write(entry.path(), b"corrupted-garbage-bytes").unwrap();
         }
     }
-    assert!(kk().arg("check").arg(&pkg).output().unwrap().status.success());
-    let run3 = kk().arg("run").arg(&pkg).output().unwrap();
+    assert!(kk_local().arg("check").arg(&pkg).output().unwrap().status.success());
+    let run3 = kk_local().arg("run").arg(&pkg).output().unwrap();
     assert!(run3.status.success());
     assert_eq!(String::from_utf8_lossy(&run3.stdout), "10\n");
 
     // 4. Editing a child module invalidates the content-addressed cache immediately.
     fs::write(pkg.join("src/helper.kk"), "@pub { val }\nval = 77\n").unwrap();
-    let run4 = kk().arg("run").arg(&pkg).output().unwrap();
+    let run4 = kk_local().arg("run").arg(&pkg).output().unwrap();
     assert!(run4.status.success());
     assert_eq!(String::from_utf8_lossy(&run4.stdout), "77\n");
 

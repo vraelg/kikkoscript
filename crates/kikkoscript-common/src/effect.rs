@@ -77,6 +77,12 @@ pub const CLOCK_MONOTONIC_EFFECT_ID: EffectId = EffectId(56);
 pub const DIR_LOOKUP_EFFECT_ID: EffectId = EffectId(57);
 pub const DIR_CAPS_EFFECT_ID: EffectId = EffectId(58);
 pub const DIR_WRITE_BYTES_SYNC_EFFECT_ID: EffectId = EffectId(59);
+pub const DIR_OPEN_SUB_EFFECT_ID: EffectId = EffectId(60);
+pub const DIR_DOWNGRADE_RO_EFFECT_ID: EffectId = EffectId(61);
+pub const DIR_STAT_EFFECT_ID: EffectId = EffectId(62);
+pub const DIR_WALK_EFFECT_ID: EffectId = EffectId(63);
+pub const READ_PASSWORD_EFFECT_ID: EffectId = EffectId(64);
+pub const DIR_SHA256_HEX_EFFECT_ID: EffectId = EffectId(65);
 
 /// Maps a built-in `std.*` effect declaration name to its reserved [`EffectId`].
 /// Callers must only apply this to declarations originating from an authenticated
@@ -140,6 +146,12 @@ pub fn builtin_std_effect_id(name: &str) -> Option<EffectId> {
         "Dir-Lookup" => DIR_LOOKUP_EFFECT_ID,
         "Dir-Caps" => DIR_CAPS_EFFECT_ID,
         "Dir-Write-Bytes-Sync" => DIR_WRITE_BYTES_SYNC_EFFECT_ID,
+        "Dir-Open-Sub" => DIR_OPEN_SUB_EFFECT_ID,
+        "Dir-Downgrade-Ro" => DIR_DOWNGRADE_RO_EFFECT_ID,
+        "Dir-Stat" => DIR_STAT_EFFECT_ID,
+        "Dir-Walk" => DIR_WALK_EFFECT_ID,
+        "Read-Password" => READ_PASSWORD_EFFECT_ID,
+        "Dir-Sha256-Hex" => DIR_SHA256_HEX_EFFECT_ID,
         _ => return None,
     })
 }

@@ -1491,6 +1491,15 @@ impl<'a> IIParser<'a> {
                 at_line_start = true;
                 continue;
             }
+            if b < 0x20 && b != b'\t' {
+                return Err(self.syntax_at(
+                    self.pos,
+                    format!(
+                        "Unescaped control character 0x{:02x} in multi-line string literal",
+                        b
+                    ),
+                ));
+            }
             if b == b'\\' {
                 let decoded = self.decode_escape(content_end)?;
                 if !discarded {
@@ -1567,4 +1576,41 @@ pub(crate) fn parse_ii_data(
     let (val, steps, bytes) = parse_ii_value(input, tags, max_depth, max_bytes, max_steps)?;
     let data = ii_value_to_data(&val);
     Ok((data, steps, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_double_string_rejects_raw_control_bytes_and_nul() {
+        let parse = |s: &str| parse_ii_value(s, None, 64, 1024 * 1024, 100_000);
+
+        for (label, bad) in [
+            ("NUL", "\"\"\"\nhello\x00world\n\"\"\""),
+            ("0x01", "\"\"\"\nhello\x01world\n\"\"\""),
+            ("BEL 0x07", "\"\"\"\nhello\x07world\n\"\"\""),
+            ("ESC 0x1b", "\"\"\"\nhello\x1bworld\n\"\"\""),
+            ("0x1f", "\"\"\"\nhello\x1fworld\n\"\"\""),
+            ("bare CR middle", "\"\"\"\nhello\rworld\n\"\"\""),
+            ("bare CR inline end", "\"\"\"hello\r\"\"\""),
+            ("discarded NUL", "#_\"\"\"\n\x00\n\"\"\" 42"),
+        ] {
+            let err = parse(bad).expect_err(label);
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("Unescaped control character"),
+                "{} unexpected error: {}",
+                label,
+                msg
+            );
+        }
+
+        // LF, CRLF, raw tab, and explicit escapes remain valid.
+        let (v_crlf, _, _) = parse("\"\"\"\r\nline1\r\n\tline2\r\n\"\"\"").unwrap();
+        assert_eq!(v_crlf, IIValue::Str(String::from("line1\n\tline2")));
+
+        let (v_esc, _, _) = parse("\"\"\"\n\\0\\u0000\\n\\t\n\"\"\"").unwrap();
+        assert_eq!(v_esc, IIValue::Str(String::from("\0\0\n\t")));
+    }
 }

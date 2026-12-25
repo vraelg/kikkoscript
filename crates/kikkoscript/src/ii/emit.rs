@@ -10,6 +10,30 @@ use crate::{
 use super::{is_valid_inst, is_valid_tag_name, is_valid_uuid, scan_ident_tail, IIError, IIValue};
 
 const INDENT_STEP: &str = "    ";
+const MAX_ERROR_PREVIEW_BYTES: usize = 128;
+
+fn preview_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&s[..end]);
+    out.push_str("...");
+    out
+}
+
+#[inline]
+fn charge_steps(steps: &mut usize, delta: usize, max_steps: usize) -> Result<(), IIError> {
+    *steps = steps.saturating_add(delta);
+    if *steps > max_steps {
+        return Err(IIError::StepBudget);
+    }
+    Ok(())
+}
 
 #[inline]
 fn push_checked(out: &mut String, s: &str, max_bytes: usize) -> Result<(), IIError> {
@@ -369,7 +393,7 @@ fn stringify_value_inner(root: &IIValue, pretty: bool, validate: bool) -> Result
                     if validate && !is_valid_field_name(k.as_str()) {
                         return Err(IIError::type_error(format!(
                             "Invalid `II-Record` field name `{}`",
-                            k.as_str()
+                            preview_str(k.as_str(), MAX_ERROR_PREVIEW_BYTES)
                         )));
                     }
                     if !first {
@@ -412,7 +436,7 @@ fn stringify_value_inner(root: &IIValue, pretty: bool, validate: bool) -> Result
                     if validate && !is_valid_keyword_name(k.as_str()) {
                         return Err(IIError::type_error(format!(
                             "Invalid `II-Keyword` name `{}`",
-                            k.as_str()
+                            preview_str(k.as_str(), MAX_ERROR_PREVIEW_BYTES)
                         )));
                     }
                     out.push(':');
@@ -434,7 +458,7 @@ fn stringify_value_inner(root: &IIValue, pretty: bool, validate: bool) -> Result
                         if !is_valid_tag_name(tag.as_str()) {
                             return Err(IIError::type_error(format!(
                                 "Invalid `II-Tag` name `{}`",
-                                tag.as_str()
+                                preview_str(tag.as_str(), MAX_ERROR_PREVIEW_BYTES)
                             )));
                         }
                         match tag.as_str() {
@@ -522,7 +546,7 @@ fn stringify_value_inner(root: &IIValue, pretty: bool, validate: bool) -> Result
                     if validate && !is_valid_record_name(name.as_str()) {
                         return Err(IIError::type_error(format!(
                             "Invalid `II-Record` name `{}`",
-                            name.as_str()
+                            preview_str(name.as_str(), MAX_ERROR_PREVIEW_BYTES)
                         )));
                     }
                     out.push_str(name);
@@ -544,13 +568,45 @@ fn stringify_value_inner(root: &IIValue, pretty: bool, validate: bool) -> Result
 }
 
 /// Iteratively serializes a KikkoScript `II` ADT [`Data`] value with full
-/// Fiber step-budget and memory-budget enforcement.
+/// Fiber step-budget and memory-budget enforcement, reporting every work step
+/// consumed into `steps_spent` even when returning `IIError::Type` or another
+/// early error.
 pub(crate) fn stringify_ii_data(
     root: &Data,
     pretty: bool,
     max_bytes: usize,
     max_steps: usize,
+    steps_spent: &mut usize,
 ) -> Result<(String, usize), IIError> {
+    let mut out = String::new();
+    let mut steps = 0usize;
+    let res = stringify_ii_data_inner(root, pretty, max_bytes, max_steps, &mut out, &mut steps);
+    let total_steps = steps.max(out.len());
+    *steps_spent = total_steps;
+    res?;
+    Ok((out, total_steps))
+}
+
+fn push_indent_metered(
+    out: &mut String,
+    level: usize,
+    max_bytes: usize,
+    steps: &mut usize,
+    max_steps: usize,
+) -> Result<(), IIError> {
+    let needed = level.saturating_mul(INDENT_STEP.len());
+    charge_steps(steps, needed, max_steps)?;
+    push_indent(out, level, max_bytes)
+}
+
+fn stringify_ii_data_inner(
+    root: &Data,
+    pretty: bool,
+    max_bytes: usize,
+    max_steps: usize,
+    out: &mut String,
+    steps: &mut usize,
+) -> Result<(), IIError> {
     enum Task<'a> {
         Val(&'a Data, usize),
         Literal(&'static str),
@@ -577,30 +633,25 @@ pub(crate) fn stringify_ii_data(
     }
 
     let max_stack_frames = (max_bytes / core::mem::size_of::<Task<'_>>()).clamp(1024, 1_000_000);
-    let mut out = String::new();
-    let mut steps = 0usize;
     let mut stack: Vec<Task<'_>> = vec![Task::Val(root, 0)];
 
     while let Some(task) = stack.pop() {
-        steps = steps.saturating_add(4);
-        if steps > max_steps {
-            return Err(IIError::StepBudget);
-        }
+        charge_steps(steps, 4, max_steps)?;
         match task {
-            Task::Literal(lit) => push_checked(&mut out, lit, max_bytes)?,
+            Task::Literal(lit) => push_checked(out, lit, max_bytes)?,
             Task::ListItems { items, idx, level } => {
                 if idx == items.len() {
                     if pretty {
-                        push_checked(&mut out, ",\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes)?;
+                        push_checked(out, ",\n", max_bytes)?;
+                        push_indent_metered(out, level, max_bytes, steps, max_steps)?;
                     }
-                    push_checked(&mut out, "]", max_bytes)?;
+                    push_checked(out, "]", max_bytes)?;
                 } else {
                     if idx > 0 {
-                        push_checked(&mut out, if pretty { ",\n" } else { ", " }, max_bytes)?;
+                        push_checked(out, if pretty { ",\n" } else { ", " }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes)?;
+                        push_indent_metered(out, level + 1, max_bytes, steps, max_steps)?;
                     }
                     if stack.len().saturating_add(2) > max_stack_frames {
                         return Err(IIError::MemoryLimit(max_bytes));
@@ -620,10 +671,10 @@ pub(crate) fn stringify_ii_data(
             } => {
                 if let Some(item) = iter.next() {
                     if !first {
-                        push_checked(&mut out, if pretty { ",\n" } else { ", " }, max_bytes)?;
+                        push_checked(out, if pretty { ",\n" } else { ", " }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes)?;
+                        push_indent_metered(out, level + 1, max_bytes, steps, max_steps)?;
                     }
                     if stack.len().saturating_add(2) > max_stack_frames {
                         return Err(IIError::MemoryLimit(max_bytes));
@@ -636,10 +687,10 @@ pub(crate) fn stringify_ii_data(
                     stack.push(Task::Val(item, level + 1));
                 } else {
                     if pretty {
-                        push_checked(&mut out, ",\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes)?;
+                        push_checked(out, ",\n", max_bytes)?;
+                        push_indent_metered(out, level, max_bytes, steps, max_steps)?;
                     }
-                    push_checked(&mut out, "}", max_bytes)?;
+                    push_checked(out, "}", max_bytes)?;
                 }
             }
             Task::MapItems {
@@ -649,10 +700,10 @@ pub(crate) fn stringify_ii_data(
             } => {
                 if let Some((k, v)) = iter.next() {
                     if !first {
-                        push_checked(&mut out, if pretty { ",\n" } else { ", " }, max_bytes)?;
+                        push_checked(out, if pretty { ",\n" } else { ", " }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes)?;
+                        push_indent_metered(out, level + 1, max_bytes, steps, max_steps)?;
                     }
                     if stack.len().saturating_add(4) > max_stack_frames {
                         return Err(IIError::MemoryLimit(max_bytes));
@@ -667,12 +718,12 @@ pub(crate) fn stringify_ii_data(
                     stack.push(Task::Val(k, level + 1));
                 } else {
                     if pretty {
-                        push_checked(&mut out, ",\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes)?;
+                        push_checked(out, ",\n", max_bytes)?;
+                        push_indent_metered(out, level, max_bytes, steps, max_steps)?;
                     } else {
-                        push_checked(&mut out, " ", max_bytes)?;
+                        push_checked(out, " ", max_bytes)?;
                     }
-                    push_checked(&mut out, "}", max_bytes)?;
+                    push_checked(out, "}", max_bytes)?;
                 }
             }
             Task::RecFields {
@@ -687,20 +738,21 @@ pub(crate) fn stringify_ii_data(
                             k.format_preview(128)
                         )));
                     };
+                    charge_steps(steps, ks.len(), max_steps)?;
                     if !is_valid_field_name(ks.as_str()) {
                         return Err(IIError::type_error(format!(
                             "Invalid `II-Record` field name `{}`",
-                            ks.as_str()
+                            preview_str(ks.as_str(), MAX_ERROR_PREVIEW_BYTES)
                         )));
                     }
                     if !first {
-                        push_checked(&mut out, if pretty { ",\n" } else { ", " }, max_bytes)?;
+                        push_checked(out, if pretty { ",\n" } else { ", " }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes)?;
+                        push_indent_metered(out, level + 1, max_bytes, steps, max_steps)?;
                     }
-                    push_checked(&mut out, ks.as_str(), max_bytes)?;
-                    push_checked(&mut out, " = ", max_bytes)?;
+                    push_checked(out, ks.as_str(), max_bytes)?;
+                    push_checked(out, " = ", max_bytes)?;
                     if stack.len().saturating_add(2) > max_stack_frames {
                         return Err(IIError::MemoryLimit(max_bytes));
                     }
@@ -712,12 +764,12 @@ pub(crate) fn stringify_ii_data(
                     stack.push(Task::Val(v, level + 1));
                 } else {
                     if pretty {
-                        push_checked(&mut out, ",\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes)?;
+                        push_checked(out, ",\n", max_bytes)?;
+                        push_indent_metered(out, level, max_bytes, steps, max_steps)?;
                     } else {
-                        push_checked(&mut out, " ", max_bytes)?;
+                        push_checked(out, " ", max_bytes)?;
                     }
-                    push_checked(&mut out, "}", max_bytes)?;
+                    push_checked(out, "}", max_bytes)?;
                 }
             }
             Task::Val(node, level) => {
@@ -729,7 +781,7 @@ pub(crate) fn stringify_ii_data(
                 };
                 match lbl.0.as_str() {
                     "II-Unit" => match lbl.1 {
-                        Data::Unit => push_checked(&mut out, "()", max_bytes)?,
+                        Data::Unit => push_checked(out, "()", max_bytes)?,
                         ref other => {
                             return Err(IIError::type_error(format!(
                                 "`II-Unit` expects Unit payload, found '{}'",
@@ -738,8 +790,8 @@ pub(crate) fn stringify_ii_data(
                         }
                     },
                     "II-Bool" => match lbl.1 {
-                        Data::Boolean(true) => push_checked(&mut out, "true", max_bytes)?,
-                        Data::Boolean(false) => push_checked(&mut out, "false", max_bytes)?,
+                        Data::Boolean(true) => push_checked(out, "true", max_bytes)?,
+                        Data::Boolean(false) => push_checked(out, "false", max_bytes)?,
                         ref other => {
                             return Err(IIError::type_error(format!(
                                 "`II-Bool` expects Bool payload, found '{}'",
@@ -751,7 +803,7 @@ pub(crate) fn stringify_ii_data(
                         Data::Integer(n) => {
                             let mut buf = String::new();
                             let _ = write!(buf, "{}", n);
-                            push_checked(&mut out, &buf, max_bytes)?;
+                            push_checked(out, &buf, max_bytes)?;
                         }
                         ref other => {
                             return Err(IIError::type_error(format!(
@@ -763,7 +815,7 @@ pub(crate) fn stringify_ii_data(
                     "II-Rat" => match &lbl.1 {
                         Data::Rat(r) => {
                             let lit = format_rat_literal(**r);
-                            push_checked(&mut out, &lit, max_bytes)?;
+                            push_checked(out, &lit, max_bytes)?;
                         }
                         other => {
                             return Err(IIError::type_error(format!(
@@ -775,7 +827,7 @@ pub(crate) fn stringify_ii_data(
                     "II-Float" => match lbl.1 {
                         Data::Float(f) => {
                             let lit = format_float_literal(f);
-                            push_checked(&mut out, &lit, max_bytes)?;
+                            push_checked(out, &lit, max_bytes)?;
                         }
                         ref other => {
                             return Err(IIError::type_error(format!(
@@ -786,11 +838,8 @@ pub(crate) fn stringify_ii_data(
                     },
                     "II-Str" => match &lbl.1 {
                         Data::String(s) => {
-                            steps = steps.saturating_add(s.len());
-                            if steps > max_steps {
-                                return Err(IIError::StepBudget);
-                            }
-                            push_escaped_ii_str(&mut out, s.as_str(), max_bytes)?;
+                            charge_steps(steps, s.len(), max_steps)?;
+                            push_escaped_ii_str(out, s.as_str(), max_bytes)?;
                         }
                         other => {
                             return Err(IIError::type_error(format!(
@@ -801,14 +850,15 @@ pub(crate) fn stringify_ii_data(
                     },
                     "II-Keyword" => match &lbl.1 {
                         Data::Keyword(k) => {
+                            charge_steps(steps, k.len(), max_steps)?;
                             if !is_valid_keyword_name(k.as_str()) {
                                 return Err(IIError::type_error(format!(
                                     "Invalid `II-Keyword` name `{}`",
-                                    k.as_str()
+                                    preview_str(k.as_str(), MAX_ERROR_PREVIEW_BYTES)
                                 )));
                             }
-                            push_checked(&mut out, ":", max_bytes)?;
-                            push_checked(&mut out, k.as_str(), max_bytes)?;
+                            push_checked(out, ":", max_bytes)?;
+                            push_checked(out, k.as_str(), max_bytes)?;
                         }
                         other => {
                             return Err(IIError::type_error(format!(
@@ -818,7 +868,7 @@ pub(crate) fn stringify_ii_data(
                         }
                     },
                     "II-None" => match lbl.1 {
-                        Data::Unit => push_checked(&mut out, "None", max_bytes)?,
+                        Data::Unit => push_checked(out, "None", max_bytes)?,
                         ref other => {
                             return Err(IIError::type_error(format!(
                                 "`II-None` expects Unit payload, found '{}'",
@@ -831,11 +881,11 @@ pub(crate) fn stringify_ii_data(
                             return Err(IIError::MemoryLimit(max_bytes));
                         }
                         if needs_prefix_parens_data(&lbl.1) {
-                            push_checked(&mut out, "Some (", max_bytes)?;
+                            push_checked(out, "Some (", max_bytes)?;
                             stack.push(Task::Literal(")"));
                             stack.push(Task::Val(&lbl.1, level));
                         } else {
-                            push_checked(&mut out, "Some ", max_bytes)?;
+                            push_checked(out, "Some ", max_bytes)?;
                             stack.push(Task::Val(&lbl.1, level));
                         }
                     }
@@ -846,10 +896,11 @@ pub(crate) fn stringify_ii_data(
                                     "`II-Tag` expects `(String, II)` payload".into(),
                                 ));
                             };
+                            charge_steps(steps, tag.len(), max_steps)?;
                             if !is_valid_tag_name(tag.as_str()) {
                                 return Err(IIError::type_error(format!(
                                     "Invalid `II-Tag` name `{}`",
-                                    tag.as_str()
+                                    preview_str(tag.as_str(), MAX_ERROR_PREVIEW_BYTES)
                                 )));
                             }
                             match tag.as_str() {
@@ -865,9 +916,25 @@ pub(crate) fn stringify_ii_data(
                                     ));
                                 }
                                 "inst" => match &items[1] {
-                                    Data::Label(inner)
-                                        if inner.0.as_str() == "II-Str"
-                                            && matches!(&inner.1, Data::String(s) if is_valid_inst(s.as_str())) => {}
+                                    Data::Label(inner) if inner.0.as_str() == "II-Str" => {
+                                        match &inner.1 {
+                                            Data::String(s) => {
+                                                charge_steps(steps, s.len(), max_steps)?;
+                                                if !is_valid_inst(s.as_str()) {
+                                                    return Err(IIError::type_error(
+                                                        "`II-Tag (\"inst\", ...)` requires a valid RFC 3339 `II-Str` timestamp"
+                                                            .into(),
+                                                    ));
+                                                }
+                                            }
+                                            _ => {
+                                                return Err(IIError::type_error(
+                                                    "`II-Tag (\"inst\", ...)` requires a valid RFC 3339 `II-Str` timestamp"
+                                                        .into(),
+                                                ));
+                                            }
+                                        }
+                                    }
                                     _ => {
                                         return Err(IIError::type_error(
                                             "`II-Tag (\"inst\", ...)` requires a valid RFC 3339 `II-Str` timestamp"
@@ -876,9 +943,25 @@ pub(crate) fn stringify_ii_data(
                                     }
                                 },
                                 "uuid" => match &items[1] {
-                                    Data::Label(inner)
-                                        if inner.0.as_str() == "II-Str"
-                                            && matches!(&inner.1, Data::String(s) if is_valid_uuid(s.as_str())) => {}
+                                    Data::Label(inner) if inner.0.as_str() == "II-Str" => {
+                                        match &inner.1 {
+                                            Data::String(s) => {
+                                                charge_steps(steps, s.len(), max_steps)?;
+                                                if !is_valid_uuid(s.as_str()) {
+                                                    return Err(IIError::type_error(
+                                                        "`II-Tag (\"uuid\", ...)` requires a valid 36-char hex `II-Str` UUID"
+                                                            .into(),
+                                                    ));
+                                                }
+                                            }
+                                            _ => {
+                                                return Err(IIError::type_error(
+                                                    "`II-Tag (\"uuid\", ...)` requires a valid 36-char hex `II-Str` UUID"
+                                                        .into(),
+                                                ));
+                                            }
+                                        }
+                                    }
                                     _ => {
                                         return Err(IIError::type_error(
                                             "`II-Tag (\"uuid\", ...)` requires a valid 36-char hex `II-Str` UUID"
@@ -888,17 +971,17 @@ pub(crate) fn stringify_ii_data(
                                 },
                                 _ => {}
                             }
-                            push_checked(&mut out, "#", max_bytes)?;
-                            push_checked(&mut out, tag.as_str(), max_bytes)?;
+                            push_checked(out, "#", max_bytes)?;
+                            push_checked(out, tag.as_str(), max_bytes)?;
                             if stack.len().saturating_add(2) > max_stack_frames {
                                 return Err(IIError::MemoryLimit(max_bytes));
                             }
                             if needs_prefix_parens_data(&items[1]) {
-                                push_checked(&mut out, " (", max_bytes)?;
+                                push_checked(out, " (", max_bytes)?;
                                 stack.push(Task::Literal(")"));
                                 stack.push(Task::Val(&items[1], level));
                             } else {
-                                push_checked(&mut out, " ", max_bytes)?;
+                                push_checked(out, " ", max_bytes)?;
                                 stack.push(Task::Val(&items[1], level));
                             }
                         }
@@ -912,9 +995,9 @@ pub(crate) fn stringify_ii_data(
                     "II-List" => match &lbl.1 {
                         Data::List(xs) => {
                             if xs.is_empty() {
-                                push_checked(&mut out, "[]", max_bytes)?;
+                                push_checked(out, "[]", max_bytes)?;
                             } else {
-                                push_checked(&mut out, if pretty { "[\n" } else { "[" }, max_bytes)?;
+                                push_checked(out, if pretty { "[\n" } else { "[" }, max_bytes)?;
                                 if stack.len().saturating_add(1) > max_stack_frames {
                                     return Err(IIError::MemoryLimit(max_bytes));
                                 }
@@ -935,10 +1018,10 @@ pub(crate) fn stringify_ii_data(
                     "II-Set" => match &lbl.1 {
                         Data::Set(s) => {
                             if s.is_empty() {
-                                push_checked(&mut out, "#{}", max_bytes)?;
+                                push_checked(out, "#{}", max_bytes)?;
                             } else {
                                 push_checked(
-                                    &mut out,
+                                    out,
                                     if pretty { "#{\n" } else { "#{" },
                                     max_bytes,
                                 )?;
@@ -962,10 +1045,10 @@ pub(crate) fn stringify_ii_data(
                     "II-Map" => match &lbl.1 {
                         Data::Map(m) => {
                             if m.is_empty() {
-                                push_checked(&mut out, "{}", max_bytes)?;
+                                push_checked(out, "{}", max_bytes)?;
                             } else {
                                 push_checked(
-                                    &mut out,
+                                    out,
                                     if pretty { "{\n" } else { "{ " },
                                     max_bytes,
                                 )?;
@@ -994,18 +1077,19 @@ pub(crate) fn stringify_ii_data(
                                     "`II-Record` expects `(String, Map[String, II])` payload".into(),
                                 ));
                             };
+                            charge_steps(steps, name.len(), max_steps)?;
                             if !is_valid_record_name(name.as_str()) {
                                 return Err(IIError::type_error(format!(
                                     "Invalid `II-Record` name `{}`",
-                                    name.as_str()
+                                    preview_str(name.as_str(), MAX_ERROR_PREVIEW_BYTES)
                                 )));
                             }
-                            push_checked(&mut out, name.as_str(), max_bytes)?;
+                            push_checked(out, name.as_str(), max_bytes)?;
                             if fields.is_empty() {
-                                push_checked(&mut out, " {}", max_bytes)?;
+                                push_checked(out, " {}", max_bytes)?;
                             } else {
                                 push_checked(
-                                    &mut out,
+                                    out,
                                     if pretty { " {\n" } else { " { " },
                                     max_bytes,
                                 )?;
@@ -1029,13 +1113,12 @@ pub(crate) fn stringify_ii_data(
                     other => {
                         return Err(IIError::type_error(format!(
                             "`ii-stringify` encountered unknown `II` constructor `{}`",
-                            other
+                            preview_str(other, MAX_ERROR_PREVIEW_BYTES)
                         )));
                     }
                 }
             }
         }
     }
-    let total_steps = steps.max(out.len());
-    Ok((out, total_steps))
+    Ok(())
 }

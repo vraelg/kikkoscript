@@ -221,15 +221,19 @@ define_builtins! {
     BytesPush => ("bytes-push", 2, Public),
     BytesSlice => ("bytes-slice", 3, Public),
     BytesXor => ("bytes-xor", 2, Public),
+    BytesCtEq => ("bytes-ct-eq", 2, Public),
     BytesToHex => ("bytes-to-hex", 1, Public),
     BytesFromHex => ("bytes-from-hex", 1, Public),
+    Base64Encode => ("base64-encode", 1, Public),
+    Base64Decode => ("base64-decode", 1, Public),
     BytesReadU32Be => ("bytes-read-u32-be", 2, Public),
     BytesWriteU32Be => ("bytes-write-u32-be", 1, Public),
     BytesReadU64Be => ("bytes-read-u64-be", 2, Public),
     BytesWriteU64Be => ("bytes-write-u64-be", 1, Public),
-    // Pure-Rust FIPS 180-4 SHA-256 over raw `Bytes`
+    // Pure-Rust FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 over raw `Bytes`
     Sha256Bytes => ("sha256-bytes", 1, Public),
     Sha256Hex => ("sha256-hex", 1, Public),
+    HmacSha256 => ("hmac-sha256", 2, Public),
     // Dense contiguous f64 arrays (`F64Array`)
     F64Zeros => ("f64-zeros", 1, Public),
     F64FromList => ("f64-from-list", 1, Public),
@@ -257,6 +261,8 @@ define_builtins! {
     IIParse => ("ii-parse", 1, Public),
     IIStringify => ("ii-stringify", 1, Public),
     IIStringifyPretty => ("ii-stringify-pretty", 1, Public),
+    IITryStringify => ("ii-try-stringify", 1, Public),
+    IITryStringifyPretty => ("ii-try-stringify-pretty", 1, Public),
     IIFormat => ("ii-format", 1, Public),
     // Wrapping unsigned 64-bit (`u64`) arithmetic & bit rotation over `Int` bit patterns
     U64Add => ("u64-add", 2, Public),

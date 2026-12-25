@@ -1,37 +1,40 @@
 //! Persistent content-addressed incremental compile and typecheck cache
-//! stored under `<lock_root>/.umibudo/cache/`.
+//! stored under `<lock_root>/.umibudo/cache/` or an external cache directory
+//! resolved via `--cache-dir`, `KK_CACHE_DIR`, or `XDG_CACHE_HOME`.
 //!
-//! Layout:
-//! - `.umibudo/cache/check/<module_tree_id>.ii` — cached static typecheck
+//! Layout under the active cache root:
+//! - `<cache_root>/check/<module_tree_id>.ii` — cached static typecheck
 //!   inferred type, unhandled effect tags, and lint warnings serialized in the
 //!   native `.ii` inert data format.
-//! - `.umibudo/cache/kkb/<module_tree_id>.kkb` — cached verified `.kkb` v2
+//! - `<cache_root>/kkb/<module_tree_id>.kkb` — cached verified `.kkb` v2
 //!   bytecode artifacts (`HostBytecode::to_bytes` / `from_bytes` with SHA-256
 //!   integrity and `Lambda::verify_detailed`).
-//! - `.umibudo/cache/iface/<module_id>.ii` — persisted [`ModuleInterface`]
+//! - `<cache_root>/iface/<module_id>.ii` — persisted [`ModuleInterface`]
 //!   summaries exported from [`ModuleCache`].
 //!
 //! Security and fail-closed guarantees:
-//! - Refuses any symlink component on `.umibudo`, `.umibudo/cache`, its
-//!   subdirectories, or individual cache entries.
+//! - Refuses any symlink component under the validated cache root (including
+//!   `.umibudo`, `.umibudo/cache`, `kikkoscript/umibudo-cache/<repo_hash>`,
+//!   their subdirectories, and individual cache entries).
 //! - Bounded reads (`MAX_CHECK_CACHE_BYTES` / `MAX_BYTECODE_BYTES`) prevent
 //!   host OOM on tampered files.
-//! - Every cache write is atomic (temp file + rename) and every corrupt,
-//!   truncated, schema-mismatched, or tampered cache file silently falls back
-//!   to a fresh compilation without aborting user builds.
+//! - Every cache write is atomic (temp file + rename with `O_NOFOLLOW`) and
+//!   every corrupt, truncated, schema-mismatched, or tampered cache file
+//!   silently falls back to a fresh compilation without aborting user builds.
 
 use std::{
     collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::OnceLock,
 };
 
 use kikkoscript::{
     common::{
         bytecode::{BYTECODE_VERSION, MAX_BYTECODE_BYTES},
-        sha256::Sha256,
+        sha256::{ct_eq, Sha256},
     },
     ii::{self, IIValue},
     inspect::{DiagnosticInfo, TextRange},
@@ -44,6 +47,8 @@ use crate::manifest::{
 
 pub const UMIBUDO_DIR: &str = ".umibudo";
 pub const CACHE_SUBDIR: &str = "cache";
+const XDG_APP_DIR: &str = "kikkoscript";
+const XDG_CACHE_SUBDIR: &str = "umibudo-cache";
 const CHECK_DIR: &str = "check";
 const KKB_DIR: &str = "kkb";
 const IFACE_DIR: &str = "iface";
@@ -56,35 +61,14 @@ const CHECK_MAC_PREFIX: &str = "; kk-cache-mac-v1:";
 
 static EPHEMERAL_CACHE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 
-/// Computes RFC 2104 HMAC-SHA256 over a sequence of slices using a 32-byte key
-/// without concatenating the message in memory.
-pub(crate) fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    for p in parts {
-        inner.update(p);
-    }
-    let inner_digest = inner.finalize_bytes();
+/// Re-exports shared zero-dependency RFC 2104 multi-slice HMAC-SHA256 from
+/// `kikkoscript-common` (with stack-buffer zeroization).
+pub(crate) use kikkoscript::common::sha256::hmac_sha256_slices as hmac_sha256;
 
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_digest);
-    outer.finalize_bytes()
-}
-
-/// Constant-time comparison of two 32-byte MAC tags.
+/// Constant-time comparison of two 32-byte MAC tags backed by
+/// [`kikkoscript::common::sha256::ct_eq`].
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    ct_eq(a, b)
 }
 
 pub(crate) fn hex_encode_32(bytes: &[u8; 32]) -> String {
@@ -153,20 +137,38 @@ fn ephemeral_cache_key() -> [u8; 32] {
     *EPHEMERAL_CACHE_KEY.get_or_init(generate_csprng_key_32)
 }
 
-fn user_private_cache_key_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-        let p = PathBuf::from(xdg);
-        if p.is_absolute() {
-            return Some(p.join("kikkoscript").join("cache.key"));
+fn user_private_cache_key_path_with_env(
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw) = xdg_cache_home.filter(|v| !v.is_empty()) {
+        if let Some(base) = validate_xdg_cache_base(Path::new(raw)) {
+            let app_dir = base.join(XDG_APP_DIR);
+            if verify_optional_real_dir(&app_dir).is_ok() {
+                return Some(app_dir.join("cache.key"));
+            }
+            return None;
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let p = PathBuf::from(home);
-        if p.is_absolute() {
-            return Some(p.join(".cache").join("kikkoscript").join("cache.key"));
+    if let Some(raw) = home.filter(|v| !v.is_empty()) {
+        if let Some(base) = validate_absolute_env_dir("HOME", Path::new(raw)) {
+            let dot_cache = base.join(".cache");
+            let app_dir = dot_cache.join(XDG_APP_DIR);
+            if verify_optional_real_dir(&dot_cache).is_ok()
+                && verify_optional_real_dir(&app_dir).is_ok()
+            {
+                return Some(app_dir.join("cache.key"));
+            }
+            return None;
         }
     }
     None
+}
+
+fn user_private_cache_key_path() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME");
+    let home = std::env::var_os("HOME");
+    user_private_cache_key_path_with_env(xdg.as_deref(), home.as_deref())
 }
 
 fn read_verified_key_file(path: &Path) -> Option<[u8; 32]> {
@@ -272,6 +274,450 @@ pub(crate) fn local_cache_auth_key() -> [u8; 32] {
     }
 }
 
+fn path_contains_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_os_str().to_string_lossy().as_bytes().contains(&0)
+    }
+}
+
+fn is_16_lower_hex(s: &OsStr) -> bool {
+    let Some(text) = s.to_str() else {
+        return false;
+    };
+    text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Computes a deterministic 16-hex SHA-256 namespace derived from the
+/// canonical `lock_root` path so sharing one external cache directory across
+/// multiple repositories never collides.
+pub(crate) fn repo_cache_namespace(lock_root: &Path) -> String {
+    let clean = strip_trailing_slashes(lock_root);
+    let canonical = fs::canonicalize(&clean).unwrap_or(clean);
+    let mut h = Sha256::new();
+    h.update(b"umibudo-cache-repo-v1\0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        h.update(canonical.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        h.update(canonical.to_string_lossy().as_bytes());
+    }
+    let digest = h.finalize_bytes();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+/// Validates a user-supplied cache base directory (`--cache-dir` or
+/// `KK_CACHE_DIR`), rejecting empty paths, NUL bytes, `..` traversal, leaf
+/// symlinks, non-directory files, and relative intermediate symlinks while
+/// tolerating OS ancestor symlinks on absolute paths and allowing non-existent
+/// leaf/tail directories to be created lazily on write.
+fn validate_cache_base_dir(
+    label: &str,
+    dir: &Path,
+    cwd_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if dir.as_os_str().is_empty() {
+        return Err(format!(
+            "Invalid directory '' for `{}`: path cannot be empty",
+            label
+        ));
+    }
+    if path_contains_nul(dir) {
+        return Err(format!(
+            "Invalid directory '{}' for `{}`: path contains NUL byte",
+            dir.display(),
+            label
+        ));
+    }
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "Invalid directory '{}' for `{}`: parent directory traversal (`..`) is forbidden",
+            dir.display(),
+            label
+        ));
+    }
+
+    let clean = strip_trailing_slashes(dir);
+    if !clean.is_absolute() {
+        let cwd = match cwd_override {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_dir().map_err(|err| {
+                format!(
+                    "Invalid directory '{}' for `{}`: unable to resolve current working directory: {}",
+                    dir.display(),
+                    label,
+                    err
+                )
+            })?,
+        };
+        let mut cur = fs::canonicalize(&cwd).map_err(|err| {
+            format!(
+                "Invalid directory '{}' for `{}`: unable to canonicalize current working directory: {}",
+                dir.display(),
+                label,
+                err
+            )
+        })?;
+        let mut hit_missing = false;
+        for comp in clean.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if !hit_missing {
+                        match fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() {
+                                    return Err(format!(
+                                        "Invalid directory '{}' for `{}`: symlink component `{}` is forbidden",
+                                        dir.display(),
+                                        label,
+                                        cur.display()
+                                    ));
+                                }
+                                if !meta.is_dir() {
+                                    return Err(format!(
+                                        "Invalid directory '{}' for `{}`: `{}` is not a directory",
+                                        dir.display(),
+                                        label,
+                                        cur.display()
+                                    ));
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                hit_missing = true;
+                            }
+                            Err(err) => {
+                                return Err(format!(
+                                    "Invalid directory '{}' for `{}`: {}",
+                                    dir.display(),
+                                    label,
+                                    err
+                                ));
+                            }
+                        }
+                    }
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "Invalid directory '{}' for `{}`: disallowed path component",
+                        dir.display(),
+                        label
+                    ));
+                }
+            }
+        }
+        return Ok(cur);
+    }
+
+    match fs::symlink_metadata(&clean) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Invalid directory '{}' for `{}`: path cannot be a symlink",
+                    dir.display(),
+                    label
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Invalid directory '{}' for `{}`: path is not a directory",
+                    dir.display(),
+                    label
+                ));
+            }
+            let canon = fs::canonicalize(&clean).map_err(|err| {
+                format!(
+                    "Invalid directory '{}' for `{}`: unable to canonicalize: {}",
+                    dir.display(),
+                    label,
+                    err
+                )
+            })?;
+            let canon_meta = fs::symlink_metadata(&canon).map_err(|err| {
+                format!(
+                    "Invalid directory '{}' for `{}`: canonical target unavailable: {}",
+                    dir.display(),
+                    label,
+                    err
+                )
+            })?;
+            if canon_meta.file_type().is_symlink() || !canon_meta.is_dir() {
+                return Err(format!(
+                    "Invalid directory '{}' for `{}`: canonical target is not a directory",
+                    dir.display(),
+                    label
+                ));
+            }
+            Ok(canon)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut anc = clean.clone();
+            let mut missing_tail: Vec<OsString> = Vec::new();
+            while anc.file_name().is_some() {
+                match fs::symlink_metadata(&anc) {
+                    Ok(_) => break,
+                    Err(ne) if ne.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(name) = anc.file_name() {
+                            missing_tail.push(name.to_os_string());
+                        }
+                        anc.pop();
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "Invalid directory '{}' for `{}`: {}",
+                            dir.display(),
+                            label,
+                            err
+                        ));
+                    }
+                }
+            }
+            let anc_meta = fs::metadata(&anc).map_err(|err| {
+                format!(
+                    "Invalid directory '{}' for `{}`: {}",
+                    dir.display(),
+                    label,
+                    err
+                )
+            })?;
+            if !anc_meta.is_dir() {
+                return Err(format!(
+                    "Invalid directory '{}' for `{}`: ancestor `{}` is not a directory",
+                    dir.display(),
+                    label,
+                    anc.display()
+                ));
+            }
+            let mut resolved = fs::canonicalize(&anc).map_err(|err| {
+                format!(
+                    "Invalid directory '{}' for `{}`: unable to canonicalize ancestor: {}",
+                    dir.display(),
+                    label,
+                    err
+                )
+            })?;
+            for seg in missing_tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            Ok(resolved)
+        }
+        Err(err) => Err(format!(
+            "Invalid directory '{}' for `{}`: {}",
+            dir.display(),
+            label,
+            err
+        )),
+    }
+}
+
+/// Validates an absolute environment directory candidate (`XDG_CACHE_HOME` or
+/// `HOME`): must be non-empty, absolute, free of NUL bytes and `..` segments,
+/// and not a leaf symlink or non-directory file. Returns `None` so invalid
+/// ambient values fail closed or fall through cleanly.
+fn validate_absolute_env_dir(label: &str, dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() || !dir.is_absolute() || path_contains_nul(dir) {
+        return None;
+    }
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    validate_cache_base_dir(label, dir, None).ok()
+}
+
+/// Validates an `XDG_CACHE_HOME` candidate per XDG Base Directory rules:
+/// must be non-empty, absolute, free of NUL bytes and `..` segments, and not
+/// a leaf symlink or non-directory file. Returns `None` so invalid/relative
+/// ambient `XDG_CACHE_HOME` values fall through cleanly to the fallback cache.
+fn validate_xdg_cache_base(dir: &Path) -> Option<PathBuf> {
+    validate_absolute_env_dir("XDG_CACHE_HOME", dir)
+}
+
+/// Validates an explicit `--cache-dir` CLI flag value upfront (even when
+/// executing a standalone `.kk` script) so invalid paths fail immediately.
+pub(crate) fn validate_cache_dir_flag(dir: &Path) -> Result<PathBuf, String> {
+    validate_cache_base_dir("--cache-dir", dir, None)
+}
+
+/// Resolves the persistent bytecode cache directory for `kk run`, returning
+/// `Ok(None)` when caching is disabled (`--no-cache`).
+///
+/// Precedence:
+/// 1. `no_cache` -> `Ok(None)` (read/write zero cache files).
+/// 2. `cli_cache_dir` (`--cache-dir <DIR>`) -> validated directory namespaced
+///    by 16-hex SHA-256 of canonical `lock_root`.
+/// 3. Non-empty `KK_CACHE_DIR` -> validated directory namespaced by the same
+///    16-hex `lock_root` digest.
+/// 4. Valid absolute `XDG_CACHE_HOME` (non-empty, no NUL, no `..`, not a leaf
+///    symlink) -> `<XDG_CACHE_HOME>/kikkoscript/umibudo-cache/<repo_hash>`.
+/// 5. Fallback -> `<lock_root>/.umibudo/cache`.
+pub(crate) fn resolve_cache_dir(
+    cli_cache_dir: Option<&Path>,
+    no_cache: bool,
+    lock_root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let kk_cache_dir = std::env::var_os("KK_CACHE_DIR");
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    resolve_cache_dir_with_env(
+        cli_cache_dir,
+        no_cache,
+        lock_root,
+        kk_cache_dir.as_deref(),
+        xdg_cache_home.as_deref(),
+        None,
+    )
+}
+
+/// Injectable variant of [`resolve_cache_dir`] for deterministic unit tests
+/// without mutating process environment variables.
+pub(crate) fn resolve_cache_dir_with_env(
+    cli_cache_dir: Option<&Path>,
+    no_cache: bool,
+    lock_root: &Path,
+    kk_cache_dir: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    cwd_override: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if no_cache {
+        if cli_cache_dir.is_some() {
+            return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk run`".to_string());
+        }
+        return Ok(None);
+    }
+
+    if let Some(dir) = cli_cache_dir {
+        let base = validate_cache_base_dir("--cache-dir", dir, cwd_override)?;
+        let namespaced = base.join(repo_cache_namespace(lock_root));
+        verify_optional_real_dir(&namespaced)?;
+        return Ok(Some(namespaced));
+    }
+
+    if let Some(raw) = kk_cache_dir.filter(|v| !v.is_empty()) {
+        let base = validate_cache_base_dir("KK_CACHE_DIR", Path::new(raw), cwd_override)?;
+        let namespaced = base.join(repo_cache_namespace(lock_root));
+        verify_optional_real_dir(&namespaced)?;
+        return Ok(Some(namespaced));
+    }
+
+    if let Some(raw) = xdg_cache_home.filter(|v| !v.is_empty()) {
+        if let Some(xdg_base) = validate_xdg_cache_base(Path::new(raw)) {
+            let repo_hash = repo_cache_namespace(lock_root);
+            return Ok(Some(
+                xdg_base
+                    .join(XDG_APP_DIR)
+                    .join(XDG_CACHE_SUBDIR)
+                    .join(repo_hash),
+            ));
+        }
+    }
+
+    Ok(Some(
+        strip_trailing_slashes(lock_root)
+            .join(UMIBUDO_DIR)
+            .join(CACHE_SUBDIR),
+    ))
+}
+
+fn verify_optional_real_dir(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "Security error: `{}` must be a real directory (not a symlink)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Splits a cache root directory into `(anchor, subpath)` so every segment in
+/// `subpath` (from `anchor` down to `cache_dir`) is verified against symlinks
+/// on every load and created step-by-step via [`ensure_real_dir`] on store.
+fn split_cache_anchor(cache_dir: &Path) -> (PathBuf, Vec<OsString>) {
+    let clean = strip_trailing_slashes(cache_dir);
+    let mut cur = clean.clone();
+    let mut tail_rev: Vec<OsString> = Vec::new();
+
+    // Walk up through any components that do not exist yet.
+    while cur.file_name().is_some() {
+        match fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cur.file_name() {
+                    tail_rev.push(name.to_os_string());
+                }
+                cur.pop();
+            }
+            _ => break,
+        }
+    }
+
+    // Always include at least the leaf segment when present so leaf symlinks
+    // are refused even when `cache_dir` already exists on disk.
+    if tail_rev.is_empty() && cur.file_name().is_some() {
+        if let Some(name) = cur.file_name() {
+            tail_rev.push(name.to_os_string());
+        }
+        cur.pop();
+    }
+
+    // Also keep known multi-segment cache suffixes (`.umibudo/cache` and
+    // `kikkoscript/umibudo-cache/<16-hex>`) inside `subpath` so swapping an
+    // intermediate cache directory for a symlink after initial creation is
+    // still detected on every read and write.
+    let min_checked_segments = {
+        let mut names: Vec<&OsStr> = Vec::new();
+        let mut probe = clean.as_path();
+        for _ in 0..3 {
+            if let Some(n) = probe.file_name() {
+                names.push(n);
+                match probe.parent() {
+                    Some(p) => probe = p,
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        if names.len() >= 3
+            && is_16_lower_hex(names[0])
+            && names[1] == OsStr::new(XDG_CACHE_SUBDIR)
+            && names[2] == OsStr::new(XDG_APP_DIR)
+        {
+            3
+        } else if names.len() >= 2
+            && names[0] == OsStr::new(CACHE_SUBDIR)
+            && names[1] == OsStr::new(UMIBUDO_DIR)
+        {
+            2
+        } else {
+            1
+        }
+    };
+
+    while tail_rev.len() < min_checked_segments && cur.file_name().is_some() {
+        if let Some(name) = cur.file_name() {
+            tail_rev.push(name.to_os_string());
+        }
+        cur.pop();
+    }
+
+    tail_rev.reverse();
+    (cur, tail_rev)
+}
+
 /// Cached result of statically checking and linting a package module tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckCacheEntry {
@@ -280,22 +726,47 @@ pub struct CheckCacheEntry {
     pub warnings: Vec<(String, DiagnosticInfo)>,
 }
 
-/// Persistent on-disk cache rooted at `<lock_root>/.umibudo/cache/`,
-/// cryptographically authenticated with a user-private local HMAC-SHA256 key
-/// stored outside the workspace so attacker-shipped `.umibudo/cache/` files
-/// cannot poison `kk run`, `kk build`, or `kk check`.
+/// Persistent on-disk cache rooted at `<lock_root>/.umibudo/cache/` or an
+/// explicit external cache directory, cryptographically authenticated with a
+/// user-private local HMAC-SHA256 key stored outside the workspace so
+/// attacker-shipped cache files cannot poison `kk run`, `kk build`, or `kk check`.
 #[derive(Debug, Clone)]
 pub struct PersistentCache {
-    lock_root: PathBuf,
+    anchor: PathBuf,
+    subpath: Vec<OsString>,
+    cache_dir: PathBuf,
     auth_key: [u8; 32],
 }
 
 impl PersistentCache {
     pub fn new(lock_root: PathBuf) -> Self {
+        let anchor = strip_trailing_slashes(&lock_root);
+        let cache_dir = anchor.join(UMIBUDO_DIR).join(CACHE_SUBDIR);
         Self {
-            lock_root,
+            anchor,
+            subpath: vec![OsString::from(UMIBUDO_DIR), OsString::from(CACHE_SUBDIR)],
+            cache_dir,
             auth_key: local_cache_auth_key(),
         }
+    }
+
+    /// Creates a persistent cache rooted directly at `cache_dir`, verifying
+    /// and creating missing directory segments step-by-step without symlink
+    /// traversal.
+    pub fn with_cache_dir(cache_dir: PathBuf) -> Self {
+        let clean = strip_trailing_slashes(&cache_dir);
+        let (anchor, subpath) = split_cache_anchor(&clean);
+        Self {
+            anchor,
+            subpath,
+            cache_dir: clean,
+            auth_key: local_cache_auth_key(),
+        }
+    }
+
+    /// Returns the active cache root directory path.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     /// Formats a 32-byte [`ModuleId`] as lowercase 64-character hex.
@@ -331,51 +802,41 @@ impl PersistentCache {
         compute_module_node_id(module, allow_user_macros, &env_fp, false)
     }
 
-    /// Verifies that `<lock_root>/.umibudo` and `<lock_root>/.umibudo/cache`
-    /// (if present) are real directories rather than symlinks.
-    pub fn verify_cache_root_not_symlink(lock_root: &Path) -> Result<(), String> {
-        let clean_root = strip_trailing_slashes(lock_root);
-        let umibudo = clean_root.join(UMIBUDO_DIR);
-        if let Ok(meta) = fs::symlink_metadata(&umibudo) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(format!(
-                    "Security error: `{}` must be a real directory (not a symlink)",
-                    umibudo.display()
-                ));
-            }
-        }
-        let cache = umibudo.join(CACHE_SUBDIR);
-        if let Ok(meta) = fs::symlink_metadata(&cache) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(format!(
-                    "Security error: `{}` must be a real directory (not a symlink)",
-                    cache.display()
-                ));
-            }
+    fn verify_cache_dir_not_symlink(&self) -> Result<(), String> {
+        verify_optional_real_dir(&self.anchor)?;
+        let mut cur = self.anchor.clone();
+        for seg in &self.subpath {
+            cur.push(seg);
+            verify_optional_real_dir(&cur)?;
         }
         Ok(())
     }
 
     fn subdir_path(&self, kind: &str) -> PathBuf {
-        self.lock_root.join(UMIBUDO_DIR).join(CACHE_SUBDIR).join(kind)
+        self.cache_dir().join(kind)
     }
 
     fn ensure_safe_subdir(&self, kind: &str) -> Result<PathBuf, String> {
-        Self::verify_cache_root_not_symlink(&self.lock_root)?;
-        let umibudo = self.lock_root.join(UMIBUDO_DIR);
-        ensure_real_dir(&umibudo)?;
-        let cache = umibudo.join(CACHE_SUBDIR);
-        ensure_real_dir(&cache)?;
-        let sub = cache.join(kind);
-        ensure_real_dir(&sub)?;
-        Ok(sub)
+        self.verify_cache_dir_not_symlink()?;
+        let mut cur = self.anchor.clone();
+        if self.subpath.is_empty() {
+            ensure_real_dir(&cur)?;
+        } else {
+            for seg in &self.subpath {
+                cur.push(seg);
+                ensure_real_dir(&cur)?;
+            }
+        }
+        cur.push(kind);
+        ensure_real_dir(&cur)?;
+        Ok(cur)
     }
 
     /// Loads a previously cached static check entry if present, HMAC-verified
     /// against this user's private local cache key, and schema-valid.
     /// Returns `None` on cache miss or any authenticity/integrity mismatch.
     pub fn load_check(&self, key: ModuleId) -> Option<CheckCacheEntry> {
-        Self::verify_cache_root_not_symlink(&self.lock_root).ok()?;
+        self.verify_cache_dir_not_symlink().ok()?;
         let sub = self.subdir_path(CHECK_DIR);
         let sub_meta = fs::symlink_metadata(&sub).ok()?;
         if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_dir() {
@@ -392,7 +853,7 @@ impl PersistentCache {
             &self.auth_key,
             &[b"umibudo-check-v1\0", key_hex.as_bytes(), b"\0", payload.as_bytes()],
         );
-        if !ct_eq_32(&stored_mac, &expected_mac) {
+        if !ct_eq(&stored_mac, &expected_mac) {
             return None;
         }
         let val = ii::parse(payload).ok()?;
@@ -419,10 +880,10 @@ impl PersistentCache {
     }
 
     /// Loads a locally HMAC-authenticated, verified `.kkb` v2 [`HostBytecode`]
-    /// from `.umibudo/cache/kkb/`. Returns `None` on cache miss, symlink,
+    /// from `<cache_root>/kkb/`. Returns `None` on cache miss, symlink,
     /// missing/invalid HMAC, or SHA-256/verifier failure.
     pub fn load_bytecode(&self, key: ModuleId, untrusted: bool) -> Option<HostBytecode> {
-        Self::verify_cache_root_not_symlink(&self.lock_root).ok()?;
+        self.verify_cache_dir_not_symlink().ok()?;
         let sub = self.subdir_path(KKB_DIR);
         let sub_meta = fs::symlink_metadata(&sub).ok()?;
         if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_dir() {
@@ -445,7 +906,7 @@ impl PersistentCache {
             &self.auth_key,
             &[b"umibudo-kkb-v1\0", key_hex.as_bytes(), b"\0", payload],
         );
-        if !ct_eq_32(&stored_mac, &expected_mac) {
+        if !ct_eq(&stored_mac, &expected_mac) {
             return None;
         }
         if untrusted {
@@ -455,7 +916,7 @@ impl PersistentCache {
         }
     }
 
-    /// Persists HMAC-authenticated `.kkb` v2 bytecode atomically under `.umibudo/cache/kkb/`.
+    /// Persists HMAC-authenticated `.kkb` v2 bytecode atomically under `<cache_root>/kkb/`.
     pub fn store_bytecode(&self, key: ModuleId, bc: &HostBytecode) -> Result<(), String> {
         let sub = self.ensure_safe_subdir(KKB_DIR)?;
         let key_hex = Self::id_hex(key);
@@ -473,7 +934,7 @@ impl PersistentCache {
     }
 
     /// Persists portable [`ModuleInterface`] summaries from a [`ModuleCache`]
-    /// into `.umibudo/cache/iface/<module_id>.ii`.
+    /// into `<cache_root>/iface/<module_id>.ii`.
     pub fn store_module_interfaces(&self, cache: &ModuleCache) -> Result<usize, String> {
         if cache.is_empty() {
             return Ok(0);
@@ -559,8 +1020,25 @@ fn ensure_real_dir(dir: &Path) -> Result<(), String> {
             }
             Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(dir)
-            .map_err(|err| format!("Could not create cache directory `{}`: {}", dir.display(), err)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(dir)
+                    .map_err(|err| format!("Could not inspect `{}`: {}", dir.display(), err))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Security error: `{}` must be a real directory (not a symlink)",
+                        dir.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) => Err(format!(
+                "Could not create cache directory `{}`: {}",
+                dir.display(),
+                err
+            )),
+        },
         Err(e) => Err(format!("Could not inspect `{}`: {}", dir.display(), e)),
     }
 }
@@ -845,5 +1323,321 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cache_dir_precedence_namespacing_and_symlink_safety() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_root("resolve_precedence");
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        let cli_dir = base.join("cli_cache");
+        let env_dir = base.join("env_cache");
+        let xdg_dir = base.join("xdg_cache");
+        let real_mount = base.join("real_mount");
+        let sub_under_mount = real_mount.join("sub");
+        for d in [&repo_a, &repo_b, &cli_dir, &env_dir, &xdg_dir, &sub_under_mount] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let reg_file = base.join("regular_file");
+        fs::write(&reg_file, "x").unwrap();
+        let sym_leaf = base.join("sym_leaf");
+        symlink(&cli_dir, &sym_leaf).unwrap();
+        let sym_mount = base.join("sym_mount");
+        symlink(&real_mount, &sym_mount).unwrap();
+
+        let hash_a = repo_cache_namespace(&repo_a);
+        let hash_b = repo_cache_namespace(&repo_b);
+        assert_eq!(hash_a.len(), 16);
+        assert_ne!(hash_a, hash_b);
+
+        // 1. `--no-cache` returns `Ok(None)` even when env vars are set, and rejects `--cache-dir`.
+        assert_eq!(
+            resolve_cache_dir_with_env(
+                None,
+                true,
+                &repo_a,
+                Some(env_dir.as_os_str()),
+                Some(xdg_dir.as_os_str()),
+                None,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(resolve_cache_dir_with_env(
+            Some(&cli_dir),
+            true,
+            &repo_a,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        // 2. `--cache-dir` takes precedence over `KK_CACHE_DIR` and `XDG_CACHE_HOME`.
+        let canon_cli = fs::canonicalize(&cli_dir).unwrap();
+        let from_cli_a = resolve_cache_dir_with_env(
+            Some(&cli_dir),
+            false,
+            &repo_a,
+            Some(env_dir.as_os_str()),
+            Some(xdg_dir.as_os_str()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let from_cli_b = resolve_cache_dir_with_env(
+            Some(&cli_dir),
+            false,
+            &repo_b,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_cli_a, canon_cli.join(&hash_a));
+        assert_eq!(from_cli_b, canon_cli.join(&hash_b));
+        assert_ne!(from_cli_a, from_cli_b);
+
+        // 3. `KK_CACHE_DIR` beats `XDG_CACHE_HOME`; empty `KK_CACHE_DIR` falls through to `XDG_CACHE_HOME`.
+        let canon_env = fs::canonicalize(&env_dir).unwrap();
+        let from_kk_env = resolve_cache_dir_with_env(
+            None,
+            false,
+            &repo_a,
+            Some(env_dir.as_os_str()),
+            Some(xdg_dir.as_os_str()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_kk_env, canon_env.join(&hash_a));
+
+        // 4. Valid absolute `XDG_CACHE_HOME` resolves to `<xdg>/kikkoscript/umibudo-cache/<hash>`.
+        let canon_xdg = fs::canonicalize(&xdg_dir).unwrap();
+        let from_xdg = resolve_cache_dir_with_env(
+            None,
+            false,
+            &repo_a,
+            Some(OsStr::new("")),
+            Some(xdg_dir.as_os_str()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            from_xdg,
+            canon_xdg
+                .join(XDG_APP_DIR)
+                .join(XDG_CACHE_SUBDIR)
+                .join(&hash_a)
+        );
+
+        // Invalid `XDG_CACHE_HOME` (relative, `..`, NUL, or leaf symlink) falls back to `<lock_root>/.umibudo/cache`.
+        let fallback_expected = repo_a.join(UMIBUDO_DIR).join(CACHE_SUBDIR);
+        for bad_xdg in [
+            OsStr::new("relative/xdg"),
+            OsStr::new("/tmp/a/../b"),
+            OsStr::new("/tmp/a\0b"),
+            sym_leaf.as_os_str(),
+            reg_file.as_os_str(),
+        ] {
+            let resolved = resolve_cache_dir_with_env(
+                None,
+                false,
+                &repo_a,
+                None,
+                Some(bad_xdg),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(resolved, fallback_expected);
+        }
+
+        // 5. Fallback when no CLI flag or env vars are set.
+        assert_eq!(
+            resolve_cache_dir_with_env(None, false, &repo_a, None, None, None)
+                .unwrap()
+                .unwrap(),
+            fallback_expected
+        );
+
+        // Validation rules on `--cache-dir` and `KK_CACHE_DIR`:
+        // - reject empty, NUL, `..`, leaf symlink (with/without trailing slash), regular file,
+        //   and relative intermediate symlinks.
+        for bad in [
+            PathBuf::from(""),
+            PathBuf::from("/tmp/a\0b"),
+            cli_dir.join(".."),
+            sym_leaf.clone(),
+            PathBuf::from(format!("{}/", sym_leaf.display())),
+            reg_file.clone(),
+        ] {
+            assert!(
+                resolve_cache_dir_with_env(Some(&bad), false, &repo_a, None, None, None).is_err(),
+                "expected error for --cache-dir {}",
+                bad.display()
+            );
+        }
+        assert!(resolve_cache_dir_with_env(
+            Some(Path::new("sym_mount/sub")),
+            false,
+            &repo_a,
+            None,
+            None,
+            Some(&base),
+        )
+        .is_err());
+        assert!(resolve_cache_dir_with_env(
+            None,
+            false,
+            &repo_a,
+            Some(sym_leaf.as_os_str()),
+            None,
+            None,
+        )
+        .is_err());
+
+        // - tolerate OS ancestor symlinks on absolute paths (canonicalized once).
+        let canon_sub = fs::canonicalize(&sub_under_mount).unwrap();
+        assert_eq!(
+            resolve_cache_dir_with_env(
+                Some(&sym_mount.join("sub")),
+                false,
+                &repo_a,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap(),
+            canon_sub.join(&hash_a)
+        );
+
+        // - allow non-existent nested cache directory created safely by `PersistentCache::with_cache_dir`.
+        let nested_new = base.join("fresh_parent/nested_cache");
+        let resolved_new = resolve_cache_dir_with_env(
+            Some(&nested_new),
+            false,
+            &repo_a,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let ext_cache = PersistentCache::with_cache_dir(resolved_new.clone());
+        assert_eq!(ext_cache.cache_dir(), resolved_new.as_path());
+        let mod_root = Module::from_parts(Source::named("40 + 2\n", "src/main.kk"), vec![]);
+        let key = PersistentCache::compute_module_tree_key(&mod_root, Edition::E2026, true, b"ext");
+        let mut mod_cache = ModuleCache::new();
+        let bc = Host::new()
+            .compile_module_bytecode_with_cache(&mod_root, &mut mod_cache)
+            .unwrap();
+        ext_cache.store_bytecode(key, &bc).expect("store in external cache");
+        let loaded = ext_cache.load_bytecode(key, false).expect("load from external cache");
+        assert_eq!(Host::new().run_bytecode(loaded).unwrap(), kikkoscript::Data::Integer(42));
+        assert!(!repo_a.join(UMIBUDO_DIR).exists());
+
+        // - swapping `<xdg>/kikkoscript/umibudo-cache` to a symlink is rejected by `PersistentCache::with_cache_dir`.
+        let xdg_tamper = base.join("xdg_tamper");
+        fs::create_dir_all(xdg_tamper.join(XDG_APP_DIR)).unwrap();
+        symlink(&cli_dir, xdg_tamper.join(XDG_APP_DIR).join(XDG_CACHE_SUBDIR)).unwrap();
+        let tamper_dir = xdg_tamper
+            .join(XDG_APP_DIR)
+            .join(XDG_CACHE_SUBDIR)
+            .join(&hash_a);
+        let tamper_cache = PersistentCache::with_cache_dir(tamper_dir);
+        let err = tamper_cache
+            .store_bytecode(key, &bc)
+            .expect_err("symlinked umibudo-cache must be rejected");
+        assert!(err.contains("symlink"), "got: {}", err);
+
+        // - swapping `self.anchor` to a symlink after `with_cache_dir` resolution is
+        //   rejected unconditionally before walking `self.subpath`.
+        let swap_base = base.join("swap_base");
+        let swap_outside = base.join("swap_outside");
+        fs::create_dir_all(&swap_base).unwrap();
+        fs::create_dir_all(&swap_outside).unwrap();
+        let resolved_swap = resolve_cache_dir_with_env(
+            Some(&swap_base),
+            false,
+            &repo_a,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let swap_cache = PersistentCache::with_cache_dir(resolved_swap);
+        fs::remove_dir(&swap_base).unwrap();
+        symlink(&swap_outside, &swap_base).unwrap();
+        let anchor_err = swap_cache
+            .store_bytecode(key, &bc)
+            .expect_err("swapped symlink anchor must be rejected on store");
+        assert!(anchor_err.contains("symlink"), "got: {}", anchor_err);
+        assert!(swap_cache.load_bytecode(key, false).is_none());
+        assert_eq!(fs::read_dir(&swap_outside).unwrap().count(), 0);
+
+        // - `user_private_cache_key_path_with_env` validates both `XDG_CACHE_HOME` and
+        //   `HOME` against relative paths, `..`, NUL, leaf symlinks, and symlink subdirs.
+        let real_home = base.join("real_home");
+        fs::create_dir_all(&real_home).unwrap();
+        let canon_home = fs::canonicalize(&real_home).unwrap();
+        let sym_home = base.join("sym_home");
+        symlink(&real_home, &sym_home).unwrap();
+
+        assert_eq!(
+            user_private_cache_key_path_with_env(Some(xdg_dir.as_os_str()), Some(real_home.as_os_str())),
+            Some(canon_xdg.join(XDG_APP_DIR).join("cache.key"))
+        );
+        assert_eq!(
+            user_private_cache_key_path_with_env(None, Some(real_home.as_os_str())),
+            Some(canon_home.join(".cache").join(XDG_APP_DIR).join("cache.key"))
+        );
+        // Invalid XDG falls through to valid HOME; invalid both yields None.
+        assert_eq!(
+            user_private_cache_key_path_with_env(Some(sym_leaf.as_os_str()), Some(real_home.as_os_str())),
+            Some(canon_home.join(".cache").join(XDG_APP_DIR).join("cache.key"))
+        );
+        for bad_env in [
+            OsStr::new(""),
+            OsStr::new("relative/dir"),
+            OsStr::new("/tmp/a/../b"),
+            OsStr::new("/tmp/a\0b"),
+            sym_home.as_os_str(),
+            reg_file.as_os_str(),
+        ] {
+            assert_eq!(
+                user_private_cache_key_path_with_env(Some(bad_env), Some(bad_env)),
+                None,
+                "invalid env path {:?} must not produce a cache.key path",
+                bad_env
+            );
+        }
+        // Symlinked `<HOME>/.cache` or `<XDG>/kikkoscript` fails closed to None.
+        let home_sym_dotcache = base.join("home_sym_dotcache");
+        fs::create_dir_all(&home_sym_dotcache).unwrap();
+        symlink(&swap_outside, home_sym_dotcache.join(".cache")).unwrap();
+        assert_eq!(
+            user_private_cache_key_path_with_env(None, Some(home_sym_dotcache.as_os_str())),
+            None
+        );
+        let xdg_sym_app = base.join("xdg_sym_app");
+        fs::create_dir_all(&xdg_sym_app).unwrap();
+        symlink(&swap_outside, xdg_sym_app.join(XDG_APP_DIR)).unwrap();
+        assert_eq!(
+            user_private_cache_key_path_with_env(
+                Some(xdg_sym_app.as_os_str()),
+                Some(real_home.as_os_str())
+            ),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

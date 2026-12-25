@@ -13,9 +13,9 @@ use crate::{
     kernel::{
         self,
         ClockMonotonic, ClockNow, ClockSleep, CsprngBytes, Flush, IsTty, OsCwd, OsPid, OsUid,
-        OsUidInfo, OsUmask, OsWhich, ReadLine, ReadStdin, ReadStdinBytes, TermEnterAlt,
-        TermEnterRaw, TermEvent, TermExitAlt, TermExitRaw, TermHideCursor, TermReadEvent,
-        TermShowCursor, TermSize, TermWrite, WriteErr,
+        OsUidInfo, OsUmask, OsWhich, ReadLine, ReadPassword, ReadStdin, ReadStdinBytes,
+        TermEnterAlt, TermEnterRaw, TermEvent, TermExitAlt, TermExitRaw, TermHideCursor,
+        TermReadEvent, TermShowCursor, TermSize, TermWrite, WriteErr,
     },
     vm::fiber::ResumeSignal,
 };
@@ -75,7 +75,12 @@ impl<'a> Host<'a> {
     }
 
     /// Grants bounded standard input reading (`Read-Line`, `Read-Stdin`,
-    /// `Read-Stdin-Bytes`), capped at [`SANDBOX_MAX_READ_BYTES`] bytes per read.
+    /// `Read-Stdin-Bytes`) strictly scoped to `reader`, capped at
+    /// [`SANDBOX_MAX_READ_BYTES`] bytes per read.
+    ///
+    /// Does not implicitly register OS TTY password prompting (`Read-Password`);
+    /// opt in explicitly via [`Host::with_posix_read_password`],
+    /// [`Host::with_posix_read_password_max_bytes`], or [`Host::with_read_password`].
     pub fn with_stdin(self, reader: &'a mut dyn io::BufRead) -> Self {
         self.with_stdin_max_bytes(reader, SANDBOX_MAX_READ_BYTES)
     }
@@ -87,10 +92,28 @@ impl<'a> Host<'a> {
         max_bytes: usize,
     ) -> Self {
         self.caps.stdin = true;
+        let clamped = host_os::clamp_safe_io_bytes(max_bytes);
         let s = self.streams_mut();
         s.stdin_reader = Some(reader);
-        s.stdin_max_bytes = host_os::clamp_safe_io_bytes(max_bytes);
+        s.stdin_max_bytes = clamped;
         self
+    }
+
+    /// Grants echo-off interactive TTY password reading (`Read-Password`,
+    /// backing `std.io.read-password`), bounded to [`host_os::MAX_PASSWORD_BYTES`]
+    /// bytes per prompt and failing closed when stdin is not a TTY.
+    pub fn with_posix_read_password(self) -> Self {
+        self.with_posix_read_password_max_bytes(host_os::MAX_PASSWORD_BYTES)
+    }
+
+    /// Like [`Host::with_posix_read_password`], with an explicit maximum
+    /// password length in bytes.
+    pub fn with_posix_read_password_max_bytes(self, max_bytes: usize) -> Self {
+        let limit = host_os::clamp_safe_io_bytes(max_bytes);
+        self.on_builtin_effect::<ReadPassword, Result<Option<String>, String>, _>(
+            crate::common::effect::READ_PASSWORD_EFFECT_ID,
+            move |ReadPassword(prompt)| Ok(host_os::read_password_tty(&prompt, limit)),
+        )
     }
 
 

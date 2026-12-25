@@ -1,6 +1,7 @@
-//! Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` FIPS 180-4 SHA-256
-//! digest implementation shared by KikkoScript core VM builtins (`sha256-bytes`,
-//! `sha256-hex`) and the Umibudo package lockfile hasher.
+//! Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` FIPS 180-4 SHA-256,
+//! RFC 2104 HMAC-SHA256, and constant-time equality primitives shared by
+//! KikkoScript core VM builtins (`sha256-bytes`, `sha256-hex`, `hmac-sha256`,
+//! `bytes-ct-eq`), jailed file hashing, and the Umibudo package lockfile hasher.
 
 use alloc::string::String;
 
@@ -174,9 +175,87 @@ impl Sha256 {
     }
 }
 
+#[inline]
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = 0;
+    }
+    core::hint::black_box(buf);
+}
+
+/// Computes RFC 2104 HMAC-SHA256 over a sequence of message slices `parts`
+/// using `key` without concatenating the message in memory.
+pub fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut hashed = Sha256::digest_bytes(key);
+        key_block[..32].copy_from_slice(&hashed);
+        zeroize_slice(&mut hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner_digest = inner.finalize_bytes();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    let mac = outer.finalize_bytes();
+
+    zeroize_slice(&mut key_block);
+    zeroize_slice(&mut ipad);
+    zeroize_slice(&mut opad);
+    zeroize_slice(&mut inner_digest);
+    mac
+}
+
+/// Computes RFC 2104 HMAC-SHA256 over `data` using `key`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac_sha256_slices(key, &[data])
+}
+
+/// Constant-time equality comparison over two byte slices.
+///
+/// Returns `false` when lengths differ; otherwise accumulates bitwise XOR
+/// differences across every byte without early exit.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff = core::hint::black_box(diff | (x ^ y));
+    }
+    core::hint::black_box(diff) == 0
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::{string::String, vec};
+
     use super::*;
+
+    fn to_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
 
     #[test]
     fn fips_180_4_test_vectors() {
@@ -202,5 +281,87 @@ mod tests {
         // Raw binary (non-UTF-8) digest round-trips cleanly.
         let raw = Sha256::digest_bytes(&[0xff, 0x00, 0xfe, 0x01]);
         assert_eq!(raw.len(), 32);
+    }
+
+    #[test]
+    fn rfc_4231_hmac_sha256_test_vectors() {
+        // Test Case 1
+        assert_eq!(
+            to_hex(&hmac_sha256(&[0x0bu8; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test Case 2
+        assert_eq!(
+            to_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 3
+        assert_eq!(
+            to_hex(&hmac_sha256(&[0xaau8; 20], &[0xddu8; 50])),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // Test Case 4
+        let tc4_key: [u8; 25] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+        ];
+        assert_eq!(
+            to_hex(&hmac_sha256(&tc4_key, &[0xcdu8; 50])),
+            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        );
+        // Test Case 6: key larger than 64-byte block size
+        assert_eq!(
+            to_hex(&hmac_sha256(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        // Test Case 7: key larger than 64-byte block size with multi-block data
+        assert_eq!(
+            to_hex(&hmac_sha256(
+                &[0xaau8; 131],
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+            )),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        );
+        // Boundary: exact 64-byte key vs 65-byte key (zero-padded vs hashed)
+        let k64 = vec![0x42u8; 64];
+        let mut k65 = vec![0x42u8; 64];
+        k65.push(0x00);
+        assert_ne!(hmac_sha256(&k64, b"msg"), hmac_sha256(&k65, b"msg"));
+
+        // Multi-slice HMAC matches one-shot HMAC for both short and >64-byte keys.
+        assert_eq!(
+            hmac_sha256_slices(b"Jefe", &[b"what do ", b"", b"ya want ", b"for nothing?"]),
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?")
+        );
+        assert_eq!(
+            hmac_sha256_slices(
+                &[0xaau8; 131],
+                &[
+                    b"Test Using Larger Than Block-Size Key - ",
+                    b"Hash Key First",
+                ]
+            ),
+            hmac_sha256(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )
+        );
+    }
+
+    #[test]
+    fn ct_eq_edge_cases() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"kikkoscript", b"kikkoscript"));
+        assert!(!ct_eq(b"", b"a"));
+        assert!(!ct_eq(b"a", b""));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        // Single-bit differences at start, middle, and end.
+        assert!(!ct_eq(&[0x00, 0x55, 0xaa, 0xff], &[0x01, 0x55, 0xaa, 0xff]));
+        assert!(!ct_eq(&[0x00, 0x55, 0xaa, 0xff], &[0x00, 0x55, 0xab, 0xff]));
+        assert!(!ct_eq(&[0x00, 0x55, 0xaa, 0xff], &[0x00, 0x55, 0xaa, 0xfe]));
+        assert!(ct_eq(&[0x00, 0x55, 0xaa, 0xff], &[0x00, 0x55, 0xaa, 0xff]));
     }
 }

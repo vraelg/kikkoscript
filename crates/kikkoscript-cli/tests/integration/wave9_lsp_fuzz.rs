@@ -355,8 +355,10 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
     )
     .unwrap();
 
-    // Warm victim cache (creates victim HMAC key and `.umibudo/cache/kkb/*.kkb`).
+    // Warm victim cache (creates victim HMAC key and XDG `umibudo-cache/<hash>/kkb/*.kkb`
+    // without touching `app/.umibudo/`).
     let warm = r1_kk()
+        .env_remove("KK_CACHE_DIR")
         .env("XDG_CACHE_HOME", &victim_xdg)
         .args(["run"])
         .arg(&app)
@@ -364,9 +366,14 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
         .unwrap();
     assert!(warm.status.success());
     assert_eq!(String::from_utf8_lossy(&warm.stdout), "real-output\n");
+    assert!(
+        !app.join(".umibudo").exists(),
+        "XDG_CACHE_HOME run must keep source repo free of .umibudo/"
+    );
 
     // Warm attacker cache under a DIFFERENT `XDG_CACHE_HOME` key to obtain valid `.kkb` v2 bytes.
     let evil_warm = r1_kk()
+        .env_remove("KK_CACHE_DIR")
         .env("XDG_CACHE_HOME", &attacker_xdg)
         .args(["run"])
         .arg(&evil)
@@ -375,18 +382,25 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
     assert!(evil_warm.status.success());
     assert_eq!(String::from_utf8_lossy(&evil_warm.stdout), "FORGED-CACHE\n");
 
-    let victim_kkb_path = fs::read_dir(app.join(".umibudo/cache/kkb"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("kkb"))
-        .expect("victim kkb cache file");
-    let attacker_kkb_path = fs::read_dir(evil.join(".umibudo/cache/kkb"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("kkb"))
-        .expect("attacker kkb cache file");
+    let find_first_kkb = |xdg: &std::path::Path| -> std::path::PathBuf {
+        let umibudo_cache = xdg.join("kikkoscript/umibudo-cache");
+        for repo_entry in fs::read_dir(&umibudo_cache).unwrap().flatten() {
+            let kkb_dir = repo_entry.path().join("kkb");
+            if let Ok(entries) = fs::read_dir(&kkb_dir) {
+                if let Some(found) = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.extension().and_then(|s| s.to_str()) == Some("kkb"))
+                {
+                    return found;
+                }
+            }
+        }
+        panic!("expected kkb cache file under {}", umibudo_cache.display());
+    };
+
+    let victim_kkb_path = find_first_kkb(&victim_xdg);
+    let attacker_kkb_path = find_first_kkb(&attacker_xdg);
     let attacker_signed_bytes = fs::read(&attacker_kkb_path).unwrap();
     assert!(
         attacker_signed_bytes.starts_with(b"KKBCACHE\x01"),
@@ -397,6 +411,7 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
     // Attack 1: overwrite victim cache with raw unauthenticated `.kkb` v2 bytes.
     fs::write(&victim_kkb_path, raw_forged_kkb).unwrap();
     let run_raw = r1_kk()
+        .env_remove("KK_CACHE_DIR")
         .env("XDG_CACHE_HOME", &victim_xdg)
         .args(["run"])
         .arg(&app)
@@ -412,6 +427,7 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
     // Attack 2: overwrite victim cache with `.kkb` signed under attacker's distinct key.
     fs::write(&victim_kkb_path, &attacker_signed_bytes).unwrap();
     let run_wrong_key = r1_kk()
+        .env_remove("KK_CACHE_DIR")
         .env("XDG_CACHE_HOME", &victim_xdg)
         .args(["run"])
         .arg(&app)

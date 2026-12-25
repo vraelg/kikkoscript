@@ -192,6 +192,15 @@ impl Fiber {
                 let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
                 Ok(BuiltinOutcome::Value(Data::bytes(out)))
             }
+            Builtin::BytesCtEq => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "bytes-ct-eq")?;
+                let a = expect_bytes(span, a_data, "bytes-ct-eq")?;
+                let b = expect_bytes(span, b_data, "bytes-ct-eq")?;
+                self.charge_work_steps(a.len().min(b.len()).saturating_add(64))?;
+                Ok(BuiltinOutcome::Value(Data::Boolean(
+                    crate::common::sha256::ct_eq(&a, &b),
+                )))
+            }
             Builtin::BytesToHex => {
                 let buf = expect_bytes(span, arg, "bytes-to-hex")?;
                 self.charge_work_steps(buf.len())?;
@@ -203,6 +212,35 @@ impl Fiber {
                     out.push(HEX[(b & 0x0f) as usize] as char);
                 }
                 Ok(BuiltinOutcome::Value(Data::string(out)))
+            }
+            Builtin::Base64Encode => {
+                let buf = expect_bytes(span, arg, "base64-encode")?;
+                self.charge_work_steps(buf.len())?;
+                let Some(out_len) = buf.len().div_ceil(3).checked_mul(4) else {
+                    return Err(Trace::error(
+                        "Resource",
+                        "`base64-encode` output length overflowed",
+                        vec![span.clone()],
+                    ));
+                };
+                self.charge_bytes(out_len)?;
+                let out = encode_base64_rfc4648(&buf, out_len);
+                Ok(BuiltinOutcome::Value(Data::string(out)))
+            }
+            Builtin::Base64Decode => {
+                let s = expect_str_ref(span, &arg, "base64-decode")?;
+                self.charge_work_steps(s.len())?;
+                match validate_base64_rfc4648(s.as_bytes()) {
+                    Ok(decoded_len) => {
+                        self.charge_bytes(decoded_len)?;
+                        let out = decode_base64_rfc4648_unchecked(s.as_bytes(), decoded_len);
+                        Ok(BuiltinOutcome::Value(Data::label("Ok", Data::bytes(out))))
+                    }
+                    Err(msg) => {
+                        self.charge_bytes(msg.len())?;
+                        Ok(BuiltinOutcome::Value(Data::label("Err", Data::string(msg))))
+                    }
+                }
             }
             Builtin::Sha256Bytes => {
                 let buf = expect_bytes(span, arg, "sha256-bytes")?;
@@ -217,6 +255,16 @@ impl Fiber {
                 self.charge_bytes(64)?;
                 let hex = crate::common::sha256::Sha256::digest_hex(&buf);
                 Ok(BuiltinOutcome::Value(Data::string(hex)))
+            }
+            Builtin::HmacSha256 => {
+                let (key_data, msg_data) = expect_tuple2(span, arg, "hmac-sha256")?;
+                let key = expect_bytes(span, key_data, "hmac-sha256")?;
+                let msg = expect_bytes(span, msg_data, "hmac-sha256")?;
+                let work = key.len().saturating_add(msg.len()).saturating_add(128);
+                self.charge_work_steps(work)?;
+                self.charge_bytes(32)?;
+                let mac = crate::common::sha256::hmac_sha256(&key, &msg);
+                Ok(BuiltinOutcome::Value(Data::bytes(mac.to_vec())))
             }
             Builtin::BytesFromHex => {
                 let s = expect_str_ref(span, &arg, "bytes-from-hex")?;
@@ -312,4 +360,141 @@ impl Fiber {
             _ => unreachable!("non-bytes builtin routed to bytes"),
         }
     }
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+const BASE64_INVALID: u8 = 0xff;
+
+const BASE64_DECODE_LUT: [u8; 256] = {
+    let mut lut = [BASE64_INVALID; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        lut[BASE64_ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    lut
+};
+
+fn encode_base64_rfc4648(input: &[u8], out_len: usize) -> String {
+    let mut out = String::with_capacity(out_len);
+    let mut chunks = input.chunks_exact(3);
+    for c in &mut chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [b0] => {
+            let n = (*b0 as u32) << 16;
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = ((*b0 as u32) << 16) | ((*b1 as u32) << 8);
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => unreachable!("chunks_exact(3) remainder length is strictly < 3"),
+    }
+    debug_assert_eq!(out.len(), out_len);
+    out
+}
+
+/// Validates strict RFC 4648 standard Base64 without allocating any output
+/// buffer, returning the exact decoded byte length on success.
+fn validate_base64_rfc4648(raw: &[u8]) -> Result<usize, String> {
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    if raw.len() % 4 != 0 {
+        return Err(format!(
+            "Invalid Base64 input length {} (must be a multiple of 4)",
+            raw.len()
+        ));
+    }
+    let last_offset = raw.len() - 4;
+    let mut pad = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let is_last = i == last_offset;
+        if BASE64_DECODE_LUT[raw[i] as usize] == BASE64_INVALID {
+            return Err(format!("Invalid Base64 character at offset {}", i));
+        }
+        let b1 = BASE64_DECODE_LUT[raw[i + 1] as usize];
+        if b1 == BASE64_INVALID {
+            return Err(format!("Invalid Base64 character at offset {}", i + 1));
+        }
+        if raw[i + 2] == b'=' {
+            if !is_last || raw[i + 3] != b'=' {
+                return Err(format!("Invalid Base64 padding at offset {}", i + 2));
+            }
+            if (b1 & 0x0f) != 0 {
+                return Err(format!(
+                    "Non-canonical Base64 trailing bits before `==` at offset {}",
+                    i + 1
+                ));
+            }
+            pad = 2;
+        } else {
+            let b2 = BASE64_DECODE_LUT[raw[i + 2] as usize];
+            if b2 == BASE64_INVALID {
+                return Err(format!("Invalid Base64 character at offset {}", i + 2));
+            }
+            if raw[i + 3] == b'=' {
+                if !is_last {
+                    return Err(format!("Invalid Base64 padding at offset {}", i + 3));
+                }
+                if (b2 & 0x03) != 0 {
+                    return Err(format!(
+                        "Non-canonical Base64 trailing bits before `=` at offset {}",
+                        i + 2
+                    ));
+                }
+                pad = 1;
+            } else if BASE64_DECODE_LUT[raw[i + 3] as usize] == BASE64_INVALID {
+                return Err(format!("Invalid Base64 character at offset {}", i + 3));
+            }
+        }
+        i += 4;
+    }
+    Ok((raw.len() / 4) * 3 - pad)
+}
+
+/// Decodes a pre-validated RFC 4648 Base64 byte slice into `Vec<u8>` of exact
+/// pre-computed length `decoded_len`.
+fn decode_base64_rfc4648_unchecked(raw: &[u8], decoded_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(decoded_len);
+    for chunk in raw.chunks_exact(4) {
+        let b0 = BASE64_DECODE_LUT[chunk[0] as usize];
+        let b1 = BASE64_DECODE_LUT[chunk[1] as usize];
+        debug_assert_ne!(b0, BASE64_INVALID);
+        debug_assert_ne!(b1, BASE64_INVALID);
+        if chunk[2] == b'=' {
+            out.push((b0 << 2) | (b1 >> 4));
+        } else if chunk[3] == b'=' {
+            let b2 = BASE64_DECODE_LUT[chunk[2] as usize];
+            debug_assert_ne!(b2, BASE64_INVALID);
+            out.push((b0 << 2) | (b1 >> 4));
+            out.push((b1 << 4) | (b2 >> 2));
+        } else {
+            let b2 = BASE64_DECODE_LUT[chunk[2] as usize];
+            let b3 = BASE64_DECODE_LUT[chunk[3] as usize];
+            debug_assert_ne!(b2, BASE64_INVALID);
+            debug_assert_ne!(b3, BASE64_INVALID);
+            out.push((b0 << 2) | (b1 >> 4));
+            out.push((b1 << 4) | (b2 >> 2));
+            out.push((b2 << 6) | b3);
+        }
+    }
+    debug_assert_eq!(out.len(), decoded_len);
+    out
 }

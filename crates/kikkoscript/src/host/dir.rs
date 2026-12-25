@@ -5,10 +5,10 @@ use crate::{
     compat::*,
     host_os::{self, JailedDirCap},
     kernel::{
-        DirCaps, DirChmod, DirList, DirLookup, DirLstat, DirMkdir, DirMkdirAll, DirPathQuery,
-        DirReadBytes, DirReadFile, DirReadlink, DirRemove, DirRemoveAll, DirRename, DirSymlink,
-        DirWriteBytes, DirWriteBytesSync, FsLstat, FsMktempDir, FsStat, MktempDirResult,
-        ReadBytes, ReadFile,
+        DirCaps, DirChmod, DirDowngradeRo, DirList, DirLookup, DirLstat, DirMkdir, DirMkdirAll,
+        DirOpenSub, DirPathQuery, DirReadBytes, DirReadFile, DirReadlink, DirRemove, DirRemoveAll,
+        DirRename, DirSha256Hex, DirStat, DirSymlink, DirWalk, DirWriteBytes, DirWriteBytesSync,
+        FsLstat, FsMktempDir, FsStat, MktempDirResult, ReadBytes, ReadFile,
     },
 };
 
@@ -70,10 +70,11 @@ impl<'a> Host<'a> {
 
     /// Registers the jailed `Dir-Cap` effect handlers (`Dir-Lookup`, `Dir-Caps`,
     /// `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Write-Bytes`,
-    /// `Dir-Write-Bytes-Sync`, `Dir-Lstat`, `Dir-List`, `Dir-Mkdir`,
-    /// `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`, `Dir-Remove-All`,
-    /// `Dir-Path-Query`, `Dir-Symlink`, `Dir-Readlink`, `Dir-Rename`). Called
-    /// automatically by [`Host::with_ro_dir`], [`Host::with_rw_dir`],
+    /// `Dir-Write-Bytes-Sync`, `Dir-Lstat`, `Dir-Stat`, `Dir-List`, `Dir-Walk`,
+    /// `Dir-Mkdir`, `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`,
+    /// `Dir-Remove-All`, `Dir-Path-Query`, `Dir-Symlink`, `Dir-Readlink`,
+    /// `Dir-Rename`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Sha256-Hex`).
+    /// Called automatically by [`Host::with_ro_dir`], [`Host::with_rw_dir`],
     /// [`Host::with_dir_cap_handle`], and [`Host::with_mktemp_dir`].
     pub fn with_dir_cap_handlers(self) -> Self {
         use crate::common::effect as eff_ids;
@@ -302,6 +303,68 @@ impl<'a> Host<'a> {
                     Err(e) => return Ok(Err(e)),
                 };
                 Ok(host_os::rename_jailed(cap, &from, &to))
+            },
+        )
+        .on_builtin_effect::<DirOpenSub, Result<UserDataHandle, String>, _>(
+            eff_ids::DIR_OPEN_SUB_EFFECT_ID,
+            |DirOpenSub { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::open_sub_jailed(cap, &path).map(UserDataHandle::new))
+            },
+        )
+        .on_builtin_effect::<DirDowngradeRo, Result<UserDataHandle, String>, _>(
+            eff_ids::DIR_DOWNGRADE_RO_EFFECT_ID,
+            |DirDowngradeRo(dir)| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::downgrade_ro_jailed(cap).map(UserDataHandle::new))
+            },
+        )
+        .on_builtin_effect::<DirStat, Result<FsStat, String>, _>(
+            eff_ids::DIR_STAT_EFFECT_ID,
+            |DirStat { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::stat_jailed_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                ))
+            },
+        )
+        .on_builtin_effect::<DirWalk, Result<Vec<String>, String>, _>(
+            eff_ids::DIR_WALK_EFFECT_ID,
+            |DirWalk { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::walk_jailed_dir_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                ))
+            },
+        )
+        .on_builtin_effect::<DirSha256Hex, Result<String, String>, _>(
+            eff_ids::DIR_SHA256_HEX_EFFECT_ID,
+            |DirSha256Hex { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::sha256_hex_jailed_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                ))
             },
         )
     }

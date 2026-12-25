@@ -1,7 +1,8 @@
-;;;; Standard I/O, TTY inspection, and clean `defer`-unwinding exit effects (`std.io`).
+;;;; Standard I/O, TTY inspection, echo-off password prompts, and clean
+;;;; `defer`-unwinding exit effects (`std.io`).
 ;;;;
 ;;;; Import with `use std.io.{..}` or
-;;;; `use std.io.{ print, println, eprint, eprintln, flush, read-line, read-stdin, read-stdin-bytes, is-tty, exit, with-io-buffer }`.
+;;;; `use std.io.{ print, println, eprint, eprintln, flush, read-line, read-stdin, read-stdin-bytes, read-password, is-tty, exit, with-io-buffer }`.
 ;;;; Lazily loaded when a script references `std.io` or its stream/exit effects.
 
 effect Write
@@ -10,6 +11,7 @@ effect Flush
 effect Read-Line
 effect Read-Stdin
 effect Read-Stdin-Bytes
+effect Read-Password
 effect Is-Tty
 effect Exit
 
@@ -18,7 +20,7 @@ std = mod do
     io = mod do
         @pub {
             print, println, eprint, eprintln, flush,
-            read-line, read-stdin, read-stdin-bytes,
+            read-line, read-stdin, read-stdin-bytes, read-password,
             is-tty, exit, with-io-buffer,
         }
 
@@ -54,6 +56,12 @@ std = mod do
         read-stdin-bytes :: () -> Result[Bytes, String] can Read-Stdin-Bytes
         read-stdin-bytes = () -> Read-Stdin-Bytes ()
 
+        ;;; Reads a password or passphrase from an interactive terminal with echo
+        ;;; disabled, writing `prompt` to standard error (`Ok None` on EOF,
+        ;;; `Err msg` if stdin is not a TTY or exceeds the host byte cap).
+        read-password :: String -> Result[Option[String], String] can Read-Password
+        read-password = prompt -> Read-Password prompt
+
         ;;; Returns `true` if `:stdin`, `:stdout`, or `:stderr` is attached to an interactive TTY.
         is-tty :: Keyword -> Bool can Is-Tty
         is-tty = stream -> Is-Tty stream
@@ -63,8 +71,9 @@ std = mod do
         exit = (code :: Int) -> Exit code
 
         ;;; Pure zero-`mut` test handler capturing `Write` / `Write-Err` / `Flush`
-        ;;; and replaying `stdin-lines` for `Read-Line` / `Read-Stdin` / `Read-Stdin-Bytes`
-        ;;; (returning `(result, stdout-text, stderr-text)`).
+        ;;; and replaying `stdin-lines` for `Read-Line` / `Read-Stdin` /
+        ;;; `Read-Stdin-Bytes` / `Read-Password` (returning
+        ;;; `(result, stdout-text, stderr-text)`).
         with-io-buffer = stdin-lines thunk -> do
             runner = do
                 on-effect k do
@@ -91,6 +100,14 @@ std = mod do
                     | Read-Stdin-Bytes () -> state -> do
                         (lines, out, err) = state
                         (k.resume (Ok (bytes-from-str (str-join "\n" lines)))) ([], out, err)
+                    end
+                    | Read-Password prompt -> state -> do
+                        (lines, out, err) = state
+                        err2 = err ~ prompt
+                        match lines do
+                            | [] -> (k.resume (Ok None)) ([], out, err2)
+                            | [head, ..tail] -> (k.resume (Ok (Some head))) (tail, out, err2)
+                        end
                     end
                     | Is-Tty _ -> state -> (k.resume false) state
                 end

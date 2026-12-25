@@ -21,6 +21,10 @@ use crate::{
 /// Default VM instruction step budget when `kk run --sandbox` is active.
 pub(crate) const CLI_SANDBOX_STEPS: usize = 5_000_000;
 
+/// Maximum password length in bytes for interactive TTY `Read-Password` prompts
+/// (matching `kikkoscript::host_os::MAX_PASSWORD_BYTES`).
+pub(crate) const CLI_MAX_PASSWORD_BYTES: usize = 4096;
+
 /// `io::Read` + `io::BufRead` adapter over `std::io::stdin()` that locks the
 /// global stdin mutex strictly for each individual OS read and drops it
 /// immediately afterward.
@@ -232,12 +236,19 @@ pub fn run(opts: RunOpts) -> Result<i32, String> {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut stdin_reader = PerCallStdin::new();
+    let allow_posix_read_password = opts.allow_stdin && !opts.sandbox;
     let stdin_opt: Option<&mut dyn io::BufRead> = if opts.allow_stdin {
         Some(&mut stdin_reader)
     } else {
         None
     };
-    match run_with_streams(opts, &mut stdout, &mut stderr, stdin_opt)? {
+    match run_with_streams_inner(
+        opts,
+        &mut stdout,
+        &mut stderr,
+        stdin_opt,
+        allow_posix_read_password,
+    )? {
         RunOutcome::Value(result) => {
             if result != Data::Unit {
                 println!("{}", result);
@@ -258,11 +269,22 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
     }
 }
 
+#[cfg(test)]
 pub fn run_with_streams<'a>(
     opts: RunOpts,
     writer: &'a mut dyn io::Write,
     err_writer: &'a mut dyn io::Write,
     stdin_reader: Option<&'a mut dyn io::BufRead>,
+) -> Result<RunOutcome, String> {
+    run_with_streams_inner(opts, writer, err_writer, stdin_reader, false)
+}
+
+fn run_with_streams_inner<'a>(
+    opts: RunOpts,
+    writer: &'a mut dyn io::Write,
+    err_writer: &'a mut dyn io::Write,
+    stdin_reader: Option<&'a mut dyn io::BufRead>,
+    allow_posix_read_password: bool,
 ) -> Result<RunOutcome, String> {
     if opts.forbid_root {
         enforce_forbid_root(current_os_all_uids().map_err(|e| e.to_string()))?;
@@ -289,6 +311,7 @@ pub fn run_with_streams<'a>(
             (opts.allow_which, "--allow-which"),
             (opts.allow_clock, "--allow-clock"),
             (opts.allow_par, "--allow-par"),
+            (opts.cache_dir.is_some(), "--cache-dir"),
         ] {
             if conflict {
                 return Err(format!(
@@ -297,6 +320,13 @@ pub fn run_with_streams<'a>(
                 ));
             }
         }
+    }
+
+    if opts.no_cache && opts.cache_dir.is_some() {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk run`".to_string());
+    }
+    if let Some(ref cache_dir) = opts.cache_dir {
+        crate::cache::validate_cache_dir_flag(cache_dir)?;
     }
 
     for key in &opts.allow_exec_env {
@@ -358,6 +388,11 @@ pub fn run_with_streams<'a>(
 
     if let Some(reader) = stdin_reader {
         host = host.with_stdin_max_bytes(reader, max_io_bytes);
+        if allow_posix_read_password && !opts.sandbox {
+            host = host.with_posix_read_password_max_bytes(
+                max_io_bytes.min(CLI_MAX_PASSWORD_BYTES),
+            );
+        }
     }
     if opts.allow_term {
         host = host.with_posix_term();
@@ -550,14 +585,18 @@ pub fn run_with_streams<'a>(
         };
         let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
 
-        // Under `--sandbox`, never read from or write to `.umibudo/cache/`.
-        if opts.sandbox {
-            let mut mod_cache = ModuleCache::new();
-            match host.compile_module_bytecode_with_cache(&module, &mut mod_cache) {
-                Ok(bc) => host.run_bytecode(bc),
-                Err(err) => Err(err),
-            }
+        // Under `--sandbox` or `--no-cache`, never read from or write to any
+        // persistent cache directory.
+        let resolved_cache_dir = if opts.sandbox {
+            None
         } else {
+            crate::cache::resolve_cache_dir(
+                opts.cache_dir.as_deref(),
+                opts.no_cache,
+                &ws_ctx.lock_root,
+            )?
+        };
+        if let Some(cache_dir) = resolved_cache_dir {
             // Key persistent bytecode cache by module tree, edition, macro policy,
             // registered effect handlers, and explicit forbid flags (directory
             // capabilities are acquired dynamically via `Dir-Lookup` so the same
@@ -574,7 +613,7 @@ pub fn run_with_streams<'a>(
                 fp.push_str(&eff);
                 fp.push(';');
             }
-            let cache = PersistentCache::new(ws_ctx.lock_root.clone());
+            let cache = PersistentCache::with_cache_dir(cache_dir);
             let key = PersistentCache::compute_module_tree_key(
                 &module,
                 edition,
@@ -593,6 +632,12 @@ pub fn run_with_streams<'a>(
                     }
                     Err(err) => Err(err),
                 }
+            }
+        } else {
+            let mut mod_cache = ModuleCache::new();
+            match host.compile_module_bytecode_with_cache(&module, &mut mod_cache) {
+                Ok(bc) => host.run_bytecode(bc),
+                Err(err) => Err(err),
             }
         }
     };
@@ -1002,6 +1047,25 @@ exit 42
             "hello-stdin:--mode,fast:true\n"
         );
         assert_eq!(String::from_utf8(err_out).unwrap(), "cleanup-ran\n");
+
+        // `run_with_streams` rejects combining `--sandbox` with `--cache-dir`.
+        let sb_cache_err = run_with_streams(
+            RunOpts {
+                path: base.join("cli_app.kk"),
+                sandbox: true,
+                cache_dir: Some(base.clone()),
+                ..RunOpts::default()
+            },
+            &mut Vec::new(),
+            &mut Vec::new(),
+            None,
+        )
+        .expect_err("run_with_streams must reject --sandbox with --cache-dir");
+        assert!(
+            sb_cache_err.contains("Cannot combine `--sandbox` with `--cache-dir`"),
+            "unexpected error: {}",
+            sb_cache_err
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

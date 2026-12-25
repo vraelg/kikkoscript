@@ -2,12 +2,14 @@
 ;;;;
 ;;;; Lazily loaded only when referenced (`std.ii`, `use std.ii.{..}`, or `II`
 ;;;; ADT types). Backed by `#![no_std]` native `.ii` builtins (`ii-parse`,
-;;;; `ii-stringify`, `ii-stringify-pretty`, `ii-format`) supporting `;` line
-;;;; comments, `true`/`false`, exact `Rat` decimals (`0.1`), `'raw'` strings,
-;;;; Raku-tier `"""..."""` / `'''...'''` dedenting heredocs, `:ns/kw` keywords,
-;;;; `[...]` lists, `{ :k v }` maps, `#{...}` sets, `#:ns{...}` namespaced maps,
-;;;; `#_` discard, nominal `Record { k = v }`, `Some`/`None`, and extensible
-;;;; tagged literals (`#inst`, `#uuid`, host-registered custom tags).
+;;;; `ii-stringify`, `ii-stringify-pretty`, `ii-try-stringify`,
+;;;; `ii-try-stringify-pretty`, `ii-format`) and lossless JSON interop
+;;;; (`from-json`, `to-json`), supporting `;` line comments, `true`/`false`,
+;;;; exact `Rat` decimals (`0.1`), `'raw'` strings, Raku-tier `"""..."""` /
+;;;; `'''...'''` dedenting heredocs, `:ns/kw` keywords, `[...]` lists,
+;;;; `{ :k v }` maps, `#{...}` sets, `#:ns{...}` namespaced maps, `#_` discard,
+;;;; nominal `Record { k = v }`, `Some`/`None`, and extensible tagged literals
+;;;; (`#inst`, `#uuid`, host-registered custom tags).
 
 type II =
     | II-Unit
@@ -30,7 +32,8 @@ std = mod do
     ii = mod do
         @pub {
             parse, parse-with, parse-strict, resolve-tags, resolve-tags-strict,
-            stringify, stringify-pretty, format,
+            stringify, stringify-pretty, try-stringify, try-stringify-pretty, format,
+            from-json, to-json,
             get-key, get-kw, get-field, get-index, get-in,
             as-bool, as-int, as-rat, as-float, as-string, as-keyword,
             as-list, as-map, as-set, as-record, as-option, as-tag,
@@ -50,11 +53,97 @@ std = mod do
         stringify-pretty :: II -> String
         stringify-pretty = val -> ii-stringify-pretty val
 
+        ;;; Validates and serializes an `II` value into compact single-line `.ii`
+        ;;; text, returning `Err` on invalid identifiers, tags, or built-in tag payloads.
+        try-stringify :: II -> Result[String, String]
+        try-stringify = val -> ii-try-stringify val
+
+        ;;; Validates and serializes an `II` value into canonical 4-space indented
+        ;;; `.ii` text, returning `Err` on invalid identifiers, tags, or built-in tag payloads.
+        try-stringify-pretty :: II -> Result[String, String]
+        try-stringify-pretty = val -> ii-try-stringify-pretty val
+
         ;;; Formats an inert `.ii` document in canonical 4-space style while
         ;;; preserving `;` comments, `#_` discards, `#:ns{...}` prefixes, and
         ;;; literal spellings.
         format :: String -> Result[String, String]
         format = input -> ii-format input
+
+        ;;; Losslessly converts a `Json` value into an `II` value (`Json-Null`
+        ;;; becomes `II-None`, `Json-Num` becomes `II-Float`, and `Json-Obj`
+        ;;; keys become `II-Str` map keys).
+        from-json :: Json -> II
+        from-json = val -> do
+            convert-list = (rem, acc) -> match rem do
+                | [] -> list-reverse acc
+                | [x, ..more] -> convert-list (more, [from-json x, ..acc])
+            end
+            convert-obj = (rem, acc) -> match rem do
+                | [] -> acc
+                | [(k, v), ..more] -> convert-obj (more, map-assoc (II-Str k) (from-json v) acc)
+            end
+            match val do
+                | Json-Null -> II-None
+                | Json-Bool b -> II-Bool b
+                | Json-Int n -> II-Int n
+                | Json-Num f -> II-Float f
+                | Json-Str s -> II-Str s
+                | Json-Arr xs -> II-List (convert-list (xs, []))
+                | Json-Obj m -> II-Map (convert-obj (map-entries m, {}))
+            end
+        end
+
+        ;;; Converts a JSON-compatible `II` value into a `Json` value, returning
+        ;;; `Err` for non-finite `II-Float`, non-string `II-Map` keys, or
+        ;;; `.ii`-only variants (`II-Unit`, `II-Rat`, `II-Keyword`, `II-Set`,
+        ;;; `II-Record`, `II-Some`, `II-Tag`).
+        to-json :: II -> Result[Json, String]
+        to-json = val -> do
+            convert-list = (rem, acc) -> match rem do
+                | [] -> Ok (list-reverse acc)
+                | [x, ..more] -> match to-json x do
+                    | Ok jx -> convert-list (more, [jx, ..acc])
+                    | Err e -> Err e
+                end
+            end
+            convert-map = (rem, acc) -> match rem do
+                | [] -> Ok acc
+                | [(k, v), ..more] -> match k do
+                    | II-Str ks -> match to-json v do
+                        | Ok jv -> convert-map (more, map-assoc ks jv acc)
+                        | Err e -> Err e
+                    end
+                    | _ -> Err "Cannot convert II-Map with non-string key to JSON object"
+                end
+            end
+            match val do
+                | II-None -> Ok Json-Null
+                | II-Bool b -> Ok (Json-Bool b)
+                | II-Int n -> Ok (Json-Int n)
+                | II-Float f ->
+                    if is-finite f do
+                        Ok (Json-Num f)
+                    else
+                        Err "Cannot convert non-finite II-Float to JSON"
+                    end
+                | II-Str s -> Ok (Json-Str s)
+                | II-List xs -> match convert-list (xs, []) do
+                    | Ok jxs -> Ok (Json-Arr jxs)
+                    | Err e -> Err e
+                end
+                | II-Map m -> match convert-map (map-entries m, {}) do
+                    | Ok jm -> Ok (Json-Obj jm)
+                    | Err e -> Err e
+                end
+                | II-Unit -> Err "Cannot convert II-Unit to JSON"
+                | II-Rat _ -> Err "Cannot convert II-Rat to JSON"
+                | II-Keyword _ -> Err "Cannot convert II-Keyword to JSON"
+                | II-Set _ -> Err "Cannot convert II-Set to JSON"
+                | II-Record (name, _) -> Err ("Cannot convert II-Record `" ~ name ~ "` to JSON")
+                | II-Some _ -> Err "Cannot convert II-Some to JSON"
+                | II-Tag (tag, _) -> Err ("Cannot convert II-Tag `#" ~ tag ~ "` to JSON")
+            end
+        end
 
         resolve-inner = (strict, handlers, val) -> do
             resolve-list = (rem, acc) -> match rem do

@@ -406,6 +406,10 @@ pub struct RunOpts {
     pub memory_budget: Option<usize>,
     /// Optional VM call-stack frame limit override (`--max-frames N`)
     pub max_frames: Option<usize>,
+    /// Optional external persistent bytecode cache root (`--cache-dir DIR`)
+    pub cache_dir: Option<PathBuf>,
+    /// Disable reading and writing the persistent bytecode cache (`--no-cache`)
+    pub no_cache: bool,
     /// Script arguments passed after `--` (exposed to scripts via `Os-Args` / `std.os.args` / `std.cli`)
     pub script_args: Vec<String>,
 }
@@ -446,6 +450,8 @@ impl Default for RunOpts {
             step_budget: None,
             memory_budget: None,
             max_frames: None,
+            cache_dir: None,
+            no_cache: false,
             script_args: Vec::new(),
         }
     }
@@ -559,7 +565,7 @@ BUILD PROFILE OPTIONS (`kk build`):
     --memory-budget BYTES            Set VM heap memory budget in built binary
 
 RUN OPTIONS (`kk run`):
-    --sandbox                        Bounded steps/memory/frames/io, no shell/exec/rw-dir/mktemp/tcp/env/term/csprng/uid/pid/cwd/which/clock/par, no user macros
+    --sandbox                        Bounded steps/memory/frames/io, no shell/exec/rw-dir/mktemp/tcp/env/term/csprng/uid/pid/cwd/which/clock/par/cache-dir, no user macros
     --allow-shell                    Grant `Exec-Shell`, `Exec`, `Exec-Proc`, `Exec-Interactive`
     --forbid-root                    Refuse execution when real, effective, saved, or fs UID is 0
     --forbid-shell                   Explicitly forbid `Exec-Shell`
@@ -575,7 +581,7 @@ RUN OPTIONS (`kk run`):
     --allow-env KEY[,KEY...]         Allowlist environment variable names for `Read-Env`
     --allow-clock                    Grant `Clock-Now`, `Clock-Monotonic`, and bounded `Clock-Sleep`
     --allow-tcp HOST:PORT[,...]      Allowlist outbound TCP `(host, port)` endpoints
-    --allow-stdin                    Grant bounded stdin (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`)
+    --allow-stdin                    Grant bounded stdin (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`, `Read-Password`)
     --allow-term                     Grant POSIX terminal/TUI driver (`Term-*`)
     --allow-pid                      Grant process ID inspection (`Os-Pid`)
     --allow-cwd                      Grant current working directory lookup (`Os-Cwd`)
@@ -586,6 +592,8 @@ RUN OPTIONS (`kk run`):
     --step-budget N                  Set VM instruction step budget
     --memory-budget BYTES            Set VM cumulative heap memory budget in bytes
     --max-frames N                   Set VM call-stack frame limit
+    --cache-dir DIR                  Store package bytecode cache under `DIR` (overrides `KK_CACHE_DIR` / `XDG_CACHE_HOME`)
+    --no-cache                       Disable reading and writing the persistent package bytecode cache
     -- ARGS...                       Pass remaining arguments to the script via `Os-Args`
 
 FLAGS:
@@ -1616,6 +1624,27 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
                 }
                 opts.allow_mktemp = Some(PathBuf::from(val));
             }
+            ("--no-cache", None) => opts.no_cache = true,
+            ("--cache-dir", v) => {
+                if opts.cache_dir.is_some() {
+                    return Err("Duplicate `--cache-dir` flag on `kk run`".to_string());
+                }
+                let val = p.val(v, "Expected a directory path after `--cache-dir`")?;
+                if val.is_empty() || val.bytes().any(|b| b == 0) {
+                    return Err(format!(
+                        "Expected a valid non-empty directory path after `{}`",
+                        flag_label("--cache-dir", v)
+                    ));
+                }
+                let dir = PathBuf::from(val);
+                if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err(format!(
+                        "Invalid directory '{}' for `--cache-dir`: parent directory traversal (`..`) is forbidden",
+                        dir.display()
+                    ));
+                }
+                opts.cache_dir = Some(dir);
+            }
             _ if arg.starts_with('-') => return p.unknown(arg),
             _ => {
                 if arg.bytes().any(|b| b == 0) {
@@ -1683,6 +1712,11 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
         ),
         (opts.sandbox && opts.allow_par, "--sandbox", "--allow-par"),
         (
+            opts.sandbox && opts.cache_dir.is_some(),
+            "--sandbox",
+            "--cache-dir",
+        ),
+        (
             opts.forbid_shell && opts.allow_shell,
             "--forbid-shell",
             "--allow-shell",
@@ -1703,6 +1737,11 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             "--allow-tcp",
         ),
         (opts.bin.is_some() && opts.example.is_some(), "--bin", "--example"),
+        (
+            opts.cache_dir.is_some() && opts.no_cache,
+            "--cache-dir",
+            "--no-cache",
+        ),
     ] {
         if conflict {
             return Err(format!("Cannot combine `{}` with `{}` on `kk run`", a, b));
@@ -2188,6 +2227,39 @@ mod tests {
         assert!(Cli::parse_args(&s(&["run", "--allow-tcp=127.0.0.1:0", "a.kk"])).is_err());
         assert!(Cli::parse_args(&s(&["run", "--step-budget=0", "a.kk"])).is_err());
         assert_eq!(
+            Cli::parse_args(&s(&["run", "--cache-dir", "/tmp/kk-cache", "."])).unwrap(),
+            Cli::Run(RunOpts {
+                path: package_dir(OsStr::new(".")).unwrap(),
+                cache_dir: Some(PathBuf::from("/tmp/kk-cache")),
+                ..RunOpts::default()
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["run", "--cache-dir=/tmp/kk-cache2", "app.kk"])).unwrap(),
+            Cli::Run(RunOpts {
+                path: PathBuf::from("app.kk"),
+                cache_dir: Some(PathBuf::from("/tmp/kk-cache2")),
+                ..RunOpts::default()
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["run", "--no-cache", "app.kk"])).unwrap(),
+            Cli::Run(RunOpts {
+                path: PathBuf::from("app.kk"),
+                no_cache: true,
+                ..RunOpts::default()
+            })
+        );
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir=/tmp/c", "--no-cache", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--no-cache", "--cache-dir", "/tmp/c", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir=", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir", "", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir", "/tmp/a\0b", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir", "../escape", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir=/tmp/a/../b", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir=/tmp/a", "--cache-dir=/tmp/b", "."])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--cache-dir"])).is_err());
+        assert_eq!(
             Cli::parse_args(&s(&["build", "app.kk"])).unwrap(),
             Cli::Build(BuildOpts {
                 path: PathBuf::from("app.kk"),
@@ -2655,5 +2727,20 @@ mod tests {
             "app.kk"
         ]))
         .is_err());
+
+        // `--sandbox` rejects `--cache-dir` cleanly in `parse_run`.
+        let sb_cache = Cli::parse_args(&s(&[
+            "run",
+            "--sandbox",
+            "--cache-dir",
+            "/tmp/kk-cache",
+            "app.kk",
+        ]))
+        .expect_err("--sandbox with --cache-dir must fail");
+        assert!(
+            sb_cache.contains("Cannot combine `--sandbox` with `--cache-dir`"),
+            "unexpected error: {}",
+            sb_cache
+        );
     }
 }

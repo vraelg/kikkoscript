@@ -404,8 +404,16 @@ impl Unifier {
                 };
                 curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bytes, Some(eff))
             }
+            Builtin::BytesCtEq => {
+                curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bool, None)
+            }
             Builtin::BytesToHex => pure_fn(self, Ty::Bytes, Ty::String),
             Builtin::BytesFromHex => {
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
+            Builtin::Base64Encode => pure_fn(self, Ty::Bytes, Ty::String),
+            Builtin::Base64Decode => {
                 let res = self.result_ty(Ty::Bytes, Ty::String);
                 pure_fn(self, Ty::String, res)
             }
@@ -427,6 +435,9 @@ impl Unifier {
             Builtin::BytesWriteU64Be => pure_fn(self, Ty::Int, Ty::Bytes),
             Builtin::Sha256Bytes => pure_fn(self, Ty::Bytes, Ty::Bytes),
             Builtin::Sha256Hex => pure_fn(self, Ty::Bytes, Ty::String),
+            Builtin::HmacSha256 => {
+                curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bytes, None)
+            }
             Builtin::F64Zeros => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
@@ -539,6 +550,11 @@ impl Unifier {
             Builtin::IIStringify | Builtin::IIStringifyPretty => {
                 let ii_ty = self.named_or_fresh("II");
                 pure_fn(self, ii_ty, Ty::String)
+            }
+            Builtin::IITryStringify | Builtin::IITryStringifyPretty => {
+                let ii_ty = self.named_or_fresh("II");
+                let res = self.result_ty(Ty::String, Ty::String);
+                pure_fn(self, ii_ty, res)
             }
             Builtin::IIFormat => {
                 let res = self.result_ty(Ty::String, Ty::String);

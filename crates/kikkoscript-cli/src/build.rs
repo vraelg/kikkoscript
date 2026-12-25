@@ -6,7 +6,10 @@ use std::{
 };
 
 use kikkoscript::{
-    common::{bytecode::MAX_BYTECODE_BYTES, sha256::Sha256},
+    common::{
+        bytecode::MAX_BYTECODE_BYTES,
+        sha256::{ct_eq, Sha256},
+    },
     ii::{self, IIValue},
     kernel::{Exec, ExecInteractive, ExecProc, ExecShell, ProcError, ProcOutput},
     Data, Edition, Host, HostBytecode, HostError, ModuleCache, SANDBOX_MAX_READ_BYTES,
@@ -20,7 +23,7 @@ use crate::{
         select_run_target, validate_host_port_entry, write_bytes_atomic_excl, BuildProfileConfig,
         TargetKind, WorkspaceContext,
     },
-    run::{enforce_forbid_root, validate_cli_dir, PerCallStdin},
+    run::{enforce_forbid_root, validate_cli_dir, PerCallStdin, CLI_MAX_PASSWORD_BYTES},
     status::Status,
 };
 
@@ -31,6 +34,13 @@ const FOOTER_V1_LEN: usize = 24;
 
 /// Authenticated 8-byte trailer magic binding `.kkb` v2 bytecode and
 /// `.ii` capability policy together under a full 256-bit SHA-256 digest.
+///
+/// Deployment note: self-extracting `KKBEXEC2` executables locate and open
+/// their own binary via `std::env::current_exe()`, which fails inside
+/// `/proc`-less Linux sandboxes (no `/proc/self/exe`) and falls back to
+/// `argv[0]`/`PATH` resolution on OpenBSD. For `/proc`-less cages and OpenBSD
+/// deployments, distribute the static `kk` binary alongside a separate `.kkb`
+/// file (`kk build --bytecode` + `kk run app.kkb`).
 pub const EMBEDDED_EXEC_MAGIC: &[u8; 8] = b"KKBEXEC2";
 /// Fixed 56-byte trailer: `[kkb_len: u64 BE][meta_len: u64 BE][sha256: 32][magic: 8]`.
 const FOOTER_V2_LEN: usize = 56;
@@ -621,17 +631,6 @@ fn compute_v2_digest(kkb_bytes: &[u8], meta_bytes: &[u8]) -> [u8; 32] {
     h.finalize_bytes()
 }
 
-fn ct_eq_32(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != 32 || b.len() != 32 {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
-
 struct StandaloneDirBindings {
     ro_dirs: Vec<(String, PathBuf)>,
     rw_dirs: Vec<(String, PathBuf)>,
@@ -735,6 +734,19 @@ fn peel_standalone_dir_caps(
 ///
 /// Fast path for normal `kk` invocations reads only the last 56 bytes of the
 /// executable and returns `None` immediately when the trailer magic is absent.
+///
+/// # Platform & Sandbox Caveats
+///
+/// Self-extracting `KKBEXEC2` executables rely on `std::env::current_exe()` to
+/// reopen their own image and read the appended `.kkb` + `.ii` trailer:
+/// - On Linux sandboxes without `/proc` mounted (`/proc/self/exe` missing),
+///   `std::env::current_exe()` fails and the embedded trailer cannot be read.
+/// - On OpenBSD (which lacks a kernel `current_exe` query), Rust falls back to
+///   `argv[0]` and `PATH` lookup, which can be spoofed or unavailable.
+///
+/// For `/proc`-less Linux cages and OpenBSD deployments, distribute the static
+/// `kk` binary alongside a separate `.kkb` bundle (`kk build --bytecode` and
+/// `kk run app.kkb`) instead of a self-extracting `KKBEXEC2` executable.
 pub fn try_run_embedded_executable() -> Option<i32> {
     let exe_path = std::env::current_exe().ok()?;
     let (payload, caps) = match read_embedded_payload_and_caps(&exe_path) {
@@ -835,6 +847,7 @@ fn configure_host_for_caps<'a>(
     if caps.profile != BuildProfile::Pure {
         host = host
             .with_stdin_max_bytes(stdin_reader, max_io)
+            .with_posix_read_password_max_bytes(max_io.min(CLI_MAX_PASSWORD_BYTES))
             .with_real_tty()
             .with_os_pid()
             .with_os_cwd()
@@ -998,7 +1011,7 @@ fn read_embedded_payload_and_caps(
         file.read_exact(&mut meta_bytes)?;
 
         let actual_sha = compute_v2_digest(&kkb_bytes, &meta_bytes);
-        if !ct_eq_32(&actual_sha, expected_sha) {
+        if !ct_eq(&actual_sha, expected_sha) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Embedded KKBEXEC2 SHA-256 integrity mismatch (bytecode or capability policy tampered)",
@@ -1526,6 +1539,10 @@ fn peel_dir_caps(
         out.push_str(&format!(
             "        .with_stdin_max_bytes(&mut stdin_reader, {})\n",
             max_io
+        ));
+        out.push_str(&format!(
+            "        .with_posix_read_password_max_bytes({})\n",
+            max_io.min(CLI_MAX_PASSWORD_BYTES)
         ));
         out.push_str("        .with_real_tty()\n");
         out.push_str("        .with_os_pid()\n");
@@ -2089,11 +2106,19 @@ end
         assert_eq!(res, (Vec::new(), true));
 
         // Verify `render_rust_wrapper` emits unconditional `with_dir_cap_handlers()`,
-        // 1-byte TTY reads in `PerCallStdin::fill_buf`, and relative intermediate symlink checks.
+        // explicit `with_posix_read_password_max_bytes`, 1-byte TTY reads in
+        // `PerCallStdin::fill_buf`, and relative intermediate symlink checks,
+        // while `Pure` profile omits stdin and POSIX password prompting.
         let rendered = render_rust_wrapper(&[0x00], &caps);
         assert!(rendered.contains("host = host.with_dir_cap_handlers();"));
+        assert!(rendered.contains(".with_posix_read_password_max_bytes(4096)"));
         assert!(rendered.contains("if stdin.is_terminal() { 1 } else { 8192 }"));
         assert!(rendered.contains("if !clean.is_absolute()"));
         assert!(rendered.contains("cm.file_type().is_symlink()"));
+
+        let pure_rendered =
+            render_rust_wrapper(&[0x00], &BuildCapabilities::for_profile(BuildProfile::Pure));
+        assert!(!pure_rendered.contains(".with_stdin_max_bytes"));
+        assert!(!pure_rendered.contains(".with_posix_read_password_max_bytes"));
     }
 }

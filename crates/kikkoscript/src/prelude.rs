@@ -360,7 +360,8 @@ impl StdMod {
     }
 
     /// Returns the requested `std.*` modules in deterministic topological order
-    /// (`Concurrency` before `Supervisor`, `Os` before `Cli`, `Pred` before `Spec`).
+    /// (`Concurrency` before `Supervisor`, `Os` before `Cli`, `Pred` before
+    /// `Spec`, `Json` before `II`).
     pub(crate) fn from_needs(needs: StdNeeds) -> Vec<StdMod> {
         let needs = needs.with_transitive();
         let mut out = Vec::new();
@@ -448,7 +449,8 @@ pub(crate) struct StdNeeds {
 impl StdNeeds {
     /// Expands transitive dependencies between `std.*` submodules (for example,
     /// `std.supervisor` requires `std.concurrency`, `std.cli` requires
-    /// `std.os` for `Os-Args`, and `std.spec` requires `std.pred` for `Accepts`).
+    /// `std.os` for `Os-Args`, `std.spec` requires `std.pred` for `Accepts`,
+    /// and `std.ii` requires `std.json` for `Json`).
     pub(crate) fn with_transitive(mut self) -> Self {
         if self.supervisor {
             self.concurrency = true;
@@ -458,6 +460,9 @@ impl StdNeeds {
         }
         if self.spec {
             self.pred = true;
+        }
+        if self.ii {
+            self.json = true;
         }
         self
     }
@@ -569,7 +574,14 @@ impl StdNeeds {
                     ..Self::default()
                 },
             ),
-            (self.ii, Self { ii: true, ..Self::default() }),
+            (
+                self.ii,
+                Self {
+                    json: true,
+                    ii: true,
+                    ..Self::default()
+                },
+            ),
         ]
     }
 
@@ -644,6 +656,12 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                         | "Dir-Lookup"
                         | "Dir-Caps"
                         | "Dir-Write-Bytes-Sync"
+                        | "Dir-Open-Sub"
+                        | "Dir-Downgrade-Ro"
+                        | "Dir-Stat"
+                        | "Dir-Walk"
+                        | "Dir-Readlink"
+                        | "Dir-Sha256-Hex"
                         | "Mktemp-Dir"
                         | "Dir-Path"
                         | "Dir-Write-Req"
@@ -657,7 +675,15 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
             Token::Iden(id)
                 if matches!(
                     id.as_str(),
-                    "dir-cap" | "dir-caps" | "dir-write-bytes-sync"
+                    "dir-cap"
+                        | "dir-caps"
+                        | "dir-write-bytes-sync"
+                        | "dir-open-sub"
+                        | "dir-downgrade-ro"
+                        | "dir-stat"
+                        | "dir-walk"
+                        | "dir-readlink"
+                        | "dir-sha256-hex"
                 )
         )
     });
@@ -815,6 +841,15 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 )
         )
     });
+    let uses_io_effect = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l) if l.as_str() == "Read-Password"
+        ) || matches!(
+            &t.item,
+            Token::Iden(id) if id.as_str() == "read-password"
+        )
+    });
     let uses_ii_type = tokens.item.iter().any(|t| {
         matches!(
             &t.item,
@@ -849,7 +884,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         grammar: tokens_reference_std_submod(tokens, "grammar") || uses_grammar_type_or_kw,
         map: tokens_reference_std_submod(tokens, "map") || uses_map_type,
         supervisor: tokens_reference_std_submod(tokens, "supervisor") || uses_supervisor_type,
-        io: tokens_reference_std_submod(tokens, "io"),
+        io: tokens_reference_std_submod(tokens, "io") || uses_io_effect,
         cli: tokens_reference_std_submod(tokens, "cli") || uses_cli_type,
         term: tokens_reference_std_submod(tokens, "term") || uses_term_type,
         path: tokens_reference_std_submod(tokens, "path"),
@@ -1284,6 +1319,7 @@ impl StdModDepOwners {
             StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
             StdMod::Cli => Some(cached_std_module(StdMod::Os)),
             StdMod::Spec => Some(cached_std_module(StdMod::Pred)),
+            StdMod::II => Some(cached_std_module(StdMod::Json)),
             _ => None,
         };
         Self {
@@ -1339,6 +1375,23 @@ impl StdModDepOwners {
                             local_name: "pred".to_string(),
                             field_path: vec!["std".to_string(), "pred".to_string()],
                             span_source: std_pred_source(),
+                        },
+                    });
+                }
+                StdMod::II => {
+                    let json_top_fields: Vec<String> = extra
+                        .interface
+                        .value_schemes
+                        .keys()
+                        .filter(|k| k.as_str() != "std")
+                        .cloned()
+                        .collect();
+                    deps.push(DepInput {
+                        param_name: format!("{}std_json", DEP_PARAM_PREFIX),
+                        interface: &extra.interface,
+                        kind: DepBindingKind::OpenTopLevel {
+                            span_source: std_json_source(),
+                            only_fields: Some(json_top_fields),
                         },
                     });
                 }

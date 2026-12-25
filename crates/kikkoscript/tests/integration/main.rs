@@ -110,6 +110,7 @@ mod wave8_diagnostics_lsp_doc_smartmatch;
 mod wave9_differential_oracles;
 mod wave11a_tuple_idx_and_or_patterns;
 mod wave12b_pass1a_hardening;
+mod wave12b_pass2a_primitives_ii_crypto;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;
 mod wave_g_security_reaudit;

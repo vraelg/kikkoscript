@@ -405,7 +405,7 @@ impl Inject for FsEntryKind {
     }
 }
 
-/// Metadata record returned by `Fs-Lstat` and `Dir-Lstat` without following symlinks.
+/// Metadata record returned by `Fs-Lstat`, `Dir-Lstat`, and `Dir-Stat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsStat {
     pub kind: FsEntryKind,
@@ -413,6 +413,10 @@ pub struct FsStat {
     pub size: i64,
     pub uid: i64,
     pub gid: i64,
+    pub nlink: i64,
+    pub dev: i64,
+    pub ino: i64,
+    pub mtime_ms: i64,
 }
 impl_record_inject!(FsStat, {
     kind: FsEntryKind => "kind",
@@ -420,6 +424,10 @@ impl_record_inject!(FsStat, {
     size: i64 => "size",
     uid: i64 => "uid",
     gid: i64 => "gid",
+    nlink: i64 => "nlink",
+    dev: i64 => "dev",
+    ino: i64 => "ino",
+    mtime_ms: i64 => "mtime-ms",
 });
 
 /// Sandboxed `lstat` capability (`effect Fs-Lstat`; inspects entry type and
@@ -663,6 +671,55 @@ impl_record_effect!(DirRename, "Dir-Rename", {
     to: String => "to",
 });
 
+/// Jailed directory capability (`Dir-Cap`): open an attenuated subdirectory capability inside `dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirOpenSub {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+impl_record_effect!(DirOpenSub, "Dir-Open-Sub", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
+
+/// Jailed directory capability (`Dir-Cap`): attenuate `dir` into a read-only capability.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirDowngradeRo(pub UserDataHandle);
+impl_newtype_effect!(DirDowngradeRo, "Dir-Downgrade-Ro", UserDataHandle);
+
+/// Jailed directory capability (`Dir-Cap`): symlink-following `stat` strictly inside `dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirStat {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+impl_record_effect!(DirStat, "Dir-Stat", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
+
+/// Jailed directory capability (`Dir-Cap`): bounded recursive listing inside `dir` without following symlinks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirWalk {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+impl_record_effect!(DirWalk, "Dir-Walk", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
+
+/// Jailed directory capability (`Dir-Cap`): streaming FIPS 180-4 SHA-256 hex digest of a regular file inside `dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirSha256Hex {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+impl_record_effect!(DirSha256Hex, "Dir-Sha256-Hex", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
+
 /// Process argument vector capability (`effect Os-Args`; `() -> [String]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OsArgs(pub ());
@@ -725,6 +782,12 @@ impl_newtype_effect!(ReadStdin, "Read-Stdin", ());
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadStdinBytes(pub ());
 impl_newtype_effect!(ReadStdinBytes, "Read-Stdin-Bytes", ());
+
+/// Read a password or passphrase from an interactive terminal with echo disabled
+/// (`effect Read-Password`; `String -> Result[Option[String], String]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadPassword(pub String);
+impl_newtype_effect!(ReadPassword, "Read-Password", String);
 
 /// Inspect whether `:stdin`, `:stdout`, or `:stderr` is attached to a TTY (`effect Is-Tty`).
 #[derive(Debug, Clone, PartialEq)]

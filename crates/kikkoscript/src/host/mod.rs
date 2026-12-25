@@ -43,6 +43,7 @@ use crate::{
     compiler::syntax::Syntax,
     kernel::{
         ClockMonotonic, ClockNow, IsTty, OsArgs, OsUid, OsUidInfo, OsUmask, Random, ReadEnv,
+        ReadPassword,
     },
     vm::fiber::{ResumeSignal, DEFAULT_MAX_FRAMES},
 };
@@ -704,6 +705,19 @@ impl<'a> Host<'a> {
         self.on_builtin_effect::<OsUmask, Result<i64, String>, _>(
             crate::common::effect::OS_UMASK_EFFECT_ID,
             move |OsUmask(())| Ok(f()),
+        )
+    }
+
+    /// Registers a custom `Read-Password` handler (`String -> Result[Option[String], String]`),
+    /// enabling deterministic offline testing and custom prompt backends in
+    /// both `std` and `#![no_std]` hosts.
+    pub fn with_read_password<F>(self, f: F) -> Self
+    where
+        F: Fn(&str) -> Result<Option<String>, String> + Send + Sync + 'static,
+    {
+        self.on_builtin_effect::<ReadPassword, Result<Option<String>, String>, _>(
+            crate::common::effect::READ_PASSWORD_EFFECT_ID,
+            move |ReadPassword(prompt)| Ok(f(&prompt)),
         )
     }
 
