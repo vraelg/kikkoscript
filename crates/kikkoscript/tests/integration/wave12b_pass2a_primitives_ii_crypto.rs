@@ -8,11 +8,13 @@
 //! - `KK-P2-01`: `std.ii.{ from-json, to-json, try-stringify, try-stringify-pretty }`
 //!   and `.ii` `"""..."""` heredoc raw control-byte rejection
 
+#[cfg(unix)]
 use std::fs;
 use std::io::Cursor;
 
 use kikkoscript::{Host, HostError};
 
+#[cfg(unix)]
 use crate::test_helpers::unique_temp_dir;
 
 #[test]
@@ -304,6 +306,149 @@ sha-rejects-sym = is-err (dir-sha256-hex root-cap "local-link.txt") and is-err (
     assert!(checks[4], "dir-walk check failed");
     assert!(checks[5], "dir-sha256-hex cap/symlink guard check failed");
     assert_eq!(sha_hex, expected_large_sha);
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn dir_stat_iterative_in_jail_symlink_resolution_blocks_bounce_oracles_and_cycles() {
+    use std::os::unix::fs::symlink;
+
+    let root = unique_temp_dir("pass2a_dir_stat_sym");
+    let outside = unique_temp_dir("pass2a_dir_stat_outside");
+    let canonical_root = fs::canonicalize(&root).unwrap();
+    let jail_basename = canonical_root
+        .file_name()
+        .expect("temp jail dir must have basename")
+        .to_string_lossy()
+        .into_owned();
+
+    fs::create_dir_all(root.join("stage/nested")).unwrap();
+    fs::write(root.join("stage/hello.txt"), b"hello-kikko").unwrap();
+    fs::write(outside.join("secret.txt"), b"outside-secret").unwrap();
+
+    // 1. Valid in-jail relative symlinks (1-hop, 2-hop chain, in-jail `..`, intermediate dir).
+    symlink("stage/hello.txt", root.join("rel_one.txt")).unwrap();
+    symlink("rel_one.txt", root.join("rel_two.txt")).unwrap();
+    symlink("../hello.txt", root.join("stage/nested/up_link.txt")).unwrap();
+    symlink("stage", root.join("stage_link")).unwrap();
+    symlink("stage/hello.txt/", root.join("file_slash.txt")).unwrap();
+
+    // 2. Escape-and-return symlinks (absolute target into jail, relative `../<jail>/...` from root and subdir).
+    symlink(
+        canonical_root.join("stage/hello.txt"),
+        root.join("abs_bounce.txt"),
+    )
+    .unwrap();
+    symlink(
+        format!("../{}/stage/hello.txt", jail_basename),
+        root.join("rel_bounce.txt"),
+    )
+    .unwrap();
+    symlink(
+        format!("../../{}/stage/hello.txt", jail_basename),
+        root.join("stage/sub_bounce.txt"),
+    )
+    .unwrap();
+    symlink(
+        format!("../{}/stage", jail_basename),
+        root.join("dir_bounce"),
+    )
+    .unwrap();
+
+    // 3. Out-of-jail existence oracle pairs (missing vs existing, relative vs absolute).
+    symlink(
+        "../../../nonexistent_kikko_oracle_target",
+        root.join("oracle_rel_missing"),
+    )
+    .unwrap();
+    symlink("../../../etc/passwd", root.join("oracle_rel_existing")).unwrap();
+    symlink(
+        "/nonexistent_kikko_oracle_target",
+        root.join("oracle_abs_missing"),
+    )
+    .unwrap();
+    symlink(outside.join("secret.txt"), root.join("oracle_abs_existing")).unwrap();
+
+    // 4. Symlink cycles (2-node cycle and self-loop).
+    symlink("cyc_b", root.join("cyc_a")).unwrap();
+    symlink("cyc_a", root.join("cyc_b")).unwrap();
+    symlink("self_loop", root.join("self_loop")).unwrap();
+
+    let src = r#"
+use std.os.{ dir-cap, dir-stat }
+
+cap = ok-unwrap (dir-cap "work")
+base = ok-unwrap (dir-stat cap "stage/hello.txt")
+
+same-target = p -> match dir-stat cap p do
+    | Ok s -> s.kind == Fs-File and s.size == 11 and s.ino == base.ino and s.dev == base.dev
+    | Err _ -> false
+end
+
+err-msg = p -> match dir-stat cap p do
+    | Ok _ -> "UNEXPECTED_OK"
+    | Err m -> m
+end
+
+root-ok = match (dir-stat cap "", dir-stat cap ".") do
+    | (Ok s1, Ok s2) -> s1.kind == Fs-Dir and s2.kind == Fs-Dir and s1.ino == s2.ino
+    | _ -> false
+end
+
+in-jail-ok =
+    same-target "rel_one.txt"
+        and same-target "rel_two.txt"
+        and same-target "stage/nested/up_link.txt"
+        and same-target "stage_link/hello.txt"
+
+slash-rejected = is-err (dir-stat cap "file_slash.txt") and is-err (dir-stat cap "rel_one.txt/child")
+
+(
+    [root-ok, in-jail-ok, slash-rejected],
+    [
+        err-msg "abs_bounce.txt",
+        err-msg "rel_bounce.txt",
+        err-msg "stage/sub_bounce.txt",
+        err-msg "dir_bounce/hello.txt",
+        err-msg "oracle_rel_missing",
+        err-msg "oracle_rel_existing",
+        err-msg "oracle_abs_missing",
+        err-msg "oracle_abs_existing",
+    ],
+    (err-msg "cyc_a", err-msg "self_loop"),
+)
+"#;
+
+    let (checks, escape_msgs, (cyc_msg, self_msg)): (Vec<bool>, Vec<String>, (String, String)) =
+        Host::new()
+            .with_strict_effects(true)
+            .with_ro_dir("work", &root)
+            .eval_str_as(src)
+            .expect("dir-stat iterative symlink hardening script must execute");
+
+    assert_eq!(checks, vec![true, true, true]);
+    assert_eq!(escape_msgs.len(), 8);
+    let expected_escape = "Access denied: path escapes sandbox root";
+    for (idx, msg) in escape_msgs.iter().enumerate() {
+        assert_eq!(
+            msg, expected_escape,
+            "escape/oracle case {} must return uniform jail-escape error, got: {}",
+            idx, msg
+        );
+    }
+    assert!(
+        cyc_msg.contains("too many symlink levels"),
+        "2-node cycle must fail at symlink hop cap, got: {}",
+        cyc_msg
+    );
+    assert!(
+        self_msg.contains("too many symlink levels"),
+        "self-loop must fail at symlink hop cap, got: {}",
+        self_msg
+    );
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&outside);

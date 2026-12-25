@@ -18,6 +18,8 @@
 //! - Fork-free Linux `/proc/self/status` `uid`/`euid`/`umask` inspection.
 
 use std::{
+    collections::VecDeque,
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -53,6 +55,14 @@ pub const MAX_PASSWORD_BYTES: usize = 4096;
 
 /// Maximum `Fs-Mktemp-Dir` collision retry attempts.
 const MAX_MKTEMP_ATTEMPTS: usize = 8;
+
+/// Maximum symlink hops followed during jailed `stat` resolution (matches POSIX
+/// `SYMLOOP_MAX` / Linux `MAXSYMLINKS`).
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Maximum total path components expanded during jailed `stat` symlink
+/// resolution (bounds symlink expansion amplification).
+const MAX_SYMLINK_COMPONENTS: usize = 4096;
 
 /// Clamps a caller-supplied per-operation I/O byte cap to at most
 /// `(usize::MAX - 1).min(i64::MAX as usize)` on both 32-bit and 64-bit targets
@@ -523,77 +533,169 @@ pub(crate) fn lstat_jailed_pinned(
     Ok(metadata_to_fs_stat(&meta))
 }
 
-/// Performs symlink-following `stat` on `rel` strictly confined inside `root`,
-/// verifying that every intermediate path segment and the canonicalized target
-/// stay inside the pinned canonical root (failing closed on any symlink escape
-/// or concurrent root swap).
+/// Returns `true` when raw encoded path bytes carry a trailing directory
+/// indicator (`/`, `\`, `/.`, or `\.`) requiring the final resolved entry to be
+/// a directory under POSIX semantics.
+fn encoded_bytes_require_dir(bytes: &[u8]) -> bool {
+    bytes.ends_with(b"/")
+        || bytes.ends_with(b"\\")
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"\\.")
+}
+
+/// Performs symlink-following `stat` on `rel` strictly confined inside `root`
+/// using iterative component-by-component `symlink_metadata` + `read_link`
+/// resolution bounded by [`MAX_SYMLINK_HOPS`] and [`MAX_SYMLINK_COMPONENTS`].
+///
+/// Unlike `fs::canonicalize`, this never asks the OS kernel to traverse any
+/// path outside `canonical_root`, so absolute symlinks, `..` escapes that
+/// bounce back into the jail, and out-of-jail existence or permission oracles
+/// all fail closed immediately with a uniform error.
 pub(crate) fn stat_jailed_pinned(
     root: &Path,
     pinned_dev_ino: Option<(u64, u64)>,
     rel: &str,
 ) -> Result<FsStat, String> {
+    const JAIL_ESCAPE_ERR: &str = "Access denied: path escapes sandbox root";
+
+    enum StatComp {
+        CurDir,
+        ParentDir,
+        Normal(OsString),
+    }
+
     if rel.bytes().any(|b| b == 0) {
         return Err("Access denied: path contains NUL byte".to_string());
     }
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() || rel.starts_with('/') || rel.starts_with('\\') {
-        return Err(format!(
-            "Access denied: absolute path '{}' is not permitted in sandbox",
-            rel
-        ));
+        return Err(JAIL_ESCAPE_ERR.to_string());
     }
     let canonical_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
 
-    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut queue: VecDeque<StatComp> = VecDeque::new();
+    let mut total_components: usize = 0;
     for comp in rel_path.components() {
         match comp {
             Component::CurDir => {}
-            Component::Normal(seg) => components.push(seg),
+            Component::Normal(seg) => {
+                total_components = total_components.saturating_add(1);
+                if total_components > MAX_SYMLINK_COMPONENTS {
+                    return Err(format!(
+                        "Access denied: '{}' exceeded maximum path expansion ({} components)",
+                        rel, MAX_SYMLINK_COMPONENTS
+                    ));
+                }
+                queue.push_back(StatComp::Normal(seg.to_os_string()));
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "Access denied: '{}' escapes sandbox root via disallowed path component",
-                    rel
-                ));
+                return Err(JAIL_ESCAPE_ERR.to_string());
             }
         }
     }
 
-    let resolved = if components.is_empty() {
-        canonical_root.clone()
-    } else {
-        let mut cur = canonical_root.clone();
-        let last_idx = components.len() - 1;
-        for seg in &components[..last_idx] {
-            cur.push(seg);
-            let inter_canon = fs::canonicalize(&cur)
-                .map_err(|err| format!("Unable to traverse '{}': {}", rel, err))?;
-            if !inter_canon.starts_with(&canonical_root) {
-                return Err(format!(
-                    "Access denied: '{}' escapes sandbox root via intermediate symlink",
-                    rel
-                ));
+    let mut must_be_dir = encoded_bytes_require_dir(rel.as_bytes());
+    let mut cur = canonical_root.clone();
+    let mut depth: usize = 0;
+    let mut hops: usize = 0;
+    let mut last_meta: Option<fs::Metadata> = None;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            StatComp::CurDir => {}
+            StatComp::ParentDir => {
+                if depth == 0 {
+                    return Err(JAIL_ESCAPE_ERR.to_string());
+                }
+                cur.pop();
+                depth -= 1;
+                last_meta = None;
             }
-            let inter_meta = fs::symlink_metadata(&inter_canon)
-                .map_err(|err| format!("Unable to traverse '{}': {}", rel, err))?;
-            if inter_meta.file_type().is_symlink() || !inter_meta.file_type().is_dir() {
-                return Err(format!(
-                    "Access denied: '{}' has non-directory ancestor",
-                    rel
-                ));
+            StatComp::Normal(seg) => {
+                cur.push(&seg);
+                depth += 1;
+                let meta = fs::symlink_metadata(&cur).map_err(|err| {
+                    if queue.is_empty() {
+                        format!("Unable to stat '{}': {}", rel, err)
+                    } else {
+                        format!("Unable to traverse '{}': {}", rel, err)
+                    }
+                })?;
+
+                if meta.file_type().is_symlink() {
+                    hops = hops.saturating_add(1);
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(format!(
+                            "Access denied: '{}' exceeded maximum symlink depth ({} levels: too many symlink levels)",
+                            rel, MAX_SYMLINK_HOPS
+                        ));
+                    }
+                    let target = fs::read_link(&cur).map_err(|err| {
+                        format!("Unable to read symlink while resolving '{}': {}", rel, err)
+                    })?;
+                    let target_bytes = target.as_os_str().as_encoded_bytes();
+                    if target_bytes.is_empty() || target_bytes.contains(&0) {
+                        return Err(format!(
+                            "Access denied: invalid symlink target while resolving '{}'",
+                            rel
+                        ));
+                    }
+                    // Reject absolute targets immediately before any further
+                    // resolution so escape-and-return symlinks and out-of-jail
+                    // probes never invoke the kernel outside `canonical_root`.
+                    if target.is_absolute()
+                        || target_bytes.starts_with(b"/")
+                        || target_bytes.starts_with(b"\\")
+                    {
+                        return Err(JAIL_ESCAPE_ERR.to_string());
+                    }
+                    if encoded_bytes_require_dir(target_bytes) && queue.is_empty() {
+                        must_be_dir = true;
+                    }
+
+                    // Pop the symlink leaf so relative target components resolve
+                    // against the symlink's parent directory inside the jail.
+                    cur.pop();
+                    depth -= 1;
+                    last_meta = None;
+
+                    let mut expanded: Vec<StatComp> = Vec::new();
+                    for tcomp in target.components() {
+                        match tcomp {
+                            Component::CurDir => expanded.push(StatComp::CurDir),
+                            Component::ParentDir => expanded.push(StatComp::ParentDir),
+                            Component::Normal(tseg) => {
+                                expanded.push(StatComp::Normal(tseg.to_os_string()));
+                            }
+                            Component::RootDir | Component::Prefix(_) => {
+                                return Err(JAIL_ESCAPE_ERR.to_string());
+                            }
+                        }
+                    }
+                    total_components = total_components.saturating_add(expanded.len());
+                    if total_components > MAX_SYMLINK_COMPONENTS
+                        || queue.len().saturating_add(expanded.len()) > MAX_SYMLINK_COMPONENTS
+                    {
+                        return Err(format!(
+                            "Access denied: '{}' exceeded maximum symlink path expansion ({} components)",
+                            rel, MAX_SYMLINK_COMPONENTS
+                        ));
+                    }
+                    for tcomp in expanded.into_iter().rev() {
+                        queue.push_front(tcomp);
+                    }
+                } else {
+                    if !queue.is_empty() && !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "Access denied: '{}' has non-directory ancestor",
+                            rel
+                        ));
+                    }
+                    last_meta = Some(meta);
+                }
             }
-            cur = inter_canon;
         }
-        cur.push(components[last_idx]);
-        let target_canon = fs::canonicalize(&cur)
-            .map_err(|err| format!("Unable to stat '{}': {}", rel, err))?;
-        if !target_canon.starts_with(&canonical_root) {
-            return Err(format!(
-                "Access denied: '{}' resolves outside sandbox root",
-                rel
-            ));
-        }
-        target_canon
-    };
+    }
 
     let recheck_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
     if recheck_root != canonical_root {
@@ -601,27 +703,37 @@ pub(crate) fn stat_jailed_pinned(
             "Access denied: sandbox root directory identity changed concurrently".to_string(),
         );
     }
-    // `resolved` is already canonicalized; using `symlink_metadata` here yields
-    // the exact target metadata while failing closed if the entry was swapped
-    // into an escaping symlink concurrently.
-    let meta = fs::symlink_metadata(&resolved)
-        .map_err(|err| format!("Unable to stat '{}': {}", rel, err))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Access denied: '{}' changed concurrently into a symlink during stat",
-            rel
-        ));
+
+    let meta = match last_meta {
+        Some(m) => m,
+        None => {
+            let m = fs::symlink_metadata(&cur)
+                .map_err(|err| format!("Unable to stat '{}': {}", rel, err))?;
+            if m.file_type().is_symlink() {
+                return Err(format!(
+                    "Access denied: '{}' changed concurrently into a symlink during stat",
+                    rel
+                ));
+            }
+            let after_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
+            if after_root != canonical_root {
+                return Err(
+                    "Access denied: sandbox root directory identity changed concurrently"
+                        .to_string(),
+                );
+            }
+            m
+        }
+    };
+
+    if must_be_dir && !meta.file_type().is_dir() {
+        return Err(format!("Unable to stat '{}': not a directory", rel));
     }
-    let after_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
-    if after_root != canonical_root {
-        return Err(
-            "Access denied: sandbox root directory identity changed concurrently".to_string(),
-        );
-    }
+
     Ok(metadata_to_fs_stat(&meta))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn lstat_jailed(root: &Path, rel: &str) -> Result<FsStat, String> {
     lstat_jailed_pinned(root, pin_root_dev_ino(root), rel)
 }
@@ -1314,14 +1426,20 @@ pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
     let validated = validate_sandbox_mode(mode)?;
     let (_, target, _) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(validated);
-    }
-    #[cfg(not(unix))]
-    let _ = validated;
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = fs::DirBuilder::new();
+            b.mode(validated);
+            b
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = validated;
+            fs::DirBuilder::new()
+        }
+    };
     builder
         .create(&target)
         .map_err(|err| format!("Unable to create directory '{}': {}", rel, err))?;
@@ -1834,6 +1952,7 @@ pub fn is_stream_tty(stream: &str) -> Result<bool, String> {
 }
 
 /// Zeroizes a temporary byte buffer before dropping it on error paths.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         *b = 0;
@@ -1845,6 +1964,7 @@ fn zeroize_bytes(buf: &mut [u8]) {
 /// `max_bytes`, trimming a trailing `\r` before `\n` (or EOF), returning
 /// `Ok(None)` on immediate EOF, and draining any remaining bytes of an
 /// oversized line up to `\n` (bounded) before returning `Err`.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn read_password_line_from_reader<R: Read>(
     reader: &mut R,
     max_bytes: usize,
@@ -2057,12 +2177,19 @@ pub(crate) fn create_mktemp_dir_pinned(
     for _ in 0..MAX_MKTEMP_ATTEMPTS {
         let suffix = random_hex_suffix(16)?;
         let candidate = canonical_base.join(format!("{}-{}", prefix, suffix));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        let builder = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            }
+            #[cfg(not(unix))]
+            {
+                fs::DirBuilder::new()
+            }
+        };
         match builder.create(&candidate) {
             Ok(()) => {
                 // Explicitly enforce `0o700` regardless of ambient process umask
@@ -2815,7 +2942,8 @@ mod tests {
         assert!(st_a.mtime_ms > 0);
 
         // `dir-open-sub`: attenuates to existing real subdir, rejects escapes/symlinks/files.
-        symlink(base.join("sub"), base.join("sub_link")).unwrap();
+        symlink("sub", base.join("sub_link")).unwrap();
+        symlink(base.join("sub"), base.join("abs_sub_link")).unwrap();
         assert!(open_sub_jailed(&cap, "").is_err());
         assert!(open_sub_jailed(&cap, ".").is_err());
         assert!(open_sub_jailed(&cap, "..").is_err());
@@ -2862,10 +2990,11 @@ mod tests {
         assert_eq!(st_followed.kind, FsEntryKind::File);
         assert_eq!(st_followed.size, 5);
         assert_eq!(st_followed.ino, st_a.ino);
-        // Intermediate in-jail symlink to dir works.
+        // Intermediate in-jail relative symlink to dir works; absolute bounce-back symlink fails closed.
         let st_inter = stat_jailed_pinned(&cap.root, cap.root_dev_ino, "sub_link/a.txt").unwrap();
         assert_eq!(st_inter.kind, FsEntryKind::File);
         assert_eq!(st_inter.ino, st_a.ino);
+        assert!(stat_jailed_pinned(&cap.root, cap.root_dev_ino, "abs_sub_link/a.txt").is_err());
         // Escaping final symlink, escaping intermediate dir symlink, dangling symlink fail closed.
         assert!(stat_jailed_pinned(&cap.root, cap.root_dev_ino, "esc_link.txt").is_err());
         assert!(stat_jailed_pinned(&cap.root, cap.root_dev_ino, "esc_dir/secret.txt").is_err());

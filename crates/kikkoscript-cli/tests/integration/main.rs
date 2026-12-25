@@ -2,7 +2,9 @@
 
 mod build_standalone;
 mod cli_security_audit;
+#[cfg(unix)]
 mod wave12b_pass1b_cli_pty_build;
+#[cfg(unix)]
 mod wave12b_pass2b_cache_and_pty;
 mod wave5_umibudo_cargo_parity;
 mod wave6_debug_grammar;

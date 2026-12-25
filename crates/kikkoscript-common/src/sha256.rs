@@ -75,6 +75,26 @@ impl Sha256 {
 
     /// Finalizes the digest and returns the 32 raw big-endian digest bytes.
     pub fn finalize_bytes(mut self) -> [u8; 32] {
+        self.finalize_in_place()
+    }
+
+    /// Finalizes the digest, returns the 32 raw big-endian digest bytes, and
+    /// zeroizes `self.buf`, `self.state`, `self.buf_len`, and `self.total_len`
+    /// with `core::hint::black_box` before returning.
+    pub fn finalize_bytes_zeroizing(mut self) -> [u8; 32] {
+        let out = self.finalize_in_place();
+        zeroize_slice(&mut self.buf);
+        for word in self.state.iter_mut() {
+            *word = 0;
+        }
+        core::hint::black_box(&mut self.state);
+        self.buf_len = 0;
+        self.total_len = 0;
+        core::hint::black_box(&mut self);
+        out
+    }
+
+    fn finalize_in_place(&mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -188,7 +208,9 @@ fn zeroize_slice(buf: &mut [u8]) {
 pub fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
-        let mut hashed = Sha256::digest_bytes(key);
+        let mut key_hasher = Sha256::new();
+        key_hasher.update(key);
+        let mut hashed = key_hasher.finalize_bytes_zeroizing();
         key_block[..32].copy_from_slice(&hashed);
         zeroize_slice(&mut hashed);
     } else {
@@ -207,12 +229,12 @@ pub fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     for part in parts {
         inner.update(part);
     }
-    let mut inner_digest = inner.finalize_bytes();
+    let mut inner_digest = inner.finalize_bytes_zeroizing();
 
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_digest);
-    let mac = outer.finalize_bytes();
+    let mac = outer.finalize_bytes_zeroizing();
 
     zeroize_slice(&mut key_block);
     zeroize_slice(&mut ipad);
@@ -278,6 +300,17 @@ mod tests {
         st.update(b"ab");
         st.update(b"c");
         assert_eq!(st.finalize_bytes(), Sha256::digest_bytes(b"abc"));
+        // Zeroizing finalization produces identical digests across empty, short, and >56-byte inputs.
+        for sample in [
+            &b""[..],
+            &b"abc"[..],
+            &b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"[..],
+            &[0x42u8; 64][..],
+        ] {
+            let mut h = Sha256::new();
+            h.update(sample);
+            assert_eq!(h.finalize_bytes_zeroizing(), Sha256::digest_bytes(sample));
+        }
         // Raw binary (non-UTF-8) digest round-trips cleanly.
         let raw = Sha256::digest_bytes(&[0xff, 0x00, 0xfe, 0x01]);
         assert_eq!(raw.len(), 32);

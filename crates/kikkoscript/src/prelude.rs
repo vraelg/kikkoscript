@@ -670,21 +670,6 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                         | "Dir-Symlink-Req"
                         | "Dir-Rename-Req"
                 )
-        ) || matches!(
-            &t.item,
-            Token::Iden(id)
-                if matches!(
-                    id.as_str(),
-                    "dir-cap"
-                        | "dir-caps"
-                        | "dir-write-bytes-sync"
-                        | "dir-open-sub"
-                        | "dir-downgrade-ro"
-                        | "dir-stat"
-                        | "dir-walk"
-                        | "dir-readlink"
-                        | "dir-sha256-hex"
-                )
         )
     });
     let uses_net_type_or_effect = tokens.item.iter().any(|t| {
@@ -841,15 +826,10 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 )
         )
     });
-    let uses_io_effect = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l) if l.as_str() == "Read-Password"
-        ) || matches!(
-            &t.item,
-            Token::Iden(id) if id.as_str() == "read-password"
-        )
-    });
+    let uses_io_effect = tokens
+        .item
+        .iter()
+        .any(|t| matches!(&t.item, Token::Label(l) if l.as_str() == "Read-Password"));
     let uses_ii_type = tokens.item.iter().any(|t| {
         matches!(
             &t.item,
