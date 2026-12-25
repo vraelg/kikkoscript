@@ -510,6 +510,32 @@ impl_record_effect!(DirWriteBytes, "Dir-Write-Bytes", {
     mode: Option<i64> => "mode",
 });
 
+/// Jailed directory capability (`Dir-Cap`): atomically write `Bytes` inside writable `dir`
+/// with `File::sync_all()` durability before atomic `rename`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirWriteBytesSync {
+    pub dir: UserDataHandle,
+    pub path: String,
+    pub data: Bytes,
+    pub mode: Option<i64>,
+}
+impl_record_effect!(DirWriteBytesSync, "Dir-Write-Bytes-Sync", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+    data: Bytes => "data",
+    mode: Option<i64> => "mode",
+});
+
+/// Directory capability lookup effect (`effect Dir-Lookup`; `String -> Result Dir-Cap String`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirLookup(pub String);
+impl_newtype_effect!(DirLookup, "Dir-Lookup", String);
+
+/// Directory capability enumeration effect (`effect Dir-Caps`; `() -> List[String]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirCaps(pub ());
+impl_newtype_effect!(DirCaps, "Dir-Caps", ());
+
 /// Jailed directory capability (`Dir-Cap`): `lstat` entry inside `dir` without following symlinks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirLstat {
@@ -960,7 +986,7 @@ impl Drop for ChildGuard {
 
 #[cfg(feature = "std")]
 impl ProcError {
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         match self {
             Self::Denied(s)
             | Self::SpawnFailed(s)
@@ -1032,6 +1058,7 @@ fn run_child_bounded(
         .map_err(|err| ProcError::SpawnFailed(format!("{} failed to spawn: {}", label, err)))?;
     let mut guard = ChildGuard(Some(child));
 
+    let max_bytes = crate::host_os::clamp_safe_io_bytes(max_bytes);
     let stdin_pipe = guard.0.as_mut().unwrap().stdin.take();
     let stdout_pipe = guard.0.as_mut().unwrap().stdout.take();
     let stderr_pipe = guard.0.as_mut().unwrap().stderr.take();
@@ -1063,6 +1090,7 @@ fn run_child_bounded(
     let err_rx = spawn_bounded_pipe_reader(stderr_pipe, limit, Arc::clone(&truncated_flag));
 
     let deadline = timeout.map(|d| Instant::now() + d);
+    let mut poll_sleep = Duration::from_micros(100);
     loop {
         if truncated_flag.load(Ordering::Acquire) {
             if let Some(ref mut ch) = guard.0 {
@@ -1091,10 +1119,15 @@ fn run_child_bounded(
                         break;
                     }
                     let rem = dl.saturating_duration_since(now);
-                    std::thread::sleep(rem.min(Duration::from_millis(5)));
+                    std::thread::sleep(rem.min(poll_sleep));
                 } else {
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(poll_sleep);
                 }
+                poll_sleep = if poll_sleep < Duration::from_micros(500) {
+                    Duration::from_micros(500)
+                } else {
+                    Duration::from_millis(2)
+                };
             }
             Err(err) => {
                 drop(guard);
@@ -1129,11 +1162,33 @@ fn run_child_bounded(
     }
     let (out_buf, out_trunc) = match out_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(r) => r.map_err(|e| ProcError::IoError(format!("{} stdout read error: {}", label, e)))?,
-        Err(_) => (Vec::new(), false),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(ProcError::Timeout(format!(
+                "{} stdout pipe drain timed out (descendant process may still hold stdout open)",
+                label
+            )));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(ProcError::IoError(format!(
+                "{} stdout reader terminated unexpectedly",
+                label
+            )));
+        }
     };
     let (err_buf, err_trunc) = match err_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(r) => r.map_err(|e| ProcError::IoError(format!("{} stderr read error: {}", label, e)))?,
-        Err(_) => (Vec::new(), false),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(ProcError::Timeout(format!(
+                "{} stderr pipe drain timed out (descendant process may still hold stderr open)",
+                label
+            )));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(ProcError::IoError(format!(
+                "{} stderr reader terminated unexpectedly",
+                label
+            )));
+        }
     };
 
     if out_trunc || err_trunc {
@@ -1305,12 +1360,85 @@ pub(crate) fn validate_exec_cwd(
         ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
     })?;
     if let Some(roots) = allowed_roots {
-        let permitted = roots.iter().any(|root| {
-            fs::canonicalize(root)
-                .map(|canon_root| canon_cwd.starts_with(&canon_root))
-                .unwrap_or(false)
-        });
-        if !permitted {
+        // Resolve `collapsed` against process CWD when relative so every
+        // component beneath the matched canonical root can be inspected for
+        // intermediate symlinks while tolerating OS ancestor symlinks above
+        // the root (such as `/tmp -> /private/tmp` or `/var/run -> /run`).
+        let abs_collapsed = if collapsed.is_absolute() {
+            collapsed.clone()
+        } else {
+            let base = std::env::current_dir().map_err(|err| {
+                ProcError::SpawnFailed(format!("{} unable to resolve ambient cwd: {}", op, err))
+            })?;
+            let joined = base.join(&collapsed);
+            let mut norm = PathBuf::new();
+            for comp in joined.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if matches!(norm.components().next_back(), Some(Component::Normal(_))) {
+                            norm.pop();
+                        } else if !matches!(norm.components().next_back(), Some(Component::RootDir))
+                        {
+                            norm.push(comp);
+                        }
+                    }
+                    other => norm.push(other),
+                }
+            }
+            norm
+        };
+
+        let mut matched_any = false;
+        let mut saw_root_symlink_violation = false;
+        for root in roots {
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                continue;
+            };
+            if !canon_cwd.starts_with(&canon_root) {
+                continue;
+            }
+            let mut cur = PathBuf::new();
+            let mut entered_root = false;
+            let mut symlink_free = true;
+            for comp in abs_collapsed.components() {
+                cur.push(comp);
+                if entered_root {
+                    let Ok(meta) = fs::symlink_metadata(&cur) else {
+                        symlink_free = false;
+                        break;
+                    };
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        symlink_free = false;
+                        break;
+                    }
+                } else if fs::canonicalize(&cur).ok().as_ref() == Some(&canon_root) {
+                    // Reject aliasing symlinks that jump directly onto `canon_root`
+                    // unless `cur` is literally the host-configured `root` path itself.
+                    if cur != *root
+                        && fs::symlink_metadata(&cur)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(true)
+                    {
+                        symlink_free = false;
+                        break;
+                    }
+                    entered_root = true;
+                }
+            }
+            if entered_root && symlink_free {
+                matched_any = true;
+                break;
+            }
+            saw_root_symlink_violation = true;
+        }
+        if !matched_any {
+            if saw_root_symlink_violation {
+                return Err(ProcError::Denied(format!(
+                    "{} cwd '{}' traverses a symlink beneath allowed working directory root",
+                    op, cwd
+                )));
+            }
             return Err(ProcError::Denied(format!(
                 "{} cwd '{}' is outside allowed working directory roots",
                 op, cwd
@@ -1318,6 +1446,42 @@ pub(crate) fn validate_exec_cwd(
         }
     }
     Ok(canon_cwd)
+}
+
+/// Validates that the ambient process working directory (`std::env::current_dir`)
+/// lies within one of `allowed_roots` (failing closed when `allowed_roots` is
+/// empty or the ambient directory lies outside every canonicalized root).
+#[cfg(feature = "std")]
+pub(crate) fn validate_ambient_exec_cwd(
+    op: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, ProcError> {
+    use std::fs;
+
+    let ambient = std::env::current_dir().map_err(|err| {
+        ProcError::SpawnFailed(format!("{} unable to resolve ambient cwd: {}", op, err))
+    })?;
+    let canon_ambient = fs::canonicalize(&ambient).map_err(|err| {
+        ProcError::SpawnFailed(format!(
+            "{} ambient cwd '{}' unavailable: {}",
+            op,
+            ambient.display(),
+            err
+        ))
+    })?;
+    let permitted = allowed_roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .map(|canon_root| canon_ambient.starts_with(&canon_root))
+            .unwrap_or(false)
+    });
+    if !permitted {
+        return Err(ProcError::Denied(format!(
+            "{} ambient cwd '{}' is outside allowed working directory roots",
+            op,
+            ambient.display()
+        )));
+    }
+    Ok(canon_ambient)
 }
 
 /// Validates caller-supplied subprocess environment entries, rejecting empty or
@@ -1435,7 +1599,11 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
         if argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
             return Some(Err(KernelError::new("Exec argv contains NUL byte")));
         }
-        let mut c = Command::new(crate::host::resolve_exec_program(prog));
+        let resolved = match crate::host::resolve_exec_program(prog) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(KernelError::new(e.into_message()))),
+        };
+        let mut c = Command::new(resolved);
         c.args(args);
         c.env_clear();
         return Some(
@@ -1462,7 +1630,8 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
                     "Exec-Proc argv cannot be empty or contain NUL bytes".to_string(),
                 ));
             }
-            let mut c = Command::new(crate::host::resolve_exec_program(prog));
+            let resolved = crate::host::resolve_exec_program(prog)?;
+            let mut c = Command::new(resolved);
             c.args(args);
             if let Some(ref cwd) = req.cwd {
                 c.current_dir(validate_exec_cwd(cwd, "Exec-Proc", None)?);
@@ -1711,5 +1880,80 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12b_validate_exec_cwd_rejects_intermediate_symlink_beneath_root() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_kernel_w12b_inter_sym_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let jail = base.join("jail");
+        let real_sub = jail.join("real").join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let sym_in_jail = jail.join("sym");
+        symlink(jail.join("real"), &sym_in_jail).unwrap();
+
+        // Direct non-symlink path beneath jail succeeds.
+        let ok = validate_exec_cwd(
+            &real_sub.to_string_lossy(),
+            "Exec-Proc",
+            Some(std::slice::from_ref(&jail)),
+        )
+        .expect("real subdir beneath jail must succeed");
+        assert_eq!(ok, fs::canonicalize(&real_sub).unwrap());
+
+        // Intermediate symlink `jail/sym/sub` resolves inside `jail` canonically
+        // but must be rejected because `sym` is a symlink beneath the root.
+        let via_sym = sym_in_jail.join("sub");
+        let err = validate_exec_cwd(
+            &via_sym.to_string_lossy(),
+            "Exec-Proc",
+            Some(std::slice::from_ref(&jail)),
+        )
+        .expect_err("intermediate symlink beneath allowed root must be rejected");
+        assert!(
+            matches!(err, ProcError::Denied(_)),
+            "expected ProcError::Denied, got {:?}",
+            err
+        );
+
+        // Ambient cwd validation rejects empty roots and unrelated roots, accepts matching root.
+        assert!(matches!(
+            validate_ambient_exec_cwd("Exec-Proc", &[]),
+            Err(ProcError::Denied(_))
+        ));
+        assert!(matches!(
+            validate_ambient_exec_cwd("Exec-Proc", std::slice::from_ref(&jail)),
+            Err(ProcError::Denied(_))
+        ));
+        let cur = std::env::current_dir().unwrap();
+        assert!(validate_ambient_exec_cwd("Exec-Proc", &[cur]).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12b_run_child_bounded_errors_timeout_when_grandchild_holds_pipe_open() {
+        use std::process::Command;
+
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let mut cmd = Command::new("/bin/sh");
+        // Direct child exits immediately while grandchild holds stdout open for 3s (> 2s drain).
+        cmd.args(["-c", "(sleep 3) & exit 0"]);
+        let err = run_child_bounded(&mut cmd, "grandchild-pipe", None, 4096, None)
+            .expect_err("grandchild holding stdout open past drain deadline must return Timeout");
+        assert!(
+            matches!(err, ProcError::Timeout(_)),
+            "expected ProcError::Timeout, got {:?}",
+            err
+        );
     }
 }

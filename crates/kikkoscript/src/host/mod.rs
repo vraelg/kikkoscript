@@ -174,6 +174,8 @@ pub struct Host<'a> {
     #[cfg(feature = "std")]
     exec_policy: Arc<std::sync::Mutex<ExecPolicy>>,
     #[cfg(feature = "std")]
+    dir_caps: Arc<std::sync::Mutex<BTreeMap<String, crate::common::UserDataHandle>>>,
+    #[cfg(feature = "std")]
     streams: Option<Box<HostStreams<'a>>>,
     /// Native host functions, values, `UserData`, and `HostModule`s bound in
     /// lexical scope for every compiled script (sorted deterministically).
@@ -222,6 +224,8 @@ impl<'a> Host<'a> {
             par_policy: Arc::new(std::sync::Mutex::new(ParPolicy::default())),
             #[cfg(feature = "std")]
             exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
+            #[cfg(feature = "std")]
+            dir_caps: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             #[cfg(feature = "std")]
             streams: None,
             globals: BTreeMap::new(),
@@ -687,6 +691,19 @@ impl<'a> Host<'a> {
         .on_builtin_effect::<OsUmask, Result<i64, String>, _>(
             crate::common::effect::OS_UMASK_EFFECT_ID,
             move |OsUmask(())| Ok(Ok(umask)),
+        )
+    }
+
+    /// Registers a custom `Os-Umask` handler returning octal umask bits (for
+    /// example `0o022`), enabling portable `std.os.umask` support on non-Linux
+    /// Unix hosts and `#![no_std]` embedders without `unsafe`.
+    pub fn with_os_umask<F>(self, f: F) -> Self
+    where
+        F: Fn() -> Result<i64, String> + Send + Sync + 'static,
+    {
+        self.on_builtin_effect::<OsUmask, Result<i64, String>, _>(
+            crate::common::effect::OS_UMASK_EFFECT_ID,
+            move |OsUmask(())| Ok(f()),
         )
     }
 

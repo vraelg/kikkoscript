@@ -249,6 +249,8 @@ define_builtins! {
     // RFC 8259 native no_std JSON parser and serializer
     JsonParse => ("json-parse", 1, Public),
     JsonParseExact => ("json-parse-exact", 1, Public),
+    JsonParseStrict => ("json-parse-strict", 1, Public),
+    JsonParseExactStrict => ("json-parse-exact-strict", 1, Public),
     JsonStringify => ("json-stringify", 1, Public),
     JsonStringifyPretty => ("json-stringify-pretty", 1, Public),
     // Inert `.ii` native no_std parser, serializer, and comment-preserving formatter

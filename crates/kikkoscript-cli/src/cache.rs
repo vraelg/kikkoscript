@@ -175,9 +175,9 @@ fn read_verified_key_file(path: &Path) -> Option<[u8; 32]> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let o_nofollow = crate::manifest::platform_o_nofollow()?;
-        let o_nonblock = crate::manifest::platform_o_nonblock()?;
-        opts.custom_flags(o_nofollow | o_nonblock);
+        opts.custom_flags(
+            kikkoscript::platform_o_nofollow() | kikkoscript::platform_o_nonblock(),
+        );
     }
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -254,9 +254,7 @@ pub(crate) fn local_cache_auth_key() -> [u8; 32] {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        if let Some(nf) = crate::manifest::platform_o_nofollow() {
-            opts.custom_flags(nf);
-        }
+        opts.custom_flags(kikkoscript::platform_o_nofollow());
     }
     match opts.open(&key_path) {
         Ok(mut f) => {

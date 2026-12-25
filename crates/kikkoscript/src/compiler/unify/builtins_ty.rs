@@ -519,7 +519,10 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, Ty::List(Box::new(a)), Ty::Int)
             }
-            Builtin::JsonParse | Builtin::JsonParseExact => {
+            Builtin::JsonParse
+            | Builtin::JsonParseExact
+            | Builtin::JsonParseStrict
+            | Builtin::JsonParseExactStrict => {
                 let json_ty = self.named_or_fresh("Json");
                 let res = self.result_ty(json_ty, Ty::String);
                 pure_fn(self, Ty::String, res)

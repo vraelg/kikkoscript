@@ -247,6 +247,10 @@ fn parse_error_to_data(err: ParseError) -> Data {
 /// heap-stack regex VM).
 const MAX_GRAMMAR_OPT_DEPTH: i64 = 4096;
 
+/// Hard upper ceiling on caller-supplied `max-steps` in `grammar-parse-opts`
+/// and `grammar-parse-spans-opts` when no outer fiber `step_budget` is set.
+const MAX_GRAMMAR_OPT_STEPS: usize = 100_000_000;
+
 fn extract_grammar_opts(
     val: Data,
     op: &str,
@@ -822,7 +826,13 @@ impl Fiber {
                 };
                 let start_rule = expect_str_ref(span, &start_data, op)?;
                 let text = expect_str_ref(span, &txt_data, op)?;
-                let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
+                let step_cap = if has_opts {
+                    opts.max_steps = opts.max_steps.min(MAX_GRAMMAR_OPT_STEPS);
+                    opts.max_steps
+                } else {
+                    5_000_000
+                };
+                let (outer_cap, init_budget) = self.take_op_step_budget(step_cap);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 opts.max_alloc_bytes = max_out;
@@ -1168,5 +1178,108 @@ mod tests {
             }
             _ => panic!("expected Value(Err(Parse-Error)) outcome for depth 520"),
         }
+    }
+
+    #[test]
+    fn wave12b_grammar_parse_opts_honors_max_steps_above_5m_and_outer_fiber_budget() {
+        let span = Span::point(&crate::common::Source::source("<test>"), 0);
+        let mk_opts = |steps: i64| {
+            let mut m = BTreeMap::new();
+            m.insert("max-steps".to_string(), Data::Integer(steps));
+            m.insert("max-bytes".to_string(), Data::Integer(16 * 1024 * 1024));
+            Data::record(m)
+        };
+
+        // Construct a deterministic grammar whose parse exceeds 5_000_000 VM
+        // steps while allocating only a single root SpanNode (using silent
+        // `<.step>` calls so CST memory stays negligible).
+        let tok_flags = RegexFlags {
+            ratchet: true,
+            ..RegexFlags::default()
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "step".to_string(),
+            Data::Regex(Arc::new(
+                RegexProgram::compile(
+                    "'a' '1' || 'a' '2' || 'a' '3' || 'a' '4' || 'a' '5' || 'a' '6' || 'a' '7' || 'a' '8' || 'a'",
+                    tok_flags,
+                )
+                .unwrap(),
+            )),
+        );
+        fields.insert(
+            "top".to_string(),
+            Data::Regex(Arc::new(
+                RegexProgram::compile("<.step>+", tok_flags).unwrap(),
+            )),
+        );
+        let grammar = Data::record(fields);
+        let input = "a".repeat(300_000);
+
+        // 1. Default 5_000_000 step cap fails with `Err(Parse-Error { kind = "Step-Budget" })`.
+        let mut fiber_default = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())));
+        let default_arg = Data::tuple(vec![
+            mk_opts(5_000_000),
+            grammar.clone(),
+            Data::string("top"),
+            Data::string(input.clone()),
+        ]);
+        let default_out = fiber_default
+            .call_builtin_regex_grammar(Builtin::GrammarParseSpansOpts, default_arg, &span)
+            .expect("5M cap must return Err(Parse-Error), not Trace");
+        match default_out {
+            BuiltinOutcome::Value(Data::Label(lbl)) => {
+                assert_eq!(lbl.0.as_str(), "Err", "expected Err under 5M step limit");
+                if let Data::Record(rec) = &lbl.1 {
+                    assert_eq!(rec.get("kind"), Some(&Data::string("Step-Budget")));
+                } else {
+                    panic!("expected Parse-Error record");
+                }
+            }
+            _ => panic!("expected Value(Err(Parse-Error)) under 5M step limit"),
+        }
+
+        // 2. Raising `max-steps` to 20_000_000 without an outer fiber budget
+        //    is NOT silently truncated to 5_000_000 and succeeds cleanly.
+        let mut fiber_high = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())));
+        let high_arg = Data::tuple(vec![
+            mk_opts(20_000_000),
+            grammar.clone(),
+            Data::string("top"),
+            Data::string(input.clone()),
+        ]);
+        let high_out = fiber_high
+            .call_builtin_regex_grammar(Builtin::GrammarParseSpansOpts, high_arg, &span)
+            .expect("20M max-steps without outer fiber budget must succeed");
+        match high_out {
+            BuiltinOutcome::Value(Data::Label(lbl)) => {
+                assert_eq!(
+                    lbl.0.as_str(),
+                    "Ok",
+                    "expected Ok with max-steps = 20_000_000, got {:?}",
+                    lbl
+                );
+            }
+            _ => panic!("expected Value(Ok(...)) with max-steps = 20_000_000"),
+        }
+
+        // 3. When an outer fiber `step_budget` is configured, it still caps
+        //    execution fail-closed even if `opts.max-steps` asks for 20_000_000.
+        let mut fiber_outer = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(100_000);
+        let outer_arg = Data::tuple(vec![
+            mk_opts(20_000_000),
+            grammar,
+            Data::string("top"),
+            Data::string(input),
+        ]);
+        let outer_err = match fiber_outer
+            .call_builtin_regex_grammar(Builtin::GrammarParseSpansOpts, outer_arg, &span)
+        {
+            Err(e) => e,
+            Ok(_) => panic!("active outer fiber step_budget must cap opts.max-steps"),
+        };
+        assert_eq!(outer_err.kind(), "Budget");
     }
 }

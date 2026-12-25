@@ -3202,8 +3202,9 @@ spec = Cmd-Spec (Cmd-Info {
     about = "demo",
     flags = [],
     opts = [],
-    args = [Arg-Spec { name = "first", help = "first arg", required = true }],
+    args = [Arg-Spec { name = "first", help = "first arg", required = true, variadic = true }],
     subcommands = [],
+    subcommand-required = true,
 })
 cli-ok = match std.cli.parse-args spec ["a", "b", "c"] do
     | Cli-Ok p ->

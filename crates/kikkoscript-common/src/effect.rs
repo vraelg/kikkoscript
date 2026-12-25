@@ -74,6 +74,9 @@ pub const TERM_READ_EVENT_EFFECT_ID: EffectId = EffectId(53);
 pub const READ_ENV_EFFECT_ID: EffectId = EffectId(54);
 pub const CLOCK_NOW_EFFECT_ID: EffectId = EffectId(55);
 pub const CLOCK_MONOTONIC_EFFECT_ID: EffectId = EffectId(56);
+pub const DIR_LOOKUP_EFFECT_ID: EffectId = EffectId(57);
+pub const DIR_CAPS_EFFECT_ID: EffectId = EffectId(58);
+pub const DIR_WRITE_BYTES_SYNC_EFFECT_ID: EffectId = EffectId(59);
 
 /// Maps a built-in `std.*` effect declaration name to its reserved [`EffectId`].
 /// Callers must only apply this to declarations originating from an authenticated
@@ -134,6 +137,9 @@ pub fn builtin_std_effect_id(name: &str) -> Option<EffectId> {
         "Read-Env" => READ_ENV_EFFECT_ID,
         "Clock-Now" => CLOCK_NOW_EFFECT_ID,
         "Clock-Monotonic" => CLOCK_MONOTONIC_EFFECT_ID,
+        "Dir-Lookup" => DIR_LOOKUP_EFFECT_ID,
+        "Dir-Caps" => DIR_CAPS_EFFECT_ID,
+        "Dir-Write-Bytes-Sync" => DIR_WRITE_BYTES_SYNC_EFFECT_ID,
         _ => return None,
     })
 }

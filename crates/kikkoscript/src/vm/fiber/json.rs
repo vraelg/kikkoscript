@@ -64,6 +64,7 @@ struct JsonParser<'a> {
     src: &'a [u8],
     pos: usize,
     exact_ints: bool,
+    reject_duplicate_keys: bool,
     max_depth: usize,
     max_bytes: usize,
     max_steps: usize,
@@ -75,6 +76,7 @@ impl<'a> JsonParser<'a> {
     fn new(
         input: &'a str,
         exact_ints: bool,
+        reject_duplicate_keys: bool,
         max_depth: usize,
         max_bytes: usize,
         max_steps: usize,
@@ -83,6 +85,7 @@ impl<'a> JsonParser<'a> {
             src: input.as_bytes(),
             pos: 0,
             exact_ints,
+            reject_duplicate_keys,
             max_depth,
             max_bytes,
             max_steps,
@@ -440,7 +443,20 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn format_key_preview(key: &str) -> String {
+        const MAX_KEY_PREVIEW_CHARS: usize = 64;
+        let mut chars = key.chars();
+        let prefix: String = chars.by_ref().take(MAX_KEY_PREVIEW_CHARS).collect();
+        if chars.next().is_some() {
+            format!("{}...", prefix)
+        } else {
+            prefix
+        }
+    }
+
     fn parse_object(&mut self, depth: usize) -> Result<Data, JsonError> {
+        use alloc::collections::btree_map::Entry;
+
         debug_assert_eq!(self.peek(), Some(b'{'));
         self.pos += 1;
         if depth > self.max_depth {
@@ -464,17 +480,54 @@ impl<'a> JsonParser<'a> {
                 ));
             }
             let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(JsonError::syntax(format!(
-                    "Expected `:` after JSON object key `{}`",
-                    key
-                )));
+            let k_data = Data::string(key);
+            if self.reject_duplicate_keys {
+                match map.entry(k_data) {
+                    Entry::Occupied(occ) => {
+                        let dup_key = match occ.key() {
+                            Data::String(s) => s.as_str(),
+                            _ => "",
+                        };
+                        return Err(JsonError::syntax(format!(
+                            "Duplicate key '{}' in JSON object",
+                            Self::format_key_preview(dup_key)
+                        )));
+                    }
+                    Entry::Vacant(vac) => {
+                        self.skip_ws();
+                        if self.peek() != Some(b':') {
+                            let k_str = match vac.key() {
+                                Data::String(s) => s.as_str(),
+                                _ => "",
+                            };
+                            return Err(JsonError::syntax(format!(
+                                "Expected `:` after JSON object key `{}`",
+                                Self::format_key_preview(k_str)
+                            )));
+                        }
+                        self.pos += 1;
+                        let val = self.parse_value(depth)?;
+                        self.charge(core::mem::size_of::<Data>() * 2 + 24)?;
+                        vac.insert(val);
+                    }
+                }
+            } else {
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    let k_str = match &k_data {
+                        Data::String(s) => s.as_str(),
+                        _ => "",
+                    };
+                    return Err(JsonError::syntax(format!(
+                        "Expected `:` after JSON object key `{}`",
+                        Self::format_key_preview(k_str)
+                    )));
+                }
+                self.pos += 1;
+                let val = self.parse_value(depth)?;
+                self.charge(core::mem::size_of::<Data>() * 2 + 24)?;
+                map.insert(k_data, val);
             }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            self.charge(core::mem::size_of::<Data>() * 2 + 24)?;
-            map.insert(Data::string(key), val);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -495,11 +548,10 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-/// Parses an RFC 8259 JSON string into a KikkoScript `Json` ADT value,
-/// returning `(value, steps, bytes_used)`.
-pub(super) fn parse_json(
+fn parse_json_inner(
     input: &str,
     exact_ints: bool,
+    reject_duplicate_keys: bool,
     max_depth: usize,
     max_bytes: usize,
     max_steps: usize,
@@ -507,7 +559,14 @@ pub(super) fn parse_json(
     if input.len() > max_steps {
         return Err(JsonError::StepBudget);
     }
-    let mut parser = JsonParser::new(input, exact_ints, max_depth, max_bytes, max_steps);
+    let mut parser = JsonParser::new(
+        input,
+        exact_ints,
+        reject_duplicate_keys,
+        max_depth,
+        max_bytes,
+        max_steps,
+    );
     let val = parser.parse_value(0)?;
     parser.skip_ws();
     if parser.pos < parser.src.len() {
@@ -518,6 +577,30 @@ pub(super) fn parse_json(
         )));
     }
     Ok((val, parser.steps.max(input.len()), parser.used_bytes))
+}
+
+/// Parses an RFC 8259 JSON string into a KikkoScript `Json` ADT value,
+/// returning `(value, steps, bytes_used)`.
+pub(super) fn parse_json(
+    input: &str,
+    exact_ints: bool,
+    max_depth: usize,
+    max_bytes: usize,
+    max_steps: usize,
+) -> Result<(Data, usize, usize), JsonError> {
+    parse_json_inner(input, exact_ints, false, max_depth, max_bytes, max_steps)
+}
+
+/// Like [`parse_json`], strictly rejecting duplicate keys in any JSON object
+/// at arbitrary nesting depth.
+pub(super) fn parse_json_strict(
+    input: &str,
+    exact_ints: bool,
+    max_depth: usize,
+    max_bytes: usize,
+    max_steps: usize,
+) -> Result<(Data, usize, usize), JsonError> {
+    parse_json_inner(input, exact_ints, true, max_depth, max_bytes, max_steps)
 }
 
 fn push_checked(out: &mut String, s: &str, max_bytes: usize) -> Result<(), JsonError> {
@@ -1020,6 +1103,25 @@ pub fn parse_value_with_limits(
 ) -> Result<JsonValue, JsonError> {
     let capped_depth = max_depth.min(MAX_SAFE_JSON_DEPTH);
     let (data, _, _) = parse_json(input, true, capped_depth, max_bytes, usize::MAX)?;
+    data_to_json_value(&data)
+}
+
+/// Parses an RFC 8259 JSON document into a [`JsonValue`] with lossless 64-bit
+/// integer support, strictly rejecting duplicate object keys at any nesting
+/// depth (`MAX_JSON_DEPTH` depth limit, 64 MiB default allocation cap).
+pub fn parse_value_strict(input: &str) -> Result<JsonValue, JsonError> {
+    parse_value_strict_with_limits(input, MAX_JSON_DEPTH, 64 * 1024 * 1024)
+}
+
+/// Like [`parse_value_with_limits`], strictly rejecting duplicate keys in any
+/// JSON object at arbitrary nesting depth.
+pub fn parse_value_strict_with_limits(
+    input: &str,
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<JsonValue, JsonError> {
+    let capped_depth = max_depth.min(MAX_SAFE_JSON_DEPTH);
+    let (data, _, _) = parse_json_strict(input, true, capped_depth, max_bytes, usize::MAX)?;
     data_to_json_value(&data)
 }
 

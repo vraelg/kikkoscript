@@ -36,19 +36,9 @@ pub fn read_regular_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Ve
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let o_nofollow = platform_o_nofollow().ok_or_else(|| {
-            format!(
-                "Security error: unsupported Unix platform for `O_NOFOLLOW` reading `{}`",
-                clean.display()
-            )
-        })?;
-        let o_nonblock = platform_o_nonblock().ok_or_else(|| {
-            format!(
-                "Security error: unsupported Unix platform for `O_NONBLOCK` reading `{}`",
-                clean.display()
-            )
-        })?;
-        opts.custom_flags(o_nofollow | o_nonblock);
+        opts.custom_flags(
+            kikkoscript::platform_o_nofollow() | kikkoscript::platform_o_nonblock(),
+        );
     }
     #[cfg(not(unix))]
     {
@@ -153,148 +143,6 @@ pub fn classify_cli_target_path(path: &Path) -> Result<bool, String> {
             "Security error: refusing non-regular, non-directory path '{}'",
             path.display()
         ))
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn platform_o_nofollow() -> Option<i32> {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        Some(0x0000_8000)
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "riscv32",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        )
-    ))]
-    {
-        Some(0x0002_0000)
-    }
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "riscv64",
-                target_arch = "riscv32",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            )
-        ),
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    )))]
-    {
-        None
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn platform_o_nonblock() -> Option<i32> {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "riscv64",
-            target_arch = "riscv32",
-            target_arch = "loongarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "s390x"
-        )
-    ))]
-    {
-        Some(0x0000_0800)
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-    {
-        Some(0x0000_0080)
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
-    {
-        Some(0x0000_4000)
-    }
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    ))]
-    {
-        Some(0x0004)
-    }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "riscv64",
-                target_arch = "riscv32",
-                target_arch = "loongarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "s390x",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            )
-        ),
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    )))]
-    {
-        None
     }
 }
 
@@ -513,12 +361,19 @@ pub struct EffectsMetadata {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BuildProfileConfig {
     pub profile: Option<String>,
+    pub forbid_root: Option<bool>,
     pub allow_exec: Vec<String>,
+    pub allow_exec_interactive: Vec<String>,
+    pub allow_exec_env: Vec<String>,
     pub allow_env: Vec<String>,
     pub allow_tcp: Vec<String>,
     pub allow_clock: Option<bool>,
     pub allow_mktemp: Option<bool>,
+    pub allow_term: Option<bool>,
+    pub allow_ro_dir: Option<bool>,
+    pub allow_rw_dir: Option<bool>,
     pub allow_shell: Option<bool>,
+    pub max_io_bytes: Option<usize>,
     pub step_budget: Option<usize>,
     pub memory_budget: Option<usize>,
 }
@@ -720,12 +575,19 @@ impl Manifest {
 
         if let Some(ref bld) = self.build {
             let has_any = bld.profile.is_some()
+                || bld.forbid_root.is_some()
                 || !bld.allow_exec.is_empty()
+                || !bld.allow_exec_interactive.is_empty()
+                || !bld.allow_exec_env.is_empty()
                 || !bld.allow_env.is_empty()
                 || !bld.allow_tcp.is_empty()
                 || bld.allow_clock.is_some()
                 || bld.allow_mktemp.is_some()
+                || bld.allow_term.is_some()
+                || bld.allow_ro_dir.is_some()
+                || bld.allow_rw_dir.is_some()
                 || bld.allow_shell.is_some()
+                || bld.max_io_bytes.is_some()
                 || bld.step_budget.is_some()
                 || bld.memory_budget.is_some();
             if has_any {
@@ -736,9 +598,25 @@ impl Manifest {
                 if let Some(ref profile) = bld.profile {
                     out.push_str(&format!("profile = {}\n", toml_quote(profile)));
                 }
+                if let Some(v) = bld.forbid_root {
+                    out.push_str(&format!("forbid-root = {}\n", v));
+                }
                 if !bld.allow_exec.is_empty() {
                     let items: Vec<String> = bld.allow_exec.iter().map(|s| toml_quote(s)).collect();
                     out.push_str(&format!("allow-exec = [{}]\n", items.join(", ")));
+                }
+                if !bld.allow_exec_interactive.is_empty() {
+                    let items: Vec<String> = bld
+                        .allow_exec_interactive
+                        .iter()
+                        .map(|s| toml_quote(s))
+                        .collect();
+                    out.push_str(&format!("allow-exec-interactive = [{}]\n", items.join(", ")));
+                }
+                if !bld.allow_exec_env.is_empty() {
+                    let items: Vec<String> =
+                        bld.allow_exec_env.iter().map(|s| toml_quote(s)).collect();
+                    out.push_str(&format!("allow-exec-env = [{}]\n", items.join(", ")));
                 }
                 if !bld.allow_env.is_empty() {
                     let items: Vec<String> = bld.allow_env.iter().map(|s| toml_quote(s)).collect();
@@ -754,8 +632,20 @@ impl Manifest {
                 if let Some(v) = bld.allow_mktemp {
                     out.push_str(&format!("allow-mktemp = {}\n", v));
                 }
+                if let Some(v) = bld.allow_term {
+                    out.push_str(&format!("allow-term = {}\n", v));
+                }
+                if let Some(v) = bld.allow_ro_dir {
+                    out.push_str(&format!("allow-ro-dir = {}\n", v));
+                }
+                if let Some(v) = bld.allow_rw_dir {
+                    out.push_str(&format!("allow-rw-dir = {}\n", v));
+                }
                 if let Some(v) = bld.allow_shell {
                     out.push_str(&format!("allow-shell = {}\n", v));
+                }
+                if let Some(v) = bld.max_io_bytes {
+                    out.push_str(&format!("max-io-bytes = {}\n", v));
                 }
                 if let Some(v) = bld.step_budget {
                     out.push_str(&format!("step-budget = {}\n", v));
@@ -974,6 +864,19 @@ impl Manifest {
                     return Err(format!("Invalid `[build].allow-exec` entry `{}`", prog));
                 }
             }
+            for prog in &bld.allow_exec_interactive {
+                if prog.trim().is_empty() || prog.contains(['\0', '\n', '\r']) {
+                    return Err(format!(
+                        "Invalid `[build].allow-exec-interactive` entry `{}`",
+                        prog
+                    ));
+                }
+            }
+            for key in &bld.allow_exec_env {
+                crate::cli::validate_exec_env_key(key).map_err(|err| {
+                    format!("Invalid `[build].allow-exec-env` entry `{}`: {}", key, err)
+                })?;
+            }
             for key in &bld.allow_env {
                 if key.trim().is_empty() || key.contains(['=', '\0', '\n', '\r']) {
                     return Err(format!("Invalid `[build].allow-env` entry `{}`", key));
@@ -981,6 +884,14 @@ impl Manifest {
             }
             for ep in &bld.allow_tcp {
                 validate_host_port_entry(ep)?;
+            }
+            if let Some(bytes) = bld.max_io_bytes {
+                if bytes == 0 || bytes > crate::cli::MAX_CLI_IO_BYTES {
+                    return Err(format!(
+                        "`[build].max-io-bytes` must be between 1 and {}",
+                        crate::cli::MAX_CLI_IO_BYTES
+                    ));
+                }
             }
             if let Some(steps) = bld.step_budget {
                 if steps == 0 || i64::try_from(steps).is_err() {
@@ -1383,8 +1294,18 @@ impl Manifest {
                     }
                     match key {
                         "profile" => build_cfg.profile = Some(parse_toml_string(val, line_no)?),
+                        "forbid-root" => {
+                            build_cfg.forbid_root = Some(parse_toml_bool(val, line_no)?)
+                        }
                         "allow-exec" => {
                             build_cfg.allow_exec = parse_toml_string_array(val, line_no)?
+                        }
+                        "allow-exec-interactive" => {
+                            build_cfg.allow_exec_interactive =
+                                parse_toml_string_array(val, line_no)?
+                        }
+                        "allow-exec-env" => {
+                            build_cfg.allow_exec_env = parse_toml_string_array(val, line_no)?
                         }
                         "allow-env" => {
                             build_cfg.allow_env = parse_toml_string_array(val, line_no)?
@@ -1398,8 +1319,20 @@ impl Manifest {
                         "allow-mktemp" => {
                             build_cfg.allow_mktemp = Some(parse_toml_bool(val, line_no)?)
                         }
+                        "allow-term" => {
+                            build_cfg.allow_term = Some(parse_toml_bool(val, line_no)?)
+                        }
+                        "allow-ro-dir" => {
+                            build_cfg.allow_ro_dir = Some(parse_toml_bool(val, line_no)?)
+                        }
+                        "allow-rw-dir" => {
+                            build_cfg.allow_rw_dir = Some(parse_toml_bool(val, line_no)?)
+                        }
                         "allow-shell" => {
                             build_cfg.allow_shell = Some(parse_toml_bool(val, line_no)?)
+                        }
+                        "max-io-bytes" => {
+                            build_cfg.max_io_bytes = Some(parse_toml_usize(val, line_no)?)
                         }
                         "step-budget" => {
                             build_cfg.step_budget = Some(parse_toml_usize(val, line_no)?)
@@ -2478,12 +2411,19 @@ fn parse_toml_bool(val: &str, line_no: usize) -> Result<bool, String> {
 
 fn parse_toml_usize(val: &str, line_no: usize) -> Result<usize, String> {
     let clean: String = val.chars().filter(|&c| c != '_').collect();
-    clean.parse::<usize>().map_err(|_| {
+    let parsed = clean.parse::<usize>().map_err(|_| {
         format!(
             "Could not parse manifest file: expected positive integer on line {}",
             line_no
         )
-    })
+    })?;
+    if parsed == 0 {
+        return Err(format!(
+            "Could not parse manifest file: expected positive integer (> 0) on line {}",
+            line_no
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
@@ -2843,12 +2783,19 @@ mod tests {
         });
         m.build = Some(BuildProfileConfig {
             profile: Some("cli".to_string()),
+            forbid_root: Some(true),
             allow_exec: vec!["git".to_string()],
+            allow_exec_interactive: vec!["less".to_string()],
+            allow_exec_env: vec!["PATH".to_string(), "LC_ALL".to_string()],
             allow_env: vec!["HOME".to_string()],
             allow_tcp: vec!["127.0.0.1:443".to_string()],
             allow_clock: Some(true),
             allow_mktemp: Some(false),
+            allow_term: Some(true),
+            allow_ro_dir: Some(true),
+            allow_rw_dir: Some(true),
             allow_shell: Some(false),
+            max_io_bytes: Some(8 * 1024 * 1024),
             step_budget: Some(500_000),
             memory_budget: Some(16 * 1024 * 1024),
         });
@@ -2962,5 +2909,90 @@ util = { git = "https://example.org/util.git", rev = "deadbeef" }
         let bad = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2099\"\n";
         let m_bad = Manifest::parse(bad).unwrap();
         assert!(m_bad.validate().is_err());
+    }
+
+    #[test]
+    fn validates_build_interactive_exec_env_and_max_io_bytes_bounds() {
+        // `parse_toml_usize` rejects `0` for budget/io keys.
+        for key in ["max-io-bytes", "step-budget", "memory-budget"] {
+            let src = format!(
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[build]\n{} = 0\n",
+                key
+            );
+            assert!(
+                Manifest::parse(&src).is_err(),
+                "[build].{} = 0 must fail parse",
+                key
+            );
+        }
+
+        // `max-io-bytes` above `MAX_CLI_IO_BYTES` fails `validate()`.
+        let over = format!(
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[build]\nmax-io-bytes = {}\n",
+            crate::cli::MAX_CLI_IO_BYTES + 1
+        );
+        let m_over = Manifest::parse(&over).unwrap();
+        assert!(m_over.validate().is_err());
+
+        // `max-io-bytes = 0` constructed programmatically fails `validate()`.
+        let mut m_zero = Manifest::new("demo".to_string());
+        m_zero.build = Some(BuildProfileConfig {
+            max_io_bytes: Some(0),
+            ..BuildProfileConfig::default()
+        });
+        assert!(m_zero.validate().is_err());
+
+        // Invalid `allow-exec-interactive` entries fail `validate()`.
+        for bad_prog in ["", "   ", "less\n", "less\r", "less\0"] {
+            let mut m = Manifest::new("demo".to_string());
+            m.build = Some(BuildProfileConfig {
+                allow_exec_interactive: vec![bad_prog.to_string()],
+                ..BuildProfileConfig::default()
+            });
+            assert!(
+                m.validate().is_err(),
+                "allow-exec-interactive {:?} must fail validate",
+                bad_prog
+            );
+        }
+
+        // Forbidden or malformed `allow-exec-env` entries fail `validate()`.
+        for bad_key in [
+            "",
+            "FOO=BAR",
+            "FOO BAR",
+            "LD_PRELOAD",
+            "PROMPT_COMMAND",
+            "RESOLV_HOST_CONF",
+            "NIX_CONFIG",
+            "BASH_ENV",
+        ] {
+            let mut m = Manifest::new("demo".to_string());
+            m.build = Some(BuildProfileConfig {
+                allow_exec_env: vec![bad_key.to_string()],
+                ..BuildProfileConfig::default()
+            });
+            assert!(
+                m.validate().is_err(),
+                "allow-exec-env {:?} must fail validate",
+                bad_key
+            );
+        }
+
+        // Valid `[build]` configuration passes `validate()`.
+        let mut ok_m = Manifest::new("demo".to_string());
+        ok_m.build = Some(BuildProfileConfig {
+            allow_exec_interactive: vec!["less".to_string()],
+            allow_exec_env: vec![
+                "PATH".to_string(),
+                "HOME".to_string(),
+                "LC_ALL".to_string(),
+                "TERM".to_string(),
+                "KIKKO_ONLY".to_string(),
+            ],
+            max_io_bytes: Some(crate::cli::MAX_CLI_IO_BYTES),
+            ..BuildProfileConfig::default()
+        });
+        ok_m.validate().expect("valid [build] config must validate");
     }
 }

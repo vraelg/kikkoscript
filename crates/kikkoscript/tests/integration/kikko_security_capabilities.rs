@@ -304,9 +304,14 @@ fn jailed_dir_cap_enforces_ro_vs_rw_atomic_writes_chmod_mkdir_and_symlink_blocki
 
     let src = r#"
 use std.os.{
-    dir-list, dir-read-file, dir-write-bytes, dir-write-bytes-mode,
+    dir-cap, dir-caps, dir-list, dir-read-file, dir-write-bytes, dir-write-bytes-mode,
     dir-lstat, dir-mkdir, dir-chmod, dir-remove
 }
+
+cap-names = dir-caps ()
+repo = ok-unwrap (dir-cap "repo")
+out = ok-unwrap (dir-cap "out")
+missing-cap = is-err (dir-cap "nonexistent")
 
 ;; Read-only repo checks: deterministic sorted listing, reads allowed, mutations denied.
 entries = match (dir-list repo ".") do
@@ -393,7 +398,7 @@ rm-dir-ok = match (dir-remove out "staged") do
     Err _ -> false
 end
 
-((entries, ro-read, ro-write-denied and ro-mkdir-denied and ro-escape-denied),
+((entries, ro-read, ro-write-denied and ro-mkdir-denied and ro-escape-denied and cap-names == ["out", "repo"] and missing-cap),
  (mk-ok and wr-ok and wr-644-ok and wr-755-ok and setuid-denied and ch-ok, init-mode, new-mode,
   chmod-link-denied and write-link-denied and bad-mode-denied and rm-root-denied and rm-file-ok and rm-dir-ok))
 "#;
@@ -448,7 +453,7 @@ end
     // 2. Full Kikko-style planner pipeline with deterministic `Csprng-Bytes` replay.
     let script = r#"
 use std.json.{ parse, get-in, as-string }
-use std.os.{ uid, csprng-bytes, dir-read-file, dir-read-bytes, dir-write-bytes-mode, dir-lstat, mktemp-dir }
+use std.os.{ uid, csprng-bytes, dir-cap, dir-read-file, dir-read-bytes, dir-write-bytes-mode, dir-lstat, mktemp-dir }
 
 ;; Check non-root identity + umask + JSON nested lookup + CSPRNG + SHA-256 + atomic 0700 mktemp.
 uid-ok = match (uid ()) do
@@ -462,6 +467,7 @@ end
 host-id = str-slice 0 8 (bytes-to-hex rand-raw)
 csprng-bounds-ok = (match (csprng-bytes (-1)) do | Err _ -> true | Ok _ -> false end) and (match (csprng-bytes 70000) do | Err _ -> true | Ok _ -> false end)
 
+repo = ok-unwrap (dir-cap "repo")
 lock-text = match (dir-read-file repo "flake.lock") do
     Ok s -> s
     Err _ -> "{}"

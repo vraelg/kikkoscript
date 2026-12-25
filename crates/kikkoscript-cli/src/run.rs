@@ -1,24 +1,93 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    io::{self, IsTerminal as _, Read as _},
     path::{Component, Path, PathBuf},
 };
 
 use kikkoscript::{
-    host::{current_os_all_uids, Host, HostError},
+    host::{current_os_all_uids, Host, HostError, SANDBOX_MAX_READ_BYTES},
     kernel::{Exec, ExecInteractive, ExecProc, ExecShell, ProcError, ProcOutput},
-    Data, Edition, ModuleCache,
+    Data, Edition, ModuleCache, SANDBOX_MAX_FRAMES, SANDBOX_MEMORY_BUDGET,
 };
 
 use crate::{
     cache::PersistentCache,
-    cli::RunOpts,
+    cli::{validate_exec_env_key, RunOpts, MAX_CLI_IO_BYTES},
     deps::{self, ResolveOptions},
     manifest::{select_run_target, TargetKind, WorkspaceContext},
 };
 
 /// Default VM instruction step budget when `kk run --sandbox` is active.
-const CLI_SANDBOX_STEPS: usize = 5_000_000;
+pub(crate) const CLI_SANDBOX_STEPS: usize = 5_000_000;
+
+/// `io::Read` + `io::BufRead` adapter over `std::io::stdin()` that locks the
+/// global stdin mutex strictly for each individual OS read and drops it
+/// immediately afterward.
+///
+/// Avoiding a held `StdinLock` across VM execution prevents deadlocks with
+/// `PosixTermDriver`'s `kk-term-stdin` reader thread and stdio-inheriting
+/// `Exec-Interactive` child processes.
+pub(crate) struct PerCallStdin {
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl PerCallStdin {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            filled: 0,
+        }
+    }
+}
+
+impl io::Read for PerCallStdin {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.filled {
+            let avail = &self.buf[self.pos..self.filled];
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            if self.pos == self.filled {
+                self.pos = 0;
+                self.filled = 0;
+            }
+            return Ok(n);
+        }
+        io::stdin().read(out)
+    }
+}
+
+impl io::BufRead for PerCallStdin {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.filled {
+            let mut stdin = io::stdin();
+            // Read 1 byte per syscall on interactive TTYs so `Read-Line` stops
+            // at the exact `\n` without buffering type-ahead bytes that belong
+            // to a subsequent `PosixTermDriver` or `Exec-Interactive` session.
+            let chunk_len = if stdin.is_terminal() { 1 } else { 8192 };
+            if self.buf.len() < chunk_len {
+                self.buf.resize(chunk_len, 0);
+            }
+            self.pos = 0;
+            self.filled = 0;
+            let n = stdin.read(&mut self.buf[..chunk_len])?;
+            self.filled = n;
+        }
+        Ok(&self.buf[self.pos..self.filled])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = self.pos.saturating_add(amt).min(self.filled);
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        }
+    }
+}
 
 /// Result of executing a script or package via [`run_with_streams`].
 #[derive(Debug, PartialEq)]
@@ -29,7 +98,7 @@ pub enum RunOutcome {
 
 /// Fail-closed `--forbid-root` check rejecting real, effective, saved-set-UID,
 /// or filesystem-UID 0, or any failure to inspect the current process UIDs.
-fn enforce_forbid_root(uids_res: Result<[i64; 4], String>) -> Result<(), String> {
+pub(crate) fn enforce_forbid_root(uids_res: Result<[i64; 4], String>) -> Result<(), String> {
     let uids = uids_res.map_err(|err| {
         format!(
             "Unable to verify non-root identity for `--forbid-root`: {}",
@@ -45,12 +114,71 @@ fn enforce_forbid_root(uids_res: Result<[i64; 4], String>) -> Result<(), String>
     Ok(())
 }
 
-/// Validates that a CLI capability directory argument exists, is a real
-/// directory (not a symlink), and has no symlink components along its path
-/// before any script is read or compiled.
-fn validate_cli_dir(flag: &str, dir: &Path) -> Result<(), String> {
+/// Validates that a CLI capability directory argument is non-empty, contains no
+/// NUL bytes or `..` parent traversal segments, introduces no intermediate or
+/// leaf symlinks in relative paths, and points to a real directory (never a
+/// leaf symlink), then canonicalizes the validated root anchor once.
+///
+/// Legitimate OS or mount ancestor symlinks above the current working directory
+/// or above absolute paths (such as `/tmp -> /private/tmp` or `/var/run -> /run`)
+/// are tolerated while `JailedDirCap` rejects every symlink beneath the canonical
+/// root.
+pub(crate) fn validate_cli_dir(flag: &str, dir: &Path) -> Result<PathBuf, String> {
+    validate_cli_dir_with_cwd(flag, dir, None)
+}
+
+fn validate_cli_dir_with_cwd(
+    flag: &str,
+    dir: &Path,
+    cwd_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if dir.as_os_str().is_empty() {
+        return Err(format!(
+            "Invalid directory '' for `{}`: path cannot be empty",
+            flag
+        ));
+    }
+    if dir.as_os_str().to_string_lossy().as_bytes().contains(&0) {
+        return Err(format!(
+            "Invalid directory '{}' for `{}`: path contains NUL byte",
+            dir.display(),
+            flag
+        ));
+    }
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "Invalid directory '{}' for `{}`: parent directory traversal (`..`) is forbidden",
+                dir.display(),
+                flag
+            ));
+        }
+    }
     let clean_dir = crate::manifest::strip_trailing_slashes(dir);
-    let lmeta = fs::symlink_metadata(&clean_dir).map_err(|err| {
+    let check_target = if !clean_dir.is_absolute() {
+        let cwd = match cwd_override {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_dir().map_err(|err| {
+                format!(
+                    "Invalid directory '{}' for `{}`: unable to resolve current working directory: {}",
+                    dir.display(),
+                    flag,
+                    err
+                )
+            })?,
+        };
+        crate::manifest::verify_relative_path_no_symlinks(&cwd, &clean_dir).map_err(|err| {
+            format!(
+                "Invalid directory '{}' for `{}`: {}",
+                dir.display(),
+                flag,
+                err
+            )
+        })?
+    } else {
+        clean_dir.clone()
+    };
+    let lmeta = fs::symlink_metadata(&check_target).map_err(|err| {
         format!(
             "Invalid directory '{}' for `{}`: {}",
             dir.display(),
@@ -72,50 +200,38 @@ fn validate_cli_dir(flag: &str, dir: &Path) -> Result<(), String> {
             flag
         ));
     }
-    let abs = if dir.is_absolute() {
-        dir.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|err| format!("Unable to resolve current directory for `{}`: {}", flag, err))?
-            .join(dir)
-    };
-    let mut cur = PathBuf::new();
-    for comp in abs.components() {
-        cur.push(comp);
-        if matches!(
-            comp,
-            Component::RootDir | Component::CurDir | Component::ParentDir
-        ) {
-            continue;
-        }
-        let m = fs::symlink_metadata(&cur).map_err(|err| {
-            format!(
-                "Invalid directory '{}' for `{}`: component '{}' unavailable: {}",
-                dir.display(),
-                flag,
-                cur.display(),
-                err
-            )
-        })?;
-        if m.file_type().is_symlink() {
-            return Err(format!(
-                "Invalid directory '{}' for `{}`: ancestor component '{}' cannot be a symlink",
-                dir.display(),
-                flag,
-                cur.display()
-            ));
-        }
+    let canon = fs::canonicalize(&check_target).map_err(|err| {
+        format!(
+            "Invalid directory '{}' for `{}`: unable to canonicalize: {}",
+            dir.display(),
+            flag,
+            err
+        )
+    })?;
+    let canon_meta = fs::symlink_metadata(&canon).map_err(|err| {
+        format!(
+            "Invalid directory '{}' for `{}`: canonical target unavailable: {}",
+            dir.display(),
+            flag,
+            err
+        )
+    })?;
+    if canon_meta.file_type().is_symlink() || !canon_meta.is_dir() {
+        return Err(format!(
+            "Invalid directory '{}' for `{}`: canonical target is not a directory",
+            dir.display(),
+            flag
+        ));
     }
-    Ok(())
+    Ok(canon)
 }
 
 pub fn run(opts: RunOpts) -> Result<i32, String> {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
-    let stdin = io::stdin();
-    let mut stdin_lock = stdin.lock();
+    let mut stdin_reader = PerCallStdin::new();
     let stdin_opt: Option<&mut dyn io::BufRead> = if opts.allow_stdin {
-        Some(&mut stdin_lock)
+        Some(&mut stdin_reader)
     } else {
         None
     };
@@ -150,19 +266,86 @@ pub fn run_with_streams<'a>(
         enforce_forbid_root(current_os_all_uids().map_err(|e| e.to_string()))?;
     }
 
+    if opts.sandbox {
+        for (conflict, flag) in [
+            (opts.allow_shell, "--allow-shell"),
+            (!opts.allow_exec.is_empty(), "--allow-exec"),
+            (
+                !opts.allow_exec_interactive.is_empty(),
+                "--allow-exec-interactive",
+            ),
+            (!opts.allow_exec_env.is_empty(), "--allow-exec-env"),
+            (!opts.rw_dirs.is_empty(), "--rw-dir"),
+            (opts.allow_mktemp.is_some(), "--allow-mktemp"),
+            (!opts.allow_tcp.is_empty(), "--allow-tcp"),
+            (!opts.allow_env.is_empty(), "--allow-env"),
+            (opts.allow_term, "--allow-term"),
+            (opts.allow_csprng, "--allow-csprng"),
+            (opts.allow_uid, "--allow-uid"),
+            (opts.allow_pid, "--allow-pid"),
+            (opts.allow_cwd, "--allow-cwd"),
+            (opts.allow_which, "--allow-which"),
+            (opts.allow_clock, "--allow-clock"),
+            (opts.allow_par, "--allow-par"),
+        ] {
+            if conflict {
+                return Err(format!(
+                    "Cannot combine `--sandbox` with `{}` on `kk run`",
+                    flag
+                ));
+            }
+        }
+    }
+
+    for key in &opts.allow_exec_env {
+        validate_exec_env_key(key)?;
+    }
+
+    let max_io_bytes = match opts.max_io_bytes {
+        Some(bytes) => {
+            if bytes == 0 || bytes > MAX_CLI_IO_BYTES {
+                return Err(format!(
+                    "`--max-io-bytes` must be between 1 and {} bytes",
+                    MAX_CLI_IO_BYTES
+                ));
+            }
+            if opts.sandbox {
+                bytes.min(SANDBOX_MAX_READ_BYTES)
+            } else {
+                bytes
+            }
+        }
+        None => SANDBOX_MAX_READ_BYTES,
+    };
+
     let mut host = if opts.sandbox {
         Host::sandbox(CLI_SANDBOX_STEPS).with_macros(false)
     } else {
         Host::new()
     };
     if let Some(budget) = opts.step_budget {
-        host = host.with_step_budget(budget);
+        let effective = if opts.sandbox {
+            budget.min(CLI_SANDBOX_STEPS)
+        } else {
+            budget
+        };
+        host = host.with_step_budget(effective);
     }
     if let Some(mem) = opts.memory_budget {
-        host = host.with_memory_budget(mem);
+        let effective = if opts.sandbox {
+            mem.min(SANDBOX_MEMORY_BUDGET)
+        } else {
+            mem
+        };
+        host = host.with_memory_budget(effective);
     }
     if let Some(frames) = opts.max_frames {
-        host = host.with_max_frames(frames);
+        let effective = if opts.sandbox {
+            frames.min(SANDBOX_MAX_FRAMES)
+        } else {
+            frames
+        };
+        host = host.with_max_frames(effective);
     }
     host = host
         .with_stdout(writer)
@@ -172,7 +355,7 @@ pub fn run_with_streams<'a>(
         .with_args(opts.script_args.iter().cloned());
 
     if let Some(reader) = stdin_reader {
-        host = host.with_stdin(reader);
+        host = host.with_stdin_max_bytes(reader, max_io_bytes);
     }
     if opts.allow_term {
         host = host.with_posix_term();
@@ -206,11 +389,11 @@ pub fn run_with_streams<'a>(
     }
 
     // Validate and register jailed read-only and read-write `Dir-Cap` capabilities
-    // (strictly decoupled from ambient `Read-File`/`Read-Bytes` read-root).
+    // for typed lookup via `std.os.dir-cap` (`effect Dir-Lookup`).
     let mut bound_names: BTreeSet<String> = BTreeSet::new();
     let mut allowed_cwd_roots: Vec<PathBuf> = Vec::new();
     for (opt_name, dir_path) in &opts.ro_dirs {
-        validate_cli_dir("--ro-dir", dir_path)?;
+        let canon_dir = validate_cli_dir("--ro-dir", dir_path)?;
         let binding = opt_name.clone().unwrap_or_else(|| "ro-dir".to_string());
         if !bound_names.insert(binding.clone()) {
             return Err(format!(
@@ -218,11 +401,11 @@ pub fn run_with_streams<'a>(
                 binding
             ));
         }
-        allowed_cwd_roots.push(dir_path.clone());
-        host = host.with_ro_dir(binding, dir_path);
+        allowed_cwd_roots.push(canon_dir.clone());
+        host = host.with_ro_dir_max_bytes(binding, &canon_dir, max_io_bytes);
     }
     for (opt_name, dir_path) in &opts.rw_dirs {
-        validate_cli_dir("--rw-dir", dir_path)?;
+        let canon_dir = validate_cli_dir("--rw-dir", dir_path)?;
         let binding = opt_name.clone().unwrap_or_else(|| "rw-dir".to_string());
         if !bound_names.insert(binding.clone()) {
             return Err(format!(
@@ -230,8 +413,8 @@ pub fn run_with_streams<'a>(
                 binding
             ));
         }
-        allowed_cwd_roots.push(dir_path.clone());
-        host = host.with_rw_dir(binding, dir_path);
+        allowed_cwd_roots.push(canon_dir.clone());
+        host = host.with_rw_dir_max_bytes(binding, &canon_dir, max_io_bytes, max_io_bytes);
     }
 
     if opts.allow_csprng {
@@ -241,20 +424,26 @@ pub fn run_with_streams<'a>(
         host = host.with_os_uid();
     }
     if let Some(ref mktemp_base) = opts.allow_mktemp {
-        validate_cli_dir("--allow-mktemp", mktemp_base)?;
-        allowed_cwd_roots.push(mktemp_base.clone());
-        host = host.with_mktemp_dir(mktemp_base);
+        let canon_mktemp = validate_cli_dir("--allow-mktemp", mktemp_base)?;
+        allowed_cwd_roots.push(canon_mktemp.clone());
+        host = host.with_mktemp_dir_max_bytes(&canon_mktemp, max_io_bytes);
     }
 
     // Configure subprocess policy (default-deny; `--allow-exec` allows only
-    // shell-free allowlisted programs with cwd confined to granted dir roots).
+    // shell-free allowlisted programs, confining cwd to granted dir/mktemp
+    // roots when present or forbidding explicit cwd overrides otherwise).
+    host = host.with_exec_max_output_bytes(max_io_bytes);
     if !opts.allow_exec_env.is_empty() {
         host = host.with_exec_env_allowlist(opts.allow_exec_env.iter().cloned());
     }
     if opts.allow_shell {
         host = host.with_shell();
     } else if !opts.allow_exec.is_empty() || !opts.allow_exec_interactive.is_empty() {
-        host = host.with_exec_cwd_roots(allowed_cwd_roots);
+        if allowed_cwd_roots.is_empty() {
+            host = host.forbid_exec_explicit_cwd();
+        } else {
+            host = host.with_exec_cwd_roots(allowed_cwd_roots);
+        }
         if !opts.allow_exec.is_empty() {
             host = host.with_exec_proc_allowlist(opts.allow_exec.iter().cloned());
         } else {
@@ -368,19 +557,15 @@ pub fn run_with_streams<'a>(
             }
         } else {
             // Key persistent bytecode cache by module tree, edition, macro policy,
-            // host-bound Dir-Cap global names, registered effect handlers, and
-            // explicit forbid flags.
+            // registered effect handlers, and explicit forbid flags (directory
+            // capabilities are acquired dynamically via `Dir-Lookup` so the same
+            // `.kkb` works across `--ro-dir`/`--rw-dir` bindings).
             let mut fp = String::from("run:");
             if opts.forbid_shell {
                 fp.push_str("forbid_shell;");
             }
             if opts.forbid_net {
                 fp.push_str("forbid_net;");
-            }
-            for name in &bound_names {
-                fp.push_str("dir=");
-                fp.push_str(name);
-                fp.push(';');
             }
             for eff in host.registered_effect_names() {
                 fp.push_str("eff=");
@@ -478,12 +663,19 @@ mod tests {
             &script_path,
             format!(
                 r#"
-use std.os.{{ uid, dir-read-bytes, csprng-bytes, exec-proc, dir-write-bytes-mode, mktemp-dir, dir-lstat, default-proc }}
+use std.os.{{
+    uid, dir-cap, dir-caps, dir-path, dir-read-bytes, csprng-bytes,
+    exec-proc, dir-write-bytes-mode, mktemp-dir, dir-lstat, default-proc
+}}
 
 uid-ok = match (uid ()) do
     Ok u -> u.uid >= 0
     Err _ -> false
 end
+caps-ok = dir-caps () == ["out", "repo"]
+repo = ok-unwrap (dir-cap "repo")
+out = ok-unwrap (dir-cap "out")
+repo-dir = ok-unwrap (dir-path repo)
 raw = match (dir-read-bytes repo "input.bin") do
     Ok b -> b
     Err _ -> bytes-empty ()
@@ -492,7 +684,7 @@ rand = match (csprng-bytes 4) do
     Ok b -> bytes-to-hex b
     Err _ -> ""
 end
-cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = raw }})) do
+cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some repo-dir, stdin = raw }})) do
     Ok p -> sha256-hex p.stdout
     Err _ -> ""
 end
@@ -507,7 +699,7 @@ staged = match (mktemp-dir "stage") do
     end
     Err _ -> false
 end
-(uid-ok, str-len rand, wrote and staged, cat-hash == sha256-hex raw)
+(uid-ok and caps-ok, str-len rand, wrote and staged, cat-hash == sha256-hex raw)
 "#,
                 cat = cat_bin
             ),
@@ -542,6 +734,108 @@ end
             ])
         );
         assert!(out.join("digest.txt").is_file());
+
+        // `--allow-exec` without `--ro-dir`/`--rw-dir` permits ambient `cwd = None`
+        // while still forbidding explicit `cwd = Some "/"` via `forbid_exec_explicit_cwd`.
+        let ambient_script = base.join("ambient_exec.kk");
+        fs::write(
+            &ambient_script,
+            format!(
+                r#"
+use std.os.{{ exec-proc, default-proc }}
+raw = bytes-from-str "ok"
+ambient-ok = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = raw }}) do
+    | Ok p -> p.exit-code == 0 and bytes-to-str p.stdout == Ok "ok"
+    | Err _ -> false
+end
+explicit-denied = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some "/", stdin = raw }}) do
+    | Err (Proc-Denied _) -> true
+    | _ -> false
+end
+(ambient-ok, explicit-denied)
+"#,
+                cat = cat_bin
+            ),
+        )
+        .unwrap();
+        let ambient_res = run_with_writer(
+            RunOpts {
+                path: ambient_script,
+                forbid_shell: true,
+                allow_exec: vec![cat_bin.clone()],
+                ..RunOpts::default()
+            },
+            &mut sink,
+        )
+        .expect("ambient exec without dir roots must succeed");
+        assert_eq!(
+            ambient_res,
+            Data::tuple(vec![Data::Boolean(true), Data::Boolean(true)])
+        );
+
+        // `--max-io-bytes` enforces byte cap across dir reads, mktemp writes, stdin, and exec output.
+        let io_cap_script = base.join("io_cap.kk");
+        fs::write(repo.join("big.bin"), b"0123456789abcdef").unwrap();
+        fs::write(
+            &io_cap_script,
+            format!(
+                r#"
+use std.io.{{ read-stdin-bytes }}
+use std.os.{{ dir-cap, dir-path, dir-read-bytes, dir-write-bytes, mktemp-dir, exec-proc, default-proc }}
+
+repo = ok-unwrap (dir-cap "repo")
+repo-dir = ok-unwrap (dir-path repo)
+dir-capped = is-err (dir-read-bytes repo "big.bin")
+mk-capped = match mktemp-dir "cap" do
+    | Ok s -> is-err (dir-write-bytes s.dir "big.bin" (bytes-from-str "0123456789abcdef"))
+    | Err _ -> false
+end
+exec-capped = match exec-proc (Proc-Req {{
+    ..default-proc,
+    argv = ["{cat}"],
+    cwd = Some repo-dir,
+    stdin = bytes-from-str "0123456789abcdef",
+}}) do
+    | Err (Proc-Output-Limit _) -> true
+    | _ -> false
+end
+stdin-ok = match read-stdin-bytes () do
+    | Ok b -> bytes-len b == 4
+    | Err _ -> false
+end
+(dir-capped, mk-capped, exec-capped, stdin-ok)
+"#,
+                cat = cat_bin
+            ),
+        )
+        .unwrap();
+        let mut io_out = Vec::new();
+        let mut io_err = Vec::new();
+        let mut small_in = io::Cursor::new(b"1234".to_vec());
+        let cap_outcome = run_with_streams(
+            RunOpts {
+                path: io_cap_script,
+                allow_stdin: true,
+                allow_exec: vec![cat_bin.clone()],
+                ro_dirs: vec![(Some("repo".to_string()), repo.clone())],
+                allow_mktemp: Some(tmp_base.clone()),
+                max_io_bytes: Some(8),
+                ..RunOpts::default()
+            },
+            &mut io_out,
+            &mut io_err,
+            Some(&mut small_in),
+        )
+        .expect("max-io-bytes probe must run");
+        assert_eq!(
+            cap_outcome,
+            RunOutcome::Value(Data::tuple(vec![
+                Data::Boolean(true),
+                Data::Boolean(true),
+                Data::Boolean(true),
+                Data::Boolean(true),
+            ]))
+        );
 
         // Exec-Shell must fail closed when `--forbid-shell` / `--allow-exec` is active.
         let shell_script = base.join("try-shell.kk");
@@ -621,11 +915,49 @@ end
         fs::create_dir_all(&nested_dir).unwrap();
         let sym_dir = base.join("sym");
         symlink(&real_dir, &sym_dir).unwrap();
+        let reg_file = real_dir.join("file.txt");
+        fs::write(&reg_file, "x").unwrap();
 
-        // Direct symlink and ancestor symlink must both be rejected by `validate_cli_dir`.
+        // Direct leaf symlink (with or without trailing slash), `..` traversal,
+        // empty/NUL paths, and non-directories must be rejected by `validate_cli_dir`.
         assert!(validate_cli_dir("--ro-dir", &sym_dir).is_err());
-        assert!(validate_cli_dir("--ro-dir", &sym_dir.join("sub")).is_err());
-        assert!(validate_cli_dir("--ro-dir", &nested_dir).is_ok());
+        assert!(validate_cli_dir("--ro-dir", Path::new(&format!("{}/", sym_dir.display()))).is_err());
+        assert!(validate_cli_dir("--ro-dir", &nested_dir.join("..")).is_err());
+        assert!(validate_cli_dir("--ro-dir", Path::new("")).is_err());
+        assert!(validate_cli_dir("--ro-dir", Path::new("/tmp\0bad")).is_err());
+        assert!(validate_cli_dir("--ro-dir", &reg_file).is_err());
+        // Legitimate OS/mount ancestor symlinks above a real leaf directory are
+        // tolerated on absolute paths and canonicalized once so `JailedDirCap`
+        // pins the canonical root.
+        let expected_canon = fs::canonicalize(&nested_dir).unwrap();
+        assert_eq!(
+            validate_cli_dir("--ro-dir", &sym_dir.join("sub")).unwrap(),
+            expected_canon
+        );
+        assert_eq!(
+            validate_cli_dir("--ro-dir", &nested_dir).unwrap(),
+            expected_canon
+        );
+        // Relative intermediate symlinks MUST be rejected while relative paths
+        // rooted under an OS/mount symlink ancestor above CWD succeed cleanly.
+        assert!(
+            validate_cli_dir_with_cwd("--ro-dir", Path::new("sym/sub"), Some(&base)).is_err(),
+            "relative intermediate symlink must be rejected"
+        );
+        assert!(
+            validate_cli_dir_with_cwd("--ro-dir", Path::new("sym"), Some(&base)).is_err(),
+            "relative leaf symlink must be rejected"
+        );
+        assert_eq!(
+            validate_cli_dir_with_cwd("--ro-dir", Path::new("real/sub"), Some(&base)).unwrap(),
+            expected_canon
+        );
+        let sym_mount = base.join("sym_mount");
+        symlink(&real_dir, &sym_mount).unwrap();
+        assert_eq!(
+            validate_cli_dir_with_cwd("--ro-dir", Path::new("sub"), Some(&sym_mount)).unwrap(),
+            expected_canon
+        );
 
         // End-to-end test of script args, allow-clock, allow-pid, allow-cwd, allow-which,
         // allow-stdin, stderr, and clean `Exit(42)` propagation with `defer` cleanup.

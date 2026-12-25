@@ -25,6 +25,7 @@ record Opt-Spec = {
 record Arg-Spec = {
     name :: String,
     required :: Bool,
+    variadic :: Bool,
     help :: String,
 }
 
@@ -37,6 +38,7 @@ record Cmd-Info = {
     opts :: List[Opt-Spec],
     args :: List[Arg-Spec],
     subcommands :: List[Cmd-Spec],
+    subcommand-required :: Bool,
 }
 
 ;;; Declarative specification of a CLI command or subcommand.
@@ -89,11 +91,12 @@ std = mod do
             help = help,
         }
 
-        ;;; Constructs a positional `Arg-Spec`.
+        ;;; Constructs a positional `Arg-Spec` (`variadic = false`).
         arg-spec :: String -> Bool -> String -> Arg-Spec
         arg-spec = name required help -> Arg-Spec {
             name = name,
             required = required,
+            variadic = false,
             help = help,
         }
 
@@ -107,6 +110,7 @@ std = mod do
             opts = [],
             args = [],
             subcommands = [],
+            subcommand-required = true,
         })
 
         find-flag-long = (name, flags) -> find (f -> f.name == name) flags
@@ -133,8 +137,17 @@ std = mod do
                 else
                     info.name ~ " -- " ~ info.about
                 end
-                arg-usage = str-join " " (map (a -> if a.required do "<" ~ a.name ~ ">" else "[" ~ a.name ~ "]" end) info.args)
-                sub-usage = if is-empty info.subcommands do "" else "<SUBCOMMAND>" end
+                arg-usage = str-join " " (map (a -> do
+                    suffix = if a.variadic do "..." else "" end
+                    if a.required do "<" ~ a.name ~ suffix ~ ">" else "[" ~ a.name ~ suffix ~ "]" end
+                end) info.args)
+                sub-usage = if is-empty info.subcommands do
+                    ""
+                else if info.subcommand-required do
+                    "<SUBCOMMAND>"
+                else
+                    "[SUBCOMMAND]"
+                end
                 usage-parts = filter (s -> not (str-is-empty s)) [info.name, "[OPTIONS]", sub-usage, arg-usage]
                 usage = "USAGE:\n    " ~ (str-join " " usage-parts)
                 sub-sec = if is-empty info.subcommands do
@@ -178,12 +191,13 @@ std = mod do
             end
         end
 
-        append-opt = (key, val, opt-map) -> do
-            prev = match map-get key opt-map do
-                | Some vs -> vs
-                | None -> []
+        append-opt = (o, val, opt-map) -> match map-get o.name opt-map do
+            | Some prev -> if o.multiple do
+                Ok (map-assoc o.name [..prev, val] opt-map)
+            else
+                Err ("Option --" ~ o.name ~ " may not be specified more than once")
             end
-            map-assoc key [..prev, val] opt-map
+            | None -> Ok (map-assoc o.name [val] opt-map)
         end
 
         finalize-parsed = (info, cmd-path, flags-set, opt-map, pos-args, rest-args) -> do
@@ -206,14 +220,24 @@ std = mod do
                 | Err msg -> Cli-Err msg
                 | Ok final-opts -> do
                     req-count = count (filter (a -> a.required) info.args)
-                    if count pos-args < req-count do
+                    has-variadic = match list-last info.args do
+                        | Some a -> a.variadic
+                        | None -> false
+                    end
+                    if not (is-empty info.subcommands) and info.subcommand-required and is-empty pos-args do
+                        Cli-Err ("Expected a subcommand for `" ~ info.name ~ "` (run with `--help` for usage)")
+                    else if count pos-args < req-count do
                         missing-name = match list-get (count pos-args) info.args do
                             | Some a -> a.name
                             | None -> "ARG"
                         end
                         Cli-Err ("Missing required argument `<" ~ missing-name ~ ">`")
-                    else if not (is-empty info.subcommands) and is-empty pos-args do
-                        Cli-Err ("Expected a subcommand for `" ~ info.name ~ "` (run with `--help` for usage)")
+                    else if not has-variadic and count pos-args > count info.args do
+                        extra = match list-get (count info.args) pos-args do
+                            | Some s -> s
+                            | None -> ""
+                        end
+                        Cli-Err ("Unexpected argument: " ~ extra)
                     else
                         Cli-Ok (Parsed-Cli {
                             command = cmd-path,
@@ -227,7 +251,7 @@ std = mod do
             end
         end
 
-        parse-with-path = (spec, cmd-path, argv) -> match spec do
+        parse-with-path = (spec, cmd-path, argv, init-flags, init-opts) -> match spec do
             | Cmd-Spec info -> do
                 step = (rem, flags-set, opt-map, pos-args) -> match rem do
                     | [] -> finalize-parsed (info, cmd-path, flags-set, opt-map, pos-args, [])
@@ -242,7 +266,10 @@ std = mod do
                                 key = str-slice 0 eq-idx raw
                                 val = str-slice (eq-idx + 1) (str-len raw) raw
                                 match find-opt-long (key, info.opts) do
-                                    | Some o -> step (tail, flags-set, append-opt (o.name, val, opt-map), pos-args)
+                                    | Some o -> match append-opt (o, val, opt-map) do
+                                        | Ok next-opts -> step (tail, flags-set, next-opts, pos-args)
+                                        | Err msg -> Cli-Err msg
+                                    end
                                     | None -> Cli-Err ("Unknown option `--" ~ key ~ "`")
                                 end
                             end
@@ -250,7 +277,10 @@ std = mod do
                                 | Some f -> step (tail, set-conj f.name flags-set, opt-map, pos-args)
                                 | None -> match find-opt-long (raw, info.opts) do
                                     | Some o -> match tail do
-                                        | [val, ..tail2] -> step (tail2, flags-set, append-opt (o.name, val, opt-map), pos-args)
+                                        | [val, ..tail2] -> match append-opt (o, val, opt-map) do
+                                            | Ok next-opts -> step (tail2, flags-set, next-opts, pos-args)
+                                            | Err msg -> Cli-Err msg
+                                        end
                                         | [] -> Cli-Err ("Option `--" ~ o.name ~ "` requires a value")
                                     end
                                     | None -> Cli-Err ("Unknown flag `--" ~ raw ~ "`")
@@ -267,11 +297,17 @@ std = mod do
                                 | None -> match find-opt-short (ch, info.opts) do
                                     | Some o -> if is-empty rest-cs do
                                         match rem-argv do
-                                            | [val, ..tail2] -> step (tail2, fs, append-opt (o.name, val, om), pos-args)
+                                            | [val, ..tail2] -> match append-opt (o, val, om) do
+                                                | Ok next-opts -> step (tail2, fs, next-opts, pos-args)
+                                                | Err msg -> Cli-Err msg
+                                            end
                                             | [] -> Cli-Err ("Option `-" ~ ch ~ "` requires a value")
                                         end
                                     else
-                                        step (rem-argv, fs, append-opt (o.name, str-join "" rest-cs, om), pos-args)
+                                        match append-opt (o, str-join "" rest-cs, om) do
+                                            | Ok next-opts -> step (rem-argv, fs, next-opts, pos-args)
+                                            | Err msg -> Cli-Err msg
+                                        end
                                     end
                                     | None -> Cli-Err ("Unknown short flag `-" ~ ch ~ "`")
                                 end
@@ -281,14 +317,18 @@ std = mod do
                     end
                     | [tok, ..tail] -> if is-empty pos-args and not (is-empty info.subcommands) do
                         match find-subcmd (tok, info.subcommands) do
-                            | Some sub -> parse-with-path (sub, [..cmd-path, tok], tail)
-                            | None -> Cli-Err ("Unknown subcommand `" ~ tok ~ "`")
+                            | Some sub -> parse-with-path (sub, [..cmd-path, tok], tail, flags-set, opt-map)
+                            | None -> if info.subcommand-required do
+                                Cli-Err ("Unknown subcommand `" ~ tok ~ "`")
+                            else
+                                step (tail, flags-set, opt-map, [..pos-args, tok])
+                            end
                         end
                     else
                         step (tail, flags-set, opt-map, [..pos-args, tok])
                     end
                 end
-                step (argv, #{}, {}, [])
+                step (argv, init-flags, init-opts, [])
             end
         end
 
@@ -296,7 +336,7 @@ std = mod do
         ;;; `Cli-Version`, or `Cli-Err`.
         parse-args :: Cmd-Spec -> List[String] -> Cli-Outcome
         parse-args = spec argv -> match spec do
-            | Cmd-Spec info -> parse-with-path (spec, [info.name], argv)
+            | Cmd-Spec info -> parse-with-path (spec, [info.name], argv, #{}, {})
         end
 
         ;;; Reads `Os-Args ()` from the host and parses them against `spec`.

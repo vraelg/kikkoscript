@@ -640,6 +640,10 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                         | "Fs-Other"
                         | "Fs-Stat"
                         | "Os-Uid-Info"
+                        | "Dir-Cap"
+                        | "Dir-Lookup"
+                        | "Dir-Caps"
+                        | "Dir-Write-Bytes-Sync"
                         | "Mktemp-Dir"
                         | "Dir-Path"
                         | "Dir-Write-Req"
@@ -647,6 +651,13 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                         | "Interactive-Proc-Req"
                         | "Dir-Symlink-Req"
                         | "Dir-Rename-Req"
+                )
+        ) || matches!(
+            &t.item,
+            Token::Iden(id)
+                if matches!(
+                    id.as_str(),
+                    "dir-cap" | "dir-caps" | "dir-write-bytes-sync"
                 )
         )
     });

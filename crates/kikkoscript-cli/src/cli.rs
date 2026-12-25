@@ -4,6 +4,50 @@ use std::{
     path::{Component, PathBuf},
 };
 
+/// Upper bound for CLI `--max-io-bytes` and `[build].max-io-bytes` (256 MiB).
+pub const MAX_CLI_IO_BYTES: usize = 256 * 1024 * 1024;
+
+/// Validates a subprocess environment variable allowlist key for
+/// `--allow-exec-env` and `[build].allow-exec-env`.
+///
+/// Rejects empty keys, `=`, whitespace, control characters, and dynamic-linker,
+/// shell-startup, resolver, or Nix injection keys (`LD_*`, `DYLD_*`,
+/// `BASH_FUNC_*`, `BASH_ENV`, `ENV`, `IFS`, `PROMPT_COMMAND`, `GCONV_PATH`,
+/// `LOCPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `NIX_*`), while permitting
+/// host-inherited keys such as `PATH`, `HOME`, `LC_*`, `LANG`, `TERM`,
+/// `TMPDIR`, `USER`, and application keys like `KIKKO_*`.
+pub(crate) fn validate_exec_env_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.contains('=')
+        || key.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("Invalid exec env allowlist entry `{}`", key));
+    }
+    let upper = key.to_ascii_uppercase();
+    let forbidden = upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
+        || upper.starts_with("NIX_")
+        || matches!(
+            upper.as_str(),
+            "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "PROMPT_COMMAND"
+                | "GCONV_PATH"
+                | "LOCPATH"
+                | "HOSTALIASES"
+                | "RESOLV_HOST_CONF"
+        );
+    if forbidden {
+        return Err(format!(
+            "Forbidden subprocess environment key `{}` in `--allow-exec-env`",
+            key
+        ));
+    }
+    Ok(())
+}
+
 pub fn package_dir(path: &OsStr) -> Result<PathBuf, crate::error::CliError> {
     let pb = PathBuf::from(path);
     if path == "." || pb.file_name().is_none() {
@@ -201,13 +245,20 @@ pub struct BuildOpts {
     pub locked: bool,
     pub offline: bool,
     pub profile: Option<BuildProfile>,
+    pub forbid_root: bool,
     pub allow_exec: Vec<String>,
+    pub allow_exec_interactive: Vec<String>,
+    pub allow_exec_env: Vec<String>,
     pub allow_env: Vec<String>,
     pub allow_tcp: Vec<(String, u16)>,
     pub allow_clock: Option<bool>,
     pub allow_mktemp: Option<bool>,
+    pub allow_term: bool,
+    pub allow_ro_dir: bool,
+    pub allow_rw_dir: bool,
     pub allow_shell: bool,
     pub trust_manifest_caps: bool,
+    pub max_io_bytes: Option<usize>,
     pub step_budget: Option<usize>,
     pub memory_budget: Option<usize>,
 }
@@ -225,13 +276,20 @@ impl Default for BuildOpts {
             locked: false,
             offline: false,
             profile: None,
+            forbid_root: false,
             allow_exec: Vec::new(),
+            allow_exec_interactive: Vec::new(),
+            allow_exec_env: Vec::new(),
             allow_env: Vec::new(),
             allow_tcp: Vec::new(),
             allow_clock: None,
             allow_mktemp: None,
+            allow_term: false,
+            allow_ro_dir: false,
+            allow_rw_dir: false,
             allow_shell: false,
             trust_manifest_caps: false,
+            max_io_bytes: None,
             step_budget: None,
             memory_budget: None,
         }
@@ -314,6 +372,8 @@ pub struct RunOpts {
     pub allow_par: bool,
     /// Optional worker thread cap for `std.par` (`--max-par-threads N`)
     pub max_par_threads: Option<usize>,
+    /// Optional per-operation I/O byte cap for stdin, `Dir-Cap`, mktemp, and subprocess output (`--max-io-bytes N`)
+    pub max_io_bytes: Option<usize>,
     /// Optional VM instruction step budget override (`--step-budget N`)
     pub step_budget: Option<usize>,
     /// Optional VM cumulative heap memory budget override in bytes (`--memory-budget N`)
@@ -356,6 +416,7 @@ impl Default for RunOpts {
             allow_which: false,
             allow_par: false,
             max_par_threads: None,
+            max_io_bytes: None,
             step_budget: None,
             memory_budget: None,
             max_frames: None,
@@ -453,28 +514,35 @@ TARGET & WORKSPACE OPTIONS (`run`, `build`, `check`, `test`, `tree`, `add`, `upd
 
 BUILD PROFILE OPTIONS (`kk build`):
     --profile pure|sandbox|cli|script
-                                     Select standalone runtime capability profile (default: `cli`, no ambient shell)
+                                     Select standalone runtime capability profile (default: `cli`, no ambient shell or term)
+    --forbid-root                    Refuse execution in built binary when real, effective, saved, or fs UID is 0
     --allow-exec PROG[,PROG...]      Allowlist shell-free executables for built binary
+    --allow-exec-interactive PROG    Allowlist stdio-inheriting executables for built binary
+    --allow-exec-env KEY[,KEY...]    Allowlist subprocess env keys for built binary
     --allow-env KEY[,KEY...]         Allowlist environment variables for built binary
     --allow-tcp HOST:PORT[,...]      Allowlist outbound TCP endpoints for built binary
     --allow-clock / --no-clock       Enable or disable wall/monotonic clock in built binary
     --allow-mktemp                   Enable temp dir creation in built binary
+    --allow-term                     Enable POSIX terminal/TUI driver (`Term-*`) in built binary
+    --allow-ro-dir                   Permit runtime `--ro-dir [NAME=]PATH` flags on built binary
+    --allow-rw-dir                   Permit runtime `--rw-dir [NAME=]PATH` flags on built binary
     --allow-shell                    Explicitly opt in to `Exec-Shell` in built binary
     --trust-manifest-caps            Explicitly opt in to `[build]` capability grants from `Umibudo.toml`
+    --max-io-bytes BYTES             Set per-operation I/O byte cap in built binary (default: 4 MiB)
     --step-budget N                  Set VM instruction step budget in built binary
     --memory-budget BYTES            Set VM heap memory budget in built binary
 
 RUN OPTIONS (`kk run`):
-    --sandbox                        Bounded steps/memory, no shell, no user macros
+    --sandbox                        Bounded steps/memory/frames/io, no shell/exec/rw-dir/mktemp/tcp/env/term/csprng/uid/pid/cwd/which/clock/par, no user macros
     --allow-shell                    Grant `Exec-Shell`, `Exec`, `Exec-Proc`, `Exec-Interactive`
-    --forbid-root                    Refuse execution when real or effective UID is 0
+    --forbid-root                    Refuse execution when real, effective, saved, or fs UID is 0
     --forbid-shell                   Explicitly forbid `Exec-Shell`
     --forbid-net                     Explicitly forbid TCP network effects and git fetches
     --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec`
     --allow-exec-interactive PROG    Allowlist executables for stdio-inheriting `Exec-Interactive`
-    --allow-exec-env KEY[,KEY...]    Allowlist guest env variable keys for `Exec-Proc` / `Exec-Interactive`
-    --ro-dir [NAME=]PATH             Bind jailed read-only `Dir-Cap` (default name: `ro-dir`)
-    --rw-dir [NAME=]PATH             Bind jailed read-write `Dir-Cap` (default name: `rw-dir`)
+    --allow-exec-env KEY[,KEY...]    Allowlist subprocess env keys for `Exec-Proc` / `Exec-Interactive`
+    --ro-dir [NAME=]PATH             Register jailed read-only `Dir-Cap` for `std.os.dir-cap` (default name: `ro-dir`)
+    --rw-dir [NAME=]PATH             Register jailed read-write `Dir-Cap` for `std.os.dir-cap` (default name: `rw-dir`)
     --allow-csprng                   Grant OS CSPRNG (`Csprng-Bytes`)
     --allow-uid                      Grant fork-free `Os-Uid` and `Os-Umask`
     --allow-mktemp DIR               Grant atomic `0o700` `Fs-Mktemp-Dir` under `DIR`
@@ -488,6 +556,7 @@ RUN OPTIONS (`kk run`):
     --allow-which                    Grant `PATH` executable lookup (`Os-Which`)
     --allow-par                      Grant multi-core pure data parallelism (`std.par`)
     --max-par-threads N              Cap worker threads for `std.par`
+    --max-io-bytes BYTES             Set per-operation I/O byte cap for stdin, dirs, mktemp, and exec output (default: 4 MiB)
     --step-budget N                  Set VM instruction step budget
     --memory-budget BYTES            Set VM cumulative heap memory budget in bytes
     --max-frames N                   Set VM call-stack frame limit
@@ -671,10 +740,14 @@ struct SharedExecCaps<'a> {
     package: &'a mut Option<String>,
     bin: &'a mut Option<String>,
     example: &'a mut Option<String>,
+    forbid_root: &'a mut bool,
     allow_shell: &'a mut bool,
     allow_exec: &'a mut Vec<String>,
+    allow_exec_interactive: &'a mut Vec<String>,
+    allow_exec_env: &'a mut Vec<String>,
     allow_env: &'a mut Vec<String>,
     allow_tcp: &'a mut Vec<(String, u16)>,
+    max_io_bytes: &'a mut Option<usize>,
     step_budget: &'a mut Option<usize>,
     memory_budget: &'a mut Option<usize>,
 }
@@ -689,6 +762,7 @@ impl SharedExecCaps<'_> {
         match (flag, inline) {
             ("--locked", None) => *self.locked = true,
             ("--offline", None) => *self.offline = true,
+            ("--forbid-root", None) => *self.forbid_root = true,
             ("--allow-shell", None) => *self.allow_shell = true,
             ("-p" | "--package", v) => *self.package = Some(p.package(v)?),
             ("--bin", v) => {
@@ -709,6 +783,21 @@ impl SharedExecCaps<'_> {
                 self.allow_exec,
                 p.val(v, "Expected executable name(s) after `--allow-exec`")?,
             )?,
+            ("--allow-exec-interactive", v) => push_csv_nonempty(
+                "--allow-exec-interactive",
+                self.allow_exec_interactive,
+                p.val(
+                    v,
+                    "Expected executable name(s) after `--allow-exec-interactive`",
+                )?,
+            )?,
+            ("--allow-exec-env", v) => push_allow_exec_env(
+                self.allow_exec_env,
+                p.val(
+                    v,
+                    "Expected environment variable key(s) after `--allow-exec-env`",
+                )?,
+            )?,
             ("--allow-env", v) => push_csv_nonempty(
                 "--allow-env",
                 self.allow_env,
@@ -721,6 +810,16 @@ impl SharedExecCaps<'_> {
                 self.allow_tcp,
                 p.val(v, "Expected `HOST:PORT` endpoint(s) after `--allow-tcp`")?,
             )?,
+            ("--max-io-bytes", v) => {
+                let bytes = p.positive_usize(v, "--max-io-bytes")?;
+                if bytes > MAX_CLI_IO_BYTES {
+                    return Err(format!(
+                        "`--max-io-bytes` must be between 1 and {} bytes",
+                        MAX_CLI_IO_BYTES
+                    ));
+                }
+                *self.max_io_bytes = Some(bytes);
+            }
             ("--step-budget", v) => *self.step_budget = Some(p.positive_usize(v, "--step-budget")?),
             ("--memory-budget", v) => {
                 *self.memory_budget = Some(p.positive_usize(v, "--memory-budget")?);
@@ -740,10 +839,14 @@ impl RunOpts {
             package: &mut self.package,
             bin: &mut self.bin,
             example: &mut self.example,
+            forbid_root: &mut self.forbid_root,
             allow_shell: &mut self.allow_shell,
             allow_exec: &mut self.allow_exec,
+            allow_exec_interactive: &mut self.allow_exec_interactive,
+            allow_exec_env: &mut self.allow_exec_env,
             allow_env: &mut self.allow_env,
             allow_tcp: &mut self.allow_tcp,
+            max_io_bytes: &mut self.max_io_bytes,
             step_budget: &mut self.step_budget,
             memory_budget: &mut self.memory_budget,
         }
@@ -759,10 +862,14 @@ impl BuildOpts {
             package: &mut self.package,
             bin: &mut self.bin,
             example: &mut self.example,
+            forbid_root: &mut self.forbid_root,
             allow_shell: &mut self.allow_shell,
             allow_exec: &mut self.allow_exec,
+            allow_exec_interactive: &mut self.allow_exec_interactive,
+            allow_exec_env: &mut self.allow_exec_env,
             allow_env: &mut self.allow_env,
             allow_tcp: &mut self.allow_tcp,
+            max_io_bytes: &mut self.max_io_bytes,
             step_budget: &mut self.step_budget,
             memory_budget: &mut self.memory_budget,
         }
@@ -1292,7 +1399,7 @@ fn is_valid_kk_binding_name(name: &str) -> bool {
     bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn parse_named_dir(flag: &str, raw: &str) -> Result<(Option<String>, PathBuf), String> {
+pub(crate) fn parse_named_dir(flag: &str, raw: &str) -> Result<(Option<String>, PathBuf), String> {
     if raw.is_empty() {
         return Err(format!("Expected a directory path for `{}`", flag));
     }
@@ -1312,7 +1419,7 @@ fn parse_named_dir(flag: &str, raw: &str) -> Result<(Option<String>, PathBuf), S
             }
             if rest.is_empty() {
                 return Err(format!(
-                    "Expected a non-empty path after `{}='` in `{}`",
+                    "Expected a non-empty path after `{}=` in `{}`",
                     prefix, flag
                 ));
             }
@@ -1334,6 +1441,24 @@ fn push_allow_exec(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
         if trimmed.is_empty() {
             return Err("Empty executable entry in `--allow-exec`".to_string());
         }
+        dst.push(trimmed.to_string());
+    }
+    Ok(())
+}
+
+fn push_allow_exec_env(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("Expected at least one value for `--allow-exec-env`".to_string());
+    }
+    if raw.bytes().any(|b| b == 0) {
+        return Err("Entry in `--allow-exec-env` contains NUL byte".to_string());
+    }
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err("Empty entry in `--allow-exec-env`".to_string());
+        }
+        validate_exec_env_key(trimmed)?;
         dst.push(trimmed.to_string());
     }
     Ok(())
@@ -1429,7 +1554,6 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             }
             ("-h" | "--help", None) => return Ok(Cli::Help),
             ("--sandbox", None) => opts.sandbox = true,
-            ("--forbid-root", None) => opts.forbid_root = true,
             ("--forbid-shell", None) => opts.forbid_shell = true,
             ("--forbid-net", None) => opts.forbid_net = true,
             ("--allow-csprng", None) => opts.allow_csprng = true,
@@ -1441,22 +1565,6 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             ("--allow-cwd", None) => opts.allow_cwd = true,
             ("--allow-which", None) => opts.allow_which = true,
             ("--allow-par", None) => opts.allow_par = true,
-            ("--allow-exec-interactive", v) => push_csv_nonempty(
-                "--allow-exec-interactive",
-                &mut opts.allow_exec_interactive,
-                p.val(
-                    v,
-                    "Expected executable name(s) after `--allow-exec-interactive`",
-                )?,
-            )?,
-            ("--allow-exec-env", v) => push_csv_nonempty(
-                "--allow-exec-env",
-                &mut opts.allow_exec_env,
-                p.val(
-                    v,
-                    "Expected environment variable key(s) after `--allow-exec-env`",
-                )?,
-            )?,
             ("--max-par-threads", v) => {
                 opts.max_par_threads = Some(p.positive_usize(v, "--max-par-threads")?);
             }
@@ -1494,6 +1602,61 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
     for (conflict, a, b) in [
         (opts.sandbox && opts.allow_shell, "--sandbox", "--allow-shell"),
         (
+            opts.sandbox && !opts.allow_exec.is_empty(),
+            "--sandbox",
+            "--allow-exec",
+        ),
+        (
+            opts.sandbox && !opts.allow_exec_interactive.is_empty(),
+            "--sandbox",
+            "--allow-exec-interactive",
+        ),
+        (
+            opts.sandbox && !opts.allow_exec_env.is_empty(),
+            "--sandbox",
+            "--allow-exec-env",
+        ),
+        (
+            opts.sandbox && !opts.rw_dirs.is_empty(),
+            "--sandbox",
+            "--rw-dir",
+        ),
+        (
+            opts.sandbox && opts.allow_mktemp.is_some(),
+            "--sandbox",
+            "--allow-mktemp",
+        ),
+        (
+            opts.sandbox && !opts.allow_tcp.is_empty(),
+            "--sandbox",
+            "--allow-tcp",
+        ),
+        (
+            opts.sandbox && !opts.allow_env.is_empty(),
+            "--sandbox",
+            "--allow-env",
+        ),
+        (opts.sandbox && opts.allow_term, "--sandbox", "--allow-term"),
+        (
+            opts.sandbox && opts.allow_csprng,
+            "--sandbox",
+            "--allow-csprng",
+        ),
+        (opts.sandbox && opts.allow_uid, "--sandbox", "--allow-uid"),
+        (opts.sandbox && opts.allow_pid, "--sandbox", "--allow-pid"),
+        (opts.sandbox && opts.allow_cwd, "--sandbox", "--allow-cwd"),
+        (
+            opts.sandbox && opts.allow_which,
+            "--sandbox",
+            "--allow-which",
+        ),
+        (
+            opts.sandbox && opts.allow_clock,
+            "--sandbox",
+            "--allow-clock",
+        ),
+        (opts.sandbox && opts.allow_par, "--sandbox", "--allow-par"),
+        (
             opts.forbid_shell && opts.allow_shell,
             "--forbid-shell",
             "--allow-shell",
@@ -1504,6 +1667,11 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             "--allow-exec",
         ),
         (
+            opts.allow_shell && !opts.allow_exec_interactive.is_empty(),
+            "--allow-shell",
+            "--allow-exec-interactive",
+        ),
+        (
             opts.forbid_net && !opts.allow_tcp.is_empty(),
             "--forbid-net",
             "--allow-tcp",
@@ -1512,6 +1680,44 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
     ] {
         if conflict {
             return Err(format!("Cannot combine `{}` with `{}` on `kk run`", a, b));
+        }
+    }
+    if opts.sandbox {
+        if let Some(bytes) = opts.max_io_bytes {
+            if bytes > kikkoscript::SANDBOX_MAX_READ_BYTES {
+                return Err(format!(
+                    "`--max-io-bytes` ({}) cannot exceed sandbox ceiling ({} bytes) under `--sandbox`",
+                    bytes,
+                    kikkoscript::SANDBOX_MAX_READ_BYTES
+                ));
+            }
+        }
+        if let Some(steps) = opts.step_budget {
+            if steps > crate::run::CLI_SANDBOX_STEPS {
+                return Err(format!(
+                    "`--step-budget` ({}) cannot exceed sandbox ceiling ({}) under `--sandbox`",
+                    steps,
+                    crate::run::CLI_SANDBOX_STEPS
+                ));
+            }
+        }
+        if let Some(mem) = opts.memory_budget {
+            if mem > kikkoscript::SANDBOX_MEMORY_BUDGET {
+                return Err(format!(
+                    "`--memory-budget` ({}) cannot exceed sandbox ceiling ({} bytes) under `--sandbox`",
+                    mem,
+                    kikkoscript::SANDBOX_MEMORY_BUDGET
+                ));
+            }
+        }
+        if let Some(frames) = opts.max_frames {
+            if frames > kikkoscript::SANDBOX_MAX_FRAMES {
+                return Err(format!(
+                    "`--max-frames` ({}) cannot exceed sandbox ceiling ({}) under `--sandbox`",
+                    frames,
+                    kikkoscript::SANDBOX_MAX_FRAMES
+                ));
+            }
         }
     }
     opts.path = resolve_default_path(path)?;
@@ -1530,26 +1736,35 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
         }
         match (flag, inline) {
             ("-h" | "--help", None) => return Ok(Cli::Help),
-            ("--bytecode", None) => {
-                if mode.is_some() {
+            ("--bytecode", None) => match mode {
+                Some(BuildMode::Bytecode) => {
+                    return Err("Duplicate --bytecode flag on `kk build`".to_string());
+                }
+                Some(BuildMode::EmitRust) => {
                     return Err(
-                        "Cannot combine `--bytecode` with `--emit-rust` on `kk build`".to_string(),
+                        "Cannot combine --bytecode with --emit-rust on `kk build`".to_string(),
                     );
                 }
-                mode = Some(BuildMode::Bytecode);
-            }
-            ("--emit-rust", None) => {
-                if mode.is_some() {
+                None | Some(BuildMode::Standalone) => mode = Some(BuildMode::Bytecode),
+            },
+            ("--emit-rust", None) => match mode {
+                Some(BuildMode::EmitRust) => {
+                    return Err("Duplicate --emit-rust flag on `kk build`".to_string());
+                }
+                Some(BuildMode::Bytecode) => {
                     return Err(
-                        "Cannot combine `--emit-rust` with `--bytecode` on `kk build`".to_string(),
+                        "Cannot combine --bytecode with --emit-rust on `kk build`".to_string(),
                     );
                 }
-                mode = Some(BuildMode::EmitRust);
-            }
+                None | Some(BuildMode::Standalone) => mode = Some(BuildMode::EmitRust),
+            },
             ("--no-typecheck", None) => opts.no_typecheck = true,
             ("--allow-clock", None) => opts.allow_clock = Some(true),
             ("--no-clock", None) => opts.allow_clock = Some(false),
             ("--allow-mktemp", None) => opts.allow_mktemp = Some(true),
+            ("--allow-term", None) => opts.allow_term = true,
+            ("--allow-ro-dir", None) => opts.allow_ro_dir = true,
+            ("--allow-rw-dir", None) => opts.allow_rw_dir = true,
             ("--trust-manifest-caps", None) => opts.trust_manifest_caps = true,
             ("--profile", v) => {
                 let val = p.val(
@@ -1597,10 +1812,18 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
             (opts.trust_manifest_caps, "--trust-manifest-caps"),
             (opts.allow_shell, "--allow-shell"),
             (!opts.allow_exec.is_empty(), "--allow-exec"),
+            (
+                !opts.allow_exec_interactive.is_empty(),
+                "--allow-exec-interactive",
+            ),
+            (!opts.allow_exec_env.is_empty(), "--allow-exec-env"),
             (!opts.allow_env.is_empty(), "--allow-env"),
             (!opts.allow_tcp.is_empty(), "--allow-tcp"),
             (opts.allow_clock == Some(true), "--allow-clock"),
             (opts.allow_mktemp == Some(true), "--allow-mktemp"),
+            (opts.allow_term, "--allow-term"),
+            (opts.allow_ro_dir, "--allow-ro-dir"),
+            (opts.allow_rw_dir, "--allow-rw-dir"),
         ] {
             if conflict {
                 return Err(format!(
@@ -1612,6 +1835,12 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
     }
     if opts.allow_shell && !opts.allow_exec.is_empty() {
         return Err("Cannot combine `--allow-shell` with `--allow-exec` on `kk build`".to_string());
+    }
+    if opts.allow_shell && !opts.allow_exec_interactive.is_empty() {
+        return Err(
+            "Cannot combine `--allow-shell` with `--allow-exec-interactive` on `kk build`"
+                .to_string(),
+        );
     }
     opts.mode = mode.unwrap_or(BuildMode::Standalone);
     opts.path = resolve_default_path(path)?;
@@ -2141,5 +2370,242 @@ mod tests {
         );
         assert!(Cli::parse_args(&s(&["debug-grammar", "--max-steps=0", "g.kk", "G", "top", "x"])).is_err());
         assert!(Cli::parse_args(&s(&["debug-grammar", "--break", "", "g.kk", "G", "top", "x"])).is_err());
+    }
+
+    #[test]
+    fn sandbox_rejects_privileged_flags_and_allows_ro_dir() {
+        // `--ro-dir` remains permitted under `--sandbox`.
+        let ro_ok = Cli::parse_args(&s(&[
+            "run",
+            "--sandbox",
+            "--ro-dir=repo=.",
+            "--max-io-bytes=65536",
+            "app.kk",
+        ]))
+        .expect("--sandbox with --ro-dir and --max-io-bytes must succeed");
+        assert_eq!(
+            ro_ok,
+            Cli::Run(RunOpts {
+                path: PathBuf::from("app.kk"),
+                sandbox: true,
+                ro_dirs: vec![(Some("repo".to_string()), PathBuf::from("."))],
+                max_io_bytes: Some(65_536),
+                ..RunOpts::default()
+            })
+        );
+
+        let forbidden_cases: &[(&[&str], &str)] = &[
+            (&["run", "--sandbox", "--allow-shell", "app.kk"], "--allow-shell"),
+            (&["run", "--sandbox", "--allow-exec=cat", "app.kk"], "--allow-exec"),
+            (
+                &["run", "--sandbox", "--allow-exec-interactive=less", "app.kk"],
+                "--allow-exec-interactive",
+            ),
+            (
+                &["run", "--sandbox", "--allow-exec-env=LC_ALL", "app.kk"],
+                "--allow-exec-env",
+            ),
+            (&["run", "--sandbox", "--rw-dir=out=/tmp", "app.kk"], "--rw-dir"),
+            (&["run", "--sandbox", "--allow-mktemp=/tmp", "app.kk"], "--allow-mktemp"),
+            (
+                &["run", "--sandbox", "--allow-tcp=127.0.0.1:443", "app.kk"],
+                "--allow-tcp",
+            ),
+            (&["run", "--sandbox", "--allow-env=HOME", "app.kk"], "--allow-env"),
+            (&["run", "--sandbox", "--allow-term", "app.kk"], "--allow-term"),
+            (&["run", "--sandbox", "--allow-csprng", "app.kk"], "--allow-csprng"),
+            (&["run", "--sandbox", "--allow-uid", "app.kk"], "--allow-uid"),
+            (&["run", "--sandbox", "--allow-pid", "app.kk"], "--allow-pid"),
+            (&["run", "--sandbox", "--allow-cwd", "app.kk"], "--allow-cwd"),
+            (&["run", "--sandbox", "--allow-which", "app.kk"], "--allow-which"),
+            (&["run", "--sandbox", "--allow-clock", "app.kk"], "--allow-clock"),
+            (&["run", "--sandbox", "--allow-par", "app.kk"], "--allow-par"),
+        ];
+        for (argv, expected_flag) in forbidden_cases {
+            let err = Cli::parse_args(&s(argv))
+                .expect_err(&format!("--sandbox with {} must be rejected", expected_flag));
+            assert!(
+                err.contains("--sandbox") && err.contains(expected_flag),
+                "unexpected error for {:?}: {}",
+                argv,
+                err
+            );
+        }
+
+        // Sandbox budgets cannot be escalated above sandbox ceilings, while exact ceilings pass.
+        let over_io = format!("--max-io-bytes={}", kikkoscript::SANDBOX_MAX_READ_BYTES + 1);
+        let over_steps = format!("--step-budget={}", crate::run::CLI_SANDBOX_STEPS + 1);
+        let over_mem = format!("--memory-budget={}", kikkoscript::SANDBOX_MEMORY_BUDGET + 1);
+        let over_frames = format!("--max-frames={}", kikkoscript::SANDBOX_MAX_FRAMES + 1);
+        for over_flag in [&over_io, &over_steps, &over_mem, &over_frames] {
+            let err = Cli::parse_args(&s(&["run", "--sandbox", over_flag, "app.kk"]))
+                .expect_err(&format!("--sandbox with {} must be rejected", over_flag));
+            assert!(
+                err.contains("sandbox ceiling"),
+                "expected sandbox ceiling error for {}, got: {}",
+                over_flag,
+                err
+            );
+        }
+        let exact_io = format!("--max-io-bytes={}", kikkoscript::SANDBOX_MAX_READ_BYTES);
+        let exact_steps = format!("--step-budget={}", crate::run::CLI_SANDBOX_STEPS);
+        let exact_mem = format!("--memory-budget={}", kikkoscript::SANDBOX_MEMORY_BUDGET);
+        let exact_frames = format!("--max-frames={}", kikkoscript::SANDBOX_MAX_FRAMES);
+        assert!(Cli::parse_args(&s(&[
+            "run",
+            "--sandbox",
+            &exact_io,
+            &exact_steps,
+            &exact_mem,
+            &exact_frames,
+            "app.kk",
+        ]))
+        .is_ok());
+
+        // Upper cap on `--max-io-bytes` (256 MiB) applies to both `kk run` and `kk build`.
+        assert!(Cli::parse_args(&s(&["run", "--max-io-bytes=0", "app.kk"])).is_err());
+        let max_ok = format!("--max-io-bytes={}", MAX_CLI_IO_BYTES);
+        let max_over = format!("--max-io-bytes={}", MAX_CLI_IO_BYTES + 1);
+        assert!(Cli::parse_args(&s(&["run", &max_ok, "app.kk"])).is_ok());
+        assert!(Cli::parse_args(&s(&["build", &max_ok, "app.kk"])).is_ok());
+        assert!(Cli::parse_args(&s(&["run", &max_over, "app.kk"])).is_err());
+        assert!(Cli::parse_args(&s(&["build", &max_over, "app.kk"])).is_err());
+
+        // Unified `validate_exec_env_key` rejects dangerous keys on both `kk run` and `kk build`.
+        for bad in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_FUNC_pwn",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "PROMPT_COMMAND",
+            "GCONV_PATH",
+            "LOCPATH",
+            "HOSTALIASES",
+            "RESOLV_HOST_CONF",
+            "NIX_CONFIG",
+            "FOO=BAR",
+            "BAD KEY",
+        ] {
+            let flag = format!("--allow-exec-env={}", bad);
+            assert!(
+                Cli::parse_args(&s(&["run", &flag, "app.kk"])).is_err(),
+                "kk run {} must be rejected",
+                flag
+            );
+            assert!(
+                Cli::parse_args(&s(&["build", &flag, "app.kk"])).is_err(),
+                "kk build {} must be rejected",
+                flag
+            );
+        }
+        assert!(Cli::parse_args(&s(&[
+            "run",
+            "--allow-exec-env=PATH,HOME,LC_ALL,TERM,KIKKO_ONLY",
+            "app.kk",
+        ]))
+        .is_ok());
+
+        // Verify `parse_named_dir` empty-path error has no stray quote typo.
+        let empty_dir_err = parse_named_dir("--ro-dir", "repo=").unwrap_err();
+        assert!(
+            empty_dir_err.contains("`repo=`") && !empty_dir_err.contains("`repo='`"),
+            "unexpected empty path error: {}",
+            empty_dir_err
+        );
+    }
+
+    #[test]
+    fn build_parses_capability_parity_flags_and_mode_duplicate_diagnostics() {
+        let parsed = Cli::parse_args(&s(&[
+            "build",
+            "--forbid-root",
+            "--allow-term",
+            "--allow-ro-dir",
+            "--allow-rw-dir",
+            "--allow-exec=git,nix",
+            "--allow-exec-interactive=less",
+            "--allow-exec-env=PATH,LC_ALL",
+            "--max-io-bytes=8388608",
+            "app.kk",
+        ]))
+        .expect("build capability parity flags must parse");
+        assert_eq!(
+            parsed,
+            Cli::Build(BuildOpts {
+                path: PathBuf::from("app.kk"),
+                forbid_root: true,
+                allow_term: true,
+                allow_ro_dir: true,
+                allow_rw_dir: true,
+                allow_exec: vec!["git".to_string(), "nix".to_string()],
+                allow_exec_interactive: vec!["less".to_string()],
+                allow_exec_env: vec!["PATH".to_string(), "LC_ALL".to_string()],
+                max_io_bytes: Some(8_388_608),
+                ..BuildOpts::default()
+            })
+        );
+
+        // Duplicate mode flags report dedicated duplicate diagnostics; mixing reports conflict.
+        let dup_bc = Cli::parse_args(&s(&["build", "--bytecode", "--bytecode", "app.kk"]))
+            .expect_err("duplicate --bytecode must fail");
+        assert!(
+            dup_bc.contains("Duplicate --bytecode flag"),
+            "unexpected duplicate --bytecode error: {}",
+            dup_bc
+        );
+        let dup_rs = Cli::parse_args(&s(&["build", "--emit-rust", "--emit-rust", "app.kk"]))
+            .expect_err("duplicate --emit-rust must fail");
+        assert!(
+            dup_rs.contains("Duplicate --emit-rust flag"),
+            "unexpected duplicate --emit-rust error: {}",
+            dup_rs
+        );
+        let mix_a = Cli::parse_args(&s(&["build", "--bytecode", "--emit-rust", "app.kk"]))
+            .expect_err("mixing --bytecode and --emit-rust must fail");
+        assert!(
+            mix_a.contains("Cannot combine --bytecode with --emit-rust"),
+            "unexpected mixed error: {}",
+            mix_a
+        );
+        let mix_b = Cli::parse_args(&s(&["build", "--emit-rust", "--bytecode", "app.kk"]))
+            .expect_err("mixing --emit-rust and --bytecode must fail");
+        assert!(
+            mix_b.contains("Cannot combine --bytecode with --emit-rust"),
+            "unexpected mixed error: {}",
+            mix_b
+        );
+
+        // `--profile=pure` allows `--forbid-root` & `--max-io-bytes`, rejects opt-in caps.
+        assert!(Cli::parse_args(&s(&[
+            "build",
+            "--profile=pure",
+            "--forbid-root",
+            "--max-io-bytes=4096",
+            "app.kk"
+        ]))
+        .is_ok());
+        for flag in [
+            "--allow-term",
+            "--allow-ro-dir",
+            "--allow-rw-dir",
+            "--allow-exec-interactive=less",
+            "--allow-exec-env=LC_ALL",
+        ] {
+            assert!(
+                Cli::parse_args(&s(&["build", "--profile=pure", flag, "app.kk"])).is_err(),
+                "`--profile=pure {}` must fail",
+                flag
+            );
+        }
+        assert!(Cli::parse_args(&s(&["build", "--max-io-bytes=0", "app.kk"])).is_err());
+        assert!(Cli::parse_args(&s(&[
+            "build",
+            "--allow-shell",
+            "--allow-exec-interactive=less",
+            "app.kk"
+        ]))
+        .is_err());
     }
 }

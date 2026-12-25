@@ -42,6 +42,7 @@ spec = Cmd-Spec (Cmd-Info {
     opts = [opt-spec "greet" (Some "g") "WHO" "Name to greet"],
     args = [],
     subcommands = [],
+    subcommand-required = true,
 })
 
 defer (eprintln "defer-cleaned")

@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
+    common::UserDataHandle,
     compat::*,
     host_os::{self, JailedDirCap},
     kernel::{
-        DirChmod, DirList, DirLstat, DirMkdir, DirMkdirAll, DirPathQuery, DirReadBytes,
-        DirReadFile, DirReadlink, DirRemove, DirRemoveAll, DirRename, DirSymlink, DirWriteBytes,
-        FsLstat, FsMktempDir, FsStat, MktempDirResult, ReadBytes, ReadFile,
+        DirCaps, DirChmod, DirList, DirLookup, DirLstat, DirMkdir, DirMkdirAll, DirPathQuery,
+        DirReadBytes, DirReadFile, DirReadlink, DirRemove, DirRemoveAll, DirRename, DirSymlink,
+        DirWriteBytes, DirWriteBytesSync, FsLstat, FsMktempDir, FsStat, MktempDirResult,
+        ReadBytes, ReadFile,
     },
 };
 
@@ -33,7 +35,9 @@ impl<'a> Host<'a> {
     }
 
     fn with_read_root_max_bytes_path(self, root_dir: &Path, max_bytes: usize) -> Self {
-        let root_str: PathBuf = root_dir.to_path_buf();
+        let max_bytes = host_os::clamp_safe_io_bytes(max_bytes);
+        let root_str: PathBuf =
+            std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
         let pinned_root = host_os::pin_root_dev_ino(&root_str);
         let root_bytes: PathBuf = root_str.clone();
         let root_lstat: PathBuf = root_str.clone();
@@ -64,13 +68,38 @@ impl<'a> Host<'a> {
         )
     }
 
-    /// Registers the jailed `Dir-Cap` effect handlers (`Dir-Read-File`,
-    /// `Dir-Read-Bytes`, `Dir-Write-Bytes`, `Dir-Lstat`, `Dir-List`,
-    /// `Dir-Mkdir`, `Dir-Chmod`, `Dir-Remove`). Called automatically by
-    /// [`Host::with_ro_dir`], [`Host::with_rw_dir`], and [`Host::with_mktemp_dir`].
+    /// Registers the jailed `Dir-Cap` effect handlers (`Dir-Lookup`, `Dir-Caps`,
+    /// `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Write-Bytes`,
+    /// `Dir-Write-Bytes-Sync`, `Dir-Lstat`, `Dir-List`, `Dir-Mkdir`,
+    /// `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`, `Dir-Remove-All`,
+    /// `Dir-Path-Query`, `Dir-Symlink`, `Dir-Readlink`, `Dir-Rename`). Called
+    /// automatically by [`Host::with_ro_dir`], [`Host::with_rw_dir`],
+    /// [`Host::with_dir_cap_handle`], and [`Host::with_mktemp_dir`].
     pub fn with_dir_cap_handlers(self) -> Self {
         use crate::common::effect as eff_ids;
-        self.on_builtin_effect::<DirReadFile, Result<String, String>, _>(
+        let lookup_caps = Arc::clone(&self.dir_caps);
+        let list_caps = Arc::clone(&self.dir_caps);
+        self.on_builtin_effect::<DirLookup, Result<UserDataHandle, String>, _>(
+            eff_ids::DIR_LOOKUP_EFFECT_ID,
+            move |DirLookup(name)| {
+                if name.is_empty() || name.chars().any(|c| c.is_control()) {
+                    return Ok(Err("Invalid directory capability name".to_string()));
+                }
+                let caps = lookup_caps.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(caps
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown directory capability '{}'", name)))
+            },
+        )
+        .on_builtin_effect::<DirCaps, Vec<String>, _>(
+            eff_ids::DIR_CAPS_EFFECT_ID,
+            move |DirCaps(())| {
+                let caps = list_caps.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(caps.keys().cloned().collect())
+            },
+        )
+        .on_builtin_effect::<DirReadFile, Result<String, String>, _>(
             eff_ids::DIR_READ_FILE_EFFECT_ID,
             |DirReadFile { dir, path }| {
                 let cap = match host_os::downcast_dir_cap(&dir) {
@@ -126,6 +155,27 @@ impl<'a> Host<'a> {
                     &path,
                     data.0.as_slice(),
                     mode,
+                ))
+            },
+        )
+        .on_builtin_effect::<DirWriteBytesSync, Result<(), String>, _>(
+            eff_ids::DIR_WRITE_BYTES_SYNC_EFFECT_ID,
+            |DirWriteBytesSync {
+                 dir,
+                 path,
+                 data,
+                 mode,
+             }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::write_jailed_bytes_sync(
+                    cap,
+                    &path,
+                    data.0.as_slice(),
+                    mode,
+                    true,
                 ))
             },
         )
@@ -256,9 +306,28 @@ impl<'a> Host<'a> {
         )
     }
 
-    /// Binds a jailed read-only directory capability (`Dir-Cap`) as lexical
-    /// global `name` and enables `Dir-*` effects (all mutating operations fail
-    /// closed on read-only handles).
+    /// Registers a named directory capability handle for typed lookup via
+    /// `effect Dir-Lookup` (`std.os.dir-cap`) and enumeration via
+    /// `effect Dir-Caps` (`std.os.dir-caps`), without injecting undeclared
+    /// ambient globals into lexical scope.
+    pub fn with_dir_cap_handle(
+        self,
+        name: impl Into<String>,
+        handle: UserDataHandle,
+    ) -> Self {
+        let key = name.into();
+        if !key.is_empty() && !key.chars().any(|c| c.is_control()) {
+            self.dir_caps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, handle);
+        }
+        self.with_dir_cap_handlers()
+    }
+
+    /// Registers a jailed read-only directory capability (`Dir-Cap`) under
+    /// `name` for typed acquisition via `std.os.dir-cap` and enables `Dir-*`
+    /// effects (all mutating operations fail closed on read-only handles).
     pub fn with_ro_dir(self, name: impl Into<String>, root_dir: impl AsRef<Path>) -> Self {
         self.with_ro_dir_max_bytes(name, root_dir, SANDBOX_MAX_READ_BYTES)
     }
@@ -270,12 +339,16 @@ impl<'a> Host<'a> {
         root_dir: impl AsRef<Path>,
         max_read_bytes: usize,
     ) -> Self {
-        let cap = JailedDirCap::read_only(root_dir.as_ref().to_path_buf(), max_read_bytes);
-        self.with_user_data(name, cap).with_dir_cap_handlers()
+        let cap = JailedDirCap::read_only(
+            root_dir.as_ref().to_path_buf(),
+            host_os::clamp_safe_io_bytes(max_read_bytes),
+        );
+        self.with_dir_cap_handle(name, UserDataHandle::new(cap))
     }
 
-    /// Binds a jailed read-write directory capability (`Dir-Cap`) as lexical
-    /// global `name` and enables `Dir-*` effects.
+    /// Registers a jailed read-write directory capability (`Dir-Cap`) under
+    /// `name` for typed acquisition via `std.os.dir-cap` and enables `Dir-*`
+    /// effects.
     pub fn with_rw_dir(self, name: impl Into<String>, root_dir: impl AsRef<Path>) -> Self {
         self.with_rw_dir_max_bytes(
             name,
@@ -295,10 +368,10 @@ impl<'a> Host<'a> {
     ) -> Self {
         let cap = JailedDirCap::read_write(
             root_dir.as_ref().to_path_buf(),
-            max_read_bytes,
-            max_write_bytes,
+            host_os::clamp_safe_io_bytes(max_read_bytes),
+            host_os::clamp_safe_io_bytes(max_write_bytes),
         );
-        self.with_user_data(name, cap).with_dir_cap_handlers()
+        self.with_dir_cap_handle(name, UserDataHandle::new(cap))
     }
 
 
@@ -307,13 +380,24 @@ impl<'a> Host<'a> {
     /// live jailed read-write `Dir-Cap` handle. Capped at 64 created temp dirs
     /// per [`Host`] to prevent disk/inode exhaustion.
     pub fn with_mktemp_dir(self, base_dir: impl AsRef<Path>) -> Self {
-        self.with_mktemp_dir_path(base_dir.as_ref())
+        self.with_mktemp_dir_max_bytes(base_dir, SANDBOX_MAX_READ_BYTES)
     }
 
-    fn with_mktemp_dir_path(self, base_dir: &Path) -> Self {
+    /// Like [`Host::with_mktemp_dir`], with an explicit per-file read and write
+    /// byte cap applied to every created temporary directory capability handle.
+    pub fn with_mktemp_dir_max_bytes(
+        self,
+        base_dir: impl AsRef<Path>,
+        max_bytes: usize,
+    ) -> Self {
+        self.with_mktemp_dir_path(base_dir.as_ref(), host_os::clamp_safe_io_bytes(max_bytes))
+    }
+
+    fn with_mktemp_dir_path(self, base_dir: &Path, max_bytes: usize) -> Self {
+        let max_bytes = host_os::clamp_safe_io_bytes(max_bytes);
         use std::sync::atomic::{AtomicUsize, Ordering};
         const MAX_MKTEMP_DIRS_PER_HOST: usize = 64;
-        let base = base_dir.to_path_buf();
+        let base = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
         let pinned_base = host_os::pin_root_dev_ino(&base);
         let created = Arc::new(AtomicUsize::new(0));
         self.on_builtin_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(
@@ -331,8 +415,8 @@ impl<'a> Host<'a> {
                     &base,
                     pinned_base,
                     &prefix,
-                    SANDBOX_MAX_READ_BYTES,
-                    SANDBOX_MAX_READ_BYTES,
+                    max_bytes,
+                    max_bytes,
                 );
                 if res.is_err() {
                     created.fetch_sub(1, Ordering::AcqRel);

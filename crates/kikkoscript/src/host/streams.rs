@@ -89,7 +89,7 @@ impl<'a> Host<'a> {
         self.caps.stdin = true;
         let s = self.streams_mut();
         s.stdin_reader = Some(reader);
-        s.stdin_max_bytes = max_bytes;
+        s.stdin_max_bytes = host_os::clamp_safe_io_bytes(max_bytes);
         self
     }
 

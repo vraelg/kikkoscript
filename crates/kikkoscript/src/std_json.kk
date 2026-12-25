@@ -2,7 +2,8 @@
 ;;;;
 ;;;; Lazily loaded only when referenced (`std.json` or `use std.json.{..}`).
 ;;;; Backed by `#![no_std]` native RFC 8259 JSON builtins (`json-parse`,
-;;;; `json-parse-exact`, `json-stringify`, `json-stringify-pretty`) with full
+;;;; `json-parse-exact`, `json-parse-strict`, `json-parse-exact-strict`,
+;;;; `json-stringify`, `json-stringify-pretty`) with full
 ;;;; `\uXXXX` and UTF-16 surrogate pair decoding, control-character escaping,
 ;;;; lossless 64-bit integer support (`Json-Int`), zero `mut`, and a strict
 ;;;; nesting depth cap (64) plus fiber step and memory budget enforcement.
@@ -20,7 +21,8 @@ std = mod do
     @pub { json }
     json = mod do
         @pub {
-            parse, parse-exact, stringify, stringify-pretty,
+            parse, parse-exact, parse-strict, parse-exact-strict,
+            stringify, stringify-pretty,
             get-field, get-index, get-in,
             as-string, as-int, as-num, as-bool, as-array, as-object,
         }
@@ -34,6 +36,16 @@ std = mod do
         ;;; 64-bit integer tokens (without decimal point or exponent) as `Json-Int Int`.
         parse-exact :: String -> Result[Json, String]
         parse-exact = input -> json-parse-exact input
+
+        ;;; Parses an RFC 8259 JSON string into a `Json` value like `parse`,
+        ;;; rejecting duplicate keys in any JSON object at arbitrary nesting depth.
+        parse-strict :: String -> Result[Json, String]
+        parse-strict = input -> json-parse-strict input
+
+        ;;; Parses an RFC 8259 JSON string into a `Json` value like `parse-exact`,
+        ;;; rejecting duplicate keys in any JSON object at arbitrary nesting depth.
+        parse-exact-strict :: String -> Result[Json, String]
+        parse-exact-strict = input -> json-parse-exact-strict input
 
         ;;; Serializes a `Json` value into compact RFC 8259 JSON text.
         stringify :: Json -> String

@@ -7,6 +7,7 @@ use std::{
 };
 
 pub(crate) const MAX_WALK_DEPTH: usize = 64;
+pub(crate) const MAX_WALK_ENTRIES: usize = 65_536;
 pub(crate) const DEFAULT_SKIP_DIRS: &[&str] = &[".git", ".umibudo", "target", "result"];
 pub(crate) const TEST_SKIP_DIRS: &[&str] =
     &[".git", ".umibudo", "target", "result", "node_modules"];
@@ -52,7 +53,8 @@ pub(crate) fn collect_target_files(
             clean_target.display()
         ));
     }
-    walk_dir(&clean_target, opts, out, 0)
+    let mut visited = 0usize;
+    walk_dir(&clean_target, opts, out, 0, &mut visited)
 }
 
 /// Collects matching files under an optional directory `dir` (returning
@@ -85,7 +87,8 @@ pub(crate) fn collect_optional_dir_files(
             }
         }
     }
-    walk_dir(&clean_dir, opts, out, 0)
+    let mut visited = 0usize;
+    walk_dir(&clean_dir, opts, out, 0, &mut visited)
 }
 
 fn walk_dir(
@@ -93,6 +96,18 @@ fn walk_dir(
     opts: &WalkOptions<'_>,
     out: &mut Vec<PathBuf>,
     depth: usize,
+    visited: &mut usize,
+) -> Result<(), String> {
+    walk_dir_with_limit(dir, opts, out, depth, visited, MAX_WALK_ENTRIES)
+}
+
+fn walk_dir_with_limit(
+    dir: &Path,
+    opts: &WalkOptions<'_>,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    visited: &mut usize,
+    max_entries: usize,
 ) -> Result<(), String> {
     if depth > MAX_WALK_DEPTH {
         return Err(format!(
@@ -101,10 +116,20 @@ fn walk_dir(
             dir.display()
         ));
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("Could not read directory '{}': {}", dir.display(), e))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("Could not read directory '{}': {}", dir.display(), e))?;
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        *visited = visited.saturating_add(1);
+        if *visited > max_entries {
+            return Err(format!(
+                "Directory walk limit ({} entries) exceeded at '{}'",
+                max_entries,
+                dir.display()
+            ));
+        }
+        entries.push(entry.path());
+    }
     entries.sort();
 
     for entry in entries {
@@ -130,7 +155,7 @@ fn walk_dir(
                     continue;
                 }
             }
-            walk_dir(&entry, opts, out, depth + 1)?;
+            walk_dir_with_limit(&entry, opts, out, depth + 1, visited, max_entries)?;
         } else if meta.is_file()
             && entry
                 .extension()
@@ -205,6 +230,53 @@ mod tests {
         collect_target_files(&real_with_slash, "format", &opts, &mut out)
             .expect("real directory with trailing slash must succeed");
         assert_eq!(out, vec![real_dir.join("a.kk")]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn walk_dir_enforces_cumulative_entry_limit() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_fs_walk_entry_cap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sub_a = base.join("a");
+        let sub_b = base.join("b");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        for i in 0..4 {
+            fs::write(sub_a.join(format!("f{}.kk", i)), "1\n").unwrap();
+            fs::write(sub_b.join(format!("g{}.kk", i)), "2\n").unwrap();
+        }
+
+        let opts = WalkOptions {
+            extensions: &["kk"],
+            suffixes: None,
+            skip_dirs: DEFAULT_SKIP_DIRS,
+            skip_hidden_dirs: true,
+            reject_symlinks: false,
+            ignore_stat_errors: true,
+        };
+
+        // Total entries across base + sub_a + sub_b is 2 dirs + 8 files = 10.
+        let mut out_ok = Vec::new();
+        let mut visited_ok = 0usize;
+        walk_dir_with_limit(&base, &opts, &mut out_ok, 0, &mut visited_ok, 10)
+            .expect("walk at exact limit must succeed");
+        assert_eq!(out_ok.len(), 8);
+        assert_eq!(visited_ok, 10);
+
+        // Tighter cap (9) must fail closed before collecting everything.
+        let mut out_err = Vec::new();
+        let mut visited_err = 0usize;
+        let err = walk_dir_with_limit(&base, &opts, &mut out_err, 0, &mut visited_err, 9)
+            .expect_err("walk exceeding cumulative entry cap must fail closed");
+        assert!(
+            err.contains("Directory walk limit (9 entries) exceeded"),
+            "unexpected error: {}",
+            err
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1722,6 +1722,8 @@ fn wave_1_security_and_type_soundness_audit_regressions() {
         .with_ro_dir("ro", &tmp)
         .eval_str(
             r#"
+use std.os.{ dir-cap }
+ro = ok-unwrap (dir-cap "ro")
 effect Dir-Read-File
 record Fake-Dir-Path = { dir :: UserData, path :: String }
 Dir-Read-File (Fake-Dir-Path { dir = ro, path = "ok.txt" })
@@ -2176,7 +2178,8 @@ ifs-err = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env =
             .with_rw_dir("out", &rw_dir)
             .eval_str_as(
                 r#"
-use std.os.{ dir-mkdir }
+use std.os.{ dir-cap, dir-mkdir }
+out = ok-unwrap (dir-cap "out")
 is-ok (dir-mkdir 504 out "exact-mode")
 "#,
             )
@@ -2205,7 +2208,8 @@ is-ok (dir-mkdir 504 out "exact-mode")
         let swap_err: bool = pinned_host
             .eval_str_as(
                 r#"
-use std.os.{ dir-read-file }
+use std.os.{ dir-cap, dir-read-file }
+cap = ok-unwrap (dir-cap "cap")
 match (dir-read-file cap "a.txt") do
     | Err msg -> str-contains "changed concurrently" msg
     | Ok _ -> false

@@ -213,6 +213,8 @@ impl Fiber {
 
             Builtin::JsonParse
             | Builtin::JsonParseExact
+            | Builtin::JsonParseStrict
+            | Builtin::JsonParseExactStrict
             | Builtin::JsonStringify
             | Builtin::JsonStringifyPretty
             | Builtin::IIParse

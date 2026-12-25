@@ -447,8 +447,9 @@ spec = Cmd-Spec (Cmd-Info {
     about = "demo",
     flags = [Flag-Spec { name = "verbose", short = Some "v", help = "verbose" }],
     opts = [],
-    args = [Arg-Spec { name = "input", required = true, help = "input" }],
+    args = [Arg-Spec { name = "input", required = true, variadic = false, help = "input" }],
     subcommands = [],
+    subcommand-required = true,
 })
 cli-ok = match (parse-args spec ["-v", "pos1"]) do
     | Cli-Ok r -> (has-flag "verbose" r) and (get-arg 0 r == Some "pos1")

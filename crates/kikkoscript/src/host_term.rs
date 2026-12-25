@@ -2,18 +2,25 @@
 //! KikkoScript's `std.term` TUI capability (`Host::with_posix_term` and
 //! deterministic `Host::with_term_driver` / [`MockTermDriver`]).
 //!
-//! Uses POSIX `stty -g` / `stty raw -echo -isig` / `stty size` with guaranteed
-//! RAII `Drop` restoration, a detached non-blocking stdin reader feeding a
-//! bounded `mpsc` byte channel for exact `read_event(timeout_ms)` semantics,
-//! and a zero-dependency UTF-8 + ANSI CSI / SS3 / Alt / Ctrl key decoder.
+//! Uses POSIX `stty -g` / `stty -icanon -echo -isig -ixon -ixoff min 0 time 1`
+//! / `stty size` (preserving `OPOST`/`ONLCR` so `\n` renders cleanly on Linux
+//! virtual terminals) with guaranteed RAII `Drop` restoration, a cleanly
+//! stoppable stdin reader feeding a bounded `mpsc` byte channel for exact
+//! `read_event(timeout_ms)` semantics (including `-1` blocking wait and
+//! periodic resize detection), and a zero-dependency UTF-8 + ANSI CSI / SS3 /
+//! Alt / Ctrl key decoder.
 
 use std::{
     collections::VecDeque,
     fmt,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     process::Command,
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
-    thread,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+        Arc,
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -170,15 +177,23 @@ impl TermDriver for MockTermDriver {
     }
 }
 
+const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const READ_SLICE_DURATION: Duration = Duration::from_millis(100);
+
 /// Pure safe-Rust POSIX terminal driver backed by `stty` + `mpsc` byte pump +
 /// ANSI CSI/SS3/UTF-8 decoder, with RAII `Drop` cleanup guaranteeing terminal
-/// restoration even on panics or early exits.
+/// restoration and clean reader shutdown even on panics or early exits.
 pub struct PosixTermDriver {
     saved_stty: Option<String>,
     in_raw: bool,
     in_alt: bool,
     cursor_hidden: bool,
     rx: Option<Receiver<Option<u8>>>,
+    stop: Option<Arc<AtomicBool>>,
+    vtime_raw: Arc<AtomicBool>,
+    reader_handle: Option<JoinHandle<()>>,
+    last_size: Option<(i64, i64)>,
+    last_size_poll: Option<Instant>,
     buf: VecDeque<u8>,
 }
 
@@ -189,6 +204,7 @@ impl fmt::Debug for PosixTermDriver {
             .field("in_alt", &self.in_alt)
             .field("cursor_hidden", &self.cursor_hidden)
             .field("reader_started", &self.rx.is_some())
+            .field("last_size", &self.last_size)
             .field("buffered_bytes", &self.buf.len())
             .finish_non_exhaustive()
     }
@@ -208,6 +224,11 @@ impl PosixTermDriver {
             in_alt: false,
             cursor_hidden: false,
             rx: None,
+            stop: None,
+            vtime_raw: Arc::new(AtomicBool::new(false)),
+            reader_handle: None,
+            last_size: None,
+            last_size_poll: None,
             buf: VecDeque::new(),
         }
     }
@@ -218,18 +239,50 @@ impl PosixTermDriver {
         }
         const MAX_TERM_INPUT_QUEUE: usize = 4096;
         let (tx, rx) = mpsc::sync_channel::<Option<u8>>(MAX_TERM_INPUT_QUEUE);
-        thread::Builder::new()
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let vtime_flag = Arc::clone(&self.vtime_raw);
+        let handle = thread::Builder::new()
             .name("kk-term-stdin".to_string())
             .spawn(move || {
+                let is_tty = io::stdin().is_terminal();
                 let mut stdin = io::stdin().lock();
                 let mut byte = [0u8; 1];
+                let mut fast_zero_reads = 0u8;
                 loop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let started = Instant::now();
                     match stdin.read(&mut byte) {
                         Ok(0) => {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if is_tty && vtime_flag.load(Ordering::Acquire) {
+                                if !io::stdin().is_terminal() {
+                                    let _ = tx.send(None);
+                                    break;
+                                }
+                                // In POSIX `min 0 time 1` mode, VTIME ticks elapse ~100 ms.
+                                // Repeated near-instant `Ok(0)` returns indicate a hung-up
+                                // PTY on BSD/macOS rather than a VTIME poll timeout.
+                                if started.elapsed() < Duration::from_millis(15) {
+                                    fast_zero_reads = fast_zero_reads.saturating_add(1);
+                                    if fast_zero_reads >= 8 {
+                                        let _ = tx.send(None);
+                                        break;
+                                    }
+                                } else {
+                                    fast_zero_reads = 0;
+                                }
+                                continue;
+                            }
                             let _ = tx.send(None);
                             break;
                         }
                         Ok(_) => {
+                            fast_zero_reads = 0;
                             if tx.send(Some(byte[0])).is_err() {
                                 break;
                             }
@@ -244,7 +297,27 @@ impl PosixTermDriver {
             })
             .map_err(|e| format!("Unable to spawn terminal stdin reader: {}", e))?;
         self.rx = Some(rx);
+        self.stop = Some(stop);
+        self.reader_handle = Some(handle);
         Ok(())
+    }
+
+    /// Signals the background stdin reader thread to stop, drops the channel
+    /// receiver to unblock any pending send, and joins the thread when
+    /// `wait_for_exit` is `true` (guaranteed `<= 100 ms` while `VTIME = 1` is
+    /// active) or when the thread has already finished.
+    fn stop_reader(&mut self, wait_for_exit: bool) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        // Drop receiver before joining so a full bounded channel never deadlocks shutdown.
+        self.rx.take();
+        self.buf.clear();
+        if let Some(handle) = self.reader_handle.take() {
+            if wait_for_exit || handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 
     fn next_byte(&mut self, deadline: Option<Instant>) -> Result<Option<u8>, RecvTimeoutError> {
@@ -265,11 +338,34 @@ impl PosixTermDriver {
             Some(dl) => {
                 let now = Instant::now();
                 if now >= dl {
-                    return Err(RecvTimeoutError::Timeout);
+                    return match rx.try_recv() {
+                        Ok(opt) => Ok(opt),
+                        Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
+                        Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                    };
                 }
                 rx.recv_timeout(dl.saturating_duration_since(now))
             }
         }
+    }
+
+    fn query_stty_size() -> Result<(i64, i64), String> {
+        let out = Self::run_stty(&["size"])?;
+        parse_stty_size(&out).ok_or_else(|| format!("Malformed `stty size` output: {}", out))
+    }
+
+    fn poll_resize_if_due(&mut self) -> Option<(i64, i64)> {
+        if !self.in_raw && !io::stdin().is_terminal() {
+            return None;
+        }
+        if let Some(last_poll) = self.last_size_poll {
+            if last_poll.elapsed() < RESIZE_POLL_INTERVAL {
+                return None;
+            }
+        }
+        self.last_size_poll = Some(Instant::now());
+        let current = Self::query_stty_size().ok()?;
+        detect_size_change(&mut self.last_size, current)
     }
 
     fn write_stdout(s: &str) -> Result<(), String> {
@@ -317,6 +413,22 @@ impl PosixTermDriver {
     }
 }
 
+fn restore_stty_with_fallback<F>(saved_stty: Option<&str>, mut run: F) -> Result<(), String>
+where
+    F: FnMut(&[&str]) -> Result<String, String>,
+{
+    if let Some(saved) = saved_stty {
+        match run(&[saved]) {
+            Ok(_) => Ok(()),
+            Err(saved_err) => run(&["sane"]).map(|_| ()).map_err(|sane_err| {
+                format!("{}; fallback `stty sane` failed: {}", saved_err, sane_err)
+            }),
+        }
+    } else {
+        run(&["sane"]).map(|_| ())
+    }
+}
+
 impl Drop for PosixTermDriver {
     fn drop(&mut self) {
         if self.cursor_hidden {
@@ -328,12 +440,14 @@ impl Drop for PosixTermDriver {
             self.in_alt = false;
         }
         if self.in_raw {
-            if let Some(ref saved) = self.saved_stty {
-                let _ = Self::run_stty(&[saved.as_str()]);
-            } else {
-                let _ = Self::run_stty(&["sane"]);
-            }
+            // Join the reader BEFORE restoring canonical mode so `VTIME = 1`
+            // guarantees `stdin.read` wakes and releases `StdinLock` in <= 100 ms.
+            self.stop_reader(true);
+            self.vtime_raw.store(false, Ordering::Release);
+            let _ = restore_stty_with_fallback(self.saved_stty.as_deref(), Self::run_stty);
             self.in_raw = false;
+        } else {
+            self.stop_reader(false);
         }
     }
 }
@@ -344,9 +458,19 @@ impl TermDriver for PosixTermDriver {
             return Ok(());
         }
         let saved = Self::run_stty(&["-g"])?;
-        Self::run_stty(&["raw", "-echo", "-isig"])?;
+        // Preserve `OPOST`/`ONLCR` so bare `\n` does not stair-step on Linux VTs,
+        // while `min 0 time 1` (100 ms VTIME) lets `kk-term-stdin` check `stop`
+        // and exit cleanly on `exit_raw()` / `Drop` without `unsafe` `poll(2)`.
+        Self::run_stty(&[
+            "-icanon", "-echo", "-isig", "-ixon", "-ixoff", "min", "0", "time", "1",
+        ])?;
         self.saved_stty = Some(saved);
         self.in_raw = true;
+        self.vtime_raw.store(true, Ordering::Release);
+        if let Ok(sz) = Self::query_stty_size() {
+            self.last_size = Some(sz);
+            self.last_size_poll = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -354,11 +478,12 @@ impl TermDriver for PosixTermDriver {
         if !self.in_raw {
             return Ok(());
         }
-        let res = if let Some(ref saved) = self.saved_stty {
-            Self::run_stty(&[saved.as_str()]).map(|_| ())
-        } else {
-            Self::run_stty(&["sane"]).map(|_| ())
-        };
+        // Stop and join `kk-term-stdin` BEFORE restoring canonical `stty` so
+        // `io::stdin().lock()` is released cleanly before `Exec-Interactive`
+        // or `Read-Line` runs.
+        self.stop_reader(true);
+        self.vtime_raw.store(false, Ordering::Release);
+        let res = restore_stty_with_fallback(self.saved_stty.as_deref(), Self::run_stty);
         self.in_raw = false;
         res.map_err(TermError::from)
     }
@@ -396,15 +521,10 @@ impl TermDriver for PosixTermDriver {
     }
 
     fn size(&mut self) -> Result<(i64, i64), TermError> {
-        if let Ok(out) = Self::run_stty(&["size"]) {
-            let mut parts = out.split_whitespace();
-            if let (Some(r), Some(c)) = (parts.next(), parts.next()) {
-                if let (Ok(rows), Ok(cols)) = (r.parse::<i64>(), c.parse::<i64>()) {
-                    if cols > 0 && rows > 0 {
-                        return Ok((cols, rows));
-                    }
-                }
-            }
+        if let Ok((cols, rows)) = Self::query_stty_size() {
+            self.last_size = Some((cols, rows));
+            self.last_size_poll = Some(Instant::now());
+            return Ok((cols, rows));
         }
         let cols = std::env::var("COLUMNS")
             .ok()
@@ -416,6 +536,8 @@ impl TermDriver for PosixTermDriver {
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(24);
+        self.last_size = Some((cols, rows));
+        self.last_size_poll = Some(Instant::now());
         Ok((cols, rows))
     }
 
@@ -424,19 +546,43 @@ impl TermDriver for PosixTermDriver {
     }
 
     fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, TermError> {
-        if timeout_ms < 0 {
+        if timeout_ms < -1 {
             return Err(TermError::new(
-                "Term-Read-Event timeout-ms must be non-negative (capped at 60000 ms)",
+                "Term-Read-Event timeout-ms must be -1 (blocking) or non-negative (capped at 60000 ms)",
             ));
         }
-        let deadline =
-            Some(Instant::now() + Duration::from_millis(timeout_ms.min(60_000) as u64));
+        let overall_deadline = if timeout_ms == -1 {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(timeout_ms.min(60_000) as u64))
+        };
 
-        let first = match self.next_byte(deadline) {
-            Ok(Some(b)) => b,
-            Ok(None) => return Ok(TermEvent::Eof),
-            Err(RecvTimeoutError::Timeout) => return Ok(TermEvent::Timeout),
-            Err(RecvTimeoutError::Disconnected) => return Ok(TermEvent::Eof),
+        if self.buf.is_empty() {
+            if let Some((cols, rows)) = self.poll_resize_if_due() {
+                return Ok(TermEvent::Resize(cols, rows));
+            }
+        }
+
+        let first = loop {
+            let now = Instant::now();
+            let slice_dl = match overall_deadline {
+                None => now + READ_SLICE_DURATION,
+                Some(dl) => dl.min(now + READ_SLICE_DURATION),
+            };
+            match self.next_byte(Some(slice_dl)) {
+                Ok(Some(b)) => break b,
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => return Ok(TermEvent::Eof),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some((cols, rows)) = self.poll_resize_if_due() {
+                        return Ok(TermEvent::Resize(cols, rows));
+                    }
+                    if let Some(dl) = overall_deadline {
+                        if Instant::now() >= dl {
+                            return Ok(TermEvent::Timeout);
+                        }
+                    }
+                }
+            }
         };
 
         if first == 0x1B {
@@ -482,6 +628,36 @@ impl TermDriver for PosixTermDriver {
         }
 
         Ok(TermEvent::Key(decode_single_byte(first)))
+    }
+}
+
+/// Parses `stty size` output (`"<rows> <cols>"`) into `(cols, rows)`.
+fn parse_stty_size(out: &str) -> Option<(i64, i64)> {
+    let mut parts = out.split_whitespace();
+    let rows = parts.next()?.parse::<i64>().ok()?;
+    let cols = parts.next()?.parse::<i64>().ok()?;
+    if parts.next().is_some() || cols <= 0 || rows <= 0 {
+        return None;
+    }
+    Some((cols, rows))
+}
+
+/// Compares `current` terminal dimensions against `last`, updating `last` and
+/// returning `Some(current)` only when a previously observed size changed.
+fn detect_size_change(
+    last: &mut Option<(i64, i64)>,
+    current: (i64, i64),
+) -> Option<(i64, i64)> {
+    match *last {
+        Some(prev) if prev != current => {
+            *last = Some(current);
+            Some(current)
+        }
+        Some(_) => None,
+        None => {
+            *last = Some(current);
+            None
+        }
     }
 }
 
@@ -563,5 +739,148 @@ mod tests {
         assert_eq!(decode_escape_sequence(b"\x1B[5~"), TermKey::PageUp);
         assert_eq!(decode_escape_sequence(b"\x1BOP"), TermKey::F(1));
         assert_eq!(decode_escape_sequence(b"\x1Bx"), TermKey::Alt("x".into()));
+    }
+
+    #[test]
+    fn posix_driver_accepts_minus_one_and_rejects_less_than_minus_one() {
+        let mut drv = PosixTermDriver::new();
+        for bad in [-2, -100, i64::MIN] {
+            let err = drv
+                .read_event(bad)
+                .expect_err("timeout_ms < -1 must be rejected");
+            assert!(
+                err.message().contains("-1"),
+                "expected error mentioning -1, got: {}",
+                err
+            );
+        }
+
+        // Preload buffered input to verify `timeout_ms == -1` decodes bytes
+        // cleanly without rejecting `-1` or blocking on test stdin.
+        drv.buf.push_back(b'j');
+        assert_eq!(
+            drv.read_event(-1).expect("-1 timeout must accept buffered key"),
+            TermEvent::Key(TermKey::Char("j".into()))
+        );
+
+        // Preload a CSI arrow sequence and verify `-1` decodes it intact.
+        drv.buf.extend([0x1B, b'[', b'A']);
+        assert_eq!(
+            drv.read_event(-1).expect("-1 timeout must decode CSI sequence"),
+            TermEvent::Key(TermKey::Up)
+        );
+    }
+
+    #[test]
+    fn mock_term_driver_accepts_minus_one_and_preserves_state() {
+        let mut mock = MockTermDriver::new(
+            120,
+            40,
+            [
+                TermEvent::Key(TermKey::Char("a".into())),
+                TermEvent::Resize(100, 30),
+            ],
+        );
+        mock.enter_raw().unwrap();
+        mock.enter_alt().unwrap();
+        mock.hide_cursor().unwrap();
+        assert!(mock.raw_mode && mock.alt_screen && mock.cursor_hidden);
+        assert_eq!(mock.size().unwrap(), (120, 40));
+        assert_eq!(
+            mock.read_event(-1).unwrap(),
+            TermEvent::Key(TermKey::Char("a".into()))
+        );
+        assert_eq!(mock.read_event(0).unwrap(), TermEvent::Resize(100, 30));
+        assert_eq!(mock.read_event(50).unwrap(), TermEvent::Eof);
+        mock.show_cursor().unwrap();
+        mock.exit_alt().unwrap();
+        mock.exit_raw().unwrap();
+        assert!(!mock.raw_mode && !mock.alt_screen && !mock.cursor_hidden);
+    }
+
+    #[test]
+    fn stty_size_parsing_and_resize_delta_detection() {
+        assert_eq!(parse_stty_size("24 80"), Some((80, 24)));
+        assert_eq!(parse_stty_size("  45   132 \n"), Some((132, 45)));
+        assert_eq!(parse_stty_size("0 80"), None);
+        assert_eq!(parse_stty_size("24 -1"), None);
+        assert_eq!(parse_stty_size("24 80 extra"), None);
+        assert_eq!(parse_stty_size("bad"), None);
+
+        let mut last = None;
+        // First observation establishes baseline without emitting spurious resize.
+        assert_eq!(detect_size_change(&mut last, (80, 24)), None);
+        assert_eq!(last, Some((80, 24)));
+        // Identical size does not emit resize.
+        assert_eq!(detect_size_change(&mut last, (80, 24)), None);
+        // Changed dimensions emit Resize and update cached baseline.
+        assert_eq!(detect_size_change(&mut last, (120, 40)), Some((120, 40)));
+        assert_eq!(last, Some((120, 40)));
+        assert_eq!(detect_size_change(&mut last, (120, 40)), None);
+    }
+
+    #[test]
+    fn stop_reader_resets_driver_channels_cleanly() {
+        let mut drv = PosixTermDriver::new();
+        let (tx, rx) = mpsc::sync_channel::<Option<u8>>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            drop(tx);
+        });
+        drv.rx = Some(rx);
+        drv.stop = Some(stop.clone());
+        drv.reader_handle = Some(handle);
+        drv.buf.push_back(b'x');
+
+        drv.stop_reader(true);
+        assert!(stop.load(Ordering::Acquire));
+        assert!(drv.rx.is_none());
+        assert!(drv.stop.is_none());
+        assert!(drv.reader_handle.is_none());
+        assert!(drv.buf.is_empty());
+    }
+
+    #[test]
+    fn restore_stty_falls_back_to_sane_when_saved_state_fails() {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        restore_stty_with_fallback(Some("saved-g-token"), |args| {
+            calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            if args == ["saved-g-token"] {
+                Err("saved restore failed".to_string())
+            } else {
+                Ok(String::new())
+            }
+        })
+        .expect("fallback stty sane must recover cleanly");
+        assert_eq!(
+            calls,
+            vec![vec!["saved-g-token".to_string()], vec!["sane".to_string()]]
+        );
+
+        // When both saved restore and fallback `sane` fail, error includes both causes.
+        let mut both_calls: Vec<Vec<String>> = Vec::new();
+        let err = restore_stty_with_fallback(Some("bad-token"), |args| {
+            both_calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Err(format!("failed {:?}", args))
+        })
+        .expect_err("double failure must return Err");
+        assert_eq!(
+            both_calls,
+            vec![vec!["bad-token".to_string()], vec!["sane".to_string()]]
+        );
+        assert!(err.contains("bad-token") && err.contains("sane"));
+
+        // When no saved state exists, goes directly to `sane`.
+        let mut none_calls: Vec<Vec<String>> = Vec::new();
+        restore_stty_with_fallback(None, |args| {
+            none_calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(String::new())
+        })
+        .expect("None saved_stty must invoke stty sane");
+        assert_eq!(none_calls, vec![vec!["sane".to_string()]]);
     }
 }

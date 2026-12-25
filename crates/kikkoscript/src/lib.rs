@@ -91,9 +91,10 @@ pub mod inspect;
 /// `std.json` and external tooling (such as `kk lsp` and `kk debug-grammar`).
 pub mod json {
     pub use crate::vm::fiber::json::{
-        escape_string, parse_value as parse, parse_value_with_limits as parse_with_limits,
-        stringify_value as stringify, stringify_value_pretty as stringify_pretty, JsonError,
-        JsonValue, MAX_JSON_DEPTH,
+        escape_string, parse_value as parse, parse_value_strict as parse_strict,
+        parse_value_strict_with_limits as parse_strict_with_limits,
+        parse_value_with_limits as parse_with_limits, stringify_value as stringify,
+        stringify_value_pretty as stringify_pretty, JsonError, JsonValue, MAX_JSON_DEPTH,
     };
 }
 pub mod kernel;
@@ -135,6 +136,8 @@ pub use host::{
 };
 #[cfg(feature = "std")]
 pub use host_term::{MockTermDriver, PosixTermDriver, TermDriver, TermError};
+#[cfg(all(feature = "std", unix))]
+pub use host_os::{platform_o_nofollow, platform_o_nonblock};
 pub use ii::{IIError, IIValue, ParseOptions as IIParseOptions, TagRegistry as IITagRegistry};
 pub use kernel::KernelError;
 pub use docgen::{

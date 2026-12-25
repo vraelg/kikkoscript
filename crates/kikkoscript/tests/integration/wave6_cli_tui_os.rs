@@ -135,6 +135,7 @@ deploy-cmd = Cmd-Spec (Cmd-Info {
     ],
     args = [arg-spec "TARGET" true "Target cluster name"],
     subcommands = [],
+    subcommand-required = true,
 })
 
 root-cmd = Cmd-Spec (Cmd-Info {
@@ -145,6 +146,7 @@ root-cmd = Cmd-Spec (Cmd-Info {
     opts = [],
     args = [],
     subcommands = [deploy-cmd],
+    subcommand-required = true,
 })
 
 c1 = match parse-env-args root-cmd do
@@ -418,9 +420,12 @@ fn std_os_extended_dir_caps_metadata_clock_env_and_proc_timeout() {
 use std.os.{
     env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
     args, pid, cwd, which, exec-proc, default-proc,
-    dir-path, dir-write-file, dir-read-file, dir-lstat,
+    dir-cap, dir-path, dir-write-file, dir-read-file, dir-lstat,
     dir-mkdir-all, dir-remove-all, dir-symlink, dir-readlink, dir-rename
 }
+
+rw = ok-unwrap (dir-cap "rw")
+ro = ok-unwrap (dir-cap "ro")
 
 c-env = env "KIKKO_MODE" == Some "bootstrap" and env "MISSING_KEY" == None
 t0 = clock-monotonic ()

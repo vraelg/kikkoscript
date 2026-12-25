@@ -116,18 +116,38 @@ impl Fiber {
         span: &Span,
     ) -> Result<Data, Trace> {
         match builtin {
-            Builtin::JsonParse | Builtin::JsonParseExact => {
+            Builtin::JsonParse
+            | Builtin::JsonParseExact
+            | Builtin::JsonParseStrict
+            | Builtin::JsonParseExactStrict => {
                 let op = builtin.name();
-                let exact_ints = builtin == Builtin::JsonParseExact;
+                let exact_ints = matches!(
+                    builtin,
+                    Builtin::JsonParseExact | Builtin::JsonParseExactStrict
+                );
+                let strict = matches!(
+                    builtin,
+                    Builtin::JsonParseStrict | Builtin::JsonParseExactStrict
+                );
                 let s = expect_str_ref(span, &arg, op)?;
                 self.run_codec_op(op, span, Some(s.len()), |_, max_bytes, max_steps| {
-                    super::super::json::parse_json(
-                        s,
-                        exact_ints,
-                        super::super::json::MAX_JSON_DEPTH,
-                        max_bytes,
-                        max_steps,
-                    )
+                    if strict {
+                        super::super::json::parse_json_strict(
+                            s,
+                            exact_ints,
+                            super::super::json::MAX_JSON_DEPTH,
+                            max_bytes,
+                            max_steps,
+                        )
+                    } else {
+                        super::super::json::parse_json(
+                            s,
+                            exact_ints,
+                            super::super::json::MAX_JSON_DEPTH,
+                            max_bytes,
+                            max_steps,
+                        )
+                    }
                 })
             }
             Builtin::JsonStringify | Builtin::JsonStringifyPretty => {

@@ -20,13 +20,37 @@ enum ExecEnvPolicy {
 }
 
 #[derive(Debug, Clone, Default)]
+enum ExecCwdPolicy {
+    /// Unrestricted real non-symlink directories (default when no CWD confinement
+    /// is configured).
+    #[default]
+    Unrestricted,
+    /// Rejects explicit `req.cwd = Some(...)` overrides while permitting ambient
+    /// `req.cwd = None` execution.
+    AmbientOnly,
+    /// Both `req.cwd = Some(...)` and ambient `req.cwd = None` (`current_dir()`)
+    /// must resolve inside one of the configured canonical root directories
+    /// (empty roots fails closed).
+    Roots(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct ExecPolicy {
     timeout: Option<std::time::Duration>,
     env: ExecEnvPolicy,
-    /// Optional set of canonical root directories that `Exec-Proc` `cwd` is
-    /// confined within (`None` = unrestricted real non-symlink directories;
-    /// `Some(vec)` = must be strictly inside one of the allowed roots).
-    allowed_cwd_roots: Option<Vec<PathBuf>>,
+    cwd: ExecCwdPolicy,
+    max_output_bytes: usize,
+}
+
+impl Default for ExecPolicy {
+    fn default() -> Self {
+        Self {
+            timeout: None,
+            env: ExecEnvPolicy::Clear,
+            cwd: ExecCwdPolicy::Unrestricted,
+            max_output_bytes: SANDBOX_MAX_READ_BYTES,
+        }
+    }
 }
 
 /// Returns `true` for dynamic-linker, shell-startup, or runtime code-injection
@@ -40,6 +64,7 @@ pub(crate) fn is_forbidden_exec_env_key(key: &str) -> bool {
         || upper.starts_with("GIT_")
         || upper.starts_with("CARGO_")
         || upper.starts_with("SSL_CERT_")
+        || upper.starts_with("NIX_")
         || matches!(
             upper.as_str(),
             "PATH"
@@ -47,6 +72,7 @@ pub(crate) fn is_forbidden_exec_env_key(key: &str) -> bool {
                 | "BASH_ENV"
                 | "ENV"
                 | "IFS"
+                | "PROMPT_COMMAND"
                 | "CDPATH"
                 | "GLOBIGNORE"
                 | "PS4"
@@ -61,6 +87,7 @@ pub(crate) fn is_forbidden_exec_env_key(key: &str) -> bool {
                 | "GCONV_PATH"
                 | "LOCPATH"
                 | "HOSTALIASES"
+                | "RESOLV_HOST_CONF"
                 | "RES_OPTIONS"
                 | "OPENSSL_CONF"
                 | "JAVA_TOOL_OPTIONS"
@@ -110,18 +137,22 @@ fn apply_exec_env(
     }
 }
 
-/// Resolves a bare executable name against the host process `PATH` prior to
-/// `Command::env_clear()`, so allowlisted programs work on NixOS and hermetic
-/// sandboxes (where binaries live outside `/usr/bin`) without leaking the
-/// host `PATH` into the child or allowing guest `env` overrides to hijack
-/// binary lookup.
-pub(crate) fn resolve_exec_program(prog: &str) -> PathBuf {
-    if !prog.contains('/') && !prog.contains('\\') {
-        if let Some(resolved) = crate::host_os::os_which(prog) {
-            return PathBuf::from(resolved);
-        }
+/// Resolves a bare executable name strictly against absolute host `PATH`
+/// directories prior to `Command::env_clear()`, failing closed with zero libc
+/// `execvp` fallback if the program is not found.
+pub(crate) fn resolve_exec_program(prog: &str) -> Result<PathBuf, ProcError> {
+    if !prog.chars().any(std::path::is_separator) {
+        crate::host_os::os_which(prog)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                ProcError::SpawnFailed(format!(
+                    "Unable to resolve executable '{}' in absolute host PATH",
+                    prog
+                ))
+            })
+    } else {
+        Ok(PathBuf::from(prog))
     }
-    PathBuf::from(prog)
 }
 
 fn build_exec_command(
@@ -151,12 +182,30 @@ fn build_exec_command(
             )));
         }
     }
-    let mut c = Command::new(resolve_exec_program(prog));
+    let resolved = resolve_exec_program(prog)?;
+    let mut c = Command::new(resolved);
     c.args(args);
-    if let Some(cwd) = cwd {
-        let canon_cwd =
-            crate::kernel::validate_exec_cwd(cwd, op, policy.allowed_cwd_roots.as_deref())?;
-        c.current_dir(&canon_cwd);
+    match (&policy.cwd, cwd) {
+        (ExecCwdPolicy::Unrestricted, Some(cwd_str)) => {
+            let canon_cwd = crate::kernel::validate_exec_cwd(cwd_str, op, None)?;
+            c.current_dir(&canon_cwd);
+        }
+        (ExecCwdPolicy::Unrestricted, None) => {}
+        (ExecCwdPolicy::AmbientOnly, Some(_)) => {
+            return Err(ProcError::Denied(format!(
+                "{} explicit cwd overrides are forbidden by host policy",
+                op
+            )));
+        }
+        (ExecCwdPolicy::AmbientOnly, None) => {}
+        (ExecCwdPolicy::Roots(roots), Some(cwd_str)) => {
+            let canon_cwd = crate::kernel::validate_exec_cwd(cwd_str, op, Some(roots.as_slice()))?;
+            c.current_dir(&canon_cwd);
+        }
+        (ExecCwdPolicy::Roots(roots), None) => {
+            let canon_ambient = crate::kernel::validate_ambient_exec_cwd(op, roots.as_slice())?;
+            c.current_dir(&canon_ambient);
+        }
     }
     if let Some(explicit_env) = env {
         match &policy.env {
@@ -185,7 +234,10 @@ fn build_exec_command(
             ExecEnvPolicy::Inherit => {}
         }
         crate::kernel::validate_exec_env_entries(explicit_env, op)?;
-        c.env_clear();
+        // Inherit allowlisted/configured base environment first, then overlay
+        // validated explicit guest pairs (so patterns like `LC_ALL=C` alongside
+        // host-allowlisted `PATH`/`HOME` work cleanly).
+        apply_exec_env(&mut c, &policy.env, false);
         for (k, v) in explicit_env {
             c.env(k, v);
         }
@@ -229,7 +281,7 @@ fn exec_proc_with_policy(
         &mut c,
         &format!("Exec-Proc `{}`", prog),
         req.stdin.0.as_slice(),
-        SANDBOX_MAX_READ_BYTES,
+        policy.max_output_bytes,
         effective_timeout,
     )
 }
@@ -350,9 +402,20 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Confines `Exec-Proc` working directory (`cwd`) requests to directories
-    /// strictly within `allowed_roots`. Passing an empty iterator forbids all
-    /// explicit `cwd` overrides.
+    /// Sets the maximum captured stdout/stderr byte limit per subprocess
+    /// invocation spawned by [`Host::with_shell`] or
+    /// [`Host::with_exec_allowlist`] (defaults to [`SANDBOX_MAX_READ_BYTES`]).
+    pub fn with_exec_max_output_bytes(self, max_bytes: usize) -> Self {
+        let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.max_output_bytes = crate::host_os::clamp_safe_io_bytes(max_bytes);
+        drop(guard);
+        self
+    }
+
+    /// Confines `Exec-Proc`, `Exec-Interactive`, and `Exec` working directories
+    /// (both explicit `req.cwd = Some(...)` and ambient `req.cwd = None`) to
+    /// directories strictly within `allowed_roots`. Passing an empty iterator
+    /// fails closed for all executions.
     pub fn with_exec_cwd_roots<I, P>(self, allowed_roots: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -360,7 +423,17 @@ impl<'a> Host<'a> {
     {
         let roots: Vec<PathBuf> = allowed_roots.into_iter().map(Into::into).collect();
         let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
-        guard.allowed_cwd_roots = Some(roots);
+        guard.cwd = ExecCwdPolicy::Roots(roots);
+        drop(guard);
+        self
+    }
+
+    /// Rejects explicit `req.cwd = Some(...)` overrides in `Exec-Proc` and
+    /// `Exec-Interactive` while permitting ambient `req.cwd = None` execution
+    /// (useful for CLI runners granting `--allow-exec` without `--ro-dir`/`--rw-dir`).
+    pub fn forbid_exec_explicit_cwd(self) -> Self {
+        let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cwd = ExecCwdPolicy::AmbientOnly;
         drop(guard);
         self
     }
@@ -383,11 +456,16 @@ impl<'a> Host<'a> {
                 let policy = pol_shell.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut c = Command::new("/bin/sh");
                 c.arg("-c").arg(&cmd);
+                if let ExecCwdPolicy::Roots(ref roots) = policy.cwd {
+                    let canon = crate::kernel::validate_ambient_exec_cwd("Exec-Shell", roots)
+                        .map_err(ProcError::into_message)?;
+                    c.current_dir(&canon);
+                }
                 apply_exec_env(&mut c, &policy.env, true);
                 crate::kernel::run_command_bounded_with_timeout(
                     &mut c,
                     &format!("Exec-Shell `{}`", cmd),
-                    SANDBOX_MAX_READ_BYTES,
+                    policy.max_output_bytes,
                     policy.timeout,
                 )
             },
@@ -402,13 +480,19 @@ impl<'a> Host<'a> {
                     return Err("Exec argv contains NUL byte".to_string());
                 }
                 let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut c = Command::new(resolve_exec_program(prog));
+                let resolved = resolve_exec_program(prog).map_err(ProcError::into_message)?;
+                let mut c = Command::new(resolved);
                 c.args(args);
+                if let ExecCwdPolicy::Roots(ref roots) = policy.cwd {
+                    let canon = crate::kernel::validate_ambient_exec_cwd("Exec", roots)
+                        .map_err(ProcError::into_message)?;
+                    c.current_dir(&canon);
+                }
                 apply_exec_env(&mut c, &policy.env, false);
                 crate::kernel::run_command_bounded_with_timeout(
                     &mut c,
                     &format!("Exec `{}`", prog),
-                    SANDBOX_MAX_READ_BYTES,
+                    policy.max_output_bytes,
                     policy.timeout,
                 )
             },
@@ -476,13 +560,19 @@ impl<'a> Host<'a> {
                         ));
                     }
                     let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let mut c = Command::new(resolve_exec_program(prog));
+                    let resolved = resolve_exec_program(prog).map_err(ProcError::into_message)?;
+                    let mut c = Command::new(resolved);
                     c.args(args);
+                    if let ExecCwdPolicy::Roots(ref roots) = policy.cwd {
+                        let canon = crate::kernel::validate_ambient_exec_cwd("Exec", roots)
+                            .map_err(ProcError::into_message)?;
+                        c.current_dir(&canon);
+                    }
                     apply_exec_env(&mut c, &policy.env, false);
                     crate::kernel::run_command_bounded_with_timeout(
                         &mut c,
                         &format!("Exec `{}`", prog),
-                        SANDBOX_MAX_READ_BYTES,
+                        policy.max_output_bytes,
                         policy.timeout,
                     )
                 },

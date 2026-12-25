@@ -64,21 +64,24 @@ record Os-Uid-Info = {
     euid :: Int,
 }
 
+;;; Opaque jailed directory capability handle (`Dir-Cap`).
+type Dir-Cap = UserData
+
 ;;; Staging directory result returned by `mktemp-dir`.
 record Mktemp-Dir = {
     path :: String,
-    dir :: UserData,
+    dir :: Dir-Cap,
 }
 
 ;;; Jailed `Dir-Cap` path argument record.
 record Dir-Path = {
-    dir :: UserData,
+    dir :: Dir-Cap,
     path :: String,
 }
 
 ;;; Jailed `Dir-Cap` atomic byte-write request record.
 record Dir-Write-Req = {
-    dir :: UserData,
+    dir :: Dir-Cap,
     path :: String,
     data :: Bytes,
     mode :: Option[Int],
@@ -86,21 +89,21 @@ record Dir-Write-Req = {
 
 ;;; Jailed `Dir-Cap` mode-bearing directory/chmod request record.
 record Dir-Mode-Req = {
-    dir :: UserData,
+    dir :: Dir-Cap,
     path :: String,
     mode :: Int,
 }
 
 ;;; Jailed `Dir-Cap` symlink creation request record.
 record Dir-Symlink-Req = {
-    dir :: UserData,
+    dir :: Dir-Cap,
     target :: String,
     link-path :: String,
 }
 
 ;;; Jailed `Dir-Cap` atomic rename request record.
 record Dir-Rename-Req = {
-    dir :: UserData,
+    dir :: Dir-Cap,
     from :: String,
     to :: String,
 }
@@ -124,9 +127,12 @@ effect Csprng-Bytes
 effect Os-Uid
 effect Os-Umask
 effect Fs-Mktemp-Dir
+effect Dir-Lookup
+effect Dir-Caps
 effect Dir-Read-File
 effect Dir-Read-Bytes
 effect Dir-Write-Bytes
+effect Dir-Write-Bytes-Sync
 effect Dir-Lstat
 effect Dir-List
 effect Dir-Mkdir
@@ -149,8 +155,9 @@ std = mod do
             env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
             args, pid, cwd, which,
             read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir,
+            dir-cap, dir-caps,
             dir-path, dir-read-file, dir-read-bytes,
-            dir-write-bytes, dir-write-bytes-mode, dir-write-file,
+            dir-write-bytes, dir-write-bytes-sync, dir-write-bytes-mode, dir-write-file,
             dir-lstat, dir-list, dir-mkdir, dir-mkdir-all,
             dir-chmod, dir-remove, dir-remove-all,
             dir-symlink, dir-readlink, dir-rename,
@@ -451,83 +458,101 @@ std = mod do
         mktemp-dir :: String -> Result[Mktemp-Dir, String] can Fs-Mktemp-Dir
         mktemp-dir = prefix -> Fs-Mktemp-Dir prefix
 
+        ;;; Looks up a named jailed directory capability registered on the host
+        ;;; (via `--ro-dir NAME=PATH`, `--rw-dir NAME=PATH`, `Host::with_ro_dir`,
+        ;;; or `Host::with_rw_dir`), or mocked locally via `on-effect`.
+        dir-cap :: String -> Result[Dir-Cap, String] can Dir-Lookup
+        dir-cap = name -> Dir-Lookup name
+
+        ;;; Lists the sorted names of all jailed directory capabilities
+        ;;; registered on the host.
+        dir-caps :: () -> List[String] can Dir-Caps
+        dir-caps = () -> Dir-Caps ()
+
         ;;; Returns the canonical root path string of a jailed `Dir-Cap` handle.
-        dir-path :: UserData -> Result[String, String] can Dir-Path-Query
+        dir-path :: Dir-Cap -> Result[String, String] can Dir-Path-Query
         dir-path = dir -> Dir-Path-Query dir
 
         ;;; Reads a UTF-8 file inside a jailed `Dir-Cap` handle.
-        dir-read-file :: UserData -> String -> Result[String, String] can Dir-Read-File
+        dir-read-file :: Dir-Cap -> String -> Result[String, String] can Dir-Read-File
         dir-read-file = dir path -> Dir-Read-File (Dir-Path { dir = dir, path = path })
 
         ;;; Reads raw non-UTF-8 bytes inside a jailed `Dir-Cap` handle.
-        dir-read-bytes :: UserData -> String -> Result[Bytes, String] can Dir-Read-Bytes
+        dir-read-bytes :: Dir-Cap -> String -> Result[Bytes, String] can Dir-Read-Bytes
         dir-read-bytes = dir path -> Dir-Read-Bytes (Dir-Path { dir = dir, path = path })
 
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
         ;;; handle with default `0o600` mode (`O_NOFOLLOW | O_NONBLOCK`,
         ;;; sibling temp file + fd-level `fchmod` + `rename`).
-        dir-write-bytes :: UserData -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes
+        dir-write-bytes :: Dir-Cap -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes
         dir-write-bytes = dir path data ->
             Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = data, mode = None })
 
+        ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
+        ;;; handle with default `0o600` mode, calling `fsync` (`File::sync_all`)
+        ;;; on the temporary file before atomic `rename`.
+        dir-write-bytes-sync :: Dir-Cap -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes-Sync
+        dir-write-bytes-sync = dir path data ->
+            Dir-Write-Bytes-Sync (Dir-Write-Req { dir = dir, path = path, data = data, mode = None })
+
         ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
         ;;; handle with default `0o600` mode.
-        dir-write-file :: UserData -> String -> String -> Result[(), String] can Dir-Write-Bytes
+        dir-write-file :: Dir-Cap -> String -> String -> Result[(), String] can Dir-Write-Bytes
         dir-write-file = dir path text ->
             Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = None })
 
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
         ;;; handle with an explicit POSIX mode in `0..=0o777` (e.g. `420` for
         ;;; `0o644` or `493` for `0o755`; setuid/setgid/sticky bits forbidden).
-        dir-write-bytes-mode :: Int -> UserData -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes
+        dir-write-bytes-mode :: Int -> Dir-Cap -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes
         dir-write-bytes-mode = mode dir path data ->
             Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = data, mode = Some mode })
 
         ;;; Performs symlink-safe `lstat` on an entry inside a jailed `Dir-Cap`.
-        dir-lstat :: UserData -> String -> Result[Fs-Stat, String] can Dir-Lstat
+        dir-lstat :: Dir-Cap -> String -> Result[Fs-Stat, String] can Dir-Lstat
         dir-lstat = dir path -> Dir-Lstat (Dir-Path { dir = dir, path = path })
 
         ;;; Lists deterministically sorted entry names inside a jailed `Dir-Cap`.
-        dir-list :: UserData -> String -> Result[List[String], String] can Dir-List
+        dir-list :: Dir-Cap -> String -> Result[List[String], String] can Dir-List
         dir-list = dir path -> Dir-List (Dir-Path { dir = dir, path = path })
 
         ;;; Creates a directory inside a writable jailed `Dir-Cap` with an
         ;;; atomic POSIX mode in `0..=0o777`.
-        dir-mkdir :: Int -> UserData -> String -> Result[(), String] can Dir-Mkdir
+        dir-mkdir :: Int -> Dir-Cap -> String -> Result[(), String] can Dir-Mkdir
         dir-mkdir = mode dir path -> Dir-Mkdir (Dir-Mode-Req { dir = dir, path = path, mode = mode })
 
         ;;; Recursively creates directories inside a writable jailed `Dir-Cap`
         ;;; with an atomic POSIX mode in `0..=0o777`.
-        dir-mkdir-all :: Int -> UserData -> String -> Result[(), String] can Dir-Mkdir-All
+        dir-mkdir-all :: Int -> Dir-Cap -> String -> Result[(), String] can Dir-Mkdir-All
         dir-mkdir-all = mode dir path -> Dir-Mkdir-All (Dir-Mode-Req { dir = dir, path = path, mode = mode })
 
         ;;; Applies a POSIX mode (`0..=0o777`) via fd-level `fchmod` to a
         ;;; non-symlink file or directory inside a writable jailed `Dir-Cap`.
-        dir-chmod :: Int -> UserData -> String -> Result[(), String] can Dir-Chmod
+        dir-chmod :: Int -> Dir-Cap -> String -> Result[(), String] can Dir-Chmod
         dir-chmod = mode dir path -> Dir-Chmod (Dir-Mode-Req { dir = dir, path = path, mode = mode })
 
         ;;; Removes a single file, symlink, or empty directory inside a writable
         ;;; jailed `Dir-Cap` (non-recursive; never removes capability root).
-        dir-remove :: UserData -> String -> Result[(), String] can Dir-Remove
+        dir-remove :: Dir-Cap -> String -> Result[(), String] can Dir-Remove
         dir-remove = dir path -> Dir-Remove (Dir-Path { dir = dir, path = path })
 
         ;;; Recursively removes a non-root file, symlink, or directory tree inside
         ;;; a writable jailed `Dir-Cap` without following symlinks.
-        dir-remove-all :: UserData -> String -> Result[(), String] can Dir-Remove-All
+        dir-remove-all :: Dir-Cap -> String -> Result[(), String] can Dir-Remove-All
         dir-remove-all = dir path -> Dir-Remove-All (Dir-Path { dir = dir, path = path })
 
         ;;; Creates a symbolic link at `link-path` pointing to `target` inside a
         ;;; writable jailed `Dir-Cap`.
-        dir-symlink :: UserData -> String -> String -> Result[(), String] can Dir-Symlink
+        dir-symlink :: Dir-Cap -> String -> String -> Result[(), String] can Dir-Symlink
         dir-symlink = dir target link-path ->
             Dir-Symlink (Dir-Symlink-Req { dir = dir, target = target, link-path = link-path })
 
         ;;; Reads the raw target string of a symbolic link inside a jailed `Dir-Cap`.
-        dir-readlink :: UserData -> String -> Result[String, String] can Dir-Readlink
+        dir-readlink :: Dir-Cap -> String -> Result[String, String] can Dir-Readlink
         dir-readlink = dir path -> Dir-Readlink (Dir-Path { dir = dir, path = path })
 
         ;;; Atomically renames `from` to `to` within the same writable jailed `Dir-Cap`.
-        dir-rename :: UserData -> String -> String -> Result[(), String] can Dir-Rename
+        dir-rename :: Dir-Cap -> String -> String -> Result[(), String] can Dir-Rename
         dir-rename = dir from to -> Dir-Rename (Dir-Rename-Req { dir = dir, from = from, to = to })
     end
 end

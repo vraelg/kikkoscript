@@ -565,7 +565,10 @@ end
                 r#"
 use std.os.{ exec-proc, default-proc }
 s = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "SAFE_KEY" "ok" } })) do
-    | Ok out -> str-trim (result-or "" (bytes-to-str out.stdout)) == "SAFE_KEY=ok"
+    | Ok out -> do
+        txt = result-or "" (bytes-to-str out.stdout)
+        str-contains "SAFE_KEY=ok" txt and str-contains "PATH=" txt
+    end
     | Err _ -> false
 end
 p = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "PATH" "/tmp" } })) do
@@ -646,7 +649,8 @@ fn sec_13_jailed_dir_symlink_escape_os_which_oracle_and_mkdir_depth_cap() {
             .with_rw_dir("rw", &dir)
             .eval_str_as(
                 r#"
-use std.os.{ dir-symlink, dir-mkdir-all }
+use std.os.{ dir-cap, dir-symlink, dir-mkdir-all }
+rw = ok-unwrap (dir-cap "rw")
 abs = is-err (dir-symlink rw "/etc/passwd" "abs-link")
 esc = is-err (dir-symlink rw "../../etc/passwd" "esc-link")
 ok  = is-ok  (dir-symlink rw "inside.txt" "good-link")
@@ -666,11 +670,11 @@ deep = is-err (dir-mkdir-all 448 rw deep-path)
 
 #[test]
 fn sec_14_term_negative_timeout_and_write_size_cap() {
-    // 1. `PosixTermDriver::read_event(-1)` rejects negative timeout immediately instead of blocking.
+    // 1. `PosixTermDriver::read_event(-2)` rejects timeouts `< -1` immediately instead of blocking.
     let mut posix = PosixTermDriver::new();
     let neg_err = posix
-        .read_event(-1)
-        .expect_err("negative timeout_ms must be rejected");
+        .read_event(-2)
+        .expect_err("timeout_ms < -1 must be rejected");
     assert!(neg_err.message().contains("non-negative"), "got: {}", neg_err);
 
     // 2. `Term-Write` enforces `MAX_EXEC_OUTPUT_BYTES` even on `MockTermDriver`.
@@ -880,7 +884,8 @@ fn reaudit_m03_symlink_jailed_rejects_chained_parent_and_rename_escape() {
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("inside.txt"), "ok").unwrap();
     let src = r#"
-use std.os.{ dir-mkdir-all, dir-symlink }
+use std.os.{ dir-cap, dir-mkdir-all, dir-symlink }
+rw = ok-unwrap (dir-cap "rw")
 _ = dir-mkdir-all 448 rw "a"
 ok-self = is-ok (dir-symlink rw "inside.txt" "good-link")
 ok-dot = is-ok (dir-symlink rw "." "d0")

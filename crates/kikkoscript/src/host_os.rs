@@ -21,6 +21,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use crate::{
@@ -37,10 +41,26 @@ pub const MAX_DIR_LIST_ENTRIES: usize = 16_384;
 /// Maximum `Fs-Mktemp-Dir` collision retry attempts.
 const MAX_MKTEMP_ATTEMPTS: usize = 8;
 
+/// Clamps a caller-supplied per-operation I/O byte cap to at most
+/// `(usize::MAX - 1).min(i64::MAX as usize)` on both 32-bit and 64-bit targets
+/// so `limit + 1` sentinel reads can never saturate or overflow.
+pub(crate) const fn clamp_safe_io_bytes(max_bytes: usize) -> usize {
+    let cap = if (usize::MAX as u128) > (i64::MAX as u128) {
+        i64::MAX as usize
+    } else {
+        usize::MAX - 1
+    };
+    if max_bytes > cap {
+        cap
+    } else {
+        max_bytes
+    }
+}
+
 /// Platform-accurate `O_NOFOLLOW` constant for `OpenOptionsExt::custom_flags`
 /// (verified by unit test `o_nofollow_rejects_symlinks_without_following`).
 #[cfg(unix)]
-pub(crate) fn platform_o_nofollow() -> i32 {
+pub fn platform_o_nofollow() -> i32 {
     #[cfg(all(
         target_os = "linux",
         any(
@@ -116,7 +136,7 @@ pub(crate) fn platform_o_nofollow() -> i32 {
 
 /// Platform-accurate `O_NONBLOCK` constant so `open(2)` never hangs on FIFOs.
 #[cfg(unix)]
-pub(crate) fn platform_o_nonblock() -> i32 {
+pub fn platform_o_nonblock() -> i32 {
     #[cfg(all(
         target_os = "linux",
         any(
@@ -207,6 +227,32 @@ pub(crate) fn pin_root_dev_ino(root: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// Seeds a 256-bit per-capability PRNG key once at `JailedDirCap` construction
+/// from `/dev/urandom`, falling back cleanly in `/dev`-less cages by mixing
+/// timestamp, PID, a process-wide monotonic counter, and root path via SHA-256.
+fn init_dir_cap_seed(root: &Path) -> [u8; 32] {
+    if let Ok(bytes) = read_os_csprng_bytes(32) {
+        if bytes.0.len() == 32 {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&bytes.0);
+            return seed;
+        }
+    }
+    static FALLBACK_NONCE: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = crate::common::sha256::Sha256::new();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let addr = (root as *const Path as *const () as usize) as u64;
+    hasher.update(&addr.to_le_bytes());
+    hasher.update(root.to_string_lossy().as_bytes());
+    hasher.finalize_bytes()
+}
+
 /// Opaque jailed directory capability handle stored inside [`UserDataHandle`].
 ///
 /// Separate read-only (`Read-Dir`) and read-write (`Write-Dir`) capabilities
@@ -219,35 +265,56 @@ pub struct JailedDirCap {
     pub(crate) writable: bool,
     pub(crate) max_read_bytes: usize,
     pub(crate) max_write_bytes: usize,
+    rng_seed: [u8; 32],
+    rng_counter: Arc<AtomicU64>,
 }
 
 impl JailedDirCap {
     pub fn read_only(root: PathBuf, max_read_bytes: usize) -> Self {
+        let root = fs::canonicalize(&root).unwrap_or(root);
         let root_dev_ino = pin_root_dev_ino(&root);
+        let rng_seed = init_dir_cap_seed(&root);
         JailedDirCap {
             root,
             root_dev_ino,
             writable: false,
-            max_read_bytes,
+            max_read_bytes: clamp_safe_io_bytes(max_read_bytes),
             max_write_bytes: 0,
+            rng_seed,
+            rng_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn read_write(root: PathBuf, max_read_bytes: usize, max_write_bytes: usize) -> Self {
+        let root = fs::canonicalize(&root).unwrap_or(root);
         let root_dev_ino = pin_root_dev_ino(&root);
+        let rng_seed = init_dir_cap_seed(&root);
         JailedDirCap {
             root,
             root_dev_ino,
             writable: true,
-            max_read_bytes,
-            max_write_bytes,
+            max_read_bytes: clamp_safe_io_bytes(max_read_bytes),
+            max_write_bytes: clamp_safe_io_bytes(max_write_bytes),
+            rng_seed,
+            rng_counter: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Generates an unpredictable 24-hex-char (96-bit) temporary filename suffix
+    /// using `SHA-256(seed || counter)` without opening `/dev/urandom` per write.
+    pub(crate) fn next_temp_suffix(&self) -> String {
+        let ctr = self.rng_counter.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = crate::common::sha256::Sha256::new();
+        hasher.update(&self.rng_seed);
+        hasher.update(&ctr.to_le_bytes());
+        let hex = hasher.finalize_hex();
+        hex[..24].to_string()
     }
 }
 
 /// Canonicalizes `root`, verifies it is a directory, and checks that its Unix
-/// `(dev, ino)` still matches `pinned_dev_ino` (failing closed on concurrent
-/// root swaps).
+/// `(dev, ino)` still matches `pinned_dev_ino` (failing closed whenever root
+/// identity was not pinned or changed concurrently).
 pub(crate) fn verify_jailed_root_pinned(
     root: &Path,
     pinned_dev_ino: Option<(u64, u64)>,
@@ -260,7 +327,10 @@ pub(crate) fn verify_jailed_root_pinned(
         return Err("Invalid sandbox root: not a directory".to_string());
     }
     #[cfg(unix)]
-    if let Some((exp_dev, exp_ino)) = pinned_dev_ino {
+    {
+        let Some((exp_dev, exp_ino)) = pinned_dev_ino else {
+            return Err("Unable to verify sandbox root directory identity".to_string());
+        };
         use std::os::unix::fs::MetadataExt;
         if root_meta.dev() != exp_dev || root_meta.ino() != exp_ino {
             return Err(
@@ -415,7 +485,7 @@ pub(crate) fn lstat_jailed_pinned(
 
 #[cfg(test)]
 pub(crate) fn lstat_jailed(root: &Path, rel: &str) -> Result<FsStat, String> {
-    lstat_jailed_pinned(root, None, rel)
+    lstat_jailed_pinned(root, pin_root_dev_ino(root), rel)
 }
 
 /// Opens and reads raw bytes of a regular file jailed inside `root`, rejecting
@@ -481,6 +551,7 @@ pub(crate) fn read_jailed_bytes_pinned(
         }
     }
 
+    let max_bytes = clamp_safe_io_bytes(max_bytes);
     if meta.len() > max_bytes as u64 {
         return Err(format!(
             "Access denied: '{}' exceeds sandbox read limit ({} > {} bytes)",
@@ -490,7 +561,8 @@ pub(crate) fn read_jailed_bytes_pinned(
         ));
     }
 
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    let prealloc = meta.len().min(max_bytes as u64).min(64 * 1024) as usize;
+    let mut buf = Vec::with_capacity(prealloc);
     let mut limited = file.take((max_bytes as u64).saturating_add(1));
     limited
         .read_to_end(&mut buf)
@@ -552,16 +624,52 @@ fn validate_sandbox_mode(mode: i64) -> Result<u32, String> {
     Ok(mode as u32)
 }
 
+/// Removes `tmp_path` only when it still matches the regular file `(dev, ino)`
+/// created by this process, preventing destructive unlinks after concurrent
+/// symlink or file swaps.
+#[cfg(unix)]
+fn cleanup_owned_tmp(tmp_path: &Path, expected_dev: u64, expected_ino: u64) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = fs::symlink_metadata(tmp_path) {
+        if !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+            && meta.dev() == expected_dev
+            && meta.ino() == expected_ino
+        {
+            let _ = fs::remove_file(tmp_path);
+        }
+    }
+}
+
+/// Removes `dir_path` only when it still matches the real directory `(dev, ino)`
+/// created by this process, preventing destructive `rmdir` after concurrent
+/// directory or symlink swaps.
+#[cfg(unix)]
+fn cleanup_owned_dir(dir_path: &Path, expected_dev: u64, expected_ino: u64) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = fs::symlink_metadata(dir_path) {
+        if !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+            && meta.dev() == expected_dev
+            && meta.ino() == expected_ino
+        {
+            let _ = fs::remove_dir(dir_path);
+        }
+    }
+}
+
 /// Atomically writes `data` to `rel` inside a writable jailed directory using
 /// a `create_new` + `O_NOFOLLOW | O_NONBLOCK` sibling temp file, fd-level
 /// `fchmod` (`File::set_permissions`) to the explicit mode (`0o600` by default,
-/// or `Some mode` in `0..=0o777` such as `0o644` / `0o755`), ancestor and
+/// or `Some mode` in `0..=0o777` such as `0o644` / `0o755`), optional
+/// `sync_all()` flushing both data and final permissions, ancestor and
 /// destination re-verification, and atomic `rename`.
-pub(crate) fn write_jailed_bytes(
+pub(crate) fn write_jailed_bytes_sync(
     cap: &JailedDirCap,
     rel: &str,
     data: &[u8],
     mode: Option<i64>,
+    sync: bool,
 ) -> Result<(), String> {
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
@@ -593,8 +701,6 @@ pub(crate) fn write_jailed_bytes(
         }
     }
 
-    let suffix = random_hex_suffix(12)?;
-    let tmp_path = parent.join(format!(".kk-tmp-{}", suffix));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -604,15 +710,43 @@ pub(crate) fn write_jailed_bytes(
             .custom_flags(platform_o_nofollow() | platform_o_nonblock());
     }
 
-    let mut tmp = opts
-        .open(&tmp_path)
-        .map_err(|err| format!("Unable to create temp file for '{}': {}", rel, err))?;
-    let tmp_meta = tmp
-        .metadata()
-        .map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("Unable to inspect temp file for '{}': {}", rel, err)
-        })?;
+    let (tmp_path, mut tmp) = {
+        const MAX_TMP_ATTEMPTS: usize = 4;
+        let mut opened = None;
+        for attempt in 0..MAX_TMP_ATTEMPTS {
+            let suffix = cap.next_temp_suffix();
+            let candidate = parent.join(format!(".kk-tmp-{}", suffix));
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    opened = Some((candidate, f));
+                    break;
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::AlreadyExists
+                        && attempt + 1 < MAX_TMP_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "Unable to create temp file for '{}': {}",
+                        rel, err
+                    ));
+                }
+            }
+        }
+        opened.ok_or_else(|| {
+            format!(
+                "Exhausted collision retries creating temp file for '{}'",
+                rel
+            )
+        })?
+    };
+
+    let tmp_meta = tmp.metadata().map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Unable to inspect temp file for '{}': {}", rel, err)
+    })?;
     if !tmp_meta.is_file() {
         drop(tmp);
         let _ = fs::remove_file(&tmp_path);
@@ -627,23 +761,34 @@ pub(crate) fn write_jailed_bytes(
         (tmp_meta.dev(), tmp_meta.ino())
     };
 
+    let remove_if_owned = |path: &Path| {
+        #[cfg(unix)]
+        cleanup_owned_tmp(path, tmp_dev, tmp_ino);
+        #[cfg(not(unix))]
+        let _ = fs::remove_file(path);
+    };
+
     if let Err(err) = tmp.write_all(data).and_then(|()| tmp.flush()) {
         drop(tmp);
-        let _ = fs::remove_file(&tmp_path);
+        remove_if_owned(&tmp_path);
         return Err(format!("Unable to write '{}': {}", rel, err));
     }
 
     // Apply exact requested mode on the open file descriptor (`fchmod`) before
-    // `rename`, making the file appear atomically with its final mode regardless
-    // of ambient process `umask` and with zero path TOCTOU.
+    // `sync_all` and `rename`, so final inode permissions are flushed durably
+    // alongside file data regardless of ambient process `umask` and with zero
+    // path TOCTOU.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(target_mode);
         if let Err(err) = tmp.set_permissions(perms) {
             drop(tmp);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Unable to set mode on temp file for '{}': {}", rel, err));
+            remove_if_owned(&tmp_path);
+            return Err(format!(
+                "Unable to set mode on temp file for '{}': {}",
+                rel, err
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -652,8 +797,19 @@ pub(crate) fn write_jailed_bytes(
         perms.set_readonly((target_mode & 0o222) == 0);
         if let Err(err) = tmp.set_permissions(perms) {
             drop(tmp);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Unable to set mode on temp file for '{}': {}", rel, err));
+            remove_if_owned(&tmp_path);
+            return Err(format!(
+                "Unable to set mode on temp file for '{}': {}",
+                rel, err
+            ));
+        }
+    }
+
+    if sync {
+        if let Err(err) = tmp.sync_all() {
+            drop(tmp);
+            remove_if_owned(&tmp_path);
+            return Err(format!("Unable to sync '{}': {}", rel, err));
         }
     }
     drop(tmp);
@@ -662,14 +818,13 @@ pub(crate) fn write_jailed_bytes(
     // file type immediately prior to atomic `rename`.
     let (_, rechecked_target, _) =
         match resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false) {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    };
+            Ok(v) => v,
+            Err(err) => {
+                // Do not unlink `tmp_path` if the sandbox root or ancestor chain changed.
+                return Err(err);
+            }
+        };
     if rechecked_target != target {
-        let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "Access denied: destination path '{}' changed concurrently",
             rel
@@ -678,19 +833,14 @@ pub(crate) fn write_jailed_bytes(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let check_tmp = match fs::symlink_metadata(&tmp_path) {
-            Ok(m) => m,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("Unable to verify temp file for '{}': {}", rel, err));
-            }
-        };
+        let check_tmp = fs::symlink_metadata(&tmp_path)
+            .map_err(|err| format!("Unable to verify temp file for '{}': {}", rel, err))?;
         if check_tmp.file_type().is_symlink()
             || !check_tmp.file_type().is_file()
             || check_tmp.dev() != tmp_dev
             || check_tmp.ino() != tmp_ino
         {
-            let _ = fs::remove_file(&tmp_path);
+            // Do not unlink `tmp_path`: it is no longer the inode we created.
             return Err(format!(
                 "Access denied: temp file for '{}' changed concurrently",
                 rel
@@ -699,7 +849,7 @@ pub(crate) fn write_jailed_bytes(
     }
     if let Ok(existing) = fs::symlink_metadata(&target) {
         if existing.file_type().is_symlink() || !existing.file_type().is_file() {
-            let _ = fs::remove_file(&tmp_path);
+            remove_if_owned(&tmp_path);
             return Err(format!(
                 "Access denied: destination '{}' changed into non-regular file",
                 rel
@@ -708,10 +858,21 @@ pub(crate) fn write_jailed_bytes(
     }
 
     if let Err(err) = fs::rename(&tmp_path, &target) {
-        let _ = fs::remove_file(&tmp_path);
+        remove_if_owned(&tmp_path);
         return Err(format!("Unable to commit write to '{}': {}", rel, err));
     }
     Ok(())
+}
+
+/// Atomically writes `data` to `rel` inside a writable jailed directory without
+/// forcing `fsync` (see [`write_jailed_bytes_sync`] for durable `sync_all`).
+pub(crate) fn write_jailed_bytes(
+    cap: &JailedDirCap,
+    rel: &str,
+    data: &[u8],
+    mode: Option<i64>,
+) -> Result<(), String> {
+    write_jailed_bytes_sync(cap, rel, data, mode, false)
 }
 
 /// Creates a directory inside a writable jailed directory with an atomic POSIX
@@ -736,24 +897,30 @@ pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
         .map_err(|err| format!("Unable to create directory '{}': {}", rel, err))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // `mkdir(2)` masks the requested mode with the process `umask`. If
         // `umask` stripped requested bits (for example `0o770` becoming
         // `0o750`), apply the exact validated mode via fd-level `chmod_jailed`
         // so callers get deterministic permissions without touching `umask`.
-        let actual_mode = match fs::symlink_metadata(&target) {
-            Ok(meta) => meta.permissions().mode() & 0o777,
-            Err(err) => {
-                let _ = fs::remove_dir(&target);
-                return Err(format!(
-                    "Unable to inspect created directory '{}': {}",
-                    rel, err
-                ));
-            }
-        };
+        let meta = fs::symlink_metadata(&target).map_err(|err| {
+            format!(
+                "Unable to inspect created directory '{}': {}",
+                rel, err
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "Access denied: created directory '{}' changed concurrently",
+                rel
+            ));
+        }
+        let (created_dev, created_ino) = (meta.dev(), meta.ino());
+        let actual_mode = meta.permissions().mode() & 0o777;
         if actual_mode != validated {
             if let Err(err) = chmod_jailed(cap, rel, mode) {
-                let _ = fs::remove_dir(&target);
+                if verify_jailed_root_pinned(&cap.root, cap.root_dev_ino).is_ok() {
+                    cleanup_owned_dir(&target, created_dev, created_ino);
+                }
                 return Err(err);
             }
         }
@@ -763,14 +930,16 @@ pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
 
 /// Applies POSIX mode bits (`0..=0o777`; setuid/setgid/sticky bits forbidden)
 /// to a non-symlink regular file or directory inside a writable jailed
-/// directory, using `O_NOFOLLOW | O_NONBLOCK` + fd-level `fchmod`
-/// (`File::set_permissions`) on Unix to prevent symlink TOCTOU races.
+/// directory, preferring `O_NOFOLLOW | O_NONBLOCK` + fd-level `fchmod`
+/// (`File::set_permissions`) on Unix and falling back safely on `EACCES` for
+/// non-readable modes (`0o000`, `0o100`, `0o200`, `0o300`) with pre- and
+/// post-operation root-pin and `(dev, ino)` verification.
 pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
     let validated = validate_sandbox_mode(mode)?;
-    let (canonical_root, target, _) =
+    let (canonical_root, target, is_root) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, true)?;
     let pre_meta = fs::symlink_metadata(&target)
         .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
@@ -789,43 +958,109 @@ pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(platform_o_nofollow() | platform_o_nonblock())
-            .open(&target)
-            .map_err(|err| format!("Unable to open '{}' for chmod: {}", rel, err))?;
-        let post_meta = file
-            .metadata()
-            .map_err(|err| format!("Unable to inspect opened '{}': {}", rel, err))?;
-        if !post_meta.is_file() && !post_meta.is_dir() {
-            return Err(format!(
-                "Access denied: refusing to chmod non-regular/non-directory '{}'",
-                rel
-            ));
-        }
-        let post_canonical = fs::canonicalize(&target)
-            .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
-        if !post_canonical.starts_with(&canonical_root) {
-            return Err(format!("Access denied: '{}' escapes sandbox root", rel));
-        }
-        let path_meta = fs::symlink_metadata(&post_canonical)
-            .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
-        if path_meta.file_type().is_symlink()
-            || path_meta.dev() != post_meta.dev()
-            || path_meta.ino() != post_meta.ino()
-        {
-            return Err(format!(
-                "Access denied: '{}' changed concurrently before chmod",
-                rel
-            ));
-        }
+        let pre_dev = pre_meta.dev();
+        let pre_ino = pre_meta.ino();
+        let is_dir = pre_meta.file_type().is_dir();
+        let flags = platform_o_nofollow() | platform_o_nonblock();
+
+        let opened = match OpenOptions::new().read(true).custom_flags(flags).open(&target) {
+            Ok(f) => Ok(Some(f)),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && !is_dir => {
+                match OpenOptions::new().write(true).custom_flags(flags).open(&target) {
+                    Ok(f) => Ok(Some(f)),
+                    Err(werr) if werr.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+                    Err(werr) => Err(format!("Unable to open '{}' for chmod: {}", rel, werr)),
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+            Err(err) => Err(format!("Unable to open '{}' for chmod: {}", rel, err)),
+        }?;
+
         let perms = fs::Permissions::from_mode(validated);
-        file.set_permissions(perms)
-            .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))
+        if let Some(file) = opened {
+            let post_meta = file
+                .metadata()
+                .map_err(|err| format!("Unable to inspect opened '{}': {}", rel, err))?;
+            if !post_meta.is_file() && !post_meta.is_dir() {
+                return Err(format!(
+                    "Access denied: refusing to chmod non-regular/non-directory '{}'",
+                    rel
+                ));
+            }
+            let post_canonical = fs::canonicalize(&target)
+                .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+            if !post_canonical.starts_with(&canonical_root) {
+                return Err(format!("Access denied: '{}' escapes sandbox root", rel));
+            }
+            let path_meta = fs::symlink_metadata(&post_canonical)
+                .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+            if path_meta.file_type().is_symlink()
+                || path_meta.dev() != post_meta.dev()
+                || path_meta.ino() != post_meta.ino()
+            {
+                return Err(format!(
+                    "Access denied: '{}' changed concurrently before chmod",
+                    rel
+                ));
+            }
+            file.set_permissions(perms)
+                .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))
+        } else {
+            // Target has non-readable mode (e.g. `0o000`, `0o100`, `0o200`, `0o300`)
+            // so `open(O_RDONLY)` returns `EACCES`. Re-verify root pin, ancestor
+            // containment, and non-symlink `(dev, ino)` immediately before and after
+            // `fs::set_permissions`.
+            let (recheck_root, recheck_target, _) =
+                resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, true)?;
+            if recheck_root != canonical_root || recheck_target != target {
+                return Err(format!(
+                    "Access denied: '{}' changed concurrently before chmod",
+                    rel
+                ));
+            }
+            if !is_root {
+                let parent = target
+                    .parent()
+                    .ok_or_else(|| format!("Invalid chmod target '{}'", rel))?;
+                let canon_parent = fs::canonicalize(parent)
+                    .map_err(|err| format!("Unable to verify parent of '{}': {}", rel, err))?;
+                if !canon_parent.starts_with(&canonical_root) {
+                    return Err(format!("Access denied: '{}' escapes sandbox root", rel));
+                }
+            }
+            let cur_meta = fs::symlink_metadata(&target)
+                .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+            if cur_meta.file_type().is_symlink()
+                || (!cur_meta.file_type().is_file() && !cur_meta.file_type().is_dir())
+                || cur_meta.dev() != pre_dev
+                || cur_meta.ino() != pre_ino
+            {
+                return Err(format!(
+                    "Access denied: '{}' changed concurrently before chmod",
+                    rel
+                ));
+            }
+            fs::set_permissions(&target, perms)
+                .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))?;
+            let after_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+            let post_meta = fs::symlink_metadata(&target)
+                .map_err(|err| format!("Unable to verify '{}' after chmod: {}", rel, err))?;
+            if after_root != canonical_root
+                || post_meta.file_type().is_symlink()
+                || post_meta.dev() != pre_dev
+                || post_meta.ino() != pre_ino
+            {
+                return Err(format!(
+                    "Access denied: '{}' changed concurrently during chmod",
+                    rel
+                ));
+            }
+            Ok(())
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = canonical_root;
+        let _ = (canonical_root, is_root);
         let mut perms = pre_meta.permissions();
         perms.set_readonly((validated & 0o222) == 0);
         fs::set_permissions(&target, perms)
@@ -1102,10 +1337,16 @@ pub(crate) fn rename_jailed(
 }
 
 /// Searches the current process `PATH` for an executable file named `program`,
-/// returning its full path if found (pure safe Rust, zero subprocess forks).
-/// Inputs containing path separators (`/` or `\`) are rejected so `Os-Which`
-/// stays strictly confined to `PATH` entries and never probes arbitrary host paths.
+/// skipping empty and relative `PATH` entries so CWD shadowing is never
+/// possible (pure safe Rust, zero subprocess forks). Inputs containing path
+/// separators (`/` or `\`) are rejected so `Os-Which` stays strictly confined
+/// to absolute `PATH` directories and never probes arbitrary host paths.
 pub fn os_which(program: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    os_which_in_path(program, &path_var)
+}
+
+fn os_which_in_path(program: &str, path_var: &std::ffi::OsStr) -> Option<String> {
     if program.is_empty()
         || program.contains('\0')
         || program.contains('/')
@@ -1132,8 +1373,10 @@ pub fn os_which(program: &str) -> Option<String> {
             true
         }
     };
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
         let cand = dir.join(program);
         if is_executable(&cand) {
             return Some(cand.to_string_lossy().into_owned());
@@ -1197,33 +1440,31 @@ pub(crate) fn create_mktemp_dir_pinned(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-                    let lmeta = fs::symlink_metadata(&candidate).map_err(|err| {
-                        let _ = fs::remove_dir(&candidate);
-                        format!("Unable to inspect temp dir: {}", err)
-                    })?;
+                    let lmeta = fs::symlink_metadata(&candidate)
+                        .map_err(|err| format!("Unable to inspect temp dir: {}", err))?;
                     if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
-                        let _ = fs::remove_dir(&candidate);
                         return Err(
                             "Access denied: created temp dir was replaced concurrently".to_string()
                         );
                     }
+                    let (dir_dev, dir_ino) = (lmeta.dev(), lmeta.ino());
                     let dir_fd = OpenOptions::new()
                         .read(true)
                         .custom_flags(platform_o_nofollow() | platform_o_nonblock())
                         .open(&candidate)
                         .map_err(|err| {
-                            let _ = fs::remove_dir(&candidate);
+                            cleanup_owned_dir(&candidate, dir_dev, dir_ino);
                             format!("Unable to open temp dir for fchmod: {}", err)
                         })?;
                     let fd_meta = dir_fd.metadata().map_err(|err| {
-                        let _ = fs::remove_dir(&candidate);
+                        cleanup_owned_dir(&candidate, dir_dev, dir_ino);
                         format!("Unable to inspect opened temp dir: {}", err)
                     })?;
                     if !fd_meta.is_dir()
-                        || fd_meta.dev() != lmeta.dev()
-                        || fd_meta.ino() != lmeta.ino()
+                        || fd_meta.dev() != dir_dev
+                        || fd_meta.ino() != dir_ino
                     {
-                        let _ = fs::remove_dir(&candidate);
+                        cleanup_owned_dir(&candidate, dir_dev, dir_ino);
                         return Err(
                             "Access denied: created temp dir identity changed concurrently"
                                 .to_string(),
@@ -1232,7 +1473,7 @@ pub(crate) fn create_mktemp_dir_pinned(
                     dir_fd
                         .set_permissions(fs::Permissions::from_mode(0o700))
                         .map_err(|err| {
-                            let _ = fs::remove_dir(&candidate);
+                            cleanup_owned_dir(&candidate, dir_dev, dir_ino);
                             format!("Unable to set 0700 mode on temp dir: {}", err)
                         })?;
                 }
@@ -1318,9 +1559,85 @@ fn random_hex_suffix(num_bytes: usize) -> Result<String, String> {
     Ok(out)
 }
 
+/// Parses a non-negative decimal UID string without allowing signs or overflow.
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn parse_nonneg_uid(token: &str) -> Option<i64> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse::<i64>().ok().filter(|&v| v >= 0)
+}
+
+/// Parses FreeBSD `/proc/curproc/status` (or `procstat -s` header+row output)
+/// into `[ruid, euid, svuid, euid]` without ever spoofing `uid == euid`.
+///
+/// - For FreeBSD `/usr/bin/procstat -s <pid>`, locates `PID`, `EUID`, `RUID`,
+///   and `SVUID` header columns and extracts all three distinct UID slots.
+/// - For FreeBSD `procfs(5)` `/proc/curproc/status`, anchors on the three
+///   consecutive `<sec>,<usec>` timestamp fields (`start`, `utime`, `stime`),
+///   skips `wchan`, and extracts `euid` and `ruid` accurately.
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn parse_proc_curproc_uids(text: &str) -> Option<[i64; 4]> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    if let Some(second) = lines.next() {
+        // FreeBSD `procstat -s <pid>` table with column header row.
+        let headers: Vec<&str> = first.split_whitespace().collect();
+        let euid_idx = headers.iter().position(|&h| h == "EUID")?;
+        let ruid_idx = headers.iter().position(|&h| h == "RUID")?;
+        let svuid_idx = headers.iter().position(|&h| h == "SVUID")?;
+        let cols: Vec<&str> = second.split_whitespace().collect();
+        let euid = parse_nonneg_uid(cols.get(euid_idx)?)?;
+        let ruid = parse_nonneg_uid(cols.get(ruid_idx)?)?;
+        let svuid = parse_nonneg_uid(cols.get(svuid_idx)?)?;
+        return Some([ruid, euid, svuid, euid]);
+    }
+    // Single-line FreeBSD `/proc/curproc/status`:
+    // `comm pid ppid pgid sid ctty flags start_s,us utime_s,us stime_s,us wchan euid ruid groups...`
+    let is_ts = |tok: &str| -> bool {
+        let Some((a, b)) = tok.split_once(',') else {
+            return false;
+        };
+        !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+    };
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    for idx in 0..tokens.len() {
+        if idx + 5 < tokens.len()
+            && is_ts(tokens[idx])
+            && is_ts(tokens[idx + 1])
+            && is_ts(tokens[idx + 2])
+        {
+            // tokens[idx + 3] is `wchan`; tokens[idx + 4] is `euid`; tokens[idx + 5] is `ruid`.
+            let euid = parse_nonneg_uid(tokens[idx + 4])?;
+            let ruid = parse_nonneg_uid(tokens[idx + 5])?;
+            return Some([ruid, euid, euid, euid]);
+        }
+    }
+    None
+}
+
+/// Parses shell-free `/bin/ps -o ruid= -o uid= -o svuid= -p <pid>` output into
+/// `[ruid, euid, svuid, euid]`, rejecting malformed, negative, or extra tokens.
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn parse_ps_uids(text: &str) -> Option<[i64; 4]> {
+    let mut parts = text.split_whitespace();
+    let ruid = parse_nonneg_uid(parts.next()?)?;
+    let euid = parse_nonneg_uid(parts.next()?)?;
+    let svuid = parse_nonneg_uid(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([ruid, euid, svuid, euid])
+}
+
 /// Queries all four Linux process UIDs `[real, effective, saved-set-UID,
-/// filesystem-UID]` (falling back to `[real, effective, effective, effective]`
-/// on non-Linux Unix) so `--forbid-root` fails closed if ANY privilege slot is 0.
+/// filesystem-UID]` (or `[real, effective, saved-set-UID, effective]` on
+/// BSD/macOS via `procstat`/`ps`, falling back to `[uid, euid, euid, euid]`
+/// only when saved-set-UID is unavailable without ever spoofing `uid == euid`)
+/// so `--forbid-root` fails closed if any privilege slot is `0`.
 pub fn current_os_all_uids() -> Result<[i64; 4], String> {
     #[cfg(target_os = "linux")]
     {
@@ -1344,6 +1661,63 @@ pub fn current_os_all_uids() -> Result<[i64; 4], String> {
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        use std::process::Command;
+        use std::time::Duration;
+
+        let pid_str = std::process::id().to_string();
+
+        // On FreeBSD, prefer `/usr/bin/procstat -s <pid>` (reports distinct
+        // EUID, RUID, and SVUID) before `/bin/ps` and `/proc/curproc/status`.
+        #[cfg(target_os = "freebsd")]
+        {
+            if Path::new("/usr/bin/procstat").is_file() {
+                let mut cmd = Command::new("/usr/bin/procstat");
+                cmd.args(["-s", &pid_str]).env_clear();
+                if let Ok(out) = crate::kernel::run_command_bounded_with_timeout(
+                    &mut cmd,
+                    "procstat -s",
+                    4096,
+                    Some(Duration::from_secs(2)),
+                ) {
+                    if let Some(uids) = parse_proc_curproc_uids(&out) {
+                        return Ok(uids);
+                    }
+                }
+            }
+        }
+
+        // Shell-free `/bin/ps -o ruid= -o uid= -o svuid= -p <pid>` with bounded
+        // output uses three separate `-o` arguments (strict POSIX / macOS treats
+        // `ruid=,uid=,svuid=` as a single custom header for `ruid`).
+        for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
+            if Path::new(ps_bin).is_file() {
+                let mut cmd = Command::new(ps_bin);
+                cmd.args(["-o", "ruid=", "-o", "uid=", "-o", "svuid=", "-p", &pid_str])
+                    .env_clear();
+                if let Ok(out) = crate::kernel::run_command_bounded_with_timeout(
+                    &mut cmd,
+                    "ps uids",
+                    4096,
+                    Some(Duration::from_secs(2)),
+                ) {
+                    if let Some(uids) = parse_ps_uids(&out) {
+                        return Ok(uids);
+                    }
+                }
+                break;
+            }
+        }
+
+        #[cfg(target_os = "freebsd")]
+        {
+            if let Ok(status) = fs::read_to_string("/proc/curproc/status") {
+                if let Some(uids) = parse_proc_curproc_uids(&status) {
+                    return Ok(uids);
+                }
+            }
+        }
+
+        // Fall back to `/usr/bin/id -ru` and `/usr/bin/id -u` (never spoofing `uid == euid`).
         let info = current_os_uid()?;
         Ok([info.uid, info.euid, info.euid, info.euid])
     }
@@ -1354,9 +1728,10 @@ pub fn current_os_all_uids() -> Result<[i64; 4], String> {
     }
 }
 
-/// Queries the current process real and effective user IDs (`uid`, `euid`)
-/// without spawning any external subprocess (reading `/proc/self/status` on
-/// Linux with zero `unsafe`).
+/// Queries the current process real and effective user IDs (`uid`, `euid`),
+/// reading `/proc/self/status` fork-free on Linux and invoking shell-free
+/// `/usr/bin/id -ru` + `/usr/bin/id -u` on non-Linux Unix without ever
+/// spoofing `uid == euid`.
 pub fn current_os_uid() -> Result<OsUidInfo, String> {
     #[cfg(target_os = "linux")]
     {
@@ -1384,28 +1759,26 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        use std::os::unix::fs::MetadataExt;
         use std::process::Command;
+        use std::time::Duration;
 
-        // Prefer zero-fork procfs when mounted (e.g. FreeBSD with procfs).
-        if let Ok(meta) = fs::metadata("/proc/self") {
-            let u = meta.uid() as i64;
-            return Ok(OsUidInfo { uid: u, euid: u });
-        }
-        // Shell-free direct execve fallback on BSD/macOS when procfs is absent.
+        // Shell-free direct execve on BSD/macOS (never uses `fs::metadata("/proc/self")`,
+        // which only exposes a single UID slot and spoofs `uid == euid` on FreeBSD linprocfs).
+        let id_bin = ["/usr/bin/id", "/bin/id"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("/usr/bin/id");
         let parse_id = |flag: &str| -> Result<i64, String> {
-            let out = Command::new("/usr/bin/id")
-                .arg(flag)
-                .env_clear()
-                .output()
-                .map_err(|err| format!("Unable to query uid via /usr/bin/id {}: {}", flag, err))?;
-            if !out.status.success() {
-                return Err(format!("/usr/bin/id {} exited with non-zero status", flag));
-            }
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| format!("Malformed numeric output from /usr/bin/id {}", flag))
+            let mut cmd = Command::new(id_bin);
+            cmd.arg(flag).env_clear();
+            let out = crate::kernel::run_command_bounded_with_timeout(
+                &mut cmd,
+                &format!("{} {}", id_bin, flag),
+                256,
+                Some(Duration::from_secs(2)),
+            )?;
+            parse_nonneg_uid(out.trim())
+                .ok_or_else(|| format!("Malformed numeric output from {} {}", id_bin, flag))
         };
         let real = parse_id("-ru")?;
         let eff = parse_id("-u")?;
@@ -1422,7 +1795,11 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
 }
 
 /// Queries the current process `umask` value (octal bits, e.g. `0o022`) without
-/// mutating global process state or invoking `unsafe` (Linux `/proc/self/status`).
+/// mutating global process state or invoking `unsafe`.
+///
+/// On Linux this reads `/proc/self/status` fork-free. On non-Linux hosts where
+/// `umask(2)` is `unsafe` and mutates process-wide state, embedders can install
+/// a custom handler via [`crate::Host::with_os_umask`].
 pub fn current_os_umask() -> Result<i64, String> {
     #[cfg(target_os = "linux")]
     {
@@ -1441,7 +1818,7 @@ pub fn current_os_umask() -> Result<i64, String> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        Err("Os-Umask requires Linux /proc/self/status or a host-provided Os-Umask handler on this OS".to_string())
+        Err("Os-Umask requires Linux /proc/self/status or a host-provided handler via Host::with_os_umask on this OS".to_string())
     }
 }
 
@@ -1536,6 +1913,172 @@ mod tests {
         symlink(base.join("config.nix"), base.join("sym.nix")).unwrap();
         assert!(chmod_jailed(&cap, "sym.nix", 0o644).is_err());
         assert!(write_jailed_bytes(&cap, "sym.nix", b"clobber", Some(0o644)).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12b_jailed_root_pin_fail_closed_chmod_000_mkdir_300_100_and_sync_write() {
+        let base = std::env::temp_dir().join(format!("kk_w12b_jail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. `verify_jailed_root_pinned` must fail closed on Unix when `pinned_dev_ino` is `None`.
+        let unpinned = verify_jailed_root_pinned(&base, None)
+            .expect_err("unpinned sandbox root must fail closed on Unix");
+        assert!(
+            unpinned.contains("Unable to verify sandbox root directory identity"),
+            "unexpected error: {}",
+            unpinned
+        );
+
+        let cap = JailedDirCap::read_write(base.clone(), 65_536, 65_536);
+
+        // 2. Per-cap CSPRNG generates unique 24-hex suffixes without touching `/dev/urandom` per write.
+        let s1 = cap.next_temp_suffix();
+        let s2 = cap.next_temp_suffix();
+        assert_eq!(s1.len(), 24);
+        assert_eq!(s2.len(), 24);
+        assert_ne!(s1, s2);
+
+        // 3. `write_jailed_bytes_sync` with `sync = true` commits durably with requested mode.
+        write_jailed_bytes_sync(&cap, "durable.txt", b"checksum-ok", Some(0o640), true).unwrap();
+        assert_eq!(fs::read(base.join("durable.txt")).unwrap(), b"checksum-ok");
+        assert_eq!(lstat_jailed(&base, "durable.txt").unwrap().mode, 0o640);
+
+        // 4. `chmod_jailed` succeeds to/from non-readable modes (`0o000`, `0o200`) and
+        //    `mkdir_jailed` succeeds on non-readable directory modes (`0o300`, `0o100`)
+        //    without deleting the newly created directory.
+        chmod_jailed(&cap, "durable.txt", 0o000).unwrap();
+        assert_eq!(lstat_jailed(&base, "durable.txt").unwrap().mode, 0o000);
+        chmod_jailed(&cap, "durable.txt", 0o200).unwrap();
+        assert_eq!(lstat_jailed(&base, "durable.txt").unwrap().mode, 0o200);
+        chmod_jailed(&cap, "durable.txt", 0o640).unwrap();
+        assert_eq!(lstat_jailed(&base, "durable.txt").unwrap().mode, 0o640);
+
+        mkdir_jailed(&cap, "dir300", 0o300).unwrap();
+        assert_eq!(lstat_jailed(&base, "dir300").unwrap().kind, FsEntryKind::Dir);
+        assert_eq!(lstat_jailed(&base, "dir300").unwrap().mode, 0o300);
+
+        mkdir_jailed(&cap, "dir100", 0o100).unwrap();
+        assert_eq!(lstat_jailed(&base, "dir100").unwrap().kind, FsEntryKind::Dir);
+        assert_eq!(lstat_jailed(&base, "dir100").unwrap().mode, 0o100);
+
+        // Restore modes so temp dir cleanup succeeds even for non-root users.
+        chmod_jailed(&cap, "dir300", 0o700).unwrap();
+        chmod_jailed(&cap, "dir100", 0o700).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12b_os_which_skips_empty_and_relative_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("kk_w12b_which_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let abs_dir = base.join("abs_bin");
+        fs::create_dir_all(&abs_dir).unwrap();
+        let tool = abs_dir.join("kk-test-tool");
+        fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Empty and relative PATH entries must be ignored.
+        let rel_only = std::ffi::OsString::from(":.:./bin:relative/dir");
+        assert_eq!(os_which_in_path("kk-test-tool", &rel_only), None);
+
+        // Mixed PATH resolves strictly from the absolute directory.
+        let mixed = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("./rel"),
+            abs_dir.as_path(),
+        ])
+        .unwrap();
+        assert_eq!(
+            os_which_in_path("kk-test-tool", &mixed),
+            Some(tool.to_string_lossy().into_owned())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave12b_bsd_macos_uid_parsers_preserve_distinct_uid_euid_svuid() {
+        // `ps -o ruid= -o uid= -o svuid= -p <pid>` format.
+        assert_eq!(parse_ps_uids("1000 1000 1000\n"), Some([1000, 1000, 1000, 1000]));
+        assert_eq!(parse_ps_uids("  1000   1000   0  "), Some([1000, 1000, 0, 1000]));
+        assert_eq!(parse_ps_uids("0 1000 1000"), Some([0, 1000, 1000, 1000]));
+        assert_eq!(parse_ps_uids("1000 0 1000"), Some([1000, 0, 1000, 0]));
+        assert_eq!(parse_ps_uids("-1 1000 1000"), None);
+        assert_eq!(parse_ps_uids("1000 1000"), None);
+        assert_eq!(parse_ps_uids("1000 1000 1000 1000"), None);
+        assert_eq!(parse_ps_uids("RUID UID SVUID"), None);
+
+        // FreeBSD `procstat -s <pid>` format.
+        let procstat_out = "\
+  PID COMM                EUID  RUID SVUID  EGID  RGID SVGID UMASK FLAGS GROUPS\n\
+ 1234 kk                  1000  1000     0  1000  1000  1000  0022 -     1000 0\n";
+        assert_eq!(
+            parse_proc_curproc_uids(procstat_out),
+            Some([1000, 1000, 0, 1000])
+        );
+
+        // FreeBSD `/proc/curproc/status` single-line format with distinct euid/ruid.
+        let curproc = "kk 1234 1 1234 1234 - noflags 1700000000,123 0,45 0,67 - 0 1000 1000,0 -";
+        assert_eq!(parse_proc_curproc_uids(curproc), Some([1000, 0, 0, 0]));
+
+        let curproc_real_root =
+            "kk 1234 1 1234 1234 - noflags 1700000000,123 0,45 0,67 - 1000 0 1000 -";
+        assert_eq!(
+            parse_proc_curproc_uids(curproc_real_root),
+            Some([0, 1000, 1000, 1000])
+        );
+        assert_eq!(parse_proc_curproc_uids("malformed line"), None);
+    }
+
+    #[test]
+    fn clamp_safe_io_bytes_prevents_limit_plus_one_saturation() {
+        let clamped = clamp_safe_io_bytes(usize::MAX);
+        assert!(clamped < usize::MAX);
+        assert!(clamped as u64 <= i64::MAX as u64);
+        assert_eq!((clamped as u64).saturating_add(1), (clamped as u64) + 1);
+        assert_eq!(clamp_safe_io_bytes(4096), 4096);
+        assert_eq!(clamp_safe_io_bytes(0), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_owned_dir_verifies_dev_ino_and_ignores_swapped_symlink() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_cleanup_owned_dir_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let meta_a = fs::symlink_metadata(&dir_a).unwrap();
+        let meta_b = fs::symlink_metadata(&dir_b).unwrap();
+
+        // Wrong inode must NOT remove `dir_a`.
+        cleanup_owned_dir(&dir_a, meta_b.dev(), meta_b.ino().wrapping_add(1));
+        assert!(dir_a.is_dir());
+
+        // Symlink to `dir_a` must NOT be removed even with matching target dev/ino.
+        let sym = base.join("sym");
+        symlink(&dir_a, &sym).unwrap();
+        cleanup_owned_dir(&sym, meta_a.dev(), meta_a.ino());
+        assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
+
+        // Exact matching real directory `(dev, ino)` IS removed.
+        cleanup_owned_dir(&dir_a, meta_a.dev(), meta_a.ino());
+        assert!(!dir_a.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

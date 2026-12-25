@@ -239,6 +239,7 @@ assert-eq (false-ok and ls-stderr and cat-ok and sh-denied and cwd-denied and ld
 
     let allow_list = format!("{},{},{},{}", env_bin, false_bin, ls_bin, cat_bin);
     let out = Command::new(kk_bin())
+        .current_dir(&dir)
         .env("NIX_CONFIG", "extra-substituters = http://evil.invalid")
         .env("GIT_CONFIG_PARAMETERS", "'core.sshCommand=pwn'")
         .env("KK_SECRET_TOKEN", "super-secret-value")
@@ -318,9 +319,13 @@ fn ro_dir_and_rw_dir_enforce_atomic_modes_forbid_special_bits_and_block_symlink_
         format!(
             r#"
 use std.os.{{
-    dir-read-bytes, dir-write-bytes, dir-write-bytes-mode,
+    dir-cap, dir-caps, dir-read-bytes, dir-write-bytes, dir-write-bytes-mode,
     dir-lstat, dir-mkdir, dir-chmod, dir-remove
 }}
+
+assert-eq (dir-caps ()) ["out", "repo"]
+repo = ok-unwrap (dir-cap "repo")
+out = ok-unwrap (dir-cap "out")
 
 ;; Read-only repo guards
 raw = match (dir-read-bytes repo "data.bin") do | Ok b -> b | Err _ -> bytes-empty () end
