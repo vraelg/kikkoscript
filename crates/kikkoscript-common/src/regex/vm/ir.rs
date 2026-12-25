@@ -160,7 +160,7 @@ pub enum Op {
     Anchor(Anchor), CharBuiltin(BuiltinClass), NegBuiltin(BuiltinClass),
     BuiltinOrRule { class: BuiltinClass, override_rid: Option<RuleId> },
     SigSpace { ws_rid: Option<RuleId> },
-    Class(u32), CompositeClass(u32), MatchParam(u16), Backref(u16),
+    Class(u32), CompositeClass(u32), MatchParam(u16), Backref(u16), NamedBackref(u32),
     ParamEq { index: u16, rhs_is_param: bool, positive: bool, rhs: u32 },
     Commit, CommitRule, BareCommit, BareCommitRule, CaptureStart, CaptureEnd,
     PushFlags { flags: RegexFlags, end_pc: Pc }, PopFlags,
@@ -171,7 +171,7 @@ pub enum Op {
     AltBranchEnd { join: Pc }, ProtoDispatch { join: Pc },
     ConjOrdered(u32), ConjLongest(u32), Goal(u32),
     RepeatRatchetAtom(u32), QuantRatchet(u32), QuantSimple(u32), QuantCompound(u32),
-    Lookahead { positive: bool, body_pc: Pc, join_pc: Pc }, Lookbehind(u32),
+    Lookahead { positive: bool, has_named_br: bool, body_pc: Pc, join_pc: Pc }, Lookbehind(u32),
     CallRule { rid: RuleId, flags: u8, args_start: u32, args_len: u16 },
     CallBuiltinSubrule { class: BuiltinClass, name_id: u32, flags: u8 },
     CallMissingRule(u32),
@@ -235,11 +235,11 @@ pub struct QuantSpec {
 }
 
 #[derive(Debug, Clone)]
-pub enum GoalSeqItem { RawLit(u32), Param(u16), Backref(u16), Other(GoalDescSpec) }
+pub enum GoalSeqItem { RawLit(u32), Param(u16), Backref(u16), NamedBackref(u32), Other(GoalDescSpec) }
 
 #[derive(Debug, Clone)]
 pub enum GoalDescSpec {
-    Static(u32), Param(u16), Backref(u16), Seq(Vec<GoalSeqItem>),
+    Static(u32), Param(u16), Backref(u16), NamedBackref(u32), Seq(Vec<GoalSeqItem>),
     OpenFallback { atom_desc: Option<u32>, fallback: Box<GoalDescSpec> },
 }
 
@@ -250,7 +250,7 @@ pub struct GoalMeta {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct LookbehindMeta { pub positive: bool, pub body_pc: Pc, pub join_pc: Pc, pub lit_fast_id: Option<u32>, pub max_br: Option<u16> }
+pub struct LookbehindMeta { pub positive: bool, pub body_pc: Pc, pub join_pc: Pc, pub lit_fast_id: Option<u32>, pub max_br: Option<u16>, pub has_named_br: bool }
 
 #[derive(Debug, Clone, Copy)]
 pub struct AsciiMask4 { pub cs_ascii: u128, pub ci_ascii: u128, pub cs_uni: u128, pub ci_uni: u128 }
@@ -296,7 +296,7 @@ pub enum VmRuleArg { Lit(u32), Param(u16) }
 #[derive(Debug, Clone)]
 pub struct RuleMeta {
     pub name_id: u32, pub source_id: u32, pub entry_pc: Pc, pub flags: RegexFlags,
-    pub has_backrefs: bool, pub first_set: FirstSet, pub proto_start: u32, pub proto_len: u32,
+    pub has_backrefs: bool, pub has_named_backrefs: bool, pub first_set: FirstSet, pub proto_start: u32, pub proto_len: u32,
     pub proto_dispatch: Option<Box<Dispatch64>>, pub proto_dfa_id: Option<u32>,
     pub is_direct_proto_rule: bool,
 }

@@ -5281,3 +5281,733 @@ fn wave12a_flatten_non_overlapping_tier3_differential_and_deep_overlap_stress() 
         &(last_expected_scope, (n - 1)..(n - 1 + width))
     );
 }
+
+#[test]
+fn wave12c_named_capture_backreferences_kk_p2_02() {
+    let d = RegexFlags::default();
+    let a = RegexFlags { ascii: true, ..d };
+    let ic = RegexFlags { ignore_case: true, ..d };
+    let sig = RegexFlags { sigspace: true, ..d };
+    let toka = RegexFlags { ratchet: true, ascii: true, ..d };
+    let opts = GrammarOptions::default();
+
+    // 1. Standalone `$<name>` matching, XML tag backtracking, quantifiers, `:s`, `:i`, and NFC.
+    {
+        let xml = RegexProgram::compile("'<' $<tag>=[<alpha> <alnum>*] '>' .*? '</' $<tag> '>'", d).unwrap();
+        let mut b = 100_000usize;
+        let m = xml.find_first("<a><b>hi</b></a>", &mut b).unwrap().expect("xml match");
+        assert_eq!(m.text, "<a><b>hi</b></a>");
+        assert_eq!(m.captures.get("tag").map(String::as_str), Some("a"));
+
+        let mut b2 = 100_000usize;
+        assert!(xml.find_first("<a>hi</b>", &mut b2).unwrap().is_none());
+
+        // Postfix quantifiers and `:s` sigspace after `$<name>`.
+        let rep_rx = RegexProgram::compile("$<ch>=[<alpha>] $<ch>+", a).unwrap();
+        let mut b3 = 100_000usize;
+        assert_eq!(rep_rx.find_first("abbbx", &mut b3).unwrap().map(|m| m.text), Some("bbb".to_string()));
+
+        let sig_rx = RegexProgram::compile("$<w>=<alpha>+ $<w>", sig).unwrap();
+        let mut b4 = 100_000usize;
+        assert_eq!(sig_rx.find_first("foo bar bar baz", &mut b4).unwrap().map(|m| m.text), Some("bar bar".to_string()));
+
+        // Re-binding and backtracking restore previous binding.
+        let bt_rx = RegexProgram::compile("$<x>='a' [ $<x>='b' 'z' | $<x> ]", d).unwrap();
+        let mut b5 = 100_000usize;
+        assert_eq!(bt_rx.find_first("aa", &mut b5).unwrap().map(|m| m.text), Some("aa".to_string()));
+
+        // Case-insensitive and NFC canonical equivalence on `$<name>`.
+        let nfc_rx = RegexProgram::compile("$<e>=['é'] '-' $<e>", d).unwrap();
+        let mut b6 = 100_000usize;
+        assert_eq!(nfc_rx.find_first("é-e\u{0301}", &mut b6).unwrap().map(|m| m.text), Some("é-e\u{0301}".to_string()));
+
+        let ic_rx = RegexProgram::compile("$<k>=<alpha>+ '=' $<k>", ic).unwrap();
+        let mut b7 = 100_000usize;
+        assert_eq!(ic_rx.find_first("Foo=fOO", &mut b7).unwrap().map(|m| m.text), Some("Foo=fOO".to_string()));
+
+        // Lookahead and lookbehind referencing `$<name>`.
+        let la_rx = RegexProgram::compile("$<w>=[<alpha>+] <?before ':' $<w>>", a).unwrap();
+        let mut b8 = 100_000usize;
+        assert_eq!(la_rx.find_first("abc:def ghi:ghi", &mut b8).unwrap().map(|m| m.text), Some("ghi".to_string()));
+
+        let lb_rx = RegexProgram::compile("$<w>=[<alpha>+] ':' <alpha>+ <?after $<w> ':' $<w>>", a).unwrap();
+        let mut b9 = 100_000usize;
+        assert_eq!(lb_rx.find_first("ab:cd ef:ef", &mut b9).unwrap().map(|m| m.text), Some("ef:ef".to_string()));
+
+        // Goal matching `~` with `$<name>` closer and expected-closer diagnostic.
+        let goal_rx = RegexProgram::compile("$<delim>=['|' | '#'] ~ $<delim> <alpha>+", a).unwrap();
+        let mut g_goal = BTreeMap::new();
+        g_goal.insert("top".to_string(), Arc::new(goal_rx));
+        let cg_goal = CompiledGrammar::compile(g_goal).unwrap();
+        let mut bg1 = 100_000usize;
+        assert!(cg_goal.parse_spans("top", "|hello|", opts, &mut bg1).is_ok());
+        let mut bg2 = 100_000usize;
+        let err = cg_goal.parse_spans("top", "|hello#", opts, &mut bg2).unwrap_err();
+        assert!(err.message.contains("'|'"), "goal closer error should mention actual captured delimiter: {}", err.message);
+    }
+
+    // 2. Compile-time scoping errors for unbound, self-referential, and cross-branch `$<name>`.
+    assert!(RegexProgram::compile("$<missing>", d).is_err());
+    assert!(RegexProgram::compile("$<tag>=[$<tag>]", d).is_err());
+    assert!(RegexProgram::compile("[ $<a_cap>='a' | $<a_cap> ]", d).is_err());
+    assert!(RegexProgram::compile("[ $<a_cap>='a' || $<a_cap> ]", d).is_err());
+    assert!(RegexProgram::compile("<?before $<a_cap>='a'> $<a_cap>", d).is_err());
+    // Allowed: bound in one branch of alternation, referenced afterward (may be unset at runtime).
+    assert!(RegexProgram::compile("[ $<a_cap>='a' | $<b_cap>='b' ] $<a_cap>", d).is_ok());
+
+    // 3. Grammar subrule binding, `<sym>`, `<ident>`, FLAT mode DFA guard, recursive rule isolation,
+    //    and LTM UnsetBackref across 3-way parity (DFA vs no-DFA vs uncompiled).
+    let mut g = BTreeMap::new();
+    g.insert("tag".to_string(), Arc::new(RegexProgram::compile("<alpha>+", toka).unwrap()));
+    g.insert("ident".to_string(), Arc::new(RegexProgram::compile("<alpha> [ <alnum> | '_' ]*", toka).unwrap()));
+    g.insert("elem".to_string(), Arc::new(RegexProgram::compile("'<' <tag> '>' [ <elem> | <digit>+ ] '</' $<tag> '>'", d).unwrap()));
+    g.insert("id_dup".to_string(), Arc::new(RegexProgram::compile("<ident> '=' $<ident>", a).unwrap()));
+    g.insert("id_cap".to_string(), Arc::new(RegexProgram::compile("$<id>=<ident> '=' $<id>", a).unwrap()));
+    g.insert("pair".to_string(), Arc::new(RegexProgram::compile("<*>", d).unwrap()));
+    g.insert("pair:sym<eq>".to_string(), Arc::new(RegexProgram::compile_with_sym("<sym> ':' $<sym>", d, Some("==")).unwrap()));
+    g.insert("pair:sym<ne>".to_string(), Arc::new(RegexProgram::compile_with_sym("<sym> ':' $<sym>", d, Some("!=")).unwrap()));
+    g.insert("flat_tok".to_string(), Arc::new(RegexProgram::compile("[ <tag> | 'x' ] '-' $<tag> | <digit>+", toka).unwrap()));
+    g.insert("ltm_unset".to_string(), Arc::new(RegexProgram::compile("[ $<a_cap>='a' | $<b_cap>='b' ] $<a_cap> | 'bb'", d).unwrap()));
+
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+    let cg_nd = cg.without_ltm_dfa();
+    let mut rule_ids = BTreeMap::new();
+    for i in 0..cg.rule_count() {
+        let rid = RuleId(i as u32);
+        rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+    }
+
+    for (rule, hay, expect_ok) in [
+        ("elem", "<a><b>42</b></a>", true),
+        ("elem", "<a><b>42</a></b>", false),
+        ("elem", "<a><b>42</b></c>", false),
+        ("id_dup", "foo_1=foo_1", true),
+        ("id_dup", "foo_1=bar_2", false),
+        ("id_cap", "foo_1=foo_1", true),
+        ("id_cap", "foo_1=bar_2", false),
+        ("pair", "==:==", true),
+        ("pair", "!=:!=", true),
+        ("pair", "==:!=", false),
+        ("flat_tok", "abc-abc", true),
+        ("flat_tok", "abc-def", false),
+        ("flat_tok", "x-x", false),
+        ("flat_tok", "123", true),
+        ("ltm_unset", "aa", true),
+        ("ltm_unset", "bb", true),
+    ] {
+        let (mut b1, mut b2, mut b3) = (200_000, 200_000, 200_000);
+        let r1 = cg.parse_spans(rule, hay, opts, &mut b1).map_err(|e| *e);
+        let r2 = cg_nd.parse_spans(rule, hay, opts, &mut b2).map_err(|e| *e);
+        let (r3, _) = parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
+        assert_eq!(r1.is_ok(), expect_ok, "unexpected ok on `{rule}` / `{hay}`");
+        assert_eq!(r1, r2, "DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
+        assert_eq!(r1, r3, "DFA vs uncompiled mismatch on `{rule}` / `{hay}`");
+    }
+
+    // Verify FLAT highlight mode records `<tag>` needed by `$<tag>` even with LTM-DFA enabled.
+    let flat_id = cg.rule_id("flat_tok").unwrap();
+    let hay_flat = "foo-foo 99 bar-bar x-x";
+    let (mut s1b, mut s2b, mut s3b) = (200_000, 200_000, 200_000);
+    let s1 = cg.scan_highlights(flat_id, hay_flat, 0, hay_flat.len(), SliceContext::full_document(), opts, &mut s1b).unwrap();
+    let s2 = cg_nd.scan_highlights(flat_id, hay_flat, 0, hay_flat.len(), SliceContext::full_document(), opts, &mut s2b).unwrap();
+    let s3 = scan_grammar_highlights_prechecked(&g, &rule_ids, "flat_tok", hay_flat, 0, hay_flat.len(), SliceContext::full_document(), opts, &mut s3b).unwrap();
+    assert_eq!(s1, s2, "FLAT named-backref DFA vs no-DFA mismatch");
+    assert_eq!(s1, s3, "FLAT named-backref DFA vs uncompiled mismatch");
+    assert!(s1.spans.iter().any(|sp| sp.rule_id == flat_id && sp.start == 0 && sp.end == 7));
+    assert!(s1.spans.iter().any(|sp| sp.rule_id == flat_id && sp.start == 11 && sp.end == 18));
+}
+
+#[test]
+fn wave12c_barrier_compositional_unicode_crlf_ws_ident_sep_parity() {
+    let uni = RegexFlags { ratchet: true, ascii: false, ..RegexFlags::default() };
+    let rule_u = RegexFlags { ratchet: true, sigspace: true, ascii: false, ..RegexFlags::default() };
+    let rule_a = RegexFlags { ratchet: true, sigspace: true, ascii: true, ..RegexFlags::default() };
+    let greedy_u = RegexFlags::default();
+    let opts = GrammarOptions::default();
+
+    let mut g = BTreeMap::new();
+    // Default `<ws>` (no custom `ws` rule) exercises `GUARD_NOT_WORD_INTERNAL` and non-tail `<ws>`.
+    g.insert("item".to_string(), Arc::new(RegexProgram::compile("<*>", uni).unwrap()));
+    g.insert("item:sym<kw_let>".to_string(), Arc::new(RegexProgram::compile("'let' <ident> '=' <digit>+", rule_a).unwrap()));
+    g.insert("item:sym<kw_fn>".to_string(), Arc::new(RegexProgram::compile("'fn' '(' ')'", rule_u).unwrap()));
+    g.insert("item:sym<ws_tail>".to_string(), Arc::new(RegexProgram::compile("'end' <ws>", uni).unwrap()));
+    g.insert("item:sym<nl>".to_string(), Arc::new(RegexProgram::compile("\\R", uni).unwrap()));
+    g.insert("item:sym<non_nl>".to_string(), Arc::new(RegexProgram::compile("'#' \\N+", uni).unwrap()));
+    g.insert("item:sym<sp>".to_string(), Arc::new(RegexProgram::compile("\\s+", uni).unwrap()));
+    g.insert("item:sym<cafe>".to_string(), Arc::new(RegexProgram::compile("'café'", uni).unwrap()));
+    g.insert("item:sym<e_circ>".to_string(), Arc::new(RegexProgram::compile("'ế'", uni).unwrap()));
+    g.insert("item:sym<arrow>".to_string(), Arc::new(RegexProgram::compile("'→'", uni).unwrap()));
+    g.insert("item:sym<jp>".to_string(), Arc::new(RegexProgram::compile("'日本語'", uni).unwrap()));
+    g.insert("item:sym<sep0>".to_string(), Arc::new(RegexProgram::compile("'[' <digit>* %% ',' ']'", greedy_u).unwrap()));
+    g.insert("item:sym<sep1>".to_string(), Arc::new(RegexProgram::compile("'{' <ident>+ % '.' '}'", rule_a).unwrap()));
+    g.insert("item:sym<dot>".to_string(), Arc::new(RegexProgram::compile(".", uni).unwrap()));
+
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+    let cg_nd = cg.without_ltm_dfa();
+    let item_id = cg.rule_id("item").unwrap();
+    let mut rule_ids = BTreeMap::new();
+    for i in 0..cg.rule_count() {
+        let rid = RuleId(i as u32);
+        rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+    }
+
+    let cases = [
+        "let x = 42",
+        "letx = 42",
+        "fn ()",
+        "fn()",
+        "end   ",
+        "endx",
+        "end(",
+        "\r\n",
+        "\r",
+        "\rx",
+        "\n\r",
+        "# comment\r\nnext",
+        "café",
+        "cafe\u{0301}",
+        "café\u{0301}",
+        "ê\u{0301}",
+        "ế",
+        "→",
+        "日本語",
+        "🇰🇷",
+        "👨‍👩‍👧‍👦",
+        "한글",
+        "\u{212A}",
+        "\u{037E}",
+        "\u{00A0}\u{2028}\u{2029}",
+        "[]",
+        "[,]",
+        "[1,2,3]",
+        "[1,2,3,]",
+        "{a.b.c}",
+        "{a.b.}",
+    ];
+    for hay in cases {
+        let (mut b1, mut b2, mut b3) = (200_000, 200_000, 200_000);
+        let r1 = cg.parse_spans("item", hay, opts, &mut b1).map_err(|e| *e);
+        let r2 = cg_nd.parse_spans("item", hay, opts, &mut b2).map_err(|e| *e);
+        let (r3, _) = parse_grammar_spans(&g, "item", hay, opts, &mut b3, false);
+        assert_eq!(r1, r2, "parse DFA vs no-DFA mismatch on `{hay:?}`");
+        assert_eq!(r1, r3, "parse DFA vs uncompiled mismatch on `{hay:?}`");
+
+        let (mut s1b, mut s2b, mut s3b) = (300_000, 300_000, 300_000);
+        let s1 = cg.scan_highlights(item_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut s1b).unwrap();
+        let s2 = cg_nd.scan_highlights(item_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut s2b).unwrap();
+        let s3 = scan_grammar_highlights_prechecked(&g, &rule_ids, "item", hay, 0, hay.len(), SliceContext::full_document(), opts, &mut s3b).unwrap();
+        assert_eq!(s1, s2, "scan DFA vs no-DFA mismatch on `{hay:?}`");
+        assert_eq!(s1, s3, "scan DFA vs uncompiled mismatch on `{hay:?}`");
+    }
+}
+
+#[test]
+fn wave12c_pathological_highlight_resilience_subline_clip_and_transparent() {
+    let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+    let uni = RegexFlags { ratchet: true, ascii: false, ..RegexFlags::default() };
+
+    // Grammar with outer proto dispatcher `tok`, comment mode push/pop transitions,
+    // whitespace `ws`, keywords, identifiers, numbers, and strings.
+    let mut g = BTreeMap::new();
+    g.insert("open_cmt".to_string(), Arc::new(RegexProgram::compile("'/*'", toka).unwrap()));
+    g.insert("close_cmt".to_string(), Arc::new(RegexProgram::compile("'*/'", toka).unwrap()));
+    g.insert("cmt_body".to_string(), Arc::new(RegexProgram::compile("<close_cmt> | <-[\n*]>+ | '*'", uni).unwrap()));
+    g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", uni).unwrap()));
+    g.insert("tok:sym<cmt>".to_string(), Arc::new(RegexProgram::compile("<open_cmt>", toka).unwrap()));
+    g.insert("tok:sym<kw>".to_string(), Arc::new(RegexProgram::compile("[ 'let' | 'fn' | 'return' ] >>", toka).unwrap()));
+    g.insert("tok:sym<str>".to_string(), Arc::new(RegexProgram::compile(r#"'"' <-["\n]>* '"'"#, uni).unwrap()));
+    g.insert("tok:sym<id>".to_string(), Arc::new(RegexProgram::compile("<alpha> [ <alnum> | '_' ]*", toka).unwrap()));
+    g.insert("tok:sym<num>".to_string(), Arc::new(RegexProgram::compile("<digit>+", toka).unwrap()));
+    g.insert("tok:sym<ws>".to_string(), Arc::new(RegexProgram::compile(r"\s+", toka).unwrap()));
+    g.insert("tok:sym<punct>".to_string(), Arc::new(RegexProgram::compile("<[=;,(){}+-]>", toka).unwrap()));
+
+    let cg = Arc::new(CompiledGrammar::compile(g).unwrap());
+    let tok_id = cg.rule_id("tok").unwrap();
+    let cmt_body_id = cg.rule_id("cmt_body").unwrap();
+    let open_cmt_id = cg.rule_id("open_cmt").unwrap();
+    let close_cmt_id = cg.rule_id("close_cmt").unwrap();
+    let ws_id = cg.rule_id("tok:sym<ws>").unwrap();
+    let kw_id = cg.rule_id("tok:sym<kw>").unwrap();
+
+    // 1. Short line (< SUBLINE_CHECKPOINT_STRIDE) keeps zero sub-line checkpoint storage.
+    let opts = GrammarOptions {
+        max_steps: 50_000_000,
+        max_bytes: 16 * 1024 * 1024,
+        max_alloc_bytes: 8 * 1024 * 1024,
+        ..GrammarOptions::default()
+    };
+    let mut hl_short = IncrementalHighlighter::new(Arc::clone(&cg), tok_id, opts);
+    let mut b_short = 100_000usize;
+    let _ = hl_short.highlight_viewport(1, 0, 1, |_| "let x = 42;", &mut b_short).unwrap();
+    assert_eq!(hl_short.subline_checkpoint_count(0), 0);
+
+    // 2. Minified 256 KiB single line with UTF-8 strings and embedded `/* ... */` transitions.
+    let chunk = "let café_1 = \"日本語_str\"; /* cmt */ return 12345; ";
+    let repeats = (262_144 / chunk.len()) + 2;
+    let mut big_line = String::with_capacity(repeats * chunk.len());
+    for _ in 0..repeats {
+        big_line.push_str(chunk);
+    }
+    assert!(big_line.len() >= 256 * 1024);
+
+    let make_hl = |transparent: &[RuleId]| {
+        IncrementalHighlighter::new(Arc::clone(&cg), tok_id, opts)
+            .with_transition(open_cmt_id, TransitionTarget::Push { target_rule: cmt_body_id, params: alloc::vec::Vec::new() })
+            .with_transition(close_cmt_id, TransitionTarget::Pop)
+            .with_transparent_rules(transparent)
+    };
+
+    // Reference full-line highlight.
+    let mut hl_ref = make_hl(&[]);
+    let mut b_ref = 50_000_000usize;
+    let vp_ref = hl_ref.highlight_viewport(1, 0, 1, |_| big_line.as_str(), &mut b_ref).unwrap();
+    assert!(
+        !vp_ref.truncated,
+        "unexpected truncation: {:?}, spans={}, rem_budget={b_ref}",
+        vp_ref.lines[0].truncated_by,
+        vp_ref.lines[0].spans.len()
+    );
+    let full_steps = 50_000_000usize - b_ref;
+    let full_spans = &vp_ref.lines[0].spans;
+    assert!(
+        hl_ref.subline_checkpoint_count(0) >= big_line.len() / SUBLINE_CHECKPOINT_STRIDE - 2,
+        "expected dense 4 KiB sub-line checkpoints, got {}",
+        hl_ref.subline_checkpoint_count(0)
+    );
+
+    // Horizontal viewport clipping on clean line matches full-line spans clipped to aligned window
+    // (including mid-UTF-8 byte offsets and straddling tokens) and does O(stride) work.
+    let clip_windows = [
+        (0usize, 80usize),
+        (5, 35), // starts mid-"café" / mid-token and straddles UTF-8 string
+        (240_000, 240_220),
+        (big_line.len() - 120, big_line.len()),
+    ];
+    for &(raw_s, raw_e) in &clip_windows {
+        let mut s = raw_s.min(big_line.len());
+        while s > 0 && !big_line.is_char_boundary(s) { s -= 1; }
+        let mut e = raw_e.min(big_line.len());
+        while e < big_line.len() && !big_line.is_char_boundary(e) { e += 1; }
+        let expected: alloc::vec::Vec<HighlightSpan> = full_spans
+            .iter()
+            .filter_map(|&sp| {
+                if sp.end <= s || sp.start >= e {
+                    return None;
+                }
+                let ns = sp.start.max(s);
+                let ne = sp.end.min(e);
+                (ns < ne).then_some(HighlightSpan { start: ns, end: ne, ..sp })
+            })
+            .collect();
+
+        let mut b_win = 50_000_000usize;
+        let lh = hl_ref
+            .highlight_line_range(1, 0, (raw_s, raw_e), |_| big_line.as_str(), &mut b_win)
+            .unwrap()
+            .expect("clipped line highlight must succeed");
+        let win_steps = 50_000_000usize - b_win;
+        assert_eq!(lh.spans, expected, "clipped window ({raw_s}..{raw_e}) diverged from full line");
+        assert_eq!(lh.exit_state, vp_ref.lines[0].exit_state);
+        if raw_s >= 200_000 {
+            assert!(
+                win_steps * 15 < full_steps,
+                "clean sub-line scroll at {raw_s} used {win_steps} steps vs full {full_steps}"
+            );
+        }
+    }
+
+    // 3. `apply_intra_line_edit` retains prefix checkpoints < edit_byte_offset, re-lexes
+    //    incrementally in far fewer steps than full-line, and updates spans accurately.
+    let edit_pos = (230_000 / chunk.len()) * chunk.len();
+    assert_eq!(&big_line[edit_pos..edit_pos + 3], "let");
+    let before_cp_count = hl_ref.subline_checkpoint_count(0);
+    hl_ref.apply_intra_line_edit(0, edit_pos);
+    let after_cp_count = hl_ref.subline_checkpoint_count(0);
+    assert!(after_cp_count > 0 && after_cp_count < before_cp_count);
+
+    let mut edited_line = big_line.clone();
+    edited_line.replace_range(edit_pos..edit_pos + 3, "fn ");
+
+    let mut b_inc = 50_000_000usize;
+    let lh_inc = hl_ref
+        .highlight_line_range(1, 0, (edit_pos, edit_pos + 120), |_| edited_line.as_str(), &mut b_inc)
+        .unwrap()
+        .expect("intra-line edit highlight must succeed");
+    let inc_steps = 50_000_000usize - b_inc;
+    assert!(
+        inc_steps * 4 < full_steps,
+        "intra-line edit near end used {inc_steps} steps vs full {full_steps}"
+    );
+    // Cross-check against fresh full-line highlight of `edited_line`.
+    let mut hl_fresh = make_hl(&[]);
+    let mut b_fresh = 50_000_000usize;
+    let vp_fresh = hl_fresh.highlight_viewport(1, 0, 1, |_| edited_line.as_str(), &mut b_fresh).unwrap();
+    let expected_edited: alloc::vec::Vec<HighlightSpan> = vp_fresh.lines[0]
+        .spans
+        .iter()
+        .filter_map(|&sp| {
+            if sp.end <= edit_pos || sp.start >= edit_pos + 120 { return None; }
+            let ns = sp.start.max(edit_pos);
+            let ne = sp.end.min(edit_pos + 120);
+            (ns < ne).then_some(HighlightSpan { start: ns, end: ne, ..sp })
+        })
+        .collect();
+    assert_eq!(lh_inc.spans, expected_edited);
+    assert_eq!(lh_inc.exit_state, vp_fresh.lines[0].exit_state);
+
+    // 4. `transparent_mask` / `with_transparent_rules` / `scan_highlights_filtered`
+    //    suppresses outer wrapper and whitespace spans before billing while preserving
+    //    transitions on transparent trigger rules and zero-span off-screen repair.
+    let sample = "let a = 1; /* inside */ return 2;";
+    let mut b_unfilt = 200_000usize;
+    let unfilt = cg.scan_highlights(tok_id, sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_unfilt).unwrap();
+    let mut b_filt = 200_000usize;
+    let filt = cg.scan_highlights_filtered(
+        tok_id, &[], &[tok_id, ws_id], sample, 0, sample.len(), SliceContext::full_document(), opts, &mut b_filt,
+    ).unwrap();
+    let manual_filt: alloc::vec::Vec<HighlightSpan> = unfilt
+        .spans
+        .iter()
+        .copied()
+        .filter(|sp| sp.rule_id != tok_id && sp.rule_id != ws_id)
+        .collect();
+    assert_eq!(filt.spans, manual_filt);
+    assert!(filt.spans.len() < unfilt.spans.len());
+
+    // Tight alloc budget where unfiltered fails with OutputLimitExceeded, while
+    // transparent filtering skips billing transparent spans and succeeds cleanly.
+    let many_ws = "let a = 1; ".repeat(80);
+    let tight_bytes = 25 * core::mem::size_of::<HighlightSpan>() * 20;
+    let tight_opts = GrammarOptions { max_alloc_bytes: tight_bytes, max_steps: 2_000_000, ..GrammarOptions::default() };
+    let mut b_t1 = 2_000_000usize;
+    let res_unfilt_tight = cg.scan_highlights(tok_id, &many_ws, 0, many_ws.len(), SliceContext::full_document(), tight_opts, &mut b_t1).unwrap();
+    let mut b_t2 = 2_000_000usize;
+    let res_filt_tight = cg.scan_highlights_filtered(
+        tok_id, &[], &[tok_id, ws_id], &many_ws, 0, many_ws.len(), SliceContext::full_document(), tight_opts, &mut b_t2,
+    ).unwrap();
+    assert!(res_unfilt_tight.truncated_by.is_some(), "unfiltered scan should hit tight alloc cap");
+    assert!(res_filt_tight.truncated_by.is_none(), "filtered scan should succeed within tight alloc cap");
+
+    // Transparent rule that is ALSO a transition trigger (`open_cmt_id`) must STILL push `cmt_body_id`
+    // while emitting ZERO spans for `tok_id`, `ws_id`, or `open_cmt_id`.
+    let mut hl_trans = make_hl(&[tok_id, ws_id, open_cmt_id]);
+    let doc_lines = ["let x = /*", "still in comment", "*/ return 9;"];
+    let mut b_tr = 500_000usize;
+    let vp_tr = hl_trans
+        .highlight_viewport(doc_lines.len(), 0, doc_lines.len(), |i| doc_lines[i], &mut b_tr)
+        .unwrap();
+    assert!(!vp_tr.truncated);
+    assert_eq!(vp_tr.lines[0].exit_state.rule, cmt_body_id);
+    assert_eq!(vp_tr.lines[1].entry_state.rule, cmt_body_id);
+    assert_eq!(vp_tr.lines[2].exit_state.rule, tok_id);
+    for lh in &vp_tr.lines {
+        assert!(
+            lh.spans.iter().all(|sp| sp.rule_id != tok_id && sp.rule_id != ws_id && sp.rule_id != open_cmt_id),
+            "transparent rules leaked into output spans: {:?}",
+            lh.spans
+        );
+    }
+    assert!(vp_tr.lines[0].spans.iter().any(|sp| sp.rule_id == kw_id));
+    assert!(vp_tr.lines[2].spans.iter().any(|sp| sp.rule_id == kw_id));
+
+    // Off-screen prefix repair (`!emit_spans`) with tight `max_alloc_bytes` succeeds
+    // across 200 long off-screen lines both without transitions and with transitions.
+    let long_offscreen = "let a = 1; fn b() { return 2; } ".repeat(20);
+    let tiny_offscreen_opts = GrammarOptions { max_alloc_bytes: 8 * 1024, max_steps: 5_000_000, ..GrammarOptions::default() };
+    let mut hl_notrans = IncrementalHighlighter::new(Arc::clone(&cg), tok_id, tiny_offscreen_opts);
+    let mut b_nt = 20_000_000usize;
+    let vp_nt = hl_notrans
+        .highlight_viewport(201, 200, 201, |i| if i < 200 { long_offscreen.as_str() } else { "let z = 7;" }, &mut b_nt)
+        .unwrap();
+    assert!(!vp_nt.truncated && vp_nt.lines.len() == 1 && vp_nt.lines[0].truncated_by.is_none());
+
+    let long_cmt_offscreen = "/* c */ let a = 1; ".repeat(30);
+    let mut hl_wtrans = IncrementalHighlighter::new(Arc::clone(&cg), tok_id, tiny_offscreen_opts)
+        .with_transition(open_cmt_id, TransitionTarget::Push { target_rule: cmt_body_id, params: alloc::vec::Vec::new() })
+        .with_transition(close_cmt_id, TransitionTarget::Pop);
+    let mut b_wt = 20_000_000usize;
+    let vp_wt = hl_wtrans
+        .highlight_viewport(201, 200, 201, |i| if i < 200 { long_cmt_offscreen.as_str() } else { "let z = 7;" }, &mut b_wt)
+        .unwrap();
+    assert!(!vp_wt.truncated && vp_wt.lines.len() == 1 && vp_wt.lines[0].truncated_by.is_none());
+}
+
+#[test]
+fn wave12c_r1_a_h1_parser_bound_named_caps_undo_trail_and_b_l1_conj_isolation() {
+    let d = RegexFlags::default();
+
+    // A-H1: ~60 KiB pattern with 500 distinct named captures followed by hundreds of
+    // nested `[x]` groups and `|x` / `||x` / `&x` branches must compile cleanly in O(N log N)
+    // without quadratic `BTreeSet<String>` cloning.
+    let mut big = String::with_capacity(62_000);
+    for i in 0..500usize {
+        big.push_str(&alloc::format!("$<c{i}>='a' "));
+    }
+    for _ in 0..800usize {
+        big.push_str("[ 'x' ] ");
+    }
+    big.push_str("[ 'y'");
+    for _ in 0..800usize {
+        big.push_str(" | 'x'");
+    }
+    big.push_str(" ] ");
+    big.push_str("[ 'z'");
+    for _ in 0..400usize {
+        big.push_str(" || 'w'");
+    }
+    big.push_str(" ] $<c0> $<c499>");
+    assert!(big.len() <= crate::regex::MAX_REGEX_PATTERN_BYTES);
+    #[cfg(feature = "std")]
+    let t0 = std::time::Instant::now();
+    let compiled_big = RegexProgram::compile(&big, d)
+        .expect("large pattern with 500 named captures and many groups/branches must compile");
+    #[cfg(feature = "std")]
+    {
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < core::time::Duration::from_secs(2),
+            "60 KiB pattern with 500 named captures took unexpectedly long: {elapsed:?}"
+        );
+    }
+    assert!(compiled_big.source.len() == big.len());
+
+    // Undo-trail re-binding and scope preservation across `|`, `||`, `&`, `~`, `<?before>`, `<?after>`.
+    assert!(RegexProgram::compile("$<x>='a' [ $<x>='b' | $<x> ] $<x>", d).is_ok());
+    assert!(RegexProgram::compile("$<x>='a' [ $<y>='b' $<x>='c' | $<y> ]", d).is_err());
+    assert!(RegexProgram::compile("$<x>='a' [ $<y>='b' | $<z>='c' ] $<x> $<y> $<z>", d).is_ok());
+    assert!(RegexProgram::compile("$<x>='a' ~ $<y>='b' $<x>", d).is_ok());
+    assert!(RegexProgram::compile("$<x>='a' ~ $<y>='b' $<y>", d).is_err());
+    assert!(RegexProgram::compile("$<x>='a' ~ $<y>='b' $<z>='c' $<x> $<y> $<z>", d).is_ok());
+    assert!(RegexProgram::compile("$<x>='a' ~ $<x>='b' $<x>", d).is_ok());
+    assert!(RegexProgram::compile("$<x>='a' <?before $<x>='b' $<y>='c'> $<x>", d).is_ok());
+    assert!(RegexProgram::compile("$<x>='a' <?before $<x>='b' $<y>='c'> $<y>", d).is_err());
+    assert!(RegexProgram::compile("$<x>='a' <?after $<x>='b' $<y>='c'> $<x>", d).is_ok());
+    assert!(RegexProgram::compile("$<x>='a' <?after $<x>='b' $<y>='c'> $<y>", d).is_err());
+
+    // B-L1: Unordered `&` isolates `$<name>` across branches (unioning after `&`),
+    // while ordered `&&` propagates bindings left-to-right.
+    assert!(
+        RegexProgram::compile("$<x>='a'+? & $<x>", d).is_err(),
+        "unordered `&` must reject cross-branch `$<x>` reference"
+    );
+    let seq_conj = RegexProgram::compile("$<x>='a'+? && $<x>", d)
+        .expect("ordered `&&` must allow left-to-right `$<x>` reference");
+    let mut b1 = 100_000usize;
+    let m1 = seq_conj.find_first("aa", &mut b1).unwrap().expect("`&&` match");
+    assert_eq!(m1.text, "a");
+
+    let union_conj = RegexProgram::compile("[ $<x>='a'+ & $<y>='a'+ ] '-' $<x> '-' $<y>", d)
+        .expect("bindings from `&` branches must be visible after `&` finishes");
+    let mut b2 = 100_000usize;
+    let m2 = union_conj.find_first("aa-aa-aa", &mut b2).unwrap().expect("post-`&` union match");
+    assert_eq!(m2.text, "aa-aa-aa");
+}
+
+#[test]
+fn wave12c_r1_b_h1_ltm_stale_named_backrefs_and_lookaround_barriers() {
+    let d = RegexFlags::default();
+    let a = RegexFlags { ascii: true, ..d };
+    let toka = RegexFlags { ratchet: true, ascii: true, ..d };
+    let opts = GrammarOptions::default();
+
+    // Standalone cases A & B.
+    for (pat, flags, hay, expected) in [
+        ("$<x>='a' [ $<x>='b' ':' $<x> | 'z' ]", a, "ab:b", Some("ab:b")),
+        ("$<x>='a' [ $<x>='b' ':' $<x> | 'z' ]", a, "ab:a", None),
+        ("$<x>='a' [ $<x>='b' ':' $<x> | 'z' ]", a, "az", Some("az")),
+        ("[ $<w>=<alpha>+ <?before ':' $<w>> ':' $<w> ] | 'z'", a, "a:a", Some("a:a")),
+        ("[ $<w>=<alpha>+ <?before ':' $<w>> ':' $<w> ] | 'z'", toka, "a:a", Some("a:a")),
+        ("[ $<w>=<alpha>+ <?before ':' $<w>> ':' $<w> ] | 'z'", a, "ab:ab", Some("ab:ab")),
+        ("[ $<w>=<alpha>+ <?before ':' $<w>> ':' $<w> ] | 'z'", a, "a:b", None),
+        ("[ $<w>=<alpha>+ ':' <?after $<w> ':'> 'a' ] | 'z'", a, "a:a", Some("a:a")),
+        ("[ $<w>=<alpha>+ ':' <?after $<w> ':'> 'a' ] | 'z'", toka, "a:a", Some("a:a")),
+        ("[ $<w>=<alpha>+ ':' <?after $<w> ':'> 'a' ] | 'z'", a, "b:a", Some("b:a")),
+        ("[ $<w>=<alpha>+ ':' <?after $<w> ':'> 'a' ] | 'z'", a, "b:c", None),
+        ("[ $<w>=<alpha>+ ':' <alpha>+ <?after $<w> ':' $<w>> ] | 'z'", a, "ab:ab", Some("ab:ab")),
+        ("[ $<w>=<alpha>+ ':' <alpha>+ <?after $<w> ':' $<w>> ] | 'z'", a, "ab:cd", None),
+        ("[ $<w>=<alpha>+ <!before ':' $<w>> ':' $<w> ] | 'z'", a, "a:a", None),
+        ("[ $<w>=<alpha>+ <!before ':' $<w>> ':' <alpha>+ ] | 'z'", a, "a:a", None),
+        ("[ $<w>=<alpha>+ <!before ':' $<w>> ':' <alpha>+ ] | 'z'", a, "a:b", Some("a:b")),
+        ("$<w>='a' [ $<w>='b' <?before ':' $<w>> ':' $<w> | 'z' ]", a, "ab:b", Some("ab:b")),
+        ("$<w>='a' [ $<w>='b' ':' <?after $<w> ':'> 'b' | 'z' ]", a, "ab:b", Some("ab:b")),
+    ] {
+        let rx = RegexProgram::compile(pat, flags).unwrap();
+        let mut b = 100_000usize;
+        let got = rx.find_first(hay, &mut b).unwrap().map(|m| m.text);
+        assert_eq!(got.as_deref(), expected, "standalone mismatch on `{pat}` / `{hay}`");
+    }
+
+    // 3-way grammar parity (CompiledGrammar DFA-on vs DFA-off vs uncompiled VM) on Cases A & B.
+    let mut g = BTreeMap::new();
+    g.insert("tag".to_string(), Arc::new(RegexProgram::compile("<alpha>", toka).unwrap()));
+    g.insert("case_a1".to_string(), Arc::new(RegexProgram::compile("$<x>='a' [ $<x>='b' ':' $<x> | 'z' ]", a).unwrap()));
+    g.insert("case_a2".to_string(), Arc::new(RegexProgram::compile("<tag> [ <tag> ':' $<tag> | 'z' ]", toka).unwrap()));
+    g.insert("case_b1".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ <?before ':' $<w>> ':' $<w> ] | 'z'", a).unwrap()));
+    g.insert("case_b1_tok".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ <?before ':' $<w>> ':' $<w> ] | 'z'", toka).unwrap()));
+    g.insert("case_b2".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ ':' <?after $<w> ':'> 'a' ] | 'z'", a).unwrap()));
+    g.insert("case_b2_tok".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ ':' <?after $<w> ':'> 'a' ] | 'z'", toka).unwrap()));
+    g.insert("case_b3_neg".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ <!before ':' $<w>> ':' $<w> ] | 'z'", a).unwrap()));
+    g.insert("case_b3_ok".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ <!before ':' $<w>> ':' <alpha>+ ] | 'z'", a).unwrap()));
+    g.insert("case_b_bar".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ <?before ':' $<w>> 'x' ] | 'a'", toka).unwrap()));
+    g.insert("case_b_bar_cut".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ :: <?before ':' $<w>> 'x' ] | 'a'", toka).unwrap()));
+    g.insert("case_b_bar_win".to_string(), Arc::new(RegexProgram::compile("[ $<w>=<alpha>+ <?before ':' $<w>> ] | 'a'", toka).unwrap()));
+    g.insert("case_b_stale_la".to_string(), Arc::new(RegexProgram::compile("$<w>='a' [ $<w>='b' <?before ':' $<w>> ':' $<w> | 'z' ]", toka).unwrap()));
+    g.insert("case_b_stale_lb".to_string(), Arc::new(RegexProgram::compile("$<w>='a' [ $<w>='b' ':' <?after $<w> ':'> 'b' | 'z' ]", toka).unwrap()));
+
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+    let cg_nd = cg.without_ltm_dfa();
+    let mut rule_ids = BTreeMap::new();
+    for i in 0..cg.rule_count() {
+        let rid = RuleId(i as u32);
+        rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+    }
+
+    for (rule, hay, expect_len) in [
+        ("case_a1", "ab:b", Some(4)),
+        ("case_a1", "ab:a", None),
+        ("case_a1", "az", Some(2)),
+        ("case_a2", "ab:b", Some(4)),
+        ("case_a2", "ab:a", None),
+        ("case_a2", "az", Some(2)),
+        ("case_b1", "a:a", Some(3)),
+        ("case_b1", "a:b", None),
+        ("case_b1", "z", Some(1)),
+        ("case_b1_tok", "a:a", Some(3)),
+        ("case_b1_tok", "a:b", None),
+        ("case_b2", "a:a", Some(3)),
+        ("case_b2", "b:a", Some(3)),
+        ("case_b2", "b:c", None),
+        ("case_b2_tok", "a:a", Some(3)),
+        ("case_b3_neg", "a:a", None),
+        ("case_b3_neg", "z", Some(1)),
+        ("case_b3_ok", "a:a", None),
+        ("case_b3_ok", "a:b", Some(3)),
+        ("case_b_bar", "ab", Some(1)),
+        ("case_b_bar", "a", Some(1)),
+        ("case_b_bar_cut", "ab", None),
+        ("case_b_bar_cut", "a", Some(1)),
+        ("case_b_bar_win", "ab:ab", Some(2)),
+        ("case_b_stale_la", "ab:b", Some(4)),
+        ("case_b_stale_la", "ab:a", None),
+        ("case_b_stale_lb", "ab:b", Some(4)),
+        ("case_b_stale_lb", "ab:a", None),
+    ] {
+        let (mut b1, mut b2, mut b3) = (200_000, 200_000, 200_000);
+        let r1 = cg.parse_spans(rule, hay, opts, &mut b1).map_err(|e| *e);
+        let r2 = cg_nd.parse_spans(rule, hay, opts, &mut b2).map_err(|e| *e);
+        let (r3, _) = parse_grammar_spans(&g, rule, hay, opts, &mut b3, false);
+        assert_eq!(
+            r1.as_ref().ok().map(|s| s.end - s.start),
+            expect_len,
+            "unexpected match length on `{rule}` / `{hay}`: {r1:?}"
+        );
+        assert_eq!(r1, r2, "DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
+        assert_eq!(r1, r3, "DFA vs uncompiled mismatch on `{rule}` / `{hay}`");
+
+        // Also verify FLAT highlight mode 3-way parity.
+        let rid = cg.rule_id(rule).unwrap();
+        let (mut f1, mut f2, mut f3) = (200_000, 200_000, 200_000);
+        let s1 = cg.scan_highlights(rid, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut f1).unwrap();
+        let s2 = cg_nd.scan_highlights(rid, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut f2).unwrap();
+        let s3 = scan_grammar_highlights_prechecked(&g, &rule_ids, rule, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut f3).unwrap();
+        assert_eq!(s1, s2, "FLAT DFA vs no-DFA mismatch on `{rule}` / `{hay}`");
+        assert_eq!(s1, s3, "FLAT DFA vs uncompiled mismatch on `{rule}` / `{hay}`");
+    }
+}
+
+#[test]
+fn wave12c_r1_b_m1_builtin_assertion_named_backreferences() {
+    let a = RegexFlags { ascii: true, ..RegexFlags::default() };
+    let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+    let opts = GrammarOptions::default();
+
+    // Standalone built-in assertion backreferences without custom grammar overrides.
+    let rx_ident = RegexProgram::compile("<ident> '=' $<ident>", a).unwrap();
+    let mut b = 100_000usize;
+    let m_id = rx_ident.find_first("foo=foo", &mut b).unwrap().expect("ident backref match");
+    assert_eq!(m_id.text, "foo=foo");
+    assert_eq!(m_id.captures.get("ident").map(String::as_str), Some("foo"));
+    let mut b2 = 100_000usize;
+    assert!(rx_ident.find_first("foo=bar", &mut b2).unwrap().is_none());
+
+    let rx_digit = RegexProgram::compile("<digit> '-' $<digit>", a).unwrap();
+    let mut b3 = 100_000usize;
+    let m_dig = rx_digit.find_first("5-5", &mut b3).unwrap().expect("digit backref match");
+    assert_eq!(m_dig.text, "5-5");
+    assert_eq!(m_dig.captures.get("digit").map(String::as_str), Some("5"));
+    let mut b4 = 100_000usize;
+    assert!(rx_digit.find_first("5-6", &mut b4).unwrap().is_none());
+
+    let rx_digit_rep = RegexProgram::compile("<digit>+ '-' $<digit>", a).unwrap();
+    let mut b5 = 100_000usize;
+    assert_eq!(
+        rx_digit_rep.find_first("125-5", &mut b5).unwrap().map(|m| m.text),
+        Some("125-5".to_string())
+    );
+    let mut b6 = 100_000usize;
+    assert!(rx_digit_rep.find_first("125-1", &mut b6).unwrap().is_none());
+
+    let rx_alpha = RegexProgram::compile("<alpha> '-' $<alpha>", a).unwrap();
+    let mut b7 = 100_000usize;
+    assert_eq!(
+        rx_alpha.find_first("a-a", &mut b7).unwrap().map(|m| m.text),
+        Some("a-a".to_string())
+    );
+    let mut b8 = 100_000usize;
+    assert!(rx_alpha.find_first("a-b", &mut b8).unwrap().is_none());
+
+    // Unrelated regexes without `$<ident>` / `$<digit>` must keep `captures` clean.
+    let rx_plain = RegexProgram::compile("<ident> '=' <digit>+", a).unwrap();
+    let mut b9 = 100_000usize;
+    let m_plain = rx_plain.find_first("foo=42", &mut b9).unwrap().expect("plain match");
+    assert!(m_plain.captures.is_empty());
+
+    let rx_other = RegexProgram::compile("$<k>=<ident> '=' $<v>=<digit>+ ' ' $<k>", a).unwrap();
+    let mut b10 = 100_000usize;
+    let m_other = rx_other.find_first("foo=42 foo", &mut b10).unwrap().expect("other cap match");
+    assert_eq!(m_other.captures.get("k").map(String::as_str), Some("foo"));
+    assert_eq!(m_other.captures.get("v").map(String::as_str), Some("42"));
+    assert!(!m_other.captures.contains_key("ident"));
+    assert!(!m_other.captures.contains_key("digit"));
+
+    // Grammar WITHOUT custom `ident`/`digit` overrides across 3-way CST and FLAT parity.
+    let mut g = BTreeMap::new();
+    g.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile("[ <ident> | '@' ] '=' $<ident> | [ <digit> | '#' ] '-' $<digit>", toka)
+                .unwrap(),
+        ),
+    );
+    let cg = CompiledGrammar::compile(g.clone()).unwrap();
+    let cg_nd = cg.without_ltm_dfa();
+    let mut rule_ids = BTreeMap::new();
+    for i in 0..cg.rule_count() {
+        let rid = RuleId(i as u32);
+        rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+    }
+    let top_id = cg.rule_id("top").unwrap();
+    for (hay, expect_ok) in [
+        ("foo=foo", true),
+        ("foo=bar", false),
+        ("5-5", true),
+        ("5-6", false),
+        ("@=@", false),
+        ("#-#", false),
+    ] {
+        let (mut c1, mut c2, mut c3) = (200_000, 200_000, 200_000);
+        let r1 = cg.parse_spans("top", hay, opts, &mut c1).map_err(|e| *e);
+        let r2 = cg_nd.parse_spans("top", hay, opts, &mut c2).map_err(|e| *e);
+        let (r3, _) = parse_grammar_spans(&g, "top", hay, opts, &mut c3, false);
+        assert_eq!(r1.is_ok(), expect_ok, "unexpected ok on builtin backref grammar / `{hay}`");
+        assert_eq!(r1, r2, "DFA vs no-DFA mismatch on `{hay}`");
+        assert_eq!(r1, r3, "DFA vs uncompiled mismatch on `{hay}`");
+
+        let (mut f1, mut f2, mut f3) = (200_000, 200_000, 200_000);
+        let s1 = cg.scan_highlights(top_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut f1).unwrap();
+        let s2 = cg_nd.scan_highlights(top_id, hay, 0, hay.len(), SliceContext::full_document(), opts, &mut f2).unwrap();
+        let s3 = scan_grammar_highlights_prechecked(&g, &rule_ids, "top", hay, 0, hay.len(), SliceContext::full_document(), opts, &mut f3).unwrap();
+        assert_eq!(s1, s2, "FLAT DFA vs no-DFA mismatch on `{hay}`");
+        assert_eq!(s1, s3, "FLAT DFA vs uncompiled mismatch on `{hay}`");
+    }
+}

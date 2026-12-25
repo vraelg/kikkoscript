@@ -12,13 +12,15 @@
 use crate::{
     common::{
         lambda::Lambda,
+        regex::RuleSchema,
         sha256::Sha256,
-        Spanned,
+        Span, Spanned,
         EffectTag, RecordConstraint, RowVarId, Scheme, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
         expand::MacroModule,
+        syntax::Syntax,
         unify::{ConstraintEffect, ContractKind},
     },
     construct::{
@@ -54,7 +56,175 @@ pub(crate) fn is_reserved_compiler_ident(name: &str) -> bool {
 
 /// Format / compiler schema tag mixed into every [`ModuleId`] digest so format
 /// or calling-convention changes invalidate cached interfaces automatically.
-const MODULE_ID_SCHEMA_TAG: &[u8] = b"kikkoscript-module-interface-v2";
+const MODULE_ID_SCHEMA_TAG: &[u8] = b"kikkoscript-module-interface-v3";
+
+/// Static per-rule schemas for a single declared grammar (`rule_name -> RuleSchema`),
+/// shared via [`Arc`] for O(1) structural sharing across modules, parser aliases,
+/// and REPL session snapshots.
+pub(crate) type GrammarRuleSchemas = Arc<BTreeMap<String, RuleSchema>>;
+
+/// Shared budget ceiling for propagating and importing static grammar rule
+/// schemas across module boundaries and parser aliases.
+pub(crate) const MAX_GRAMMAR_SCHEMA_BUDGET: usize = 262_144;
+
+/// Maximum submodule nesting depth permitted while propagating grammar schemas.
+pub(crate) const MAX_GRAMMAR_SCHEMA_DEPTH: usize = 128;
+
+#[inline]
+pub(crate) fn grammar_str_cost(s: &str) -> usize {
+    1usize.saturating_add(s.len() / 64)
+}
+
+/// Computes a bounded structural cost for cloning or exporting a single [`RuleSchema`].
+pub(crate) fn rule_schema_cost_capped(rs: &RuleSchema, cap: usize) -> usize {
+    let mut cost = 1usize;
+    for (fname, (target, _)) in &rs.subrules {
+        cost = cost
+            .saturating_add(grammar_str_cost(fname))
+            .saturating_add(grammar_str_cost(target));
+        if cost > cap {
+            return cost;
+        }
+    }
+    for cname in rs.captures.keys() {
+        cost = cost.saturating_add(grammar_str_cost(cname));
+        if cost > cap {
+            return cost;
+        }
+    }
+    cost
+}
+
+/// Computes a bounded structural cost for cloning or exporting a [`GrammarRuleSchemas`] map.
+pub(crate) fn grammar_rules_cost_capped(rules: &GrammarRuleSchemas, cap: usize) -> usize {
+    let mut cost = 1usize;
+    for (rname, rs) in rules.iter() {
+        cost = cost
+            .saturating_add(grammar_str_cost(rname))
+            .saturating_add(rule_schema_cost_capped(rs, cap));
+        if cost > cap {
+            return cost;
+        }
+    }
+    cost
+}
+
+/// Portable, [`SharedSymbol`]-free tree of exported static grammar rule schemas
+/// for a compiled module and its nested submodules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ModuleGrammarSchemas {
+    pub grammars: BTreeMap<String, GrammarRuleSchemas>,
+    pub nested: BTreeMap<String, Arc<ModuleGrammarSchemas>>,
+}
+
+impl ModuleGrammarSchemas {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.grammars.is_empty() && self.nested.is_empty()
+    }
+
+    /// Computes a bounded structural cost for cloning this schema tree,
+    /// returning `None` when submodule nesting exceeds [`MAX_GRAMMAR_SCHEMA_DEPTH`].
+    pub(crate) fn cost_capped(&self, cap: usize, depth: usize) -> Option<usize> {
+        if depth > MAX_GRAMMAR_SCHEMA_DEPTH {
+            return None;
+        }
+        let mut cost = 1usize;
+        for (gname, rules) in &self.grammars {
+            cost = cost
+                .saturating_add(grammar_str_cost(gname))
+                .saturating_add(grammar_rules_cost_capped(rules, cap));
+            if cost > cap {
+                return Some(cost);
+            }
+        }
+        for (sub_name, sub_mod) in &self.nested {
+            cost = cost.saturating_add(grammar_str_cost(sub_name));
+            if cost > cap {
+                return Some(cost);
+            }
+            let sub_cost = sub_mod.cost_capped(cap.saturating_sub(cost), depth + 1)?;
+            cost = cost.saturating_add(sub_cost);
+            if cost > cap {
+                return Some(cost);
+            }
+        }
+        Some(cost)
+    }
+
+    /// Recursively extracts exported grammar schemas from a [`ModuleInterface`],
+    /// pre-charging every entry against `budget` before allocating.
+    pub(crate) fn from_module_interface_budgeted(
+        iface: &ModuleInterface,
+        budget: &mut usize,
+        depth: usize,
+        span: &Span,
+    ) -> Result<Self, Syntax> {
+        if depth > MAX_GRAMMAR_SCHEMA_DEPTH {
+            return Err(Syntax::error(
+                "Grammar schema import exceeded maximum submodule nesting depth",
+                span,
+            ));
+        }
+        if iface.grammar_schemas.is_empty()
+            && iface.nested.values().all(|sub| !sub.has_grammar_schemas())
+        {
+            return Ok(Self::default());
+        }
+        let mut grammars = BTreeMap::new();
+        for (gname, rules) in &iface.grammar_schemas {
+            let cost = grammar_str_cost(gname)
+                .saturating_add(grammar_rules_cost_capped(rules, (*budget).saturating_add(1)));
+            if cost > *budget {
+                return Err(Syntax::error(
+                    "Grammar schema import exceeded complexity limit",
+                    span,
+                ));
+            }
+            *budget -= cost;
+            grammars.insert(gname.clone(), Arc::clone(rules));
+        }
+        let mut nested = BTreeMap::new();
+        for (sub_name, sub_iface) in &iface.nested {
+            if !sub_iface.has_grammar_schemas() {
+                continue;
+            }
+            let name_cost = grammar_str_cost(sub_name);
+            if name_cost > *budget {
+                return Err(Syntax::error(
+                    "Grammar schema import exceeded complexity limit",
+                    span,
+                ));
+            }
+            *budget -= name_cost;
+            let sub_schemas =
+                Self::from_module_interface_budgeted(sub_iface, budget, depth + 1, span)?;
+            if !sub_schemas.is_empty() {
+                nested.insert(sub_name.clone(), Arc::new(sub_schemas));
+            }
+        }
+        Ok(Self { grammars, nested })
+    }
+}
+
+/// Pre-seeded external grammar schemas passed into [`Parser`](crate::compiler::Parser)
+/// from compiled dependencies, sibling modules, or a persistent REPL session.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExternalModuleGrammars {
+    /// Grammars opened directly into top-level lexical scope (e.g. prelude or REPL session).
+    pub open_grammars: BTreeMap<String, GrammarRuleSchemas>,
+    /// Modules directly visible in lexical scope (e.g. `std`, inline REPL modules).
+    pub open_modules: BTreeMap<String, Arc<ModuleGrammarSchemas>>,
+    /// Sibling file modules reachable only through an explicit `use <name>...` import.
+    pub hidden_modules: BTreeMap<String, Arc<ModuleGrammarSchemas>>,
+}
+
+impl ExternalModuleGrammars {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.open_grammars.is_empty()
+            && self.open_modules.is_empty()
+            && self.hidden_modules.is_empty()
+    }
+}
 
 #[inline]
 fn sha_update_len_prefixed(h: &mut Sha256, bytes: &[u8]) {
@@ -558,6 +728,10 @@ pub struct ModuleInterface {
     /// across separate compilation so literal-path typing and soundness hold
     /// for cross-module imports and re-exports.
     pub(crate) std_map_path_exports: BTreeMap<String, u8>,
+    /// Exported static grammar rule schemas (keyed by exported grammar binding
+    /// name and strictly filtered to `value_schemes`) enabling cross-module
+    /// `actions Name for Grammar` and `..Grammar` spreads.
+    pub(crate) grammar_schemas: BTreeMap<String, GrammarRuleSchemas>,
     /// `true` iff initializing this module has zero top-level `mut` bindings,
     /// zero top-level `effect` declarations, and zero effectful top-level calls.
     pub is_pure_init: bool,
@@ -588,9 +762,24 @@ impl ModuleInterface {
             effect_aliases: BTreeMap::new(),
             nested: BTreeMap::new(),
             std_map_path_exports: BTreeMap::new(),
+            grammar_schemas: BTreeMap::new(),
             is_pure_init: true,
             is_builtin_std,
         }
+    }
+
+    /// Returns `true` if this interface (or any nested submodule) exports any
+    /// static grammar schemas.
+    pub(crate) fn has_grammar_schemas(&self) -> bool {
+        if !self.grammar_schemas.is_empty() {
+            return true;
+        }
+        self.nested.values().any(|sub| sub.has_grammar_schemas())
+    }
+
+    /// Returns the sorted names of exported grammars declared on this module interface.
+    pub fn exported_grammar_names(&self) -> Vec<&str> {
+        self.grammar_schemas.keys().map(String::as_str).collect()
     }
 
     /// Returns `true` if this interface (or any nested submodule) exports any

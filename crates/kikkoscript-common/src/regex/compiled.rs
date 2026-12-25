@@ -596,11 +596,70 @@ impl CompiledGrammar {
             token_rule,
             params,
             None,
+            None,
             input,
             start_offset,
             end_offset,
             slice_ctx,
             options,
+            step_budget,
+        )
+    }
+
+    /// Same as [`CompiledGrammar::scan_highlights_with_params`], skipping span
+    /// emission and allocation billing for any [`RuleId`] listed in
+    /// `transparent_rules` (e.g., outer wrapper `tok` or whitespace `ws` rules).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_highlights_filtered(
+        &self,
+        token_rule: RuleId,
+        params: &[String],
+        transparent_rules: &[RuleId],
+        input: &str,
+        start_offset: usize,
+        end_offset: usize,
+        slice_ctx: SliceContext,
+        options: GrammarOptions,
+        step_budget: &mut usize,
+    ) -> Result<FlatScanResult, RegexRuntimeError> {
+        if transparent_rules.is_empty() {
+            return self.scan_highlights_with_params(
+                token_rule,
+                params,
+                input,
+                start_offset,
+                end_offset,
+                slice_ctx,
+                options,
+                step_budget,
+            );
+        }
+        let words = self.rules.len().div_ceil(64).max(1);
+        let mask_bytes = words.saturating_mul(core::mem::size_of::<u64>());
+        if mask_bytes > options.max_alloc_bytes {
+            return Err(RegexRuntimeError::OutputLimitExceeded(options.max_alloc_bytes));
+        }
+        let mut mask = vec![0u64; words];
+        for &rid in transparent_rules {
+            let idx = rid.0 as usize;
+            if let Some(w) = mask.get_mut(idx >> 6) {
+                *w |= 1u64 << (idx & 63);
+            }
+        }
+        let forwarded_opts = GrammarOptions {
+            max_alloc_bytes: options.max_alloc_bytes.saturating_sub(mask_bytes),
+            ..options
+        };
+        self.bytecode.scan_highlights_mapped(
+            token_rule,
+            params,
+            None,
+            Some(&mask),
+            input,
+            start_offset,
+            end_offset,
+            slice_ctx,
+            forwarded_opts,
             step_budget,
         )
     }
@@ -1066,7 +1125,7 @@ fn compute_node_first_set(
         }
         RxNode::Commit | RxNode::CommitRule => FirstInfo::barrier(),
         RxNode::ParamRef(_) => FirstInfo::from_set(FirstSet::any_nullable()),
-        RxNode::Backref(_) => FirstInfo {
+        RxNode::Backref(_) | RxNode::NamedBackref(_) => FirstInfo {
             set: FirstSet::any_nullable(),
             barrier_at_zero: true,
             may_error_at_zero: false,
@@ -1517,7 +1576,7 @@ fn collect_alt_first_sets(
 ) -> Result<(), RegexRuntimeError> {
     tick_budget(step_budget)?;
     match node {
-        RxNode::AltLongest(branches) => {
+        RxNode::AltLongest(branches) | RxNode::AltOrdered(branches) => {
             let bytes = branches
                 .len()
                 .saturating_mul(core::mem::size_of::<FirstSet>())
@@ -1566,7 +1625,6 @@ fn collect_alt_first_sets(
             out.insert(key, bsets);
         }
         RxNode::Seq(xs)
-        | RxNode::AltOrdered(xs)
         | RxNode::ConjOrdered { branches: xs, .. }
         | RxNode::ConjLongest { branches: xs, .. } => {
             for x in xs {
@@ -1710,6 +1768,29 @@ fn collect_alt_first_sets(
         _ => {}
     }
     Ok(())
+}
+
+/// Computes a conservative lead-byte [`FirstSet`] for a standalone, subrule-free
+/// and `<*>`-free [`RegexProgram`](super::RegexProgram) root AST.
+pub(super) fn compute_standalone_first_set(
+    root: &RxNode,
+    flags: RegexFlags,
+    step_budget: &mut usize,
+) -> Result<FirstSet, RegexRuntimeError> {
+    let empty_map = BTreeMap::new();
+    let info = compute_node_first_set(
+        root,
+        flags,
+        0,
+        &[],
+        &empty_map,
+        None,
+        &[],
+        &[],
+        &[],
+        step_budget,
+    )?;
+    Ok(info.set)
 }
 
 #[cfg(test)]

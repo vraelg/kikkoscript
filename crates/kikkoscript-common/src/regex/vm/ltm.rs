@@ -130,7 +130,7 @@ impl ProbeTask {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)] enum RestoreRuleMode { Prefix, AtomicPrefix, AtomicEndpoints }
-struct AltOrderedProbeState { table_id: u32, next_bi: u32, pos: usize, depth: usize, score: LtmScore }
+struct AltOrderedProbeState { table_id: u32, next_bi: u32, mask: Option<u64>, pos: usize, depth: usize, score: LtmScore }
 
 #[derive(Default)]
 struct AltLongestPrefixState {
@@ -190,7 +190,7 @@ struct QuantDfsFrame { cur_pos: usize, cur_score: LtmScore, count: usize, probed
 enum ProbeFrame {
     SeqCont { next_pc: Pc, depth: usize },
     RestoreFlags { prev_flags: RegexFlags },
-    RestoreRule { prev_flags: RegexFlags, prev_rid: RuleId, pushed_param: bool, saved_cut_alt: bool, saved_cut_rule: bool, mode: RestoreRuleMode },
+    RestoreRule { prev_flags: RegexFlags, prev_rid: RuleId, prev_pos_base: u32, prev_cap_base: u32, pushed_param: bool, saved_cut_alt: bool, saved_cut_rule: bool, mode: RestoreRuleMode },
     AtomicPick, PrefixToEndpoints, GoalPrefix,
     AltOrdered(Box<AltOrderedProbeState>), AltLongestPrefix(Box<AltLongestPrefixState>),
     ProtoPrefix(Box<ProtoPrefixState>), ConjOrdered(Box<ConjOrderedProbeState>),
@@ -307,9 +307,10 @@ impl<'a> Vm<'a> {
         while let Some(frame) = stack.pop() {
             match frame {
                 ProbeFrame::RestoreFlags { prev_flags } => self.flags = prev_flags,
-                ProbeFrame::RestoreRule { prev_flags, prev_rid, pushed_param, .. } => {
+                ProbeFrame::RestoreRule { prev_flags, prev_rid, prev_pos_base, prev_cap_base, pushed_param, .. } => {
                     if pushed_param { self.s.param_stack.pop(); }
                     self.flags = prev_flags; self.current_rule_id = prev_rid;
+                    self.pos_base = prev_pos_base as usize; self.cap_base = prev_cap_base as usize;
                 }
                 ProbeFrame::ConjOrdered(st) => self.rewind(st.mark),
                 ProbeFrame::ConjLongestPrefix(st) => self.rewind(st.mark),
@@ -376,8 +377,10 @@ impl<'a> Vm<'a> {
         let crule = self.module.rule(rid);
         let prev_flags = core::mem::replace(&mut self.flags, crule.flags);
         let prev_rid = core::mem::replace(&mut self.current_rule_id, rid);
+        let prev_pos_base = core::mem::replace(&mut self.pos_base, self.s.pos_trail.len()) as u32;
+        let prev_cap_base = core::mem::replace(&mut self.cap_base, self.s.cap_trail.len()) as u32;
         self.s.param_stack.push(param_frame);
-        stack.push(ProbeFrame::RestoreRule { prev_flags, prev_rid, pushed_param: true, saved_cut_alt: saved_cuts.0, saved_cut_rule: saved_cuts.1, mode });
+        stack.push(ProbeFrame::RestoreRule { prev_flags, prev_rid, prev_pos_base, prev_cap_base, pushed_param: true, saved_cut_alt: saved_cuts.0, saved_cut_rule: saved_cuts.1, mode });
         Ok(match mode {
             RestoreRuleMode::Prefix => ProbeTask::seq(crule.entry_pc, at.pos, at.depth + 1, at.score),
             RestoreRuleMode::AtomicPrefix | RestoreRuleMode::AtomicEndpoints => ProbeTask::ends(crule.entry_pc, at.pos, at.depth + 1, LtmScore { ambiguous: false, ..at.score }, true),
@@ -769,7 +772,7 @@ impl<'a> Vm<'a> {
                 Op::LitAsciiByte(_) | Op::Lit(_) | Op::AnyChar | Op::LogicalNewline | Op::NotNewline
                 | Op::Anchor(_) | Op::CharBuiltin(_) | Op::NegBuiltin(_) | Op::BuiltinOrRule { override_rid: None, .. }
                 | Op::SigSpace { ws_rid: None } | Op::Class(_) | Op::CompositeClass(_) | Op::MatchParam(_)
-                | Op::Backref(_) | Op::ParamEq { .. } | Op::CallBuiltinSubrule { .. } => {
+                | Op::Backref(_) | Op::NamedBackref(_) | Op::ParamEq { .. } | Op::CallBuiltinSubrule { .. } => {
                     let out = if self.diag_enabled { self.exec_atomic_op::<true, true>(op, pos)? } else { self.exec_atomic_op::<true, false>(op, pos)? };
                     match out {
                         AtomicOutcome::Matched { end, lit_kind } => {
@@ -805,10 +808,18 @@ impl<'a> Vm<'a> {
                     if !has_tail { return Ok(ProbeTask::prefix(Some((pos, score)))); }
                     pc = q.join_pc;
                 }
-                Op::Lookahead { positive, body_pc, join_pc } => {
+                Op::Lookahead { positive, has_named_br, body_pc, join_pc } => {
+                    if has_named_br {
+                        score.terminated = true;
+                        return Ok(ProbeTask::prefix(Some((pos, score))));
+                    }
                     return Ok(ProbeTask::SubLookahead { positive, body_pc, join_pc, at: ProbePos { pos, depth, score }, single_op });
                 }
                 Op::Lookbehind(lb_id) => {
+                    if self.module.lookbehinds[lb_id as usize].has_named_br {
+                        score.terminated = true;
+                        return Ok(ProbeTask::prefix(Some((pos, score))));
+                    }
                     return Ok(ProbeTask::SubLookbehind { lb_id, pos, depth, score, single_op });
                 }
                 Op::SigSpace { ws_rid: Some(rid) } => {
@@ -832,10 +843,26 @@ impl<'a> Vm<'a> {
                     return Ok(ProbeTask::seq(pc + 1, pos, depth, score));
                 }
                 Op::AltOrdered { table_id, join } => {
-                    let Some(&first_pc) = self.module.alt_tables[table_id as usize].branches.first() else { return Ok(ProbeTask::prefix(None)) };
+                    let tbl = &self.module.alt_tables[table_id as usize];
+                    if tbl.branches.is_empty() { return Ok(ProbeTask::prefix(None)); }
+                    let (first_bi, next_bi, mask) = if !self.diag_enabled && self.module.use_first_sets && !tbl.has_cut {
+                        if let Some(d64) = tbl.dispatch.as_deref() {
+                            let m = d64.survivors_mask(&self.input.as_bytes()[..self.match_end], pos);
+                            if m == 0 {
+                                return Ok(ProbeTask::prefix(None));
+                            }
+                            let bi = m.trailing_zeros() as usize;
+                            (bi, 0u32, Some(m & (m - 1)))
+                        } else {
+                            (0usize, 1u32, None)
+                        }
+                    } else {
+                        (0usize, 1u32, None)
+                    };
+                    let first_pc = tbl.branches[first_bi];
                     self.push_seq_cont(stack, single_op, join, depth)?;
                     self.charge_alloc(core::mem::size_of::<AltOrderedProbeState>())?;
-                    self.push_probe_frame(stack, ProbeFrame::AltOrdered(Box::new(AltOrderedProbeState { table_id, next_bi: 1, pos, depth, score })))?;
+                    self.push_probe_frame(stack, ProbeFrame::AltOrdered(Box::new(AltOrderedProbeState { table_id, next_bi, mask, pos, depth, score })))?;
                     return Ok(ProbeTask::seq(first_pc, pos, depth, score));
                 }
                 Op::AltLongest { table_id, join } => {
@@ -1076,6 +1103,14 @@ impl<'a> Vm<'a> {
                     stack.pop(); return Ok(Ok(ProbeTask::prefix(Some((end, cand)))));
                 }
                 let branches = &self.module.alt_tables[st.table_id as usize].branches;
+                if let Some(m) = st.mask.as_mut() {
+                    if *m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        *m &= *m - 1;
+                        return Ok(Ok(ProbeTask::seq(branches[bi], st.pos, st.depth, st.score)));
+                    }
+                    stack.pop(); return Ok(Ok(ProbeTask::prefix(None)));
+                }
                 if (st.next_bi as usize) < branches.len() {
                     let npc = branches[st.next_bi as usize]; st.next_bi += 1;
                     return Ok(Ok(ProbeTask::seq(npc, st.pos, st.depth, st.score)));
@@ -1194,9 +1229,10 @@ impl<'a> Vm<'a> {
                 _ => unreachable!(),
             },
             ProbeFrame::RestoreFlags { prev_flags } => { self.flags = prev_flags; ProbeTask::Deliver(ret) }
-            ProbeFrame::RestoreRule { prev_flags, prev_rid, pushed_param, saved_cut_alt, saved_cut_rule, mode } => {
+            ProbeFrame::RestoreRule { prev_flags, prev_rid, prev_pos_base, prev_cap_base, pushed_param, saved_cut_alt, saved_cut_rule, mode } => {
                 if pushed_param { self.s.param_stack.pop(); }
                 self.flags = prev_flags; self.current_rule_id = prev_rid;
+                self.pos_base = prev_pos_base as usize; self.cap_base = prev_cap_base as usize;
                 let fix = |(e, mut s): (usize, LtmScore)| { s.cut_alt = saved_cut_alt; s.cut_rule = saved_cut_rule; (e, s) };
                 match mode {
                     RestoreRuleMode::Prefix => { let ProbeRet::Prefix(opt) = ret else { unreachable!() }; ProbeTask::prefix(opt.map(fix)) }

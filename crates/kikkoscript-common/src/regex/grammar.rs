@@ -234,7 +234,7 @@ fn node_nullable(
         | RxNode::Lookbehind { .. }
         | RxNode::ParamEq { .. } => true,
         RxNode::ParamRef(_) => has_empty_arg,
-        RxNode::Backref(_) => true,
+        RxNode::Backref(_) | RxNode::NamedBackref(_) => true,
         RxNode::Literal(s) => s.is_empty(),
         RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => {
             if defined_rules.contains("ws") {
@@ -1121,6 +1121,7 @@ pub fn scan_grammar_highlights_prechecked(
         token_rid,
         &[],
         Some(&remap),
+        None,
         input,
         pos,
         limit,

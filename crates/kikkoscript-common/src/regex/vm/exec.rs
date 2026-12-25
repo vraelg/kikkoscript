@@ -200,13 +200,15 @@ struct RuleCallDiag {
 #[derive(Debug, Clone, Copy)]
 struct RuleCallFrame {
     rid: RuleId, call_flags: u8, prev_flags: RegexFlags, prev_record_pos: bool,
-    prev_rule_id: RuleId, prev_pos_base: u32, prev_pos_scope: u32, diag_idx: u32,
+    prev_record_named: bool, prev_rule_id: RuleId, prev_pos_base: u32, prev_cap_base: u32,
+    prev_pos_scope: u32, diag_idx: u32,
     start_pos: usize, return_target: CallReturnTarget, sub_mark: Mark, heights: OpenStackHeights,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum AltSource {
     Ordered { table_id: u32 },
+    OrderedMasked { table_id: u32, rem_mask: u64 },
     Longest { table_id: u32, ranked_start: u32, ranked_len: u32 },
     Proto { after_cand_pc: Pc, ranked_start: u32, ranked_len: u32 },
 }
@@ -288,7 +290,7 @@ pub(in crate::regex) struct VmScratch {
     lookahead_stack: Vec<LookaheadState>,
     sub_open: Vec<usize>, alt_open: Vec<usize>, pos_open: Vec<PosOpenEntry>,
     named_open: Vec<NamedOpenEntry>, flags_open: Vec<(RegexFlags, RegexFlags)>,
-    pub(super) cap_trail: Vec<(u32, usize, usize)>, pos_trail: Vec<PosEntry>,
+    pub(super) cap_trail: Vec<(u32, usize, usize)>, pub(super) pos_trail: Vec<PosEntry>,
     pub(super) child_trail: Vec<SpanNode>, alias_undo: Vec<usize>,
     pub(super) span_trail: Vec<HighlightSpan>, pub(super) param_stack: Vec<Option<Arc<[String]>>>,
     pub(super) ltm_scratch: LtmScratch, pub(super) dfa_scratch: Option<Box<DfaScratch>>,
@@ -366,9 +368,14 @@ impl VmScratch {
         (
             self.frames.as_ptr() as usize,
             self.frames.capacity(),
-            self.span_trail.as_ptr() as usize,
-            self.span_trail.capacity(),
+            self.sub_open.as_ptr() as usize,
+            self.sub_open.capacity(),
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::regex) fn span_trail_identity(&self) -> (usize, usize) {
+        (self.span_trail.as_ptr() as usize, self.span_trail.capacity())
     }
 }
 
@@ -377,19 +384,29 @@ impl VmScratch {
 enum StepControl { Next(Pc, usize), Unwind(MatchSignal) }
 enum SurvivorFilter { None, Single(usize), Mask(u64), ScanVec, All }
 
+#[inline]
+pub(super) fn is_rule_transparent(mask: Option<&[u64]>, rule_id: RuleId) -> bool {
+    let Some(words) = mask else { return false };
+    let idx = rule_id.0 as usize;
+    words.get(idx >> 6).is_some_and(|&w| ((w >> (idx & 63)) & 1) != 0)
+}
+
 /// Non-recursive explicit heap-stack bytecode VM executing [`BytecodeModule`].
 pub(super) struct Vm<'a> {
     pub(super) module: &'a BytecodeModule, pub(super) input: &'a str, pub(super) match_end: usize,
     pub(super) flags: RegexFlags, pub(super) step_budget: usize, pub(super) max_depth: usize,
     pub(super) rule_depth: usize, pub(super) alloc_budget: usize, pub(super) alloc_used: usize,
     pub(super) slice_ctx: SliceContext, pub(super) max_lookbehind_bytes: Option<usize>,
-    pub(super) current_rule_id: RuleId, pos_base: usize, active_pos_scope: u32,
-    next_pos_scope: u32, record_pos_in_flat: bool, cap_start_override: Option<usize>,
-    cap_end_override: Option<usize>, pub(super) trace: Vec<TraceEvent>, pub(super) furthest_pos: usize,
+    pub(super) current_rule_id: RuleId, pub(super) pos_base: usize, pub(super) cap_base: usize,
+    active_pos_scope: u32, next_pos_scope: u32, record_pos_in_flat: bool, record_named_in_flat: bool,
+    cap_start_override: Option<usize>, cap_end_override: Option<usize>,
+    pub(super) trace: Vec<TraceEvent>, pub(super) furthest_pos: usize,
     furthest_rule: u32, furthest_expected: OptExpected,
     pub(super) committed_fail: Option<CommittedFail>, pub(super) goal_fail: Option<SharedGoalFail>,
     goal_fail_seq: u64, commit_guard_count: u32, pub(super) suppress_failures: usize, pub(super) trace_enabled: bool,
-    pub(super) diag_enabled: bool, flat_spans: bool, pub(super) highlight_id_map: Option<&'a [Option<RuleId>]>,
+    pub(super) diag_enabled: bool, flat_spans: bool, pub(super) record_spans: bool,
+    pub(super) highlight_id_map: Option<&'a [Option<RuleId>]>,
+    pub(super) transparent_mask: Option<&'a [u64]>,
     pub(super) sub_vm_depth: usize, pub(super) s: VmScratch,
 }
 
@@ -410,12 +427,13 @@ impl<'a> Vm<'a> {
             module, input, match_end: input.len(), flags: rm.flags, step_budget: limits.step_budget,
             max_depth: limits.max_depth, rule_depth: 0, alloc_budget: limits.alloc_budget, alloc_used: 0,
             slice_ctx: SliceContext::full_document(), max_lookbehind_bytes: None, current_rule_id: start_rule,
-            pos_base: 0, active_pos_scope: 0, next_pos_scope: 1, record_pos_in_flat: rm.has_backrefs,
+            pos_base: 0, cap_base: 0, active_pos_scope: 0, next_pos_scope: 1,
+            record_pos_in_flat: rm.has_backrefs, record_named_in_flat: rm.has_named_backrefs,
             cap_start_override: None, cap_end_override: None, trace: Vec::new(),
             furthest_pos: 0, furthest_rule: rm.name_id, furthest_expected: None,
             committed_fail: None, goal_fail: None, goal_fail_seq: 0, commit_guard_count: 0, suppress_failures: 0,
-            trace_enabled: mode.trace, diag_enabled: mode.diag, flat_spans: mode.flat,
-            highlight_id_map: None, sub_vm_depth: 0, s,
+            trace_enabled: mode.trace, diag_enabled: mode.diag, flat_spans: mode.flat, record_spans: true,
+            highlight_id_map: None, transparent_mask: None, sub_vm_depth: 0, s,
         }
     }
 
@@ -426,7 +444,14 @@ impl<'a> Vm<'a> {
 
     #[inline(always)]
     fn dfa_input(&self, rule_depth: usize) -> DfaInput<'a> {
-        DfaInput { input: self.input, match_end: self.match_end, slice_ctx: self.slice_ctx, rule_depth, max_depth: self.max_depth }
+        DfaInput {
+            input: self.input,
+            match_end: self.match_end,
+            slice_ctx: self.slice_ctx,
+            rule_depth,
+            max_depth: self.max_depth,
+            sub_vm_depth: self.sub_vm_depth,
+        }
     }
 
     pub(super) fn into_scratch(mut self) -> VmScratch {
@@ -477,8 +502,9 @@ impl<'a> Vm<'a> {
     pub(super) fn reset_attempt(&mut self, rule_id: RuleId, clear_spans: bool) {
         let rule = self.module.rule(rule_id);
         self.flags = rule.flags; self.current_rule_id = rule_id; self.rule_depth = 0;
-        self.pos_base = 0; self.active_pos_scope = 0; self.next_pos_scope = 1;
+        self.pos_base = 0; self.cap_base = 0; self.active_pos_scope = 0; self.next_pos_scope = 1;
         self.record_pos_in_flat = rule.has_backrefs;
+        self.record_named_in_flat = rule.has_named_backrefs;
         self.cap_start_override = None; self.cap_end_override = None;
         self.commit_guard_count = 0;
         self.s.clear_attempt(clear_spans, false);
@@ -493,9 +519,11 @@ impl<'a> Vm<'a> {
         self.current_rule_id = cand_rid;
         self.rule_depth = 1;
         self.pos_base = 0;
+        self.cap_base = 0;
         self.active_pos_scope = 0;
         self.next_pos_scope = 1;
         self.record_pos_in_flat = rule.has_backrefs;
+        self.record_named_in_flat = rule.has_named_backrefs;
         self.cap_start_override = None;
         self.cap_end_override = None;
         self.commit_guard_count = 0;
@@ -619,7 +647,8 @@ impl<'a> Vm<'a> {
 
     #[inline]
     pub(super) fn push_highlight_span(&mut self, rule_id: RuleId, depth: usize, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
-        if start >= end { return Ok(()); }
+        if !self.record_spans || start >= end { return Ok(()); }
+        if is_rule_transparent(self.transparent_mask, rule_id) { return Ok(()); }
         let out_rid = match self.highlight_id_map {
             Some(remap) => match remap.get(rule_id.0 as usize).copied().flatten() { Some(rid) => rid, None => return Ok(()) },
             None => rule_id,
@@ -684,6 +713,33 @@ impl<'a> Vm<'a> {
 
     #[inline] fn current_backref_span(&self, index: usize) -> Option<(usize, usize)> { Self::latest_pos_slot(&self.s.pos_trail[self.pos_base..], self.active_pos_scope, u16::try_from(index).ok()?) }
     #[inline] fn current_backref(&self, index: usize) -> Option<&'a str> { let (s, e) = self.current_backref_span(index)?; self.input.get(s..e) }
+
+    #[inline]
+    fn current_named_backref_span(&mut self, name_id: u32) -> Result<Option<(usize, usize)>, RegexRuntimeError> {
+        let base = self.cap_base.min(self.s.cap_trail.len());
+        let mut scanned = 0usize;
+        let mut idx = self.s.cap_trail.len();
+        while idx > base {
+            idx -= 1;
+            scanned += 1;
+            if (scanned & 63) == 0 {
+                self.tick()?;
+            }
+            let (k_id, s, e) = self.s.cap_trail[idx];
+            if k_id == name_id {
+                return Ok(Some((s, e)));
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn current_named_backref(&mut self, name_id: u32) -> Result<Option<&'a str>, RegexRuntimeError> {
+        let Some((s, e)) = self.current_named_backref_span(name_id)? else {
+            return Ok(None);
+        };
+        Ok(self.input.get(s..e))
+    }
 
     pub(super) fn materialize_top_pos_slots(&mut self) -> Result<Vec<Option<(usize, usize)>>, RegexRuntimeError> {
         let Some(hi) = self.s.pos_trail.iter().filter(|e| e.scope_id == 0).map(|e| e.slot as usize).max() else { return Ok(Vec::new()); };
@@ -939,6 +995,17 @@ impl<'a> Vm<'a> {
         }
     }
 
+    fn format_opt_named_desc(&mut self, opt: Option<&str>, name_id: u32) -> Result<String, RegexRuntimeError> {
+        match opt {
+            Some(l) => self.format_sanitized_quoted(l),
+            None => {
+                let name = self.module.str_at(name_id);
+                self.charge_alloc(name.len().saturating_add(4))?;
+                Ok(format!("$<{}>", name))
+            }
+        }
+    }
+
     fn eval_goal_desc(&mut self, spec: &'a GoalDescSpec, open_slice: Option<(usize, usize)>) -> Result<String, RegexRuntimeError> {
         self.tick()?;
         match spec {
@@ -956,6 +1023,10 @@ impl<'a> Vm<'a> {
                 let opt = self.current_backref(*idx as usize);
                 self.format_opt_desc(opt, *idx)
             }
+            GoalDescSpec::NamedBackref(name_id) => {
+                let opt = self.current_named_backref(*name_id)?;
+                self.format_opt_named_desc(opt, *name_id)
+            }
             GoalDescSpec::Seq(items) => {
                 let frame_arc = self.s.param_stack.last().and_then(|o| o.as_ref()).cloned();
                 let (mut combined, mut combined_chars, mut all_lit) = (String::new(), 0usize, !items.is_empty());
@@ -965,6 +1036,7 @@ impl<'a> Vm<'a> {
                         GoalSeqItem::RawLit(id) => Some(self.module.str_at(*id)),
                         GoalSeqItem::Param(i) => frame_arc.as_deref().and_then(|f| f.get(*i as usize)).map(String::as_str),
                         GoalSeqItem::Backref(i) => self.current_backref(*i as usize),
+                        GoalSeqItem::NamedBackref(name_id) => self.current_named_backref(*name_id)?,
                         GoalSeqItem::Other(_) => None,
                     };
                     if let Some(s) = slice_opt {
@@ -996,6 +1068,10 @@ impl<'a> Vm<'a> {
                             GoalSeqItem::Backref(i) => {
                                 let opt = self.current_backref(*i as usize);
                                 self.format_opt_desc(opt, *i)?
+                            }
+                            GoalSeqItem::NamedBackref(name_id) => {
+                                let opt = self.current_named_backref(*name_id)?;
+                                self.format_opt_named_desc(opt, *name_id)?
                             }
                             GoalSeqItem::Other(sub) => self.eval_goal_desc(sub, None)?,
                         };
@@ -1275,6 +1351,21 @@ impl<'a> Vm<'a> {
                     None => { if DIAG && self.can_note_failure(pos) { self.note_failure_desc_unchecked(pos, format!("'{}'", sanitize_display_snippet(lit)))?; } AtomicOutcome::Fail }
                 });
             }
+            Op::NamedBackref(name_id) => {
+                if LTM {
+                    return Ok(AtomicOutcome::UnsetBackref);
+                }
+                let Some(lit) = self.current_named_backref(name_id)? else {
+                    if DIAG && self.can_note_failure(pos) {
+                        self.note_failure_desc_unchecked(pos, format!("$<{}>", self.module.str_at(name_id)))?;
+                    }
+                    return Ok(AtomicOutcome::Fail);
+                };
+                return Ok(match self.match_lit(lit, pos)? {
+                    Some(end) => AtomicOutcome::Matched { end, lit_kind: AtomicLitKind::NonLiteral },
+                    None => { if DIAG && self.can_note_failure(pos) { self.note_failure_desc_unchecked(pos, format!("'{}'", sanitize_display_snippet(lit)))?; } AtomicOutcome::Fail }
+                });
+            }
             Op::ParamEq { index, rhs_is_param, positive, rhs } => {
                 return Ok(if self.eval_param_eq(index, rhs_is_param, rhs, positive)? { AtomicOutcome::Matched { end: pos, lit_kind: AtomicLitKind::ZeroWidth } } else { AtomicOutcome::Fail });
             }
@@ -1357,9 +1448,11 @@ impl<'a> Vm<'a> {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn alloc_lookbehind_vm(
-        eng: &Vm<'a>, rem_depth: usize, pos: usize, has_backref: bool,
-        lb_params: Vec<Option<Arc<[String]>>>, lb_pos: Vec<PosEntry>, scratch: VmScratch,
+        eng: &Vm<'a>, rem_depth: usize, pos: usize, has_backref: bool, has_named_br: bool,
+        lb_params: Vec<Option<Arc<[String]>>>, lb_pos: Vec<PosEntry>,
+        lb_caps: Vec<(u32, usize, usize)>, scratch: VmScratch,
     ) -> Box<Vm<'a>> {
         let mut sub = Box::new(Vm::with_scratch(
             eng.module, eng.input, eng.current_rule_id,
@@ -1372,7 +1465,9 @@ impl<'a> Vm<'a> {
         sub.slice_ctx = eng.slice_ctx;
         sub.s.param_stack = lb_params;
         sub.record_pos_in_flat = eng.record_pos_in_flat || has_backref;
+        sub.record_named_in_flat = eng.record_named_in_flat || has_named_br;
         sub.s.pos_trail = lb_pos;
+        sub.s.cap_trail = lb_caps;
         sub.suppress_failures = 1;
         sub.sub_vm_depth = eng.sub_vm_depth.saturating_add(1);
         sub
@@ -1429,6 +1524,26 @@ impl<'a> Vm<'a> {
             }
         }
         let needed_pos = lb_pos.len();
+        let mut lb_caps: Vec<(u32, usize, usize)> = Vec::new();
+        if meta.has_named_br {
+            let base = self.cap_base.min(self.s.cap_trail.len());
+            let mut seen_names: BTreeSet<u32> = BTreeSet::new();
+            let mut scanned = 0usize;
+            let mut idx = self.s.cap_trail.len();
+            while idx > base {
+                idx -= 1;
+                scanned += 1;
+                if (scanned & 63) == 0 { self.tick()?; }
+                let (k_id, s, e) = self.s.cap_trail[idx];
+                if !seen_names.contains(&k_id) {
+                    let btree_cost = core::mem::size_of::<u32>().saturating_add(24);
+                    self.charge_alloc(vec_push_delta_bytes(&lb_caps).saturating_add(btree_cost))?;
+                    seen_names.insert(k_id);
+                    lb_caps.push((k_id, s, e));
+                }
+            }
+        }
+        let needed_caps = lb_caps.len();
         let mut lb_params = match self.s.param_stack.last().cloned().flatten() {
             Some(frame) => { self.charge_alloc(core::mem::size_of::<Option<Arc<[String]>>>())?; vec![Some(frame)] }
             None => Vec::new(),
@@ -1437,15 +1552,17 @@ impl<'a> Vm<'a> {
         let mut try_start = |eng: &mut Vm<'a>, start: usize| -> Result<bool, RegexRuntimeError> {
             eng.tick()?;
             let mut sub = Self::alloc_lookbehind_vm(
-                eng, rem_depth, pos, meta.max_br.is_some(),
+                eng, rem_depth, pos, meta.max_br.is_some(), meta.has_named_br,
                 core::mem::take(&mut lb_params), core::mem::take(&mut lb_pos),
-                core::mem::take(&mut *sub_scratch),
+                core::mem::take(&mut lb_caps), core::mem::take(&mut *sub_scratch),
             );
             let res = sub.run_sub_region::<false, false, false>(meta.body_pc, start, Some(pos));
             eng.step_budget = sub.step_budget;
             let sub_alloc = sub.alloc_used;
             sub.s.pos_trail.truncate(needed_pos);
+            sub.s.cap_trail.truncate(needed_caps);
             lb_pos = core::mem::take(&mut sub.s.pos_trail);
+            lb_caps = core::mem::take(&mut sub.s.cap_trail);
             lb_params = core::mem::take(&mut sub.s.param_stack);
             *sub_scratch = sub.into_scratch();
             eng.charge_alloc(sub_alloc)?;
@@ -1555,15 +1672,17 @@ impl<'a> Vm<'a> {
         self.cap_start_override = None; self.cap_end_override = None;
         let prev_rule_id = core::mem::replace(&mut self.current_rule_id, rid);
         let prev_pos_base = core::mem::replace(&mut self.pos_base, sub_mark.pos_len as usize) as u32;
+        let prev_cap_base = core::mem::replace(&mut self.cap_base, sub_mark.cap_len as usize) as u32;
         let prev_pos_scope = core::mem::replace(&mut self.active_pos_scope, 0);
         self.next_pos_scope = 1;
         let prev_record_pos = core::mem::replace(&mut self.record_pos_in_flat, rule.has_backrefs);
+        let prev_record_named = core::mem::replace(&mut self.record_named_in_flat, rule.has_named_backrefs);
         self.rule_depth += 1;
         self.s.param_stack.push(eval_args);
         if negated || ws_wrapper { self.suppress_failures += 1; }
         let heights = self.open_heights();
         self.s.call_stack.push(RuleCallFrame {
-            rid, call_flags, prev_flags, prev_record_pos, prev_rule_id, prev_pos_base, prev_pos_scope, diag_idx, start_pos: pos, return_target, sub_mark, heights,
+            rid, call_flags, prev_flags, prev_record_pos, prev_record_named, prev_rule_id, prev_pos_base, prev_cap_base, prev_pos_scope, diag_idx, start_pos: pos, return_target, sub_mark, heights,
         });
         self.s.frames.push(Frame::RuleCall { call_idx });
         self.s.sub_open.push(fidx);
@@ -1575,8 +1694,10 @@ impl<'a> Vm<'a> {
         self.truncate_open_heights(s.heights, false);
         if (s.call_flags & (CALL_FLAG_NEGATED | CALL_FLAG_WS_WRAPPER)) != 0 { self.suppress_failures -= 1; }
         self.rule_depth -= 1; self.s.param_stack.pop();
-        self.pos_base = s.prev_pos_base as usize; self.active_pos_scope = s.prev_pos_scope;
-        self.next_pos_scope = s.sub_mark.next_pos_scope; self.record_pos_in_flat = s.prev_record_pos;
+        self.pos_base = s.prev_pos_base as usize; self.cap_base = s.prev_cap_base as usize;
+        self.active_pos_scope = s.prev_pos_scope;
+        self.next_pos_scope = s.sub_mark.next_pos_scope;
+        self.record_pos_in_flat = s.prev_record_pos; self.record_named_in_flat = s.prev_record_named;
         self.flags = s.prev_flags; self.cap_start_override = s.sub_mark.cap_start();
         self.cap_end_override = s.sub_mark.cap_end(); self.current_rule_id = s.prev_rule_id;
     }
@@ -1712,6 +1833,11 @@ impl<'a> Vm<'a> {
             let ne = sub_ce.unwrap_or(pos).clamp(ns, pos);
             if FLAT {
                 self.s.pos_trail.truncate(s.sub_mark.pos_len as usize);
+                self.s.cap_trail.truncate(s.sub_mark.cap_len as usize);
+                if self.record_named_in_flat {
+                    let rule_name_id = self.module.rule(s.rid).name_id;
+                    self.push_cap(rule_name_id, ns, ne)?;
+                }
                 self.push_highlight_span(s.rid, self.rule_depth + 1, ns, ne)?;
             } else {
                 self.finish_rule_call_cst(TRACE, s, ns, ne)?;
@@ -2078,11 +2204,12 @@ impl<'a> Vm<'a> {
         let Frame::Alt { idx } = self.s.frames[alt_frame_idx] else { unreachable!() };
         let af = &mut self.s.alt_stack[idx as usize];
         af.body_matched = true;
-        let total = match af.source {
-            AltSource::Ordered { table_id } => self.module.alt_tables[table_id as usize].branches.len(),
-            AltSource::Longest { ranked_len, .. } | AltSource::Proto { ranked_len, .. } => ranked_len as usize,
+        let has_more = match af.source {
+            AltSource::Ordered { table_id } => (af.next_idx as usize) < self.module.alt_tables[table_id as usize].branches.len(),
+            AltSource::OrderedMasked { rem_mask, .. } => rem_mask != 0,
+            AltSource::Longest { ranked_len, .. } | AltSource::Proto { ranked_len, .. } => af.next_idx < ranked_len,
         };
-        let can_tail_pop = is_top && (self.flags.ratchet || (af.next_idx as usize) >= total) && cur_mark == af.mark;
+        let can_tail_pop = is_top && (self.flags.ratchet || !has_more) && cur_mark == af.mark;
         let diag_idx = af.diag_idx;
         if DIAG {
             let (scf, sgf) = if diag_idx != DIAG_NONE {
@@ -2113,6 +2240,16 @@ impl<'a> Vm<'a> {
                         advance(self);
                         return Ok(Some(StepControl::Next(next_pc, af.start_pos)));
                     }
+                }
+                AltSource::OrderedMasked { table_id, rem_mask } if rem_mask != 0 => {
+                    let bi = rem_mask.trailing_zeros() as usize;
+                    let next_mask = rem_mask & (rem_mask - 1);
+                    let next_pc = self.module.alt_tables[table_id as usize].branches[bi];
+                    let slot = &mut self.s.alt_stack[idx as usize];
+                    slot.source = AltSource::OrderedMasked { table_id, rem_mask: next_mask };
+                    slot.body_matched = false;
+                    slot.k_cut_alt = false;
+                    return Ok(Some(StepControl::Next(next_pc, af.start_pos)));
                 }
                 AltSource::Longest { table_id, ranked_start, ranked_len } if af.next_idx < ranked_len => {
                     let bi = self.s.ranked_buf[(ranked_start + af.next_idx) as usize];
@@ -2346,7 +2483,9 @@ impl<'a> Vm<'a> {
         if ops[join as usize] != Op::Return { return None; }
         let dfa_id = self.module.alt_tables[table_id as usize].dfa_id?;
         let dfa = &self.module.ltm_dfas[dfa_id as usize];
-        (dfa.all_ascii_mode && self.rule_depth.saturating_add(dfa.max_call_depth as usize) <= self.max_depth)
+        (dfa.all_ascii_mode
+            && self.rule_depth.saturating_add(dfa.max_call_depth as usize) <= self.max_depth
+            && !(dfa.uses_sub_vm && self.sub_vm_depth >= MAX_SUB_VM_DEPTH))
             .then_some((table_id, dfa_id))
     }
 
@@ -3374,7 +3513,7 @@ impl<'a> Vm<'a> {
             Op::LitAsciiByte(_) | Op::Lit(_) | Op::AnyChar | Op::LogicalNewline | Op::NotNewline
             | Op::Anchor(_) | Op::CharBuiltin(_) | Op::NegBuiltin(_) | Op::BuiltinOrRule { override_rid: None, .. }
             | Op::SigSpace { ws_rid: None } | Op::Class(_) | Op::CompositeClass(_) | Op::MatchParam(_)
-            | Op::Backref(_) | Op::ParamEq { .. } | Op::CallBuiltinSubrule { .. } => match self.exec_atomic_op::<false, DIAG>(op, pos)? {
+            | Op::Backref(_) | Op::NamedBackref(_) | Op::ParamEq { .. } | Op::CallBuiltinSubrule { .. } => match self.exec_atomic_op::<false, DIAG>(op, pos)? {
                 AtomicOutcome::Matched { end, .. } => StepControl::Next(pc + 1, end),
                 AtomicOutcome::Fail | AtomicOutcome::UnsetBackref => StepControl::Unwind(MatchSignal::Fail),
             },
@@ -3449,10 +3588,32 @@ impl<'a> Vm<'a> {
                 }
                 StepControl::Next(pc + 1, pos)
             }
-            Op::NamedCapBegin { name_id, .. } => { if !FLAT { self.exec_named_cap_begin(name_id, pos)?; } StepControl::Next(pc + 1, pos) }
-            Op::NamedCapEnd(_) => { if !FLAT { self.exec_named_cap_end(pos)?; } StepControl::Next(pc + 1, pos) }
+            Op::NamedCapBegin { name_id, .. } => { if !FLAT || self.record_named_in_flat { self.exec_named_cap_begin(name_id, pos)?; } StepControl::Next(pc + 1, pos) }
+            Op::NamedCapEnd(_) => { if !FLAT || self.record_named_in_flat { self.exec_named_cap_end(pos)?; } StepControl::Next(pc + 1, pos) }
             Op::AltOrdered { table_id, join } => {
-                let Some(&first_pc) = self.module.alt_tables[table_id as usize].branches.first() else { return Ok(Ok(StepControl::Unwind(MatchSignal::Fail))); };
+                let tbl = &self.module.alt_tables[table_id as usize];
+                if tbl.branches.is_empty() { return Ok(Ok(StepControl::Unwind(MatchSignal::Fail))); }
+                if !TRACE && !DIAG && self.module.use_first_sets && !tbl.has_cut {
+                    if let Some(d64) = tbl.dispatch.as_deref() {
+                        let mask = d64.survivors_mask(&self.input.as_bytes()[..self.match_end], pos);
+                        if mask == 0 {
+                            return Ok(Ok(StepControl::Unwind(MatchSignal::Fail)));
+                        }
+                        let first_bi = mask.trailing_zeros() as usize;
+                        let rem_mask = mask & (mask - 1);
+                        let first_pc = tbl.branches[first_bi];
+                        if rem_mask == 0 {
+                            return Ok(Ok(StepControl::Next(first_pc, pos)));
+                        }
+                        self.push_alt_frame(AltFrame {
+                            source: AltSource::OrderedMasked { table_id, rem_mask },
+                            join, next_idx: 0, diag_idx: DIAG_NONE, start_pos: pos,
+                            mark: self.mark(), body_matched: false, k_cut_alt: false,
+                        })?;
+                        return Ok(Ok(StepControl::Next(first_pc, pos)));
+                    }
+                }
+                let first_pc = tbl.branches[0];
                 let diag_idx = self.push_alt_diag::<DIAG>()?;
                 self.push_alt_frame(AltFrame { source: AltSource::Ordered { table_id }, join, next_idx: 1, diag_idx, start_pos: pos, mark: self.mark(), body_matched: false, k_cut_alt: false })?;
                 StepControl::Next(first_pc, pos)
@@ -3508,7 +3669,7 @@ impl<'a> Vm<'a> {
                 let is_greedy = self.module.quants[qid as usize].mode == QuantMode::Greedy;
                 if let Some(npc) = self.enter_quant_comp(qid, 0, pos, is_greedy)? { StepControl::Next(npc, pos) } else { StepControl::Unwind(MatchSignal::Fail) }
             }
-            Op::Lookahead { positive, body_pc, join_pc } => StepControl::Next(self.exec_lookahead(DIAG, positive, body_pc, join_pc, pos)?, pos),
+            Op::Lookahead { positive, body_pc, join_pc, .. } => StepControl::Next(self.exec_lookahead(DIAG, positive, body_pc, join_pc, pos)?, pos),
             Op::CallRule { rid, flags, args_start, args_len } => {
                 let args = self.module.rule_args_slice(args_start, args_len);
                 if let Some(ep) = self.enter_rule_call::<TRACE, DIAG>(rid, flags, CallArgs::Explicit(args), pos, CallReturnTarget::Pc(pc + 1))? { StepControl::Next(ep, pos) }
@@ -3568,10 +3729,14 @@ impl<'a> Vm<'a> {
         let crule = self.module.rule(cid);
         let prev_flags = core::mem::replace(&mut self.flags, crule.flags);
         let prev_rid = core::mem::replace(&mut self.current_rule_id, cid);
+        let prev_pos_base = core::mem::replace(&mut self.pos_base, self.s.pos_trail.len());
+        let prev_cap_base = core::mem::replace(&mut self.cap_base, self.s.cap_trail.len());
         let fwd = self.s.param_stack.last().cloned().flatten();
         self.s.param_stack.push(fwd);
         let probed = self.probe_declarative_prefix(crule.entry_pc, pos, self.rule_depth + 1, LtmScore::zero());
-        self.s.param_stack.pop(); self.flags = prev_flags; self.current_rule_id = prev_rid; self.rewind(pm);
+        self.s.param_stack.pop();
+        self.pos_base = prev_pos_base; self.cap_base = prev_cap_base;
+        self.flags = prev_flags; self.current_rule_id = prev_rid; self.rewind(pm);
         Ok(probed?.map(|(_, sc)| sc))
     }
 }

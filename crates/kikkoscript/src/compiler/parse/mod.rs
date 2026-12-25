@@ -11,7 +11,13 @@ use crate::{
         Span, SpanKey, Spanned,
     },
     compat::*,
-    compiler::syntax::Syntax,
+    compiler::{
+        interface::{
+            grammar_rules_cost_capped, ExternalModuleGrammars, GrammarRuleSchemas,
+            ModuleGrammarSchemas, MAX_GRAMMAR_SCHEMA_BUDGET,
+        },
+        syntax::Syntax,
+    },
     construct::{
         symbol::SharedSymbol,
         token::{OpSpacing, ResIden, ResOp, TokenTree},
@@ -141,6 +147,26 @@ impl Prec {
 
 const MAX_PARSE_DEPTH: usize = 128;
 
+#[derive(Debug, Default)]
+pub(super) struct ModuleSchemaFrame {
+    pub(super) is_private_by_default: bool,
+    pub(super) has_pub: bool,
+    pub(super) pub_entries: Vec<(String, String)>,
+    pub(super) local_bound_names: HashSet<String>,
+}
+
+#[derive(Debug)]
+enum SchemaUndo {
+    Grammar(String, Option<GrammarRuleSchemas>),
+    Module(String, Option<Arc<ModuleGrammarSchemas>>),
+}
+
+#[derive(Debug)]
+pub(super) enum ParsedExprSchema {
+    Grammar(GrammarRuleSchemas),
+    Module(Arc<ModuleGrammarSchemas>),
+}
+
 #[derive(Debug)]
 pub struct Parser {
     /// Symbols with the same name are interned.
@@ -161,9 +187,26 @@ pub struct Parser {
     /// Monotonic counter for parser-synthesized hygienic binders (e.g. `|?>`).
     synth_counter: usize,
     /// Static rule schemas recorded for in-scope `grammar Name do ... end`
-    /// declarations so `actions Eval for Name do ... end` can synthesize
-    /// heterogeneous, statically typed per-rule reducers.
-    grammar_schemas: HashMap<String, BTreeMap<String, crate::common::regex::RuleSchema>>,
+    /// declarations and imported grammars so `actions Eval for Name do ... end`
+    /// can synthesize heterogeneous, statically typed per-rule reducers.
+    grammar_schemas: HashMap<String, GrammarRuleSchemas>,
+    /// Static grammar-schema trees for in-scope module bindings (`use mod`,
+    /// inline `m = mod do ... end`, REPL/std open modules).
+    module_grammars: HashMap<String, Arc<ModuleGrammarSchemas>>,
+    /// Static grammar-schema trees for sibling file modules that are only
+    /// accessible via explicit `use <mod>` / `use <mod>.{ ... }`.
+    hidden_module_grammars: HashMap<String, Arc<ModuleGrammarSchemas>>,
+    /// Stack of enclosing module export frames (root file/block + inline `mod` blocks).
+    module_frames: Vec<ModuleSchemaFrame>,
+    /// Nesting depth of non-module `do ... end` blocks inside the current module frame.
+    non_mod_block_depth: usize,
+    /// Undo log restoring `grammar_schemas` / `module_grammars` on block/module exit.
+    schema_undo: Vec<SchemaUndo>,
+    /// Schema of the most recently parsed anonymous `grammar do ... end` or
+    /// `mod do ... end` expression, keyed by its AST span for immediate `x = ...` binding.
+    last_expr_schema: Option<(SpanKey, ParsedExprSchema)>,
+    /// Remaining schema-cloning budget guarding against alias/re-export blowup.
+    schema_budget: usize,
     /// Per-slice memoization for barless `match do ... end` lookahead in
     /// `parse_match`, keyed by `(slice_ptr, slice_len, first_span_key, last_span_key, scrut_start)`
     /// so distinct token slices never collide even across temporary slice allocations,
@@ -227,6 +270,25 @@ impl Parser {
         token_tree: Spanned<TokenTree>,
         symbols: &mut HashMap<String, SharedSymbol>,
     ) -> Result<Spanned<AST>, Syntax> {
+        Self::parse_with_symbols_and_grammars(
+            token_tree,
+            symbols,
+            ExternalModuleGrammars::default(),
+            false,
+        )
+        .map(|(ast, _)| ast)
+    }
+
+    /// Parses a token tree with pre-populated external grammar schemas (from
+    /// compiled dependency interfaces, open prelude/REPL environments, and
+    /// sibling modules) and returns both the parsed AST and this module's
+    /// exported grammar schema tree.
+    pub(crate) fn parse_with_symbols_and_grammars(
+        token_tree: Spanned<TokenTree>,
+        symbols: &mut HashMap<String, SharedSymbol>,
+        external_grammars: ExternalModuleGrammars,
+        is_private_by_default: bool,
+    ) -> Result<(Spanned<AST>, ModuleGrammarSchemas), Syntax> {
         let taken = core::mem::take(symbols);
         let mut symbol_names = vec![String::new(); taken.len()];
         for (name, &id) in &taken {
@@ -235,6 +297,13 @@ impl Parser {
             }
             symbol_names[id.0] = name.clone();
         }
+        let grammar_schemas: HashMap<String, GrammarRuleSchemas> =
+            external_grammars.open_grammars.into_iter().collect();
+        let module_grammars: HashMap<String, Arc<ModuleGrammarSchemas>> =
+            external_grammars.open_modules.into_iter().collect();
+        let hidden_module_grammars: HashMap<String, Arc<ModuleGrammarSchemas>> =
+            external_grammars.hidden_modules.into_iter().collect();
+
         let mut parser = Parser {
             symbols: taken,
             symbol_names,
@@ -242,17 +311,540 @@ impl Parser {
             in_type_expr: false,
             in_pattern: false,
             synth_counter: 0,
-            grammar_schemas: HashMap::new(),
+            grammar_schemas,
+            module_grammars,
+            hidden_module_grammars,
+            module_frames: vec![ModuleSchemaFrame {
+                is_private_by_default,
+                ..Default::default()
+            }],
+            non_mod_block_depth: 0,
+            schema_undo: Vec::new(),
+            last_expr_schema: None,
+            schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             barless_match_cache: HashMap::new(),
         };
 
         let result = match &token_tree.item {
-            TokenTree::Block(lines) => parser.parse_block(lines, &token_tree.span),
+            TokenTree::Block(lines) => {
+                parser.parse_block_in_current_frame(lines, &token_tree.span)
+            }
             _ => parser.rule_prefix(&token_tree),
         };
 
+        let exported_res = match result {
+            Ok(ast) => {
+                let root_frame = parser.module_frames.pop().unwrap_or_default();
+                parser
+                    .finish_module_frame(root_frame, &token_tree.span)
+                    .map(|exported| (ast, exported))
+            }
+            Err(err) => Err(err),
+        };
+
         *symbols = parser.symbols;
-        result
+        exported_res
+    }
+
+    /// Advances past zero or more tightly-attached `:flag` grammar adverbs
+    /// immediately following `grammar` at `trees[start]`.
+    pub(super) fn skip_grammar_adverbs(trees: &[Spanned<TokenTree>], start: usize) -> usize {
+        let mut idx = start + 1;
+        while let Some(tok) = trees.get(idx) {
+            if matches!(&tok.item, TokenTree::Lit(Lit::Keyword(_))) {
+                let prev = &trees[idx - 1];
+                if prev.span.same_source(&tok.span) && prev.span.end() == tok.span.start() {
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        idx
+    }
+
+    /// Recognizes `grammar[:flag]* [Name] <Block>` starting at `start` (where
+    /// `trees[start]` is `TokenTree::Iden("grammar")`) and returns the index of
+    /// the body `TokenTree::Block`.
+    pub(super) fn grammar_header_block_idx(
+        trees: &[Spanned<TokenTree>],
+        start: usize,
+    ) -> Option<usize> {
+        let after_adverbs = Self::skip_grammar_adverbs(trees, start);
+        if matches!(
+            trees.get(after_adverbs).map(|t| &t.item),
+            Some(TokenTree::Block(_))
+        ) {
+            Some(after_adverbs)
+        } else if matches!(
+            trees.get(after_adverbs).map(|t| &t.item),
+            Some(TokenTree::Label(_) | TokenTree::Iden(_))
+        ) && matches!(
+            trees.get(after_adverbs + 1).map(|t| &t.item),
+            Some(TokenTree::Block(_))
+        ) {
+            Some(after_adverbs + 1)
+        } else {
+            None
+        }
+    }
+
+    /// Recognizes `actions <Name> for <seg>[.<seg>]* <Block>` starting at
+    /// `start` (where `trees[start]` is `TokenTree::Iden("actions")`) and
+    /// returns the index of the body `TokenTree::Block`.
+    pub(super) fn actions_header_block_idx(
+        trees: &[Spanned<TokenTree>],
+        start: usize,
+    ) -> Option<usize> {
+        if !matches!(
+            trees.get(start + 1).map(|t| &t.item),
+            Some(TokenTree::Label(_) | TokenTree::Iden(_))
+        ) {
+            return None;
+        }
+        if !matches!(
+            trees.get(start + 2).map(|t| &t.item),
+            Some(TokenTree::Iden(kw)) if kw == "for"
+        ) {
+            return None;
+        }
+        if !matches!(
+            trees.get(start + 3).map(|t| &t.item),
+            Some(TokenTree::Label(_) | TokenTree::Iden(_))
+        ) {
+            return None;
+        }
+        let mut idx = start + 4;
+        while matches!(
+            trees.get(idx).map(|t| &t.item),
+            Some(TokenTree::Op(op, spacing)) if op == "." && (spacing.is_tight() || spacing.is_synthetic())
+        ) {
+            if !matches!(
+                trees.get(idx + 1).map(|t| &t.item),
+                Some(TokenTree::Label(_) | TokenTree::Iden(_))
+            ) {
+                return None;
+            }
+            idx += 2;
+        }
+        if matches!(trees.get(idx).map(|t| &t.item), Some(TokenTree::Block(_))) {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn debit_budget(budget: &mut usize, cost: usize, span: &Span) -> Result<(), Syntax> {
+        if cost > *budget {
+            return Err(Syntax::error(
+                "Grammar schema budget exceeded (too many grammar rules, aliases, or re-exports)",
+                span,
+            ));
+        }
+        *budget -= cost;
+        Ok(())
+    }
+
+    pub(super) fn debit_schema_budget(&mut self, cost: usize, span: &Span) -> Result<(), Syntax> {
+        Self::debit_budget(&mut self.schema_budget, cost, span)
+    }
+
+    /// Runs `f` inside an isolated lexical grammar-schema scope (used by
+    /// non-module `do ... end` blocks, lambdas, function clauses, `if`
+    /// branches, `match`/`handle`/`restart` arms, and `defer` bodies) so inner
+    /// grammar bindings and parameter shadows never leak into the enclosing scope.
+    pub(super) fn with_lexical_schema_scope<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Syntax>,
+    ) -> Result<T, Syntax> {
+        let undo_mark = self.schema_undo.len();
+        self.non_mod_block_depth += 1;
+        self.last_expr_schema = None;
+        let res = f(self);
+        self.non_mod_block_depth -= 1;
+        self.unwind_schema_undo(undo_mark);
+        self.last_expr_schema = None;
+        res
+    }
+
+    #[inline]
+    fn should_record_undo(&self) -> bool {
+        self.non_mod_block_depth > 0 || self.module_frames.len() > 1
+    }
+
+    pub(super) fn set_local_grammar(&mut self, name: String, schema: GrammarRuleSchemas) {
+        let record_undo = self.should_record_undo();
+        if let Some(prev_mod) = self.module_grammars.remove(&name) {
+            if record_undo {
+                self.schema_undo
+                    .push(SchemaUndo::Module(name.clone(), Some(prev_mod)));
+            }
+        }
+        let prev = self.grammar_schemas.insert(name.clone(), schema);
+        if record_undo {
+            self.schema_undo.push(SchemaUndo::Grammar(name.clone(), prev));
+        }
+        if self.non_mod_block_depth == 0 {
+            if let Some(frame) = self.module_frames.last_mut() {
+                frame.local_bound_names.insert(name);
+            }
+        }
+    }
+
+    pub(super) fn set_local_module(&mut self, name: String, schemas: Arc<ModuleGrammarSchemas>) {
+        let record_undo = self.should_record_undo();
+        if let Some(prev_gram) = self.grammar_schemas.remove(&name) {
+            if record_undo {
+                self.schema_undo
+                    .push(SchemaUndo::Grammar(name.clone(), Some(prev_gram)));
+            }
+        }
+        let prev = self.module_grammars.insert(name.clone(), schemas);
+        if record_undo {
+            self.schema_undo.push(SchemaUndo::Module(name.clone(), prev));
+        }
+        if self.non_mod_block_depth == 0 {
+            if let Some(frame) = self.module_frames.last_mut() {
+                frame.local_bound_names.insert(name);
+            }
+        }
+    }
+
+    pub(super) fn shadow_local_value(&mut self, name: &str) {
+        let record_undo = self.should_record_undo();
+        if let Some(prev_gram) = self.grammar_schemas.remove(name) {
+            if record_undo {
+                self.schema_undo
+                    .push(SchemaUndo::Grammar(name.to_string(), Some(prev_gram)));
+            }
+        }
+        if let Some(prev_mod) = self.module_grammars.remove(name) {
+            if record_undo {
+                self.schema_undo
+                    .push(SchemaUndo::Module(name.to_string(), Some(prev_mod)));
+            }
+        }
+        if self.non_mod_block_depth == 0 {
+            if let Some(frame) = self.module_frames.last_mut() {
+                frame.local_bound_names.remove(name);
+            }
+        }
+    }
+
+    pub(super) fn shadow_symbol(&mut self, sym: SharedSymbol) {
+        if let Some(name) = self.symbol_name(sym).map(str::to_string) {
+            self.shadow_local_value(&name);
+        }
+    }
+
+    pub(super) fn shadow_pattern_symbols(&mut self, pat: &Pattern<SharedSymbol>) {
+        let mut stack = vec![pat];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Pattern::Symbol(sym) => {
+                    self.shadow_symbol(*sym);
+                }
+                Pattern::As(alias, inner) => {
+                    self.shadow_symbol(alias.item);
+                    stack.push(&inner.item);
+                }
+                Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+                    stack.push(&inner.item);
+                }
+                Pattern::Tuple(elems) | Pattern::Or(elems) => {
+                    for e in elems {
+                        stack.push(&e.item);
+                    }
+                }
+                Pattern::List { head, rest } => {
+                    for e in head {
+                        stack.push(&e.item);
+                    }
+                    if let Some(r) = rest {
+                        stack.push(&r.item);
+                    }
+                }
+                Pattern::Record { fields, .. } => {
+                    for (_, p) in fields {
+                        stack.push(&p.item);
+                    }
+                }
+                Pattern::Wildcard | Pattern::Lit(_) => {}
+            }
+        }
+    }
+
+    pub(super) fn unwind_schema_undo(&mut self, mark: usize) {
+        while self.schema_undo.len() > mark {
+            match self.schema_undo.pop().unwrap() {
+                SchemaUndo::Grammar(name, Some(prev)) => {
+                    self.grammar_schemas.insert(name, prev);
+                }
+                SchemaUndo::Grammar(name, None) => {
+                    self.grammar_schemas.remove(&name);
+                }
+                SchemaUndo::Module(name, Some(prev)) => {
+                    self.module_grammars.insert(name, prev);
+                }
+                SchemaUndo::Module(name, None) => {
+                    self.module_grammars.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// Bills `schema_budget` for sharing a [`GrammarRuleSchemas`] handle and
+    /// returns an O(1) `Arc`-shared clone.
+    pub(super) fn bill_grammar_schema(
+        &mut self,
+        gs: &GrammarRuleSchemas,
+        span: &Span,
+    ) -> Result<GrammarRuleSchemas, Syntax> {
+        let cost = grammar_rules_cost_capped(gs, self.schema_budget.saturating_add(1));
+        self.debit_schema_budget(cost, span)?;
+        Ok(Arc::clone(gs))
+    }
+
+    /// Bills `schema_budget` for sharing a [`ModuleGrammarSchemas`] handle and
+    /// returns an O(1) `Arc`-shared clone.
+    pub(super) fn bill_module_schemas(
+        &mut self,
+        ms: &Arc<ModuleGrammarSchemas>,
+        span: &Span,
+    ) -> Result<Arc<ModuleGrammarSchemas>, Syntax> {
+        let cap = self.schema_budget.saturating_add(1);
+        let cost = ms.cost_capped(cap, 0).unwrap_or(cap);
+        self.debit_schema_budget(cost, span)?;
+        Ok(Arc::clone(ms))
+    }
+
+    pub(super) fn finish_module_frame(
+        &mut self,
+        frame: ModuleSchemaFrame,
+        span: &Span,
+    ) -> Result<ModuleGrammarSchemas, Syntax> {
+        let mut out = ModuleGrammarSchemas::default();
+        let explicit_pub = frame.is_private_by_default || frame.has_pub;
+        let entries: Vec<(String, String)> = if explicit_pub {
+            frame
+                .pub_entries
+                .into_iter()
+                .filter(|(local, _)| frame.local_bound_names.contains(local))
+                .collect()
+        } else {
+            let mut bound: Vec<String> = frame.local_bound_names.into_iter().collect();
+            bound.sort();
+            bound
+                .into_iter()
+                .map(|name| (name.clone(), name))
+                .collect()
+        };
+        for (local_name, exported_name) in entries {
+            if let Some(gs) = self.grammar_schemas.get(&local_name).map(Arc::clone) {
+                let shared = self.bill_grammar_schema(&gs, span)?;
+                out.nested.remove(&exported_name);
+                out.grammars.insert(exported_name, shared);
+            } else if let Some(ms) = self
+                .module_grammars
+                .get(&local_name)
+                .filter(|m| !m.is_empty())
+                .map(Arc::clone)
+            {
+                let shared = self.bill_module_schemas(&ms, span)?;
+                out.grammars.remove(&exported_name);
+                out.nested.insert(exported_name, shared);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn lookup_grammar_schema(&self, path: &[&str]) -> Option<&GrammarRuleSchemas> {
+        let (&first, rest) = path.split_first()?;
+        if rest.is_empty() {
+            return self.grammar_schemas.get(first);
+        }
+        let mut cur = self.module_grammars.get(first)?;
+        for &seg in &rest[..rest.len() - 1] {
+            cur = cur.nested.get(seg)?;
+        }
+        cur.grammars.get(*rest.last()?)
+    }
+
+    pub(super) fn lookup_module_grammars(
+        &self,
+        path: &[&str],
+    ) -> Option<&Arc<ModuleGrammarSchemas>> {
+        let (&first, rest) = path.split_first()?;
+        let mut cur = self.module_grammars.get(first)?;
+        for &seg in rest {
+            cur = cur.nested.get(seg)?;
+        }
+        Some(cur)
+    }
+
+    pub(super) fn lookup_use_target(
+        &self,
+        root: &str,
+        path: &[Spanned<String>],
+    ) -> Option<&Arc<ModuleGrammarSchemas>> {
+        let mut cur = self
+            .module_grammars
+            .get(root)
+            .or_else(|| self.hidden_module_grammars.get(root))?;
+        for seg in path {
+            cur = cur.nested.get(&seg.item)?;
+        }
+        Some(cur)
+    }
+
+    /// Looks up a grammar schema by dotted path, bills `schema_budget`, and
+    /// returns an O(1) `Arc`-shared handle in a single lookup.
+    pub(super) fn lookup_and_bill_grammar_schema(
+        &mut self,
+        path: &[&str],
+        span: &Span,
+    ) -> Result<Option<GrammarRuleSchemas>, Syntax> {
+        let Some(gs) = self.lookup_grammar_schema(path).map(Arc::clone) else {
+            return Ok(None);
+        };
+        self.bill_grammar_schema(&gs, span).map(Some)
+    }
+
+    /// Looks up a non-empty module schema tree by dotted path, bills
+    /// `schema_budget`, and returns an O(1) `Arc`-shared handle in a single lookup.
+    pub(super) fn lookup_and_bill_module_schemas(
+        &mut self,
+        path: &[&str],
+        span: &Span,
+    ) -> Result<Option<Arc<ModuleGrammarSchemas>>, Syntax> {
+        let Some(ms) = self
+            .lookup_module_grammars(path)
+            .filter(|m| !m.is_empty())
+            .map(Arc::clone)
+        else {
+            return Ok(None);
+        };
+        self.bill_module_schemas(&ms, span).map(Some)
+    }
+
+    /// Looks up a non-empty `use` target module schema tree, bills
+    /// `schema_budget`, and returns an O(1) `Arc`-shared handle in a single lookup.
+    pub(super) fn lookup_and_bill_use_target(
+        &mut self,
+        root: &str,
+        path: &[Spanned<String>],
+        span: &Span,
+    ) -> Result<Option<Arc<ModuleGrammarSchemas>>, Syntax> {
+        let Some(ms) = self
+            .lookup_use_target(root, path)
+            .filter(|m| !m.is_empty())
+            .map(Arc::clone)
+        else {
+            return Ok(None);
+        };
+        self.bill_module_schemas(&ms, span).map(Some)
+    }
+
+    pub(super) fn extract_ast_dotted_path(&self, mut ast: &AST) -> Option<Vec<String>> {
+        let mut rev_segs = Vec::new();
+        loop {
+            match ast {
+                AST::Sugar(Sugar::Group(inner)) => ast = &inner.item,
+                AST::Base(Base::Field(base, field)) => {
+                    rev_segs.push(field.clone());
+                    ast = &base.item;
+                }
+                AST::Base(Base::Symbol(sym)) => {
+                    rev_segs.push(self.symbol_name(*sym)?.to_string());
+                    rev_segs.reverse();
+                    return Some(rev_segs);
+                }
+                AST::Base(Base::Label(_, name)) => {
+                    rev_segs.push(name.clone());
+                    rev_segs.reverse();
+                    return Some(rev_segs);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn simple_pattern_symbol(mut pat: &Pattern<SharedSymbol>) -> Option<SharedSymbol> {
+        loop {
+            match pat {
+                Pattern::Symbol(sym) => return Some(*sym),
+                Pattern::Typed(inner, _) => pat = &inner.item,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Records grammar/module schemas for a single parsed assignment chain
+    /// `pats[0] = pats[1] = ... = rhs` (never descending into nested `Assign`
+    /// nodes already handled inside `rhs`).
+    ///
+    /// In KikkoScript, every assignment expression `pat = expr` evaluates to
+    /// `()` (`Ty::Unit`), so only the innermost pattern `pats.last()` receives
+    /// `rhs`'s value (and grammar/module schema), while every outer target
+    /// receives `()` and shadows any prior schema without erasing or
+    /// double-charging inner bindings.
+    pub(super) fn record_assign_schema(
+        &mut self,
+        pats: &[Spanned<Pattern<SharedSymbol>>],
+        rhs: &Spanned<AST>,
+    ) -> Result<(), Syntax> {
+        let rhs_key = rhs.span.key();
+        let stashed = if self
+            .last_expr_schema
+            .as_ref()
+            .is_some_and(|(k, _)| *k == rhs_key)
+        {
+            self.last_expr_schema.take().map(|(_, s)| s)
+        } else {
+            self.last_expr_schema = None;
+            None
+        };
+
+        let Some((innermost_pat, outer_pats)) = pats.split_last() else {
+            return Ok(());
+        };
+
+        if let Some(expr_schema) = stashed {
+            if let Some(sym) = Self::simple_pattern_symbol(&innermost_pat.item) {
+                if let Some(name) = self.symbol_name(sym).map(str::to_string) {
+                    match expr_schema {
+                        ParsedExprSchema::Grammar(gs) => self.set_local_grammar(name, gs),
+                        ParsedExprSchema::Module(ms) => self.set_local_module(name, ms),
+                    }
+                }
+            } else {
+                self.shadow_pattern_symbols(&innermost_pat.item);
+            }
+        } else if let Some(path) = self.extract_ast_dotted_path(&rhs.item) {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            if let Some(sym) = Self::simple_pattern_symbol(&innermost_pat.item) {
+                if let Some(name) = self.symbol_name(sym).map(str::to_string) {
+                    if let Some(gs) = self.lookup_and_bill_grammar_schema(&refs, &rhs.span)? {
+                        self.set_local_grammar(name, gs);
+                    } else if let Some(ms) =
+                        self.lookup_and_bill_module_schemas(&refs, &rhs.span)?
+                    {
+                        self.set_local_module(name, ms);
+                    } else {
+                        self.shadow_local_value(&name);
+                    }
+                }
+            } else {
+                self.shadow_pattern_symbols(&innermost_pat.item);
+            }
+        } else {
+            self.shadow_pattern_symbols(&innermost_pat.item);
+        }
+
+        for pat in outer_pats.iter().rev() {
+            self.shadow_pattern_symbols(&pat.item);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -403,6 +995,15 @@ impl Parser {
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
         span: &Span,
     ) -> Result<Spanned<AST>, Syntax> {
+        self.with_lexical_schema_scope(|p| p.parse_block_in_current_frame(lines, span))
+    }
+
+    #[inline(never)]
+    pub(super) fn parse_block_in_current_frame(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
         let mut phasers = Vec::new();
         let mut idx = 0usize;
         while idx < lines.len() && Self::block_phaser_keyword(&lines[idx].item).is_some() {
@@ -516,6 +1117,13 @@ impl Parser {
             in_pattern: false,
             synth_counter: 0,
             grammar_schemas: HashMap::new(),
+            module_grammars: HashMap::new(),
+            hidden_module_grammars: HashMap::new(),
+            module_frames: Vec::new(),
+            non_mod_block_depth: 0,
+            schema_undo: Vec::new(),
+            last_expr_schema: None,
+            schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             barless_match_cache: HashMap::new(),
         };
         let mut cur = Cursor::at(ty_tokens, 0);
@@ -740,32 +1348,38 @@ impl Parser {
                 }
                 _ => {}
             }
-            let guard = match guard_slice {
-                Some(gs) => {
-                    let mut gi = 0;
-                    let mut gi_cur = Cursor::at(gs, gi);
-                    let g = self.expr(&mut gi_cur, Prec::None)?;
-                    gi = gi_cur.idx;
-                    if gi < gs.len() {
-                        return Err(Syntax::error(
-                            &format!("Unexpected trailing token in `if` guard of `{}`", fn_name),
-                            &gs[gi].span,
-                        ));
-                    }
-                    Some(g)
+            let (guard, body) = self.with_lexical_schema_scope(|p| {
+                for pat in &pats {
+                    p.shadow_pattern_symbols(&pat.item);
                 }
-                None => None,
-            };
-            let mut rhs_idx = 0;
-            let mut rhs_idx_cur = Cursor::at(rhs_slice, rhs_idx);
-            let body = self.expr(&mut rhs_idx_cur, Prec::None)?;
-            rhs_idx = rhs_idx_cur.idx;
-            if rhs_idx < rhs_slice.len() {
-                return Err(Syntax::error(
-                    &format!("Unexpected trailing token in body of `{}`", fn_name),
-                    &rhs_slice[rhs_idx].span,
-                ));
-            }
+                let guard = match guard_slice {
+                    Some(gs) => {
+                        let mut gi = 0;
+                        let mut gi_cur = Cursor::at(gs, gi);
+                        let g = p.expr(&mut gi_cur, Prec::None)?;
+                        gi = gi_cur.idx;
+                        if gi < gs.len() {
+                            return Err(Syntax::error(
+                                &format!("Unexpected trailing token in `if` guard of `{}`", fn_name),
+                                &gs[gi].span,
+                            ));
+                        }
+                        Some(g)
+                    }
+                    None => None,
+                };
+                let mut rhs_idx = 0;
+                let mut rhs_idx_cur = Cursor::at(rhs_slice, rhs_idx);
+                let body = p.expr(&mut rhs_idx_cur, Prec::None)?;
+                rhs_idx = rhs_idx_cur.idx;
+                if rhs_idx < rhs_slice.len() {
+                    return Err(Syntax::error(
+                        &format!("Unexpected trailing token in body of `{}`", fn_name),
+                        &rhs_slice[rhs_idx].span,
+                    ));
+                }
+                Ok((guard, body))
+            })?;
             parsed_clauses.push((pats, guard, body, line.span.clone()));
         }
 
@@ -854,6 +1468,7 @@ impl Parser {
             }
             None => base_pat,
         };
+        self.shadow_local_value(fn_name);
         Ok(Spanned::new(
             AST::Base(Base::Assign(Box::new(lhs_pat), Box::new(fn_body))),
             full_span,
@@ -1758,6 +2373,11 @@ impl Parser {
             }
         };
         if let Some(outermost) = outer_spans.into_iter().next() {
+            if let Some((key, _)) = &mut self.last_expr_schema {
+                if *key == inner.span.key() {
+                    *key = outermost.key();
+                }
+            }
             inner.span = outermost;
         }
         Ok(inner)
@@ -1991,31 +2611,12 @@ impl Parser {
             self.parse_record_decl(cur, false)
         } else if !self.in_type_expr
             && iden == "grammar"
-            && (matches!(cur.trees.get(cur.idx + 1).map(|t| &t.item), Some(TokenTree::Block(_)))
-                || (matches!(
-                    cur.trees.get(cur.idx + 1).map(|t| &t.item),
-                    Some(TokenTree::Label(_) | TokenTree::Iden(_))
-                ) && matches!(
-                    cur.trees.get(cur.idx + 2).map(|t| &t.item),
-                    Some(TokenTree::Block(_))
-                )))
+            && Self::grammar_header_block_idx(cur.trees, cur.idx).is_some()
         {
             self.parse_grammar(cur)
         } else if !self.in_type_expr
             && iden == "actions"
-            && matches!(
-                cur.trees.get(cur.idx + 1).map(|t| &t.item),
-                Some(TokenTree::Label(_) | TokenTree::Iden(_))
-            )
-            && matches!(
-                cur.trees.get(cur.idx + 2).map(|t| &t.item),
-                Some(TokenTree::Iden(kw)) if kw == "for"
-            )
-            && matches!(
-                cur.trees.get(cur.idx + 3).map(|t| &t.item),
-                Some(TokenTree::Label(_) | TokenTree::Iden(_))
-            )
-            && matches!(cur.trees.get(cur.idx + 4).map(|t| &t.item), Some(TokenTree::Block(_)))
+            && Self::actions_header_block_idx(cur.trees, cur.idx).is_some()
         {
             self.parse_actions(cur)
         } else {
@@ -2030,7 +2631,14 @@ impl Parser {
                 Some(ResIden::Warn) => self.parse_raise(cur, true),
                 Some(ResIden::Restart) => self.parse_restart(cur),
                 Some(ResIden::Defer) => self.parse_defer(cur),
-                Some(ResIden::Mut) => self.parse_mut(cur),
+                Some(ResIden::Mut) => {
+                    let ast = self.parse_mut(cur)?;
+                    if let AST::Base(Base::DeclareMut(pat, _)) = &ast.item {
+                        self.shadow_pattern_symbols(&pat.item);
+                    }
+                    self.last_expr_schema = None;
+                    Ok(ast)
+                }
                 Some(ResIden::If) => self.parse_if(cur),
                 Some(ResIden::Match) => self.parse_match(cur),
                 Some(ResIden::Mod) => self.parse_mod(cur),

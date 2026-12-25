@@ -1,15 +1,47 @@
 use alloc::{
+    boxed::Box,
+    collections::BTreeSet,
     format,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 use crate::error::RegexCompileError;
 use super::{
-    ast::{annotate_conj_metadata, node_has_backref, RegexFlags, RegexProgram},
+    ast::{
+        annotate_conj_metadata, node_builtin_backref_mask, node_builtin_call_mask,
+        node_contains_proto_dispatch, node_contains_subrules, node_has_backref,
+        node_has_lookahead, node_has_lookbehind, node_has_named_backref, RegexFlags,
+        RegexProgram, StandaloneCompiled,
+    },
+    compiled::compute_standalone_first_set,
     parser::RxParser,
     types::{RegexMatch, RegexRuntimeError},
-    vm::{atoms::next_unit_end_budgeted, compile_single_program_bounded},
+    vm::{
+        advance_to_first_set_candidate,
+        atoms::next_unit_end_budgeted,
+        compile_single_program_bounded, compile_single_program_bounded_with_size, BytecodeModule,
+        VmScratch,
+    },
 };
+
+const EAGER_STANDALONE_STEP_CAP: usize = 65_536;
+const EAGER_STANDALONE_ALLOC_CAP: usize = 256 * 1024;
+
+enum StandaloneModule<'a> {
+    Borrowed(&'a BytecodeModule),
+    Owned(Box<BytecodeModule>),
+}
+
+impl<'a> StandaloneModule<'a> {
+    #[inline]
+    fn as_ref(&self) -> &BytecodeModule {
+        match self {
+            StandaloneModule::Borrowed(m) => m,
+            StandaloneModule::Owned(m) => m,
+        }
+    }
+}
 
 // -----------------------------------------------------------------------------
 
@@ -128,6 +160,8 @@ impl RegexProgram {
             in_capture_markers: 0,
             in_bracket_group: 0,
             next_pos_slot: 0,
+            bound_named_caps: BTreeSet::new(),
+            bound_named_trail: Vec::new(),
         };
         let mut root = parser.parse_alt(None).map_err(RegexCompileError::new)?;
         parser.skip_ws_and_comments();
@@ -140,14 +174,70 @@ impl RegexProgram {
         }
         annotate_conj_metadata(&mut root);
         let has_backrefs = node_has_backref(&root);
-        Ok(RegexProgram {
+        let has_named_backrefs = node_has_named_backref(&root);
+        let builtin_br_mask = if has_named_backrefs {
+            node_builtin_backref_mask(&root)
+        } else {
+            0
+        };
+        let builtin_call_mask = node_builtin_call_mask(&root);
+        let has_proto_dispatch = node_contains_proto_dispatch(&root);
+        let has_subrules = node_contains_subrules(&root);
+        let has_lookbehind = node_has_lookbehind(&root);
+        let has_lookahead = node_has_lookahead(&root);
+        let can_cache_standalone = params.is_empty() && !has_proto_dispatch && !has_subrules;
+        let mut prog = RegexProgram {
             source: pattern.to_string(),
             flags,
             sym_literal: sym_literal.map(str::to_string),
             params: params.to_vec(),
             has_backrefs,
+            has_named_backrefs,
+            builtin_br_mask,
+            builtin_call_mask,
+            has_subrules,
+            has_proto_dispatch,
+            has_lookbehind,
+            has_lookahead,
             root,
-        })
+            standalone_bc: None,
+            standalone_first: None,
+        };
+        if can_cache_standalone {
+            let mut eager_steps = EAGER_STANDALONE_STEP_CAP;
+            if let Ok((module, compiled_bytes)) = compile_single_program_bounded_with_size(
+                &prog,
+                "<regex>",
+                &mut eager_steps,
+                Some(EAGER_STANDALONE_ALLOC_CAP),
+            ) {
+                prog.standalone_bc = Some(Arc::new(StandaloneCompiled {
+                    module,
+                    compiled_bytes,
+                }));
+            }
+            let mut first_steps = EAGER_STANDALONE_STEP_CAP;
+            if let Ok(fs) = compute_standalone_first_set(&prog.root, prog.flags, &mut first_steps) {
+                prog.standalone_first = Some(fs);
+            }
+        }
+        Ok(prog)
+    }
+
+    fn resolve_standalone_module(
+        &self,
+        step_budget: &mut usize,
+        max_alloc_bytes: usize,
+    ) -> Result<StandaloneModule<'_>, RegexRuntimeError> {
+        if let Some(sc) = &self.standalone_bc {
+            if sc.compiled_bytes > max_alloc_bytes {
+                return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
+            }
+            return Ok(StandaloneModule::Borrowed(&sc.module));
+        }
+        let module =
+            compile_single_program_bounded(self, "<regex>", step_budget, Some(max_alloc_bytes))?;
+        Ok(StandaloneModule::Owned(Box::new(module)))
     }
 
     /// Searches `input` from the beginning for the first match.
@@ -184,8 +274,10 @@ impl RegexProgram {
         if offset > input.len() || !input.is_char_boundary(offset) {
             return Ok(None);
         }
-        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_alloc_bytes))?;
-        module.match_standalone_at(input, offset, step_budget, max_alloc_bytes)
+        let module = self.resolve_standalone_module(step_budget, max_alloc_bytes)?;
+        module
+            .as_ref()
+            .match_standalone_at(input, offset, step_budget, max_alloc_bytes)
     }
 
     /// Searches `input` forward starting at UTF-8 byte offset `start_offset`
@@ -202,8 +294,14 @@ impl RegexProgram {
         if start_offset > input.len() || !input.is_char_boundary(start_offset) {
             return Ok(None);
         }
-        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_alloc_bytes))?;
-        module.find_standalone_from(input, start_offset, step_budget, max_alloc_bytes)
+        let module = self.resolve_standalone_module(step_budget, max_alloc_bytes)?;
+        module.as_ref().find_standalone_from(
+            input,
+            start_offset,
+            self.standalone_first,
+            step_budget,
+            max_alloc_bytes,
+        )
     }
 
     /// Finds all non-overlapping matches in `input`.
@@ -223,15 +321,33 @@ impl RegexProgram {
         step_budget: &mut usize,
         max_output_bytes: usize,
     ) -> Result<Vec<RegexMatch>, RegexRuntimeError> {
-        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_output_bytes))?;
+        let module = self.resolve_standalone_module(step_budget, max_output_bytes)?;
+        let bc = module.as_ref();
+        let mut scratch = VmScratch::default();
         let mut out = Vec::new();
         let mut pos = 0usize;
         let mut alloc_used = 0usize;
         while pos <= input.len() {
+            if let Some(fs) = self.standalone_first {
+                match advance_to_first_set_candidate(
+                    input,
+                    pos,
+                    fs,
+                    self.flags.ascii,
+                    step_budget,
+                )? {
+                    Some(next_pos) => pos = next_pos,
+                    None => break,
+                }
+            }
             let rem_alloc = max_output_bytes.saturating_sub(alloc_used);
-            if let Some(m) =
-                module.match_standalone_spans_at(input, pos, step_budget, rem_alloc)?
-            {
+            if let Some(m) = bc.match_standalone_spans_at_with_scratch(
+                input,
+                pos,
+                step_budget,
+                rem_alloc,
+                &mut scratch,
+            )? {
                 let mut item_bytes = m.m_end.saturating_sub(m.m_start).saturating_add(128);
                 for &(k, s, e) in &m.cap_trail {
                     item_bytes = item_bytes.saturating_add(k.len() + (e - s) + 48);
@@ -310,15 +426,33 @@ impl RegexProgram {
         step_budget: &mut usize,
         max_output_bytes: usize,
     ) -> Result<String, RegexRuntimeError> {
-        let module = compile_single_program_bounded(self, "<regex>", step_budget, Some(max_output_bytes))?;
+        let module = self.resolve_standalone_module(step_budget, max_output_bytes)?;
+        let bc = module.as_ref();
+        let mut scratch = VmScratch::default();
         let mut out = String::with_capacity(input.len().min(max_output_bytes).min(4096));
         let mut cursor = 0usize;
         let mut pos = 0usize;
         while pos <= input.len() {
+            if let Some(fs) = self.standalone_first {
+                match advance_to_first_set_candidate(
+                    input,
+                    pos,
+                    fs,
+                    self.flags.ascii,
+                    step_budget,
+                )? {
+                    Some(next_pos) => pos = next_pos,
+                    None => break,
+                }
+            }
             let rem_alloc = max_output_bytes.saturating_sub(out.len());
-            if let Some(m) =
-                module.match_standalone_spans_at(input, pos, step_budget, rem_alloc)?
-            {
+            if let Some(m) = bc.match_standalone_spans_at_with_scratch(
+                input,
+                pos,
+                step_budget,
+                rem_alloc,
+                &mut scratch,
+            )? {
                 let replace_start = m.m_start.max(cursor);
                 let prefix_len = replace_start.saturating_sub(cursor);
                 if out.len().saturating_add(prefix_len) > max_output_bytes {

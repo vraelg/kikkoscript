@@ -310,50 +310,58 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let mut saw_named_arrow = allow_mut_assign;
         let lhs_prec = Prec::Lambda.left().unwrap_or(Prec::End);
-        let body = loop {
-            let arrow_span = cur
-                .trees
-                .get(cur.idx)
-                .map(|t| t.span.clone())
-                .unwrap_or_else(|| cur.last_span());
-            if self.depth + all_params.len() >= super::MAX_PARSE_DEPTH {
-                return Err(Syntax::error(
-                    &format!(
-                        "Maximum expression nesting depth ({}) exceeded",
-                        super::MAX_PARSE_DEPTH
-                    ),
-                    &arrow_span,
-                ));
+        let body = self.with_lexical_schema_scope(|p| {
+            for pat in &all_params {
+                p.shadow_pattern_symbols(&pat.item);
             }
-            cur.idx += 1; // move past `->`
-            if cur.idx < cur.trees.len()
-                && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "->")
-            {
-                all_params.push(Spanned::new(
-                    Pattern::Lit(crate::common::Lit::Unit),
-                    cur.trees[cur.idx].span.clone(),
-                ));
-                continue;
+            loop {
+                let arrow_span = cur
+                    .trees
+                    .get(cur.idx)
+                    .map(|t| t.span.clone())
+                    .unwrap_or_else(|| cur.last_span());
+                if p.depth + all_params.len() >= super::MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            super::MAX_PARSE_DEPTH
+                        ),
+                        &arrow_span,
+                    ));
+                }
+                cur.idx += 1; // move past `->`
+                if cur.idx < cur.trees.len()
+                    && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "->")
+                {
+                    all_params.push(Spanned::new(
+                        Pattern::Lit(crate::common::Lit::Unit),
+                        cur.trees[cur.idx].span.clone(),
+                    ));
+                    continue;
+                }
+                let prev_depth = p.depth;
+                p.depth = p.depth.saturating_add(all_params.len());
+                let next_res = p.expr(cur, lhs_prec);
+                p.depth = prev_depth;
+                let next_lhs = next_res?;
+                if cur.idx < cur.trees.len()
+                    && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "->")
+                {
+                    let more = p.extract_lambda_params(next_lhs)?;
+                    for pat in &more {
+                        p.shadow_pattern_symbols(&pat.item);
+                    }
+                    all_params.extend(more);
+                    saw_named_arrow = true;
+                    continue;
+                }
+                let prev_depth = p.depth;
+                p.depth = p.depth.saturating_add(all_params.len());
+                let body_res = p.finish_lambda_body(next_lhs, cur, saw_named_arrow);
+                p.depth = prev_depth;
+                break body_res;
             }
-            let prev_depth = self.depth;
-            self.depth = self.depth.saturating_add(all_params.len());
-            let next_res = self.expr(cur, lhs_prec);
-            self.depth = prev_depth;
-            let next_lhs = next_res?;
-            if cur.idx < cur.trees.len()
-                && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "->")
-            {
-                let more = self.extract_lambda_params(next_lhs)?;
-                all_params.extend(more);
-                saw_named_arrow = true;
-                continue;
-            }
-            let prev_depth = self.depth;
-            self.depth = self.depth.saturating_add(all_params.len());
-            let body_res = self.finish_lambda_body(next_lhs, cur, saw_named_arrow);
-            self.depth = prev_depth;
-            break body_res?;
-        };
+        })?;
         let mut out = body;
         for pat in all_params.into_iter().rev() {
             let combined = Span::combine(&pat.span, &out.span);
@@ -409,6 +417,7 @@ impl Parser {
             }
             break next_lhs;
         };
+        self.record_assign_schema(&pats, &rhs)?;
         let mut acc = rhs;
         for pat in pats.into_iter().rev() {
             let combined = Span::combine(&pat.span, &acc.span);

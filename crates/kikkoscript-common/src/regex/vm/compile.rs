@@ -7,12 +7,13 @@ use super::{
         GoalDescSpec, GoalMeta, GoalSeqItem, LookbehindMeta, Op, Pc, QuantSpec, RepeatAtom,
         RuleMeta, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT, CALL_FLAG_ZERO_WIDTH,
     },
-    ltm_dfa::{compile_dfa_site, DfaSiteKind, LtmDfa, MAX_DFA_BYTES},
+    ltm_dfa::{compile_dfa_site, DfaCompileCache, DfaSiteKind, LtmDfa, MAX_DFA_BYTES},
 };
 use crate::regex::{
     ast::{
-        builtin_class_name, describe_expected_atom, max_backref_index, sanitize_display_snippet,
-        BuiltinClass, CharAtom, QuantMode, RegexFlags, RegexProgram, RuleArg, RxNode,
+        builtin_class_name, describe_expected_atom, max_backref_index_budgeted,
+        node_has_named_backref_budgeted, sanitize_display_snippet, BuiltinClass, CharAtom,
+        QuantMode, RegexFlags, RegexProgram, RuleArg, RxNode,
     },
     compiled::{CompiledRule, FirstSet},
     types::{RegexRuntimeError, RuleId},
@@ -28,6 +29,9 @@ struct Compiler<'a> {
     fast_quant_sub_dedup: BTreeMap<FastQuantSubKey, Pc>,
     alt_first_sets: Option<&'a BTreeMap<(RuleId, usize), Vec<FirstSet>>>,
     alt_dfa_sites: Vec<AltDfaSite<'a>>,
+    cur_rule_builtin_br_mask: u32,
+    cur_rule_has_backrefs: bool,
+    cur_rule_has_named_backrefs: bool,
     step_budget: &'a mut usize,
     tick_stride: usize,
     ticks: usize,
@@ -68,7 +72,8 @@ impl<'a> Compiler<'a> {
                 ws_rule, use_first_sets, return_pc: 0,
             },
             str_dedup: BTreeMap::new(), lit_dedup: BTreeMap::new(), fast_quant_sub_dedup: BTreeMap::new(), alt_first_sets,
-            alt_dfa_sites: Vec::new(),
+            alt_dfa_sites: Vec::new(), cur_rule_builtin_br_mask: 0,
+            cur_rule_has_backrefs: false, cur_rule_has_named_backrefs: false,
             step_budget, tick_stride: tick_stride.max(1), ticks: 0, alloc_budget, alloc_used: map_bytes,
         })
     }
@@ -109,6 +114,13 @@ impl<'a> Compiler<'a> {
         Ok(pc)
     }
 
+    #[inline]
+    fn builtin_needs_named_cap(&self, cls: BuiltinClass) -> bool {
+        cls != BuiltinClass::Ws
+            && (self.cur_rule_builtin_br_mask & (1u32 << (cls as u32))) != 0
+            && !self.module.name_to_id.contains_key(builtin_class_name(cls))
+    }
+
     fn stateless_fast_quant_key(&self, node: &RxNode) -> Option<FastQuantSubKey> {
         let RxNode::Quant { body, min, max, mode, sep: None, trailing_sep, body_backtracks, .. } = node else {
             return None;
@@ -121,7 +133,13 @@ impl<'a> Compiler<'a> {
             RxNode::AnyChar => (1, 0),
             RxNode::NotNewline => (2, 0),
             RxNode::CharBuiltin(c) if c.is_single_char() => (3, *c as u32),
-            RxNode::Builtin(c) if c.is_single_char() && !self.module.name_to_id.contains_key(builtin_class_name(*c)) => (3, *c as u32),
+            RxNode::Builtin(c)
+                if c.is_single_char()
+                    && !self.module.name_to_id.contains_key(builtin_class_name(*c))
+                    && !self.builtin_needs_named_cap(*c) =>
+            {
+                (3, *c as u32)
+            }
             RxNode::NegBuiltin(c) if c.is_single_char() => (4, *c as u32),
             _ => return None,
         };
@@ -191,7 +209,13 @@ impl<'a> Compiler<'a> {
             RxNode::AnyChar => Some(RepeatAtom::AnyChar),
             RxNode::NotNewline => Some(RepeatAtom::NotNewline),
             RxNode::CharBuiltin(c) if c.is_single_char() => Some(RepeatAtom::CharBuiltin(*c)),
-            RxNode::Builtin(c) if c.is_single_char() && !self.module.name_to_id.contains_key(builtin_class_name(*c)) => Some(RepeatAtom::CharBuiltin(*c)),
+            RxNode::Builtin(c)
+                if c.is_single_char()
+                    && !self.module.name_to_id.contains_key(builtin_class_name(*c))
+                    && !self.builtin_needs_named_cap(*c) =>
+            {
+                Some(RepeatAtom::CharBuiltin(*c))
+            }
             RxNode::NegBuiltin(c) if c.is_single_char() => Some(RepeatAtom::NegBuiltin(*c)),
             RxNode::Class(cs) => Some(RepeatAtom::Class(self.push_char_set(cs)?)),
             RxNode::CompositeClass(cc) => Some(RepeatAtom::CompositeClass(self.push_composite_class(cc)?)),
@@ -207,6 +231,7 @@ impl<'a> Compiler<'a> {
             }
             RxNode::ParamRef(i) => Ok(GoalDescSpec::Param(to_u16(*i)?)),
             RxNode::Backref(i) => Ok(GoalDescSpec::Backref(to_u16(*i)?)),
+            RxNode::NamedBackref(name) => Ok(GoalDescSpec::NamedBackref(self.intern_str(name)?)),
             RxNode::Literal(s) => Ok(GoalDescSpec::Static(self.intern_str(&format!("'{}'", sanitize_display_snippet(s)))?)),
             other if is_open => {
                 let atom_desc = match describe_expected_atom(other) { Some(d) => Some(self.intern_str(&d)?), None => None };
@@ -217,11 +242,13 @@ impl<'a> Compiler<'a> {
                 self.charge_alloc(xs.len().saturating_mul(core::mem::size_of::<GoalSeqItem>()))?;
                 let mut items = Vec::new();
                 for x in xs {
+                    self.tick()?;
                     match x {
                         RxNode::SigSpace => {}
                         RxNode::Literal(s) => items.push(GoalSeqItem::RawLit(self.intern_str(s)?)),
                         RxNode::ParamRef(i) => items.push(GoalSeqItem::Param(to_u16(*i)?)),
                         RxNode::Backref(i) => items.push(GoalSeqItem::Backref(to_u16(*i)?)),
+                        RxNode::NamedBackref(name) => items.push(GoalSeqItem::NamedBackref(self.intern_str(name)?)),
                         other => items.push(GoalSeqItem::Other(self.lower_goal_desc(other, false)?)),
                     }
                 }
@@ -233,7 +260,7 @@ impl<'a> Compiler<'a> {
 
     fn compile_alt(&mut self, owner_rid: RuleId, branches: &'a [RxNode], cur_flags: RegexFlags, longest: bool) -> Result<bool, RegexRuntimeError> {
         let table_id = to_u32(self.module.alt_tables.len())?;
-        let first_sets_slice: &[FirstSet] = if longest && self.module.use_first_sets {
+        let first_sets_slice: &[FirstSet] = if self.module.use_first_sets {
             self.alt_first_sets
                 .and_then(|m| m.get(&(owner_rid, branches.as_ptr() as usize)))
                 .filter(|v| v.len() == branches.len())
@@ -316,12 +343,21 @@ impl<'a> Compiler<'a> {
             RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => { self.emit(Op::SigSpace { ws_rid: self.module.ws_rule })?; }
             RxNode::Builtin(cls) => {
                 let override_rid = self.module.name_to_id.get(builtin_class_name(*cls)).copied();
-                self.emit(Op::BuiltinOrRule { class: *cls, override_rid })?;
+                if override_rid.is_none() && self.builtin_needs_named_cap(*cls) {
+                    let name_id = self.intern_str(builtin_class_name(*cls))?;
+                    let open_pc = self.emit(Op::NamedCapBegin { name_id, end_pc: 0 })?;
+                    self.emit(Op::BuiltinOrRule { class: *cls, override_rid: None })?;
+                    let end_pc = self.emit(Op::NamedCapEnd(name_id))?;
+                    self.module.ops[open_pc as usize] = Op::NamedCapBegin { name_id, end_pc };
+                } else {
+                    self.emit(Op::BuiltinOrRule { class: *cls, override_rid })?;
+                }
             }
             RxNode::Class(cs) => { let id = self.push_char_set(cs)?; self.emit(Op::Class(id))?; }
             RxNode::CompositeClass(cc) => { let id = self.push_composite_class(cc)?; self.emit(Op::CompositeClass(id))?; }
             RxNode::ParamRef(i) => { self.emit(Op::MatchParam(to_u16(*i)?))?; }
             RxNode::Backref(i) => { self.emit(Op::Backref(to_u16(*i)?))?; }
+            RxNode::NamedBackref(name) => { let id = self.intern_str(name)?; self.emit(Op::NamedBackref(id))?; }
             RxNode::ParamEq { index, rhs, positive } => {
                 let (rhs_is_param, rhs_val) = match rhs {
                     RuleArg::Lit(s) => (false, self.intern_lit(s)?),
@@ -419,17 +455,32 @@ impl<'a> Compiler<'a> {
                 (qspec.body_pc, qspec.sep_pc, qspec.join_pc) = (body_pc, sep_pc, join_pc);
             }
             RxNode::Lookahead { positive, body } => {
-                let la_pc = self.emit(Op::Lookahead { positive: *positive, body_pc: 0, join_pc: 0 })?;
+                let has_named_br = if self.cur_rule_has_named_backrefs {
+                    node_has_named_backref_budgeted(body, &mut || self.tick())?
+                } else {
+                    false
+                };
+                let la_pc = self.emit(Op::Lookahead { positive: *positive, has_named_br, body_pc: 0, join_pc: 0 })?;
                 let (body_pc, _) = self.compile_sub_ret(owner_rid, body, cur_flags)?;
                 let join_pc = self.cur_pc()?;
-                self.module.ops[la_pc as usize] = Op::Lookahead { positive: *positive, body_pc, join_pc };
+                self.module.ops[la_pc as usize] = Op::Lookahead { positive: *positive, has_named_br, body_pc, join_pc };
             }
             RxNode::Lookbehind { positive, body } => {
                 let lb_id = to_u32(self.module.lookbehinds.len())?;
                 self.charge_alloc(core::mem::size_of::<LookbehindMeta>())?;
                 let lit_fast_id = match body.as_ref() { RxNode::Literal(s) => Some(self.intern_lit(s)?), _ => None };
-                let max_br = max_backref_index(body).map(|m| m.min(u16::MAX as usize) as u16);
-                self.module.lookbehinds.push(LookbehindMeta { positive: *positive, body_pc: 0, join_pc: 0, lit_fast_id, max_br });
+                let max_br = if self.cur_rule_has_backrefs {
+                    max_backref_index_budgeted(body, &mut || self.tick())?
+                        .map(|m| m.min(u16::MAX as usize) as u16)
+                } else {
+                    None
+                };
+                let has_named_br = if self.cur_rule_has_named_backrefs {
+                    node_has_named_backref_budgeted(body, &mut || self.tick())?
+                } else {
+                    false
+                };
+                self.module.lookbehinds.push(LookbehindMeta { positive: *positive, body_pc: 0, join_pc: 0, lit_fast_id, max_br, has_named_br });
                 self.emit(Op::Lookbehind(lb_id))?;
                 let (body_pc, _) = self.compile_sub_ret(owner_rid, body, cur_flags)?;
                 let join_pc = self.cur_pc()?;
@@ -500,9 +551,20 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), RegexRuntimeError> {
         let source = if include_source { prog.source.as_str() } else { "" };
         let (name_id, source_id) = (self.intern_str(name)?, self.intern_str(source)?);
-        let (entry_pc, _) = self.compile_sub_ret(rid, &prog.root, prog.flags)?;
+        let prev_mask = self.cur_rule_builtin_br_mask;
+        let prev_has_br = self.cur_rule_has_backrefs;
+        let prev_has_named_br = self.cur_rule_has_named_backrefs;
+        self.cur_rule_builtin_br_mask = prog.builtin_br_mask;
+        self.cur_rule_has_backrefs = prog.has_backrefs;
+        self.cur_rule_has_named_backrefs = prog.has_named_backrefs;
+        let compiled_res = self.compile_sub_ret(rid, &prog.root, prog.flags);
+        self.cur_rule_builtin_br_mask = prev_mask;
+        self.cur_rule_has_backrefs = prev_has_br;
+        self.cur_rule_has_named_backrefs = prev_has_named_br;
+        let (entry_pc, _) = compiled_res?;
         self.module.rules.push(RuleMeta {
             name_id, source_id, entry_pc, flags: prog.flags, has_backrefs: prog.has_backrefs,
+            has_named_backrefs: prog.has_named_backrefs,
             first_set, proto_start, proto_len, proto_dispatch, proto_dfa_id: None,
             is_direct_proto_rule: false,
         });
@@ -544,12 +606,14 @@ pub fn compile_compiled_grammar_bounded(
 
     if compiler.module.use_first_sets {
         let mut dfa_bytes_used = 0usize;
+        let mut dfa_cache =
+            DfaCompileCache::new(rules.len(), &compiler.module.name_to_id, compiler.rem_alloc());
         // 1. Compile LTM-DFAs for every `ProtoDispatch` rule (`<*>`) with >= 2 candidates.
         for rule in rules {
             if rule.proto_candidates.len() < 2 {
                 continue;
             }
-            let rem_alloc = compiler.rem_alloc();
+            let rem_alloc = compiler.rem_alloc().map(|r| r.saturating_sub(dfa_cache.bytes_used()));
             let dfa = compile_dfa_site(
                 rules,
                 &compiler.module.name_to_id,
@@ -558,6 +622,7 @@ pub fn compile_compiled_grammar_bounded(
                 rem_alloc,
                 compiler.step_budget,
                 16,
+                &mut dfa_cache,
             )?;
             if let Some(dfa_id) = compiler.try_register_dfa(dfa, &mut dfa_bytes_used)? {
                 let rm = &mut compiler.module.rules[rule.id.0 as usize];
@@ -573,7 +638,7 @@ pub fn compile_compiled_grammar_bounded(
             if compiler.module.alt_tables[table_id as usize].has_cut {
                 continue;
             }
-            let rem_alloc = compiler.rem_alloc();
+            let rem_alloc = compiler.rem_alloc().map(|r| r.saturating_sub(dfa_cache.bytes_used()));
             let dfa = compile_dfa_site(
                 rules,
                 &compiler.module.name_to_id,
@@ -582,6 +647,7 @@ pub fn compile_compiled_grammar_bounded(
                 rem_alloc,
                 compiler.step_budget,
                 16,
+                &mut dfa_cache,
             )?;
             if let Some(dfa_id) = compiler.try_register_dfa(dfa, &mut dfa_bytes_used)? {
                 compiler.module.alt_tables[table_id as usize].dfa_id = Some(dfa_id);
@@ -644,10 +710,11 @@ pub fn compile_grammar_map(grammar: &BTreeMap<String, Arc<RegexProgram>>, step_b
 }
 
 /// Lowers a standalone [`RegexProgram`] into a 1-rule [`BytecodeModule`],
-/// bounding heap allocations during bytecode compilation by `alloc_budget`.
-pub fn compile_single_program_bounded(
+/// returning `(module, estimated_heap_bytes)` while bounding heap allocations
+/// during bytecode compilation by `alloc_budget`.
+pub fn compile_single_program_bounded_with_size(
     prog: &RegexProgram, rule_name: &str, step_budget: &mut usize, alloc_budget: Option<usize>,
-) -> Result<BytecodeModule, RegexRuntimeError> {
+) -> Result<(BytecodeModule, usize), RegexRuntimeError> {
     let map_est = rule_name
         .len()
         .saturating_add(core::mem::size_of::<(String, RuleId)>())
@@ -661,7 +728,15 @@ pub fn compile_single_program_bounded(
     let mut compiler = Compiler::new(name_to_id, map_est, None, None, false, step_budget, 16, alloc_budget)?;
     compiler.charge_alloc(core::mem::size_of::<RuleMeta>())?;
     compiler.emit_rule(RuleId(0), rule_name, prog, false, FirstSet::any_nullable(), 0, 0, None)?;
-    Ok(compiler.finish()?.0)
+    compiler.finish()
+}
+
+/// Lowers a standalone [`RegexProgram`] into a 1-rule [`BytecodeModule`],
+/// bounding heap allocations during bytecode compilation by `alloc_budget`.
+pub fn compile_single_program_bounded(
+    prog: &RegexProgram, rule_name: &str, step_budget: &mut usize, alloc_budget: Option<usize>,
+) -> Result<BytecodeModule, RegexRuntimeError> {
+    Ok(compile_single_program_bounded_with_size(prog, rule_name, step_budget, alloc_budget)?.0)
 }
 
 #[cfg(test)]

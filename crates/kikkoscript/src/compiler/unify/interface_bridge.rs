@@ -66,6 +66,7 @@ pub(crate) struct ExtractModuleSpec {
     pub dep_order: Vec<(String, ModuleId)>,
     pub macros: MacroModule,
     pub shape: PortableModuleShape,
+    pub grammar_schemas: crate::compiler::interface::ModuleGrammarSchemas,
     pub is_builtin_std: bool,
     pub deps_all_pure: bool,
 }
@@ -1000,6 +1001,7 @@ impl Unifier {
         let mut budget = super::MAX_UNIFY_STEPS;
         let mut iface = self.extract_exports_recursive(
             exports,
+            Some(&spec.grammar_schemas),
             spec.id,
             spec.canonical_name.clone(),
             spec.is_builtin_std,
@@ -1033,6 +1035,7 @@ impl Unifier {
     fn extract_exports_recursive(
         &self,
         exports: &ModuleExports,
+        parsed_grammars: Option<&crate::compiler::interface::ModuleGrammarSchemas>,
         id: ModuleId,
         canonical_name: String,
         is_builtin_std: bool,
@@ -1194,6 +1197,22 @@ impl Unifier {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
+        let mut grammar_schemas = BTreeMap::new();
+        if let Some(pg) = parsed_grammars {
+            for (gname, rules) in &pg.grammars {
+                if !exports.schemes.contains_key(gname) {
+                    continue;
+                }
+                let cost = crate::compiler::interface::grammar_rules_cost_capped(
+                    rules,
+                    (*budget).saturating_add(1),
+                )
+                .saturating_add(Self::ty_str_cost(gname));
+                Self::debit_export_budget(budget, cost, span)?;
+                grammar_schemas.insert(gname.clone(), Arc::clone(rules));
+            }
+        }
+
         let mut nested = BTreeMap::new();
         for (sub_name, sub_exports) in &exports.nested {
             let name_cost = Self::ty_str_cost(sub_name).saturating_add(
@@ -1206,8 +1225,11 @@ impl Unifier {
                 ),
             );
             Self::debit_export_budget(budget, name_cost, span)?;
+            let sub_parsed_grammars = parsed_grammars
+                .and_then(|pg| pg.nested.get(sub_name).map(Arc::as_ref));
             let sub_iface = self.extract_exports_recursive(
                 sub_exports,
+                sub_parsed_grammars,
                 id,
                 format!("{}.{}", canonical_name, sub_name),
                 is_builtin_std,
@@ -1258,6 +1280,7 @@ impl Unifier {
             internal_contract_defs,
             effect_exports,
             effect_aliases,
+            grammar_schemas,
             nested,
             std_map_path_exports,
             is_pure_init: exports.is_pure_init,

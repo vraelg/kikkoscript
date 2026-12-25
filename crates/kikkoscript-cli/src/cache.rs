@@ -53,7 +53,7 @@ const CHECK_DIR: &str = "check";
 const KKB_DIR: &str = "kkb";
 const IFACE_DIR: &str = "iface";
 
-const CACHE_SCHEMA_VERSION: i64 = 2;
+const CACHE_SCHEMA_VERSION: i64 = 3;
 const MAX_CHECK_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const KKB_CACHE_MAGIC: &[u8; 9] = b"KKBCACHE\x01";
 const KKB_CACHE_HEADER_LEN: usize = 9 + 32;
@@ -1186,6 +1186,12 @@ fn encode_interface_summary(iface: &ModuleInterface) -> IIValue {
         .map(|k| IIValue::Str(k.clone()))
         .collect();
     root.insert(kw("nested"), IIValue::List(nested));
+    let grammars: Vec<IIValue> = iface
+        .exported_grammar_names()
+        .into_iter()
+        .map(|g| IIValue::Str(g.to_string()))
+        .collect();
+    root.insert(kw("grammars"), IIValue::List(grammars));
     IIValue::Map(root)
 }
 
@@ -1639,5 +1645,45 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interface_summary_records_schema_v3_and_exported_grammars() {
+        let calc = Module::from_parts(
+            Source::named(
+                "@pub { Calc }\ngrammar:a Calc do\n    token num { \\d+ }\nend\n",
+                "src/calc.kk",
+            ),
+            vec![],
+        )
+        .with_name("calc");
+        let main_mod = Module::from_parts(
+            Source::named(
+                "use calc\nactions Eval for calc.Calc do\n    num = ctx -> ctx.text\nend\nEval.parse.num \"1\"\n",
+                "src/main.kk",
+            ),
+            vec![calc],
+        );
+
+        let mut mod_cache = ModuleCache::new();
+        kikkoscript::compile_module_with_prelude_cache(&main_mod, &mut mod_cache)
+            .expect("compile calc module into ModuleCache");
+
+        let calc_iface = mod_cache
+            .values()
+            .map(|c| &c.interface)
+            .find(|iface| iface.canonical_name == "calc")
+            .expect("calc interface must be cached");
+        assert_eq!(calc_iface.exported_grammar_names(), vec!["Calc"]);
+
+        let summary = encode_interface_summary(calc_iface);
+        let IIValue::Map(root) = summary else {
+            panic!("expected IIValue::Map interface summary");
+        };
+        assert_eq!(root.get(&kw("schema")), Some(&IIValue::Int(3)));
+        assert_eq!(
+            root.get(&kw("grammars")),
+            Some(&IIValue::List(vec![IIValue::Str("Calc".to_string())]))
+        );
     }
 }

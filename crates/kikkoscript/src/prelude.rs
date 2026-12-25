@@ -19,9 +19,9 @@ use crate::{
         interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface, PortableModuleShape, DEP_PARAM_PREFIX},
         separate::{
             build_dep_inputs_with_prelude_iface, compile_module_tree_separate, compile_module_unit,
-            compile_module_unit_front, compile_unit_with_deps, finish_compiled_module_codegen,
-            inspect_unit_with_deps, typecheck_unit_with_deps, CompiledModuleFront, DepBindingKind,
-            DepInput, LinkGraphBuilder, LinkNode,
+            compile_module_unit_front, compile_unit_with_deps, external_grammars_from_deps,
+            finish_compiled_module_codegen, inspect_unit_with_deps, typecheck_unit_with_deps,
+            CompiledModuleFront, DepBindingKind, DepInput, LinkGraphBuilder, LinkNode,
         },
         Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
@@ -1553,6 +1553,12 @@ pub(crate) fn compile_source_with_full_options(
         None
     };
 
+    let deps = build_dep_inputs_with_prelude_iface(
+        prelude_iface.as_deref(),
+        &std_mods,
+        std_bundle_iface.as_ref(),
+        &[],
+    );
     let inherited_macros =
         build_inherited_macros_from_iface(prelude_iface.as_deref(), &std_mods);
     let user_tree = Reader::read(user_tokens)?;
@@ -1563,14 +1569,13 @@ pub(crate) fn compile_source_with_full_options(
         allow_user_macros,
     )?;
     let mut symbols = HashMap::new();
-    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-
-    let deps = build_dep_inputs_with_prelude_iface(
-        prelude_iface.as_deref(),
-        &std_mods,
-        std_bundle_iface.as_ref(),
-        &[],
-    );
+    let external_grammars = external_grammars_from_deps(&deps, &user_expanded.span)?;
+    let (user_ast, _) = Parser::parse_with_symbols_and_grammars(
+        user_expanded,
+        &mut symbols,
+        external_grammars,
+        false,
+    )?;
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
     let dep_link_builder =
         |active_indices: &[usize]| -> Result<(Vec<LinkNode>, Vec<u16>), Syntax> {
@@ -1652,20 +1657,25 @@ pub(crate) fn check_source_with_full_options(
         None
     };
 
-    let inherited_macros =
-        build_inherited_macros_from_iface(prelude_iface.as_deref(), &std_mods);
-    let user_tree = Reader::read(user_tokens)?;
-    let (user_expanded, _) =
-        Expander::expand_with_options(user_tree, &inherited_macros, false, allow_user_macros)?;
-    let mut symbols = HashMap::new();
-    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-
     let deps = build_dep_inputs_with_prelude_iface(
         prelude_iface.as_deref(),
         &std_mods,
         std_bundle_iface.as_ref(),
         &[],
     );
+    let inherited_macros =
+        build_inherited_macros_from_iface(prelude_iface.as_deref(), &std_mods);
+    let user_tree = Reader::read(user_tokens)?;
+    let (user_expanded, _) =
+        Expander::expand_with_options(user_tree, &inherited_macros, false, allow_user_macros)?;
+    let mut symbols = HashMap::new();
+    let external_grammars = external_grammars_from_deps(&deps, &user_expanded.span)?;
+    let (user_ast, _) = Parser::parse_with_symbols_and_grammars(
+        user_expanded,
+        &mut symbols,
+        external_grammars,
+        false,
+    )?;
     typecheck_unit_with_deps(
         user_ast,
         symbols,
@@ -1799,7 +1809,13 @@ pub(crate) fn inspect_builtin_std_tree(
 
     let (expanded, _) = Expander::expand_with_env(user_tree, &dep_owners.prelude_iface.macros)?;
     let mut symbols = HashMap::new();
-    let ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
+    let external_grammars = external_grammars_from_deps(&deps, &expanded.span)?;
+    let (ast, _) = Parser::parse_with_symbols_and_grammars(
+        expanded,
+        &mut symbols,
+        external_grammars,
+        false,
+    )?;
     let out = inspect_unit_with_deps(ast, symbols, &deps)?;
     drop(deps);
     Ok(InspectPipelineOutput {
@@ -1832,18 +1848,23 @@ pub(crate) fn inspect_user_tree_with_prelude(
         None
     };
 
-    let inherited_macros =
-        build_inherited_macros_from_iface(Some(prelude_iface.as_ref()), &std_mods);
-    let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
-    let mut symbols = HashMap::new();
-    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-
     let deps = build_dep_inputs_with_prelude_iface(
         Some(prelude_iface.as_ref()),
         &std_mods,
         std_bundle_iface.as_ref(),
         &[],
     );
+    let inherited_macros =
+        build_inherited_macros_from_iface(Some(prelude_iface.as_ref()), &std_mods);
+    let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
+    let mut symbols = HashMap::new();
+    let external_grammars = external_grammars_from_deps(&deps, &user_expanded.span)?;
+    let (user_ast, _) = Parser::parse_with_symbols_and_grammars(
+        user_expanded,
+        &mut symbols,
+        external_grammars,
+        false,
+    )?;
     let out = inspect_unit_with_deps(user_ast, symbols, &deps)?;
     drop(deps);
     Ok(InspectPipelineOutput {

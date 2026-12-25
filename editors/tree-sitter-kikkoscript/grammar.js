@@ -106,7 +106,6 @@ module.exports = grammar({
         $.pub_declaration,
         $.type_declaration,
         $.record_declaration,
-        $.grammar_declaration,
         $.actions_declaration,
         $.trait_declaration,
         $.impl_declaration,
@@ -208,6 +207,7 @@ module.exports = grammar({
 
     grammar_declaration: $ => seq(
       'grammar',
+      repeat($.grammar_adverb),
       optional(choice($.label, $._ident)),
       'do',
       repeat(choice(
@@ -231,7 +231,7 @@ module.exports = grammar({
       'actions',
       choice($.label, $._ident),
       'for',
-      choice($.label, $._ident),
+      seq(choice($.label, $._ident), repeat(seq('.', choice($.label, $._ident)))),
       'do',
       repeat(choice('\n', $.discard, $.action_rule)),
       'end',
@@ -413,6 +413,7 @@ module.exports = grammar({
       $.handler_expression,
       $.restart_expression,
       $.module_expression,
+      $.grammar_declaration,
       $.quote_expression,
       $.raise_expression,
       $.warn_expression,

@@ -22,7 +22,10 @@ use crate::{
     compat::*,
     compiler::{
         ast_any, ast_contains_effect_or_signal, compile_session_wrapper, typecheck_ast,
-        interface::{PortableTypeDef, PortableTypeExpr},
+        interface::{
+            ExternalModuleGrammars, GrammarRuleSchemas, ModuleGrammarSchemas, PortableTypeDef,
+            PortableTypeExpr,
+        },
         unify::{
             has_std_map_path_exports, opaque_session_value_ty, std_map_path_module_ty,
             SessionModuleSchemes, SessionProvenance, MAX_SESSION_CANONICAL_TYPE_DEFS,
@@ -918,6 +921,72 @@ const MAX_SWEEP_STEPS: usize = 32_768;
 /// `MAX_SESSION_CANONICAL_TYPE_DEFS`) preventing unbounded growth across prompts.
 const MAX_SESSION_ENV_TYPE_DEFS: usize = 512;
 
+/// Session-wide cap on persisted grammar-schema entries across prompts.
+const MAX_SESSION_GRAMMAR_SCHEMAS: usize = 512;
+
+/// Session-wide aggregate structural cost cap across all persisted grammar and
+/// module schemas (plus any defining-site snapshots pinned by `decl_sources`),
+/// preventing unbounded retention across multi-prompt sessions.
+const MAX_SESSION_GRAMMAR_SCHEMA_COST: usize =
+    crate::compiler::interface::MAX_GRAMMAR_SCHEMA_BUDGET * 2;
+
+/// Iteratively checks whether a post-expansion `TokenTree` contains any
+/// `actions` identifier token (the only form whose parsed AST depends on
+/// external grammar schemas).
+fn token_tree_contains_actions(root: &Spanned<crate::construct::token::TokenTree>) -> bool {
+    use crate::construct::token::TokenTree;
+    let mut stack: Vec<&TokenTree> = vec![&root.item];
+    while let Some(node) = stack.pop() {
+        match node {
+            TokenTree::Iden(s) if s == "actions" => return true,
+            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                for line in lines {
+                    for tok in &line.item {
+                        stack.push(&tok.item);
+                    }
+                }
+            }
+            TokenTree::Form(items) | TokenTree::List(items) | TokenTree::Set(items) => {
+                for tok in items {
+                    stack.push(&tok.item);
+                }
+            }
+            TokenTree::Lit(_) | TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_, _) => {}
+        }
+    }
+    false
+}
+
+/// Iteratively collects all identifier and label names referenced in a
+/// post-expansion `TokenTree` so defining-site declaration snapshots retain
+/// only the top-level grammars and modules actually mentioned by that prompt.
+fn collect_token_tree_idents(root: &Spanned<crate::construct::token::TokenTree>) -> HashSet<&str> {
+    use crate::construct::token::TokenTree;
+    let mut out = HashSet::new();
+    let mut stack: Vec<&TokenTree> = vec![&root.item];
+    while let Some(node) = stack.pop() {
+        match node {
+            TokenTree::Iden(s) | TokenTree::Label(s) => {
+                out.insert(s.as_str());
+            }
+            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                for line in lines {
+                    for tok in &line.item {
+                        stack.push(&tok.item);
+                    }
+                }
+            }
+            TokenTree::Form(items) | TokenTree::List(items) | TokenTree::Set(items) => {
+                for tok in items {
+                    stack.push(&tok.item);
+                }
+            }
+            TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
+        }
+    }
+    out
+}
+
 fn is_canonical_builtin_type_def(qname: &str, ptdef: &PortableTypeDef) -> bool {
     !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP)
         && !matches!(
@@ -1232,6 +1301,10 @@ struct DeclSourceEntry {
     source_text: Arc<str>,
     has_trait: bool,
     constrained_fns: Vec<String>,
+    /// Defining-site grammar and module schemas in scope when this declaration
+    /// was originally parsed (O(1) `Arc`-shared), keeping historical replay
+    /// immune to subsequent shadowing or redefinition of those grammars.
+    defining_grammars: Arc<ExternalModuleGrammars>,
 }
 
 #[derive(Debug, Clone)]
@@ -1306,6 +1379,19 @@ pub struct Session {
     /// Persisted module-export schemes (recursively across nested submodules)
     /// for user-defined `mod do ... end` values in the session.
     env_module_schemes: HashMap<String, SessionModuleSchemes>,
+    /// Static rule schemas for persisted top-level `grammar` bindings so
+    /// subsequent REPL prompts can define `actions Name for Grammar do ... end`.
+    env_grammar_schemas: BTreeMap<String, GrammarRuleSchemas>,
+    /// Static grammar-schema trees for persisted top-level `mod` bindings so
+    /// subsequent REPL prompts can define `actions Name for m.Grammar do ... end`
+    /// or import grammars via `use m.{ Grammar }`.
+    env_module_grammars: BTreeMap<String, Arc<ModuleGrammarSchemas>>,
+    /// Per-binding structural cost cached for every entry in
+    /// `env_grammar_schemas` and `env_module_grammars`.
+    env_grammar_schema_costs: HashMap<String, usize>,
+    /// Running aggregate structural cost across `env_grammar_schemas` and
+    /// `env_module_grammars`, bounded by [`MAX_SESSION_GRAMMAR_SCHEMA_COST`].
+    env_grammar_total_cost: usize,
     /// Persisted resolved non-contracted top-level and imported types stored as
     /// immutable portable type definitions so subsequent prompts restore exact
     /// types without raw-AST `TypeDecl` replay.
@@ -1389,6 +1475,10 @@ impl Default for Session {
             has_persisted_contracts: false,
             env_schemes: HashMap::new(),
             env_module_schemes: HashMap::new(),
+            env_grammar_schemas: BTreeMap::new(),
+            env_module_grammars: BTreeMap::new(),
+            env_grammar_schema_costs: HashMap::new(),
+            env_grammar_total_cost: 0,
             env_type_defs: BTreeMap::new(),
             env_canonical_type_defs: BTreeMap::new(),
             pinned_builtin_canonical_defs: BTreeMap::new(),
@@ -1583,6 +1673,10 @@ impl Session {
         self.has_persisted_contracts = false;
         self.env_schemes.clear();
         self.env_module_schemes.clear();
+        self.env_grammar_schemas.clear();
+        self.env_module_grammars.clear();
+        self.env_grammar_schema_costs.clear();
+        self.env_grammar_total_cost = 0;
         self.env_type_defs.clear();
         self.env_canonical_type_defs.clear();
         self.pinned_builtin_canonical_defs.clear();
@@ -1877,6 +1971,138 @@ impl Session {
         }
     }
 
+    fn remove_env_grammar_or_module(&mut self, name: &str) {
+        self.env_grammar_schemas.remove(name);
+        self.env_module_grammars.remove(name);
+        if let Some(old_cost) = self.env_grammar_schema_costs.remove(name) {
+            self.env_grammar_total_cost = self.env_grammar_total_cost.saturating_sub(old_cost);
+        }
+    }
+
+    fn detached_decl_grammar_cost_capped(&self, cap: usize) -> usize {
+        if self
+            .decl_sources
+            .iter()
+            .all(|e| e.defining_grammars.is_empty())
+        {
+            return 0;
+        }
+        let mut seen_grammars: HashSet<usize> = self
+            .env_grammar_schemas
+            .values()
+            .map(|g| Arc::as_ptr(g) as usize)
+            .collect();
+        let mut seen_modules: HashSet<usize> = self
+            .env_module_grammars
+            .values()
+            .map(|m| Arc::as_ptr(m) as usize)
+            .collect();
+        let mut cost = 0usize;
+        for entry in &self.decl_sources {
+            for (gname, rules) in &entry.defining_grammars.open_grammars {
+                if seen_grammars.insert(Arc::as_ptr(rules) as usize) {
+                    let rem = cap.saturating_sub(cost).saturating_add(1);
+                    cost = cost
+                        .saturating_add(crate::compiler::interface::grammar_str_cost(gname))
+                        .saturating_add(crate::compiler::interface::grammar_rules_cost_capped(
+                            rules, rem,
+                        ));
+                    if cost > cap {
+                        return cost;
+                    }
+                }
+            }
+            for (mname, ms) in &entry.defining_grammars.open_modules {
+                if seen_modules.insert(Arc::as_ptr(ms) as usize) {
+                    let rem = cap.saturating_sub(cost).saturating_add(1);
+                    cost = cost
+                        .saturating_add(crate::compiler::interface::grammar_str_cost(mname))
+                        .saturating_add(ms.cost_capped(rem, 0).unwrap_or(rem));
+                    if cost > cap {
+                        return cost;
+                    }
+                }
+            }
+        }
+        cost
+    }
+
+    fn try_insert_env_grammar(&mut self, name: String, rules: GrammarRuleSchemas) {
+        let replacing = self.env_grammar_schemas.contains_key(&name);
+        if !replacing && self.env_grammar_schemas.len() >= MAX_SESSION_GRAMMAR_SCHEMAS {
+            return;
+        }
+        let prev_cost = self.env_grammar_schema_costs.get(&name).copied().unwrap_or(0);
+        let env_base = self.env_grammar_total_cost.saturating_sub(prev_cost);
+        let detached = self.detached_decl_grammar_cost_capped(MAX_SESSION_GRAMMAR_SCHEMA_COST);
+        let remaining =
+            MAX_SESSION_GRAMMAR_SCHEMA_COST.saturating_sub(env_base.saturating_add(detached));
+        let cap = remaining.saturating_add(1);
+        let new_cost = crate::compiler::interface::grammar_str_cost(&name)
+            .saturating_add(crate::compiler::interface::grammar_rules_cost_capped(&rules, cap));
+        if new_cost > remaining {
+            return;
+        }
+        self.remove_env_grammar_or_module(&name);
+        self.env_grammar_schemas.insert(name.clone(), rules);
+        self.env_grammar_schema_costs.insert(name, new_cost);
+        self.env_grammar_total_cost = env_base.saturating_add(new_cost);
+    }
+
+    fn try_insert_env_module_grammar(&mut self, name: String, ms: Arc<ModuleGrammarSchemas>) {
+        if ms.is_empty() {
+            return;
+        }
+        let replacing = self.env_module_grammars.contains_key(&name);
+        if !replacing && self.env_module_grammars.len() >= MAX_SESSION_GRAMMAR_SCHEMAS {
+            return;
+        }
+        let prev_cost = self.env_grammar_schema_costs.get(&name).copied().unwrap_or(0);
+        let env_base = self.env_grammar_total_cost.saturating_sub(prev_cost);
+        let detached = self.detached_decl_grammar_cost_capped(MAX_SESSION_GRAMMAR_SCHEMA_COST);
+        let remaining =
+            MAX_SESSION_GRAMMAR_SCHEMA_COST.saturating_sub(env_base.saturating_add(detached));
+        let cap = remaining.saturating_add(1);
+        let new_cost = crate::compiler::interface::grammar_str_cost(&name)
+            .saturating_add(ms.cost_capped(cap, 0).unwrap_or(cap));
+        if new_cost > remaining {
+            return;
+        }
+        self.remove_env_grammar_or_module(&name);
+        self.env_module_grammars.insert(name.clone(), ms);
+        self.env_grammar_schema_costs.insert(name, new_cost);
+        self.env_grammar_total_cost = env_base.saturating_add(new_cost);
+    }
+
+    fn snapshot_defining_grammars(
+        &self,
+        expanded: &Spanned<crate::construct::token::TokenTree>,
+    ) -> Arc<ExternalModuleGrammars> {
+        if (self.env_grammar_schemas.is_empty() && self.env_module_grammars.is_empty())
+            || !token_tree_contains_actions(expanded)
+        {
+            return Arc::new(ExternalModuleGrammars::default());
+        }
+        let referenced = collect_token_tree_idents(expanded);
+        let mut open_grammars = BTreeMap::new();
+        for (k, v) in &self.env_grammar_schemas {
+            if referenced.contains(k.as_str()) {
+                open_grammars.insert(k.clone(), Arc::clone(v));
+            }
+        }
+        let mut open_modules = BTreeMap::new();
+        for (k, v) in &self.env_module_grammars {
+            if referenced.contains(k.as_str()) {
+                open_modules.insert(k.clone(), Arc::clone(v));
+            }
+        }
+        Arc::new(ExternalModuleGrammars {
+            open_grammars,
+            open_modules,
+            hidden_modules: BTreeMap::new(),
+        })
+    }
+
     fn merge_std_snapshot(
         &mut self,
         base_prelude: &Session,
@@ -1890,6 +2116,7 @@ impl Session {
                     .or_insert_with(|| sub_v.clone());
             }
         }
+        let mut inserted_std_values: HashSet<String> = HashSet::new();
         for (k, v) in &cached.values {
             if k != "std"
                 && !base_prelude.values.contains_key(k)
@@ -1897,6 +2124,7 @@ impl Session {
             {
                 self.values.insert(k.clone(), v.clone());
                 self.prelude_names.insert(k.clone());
+                inserted_std_values.insert(k.clone());
             }
         }
         self.next_local_mod_id = self.next_local_mod_id.max(cached.next_local_mod_id);
@@ -1941,6 +2169,7 @@ impl Session {
                     source_text: Arc::clone(&decl.source_text),
                     has_trait: decl.has_trait,
                     constrained_fns: decl.constrained_fns.clone(),
+                    defining_grammars: Arc::clone(&decl.defining_grammars),
                 });
                 for (cname, crec) in &cached.active_contracted_decls {
                     if crec.decl_src_id == decl.id
@@ -2000,6 +2229,65 @@ impl Session {
                 .entry("std".to_string())
                 .or_default();
             merge_macro_module(entry, std_macs.clone());
+        }
+        for (gname, rules) in &cached.env_grammar_schemas {
+            if !base_prelude.env_grammar_schemas.contains_key(gname)
+                && inserted_std_values.contains(gname)
+                && !self.env_grammar_schemas.contains_key(gname)
+                && !self.env_module_grammars.contains_key(gname)
+                && !self.mutable_names.contains(gname)
+                && !self.constrained_fn_names.contains(gname)
+                && !self.trait_bound_names.contains(gname)
+            {
+                self.try_insert_env_grammar(gname.clone(), Arc::clone(rules));
+            }
+        }
+        let std_shadowed_by_user =
+            self.values.contains_key("std") && !self.prelude_names.contains("std");
+        for (mname, ms) in &cached.env_module_grammars {
+            if mname != "std" && base_prelude.env_module_grammars.contains_key(mname) {
+                continue;
+            }
+            if mname == "std" {
+                if std_shadowed_by_user
+                    || self.mutable_names.contains("std")
+                    || self.constrained_fn_names.contains("std")
+                    || self.trait_bound_names.contains("std")
+                    || self.env_grammar_schemas.contains_key("std")
+                {
+                    continue;
+                }
+                if let Some(existing) = self.env_module_grammars.get("std").map(Arc::clone) {
+                    let mut merged = (*existing).clone();
+                    for (gk, gv) in &ms.grammars {
+                        merged
+                            .grammars
+                            .entry(gk.clone())
+                            .or_insert_with(|| Arc::clone(gv));
+                    }
+                    for (nk, nv) in &ms.nested {
+                        if !nv.is_empty() {
+                            merged
+                                .nested
+                                .entry(nk.clone())
+                                .or_insert_with(|| Arc::clone(nv));
+                        }
+                    }
+                    self.try_insert_env_module_grammar("std".to_string(), Arc::new(merged));
+                } else {
+                    self.try_insert_env_module_grammar("std".to_string(), Arc::clone(ms));
+                }
+                continue;
+            }
+            if inserted_std_values.contains(mname)
+                && !self.env_module_grammars.contains_key(mname)
+                && !self.env_grammar_schemas.contains_key(mname)
+                && !self.mutable_names.contains(mname)
+                && !self.constrained_fn_names.contains(mname)
+                && !self.trait_bound_names.contains(mname)
+            {
+                self.try_insert_env_module_grammar(mname.clone(), Arc::clone(ms));
+            }
         }
     }
 
@@ -2158,9 +2446,74 @@ impl Session {
 
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
         let mut macro_env = MacroModule::default();
+        let mut hist_grammars = ExternalModuleGrammars::default();
         let mut stmts: Vec<Spanned<AST>> = Vec::new();
         let mut shadow_id = 0usize;
         let mut injected_std = false;
+
+        let update_hist_grammars = |acc: &mut ExternalModuleGrammars,
+                                    parsed_stmts: &[Spanned<AST>],
+                                    syms: &HashMap<String, SharedSymbol>,
+                                    exported: ModuleGrammarSchemas| {
+            if !acc.is_empty() {
+                let sym_to_name: HashMap<SharedSymbol, String> =
+                    syms.iter().map(|(k, v)| (*v, k.clone())).collect();
+                let mut bound: BTreeMap<String, bool> = BTreeMap::new();
+                for stmt in parsed_stmts {
+                    match &stmt.item {
+                        AST::Base(Base::Assign(_, _)) => {
+                            let mut cur = stmt;
+                            while let AST::Base(Base::Assign(pat, rhs)) = &cur.item {
+                                collect_pattern_names(&pat.item, &sym_to_name, false, &mut bound);
+                                cur = rhs;
+                            }
+                        }
+                        AST::Base(Base::DeclareMut(pat, _)) => {
+                            collect_pattern_names(&pat.item, &sym_to_name, true, &mut bound);
+                        }
+                        AST::Base(Base::Effect(_, name)) => {
+                            bound.insert(name.clone(), false);
+                        }
+                        AST::Base(Base::Trait(decl)) => {
+                            bound.insert(decl.name.clone(), false);
+                            for m in &decl.methods {
+                                bound.insert(m.name.clone(), false);
+                            }
+                        }
+                        AST::Base(Base::Use(spec)) => match &spec.items {
+                            UseItems::Whole(local_sym) => {
+                                if let Some(n) = sym_to_name.get(&local_sym.item) {
+                                    bound.insert(n.clone(), false);
+                                }
+                            }
+                            UseItems::Named(entries) => {
+                                for (_, local_sym) in entries {
+                                    if let Some(n) = sym_to_name.get(&local_sym.item) {
+                                        bound.insert(n.clone(), false);
+                                    }
+                                }
+                            }
+                            UseItems::Wildcard => {}
+                        },
+                        _ => {}
+                    }
+                }
+                for name in bound.keys() {
+                    acc.open_grammars.remove(name);
+                    acc.open_modules.remove(name);
+                }
+            }
+            for (k, v) in exported.grammars {
+                acc.open_modules.remove(&k);
+                acc.open_grammars.insert(k, v);
+            }
+            for (k, v) in exported.nested {
+                if !v.is_empty() {
+                    acc.open_grammars.remove(&k);
+                    acc.open_modules.insert(k, v);
+                }
+            }
+        };
 
         for (live_fn_name, hist_src) in &self.type_history {
             let is_std_hist = is_std_source_path(&hist_src.path_display());
@@ -2171,8 +2524,15 @@ impl Session {
                     let std_tree = Reader::read(std_toks)?;
                     let (std_expanded, std_macs) = Expander::expand_with_env(std_tree, &macro_env)?;
                     merge_macro_module(&mut macro_env, std_macs);
-                    let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
-                    stmts.extend(AST::into_block_stmts(std_parsed));
+                    let (std_parsed, std_grammars) = Parser::parse_with_symbols_and_grammars(
+                        std_expanded,
+                        &mut symbols,
+                        hist_grammars.clone(),
+                        false,
+                    )?;
+                    let std_stmts = AST::into_block_stmts(std_parsed);
+                    update_hist_grammars(&mut hist_grammars, &std_stmts, &symbols, std_grammars);
+                    stmts.extend(std_stmts);
                 }
                 continue;
             }
@@ -2190,8 +2550,15 @@ impl Session {
             let tree = Reader::read(toks)?;
             let (expanded, new_macs) = Expander::expand_with_env(tree, &macro_env)?;
             merge_macro_module(&mut macro_env, new_macs);
-            let parsed = Parser::parse_with_symbols(expanded, &mut symbols)?;
-            stmts.extend(AST::into_block_stmts(parsed));
+            let (parsed, exported_grammars) = Parser::parse_with_symbols_and_grammars(
+                expanded,
+                &mut symbols,
+                hist_grammars.clone(),
+                false,
+            )?;
+            let hist_stmts = AST::into_block_stmts(parsed);
+            update_hist_grammars(&mut hist_grammars, &hist_stmts, &symbols, exported_grammars);
+            stmts.extend(hist_stmts);
         }
 
         if let Some(fname) = replace_live_fn {
@@ -2205,13 +2572,25 @@ impl Session {
             let std_tree = Reader::read(std_toks)?;
             let (std_expanded, std_macs) = Expander::expand_with_env(std_tree, &macro_env)?;
             merge_macro_module(&mut macro_env, std_macs);
-            let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
-            stmts.extend(AST::into_block_stmts(std_parsed));
+            let (std_parsed, std_grammars) = Parser::parse_with_symbols_and_grammars(
+                std_expanded,
+                &mut symbols,
+                hist_grammars.clone(),
+                false,
+            )?;
+            let std_stmts = AST::into_block_stmts(std_parsed);
+            update_hist_grammars(&mut hist_grammars, &std_stmts, &symbols, std_grammars);
+            stmts.extend(std_stmts);
         }
         let expr_tree = Reader::read(expr_toks)?;
         let (expr_expanded, _) =
             Expander::expand_with_options(expr_tree, &macro_env, false, self.allow_user_macros)?;
-        let expr_ast = Parser::parse_with_symbols(expr_expanded, &mut symbols)?;
+        let (expr_ast, _) = Parser::parse_with_symbols_and_grammars(
+            expr_expanded,
+            &mut symbols,
+            hist_grammars,
+            false,
+        )?;
         let expr_span = expr_ast.span.clone();
         stmts.extend(AST::into_block_stmts(expr_ast));
 
@@ -2354,7 +2733,14 @@ impl Session {
         let expanded_saved = expanded.clone();
 
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
-        let user_ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
+        let defining_grammars = self.snapshot_defining_grammars(&expanded_saved);
+        let ext_grammars = ExternalModuleGrammars {
+            open_grammars: self.env_grammar_schemas.clone(),
+            open_modules: self.env_module_grammars.clone(),
+            hidden_modules: BTreeMap::new(),
+        };
+        let (user_ast, parsed_grammars) =
+            Parser::parse_with_symbols_and_grammars(expanded, &mut symbols, ext_grammars, false)?;
         let user_span = user_ast.span.clone();
 
         let raw_stmts = AST::into_block_stmts(user_ast);
@@ -2857,8 +3243,12 @@ impl Session {
             let mut hist_impl_counter = 0usize;
             let mut hist_contract_counter = 0usize;
             for decl_entry in &self.decl_sources {
-                let d_ast =
-                    Parser::parse_with_symbols((*decl_entry.expanded).clone(), &mut symbols)?;
+                let (d_ast, _) = Parser::parse_with_symbols_and_grammars(
+                    (*decl_entry.expanded).clone(),
+                    &mut symbols,
+                    (*decl_entry.defining_grammars).clone(),
+                    false,
+                )?;
                 let d_stmts = AST::into_block_stmts(d_ast);
                 let d_sym_to_name: HashMap<SharedSymbol, String> =
                     symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
@@ -3341,6 +3731,7 @@ impl Session {
             self.env_unconstrained_effects.remove(&tname);
             self.env_schemes.remove(&tname);
             self.env_module_schemes.remove(&tname);
+            self.remove_env_grammar_or_module(&tname);
             self.std_map_path_names.remove(&tname);
             self.prelude_names.remove(&tname);
         }
@@ -3385,6 +3776,7 @@ impl Session {
             self.mutable_names.remove(&cname);
             self.env_schemes.remove(&cname);
             self.env_module_schemes.remove(&cname);
+            self.remove_env_grammar_or_module(&cname);
             self.std_map_path_names.remove(&cname);
             self.env_unconstrained_effects.remove(&cname);
             self.constrained_fn_names.insert(cname);
@@ -3398,6 +3790,7 @@ impl Session {
                 source_text: Arc::from(source.contents.as_str()),
                 has_trait: prompt_has_trait_decl,
                 constrained_fns: constrained_for_entry,
+                defining_grammars,
             });
             Some(id)
         } else {
@@ -3635,6 +4028,7 @@ impl Session {
                 self.prelude_names.remove(&name);
                 self.env_schemes.remove(&name);
                 self.env_module_schemes.remove(&name);
+                self.remove_env_grammar_or_module(&name);
                 self.env_unconstrained_effects.remove(&name);
             }
             if needs_typecheck {
@@ -3683,6 +4077,25 @@ impl Session {
         for (name, mod_schemes) in extracted_schemes.module_schemes {
             if !self.mutable_names.contains(&name) && !self.constrained_fn_names.contains(&name) {
                 self.env_module_schemes.insert(name, mod_schemes);
+            }
+        }
+        for (gname, rules) in parsed_grammars.grammars {
+            if self.values.contains_key(&gname)
+                && !self.mutable_names.contains(&gname)
+                && !self.constrained_fn_names.contains(&gname)
+                && !self.trait_bound_names.contains(&gname)
+            {
+                self.try_insert_env_grammar(gname, rules);
+            }
+        }
+        for (mname, ms) in parsed_grammars.nested {
+            if !ms.is_empty()
+                && self.values.contains_key(&mname)
+                && !self.mutable_names.contains(&mname)
+                && !self.constrained_fn_names.contains(&mname)
+                && !self.trait_bound_names.contains(&mname)
+            {
+                self.try_insert_env_module_grammar(mname, ms);
             }
         }
         for eff_name in extracted_schemes.unconstrained_effect_names {
@@ -5332,6 +5745,39 @@ mod tests {
             assert!(
                 !is_balanced_input(case),
                 "expected unbalanced `#_` input for: {}",
+                case
+            );
+        }
+    }
+
+    #[test]
+    fn is_balanced_input_handles_grammar_adverbs_and_dotted_actions() {
+        let balanced = [
+            "grammar:a Calc do\n    token num { \\d+ }\nend",
+            "grammar:a:i Calc do\n    rule top { <num> }\n    token num { \\d+ }\nend",
+            "g = grammar:a do\n    token num { \\d+ }\nend",
+            "actions Eval for calc.Calc do\n    num = ctx -> ctx.text\nend",
+            "actions Eval for pkg.inner.Calc do\n    num = ctx -> ctx.text\nend",
+        ];
+        for case in balanced {
+            assert!(
+                is_balanced_input(case),
+                "expected balanced grammar/actions input for: {}",
+                case
+            );
+        }
+
+        let incomplete = [
+            "grammar:a Calc do\n    token num { \\d+ }",
+            "grammar:a:i Calc do",
+            "grammar:a do\n    token num { \\d+",
+            "actions Eval for calc.Calc do\n    num = ctx -> ctx.text",
+            "actions Eval for pkg.inner.Calc do",
+        ];
+        for case in incomplete {
+            assert!(
+                !is_balanced_input(case),
+                "expected incomplete grammar/actions input for: {}",
                 case
             );
         }
@@ -14607,5 +15053,77 @@ mod tests {
                 Data::Integer(2)
             );
         }
+    }
+
+    #[test]
+    fn merge_std_snapshot_guards_user_shadowed_grammar_and_module_bindings() {
+        let base_prelude = Session::with_prelude().expect("base prelude session");
+
+        // Build a synthetic cached std snapshot defining top-level grammar `std-g`,
+        // top-level module `std-mod`, and a grammar exported under `std`.
+        let mut cached = base_prelude.clone();
+        cached
+            .eval_str(
+                "grammar std-g do\n\
+                   token num { \\d+ }\n\
+                 end\n\
+                 std-mod = mod do\n\
+                   @pub { Sub-G }\n\
+                   grammar Sub-G do\n\
+                     token word { \\w+ }\n\
+                   end\n\
+                 end\n",
+            )
+            .expect("synthetic cached std grammars must evaluate");
+        let std_sub_grammars = cached
+            .env_module_grammars
+            .get("std-mod")
+            .map(Arc::clone)
+            .expect("std-mod grammar schema must exist in cached snapshot");
+        cached.try_insert_env_module_grammar("std".to_string(), std_sub_grammars);
+
+        // 1. User session shadowing `std-g`, `std-mod`, and `std` must never have
+        //    its bindings overwritten with stale grammar schemas from the std cache.
+        let mut shadowed = base_prelude.clone();
+        shadowed
+            .eval_str("std-g = 42\nstd-mod = 99\nstd = 7\n")
+            .expect("user shadowing assignments must succeed");
+        let mut merged_std_fields = BTreeMap::new();
+        shadowed.merge_std_snapshot(&base_prelude, &cached, &mut merged_std_fields);
+        assert!(
+            !shadowed.env_grammar_schemas.contains_key("std-g"),
+            "merge_std_snapshot must not inject grammar schema for user-shadowed std-g"
+        );
+        assert!(
+            !shadowed.env_module_grammars.contains_key("std-mod"),
+            "merge_std_snapshot must not inject module schema for user-shadowed std-mod"
+        );
+        assert!(
+            !shadowed.env_module_grammars.contains_key("std"),
+            "merge_std_snapshot must not inject module schema for user-shadowed std"
+        );
+        assert!(
+            shadowed
+                .eval_str("actions Bad for std-g do num = ctx -> ctx.text end")
+                .is_err(),
+            "actions for user-shadowed std-g must fail cleanly"
+        );
+
+        // 2. Unshadowed session receives all three std grammar schemas cleanly.
+        let mut fresh = base_prelude.clone();
+        let mut fresh_std_fields = BTreeMap::new();
+        fresh.merge_std_snapshot(&base_prelude, &cached, &mut fresh_std_fields);
+        assert!(
+            fresh.env_grammar_schemas.contains_key("std-g"),
+            "unshadowed std-g grammar schema must merge"
+        );
+        assert!(
+            fresh.env_module_grammars.contains_key("std-mod"),
+            "unshadowed std-mod module grammar schema must merge"
+        );
+        assert!(
+            fresh.env_module_grammars.contains_key("std"),
+            "unshadowed std module grammar schema must merge"
+        );
     }
 }

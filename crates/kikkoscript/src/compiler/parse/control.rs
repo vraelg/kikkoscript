@@ -24,10 +24,10 @@ type PhaserCapBlock<'a> = (
     &'a [Spanned<Vec<Spanned<TokenTree>>>],
     Span,
 );
-type HandleArmHead = (
+type HandleArmHead<'a> = (
     HandleArmKind<Spanned<AST>>,
     Spanned<Pattern<SharedSymbol>>,
-    Option<Spanned<AST>>,
+    Option<&'a [Spanned<TokenTree>]>,
 );
 type TokenSlicePair<'a> = (&'a [Spanned<TokenTree>], &'a [Spanned<TokenTree>]);
 
@@ -425,18 +425,7 @@ fn find_if_body_block(
                     });
                 }
                 "grammar" => {
-                    let gram_block = if matches!(trees.get(k + 1).map(|t| &t.item), Some(TokenTree::Block(_))) {
-                        Some(k + 1)
-                    } else if matches!(
-                        trees.get(k + 1).map(|t| &t.item),
-                        Some(TokenTree::Label(_) | TokenTree::Iden(_))
-                    ) && matches!(trees.get(k + 2).map(|t| &t.item), Some(TokenTree::Block(_)))
-                    {
-                        Some(k + 2)
-                    } else {
-                        None
-                    };
-                    if let Some(gb) = gram_block {
+                    if let Some(gb) = Parser::grammar_header_block_idx(trees, k) {
                         if trees[gb + 1..]
                             .iter()
                             .any(|t| matches!(t.item, TokenTree::Block(_)))
@@ -448,17 +437,7 @@ fn find_if_body_block(
                     }
                 }
                 "actions" => {
-                    if matches!(
-                        trees.get(k + 1).map(|t| &t.item),
-                        Some(TokenTree::Label(_) | TokenTree::Iden(_))
-                    ) && matches!(
-                        trees.get(k + 2).map(|t| &t.item),
-                        Some(TokenTree::Iden(kw)) if kw == "for"
-                    ) && matches!(
-                        trees.get(k + 3).map(|t| &t.item),
-                        Some(TokenTree::Label(_) | TokenTree::Iden(_))
-                    ) && matches!(trees.get(k + 4).map(|t| &t.item), Some(TokenTree::Block(_)))
-                    {
+                    if Parser::actions_header_block_idx(trees, k).is_some() {
                         inner.push(IfInnerOwner::ExpectDo {
                             min_expr_start: None,
                         });
@@ -643,7 +622,9 @@ impl Parser {
             && Self::as_standalone_sig_line(slice).is_none()
             && Self::as_fn_clause_line(slice).is_none()
         {
-            let expr = self.expr(&mut Cursor::new(slice), Prec::None)?;
+            let expr = self.with_lexical_schema_scope(|p| {
+                p.expr(&mut Cursor::new(slice), Prec::None)
+            })?;
             if ast_contains_direct_defer(&expr.item) {
                 let sp = expr.span.clone();
                 return Ok(Spanned::new(AST::Base(Base::Block(vec![expr])), sp));
@@ -787,8 +768,12 @@ impl Parser {
             ));
         }
         let pattern = self.ast_to_pattern(pat_ast)?;
-        let guard = self.expr(&mut Cursor::new(&slice[if_idx + 1..arrow_idx]), Prec::None)?;
-        let body = self.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
+        let (guard, body) = self.with_lexical_schema_scope(|p| {
+            p.shadow_pattern_symbols(&pattern.item);
+            let guard = p.expr(&mut Cursor::new(&slice[if_idx + 1..arrow_idx]), Prec::None)?;
+            let body = p.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
+            Ok((guard, body))
+        })?;
         Ok(MatchArm {
             pattern,
             guard: Some(guard),
@@ -835,7 +820,10 @@ impl Parser {
                 ));
             }
             let pattern = self.ast_to_pattern(pat_ast)?;
-            let body = self.expr(&mut Cursor::new(&sub[arrow_idx + 1..]), Prec::None)?;
+            let body = self.with_lexical_schema_scope(|p| {
+                p.shadow_pattern_symbols(&pattern.item);
+                p.expr(&mut Cursor::new(&sub[arrow_idx + 1..]), Prec::None)
+            })?;
             arms.push(MatchArm {
                 pattern,
                 guard: None,
@@ -1243,16 +1231,21 @@ impl Parser {
         };
         cur.idx += 1;
 
-        let arms = self.parse_handle_arms(lines, &block_span)?;
+        let arms = self.with_lexical_schema_scope(|p| {
+            if let Some(cap) = &cap_binding {
+                p.shadow_symbol(cap.item);
+            }
+            p.parse_handle_arms(lines, &block_span)
+        })?;
         Ok((cap_binding, arms, block_span))
     }
 
     #[inline(never)]
-    fn parse_handle_arm_head(
+    fn parse_handle_arm_head<'a>(
         &mut self,
-        lhs: &[Spanned<TokenTree>],
-    ) -> Result<Box<HandleArmHead>, Syntax> {
-        let (head_slice, guard) = if let Some(if_idx) = lhs
+        lhs: &'a [Spanned<TokenTree>],
+    ) -> Result<Box<HandleArmHead<'a>>, Syntax> {
+        let (head_slice, guard_slice) = if let Some(if_idx) = lhs
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
         {
@@ -1268,8 +1261,7 @@ impl Parser {
                     &lhs[if_idx].span,
                 ));
             }
-            let g = self.expr(&mut Cursor::new(&lhs[if_idx + 1..]), Prec::None)?;
-            (&lhs[..if_idx], Some(g))
+            (&lhs[..if_idx], Some(&lhs[if_idx + 1..]))
         } else {
             (lhs, None)
         };
@@ -1341,7 +1333,7 @@ impl Parser {
                 ))
             }
         };
-        Ok(Box::new((kind, pattern, guard)))
+        Ok(Box::new((kind, pattern, guard_slice)))
     }
 
     #[inline(never)]
@@ -1394,8 +1386,16 @@ impl Parser {
                     continue;
                 };
                 let head = self.parse_handle_arm_head(lhs)?;
-                let arm_body = self.expr(&mut Cursor::new(rhs), Prec::None)?;
-                let (kind, pattern, guard) = *head;
+                let (kind, pattern, guard_slice) = *head;
+                let (guard, arm_body) = self.with_lexical_schema_scope(|p| {
+                    p.shadow_pattern_symbols(&pattern.item);
+                    let guard = match guard_slice {
+                        Some(gs) => Some(p.expr(&mut Cursor::new(gs), Prec::None)?),
+                        None => None,
+                    };
+                    let body = p.expr(&mut Cursor::new(rhs), Prec::None)?;
+                    Ok((guard, body))
+                })?;
                 arms.push(HandleArm {
                     kind,
                     pattern,
@@ -1457,7 +1457,9 @@ impl Parser {
             };
             self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
-            self.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)?
+            self.with_lexical_schema_scope(|p| {
+                p.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)
+            })?
         };
 
         let with_span = cur.trees[with_idx].span.clone();
@@ -1590,7 +1592,7 @@ impl Parser {
                 &kw_span,
             ));
         }
-        let expr = self.expr(cur, Prec::None)?;
+        let expr = self.with_lexical_schema_scope(|p| p.expr(cur, Prec::None))?;
         let span = Span::combine(&kw_span, &expr.span);
         Ok(Spanned::new(AST::Base(Base::Defer(Box::new(expr))), span))
     }
@@ -1719,8 +1721,12 @@ impl Parser {
                     ));
                 }
                 let is_warn = kw_name == "on-warn";
-                let arms =
-                    self.parse_condition_phaser_arms(block_lines, &block_span, is_warn, kw_name)?;
+                let arms = self.with_lexical_schema_scope(|p| {
+                    if let Some(cap) = &cap_binding {
+                        p.shadow_symbol(cap.item);
+                    }
+                    p.parse_condition_phaser_arms(block_lines, &block_span, is_warn, kw_name)
+                })?;
                 Ok(BlockPhaser::Handle {
                     kw_name,
                     kw_span,
@@ -1739,7 +1745,12 @@ impl Parser {
                         &line[idx].span,
                     ));
                 }
-                let arms = self.parse_handle_arms(block_lines, &block_span)?;
+                let arms = self.with_lexical_schema_scope(|p| {
+                    if let Some(cap) = &cap_binding {
+                        p.shadow_symbol(cap.item);
+                    }
+                    p.parse_handle_arms(block_lines, &block_span)
+                })?;
                 Ok(BlockPhaser::Handle {
                     kw_name,
                     kw_span,
@@ -1855,7 +1866,7 @@ impl Parser {
                 }
 
                 // Optional `if <guard>` or `where <guard>` strictly before `->`.
-                let (pat_slice, guard) = if let Some(if_idx) = lhs
+                let (pat_slice, guard_slice) = if let Some(if_idx) = lhs
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 {
@@ -1874,8 +1885,7 @@ impl Parser {
                             &lhs[if_idx].span,
                         ));
                     }
-                    let g = self.expr(&mut Cursor::new(&lhs[if_idx + 1..]), Prec::None)?;
-                    (&lhs[..if_idx], Some(g))
+                    (&lhs[..if_idx], Some(&lhs[if_idx + 1..]))
                 } else {
                     (lhs, None)
                 };
@@ -1892,7 +1902,15 @@ impl Parser {
 
                 let pattern = self.parse_condition_pattern(pat_slice)?;
 
-                let arm_body = self.expr(&mut Cursor::new(rhs), Prec::None)?;
+                let (guard, arm_body) = self.with_lexical_schema_scope(|p| {
+                    p.shadow_pattern_symbols(&pattern.item);
+                    let guard = match guard_slice {
+                        Some(gs) => Some(p.expr(&mut Cursor::new(gs), Prec::None)?),
+                        None => None,
+                    };
+                    let body = p.expr(&mut Cursor::new(rhs), Prec::None)?;
+                    Ok((guard, body))
+                })?;
                 arms.push(HandleArm {
                     kind: if is_warn {
                         HandleArmKind::Warn
@@ -1989,7 +2007,10 @@ impl Parser {
                     self.ast_to_pattern(pat_ast)?
                 };
 
-                let arm_body = self.expr(&mut Cursor::new(rhs), Prec::None)?;
+                let arm_body = self.with_lexical_schema_scope(|p| {
+                    p.shadow_pattern_symbols(&pattern.item);
+                    p.expr(&mut Cursor::new(rhs), Prec::None)
+                })?;
                 arms.push(RestartArm {
                     name,
                     pattern,
@@ -2050,7 +2071,9 @@ impl Parser {
             };
             self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
-            self.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)?
+            self.with_lexical_schema_scope(|p| {
+                p.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)
+            })?
         };
 
         let arms_block_idx = with_idx + 1;

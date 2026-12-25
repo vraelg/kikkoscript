@@ -552,6 +552,51 @@ fuzz_target!(|data: &[u8]| {
                     &scan_c,
                     &scan_nd,
                 );
+                // Transparent-rule filtered scan parity against unfiltered scan and no-DFA.
+                let mut b_filt_c = 20_000usize;
+                let filt_c = cg.scan_highlights_filtered(
+                    top_id,
+                    &[],
+                    &[top_id],
+                    text,
+                    0,
+                    text.len(),
+                    SliceContext::full_document(),
+                    opts,
+                    &mut b_filt_c,
+                );
+                let mut b_filt_nd = 20_000usize;
+                let filt_nd = cg_no_dfa.scan_highlights_filtered(
+                    top_id,
+                    &[],
+                    &[top_id],
+                    text,
+                    0,
+                    text.len(),
+                    SliceContext::full_document(),
+                    opts,
+                    &mut b_filt_nd,
+                );
+                assert_flat_scan_oracle_parity(
+                    "filtered CompiledGrammar(DFA) vs CompiledGrammar(no-DFA) scan_highlights_filtered",
+                    &filt_c,
+                    &filt_nd,
+                );
+                if let (Ok(ref raw_sc), Ok(ref f_sc)) = (&scan_c, &filt_c) {
+                    if raw_sc.truncated_by.is_none() && f_sc.truncated_by.is_none() {
+                        let expected_spans: Vec<_> = raw_sc
+                            .spans
+                            .iter()
+                            .copied()
+                            .filter(|sp| sp.rule_id != top_id)
+                            .collect();
+                        assert_eq!(
+                            f_sc.spans, expected_spans,
+                            "scan_highlights_filtered(&[top_id]) diverged from unfiltered scan"
+                        );
+                        assert_eq!(f_sc.skipped, raw_sc.skipped);
+                    }
+                }
                 if let Some(tok_id) = cg.rule_id("tok") {
                     let mut b_tok_c = 20_000usize;
                     let tok_c = cg.scan_highlights(
@@ -665,7 +710,7 @@ fuzz_target!(|data: &[u8]| {
                 // and cross-check DFA vs no-DFA viewport output.
                 let cg_arc = Arc::new(cg);
                 let cg_nd_arc = Arc::new(cg_no_dfa);
-                let mut hl = IncrementalHighlighter::new(cg_arc, top_id, opts);
+                let mut hl = IncrementalHighlighter::new(Arc::clone(&cg_arc), top_id, opts);
                 let mut hl_nd = IncrementalHighlighter::new(cg_nd_arc, top_id, opts);
                 let lines: Vec<&str> = text.split('\n').collect();
                 let mut b_hl = 20_000usize;
@@ -688,6 +733,77 @@ fuzz_target!(|data: &[u8]| {
                             );
                         }
                     }
+                    // Horizontal viewport clipping and transparent-rule filtering parity.
+                    if !vp.truncated && !lines.is_empty() {
+                        let max_line_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
+                        let raw_s = (flag_bits as usize) % max_line_len.saturating_add(1);
+                        let raw_e = raw_s.saturating_add((flag_bits.rotate_left(3) as usize) % 64 + 1);
+                        let mut b_clip = 20_000usize;
+                        if let Ok(vp_clip) = hl.highlight_viewport_clipped(
+                            lines.len(),
+                            0,
+                            lines.len(),
+                            Some((raw_s, raw_e)),
+                            |i| lines[i],
+                            &mut b_clip,
+                        ) {
+                            if !vp_clip.truncated {
+                                assert_eq!(vp_clip.lines.len(), vp.lines.len());
+                                for (full_lh, clip_lh) in vp.lines.iter().zip(vp_clip.lines.iter()) {
+                                    let line = lines[full_lh.line_index];
+                                    let mut s = raw_s.min(line.len());
+                                    while s > 0 && !line.is_char_boundary(s) { s -= 1; }
+                                    let mut e = raw_e.min(line.len());
+                                    while e < line.len() && !line.is_char_boundary(e) { e += 1; }
+                                    let expected: Vec<_> = full_lh
+                                        .spans
+                                        .iter()
+                                        .filter_map(|&sp| {
+                                            if sp.end <= s || sp.start >= e { return None; }
+                                            let ns = sp.start.max(s);
+                                            let ne = sp.end.min(e);
+                                            (ns < ne).then_some(kikkoscript_common::regex::HighlightSpan {
+                                                start: ns,
+                                                end: ne,
+                                                ..sp
+                                            })
+                                        })
+                                        .collect();
+                                    assert_eq!(
+                                        clip_lh.spans, expected,
+                                        "highlight_viewport_clipped diverged from full viewport"
+                                    );
+                                }
+                            }
+                        }
+
+                        let mut hl_tr = IncrementalHighlighter::new(Arc::clone(&cg_arc), top_id, opts)
+                            .with_transparent_rules(&[top_id]);
+                        let mut b_tr = 20_000usize;
+                        if let Ok(vp_tr) = hl_tr.highlight_viewport(
+                            lines.len(),
+                            0,
+                            lines.len(),
+                            |i| lines[i],
+                            &mut b_tr,
+                        ) {
+                            if !vp_tr.truncated {
+                                assert_eq!(vp_tr.lines.len(), vp.lines.len());
+                                for (full_lh, tr_lh) in vp.lines.iter().zip(vp_tr.lines.iter()) {
+                                    let expected: Vec<_> = full_lh
+                                        .spans
+                                        .iter()
+                                        .copied()
+                                        .filter(|sp| sp.rule_id != top_id)
+                                        .collect();
+                                    assert_eq!(
+                                        tr_lh.spans, expected,
+                                        "with_transparent_rules(&[top_id]) diverged from full viewport"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     for lh in &vp.lines {
                         let line = lines[lh.line_index];
                         let flat = flatten_non_overlapping(&lh.spans, |rid| Some(rid.0));
@@ -705,6 +821,10 @@ fuzz_target!(|data: &[u8]| {
                 }
                 if !lines.is_empty() {
                     let mid = lines.len() / 2;
+                    let intra_off = (flag_bits as usize) % lines[mid].len().saturating_add(1);
+                    hl.apply_intra_line_edit(mid, intra_off);
+                    let mut b_intra = 20_000usize;
+                    let _ = hl.highlight_viewport(lines.len(), mid, lines.len(), |i| lines[i], &mut b_intra);
                     hl.apply_line_edit(mid, 1, 1);
                     let mut b_ed = 20_000usize;
                     let _ = hl.update_from_edit(

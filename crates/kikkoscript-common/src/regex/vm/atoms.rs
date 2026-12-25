@@ -40,7 +40,7 @@ pub fn tick_budget(step_budget: &mut usize) -> Result<(), RegexRuntimeError> {
 }
 
 #[inline]
-fn tick_budget_n(step_budget: &mut usize, steps: usize) -> Result<(), RegexRuntimeError> {
+pub(super) fn tick_budget_n(step_budget: &mut usize, steps: usize) -> Result<(), RegexRuntimeError> {
     if steps > 0 {
         if *step_budget < steps { *step_budget = 0; return Err(RegexRuntimeError::StepBudgetExceeded); }
         *step_budget -= steps;
@@ -593,6 +593,7 @@ pub fn describe_op_expected(module: &BytecodeModule, op: Op) -> Option<String> {
         Op::CompositeClass(id) => if module.composite_classes[id as usize].class.negated { "<-[...]>" } else { "<[...]>" }.to_string(),
         Op::SigSpace { .. } => "<ws>".to_string(),
         Op::Backref(idx) => format!("${}", idx),
+        Op::NamedBackref(name_id) => format!("$<{}>", module.str_at(name_id)),
         _ => return None,
     })
 }

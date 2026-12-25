@@ -44,7 +44,7 @@ pub use ast::{
 pub use compiled::{CompiledGrammar, FirstSet};
 pub use highlight::{
     IncrementalHighlighter, LexerState, LineHighlight, TransitionTarget, ViewportHighlights,
-    MAX_LEXER_STATE_STACK,
+    MAX_LEXER_STATE_STACK, SUBLINE_CHECKPOINT_STRIDE,
 };
 pub use grammar::{
     check_grammar_left_recursion, check_grammar_left_recursion_budgeted, match_grammar_rule_at,

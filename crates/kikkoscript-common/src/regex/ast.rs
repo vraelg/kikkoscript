@@ -2,11 +2,19 @@ use alloc::{
     boxed::Box,
     format,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
-use core::fmt;
+use core::{
+    fmt,
+    hash::{Hash, Hasher},
+};
 
-use super::unicode::{eq_char, is_unicode_blank, is_unicode_decimal_digit, is_unicode_punct};
+use super::{
+    compiled::FirstSet,
+    unicode::{eq_char, is_unicode_blank, is_unicode_decimal_digit, is_unicode_punct},
+    vm::BytecodeModule,
+};
 use crate::error::RegexCompileError;
 
 /// Adverbs controlling matching behavior (`rx:i:r:s:a{...}`, `rx:token:a{...}`, `rx:rule:a{...}`).
@@ -91,7 +99,71 @@ pub enum BuiltinClass {
     Ident,
 }
 
+const _: () = {
+    const fn variant_index(cls: BuiltinClass) -> usize {
+        let idx = match cls {
+            BuiltinClass::Alpha => 0,
+            BuiltinClass::Digit => 1,
+            BuiltinClass::Alnum => 2,
+            BuiltinClass::XDigit => 3,
+            BuiltinClass::Space => 4,
+            BuiltinClass::HSpace => 5,
+            BuiltinClass::VSpace => 6,
+            BuiltinClass::Blank => 7,
+            BuiltinClass::Upper => 8,
+            BuiltinClass::Lower => 9,
+            BuiltinClass::Word => 10,
+            BuiltinClass::Print => 11,
+            BuiltinClass::Graph => 12,
+            BuiltinClass::Punct => 13,
+            BuiltinClass::Cntrl => 14,
+            BuiltinClass::Ws => 15,
+            BuiltinClass::Ident => 16,
+        };
+        assert!(idx < BuiltinClass::ALL.len());
+        assert!((BuiltinClass::ALL[idx] as u32) == (cls as u32));
+        idx
+    }
+    let len = BuiltinClass::ALL.len();
+    assert!(len > 0 && len < 32);
+    assert!(variant_index(BuiltinClass::Ident) + 1 == len);
+    let mut seen = 0u32;
+    let mut i = 0usize;
+    while i < len {
+        let cls = BuiltinClass::ALL[i];
+        let disc = cls as u32;
+        assert!(disc < 32);
+        assert!(variant_index(cls) == i);
+        assert!(disc as usize == i);
+        let bit = 1u32 << disc;
+        assert!((seen & bit) == 0);
+        seen |= bit;
+        i += 1;
+    }
+    assert!(seen == ((1u32 << len) - 1));
+};
+
 impl BuiltinClass {
+    pub(crate) const ALL: [BuiltinClass; 17] = [
+        BuiltinClass::Alpha,
+        BuiltinClass::Digit,
+        BuiltinClass::Alnum,
+        BuiltinClass::XDigit,
+        BuiltinClass::Space,
+        BuiltinClass::HSpace,
+        BuiltinClass::VSpace,
+        BuiltinClass::Blank,
+        BuiltinClass::Upper,
+        BuiltinClass::Lower,
+        BuiltinClass::Word,
+        BuiltinClass::Print,
+        BuiltinClass::Graph,
+        BuiltinClass::Punct,
+        BuiltinClass::Cntrl,
+        BuiltinClass::Ws,
+        BuiltinClass::Ident,
+    ];
+
     pub(super) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "alpha" => BuiltinClass::Alpha,
@@ -473,6 +545,9 @@ pub enum RxNode {
     /// Within-rule positional capture backreference (`$0`, `$1`, ...), matching
     /// the slice previously captured by positional capture group `N` in the active rule.
     Backref(usize),
+    /// Within-rule named capture backreference (`$<name>`), matching the slice
+    /// most recently captured by `$<name>=...` or non-silent `<name>` in the active rule.
+    NamedBackref(String),
     /// Pure zero-width equality guard `<?eq($mode, 'val')>`, `<?eq($a, $b)>`, or `<!eq(...)>`.
     ParamEq {
         index: usize,
@@ -548,8 +623,15 @@ pub enum RxNode {
     },
 }
 
+/// Cached eagerly compiled standalone bytecode module and its estimated byte footprint.
+#[derive(Clone)]
+pub(super) struct StandaloneCompiled {
+    pub(super) module: BytecodeModule,
+    pub(super) compiled_bytes: usize,
+}
+
 /// Immutable compiled Raku-style regular expression (`Data::Regex`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct RegexProgram {
     pub source: String,
     pub flags: RegexFlags,
@@ -560,13 +642,72 @@ pub struct RegexProgram {
     /// Precomputed flag: `true` if `root` contains any `$0`, `$1`, ... capture backreference
     /// (enables positional capture recording even during `flat_spans` highlight scanning).
     pub has_backrefs: bool,
+    /// Precomputed flag: `true` if `root` contains any `$<name>` named capture backreference
+    /// (enables named capture recording even during `flat_spans` highlight scanning).
+    pub(super) has_named_backrefs: bool,
+    /// Precomputed bitmask of non-`ws` [`BuiltinClass`] variants referenced by
+    /// `$<builtin_name>` named backreferences in `root`.
+    pub(crate) builtin_br_mask: u32,
+    /// Precomputed bitmask of [`BuiltinClass`] variants invoked via `RxNode::Builtin`
+    /// (plus `BuiltinClass::Ws` when `RxNode::SigSpace` or sigspace `RxNode::Goal` appears)
+    /// anywhere in `root`.
+    pub(crate) builtin_call_mask: u32,
+    /// Precomputed flag: `true` if `root` contains any `RxNode::Subrule`.
+    pub(crate) has_subrules: bool,
+    /// Precomputed flag: `true` if `root` contains any `<*>` proto dispatch placeholder.
+    pub(crate) has_proto_dispatch: bool,
+    /// Precomputed flag: `true` if `root` contains any `RxNode::Lookbehind`.
+    pub(crate) has_lookbehind: bool,
+    /// Precomputed flag: `true` if `root` contains any `RxNode::Lookahead`.
+    pub(crate) has_lookahead: bool,
     pub root: RxNode,
+    /// Optional eagerly compiled standalone bytecode cache (when unparameterized and subrule-free).
+    pub(super) standalone_bc: Option<Arc<StandaloneCompiled>>,
+    /// Conservative lead-byte prefilter for standalone matching and searching.
+    pub(super) standalone_first: Option<FirstSet>,
+}
+
+impl PartialEq for RegexProgram {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.flags == other.flags
+            && self.sym_literal == other.sym_literal
+            && self.params == other.params
+            && self.has_backrefs == other.has_backrefs
+            && self.root == other.root
+    }
+}
+
+impl Eq for RegexProgram {}
+
+impl Hash for RegexProgram {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        self.flags.hash(state);
+        self.sym_literal.hash(state);
+        self.params.hash(state);
+        self.has_backrefs.hash(state);
+        self.root.hash(state);
+    }
+}
+
+impl fmt::Debug for RegexProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegexProgram")
+            .field("source", &self.source)
+            .field("flags", &self.flags)
+            .field("sym_literal", &self.sym_literal)
+            .field("params", &self.params)
+            .field("has_backrefs", &self.has_backrefs)
+            .field("root", &self.root)
+            .finish()
+    }
 }
 
 impl RegexProgram {
     /// Returns `true` if this pattern contains a `<*>` proto dispatch placeholder.
     pub fn contains_proto_dispatch(&self) -> bool {
-        node_contains_proto_dispatch(&self.root)
+        self.has_proto_dispatch
     }
 }
 
@@ -574,62 +715,340 @@ pub(super) fn node_has_backref(node: &RxNode) -> bool {
     max_backref_index(node).is_some()
 }
 
-pub(super) fn max_backref_index(node: &RxNode) -> Option<usize> {
+pub(super) fn node_has_named_backref_budgeted<E, F>(
+    node: &RxNode,
+    step: &mut F,
+) -> Result<bool, E>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    step()?;
     match node {
-        RxNode::Backref(idx) => Some(*idx),
+        RxNode::NamedBackref(_) => Ok(true),
         RxNode::Seq(xs)
         | RxNode::AltOrdered(xs)
         | RxNode::AltLongest(xs)
         | RxNode::ConjOrdered { branches: xs, .. }
-        | RxNode::ConjLongest { branches: xs, .. } => xs.iter().filter_map(max_backref_index).max(),
+        | RxNode::ConjLongest { branches: xs, .. } => {
+            for x in xs {
+                if node_has_named_backref_budgeted(x, step)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         RxNode::Goal {
             open, goal, inner, ..
-        } => [open, goal, inner]
-            .into_iter()
-            .filter_map(|n| max_backref_index(n))
-            .max(),
+        } => Ok(node_has_named_backref_budgeted(open, step)?
+            || node_has_named_backref_budgeted(goal, step)?
+            || node_has_named_backref_budgeted(inner, step)?),
+        RxNode::Quant { body, sep, .. } => Ok(node_has_named_backref_budgeted(body, step)?
+            || match sep.as_deref() {
+                Some(s) => node_has_named_backref_budgeted(s, step)?,
+                None => false,
+            }),
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_has_named_backref_budgeted(inner, step),
+        _ => Ok(false),
+    }
+}
+
+pub(super) fn node_has_named_backref(node: &RxNode) -> bool {
+    match node_has_named_backref_budgeted::<core::convert::Infallible, _>(node, &mut || Ok(())) {
+        Ok(v) => v,
+        Err(e) => match e {},
+    }
+}
+
+/// Returns a bitmask of non-`ws` [`BuiltinClass`] variants directly referenced
+/// by `$<builtin_name>` named backreferences within `node`.
+pub(super) fn node_builtin_backref_mask(node: &RxNode) -> u32 {
+    match node {
+        RxNode::NamedBackref(name) => match BuiltinClass::from_name(name) {
+            Some(cls) if cls != BuiltinClass::Ws => 1u32 << (cls as u32),
+            _ => 0,
+        },
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
+            xs.iter().fold(0u32, |acc, x| acc | node_builtin_backref_mask(x))
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            node_builtin_backref_mask(open)
+                | node_builtin_backref_mask(goal)
+                | node_builtin_backref_mask(inner)
+        }
         RxNode::Quant { body, sep, .. } => {
-            let a = max_backref_index(body);
-            let b = sep.as_deref().and_then(max_backref_index);
-            match (a, b) {
-                (Some(x), Some(y)) => Some(x.max(y)),
-                (x, y) => x.or(y),
-            }
+            node_builtin_backref_mask(body) | sep.as_deref().map_or(0, node_builtin_backref_mask)
         }
         RxNode::PosCapture(_, inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::WithFlags { body: inner, .. }
         | RxNode::Lookahead { body: inner, .. }
-        | RxNode::Lookbehind { body: inner, .. } => max_backref_index(inner),
-        _ => None,
+        | RxNode::Lookbehind { body: inner, .. } => node_builtin_backref_mask(inner),
+        _ => 0,
+    }
+}
+
+/// Returns a bitmask of [`BuiltinClass`] variants invoked via `RxNode::Builtin`
+/// (plus `BuiltinClass::Ws` for `RxNode::SigSpace` and sigspace `RxNode::Goal`)
+/// anywhere within `node`.
+pub(super) fn node_builtin_call_mask(node: &RxNode) -> u32 {
+    match node {
+        RxNode::Builtin(cls) => 1u32 << (*cls as u32),
+        RxNode::SigSpace => 1u32 << (BuiltinClass::Ws as u32),
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
+            xs.iter().fold(0u32, |acc, x| acc | node_builtin_call_mask(x))
+        }
+        RxNode::Goal {
+            open,
+            goal,
+            inner,
+            sigspace,
+            ..
+        } => {
+            (if *sigspace {
+                1u32 << (BuiltinClass::Ws as u32)
+            } else {
+                0
+            }) | node_builtin_call_mask(open)
+                | node_builtin_call_mask(goal)
+                | node_builtin_call_mask(inner)
+        }
+        RxNode::Quant { body, sep, .. } => {
+            node_builtin_call_mask(body) | sep.as_deref().map_or(0, node_builtin_call_mask)
+        }
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_builtin_call_mask(inner),
+        _ => 0,
+    }
+}
+
+pub(super) fn node_has_lookbehind(node: &RxNode) -> bool {
+    match node {
+        RxNode::Lookbehind { .. } => true,
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => xs.iter().any(node_has_lookbehind),
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            node_has_lookbehind(open)
+                || node_has_lookbehind(goal)
+                || node_has_lookbehind(inner)
+        }
+        RxNode::Quant { body, sep, .. } => {
+            node_has_lookbehind(body) || sep.as_deref().is_some_and(node_has_lookbehind)
+        }
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. } => node_has_lookbehind(inner),
+        _ => false,
+    }
+}
+
+pub(super) fn node_has_lookahead(node: &RxNode) -> bool {
+    match node {
+        RxNode::Lookahead { .. } => true,
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => xs.iter().any(node_has_lookahead),
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            node_has_lookahead(open)
+                || node_has_lookahead(goal)
+                || node_has_lookahead(inner)
+        }
+        RxNode::Quant { body, sep, .. } => {
+            node_has_lookahead(body) || sep.as_deref().is_some_and(node_has_lookahead)
+        }
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_has_lookahead(inner),
+        _ => false,
+    }
+}
+
+pub(super) fn node_contains_subrules_budgeted<E, F>(
+    node: &RxNode,
+    step: &mut F,
+) -> Result<bool, E>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    step()?;
+    match node {
+        RxNode::Subrule { .. } => Ok(true),
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
+            for x in xs {
+                if node_contains_subrules_budgeted(x, step)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => Ok(node_contains_subrules_budgeted(open, step)?
+            || node_contains_subrules_budgeted(goal, step)?
+            || node_contains_subrules_budgeted(inner, step)?),
+        RxNode::Quant { body, sep, .. } => Ok(node_contains_subrules_budgeted(body, step)?
+            || match sep.as_deref() {
+                Some(s) => node_contains_subrules_budgeted(s, step)?,
+                None => false,
+            }),
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_contains_subrules_budgeted(inner, step),
+        _ => Ok(false),
+    }
+}
+
+pub(super) fn node_contains_subrules(node: &RxNode) -> bool {
+    match node_contains_subrules_budgeted::<core::convert::Infallible, _>(node, &mut || Ok(())) {
+        Ok(v) => v,
+        Err(e) => match e {},
+    }
+}
+
+pub(super) fn max_backref_index_budgeted<E, F>(
+    node: &RxNode,
+    step: &mut F,
+) -> Result<Option<usize>, E>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    step()?;
+    match node {
+        RxNode::Backref(idx) => Ok(Some(*idx)),
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
+            let mut max_idx: Option<usize> = None;
+            for x in xs {
+                if let Some(m) = max_backref_index_budgeted(x, step)? {
+                    max_idx = Some(max_idx.map_or(m, |prev| prev.max(m)));
+                }
+            }
+            Ok(max_idx)
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            let mut max_idx = max_backref_index_budgeted(open, step)?;
+            for n in [goal.as_ref(), inner.as_ref()] {
+                if let Some(m) = max_backref_index_budgeted(n, step)? {
+                    max_idx = Some(max_idx.map_or(m, |prev| prev.max(m)));
+                }
+            }
+            Ok(max_idx)
+        }
+        RxNode::Quant { body, sep, .. } => {
+            let a = max_backref_index_budgeted(body, step)?;
+            let b = match sep.as_deref() {
+                Some(s) => max_backref_index_budgeted(s, step)?,
+                None => None,
+            };
+            Ok(match (a, b) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            })
+        }
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => max_backref_index_budgeted(inner, step),
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn max_backref_index(node: &RxNode) -> Option<usize> {
+    match max_backref_index_budgeted::<core::convert::Infallible, _>(node, &mut || Ok(())) {
+        Ok(v) => v,
+        Err(e) => match e {},
+    }
+}
+
+pub(super) fn node_contains_proto_dispatch_budgeted<E, F>(
+    node: &RxNode,
+    step: &mut F,
+) -> Result<bool, E>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    step()?;
+    match node {
+        RxNode::ProtoDispatch => Ok(true),
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
+            for x in xs {
+                if node_contains_proto_dispatch_budgeted(x, step)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => Ok(node_contains_proto_dispatch_budgeted(open, step)?
+            || node_contains_proto_dispatch_budgeted(goal, step)?
+            || node_contains_proto_dispatch_budgeted(inner, step)?),
+        RxNode::Quant { body, sep, .. } => Ok(node_contains_proto_dispatch_budgeted(body, step)?
+            || match sep.as_deref() {
+                Some(s) => node_contains_proto_dispatch_budgeted(s, step)?,
+                None => false,
+            }),
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => {
+            node_contains_proto_dispatch_budgeted(inner, step)
+        }
+        _ => Ok(false),
     }
 }
 
 pub(super) fn node_contains_proto_dispatch(node: &RxNode) -> bool {
-    match node {
-        RxNode::ProtoDispatch => true,
-        RxNode::Seq(xs)
-        | RxNode::AltOrdered(xs)
-        | RxNode::AltLongest(xs)
-        | RxNode::ConjOrdered { branches: xs, .. }
-        | RxNode::ConjLongest { branches: xs, .. } => xs.iter().any(node_contains_proto_dispatch),
-        RxNode::Goal {
-            open, goal, inner, ..
-        } => {
-            node_contains_proto_dispatch(open)
-                || node_contains_proto_dispatch(goal)
-                || node_contains_proto_dispatch(inner)
-        }
-        RxNode::Quant { body, sep, .. } => {
-            node_contains_proto_dispatch(body)
-                || sep.as_deref().is_some_and(node_contains_proto_dispatch)
-        }
-        RxNode::PosCapture(_, inner)
-        | RxNode::NamedCapture(_, inner)
-        | RxNode::WithFlags { body: inner, .. }
-        | RxNode::Lookahead { body: inner, .. }
-        | RxNode::Lookbehind { body: inner, .. } => node_contains_proto_dispatch(inner),
-        _ => false,
+    match node_contains_proto_dispatch_budgeted::<core::convert::Infallible, _>(
+        node,
+        &mut || Ok(()),
+    ) {
+        Ok(v) => v,
+        Err(e) => match e {},
     }
 }
 
@@ -725,6 +1144,7 @@ pub(super) fn annotate_conj_metadata(node: &mut RxNode) -> (bool, bool) {
         | RxNode::ParamRef(_)
         | RxNode::ParamEq { .. }
         | RxNode::Backref(_)
+        | RxNode::NamedBackref(_)
         | RxNode::AnyChar
         | RxNode::LogicalNewline
         | RxNode::NotNewline
@@ -868,6 +1288,7 @@ pub(super) fn describe_expected_atom(node: &RxNode) -> Option<String> {
             ..
         } => Some(format!("<{}>", name)),
         RxNode::Backref(idx) => Some(format!("${}", idx)),
+        RxNode::NamedBackref(name) => Some(format!("$<{}>", name)),
         RxNode::Goal { open, .. } => describe_expected_atom(open),
         _ => None,
     }
@@ -1121,6 +1542,7 @@ fn extract_node_schema(
         | RxNode::CaptureEnd
         | RxNode::ParamRef(_)
         | RxNode::Backref(_)
+        | RxNode::NamedBackref(_)
         | RxNode::ParamEq { .. }
         | RxNode::Lookahead { .. }
         | RxNode::Lookbehind { .. } => SchemaAcc::default(),

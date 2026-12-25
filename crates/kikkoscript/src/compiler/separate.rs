@@ -25,8 +25,9 @@ use crate::{
     compiler::{
         collect_top_level_uses_from_tree, compile_sst, elaborate, hidden_mod_name,
         interface::{
-            CompiledModule, ModuleCache, ModuleId, ModuleInterface, PortableModuleShape,
-            DEP_PARAM_PREFIX,
+            grammar_rules_cost_capped, grammar_str_cost, CompiledModule, ExternalModuleGrammars,
+            ModuleCache, ModuleGrammarSchemas, ModuleId, ModuleInterface, PortableModuleShape,
+            DEP_PARAM_PREFIX, MAX_GRAMMAR_SCHEMA_BUDGET,
         },
         sst_contains_decimal, sst_contains_trait_or_impl,
         unify::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec, TypedSideTable},
@@ -472,6 +473,107 @@ pub(crate) struct CompiledModuleCodegen {
     parsed_span: Span,
 }
 
+/// Collects pre-compiled external grammar schemas from `deps` for [`Parser`]
+/// under a shared [`MAX_GRAMMAR_SCHEMA_BUDGET`] cap.
+pub(crate) fn external_grammars_from_deps(
+    deps: &[DepInput<'_>],
+    span: &Span,
+) -> Result<ExternalModuleGrammars, Syntax> {
+    let mut out = ExternalModuleGrammars::default();
+    let mut budget = MAX_GRAMMAR_SCHEMA_BUDGET;
+    for dep in deps {
+        if !dep.interface.has_grammar_schemas() {
+            continue;
+        }
+        match &dep.kind {
+            DepBindingKind::OpenTopLevel { only_fields, .. } => {
+                for (gname, rules) in &dep.interface.grammar_schemas {
+                    if let Some(allow) = only_fields {
+                        if !allow.iter().any(|f| f == gname) {
+                            continue;
+                        }
+                    }
+                    let cost = grammar_str_cost(gname)
+                        .saturating_add(grammar_rules_cost_capped(rules, budget.saturating_add(1)));
+                    if cost > budget {
+                        return Err(Syntax::error(
+                            "Grammar schema budget exceeded while importing dependency grammars",
+                            span,
+                        ));
+                    }
+                    budget -= cost;
+                    out.open_grammars.insert(gname.clone(), Arc::clone(rules));
+                }
+                for (sub_name, sub_iface) in &dep.interface.nested {
+                    if let Some(allow) = only_fields {
+                        if !allow.iter().any(|f| f == sub_name) {
+                            continue;
+                        }
+                    }
+                    if sub_iface.has_grammar_schemas() {
+                        let sub = ModuleGrammarSchemas::from_module_interface_budgeted(
+                            sub_iface,
+                            &mut budget,
+                            0,
+                            span,
+                        )?;
+                        if !sub.is_empty() {
+                            out.open_modules.insert(sub_name.clone(), Arc::new(sub));
+                        }
+                    }
+                }
+            }
+            DepBindingKind::BindNestedAs {
+                local_name,
+                field_path,
+                ..
+            } => {
+                let mut cur = Some(dep.interface);
+                for seg in field_path {
+                    cur = cur.and_then(|iface| iface.nested.get(seg));
+                }
+                if let Some(target) = cur {
+                    if target.has_grammar_schemas() {
+                        let sub = ModuleGrammarSchemas::from_module_interface_budgeted(
+                            target,
+                            &mut budget,
+                            0,
+                            span,
+                        )?;
+                        if !sub.is_empty() {
+                            out.open_modules.insert(local_name.clone(), Arc::new(sub));
+                        }
+                    }
+                }
+            }
+            DepBindingKind::StdRoot { .. } => {
+                let sub = ModuleGrammarSchemas::from_module_interface_budgeted(
+                    dep.interface,
+                    &mut budget,
+                    0,
+                    span,
+                )?;
+                if !sub.is_empty() {
+                    out.open_modules.insert("std".to_string(), Arc::new(sub));
+                }
+            }
+            DepBindingKind::SiblingMod { sibling_name } => {
+                let sub = ModuleGrammarSchemas::from_module_interface_budgeted(
+                    dep.interface,
+                    &mut budget,
+                    0,
+                    span,
+                )?;
+                if !sub.is_empty() {
+                    out.hidden_modules
+                        .insert((*sibling_name).to_string(), Arc::new(sub));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Runs the front-end pipeline (lex, read, expand, parse, desugar, hoist, and
 /// typecheck + interface extraction) for a standalone KikkoScript module
 /// without running trait elaboration, bytecode generation, or CFG verification.
@@ -512,7 +614,13 @@ pub(crate) fn compile_module_unit_front(
         Expander::expand_with_options(tree, inherited_macros, as_file_module, allow_user_macros)?;
 
     let mut symbols = HashMap::new();
-    let parsed = Parser::parse_with_symbols(expanded, &mut symbols)?;
+    let external_grammars = external_grammars_from_deps(deps, &expanded.span)?;
+    let (parsed, parsed_grammars) = Parser::parse_with_symbols_and_grammars(
+        expanded,
+        &mut symbols,
+        external_grammars,
+        as_file_module,
+    )?;
     let parsed_span = parsed.span.clone();
 
     let visibility = if as_file_module {
@@ -558,6 +666,7 @@ pub(crate) fn compile_module_unit_front(
                 dep_order,
                 macros: exported_macros,
                 shape,
+                grammar_schemas: parsed_grammars,
                 is_builtin_std,
                 deps_all_pure,
             }),
@@ -2113,17 +2222,22 @@ pub(crate) fn compile_module_tree_separate(
     )?;
 
     // Compile the root module against prelude + requested std.* + compiled siblings + host globals.
-    let (expanded_root, _) =
-        Expander::expand_with_options(pre_read.tree, &sibling_macros, false, allow_user_macros)?;
-    let mut root_symbols = HashMap::new();
-    let root_ast = Parser::parse_with_symbols(expanded_root, &mut root_symbols)?;
-
     let deps = build_dep_inputs(
         prelude_mod.as_deref(),
         &std_mods,
         std_bundle_iface.as_ref(),
         &compiled_siblings,
     );
+    let (expanded_root, _) =
+        Expander::expand_with_options(pre_read.tree, &sibling_macros, false, allow_user_macros)?;
+    let mut root_symbols = HashMap::new();
+    let external_grammars = external_grammars_from_deps(&deps, &expanded_root.span)?;
+    let (root_ast, _) = Parser::parse_with_symbols_and_grammars(
+        expanded_root,
+        &mut root_symbols,
+        external_grammars,
+        false,
+    )?;
 
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
     let dep_link_builder =

@@ -376,6 +376,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
     let mut current_line_indent: usize = 0;
     let mut prev_on_line: Option<&RawToken<'_>> = None;
     let mut prev_was_unary_sign = false;
+    let mut prev_was_grammar_adverb = false;
     let mut prev_line_last_tok: Option<&RawToken<'_>> = None;
     let mut prev_tok_was_do_open = false;
     let mut line_tok_count: usize = 0;
@@ -412,6 +413,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 at_line_start = true;
                 prev_on_line = None;
                 prev_was_unary_sign = false;
+                prev_was_grammar_adverb = false;
                 line_tok_count = 0;
 
                 let had_blank_line = gap
@@ -509,6 +511,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 tok,
                 tokens.get(idx + 1),
                 prev_was_unary_sign,
+                prev_was_grammar_adverb,
                 delim_stack.last(),
                 in_type_context,
             ) {
@@ -522,6 +525,14 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             &tok.token,
             Token::Op(op, spacing) if (op == "-" || op == "+") && spacing.is_prefix()
         );
+        let is_grammar_adverb = prev_on_line.is_some_and(|prev| {
+            (matches!(
+                &prev.token,
+                Token::Iden(s) if matches!(s.as_str(), "grammar" | "token" | "rule" | "regex")
+            ) || prev_was_grammar_adverb)
+                && matches!(&tok.token, Token::Lit(crate::common::Lit::Keyword(_)))
+                && prev.end == tok.start
+        });
 
         // Update delimiter stack and type-context state machine.
         let prev_is_dot = prev_on_line
@@ -693,6 +704,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         }
         prev_on_line = Some(tok);
         prev_was_unary_sign = is_unary_sign;
+        prev_was_grammar_adverb = is_grammar_adverb;
         line_tok_count += 1;
     }
 
@@ -1988,12 +2000,14 @@ fn update_type_mode_for_token(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn needs_space_between(
     src: &str,
     prev: &RawToken<'_>,
     curr: &RawToken<'_>,
     next: Option<&RawToken<'_>>,
     prev_was_unary_sign: bool,
+    prev_was_grammar_adverb: bool,
     enclosing: Option<&OpenDelim>,
     in_type_context: bool,
 ) -> bool {
@@ -2105,8 +2119,12 @@ fn needs_space_between(
         return false;
     }
 
-    // Grammar rule adverbs attach tightly when originally attached (`token:a`, `rule:i`).
-    if matches!(&prev.token, Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex"))
+    // Grammar and rule adverbs attach tightly when originally attached
+    // (`grammar:a`, `grammar:a:i`, `token:a`, `rule:i`).
+    if (matches!(
+        &prev.token,
+        Token::Iden(s) if matches!(s.as_str(), "grammar" | "token" | "rule" | "regex")
+    ) || prev_was_grammar_adverb)
         && matches!(&curr.token, Token::Lit(crate::common::Lit::Keyword(_)))
         && prev.end == curr.start
     {
@@ -3065,5 +3083,37 @@ ops = [
             ),
             "explain-str binary ~ continuation must align with arm body"
         );
+    }
+
+    #[test]
+    fn wave12c_grammar_adverbs_and_dotted_actions_format_idempotently() {
+        let src = "\
+grammar:a Calc do
+    token num { \\d+ }
+    rule pair { <num> ',' <num> }
+end
+
+grammar:a:i Kw do
+    token kw { 'hello' }
+end
+
+anon = grammar:a do
+    token x { \\w+ }
+end
+
+actions Eval for calc.Calc do
+    num = ctx -> ctx.text
+end
+
+actions Nested for pkg.inner.Calc do
+    num = ctx -> ctx.text
+end
+
+f :a :b
+";
+        let once = format_source(src).expect("format grammar adverbs and dotted actions");
+        assert_eq!(once, src, "canonical grammar:a and dotted actions must preserve layout");
+        let twice = format_source(&once).expect("reformat grammar adverbs and dotted actions");
+        assert_eq!(once, twice, "formatting must be idempotent");
     }
 }

@@ -1,5 +1,6 @@
 use alloc::{
     boxed::Box,
+    collections::BTreeSet,
     format,
     string::{String, ToString},
     vec,
@@ -31,9 +32,42 @@ pub(super) struct RxParser<'a> {
     /// Resets to `entry_slot` across `|` / `||` branches (resuming at max branch width)
     /// and resets to `0` inside nested `(...)` capture groups.
     pub(super) next_pos_slot: u16,
+    /// Named captures (`$<name>=...`, non-silent `<name>` subrules, `<sym>`, or
+    /// non-silent `<builtin>`) bound earlier in the active rule scope for validating
+    /// `$<name>` named capture backreferences.
+    pub(super) bound_named_caps: BTreeSet<&'a str>,
+    /// Append-only undo trail recording only newly inserted names in `bound_named_caps`
+    /// so single-branch expressions perform zero clones/rollbacks and multi-branch
+    /// alternations or unordered conjunctions roll back in O(delta log N).
+    pub(super) bound_named_trail: Vec<&'a str>,
 }
 
 impl<'a> RxParser<'a> {
+    #[inline]
+    fn bind_named_cap(&mut self, name: &'a str) {
+        if self.bound_named_caps.insert(name) {
+            self.bound_named_trail.push(name);
+        }
+    }
+
+    #[inline]
+    fn rollback_named_caps(&mut self, mark: usize) {
+        while self.bound_named_trail.len() > mark {
+            if let Some(name) = self.bound_named_trail.pop() {
+                self.bound_named_caps.remove(name);
+            }
+        }
+    }
+
+    #[inline]
+    fn drain_named_caps_since(&mut self, mark: usize, dst: &mut Vec<&'a str>) {
+        while self.bound_named_trail.len() > mark {
+            if let Some(name) = self.bound_named_trail.pop() {
+                self.bound_named_caps.remove(name);
+                dst.push(name);
+            }
+        }
+    }
     fn rest(&self) -> &'a str {
         &self.src[self.pos..]
     }
@@ -82,17 +116,30 @@ impl<'a> RxParser<'a> {
             // Raku S05 `capnames`: every `||` branch starts from the same entry slot,
             // and slots after the alternation resume at `max(branch_end_slots)`.
             let entry_slot = self.next_pos_slot;
+            let mark = self.bound_named_trail.len();
             let mut ordered = vec![self.parse_ltm_alt(stop)?];
             let mut max_slot = self.next_pos_slot;
+            let mut union_delta: Vec<&'a str> = Vec::new();
+            let mut multi = false;
             loop {
                 self.skip_ws_and_comments();
                 if self.rest().starts_with("||") {
+                    if !multi {
+                        self.drain_named_caps_since(mark, &mut union_delta);
+                        multi = true;
+                    }
                     self.pos += 2;
                     self.next_pos_slot = entry_slot;
                     ordered.push(self.parse_ltm_alt(stop)?);
                     max_slot = max_slot.max(self.next_pos_slot);
+                    self.drain_named_caps_since(mark, &mut union_delta);
                 } else {
                     break;
+                }
+            }
+            if multi {
+                for name in union_delta {
+                    self.bind_named_cap(name);
                 }
             }
             self.next_pos_slot = max_slot;
@@ -108,17 +155,30 @@ impl<'a> RxParser<'a> {
 
     fn parse_ltm_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
         let entry_slot = self.next_pos_slot;
+        let mark = self.bound_named_trail.len();
         let mut branches = vec![self.parse_seq_conj(stop)?];
         let mut max_slot = self.next_pos_slot;
+        let mut union_delta: Vec<&'a str> = Vec::new();
+        let mut multi = false;
         loop {
             self.skip_ws_and_comments();
             if self.rest().starts_with('|') && !self.rest().starts_with("||") {
+                if !multi {
+                    self.drain_named_caps_since(mark, &mut union_delta);
+                    multi = true;
+                }
                 self.pos += 1;
                 self.next_pos_slot = entry_slot;
                 branches.push(self.parse_seq_conj(stop)?);
                 max_slot = max_slot.max(self.next_pos_slot);
+                self.drain_named_caps_since(mark, &mut union_delta);
             } else {
                 break;
+            }
+        }
+        if multi {
+            for name in union_delta {
+                self.bind_named_cap(name);
             }
         }
         self.next_pos_slot = max_slot;
@@ -157,14 +217,27 @@ impl<'a> RxParser<'a> {
     }
 
     fn parse_ltm_conj(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        let mark = self.bound_named_trail.len();
         let mut branches = vec![self.parse_seq(stop)?];
+        let mut union_delta: Vec<&'a str> = Vec::new();
+        let mut multi = false;
         loop {
             self.skip_ws_and_comments();
             if self.rest().starts_with('&') && !self.rest().starts_with("&&") {
+                if !multi {
+                    self.drain_named_caps_since(mark, &mut union_delta);
+                    multi = true;
+                }
                 self.pos += 1;
                 branches.push(self.parse_seq(stop)?);
+                self.drain_named_caps_since(mark, &mut union_delta);
             } else {
                 break;
+            }
+        }
+        if multi {
+            for name in union_delta {
+                self.bind_named_cap(name);
             }
         }
         if branches.len() == 1 {
@@ -219,7 +292,10 @@ impl<'a> RxParser<'a> {
                     .to_string(),
             );
         }
+        let mark = self.bound_named_trail.len();
         let goal = self.parse_quantified()?;
+        let mut goal_delta: Vec<&'a str> = Vec::new();
+        self.drain_named_caps_since(mark, &mut goal_delta);
         if matches!(goal, RxNode::Commit | RxNode::CommitRule) {
             return Err("Goal operator `~` cannot use `::` or `:::` as closing goal".to_string());
         }
@@ -234,6 +310,9 @@ impl<'a> RxParser<'a> {
         let inner_res = self.parse_goal_or_quantified(stop);
         self.depth -= 1;
         let (inner, ws_after_inner) = inner_res?;
+        for name in goal_delta {
+            self.bind_named_cap(name);
+        }
         if matches!(inner, RxNode::Commit | RxNode::CommitRule) {
             return Err("Goal operator `~` cannot use bare `::` or `:::` as body".to_string());
         }
@@ -771,20 +850,32 @@ impl<'a> RxParser<'a> {
                     return Err(format!("Invalid character `{}` in `$<name>` capture", c));
                 }
             }
-            let name = self.src[start..self.pos].to_string();
+            let name = &self.src[start..self.pos];
             if name.is_empty() {
                 return Err("Empty capture name in `$<>`".to_string());
             }
             if self.bump() != Some('>') {
                 return Err("Expected `>` closing `$<name>` capture".to_string());
             }
+            let after_gt = self.pos;
             self.skip_ws_and_comments();
-            if self.bump() != Some('=') {
-                return Err(format!("Expected `=` after `$<{}>` capture", name));
+            if self.peek() == Some('=') {
+                self.bump();
+                self.skip_ws_and_comments();
+                let body = self.parse_quantified()?;
+                self.bind_named_cap(name);
+                Ok(RxNode::NamedCapture(name.to_string(), Box::new(body)))
+            } else {
+                self.pos = after_gt;
+                if self.bound_named_caps.contains(name) {
+                    Ok(RxNode::NamedBackref(name.to_string()))
+                } else {
+                    Err(format!(
+                        "Named capture backreference `$<{}>` refers to capture `$<{}>`, which is not bound by a preceding `$<{}>=...` or non-silent `<{}>` in the current scope (or add `=` to define a named capture)",
+                        name, name, name, name
+                    ))
+                }
             }
-            self.skip_ws_and_comments();
-            let body = self.parse_quantified()?;
-            Ok(RxNode::NamedCapture(name, Box::new(body)))
         })();
         self.depth -= 1;
         res
@@ -842,10 +933,12 @@ impl<'a> RxParser<'a> {
                 self.skip_ws_and_comments();
                 let prev_sigspace = self.flags.sigspace;
                 let saved_slot = self.next_pos_slot;
+                let mark = self.bound_named_trail.len();
                 // Lookahead inherits current flags cleanly; captures created inside are rewound on exit.
                 let body = self.parse_alt(Some('>'))?;
                 self.flags.sigspace = prev_sigspace;
                 self.next_pos_slot = saved_slot;
+                self.rollback_named_caps(mark);
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?before ...>` / `<!before ...>`".to_string());
                 }
@@ -858,9 +951,11 @@ impl<'a> RxParser<'a> {
                 self.skip_ws_and_comments();
                 let prev_sigspace = self.flags.sigspace;
                 let saved_slot = self.next_pos_slot;
+                let mark = self.bound_named_trail.len();
                 let body = self.parse_alt(Some('>'))?;
                 self.flags.sigspace = prev_sigspace;
                 self.next_pos_slot = saved_slot;
+                self.rollback_named_caps(mark);
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?after ...>` / `<!after ...>`".to_string());
                 }
@@ -1028,7 +1123,7 @@ impl<'a> RxParser<'a> {
                 break;
             }
         }
-        let name = self.src[start..self.pos].to_string();
+        let name = &self.src[start..self.pos];
         if name.is_empty() {
             return Err("Empty `<...>` assertion in regex".to_string());
         }
@@ -1037,7 +1132,7 @@ impl<'a> RxParser<'a> {
         let saved = self.pos;
         self.skip_ws_and_comments();
         if matches!(self.peek(), Some('+' | '-')) {
-            let Some(cls) = BuiltinClass::from_name(&name) else {
+            let Some(cls) = BuiltinClass::from_name(name) else {
                 return Err(format!(
                     "Cannot use character-class arithmetic on non-builtin `{}`",
                     name
@@ -1061,6 +1156,7 @@ impl<'a> RxParser<'a> {
 
         if args.is_empty() && name == "sym" && !negated {
             if let Some(sym_lit) = self.sym_literal {
+                self.bind_named_cap("sym");
                 return Ok(RxNode::NamedCapture(
                     "sym".to_string(),
                     Box::new(RxNode::Literal(sym_lit.to_string())),
@@ -1068,13 +1164,16 @@ impl<'a> RxParser<'a> {
             }
         }
         if args.is_empty() {
-            if let Some(cls) = BuiltinClass::from_name(&name) {
+            if let Some(cls) = BuiltinClass::from_name(name) {
                 if negated {
                     if !cls.is_single_char() {
                         return Err(format!("Cannot negate multi-character class `<-{}>`", name));
                     }
                     return Ok(RxNode::NegBuiltin(cls));
                 } else {
+                    if cls != BuiltinClass::Ws {
+                        self.bind_named_cap(name);
+                    }
                     return Ok(RxNode::Builtin(cls));
                 }
             }
@@ -1082,8 +1181,9 @@ impl<'a> RxParser<'a> {
         if negated {
             return Err(format!("Negated subrule `<-{}>` is not supported (use `<!{}>` for negative assertion)", name, name));
         }
+        self.bind_named_cap(name);
         Ok(RxNode::Subrule {
-            name,
+            name: name.to_string(),
             silent: false,
             zero_width: false,
             negated: false,

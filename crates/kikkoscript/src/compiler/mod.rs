@@ -823,24 +823,42 @@ pub(crate) fn build_module_block_with_options(
     symbols: &mut HashMap<String, SharedSymbol>,
     allow_user_macros: bool,
 ) -> Result<(Spanned<AST>, MacroModule), Syntax> {
-    build_module_block_inner(module, inherited_macros, symbols, false, allow_user_macros)
+    let inherited_grammars = interface::ExternalModuleGrammars::default();
+    let mut grammar_budget = interface::MAX_GRAMMAR_SCHEMA_BUDGET;
+    let (ast, macros, _) = build_module_block_inner(
+        module,
+        inherited_macros,
+        &inherited_grammars,
+        &mut grammar_budget,
+        symbols,
+        false,
+        allow_user_macros,
+    )?;
+    Ok((ast, macros))
 }
 
 fn build_module_block_inner(
     module: &Module,
     inherited_macros: &MacroModule,
+    inherited_grammars: &interface::ExternalModuleGrammars,
+    grammar_budget: &mut usize,
     symbols: &mut HashMap<String, SharedSymbol>,
     as_module: bool,
     allow_user_macros: bool,
-) -> Result<(Spanned<AST>, MacroModule), Syntax> {
+) -> Result<(Spanned<AST>, MacroModule, interface::ModuleGrammarSchemas), Syntax> {
     let tokens = Lexer::lex(Arc::clone(module.source()))?;
     let root_tree = Reader::read(tokens)?;
 
     if module.children().is_empty() {
         let (expanded, exported_macros) =
             Expander::expand_with_options(root_tree, inherited_macros, as_module, allow_user_macros)?;
-        let parsed = Parser::parse_with_symbols(expanded, symbols)?;
-        return Ok((parsed, exported_macros));
+        let (parsed, exported_grammars) = Parser::parse_with_symbols_and_grammars(
+            expanded,
+            symbols,
+            inherited_grammars.clone(),
+            as_module,
+        )?;
+        return Ok((parsed, exported_macros, exported_grammars));
     }
 
     // Pre-read sibling modules' token trees (without expanding yet) so we can
@@ -965,6 +983,8 @@ fn build_module_block_inner(
 
     let mut sibling_env = inherited_macros.clone();
     let mut root_only_macros: Vec<(String, MacroModule)> = Vec::new();
+    let mut sibling_grammars = inherited_grammars.clone();
+    let mut root_only_grammars: Vec<(String, Arc<interface::ModuleGrammarSchemas>)> = Vec::new();
     let mut stmts = Vec::new();
 
     for name in phased_ordered {
@@ -974,8 +994,20 @@ fn build_module_block_inner(
         } else {
             &sibling_env
         };
-        let (child_ast, child_macros) =
-            build_module_block_inner(child, child_macro_env, symbols, true, allow_user_macros)?;
+        let child_grammar_env = if child.is_isolated_scope() {
+            inherited_grammars
+        } else {
+            &sibling_grammars
+        };
+        let (child_ast, child_macros, child_grammars) = build_module_block_inner(
+            child,
+            child_macro_env,
+            child_grammar_env,
+            grammar_budget,
+            symbols,
+            true,
+            allow_user_macros,
+        )?;
         if !child_macros.is_empty() {
             if child.is_root_only() {
                 root_only_macros.push((name.clone(), child_macros));
@@ -983,6 +1015,24 @@ fn build_module_block_inner(
                 sibling_env
                     .hidden_submodules
                     .insert(name.clone(), child_macros);
+            }
+        }
+        if !child_grammars.is_empty() {
+            let cap = (*grammar_budget).saturating_add(1);
+            let cost = interface::grammar_str_cost(&name)
+                .saturating_add(child_grammars.cost_capped(cap, 0).unwrap_or(cap));
+            if cost > *grammar_budget {
+                return Err(Syntax::error(
+                    "Grammar schema budget exceeded while importing sibling module grammars",
+                    &child_ast.span,
+                ));
+            }
+            *grammar_budget -= cost;
+            let shared = Arc::new(child_grammars);
+            if child.is_root_only() {
+                root_only_grammars.push((name.clone(), shared));
+            } else {
+                sibling_grammars.hidden_modules.insert(name.clone(), shared);
             }
         }
         let span = child_ast.span.clone();
@@ -998,10 +1048,18 @@ fn build_module_block_inner(
     for (name, macs) in root_only_macros {
         sibling_env.hidden_submodules.insert(name, macs);
     }
+    for (name, grams) in root_only_grammars {
+        sibling_grammars.hidden_modules.insert(name, grams);
+    }
 
     let (expanded_root, root_macros) =
         Expander::expand_with_options(root_tree, &sibling_env, as_module, allow_user_macros)?;
-    let parsed = Parser::parse_with_symbols(expanded_root, symbols)?;
+    let (parsed, root_grammars) = Parser::parse_with_symbols_and_grammars(
+        expanded_root,
+        symbols,
+        sibling_grammars,
+        as_module,
+    )?;
 
     let root_span = parsed.span.clone();
     stmts.extend(AST::into_block_stmts(parsed));
@@ -1009,6 +1067,7 @@ fn build_module_block_inner(
     Ok((
         Spanned::new(AST::Base(Base::Block(stmts)), root_span),
         root_macros,
+        root_grammars,
     ))
 }
 

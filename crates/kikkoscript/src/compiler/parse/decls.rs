@@ -3,7 +3,10 @@ use crate::{
         Span, Spanned,
     },
     compat::*,
-    compiler::syntax::Syntax,
+    compiler::{
+        interface::{grammar_str_cost, rule_schema_cost_capped, GrammarRuleSchemas},
+        syntax::Syntax,
+    },
     construct::{
         symbol::SharedSymbol,
         token::{ResIden, TokenTree},
@@ -15,7 +18,7 @@ use crate::{
     },
 };
 
-use super::{Cursor, Parser, Prec};
+use super::{Cursor, ModuleSchemaFrame, ParsedExprSchema, Parser, Prec};
 
 type PubExportEntries = Vec<(Spanned<String>, Spanned<String>)>;
 
@@ -231,14 +234,17 @@ impl Parser {
             let base = TypeExpr::try_from_ast(base_ast)
                 .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
 
-            let mut pred_cur = Cursor::new(pred_slice);
-            let pred_ast = self.expr(&mut pred_cur, Prec::None)?;
-            if pred_cur.idx < pred_slice.len() {
-                return Err(Syntax::error(
-                    "Unexpected trailing tokens in `where` contract predicate",
-                    &pred_slice[pred_cur.idx].span,
-                ));
-            }
+            let pred_ast = self.with_lexical_schema_scope(|p| {
+                let mut pred_cur = Cursor::new(pred_slice);
+                let pred = p.expr(&mut pred_cur, Prec::None)?;
+                if pred_cur.idx < pred_slice.len() {
+                    return Err(Syntax::error(
+                        "Unexpected trailing tokens in `where` contract predicate",
+                        &pred_slice[pred_cur.idx].span,
+                    ));
+                }
+                Ok(pred)
+            })?;
 
             let mut suffix = 0usize;
             let check_field_name = loop {
@@ -451,14 +457,17 @@ impl Parser {
                 ));
             }
             let pred_slice = &cur.trees[cur.idx..];
-            let mut pred_cur = Cursor::new(pred_slice);
-            let pred_ast = self.expr(&mut pred_cur, Prec::None)?;
-            if pred_cur.idx < pred_slice.len() {
-                return Err(Syntax::error(
-                    "Unexpected trailing tokens in `where` record contract predicate",
-                    &pred_slice[pred_cur.idx].span,
-                ));
-            }
+            let pred_ast = self.with_lexical_schema_scope(|p| {
+                let mut pred_cur = Cursor::new(pred_slice);
+                let pred = p.expr(&mut pred_cur, Prec::None)?;
+                if pred_cur.idx < pred_slice.len() {
+                    return Err(Syntax::error(
+                        "Unexpected trailing tokens in `where` record contract predicate",
+                        &pred_slice[pred_cur.idx].span,
+                    ));
+                }
+                Ok(pred)
+            })?;
             end_span = pred_ast.span.clone();
             cur.idx = cur.trees.len();
 
@@ -491,7 +500,7 @@ impl Parser {
         ))
     }
 
-    /// Parses a Raku-inspired `grammar [Name] do [..Base] [token|rule|regex name { ... }]+ end`
+    /// Parses a Raku-inspired `grammar[:flag]* [Name] do [..Base] [token|rule|regex name { ... }]+ end`
     /// declaration, lowering directly onto KK's Raku S05 grammar record representation
     /// (binding `Name` in scope when named so `Name.rule` exports every rule directly).
     pub(super) fn parse_grammar(
@@ -499,7 +508,16 @@ impl Parser {
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
         let kw_span = cur.trees[cur.idx].span.clone();
-        cur.idx += 1;
+        let after_adverbs = Self::skip_grammar_adverbs(cur.trees, cur.idx);
+        for tok in &cur.trees[cur.idx + 1..after_adverbs] {
+            if let TokenTree::Lit(crate::common::Lit::Keyword(adv)) = &tok.item {
+                let adv_str = format!(":{}", adv);
+                if let Err(err) = crate::common::regex::RegexFlags::parse_adverbs(&adv_str) {
+                    return Err(Syntax::error(err.message(), &tok.span));
+                }
+            }
+        }
+        cur.idx = after_adverbs;
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 "Expected a grammar name and `do ... end` block after `grammar`",
@@ -549,7 +567,7 @@ impl Parser {
         cur.idx += 1;
 
         let mut includes: Vec<Spanned<AST>> = Vec::new();
-        let mut include_names: Vec<String> = Vec::new();
+        let mut include_paths: Vec<Vec<String>> = Vec::new();
         let mut rules: Vec<(String, Spanned<AST>)> = Vec::new();
         let mut compiled_rules: BTreeMap<String, Arc<crate::common::regex::RegexProgram>> =
             BTreeMap::new();
@@ -568,11 +586,6 @@ impl Parser {
                             &toks[0].span,
                         ));
                     }
-                    if toks.len() == 2 {
-                        if let TokenTree::Label(n) | TokenTree::Iden(n) = &toks[1].item {
-                            include_names.push(n.clone());
-                        }
-                    }
                     let mut cur = Cursor::at(toks, 1);
                     let base_expr = self.expr(&mut cur, Prec::None)?;
                     if !cur.is_eof() {
@@ -580,6 +593,9 @@ impl Parser {
                             "Unexpected trailing tokens after `..` grammar spread",
                             &toks[cur.idx].span,
                         ));
+                    }
+                    if let Some(path) = self.extract_ast_dotted_path(&base_expr.item) {
+                        include_paths.push(path);
                     }
                     includes.push(base_expr);
                 }
@@ -678,17 +694,30 @@ impl Parser {
             }
         };
 
-        if let Some((gname, gspan)) = binding_name {
-            // Merge any known base schemas from `..Base` spreads and extract full static
-            // rule schemas over the combined rule-name set for `actions Name for G`.
-            let mut schema_map: BTreeMap<String, crate::common::regex::RuleSchema> =
-                BTreeMap::new();
-            for base_name in &include_names {
-                if let Some(base_schema) = self.grammar_schemas.get(base_name) {
-                    for (rk, rs) in base_schema {
+        // Merge any known base schemas from `..Base` (or `..mod.Base`) spreads and
+        // extract full static rule schemas over the combined rule-name set for
+        // `actions Name for G`.
+        let mut schema_map: BTreeMap<String, crate::common::regex::RuleSchema> = BTreeMap::new();
+        let mut single_shared_base: Option<GrammarRuleSchemas> = None;
+        if include_paths.len() == 1 && compiled_rules.is_empty() {
+            let refs: Vec<&str> = include_paths[0].iter().map(String::as_str).collect();
+            single_shared_base = self.lookup_and_bill_grammar_schema(&refs, &full_span)?;
+        } else {
+            for path in &include_paths {
+                let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+                if let Some(base_schema) = self.lookup_and_bill_grammar_schema(&refs, &full_span)? {
+                    for (rk, rs) in base_schema.iter() {
                         schema_map.insert(rk.clone(), rs.clone());
                     }
                 }
+            }
+        }
+
+        let schema_map: GrammarRuleSchemas = if let Some(shared) = single_shared_base {
+            shared
+        } else {
+            if compiled_rules.len() > self.schema_budget {
+                self.debit_schema_budget(compiled_rules.len(), &full_span)?;
             }
             let mut all_rule_names: alloc::collections::BTreeSet<String> =
                 schema_map.keys().cloned().collect();
@@ -696,17 +725,44 @@ impl Parser {
                 all_rule_names.insert(rk.clone());
             }
             for (rk, rx) in &compiled_rules {
-                schema_map.insert(rk.clone(), rx.extract_rule_schema(&all_rule_names));
+                // Pre-charge a conservative structural bound BEFORE calling
+                // `extract_rule_schema`, then reconcile against exact cost so a
+                // pathological rule cannot allocate unbounded schema maps first.
+                let angle_markers = rx.source.as_bytes().iter().filter(|&&b| b == b'<').count();
+                let pre_cost = grammar_str_cost(rk)
+                    .saturating_add(1)
+                    .saturating_add(angle_markers.saturating_mul(2))
+                    .saturating_add(rx.source.len() / 64);
+                self.debit_schema_budget(pre_cost, &full_span)?;
+                let rs = rx.extract_rule_schema(&all_rule_names);
+                let actual_cost = grammar_str_cost(rk).saturating_add(rule_schema_cost_capped(
+                    &rs,
+                    self.schema_budget
+                        .saturating_add(pre_cost)
+                        .saturating_add(1),
+                ));
+                if actual_cost > pre_cost {
+                    self.debit_schema_budget(actual_cost - pre_cost, &full_span)?;
+                } else {
+                    self.schema_budget = self.schema_budget.saturating_add(pre_cost - actual_cost);
+                }
+                schema_map.insert(rk.clone(), rs);
             }
-            self.grammar_schemas.insert(gname.clone(), schema_map);
+            Arc::new(schema_map)
+        };
 
+        if let Some((gname, gspan)) = binding_name {
+            self.set_local_grammar(gname.clone(), schema_map);
             let sym = self.intern_user_symbol(&gname, &gspan)?;
             let pat = Spanned::new(Pattern::Symbol(sym), gspan);
-            Ok(Spanned::new(
-                AST::Base(Base::assign(pat, grammar_expr)),
-                full_span,
-            ))
+            let assign_ast = Spanned::new(AST::Base(Base::assign(pat, grammar_expr)), full_span);
+            self.last_expr_schema = None;
+            Ok(assign_ast)
         } else {
+            self.last_expr_schema = Some((
+                grammar_expr.span.key(),
+                ParsedExprSchema::Grammar(schema_map),
+            ));
             Ok(grammar_expr)
         }
     }
@@ -741,15 +797,31 @@ impl Parser {
 
         cur.idx += 1; // skip `for`
 
-        let (grammar_name, grammar_span) = match &cur.trees[cur.idx].item {
+        let mut grammar_path: Vec<(String, Span)> = Vec::new();
+        match &cur.trees[cur.idx].item {
             TokenTree::Label(n) | TokenTree::Iden(n) => {
-                let sp = cur.trees[cur.idx].span.clone();
-                let n = n.clone();
+                grammar_path.push((n.clone(), cur.trees[cur.idx].span.clone()));
                 cur.idx += 1;
-                (n, sp)
             }
             _ => unreachable!("parse_actions lookahead verified grammar name"),
-        };
+        }
+        while matches!(
+            cur.trees.get(cur.idx).map(|t| &t.item),
+            Some(TokenTree::Op(op, spacing))
+                if op == "." && (spacing.is_tight() || spacing.is_synthetic())
+        ) {
+            cur.idx += 1; // skip `.`
+            match &cur.trees[cur.idx].item {
+                TokenTree::Label(n) | TokenTree::Iden(n) => {
+                    grammar_path.push((n.clone(), cur.trees[cur.idx].span.clone()));
+                    cur.idx += 1;
+                }
+                _ => unreachable!("parse_actions lookahead verified dotted grammar segment"),
+            }
+        }
+        let grammar_span = Span::combine(&grammar_path[0].1, &grammar_path.last().unwrap().1);
+        let grammar_refs: Vec<&str> = grammar_path.iter().map(|(s, _)| s.as_str()).collect();
+        let grammar_name = grammar_refs.join(".");
 
         let block_tok = &cur.trees[cur.idx];
         let block_span = block_tok.span.clone();
@@ -759,11 +831,22 @@ impl Parser {
         };
         cur.idx += 1;
 
-        let Some(schema_map) = self.grammar_schemas.get(&grammar_name).cloned() else {
+        let Some(schema_map) = self.lookup_grammar_schema(&grammar_refs).map(Arc::clone) else {
+            let hint = if grammar_path.len() > 1 {
+                format!(
+                    "import the module with `use {}` and ensure the grammar is exported via `@pub`",
+                    grammar_path[0].0
+                )
+            } else {
+                format!(
+                    "declare `grammar {} do ... end` or import it via `use <mod>.{{ {} }}` before `actions`",
+                    grammar_name, grammar_name
+                )
+            };
             return Err(Syntax::error(
                 &format!(
-                    "Unknown grammar `{}` in `actions {} for {}` (declare `grammar {} do ... end` in scope before `actions`)",
-                    grammar_name, actions_name, grammar_name, grammar_name
+                    "Unknown grammar `{}` in `actions {} for {}` ({})",
+                    grammar_name, actions_name, grammar_name, hint
                 ),
                 &grammar_span,
             ));
@@ -818,17 +901,20 @@ impl Parser {
                     &rule_span,
                 ));
             }
-            let mut rhs_cur = Cursor::at(toks, 2);
-            let rhs_expr = self.expr(&mut rhs_cur, Prec::None)?;
-            if !rhs_cur.is_eof() {
-                return Err(Syntax::error(
-                    &format!(
-                        "Unexpected trailing tokens in action `{}` of `actions {} for {}`",
-                        rule_name, actions_name, grammar_name
-                    ),
-                    &toks[rhs_cur.idx].span,
-                ));
-            }
+            let rhs_expr = self.with_lexical_schema_scope(|p| {
+                let mut rhs_cur = Cursor::at(toks, 2);
+                let rhs = p.expr(&mut rhs_cur, Prec::None)?;
+                if !rhs_cur.is_eof() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing tokens in action `{}` of `actions {} for {}`",
+                            rule_name, actions_name, grammar_name
+                        ),
+                        &toks[rhs_cur.idx].span,
+                    ));
+                }
+                Ok(rhs)
+            })?;
             user_actions.insert(rule_name, (rhs_expr, rule_span));
         }
 
@@ -865,7 +951,7 @@ impl Parser {
         let sym_err = self.intern_symbol("Err");
         let sym_some = self.intern_symbol("Some");
         let sym_none = self.intern_symbol("None");
-        let sym_grammar = self.intern_symbol(&grammar_name);
+        let sym_grammar_root = self.intern_symbol(&grammar_path[0].0);
 
         let sp = full_span.clone();
         let ast_sym = |sym: SharedSymbol, s: &Span| Spanned::new(AST::Base(Base::Symbol(sym)), s.clone());
@@ -1205,14 +1291,15 @@ impl Parser {
             reduce_fields.push((rname.clone(), ast_sym(rsym, &sp)));
 
             let in_sym = self.intern_symbol(&format!("__kikko_in_{}_{}", gen_id, r_idx));
+            let mut grammar_ref = ast_sym(sym_grammar_root, &grammar_path[0].1);
+            for (seg, seg_sp) in &grammar_path[1..] {
+                let combined = Span::combine(&grammar_ref.span, seg_sp);
+                grammar_ref = ast_field(grammar_ref, seg, &combined);
+            }
             let parse_body = ast_call(
                 ast_call(
                     ast_call(
-                        ast_call(
-                            ast_sym(sym_parse, &sp),
-                            ast_sym(sym_grammar, &grammar_span),
-                            &sp,
-                        ),
+                        ast_call(ast_sym(sym_parse, &sp), grammar_ref, &sp),
                         ast_str(rname, &sp),
                         &sp,
                     ),
@@ -1243,6 +1330,7 @@ impl Parser {
         let block_expr = Spanned::new(AST::Base(Base::Block(stmts)), full_span.clone());
         let name_sym = self.intern_user_symbol(&actions_name, &actions_span)?;
         let name_pat = Spanned::new(Pattern::Symbol(name_sym), actions_span);
+        self.shadow_local_value(&actions_name);
         Ok(Spanned::new(
             AST::Base(Base::assign(name_pat, block_expr)),
             full_span,
@@ -1799,17 +1887,20 @@ impl Parser {
                 ));
             }
             let impl_tokens = &entry[2..];
-            let mut impl_cur = Cursor::new(impl_tokens);
-            let impl_ast = self.expr(&mut impl_cur, Prec::None)?;
-            if impl_cur.idx < impl_tokens.len() {
-                return Err(Syntax::error(
-                    &format!(
-                        "Unexpected trailing tokens in implementation of `{}` inside `impl {}`",
-                        method_name, trait_name
-                    ),
-                    &impl_tokens[impl_cur.idx].span,
-                ));
-            }
+            let impl_ast = self.with_lexical_schema_scope(|p| {
+                let mut impl_cur = Cursor::new(impl_tokens);
+                let ast = p.expr(&mut impl_cur, Prec::None)?;
+                if impl_cur.idx < impl_tokens.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing tokens in implementation of `{}` inside `impl {}`",
+                            method_name, trait_name
+                        ),
+                        &impl_tokens[impl_cur.idx].span,
+                    ));
+                }
+                Ok(ast)
+            })?;
             methods.push((method_name, entry[0].span.clone(), impl_ast));
             ei += 1;
         }
@@ -1973,6 +2064,7 @@ impl Parser {
                     ));
                 }
                 let sym = self.intern_user_symbol(&name, &label_span)?;
+                self.shadow_local_value(&name);
                 Ok(Spanned::new(
                     AST::Base(Base::Effect(sym, name)),
                     Span::combine(&kw_span, &label_span),
@@ -2007,11 +2099,37 @@ impl Parser {
         };
         let block_span = block_tok.span.clone();
         cur.idx += 1;
-        let block = self.parse_block(lines, &block_span)?;
-        Ok(Spanned::new(
-            AST::Base(Base::module(block)),
-            Span::combine(&kw_span, &block_span),
-        ))
+        let undo_mark = self.schema_undo.len();
+        let prev_non_mod_depth = self.non_mod_block_depth;
+        self.last_expr_schema = None;
+        self.module_frames.push(ModuleSchemaFrame {
+            is_private_by_default: true,
+            ..Default::default()
+        });
+        self.non_mod_block_depth = 0;
+        let block_res = self.parse_block_in_current_frame(lines, &block_span);
+        let frame = self.module_frames.pop().unwrap_or_default();
+        self.non_mod_block_depth = prev_non_mod_depth;
+        self.last_expr_schema = None;
+        let block = match block_res {
+            Ok(b) => b,
+            Err(err) => {
+                self.unwind_schema_undo(undo_mark);
+                return Err(err);
+            }
+        };
+        let exported_res = self.finish_module_frame(frame, &block_span);
+        self.unwind_schema_undo(undo_mark);
+        let exported = exported_res?;
+        let full_span = Span::combine(&kw_span, &block_span);
+        let mod_ast = Spanned::new(AST::Base(Base::module(block)), full_span);
+        if !exported.is_empty() {
+            self.last_expr_schema = Some((
+                mod_ast.span.key(),
+                ParsedExprSchema::Module(Arc::new(exported)),
+            ));
+        }
+        Ok(mod_ast)
     }
 
     /// Parses `@pub { Name, local as exported, ... }` or `@pub use ...`.
@@ -2041,6 +2159,16 @@ impl Parser {
             let brace_span = cur.trees[cur.idx].span.clone();
             cur.idx += 1;
             let entries = self.parse_pub_block(lines, &brace_span)?;
+            if self.non_mod_block_depth == 0 {
+                if let Some(frame) = self.module_frames.last_mut() {
+                    frame.has_pub = true;
+                    for (local, exported) in &entries {
+                        frame
+                            .pub_entries
+                            .push((local.item.clone(), exported.item.clone()));
+                    }
+                }
+            }
             return Ok(Spanned::new(
                 AST::Base(Base::Pub(Box::new(entries))),
                 Span::combine(&head_span, &brace_span),
@@ -2301,6 +2429,83 @@ impl Parser {
             UseItems::Whole(local_sym)
         };
 
+        let use_span = Span::combine(&kw_span, &last_span);
+        if is_pub && self.non_mod_block_depth == 0 {
+            if let Some(frame) = self.module_frames.last_mut() {
+                frame.has_pub = true;
+            }
+        }
+        match &items {
+            UseItems::Whole(local_sym) => {
+                if let Some(local_name) = self.symbol_name(local_sym.item).map(str::to_string) {
+                    if let Some(ms) =
+                        self.lookup_and_bill_use_target(&root_name, &path, &use_span)?
+                    {
+                        self.set_local_module(local_name.clone(), ms);
+                    } else {
+                        self.shadow_local_value(&local_name);
+                    }
+                    if is_pub && self.non_mod_block_depth == 0 {
+                        if let Some(frame) = self.module_frames.last_mut() {
+                            frame.pub_entries.push((local_name.clone(), local_name));
+                        }
+                    }
+                }
+            }
+            UseItems::Named(entries) => {
+                let target = self.lookup_use_target(&root_name, &path).map(Arc::clone);
+                for (src_name, local_sym) in entries {
+                    let Some(local_name) =
+                        self.symbol_name(local_sym.item).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    if let Some(gs) = target.as_ref().and_then(|t| t.grammars.get(src_name)) {
+                        let shared = self.bill_grammar_schema(gs, &use_span)?;
+                        self.set_local_grammar(local_name.clone(), shared);
+                    } else if let Some(ms) = target
+                        .as_ref()
+                        .and_then(|t| t.nested.get(src_name))
+                        .filter(|m| !m.is_empty())
+                    {
+                        let shared = self.bill_module_schemas(ms, &use_span)?;
+                        self.set_local_module(local_name.clone(), shared);
+                    } else {
+                        self.shadow_local_value(&local_name);
+                    }
+                    if is_pub && self.non_mod_block_depth == 0 {
+                        if let Some(frame) = self.module_frames.last_mut() {
+                            frame.pub_entries.push((local_name.clone(), local_name));
+                        }
+                    }
+                }
+            }
+            UseItems::Wildcard => {
+                if let Some(target) =
+                    self.lookup_and_bill_use_target(&root_name, &path, &use_span)?
+                {
+                    for (gname, gs) in &target.grammars {
+                        self.set_local_grammar(gname.clone(), Arc::clone(gs));
+                        if is_pub && self.non_mod_block_depth == 0 {
+                            if let Some(frame) = self.module_frames.last_mut() {
+                                frame.pub_entries.push((gname.clone(), gname.clone()));
+                            }
+                        }
+                    }
+                    for (mname, ms) in &target.nested {
+                        if !ms.is_empty() {
+                            self.set_local_module(mname.clone(), Arc::clone(ms));
+                            if is_pub && self.non_mod_block_depth == 0 {
+                                if let Some(frame) = self.module_frames.last_mut() {
+                                    frame.pub_entries.push((mname.clone(), mname.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Spanned::new(
             AST::Base(Base::Use(Box::new(UseImport {
                 is_pub,
@@ -2309,7 +2514,7 @@ impl Parser {
                 path,
                 items,
             }))),
-            Span::combine(&kw_span, &last_span),
+            use_span,
         ))
     }
 
