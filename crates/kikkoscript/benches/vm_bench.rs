@@ -15,10 +15,16 @@ use std::{
 };
 
 use kikkoscript::{
-    common::{regex::scan_grammar_highlights_prechecked, Data},
-    compile_with_prelude, flatten_non_overlapping, parse_syntax, prelude::typecheck_with_prelude,
-    typecheck_source, GrammarOptions, Host, IncrementalHighlighter, RuleId, SliceContext, Source,
-    TransitionTarget, VM_SLOT_SIZE,
+    common::{
+        regex::{scan_grammar_highlights_prechecked, SUBLINE_CHECKPOINT_STRIDE},
+        Data,
+    },
+    compile_with_prelude, flatten_non_overlapping,
+    inspect::{new_kk_highlighter, DEFAULT_HIGHLIGHT_STEP_BUDGET},
+    parse_syntax,
+    prelude::typecheck_with_prelude,
+    typecheck_source, GrammarOptions, HighlightSpan, Host, IncrementalHighlighter, RuleId,
+    SliceContext, Source, TransitionTarget, PRELUDE_SOURCE, VM_SLOT_SIZE,
 };
 
 struct BenchResult {
@@ -641,6 +647,228 @@ end)
             let v = host.run_bytecode(conc_bc.clone()).unwrap();
             assert_eq!(v, Data::Integer(20100));
             black_box(v);
+        },
+    ));
+
+    // 7. Wave 12C: direct FlatCst `actions Name for Grammar` (`GrammarReduceFlat`),
+    //    self-hosted KK-in-KK viewport highlighting, and 10 MiB minified sub-line clipping.
+    let nix_actions_src = format!(
+        r###"
+grammar Nix-Tokens do
+    token:a ws {{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }}
+    token:a ident {{ <alpha + [_]> <alnum + [_ -]>* }}
+end
+grammar Nix-G do
+    ..Nix-Tokens
+    token:a str {{ '"' <[\x20..\x7E] - ["\\$]>* '"' }}
+    rule:a attr {{ $<k>=<ident> '=' :: $<v>=<str> ';' }}
+    rule:a top {{ ^ '{{' :: <attr>* '}}' $ }}
+end
+actions Nix-Count for Nix-G do
+    ident = ctx -> str-len ctx.text
+    str   = ctx -> str-len ctx.text
+    attr  = ctx -> ctx.k + ctx.v
+    top   = ctx -> sum ctx.attr
+end
+doc = '''
+{}'''
+match Nix-Count.parse.top doc do
+    | Ok n -> n
+    | Err _ -> -1
+end
+"###,
+        nix_250
+    );
+    let expected_nix_sum: i64 = (0..250)
+        .map(|i| {
+            let digits = i.to_string().len() as i64;
+            (4 + digits) + (6 + digits)
+        })
+        .sum();
+    let nix_actions_bc = host
+        .compile_bytecode(Source::source(&nix_actions_src))
+        .unwrap();
+    assert_eq!(
+        host.run_bytecode(nix_actions_bc.clone()).unwrap(),
+        Data::Integer(expected_nix_sum)
+    );
+    results.push(bench(
+        "kikko_nix_actions_flat_250_attrs",
+        2,
+        20,
+        "direct FlatCst actions over 250-attr Nix file (Nix-Count.parse.top)",
+        || {
+            let v = host.run_bytecode(nix_actions_bc.clone()).unwrap();
+            black_box(v);
+        },
+    ));
+
+    let kk_500_lines: Vec<&str> = PRELUDE_SOURCE.lines().take(500).collect();
+    assert_eq!(kk_500_lines.len(), 500);
+    let mut kk_hl = new_kk_highlighter();
+    {
+        let mut init_budget = DEFAULT_HIGHLIGHT_STEP_BUDGET;
+        let vp = kk_hl
+            .highlight_viewport(
+                kk_500_lines.len(),
+                200,
+                260,
+                |i| kk_500_lines[i],
+                &mut init_budget,
+            )
+            .unwrap();
+        assert!(!vp.truncated);
+        assert_eq!(vp.lines.len(), 60);
+        let total_spans: usize = vp.lines.iter().map(|l| l.spans.len()).sum();
+        assert!(total_spans > 0);
+    }
+    results.push(bench(
+        "kk_highlight_grammar_viewport_60l",
+        3,
+        50,
+        "KK-in-KK highlight grammar 60-line viewport scan (lines 200..260)",
+        || {
+            let mut b = DEFAULT_HIGHLIGHT_STEP_BUDGET;
+            let vp = kk_hl
+                .highlight_viewport(
+                    kk_500_lines.len(),
+                    200,
+                    260,
+                    |i| kk_500_lines[i],
+                    &mut b,
+                )
+                .unwrap();
+            let span_count: usize = vp.lines.iter().map(|l| l.spans.len()).sum();
+            black_box(span_count);
+        },
+    ));
+
+    let json_hl_src = r#"
+grammar Bench-Json-Highlight do
+    proto token:a tok { <*> }
+    multi token:a tok:sym<str>   { '"' [ '\\' \N | <-["\\\n]> ]* '"' }
+    multi token:a tok:sym<num>   { '-'? <digit>+ [ '.' <digit>+ ]? [ <[eE]> <[+-]>? <digit>+ ]? }
+    multi token:a tok:sym<bool>  { [ 'true' | 'false' ] >> }
+    multi token:a tok:sym<null>  { 'null' >> }
+    multi token:a tok:sym<punct> { <[{}\[\]:,]> }
+    multi token:a tok:sym<ws>    { <space>+ }
+end
+Bench-Json-Highlight
+"#;
+    let compiled_json = Arc::new(host.eval_grammar_str(json_hl_src).unwrap());
+    let json_tok_id = compiled_json.rule_id("tok").unwrap();
+    let json_ws_id = compiled_json.rule_id("tok:sym<ws>").unwrap();
+
+    // 128-byte minified JSON chunk repeated 81,920 times = exact 10 MiB single line.
+    let json_chunk = r#"{"id":1048576,"service":"kikko-edge-gateway","host":"10.0.42.7","port":8443,"tls":true,"active":false,"meta":null,"rate":99.95},"#;
+    assert_eq!(json_chunk.len(), 128);
+    let min_repeats = (10 * 1024 * 1024) / json_chunk.len();
+    let mut minified_10mb = String::with_capacity(min_repeats * json_chunk.len());
+    for _ in 0..min_repeats {
+        minified_10mb.push_str(json_chunk);
+    }
+    assert_eq!(minified_10mb.len(), 10 * 1024 * 1024);
+
+    let min_opts = GrammarOptions {
+        max_depth: 64,
+        max_steps: 500_000_000,
+        max_bytes: 16 * 1024 * 1024,
+        max_alloc_bytes: 16 * 1024 * 1024,
+        max_lookbehind_bytes: Some(64),
+    };
+    let mut min_hl = IncrementalHighlighter::new(Arc::clone(&compiled_json), json_tok_id, min_opts)
+        .with_transparent_rules(&[json_tok_id, json_ws_id]);
+    let clip_range = (5_000_000usize, 5_000_120usize);
+    {
+        let mut init_budget = 500_000_000usize;
+        let vp = min_hl
+            .highlight_viewport_clipped(
+                1,
+                0,
+                1,
+                Some(clip_range),
+                |_| minified_10mb.as_str(),
+                &mut init_budget,
+            )
+            .unwrap();
+        assert!(!vp.truncated);
+        assert_eq!(vp.lines.len(), 1);
+        assert!(
+            min_hl.subline_checkpoint_count(0)
+                >= minified_10mb.len() / SUBLINE_CHECKPOINT_STRIDE - 2
+        );
+        let spans = &vp.lines[0].spans;
+        assert!(!spans.is_empty());
+        assert!(spans
+            .iter()
+            .all(|sp| sp.start >= clip_range.0 && sp.end <= clip_range.1 && sp.start < sp.end));
+
+        let chunk_base = (clip_range.0 / json_chunk.len()) * json_chunk.len();
+        let ref_slice = &minified_10mb[chunk_base..chunk_base + 3 * json_chunk.len()];
+        let mut ref_hl =
+            IncrementalHighlighter::new(Arc::clone(&compiled_json), json_tok_id, min_opts)
+                .with_transparent_rules(&[json_tok_id, json_ws_id]);
+        let mut ref_budget = 1_000_000usize;
+        let ref_vp = ref_hl
+            .highlight_viewport(1, 0, 1, |_| ref_slice, &mut ref_budget)
+            .unwrap();
+        assert!(!ref_vp.truncated);
+        let rel_s = clip_range.0 - chunk_base;
+        let rel_e = clip_range.1 - chunk_base;
+        let expected: Vec<HighlightSpan> = ref_vp.lines[0]
+            .spans
+            .iter()
+            .filter_map(|&sp| {
+                if sp.end <= rel_s || sp.start >= rel_e {
+                    return None;
+                }
+                let ns = sp.start.max(rel_s) + chunk_base;
+                let ne = sp.end.min(rel_e) + chunk_base;
+                (ns < ne).then_some(HighlightSpan {
+                    start: ns,
+                    end: ne,
+                    ..sp
+                })
+            })
+            .collect();
+        assert_eq!(spans.as_slice(), expected.as_slice());
+
+        let init_steps = 500_000_000usize - init_budget;
+        let mut steady_budget = 500_000usize;
+        let steady_vp = min_hl
+            .highlight_viewport_clipped(
+                1,
+                0,
+                1,
+                Some(clip_range),
+                |_| minified_10mb.as_str(),
+                &mut steady_budget,
+            )
+            .unwrap();
+        assert!(!steady_vp.truncated);
+        assert_eq!(steady_vp.lines[0].spans.as_slice(), expected.as_slice());
+        let steady_steps = 500_000usize - steady_budget;
+        assert!(steady_steps * 500 < init_steps);
+    }
+    results.push(bench(
+        "minified_10mb_clipped_viewport",
+        5,
+        200,
+        "120B horizontal clipped viewport at 5MB in 10 MiB minified line",
+        || {
+            let mut b = 500_000usize;
+            let vp = min_hl
+                .highlight_viewport_clipped(
+                    1,
+                    0,
+                    1,
+                    Some(clip_range),
+                    |_| minified_10mb.as_str(),
+                    &mut b,
+                )
+                .unwrap();
+            let flat = flatten_non_overlapping(&vp.lines[0].spans, |r| Some(r.0));
+            black_box(flat.len());
         },
     ));
 
