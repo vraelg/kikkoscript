@@ -9,9 +9,11 @@
 //!   multi-hop `a.b.c` paths, `use` imports, `@pub` lists, `:=` targets,
 //!   `type`/`record`/`opaque`/`trait`/`impl` names, constructors, and macros
 //!   (including cross-module definitions) to their declarations
-//! - `textDocument/semanticTokens/full` classifying keywords, types, traits,
-//!   effects, modules, functions, parameters, mutable bindings, macros,
-//!   strings, numbers, regexes, operators, and comments
+//! - `textDocument/semanticTokens/full` and `textDocument/semanticTokens/range`
+//!   classifying keywords, types, traits, effects, modules, functions,
+//!   parameters, mutable bindings, macros, strings, numbers, regexes,
+//!   operators, and comments (with resilient KK-in-KK grammar fallback on
+//!   lex-broken buffers)
 //! - `textDocument/codeAction` offering `quickfix` edits for unused bindings,
 //!   typo suggestions (`did you mean`), string/sequence `+`,
 //!   asymmetric operator spacing, `mut` declarations, and unhandled `can ()`
@@ -35,14 +37,16 @@ use std::{
 };
 
 use kikkoscript::{
-    analyze_document, analyze_module_document, format_source,
+    format_source,
     inspect::{
-        byte_to_utf16_line_col, CompletionKind, DocumentAnalysis, DocumentSymbolInfo,
-        DocumentSymbolKind, OccurrenceRole, SymbolKindTag, SymbolOccurrence, SymbolTargetKey,
-        TextRange, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
+        analyze_document_with_options, analyze_module_document_with_options,
+        byte_to_utf16_line_col, encode_semantic_tokens, highlight_doc_line_count_within_cap,
+        highlight_kk_range_semantic_tokens, new_kk_highlighter, CompletionKind, DocumentAnalysis,
+        DocumentSymbolInfo, DocumentSymbolKind, OccurrenceRole, SymbolKindTag, SymbolOccurrence,
+        SymbolTargetKey, TextRange, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
     },
     json::JsonValue as Json,
-    Module, Source,
+    IncrementalHighlighter, Module, Source,
 };
 
 use crate::{
@@ -79,6 +83,7 @@ pub fn lsp() -> Result<(), String> {
 struct OpenDocument {
     text: String,
     analysis: DocumentAnalysis,
+    highlighter: Option<IncrementalHighlighter>,
 }
 
 /// Stateful single-threaded LSP server driving document inspection.
@@ -186,6 +191,7 @@ impl LspServer {
                                                 ]),
                                             ),
                                             ("full", Json::Bool(true)),
+                                            ("range", Json::Bool(true)),
                                         ]),
                                     ),
                                     (
@@ -296,6 +302,12 @@ impl LspServer {
                         send_response(writer, req_id, res)?;
                     }
                 }
+                "textDocument/semanticTokens/range" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_semantic_tokens_range(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
                 "textDocument/codeAction" => {
                     if let Some(req_id) = id {
                         let res = self.handle_code_action(params);
@@ -339,9 +351,30 @@ impl LspServer {
         let display_path = uri_to_display_path(uri);
         let source = Source::named(&text, &display_path);
         let analysis = self.analyze_with_siblings(uri, &display_path, source);
+        let highlighter = if analysis.lex_failed
+            && highlight_doc_line_count_within_cap(&text).is_some()
+        {
+            self.docs.get_mut(uri).and_then(|prev| {
+                let mut hl = prev.highlighter.take()?;
+                if highlight_doc_line_count_within_cap(&prev.text).is_some() {
+                    update_highlighter_for_text_change(&mut hl, &prev.text, &text);
+                    Some(hl)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         publish_diagnostics(writer, uri, &analysis.diagnostics, &analysis.warnings)?;
-        self.docs
-            .insert(uri.to_string(), OpenDocument { text, analysis });
+        self.docs.insert(
+            uri.to_string(),
+            OpenDocument {
+                text,
+                analysis,
+                highlighter,
+            },
+        );
         self.refresh_dependent_open_docs(uri, writer)
     }
 
@@ -391,6 +424,9 @@ impl LspServer {
                     &dep_analysis.warnings,
                 )?;
                 if let Some(slot) = self.docs.get_mut(&dep_uri) {
+                    if !dep_analysis.lex_failed {
+                        slot.highlighter = None;
+                    }
                     slot.analysis = dep_analysis;
                 }
             }
@@ -406,7 +442,7 @@ impl LspServer {
     ) -> DocumentAnalysis {
         let file_path = Path::new(display_path);
         let Some(parent_dir) = file_path.parent() else {
-            return analyze_document(source);
+            return analyze_document_with_options(source, false);
         };
         let pkg_ctx = if self.allow_disk_reads {
             Manifest::package(parent_dir).ok()
@@ -450,10 +486,10 @@ impl LspServer {
         let self_stem = file_path.file_stem().and_then(|s| s.to_str());
         let siblings = select_referenced_siblings(&source, self_stem, &candidates);
         if siblings.is_empty() {
-            analyze_document(source)
+            analyze_document_with_options(source, false)
         } else {
             let mod_tree = Module::from_parts(source, siblings);
-            analyze_module_document(&mod_tree)
+            analyze_module_document_with_options(&mod_tree, false)
         }
     }
 
@@ -617,19 +653,70 @@ impl LspServer {
         ])])
     }
 
-    fn handle_semantic_tokens_full(&self, params: Option<&Json>) -> Json {
+    fn handle_semantic_tokens_full(&mut self, params: Option<&Json>) -> Json {
         let Some(uri) = extract_doc_uri(params) else {
             return json_obj(vec![("data", Json::Array(Vec::new()))]);
         };
-        let Some(doc) = self.docs.get(&uri) else {
+        let Some(doc) = self.docs.get_mut(&uri) else {
             return json_obj(vec![("data", Json::Array(Vec::new()))]);
         };
-        let data = doc
-            .analysis
-            .encode_semantic_tokens()
-            .into_iter()
-            .map(|n| Json::Int(n as i64))
-            .collect();
+        let encoded = if !doc.analysis.lex_failed {
+            doc.analysis.encode_semantic_tokens()
+        } else if let Some(line_count) = highlight_doc_line_count_within_cap(&doc.text) {
+            let hl = doc.highlighter.get_or_insert_with(new_kk_highlighter);
+            let tokens = highlight_kk_range_semantic_tokens(&doc.text, 0, line_count, Some(hl));
+            encode_semantic_tokens(&tokens)
+        } else {
+            doc.highlighter = None;
+            Vec::new()
+        };
+        let data = encoded.into_iter().map(|n| Json::Int(n as i64)).collect();
+        json_obj(vec![("data", Json::Array(data))])
+    }
+
+    fn handle_semantic_tokens_range(&mut self, params: Option<&Json>) -> Json {
+        let Some(uri) = extract_doc_uri(params) else {
+            return json_obj(vec![("data", Json::Array(Vec::new()))]);
+        };
+        let Some(range) = extract_range(params) else {
+            return json_obj(vec![("data", Json::Array(Vec::new()))]);
+        };
+        if range.start_line > range.end_line
+            || (range.start_line == range.end_line && range.start_col > range.end_col)
+        {
+            return json_obj(vec![("data", Json::Array(Vec::new()))]);
+        }
+        let Some(doc) = self.docs.get_mut(&uri) else {
+            return json_obj(vec![("data", Json::Array(Vec::new()))]);
+        };
+        let encoded = if !doc.analysis.lex_failed {
+            let line_count = 1 + doc.text.bytes().filter(|&b| b == b'\n').count();
+            if line_count == 0 || range.start_line >= line_count {
+                return json_obj(vec![("data", Json::Array(Vec::new()))]);
+            }
+            let start_line = range.start_line;
+            let end_line = range.end_line.min(line_count - 1);
+            doc.analysis.encode_semantic_tokens_range(
+                u32::try_from(start_line).unwrap_or(u32::MAX),
+                u32::try_from(end_line).unwrap_or(u32::MAX),
+            )
+        } else {
+            let Some(line_count) = highlight_doc_line_count_within_cap(&doc.text) else {
+                doc.highlighter = None;
+                return json_obj(vec![("data", Json::Array(Vec::new()))]);
+            };
+            if line_count == 0 || range.start_line >= line_count {
+                return json_obj(vec![("data", Json::Array(Vec::new()))]);
+            }
+            let start_line = range.start_line;
+            let end_line = range.end_line.min(line_count - 1);
+            let hl = doc.highlighter.get_or_insert_with(new_kk_highlighter);
+            let end_excl = end_line.saturating_add(1).min(line_count);
+            let tokens =
+                highlight_kk_range_semantic_tokens(&doc.text, start_line, end_excl, Some(hl));
+            encode_semantic_tokens(&tokens)
+        };
+        let data = encoded.into_iter().map(|n| Json::Int(n as i64)).collect();
         json_obj(vec![("data", Json::Array(data))])
     }
 
@@ -855,6 +942,36 @@ impl LspServer {
 
         Ok(json_obj(vec![("changes", Json::Object(changes))]))
     }
+}
+
+/// Synchronizes a cached per-document [`IncrementalHighlighter`] across a full
+/// text replacement by diffing unchanged prefix/suffix lines and applying a
+/// minimal `apply_line_edit` + `sync_line_count` update.
+fn update_highlighter_for_text_change(
+    hl: &mut IncrementalHighlighter,
+    old_text: &str,
+    new_text: &str,
+) {
+    let old_lines: Vec<&str> = old_text.split('\n').collect();
+    let new_lines: Vec<&str> = new_text.split('\n').collect();
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < min_len
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_changed = old_lines.len() - prefix - suffix;
+    let new_changed = new_lines.len() - prefix - suffix;
+    if old_changed > 0 || new_changed > 0 {
+        hl.sync_line_count(old_lines.len());
+        hl.apply_line_edit(prefix, old_changed, new_changed);
+    }
+    hl.sync_line_count(new_lines.len());
 }
 
 fn is_renameable_occurrence(occ: &SymbolOccurrence) -> bool {
@@ -1815,6 +1932,7 @@ fn parse_json(input: &str) -> Result<Json, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kikkoscript::analyze_document;
     use std::io::Cursor;
 
     fn frame(body: &str) -> String {
@@ -4267,5 +4385,193 @@ mod tests {
         assert_eq!(tok_at(17, 11, 1).token_type, tok_param); // `x`
         assert_eq!(tok_at(17, 16, 1).token_type, tok_tp); // `a`
         assert_eq!(tok_at(17, 22, 1).token_type, tok_param); // `x`
+    }
+
+    #[test]
+    fn lsp_highlighter_reuses_cache_drops_on_repair_caps_oversized_and_rejects_same_line_reversed_range() {
+        use kikkoscript::inspect::{MAX_HIGHLIGHT_DOC_BYTES, MAX_HIGHLIGHT_DOC_LINES};
+
+        let uri = "file:///mem/hl_lifecycle.kk";
+        let mut server = LspServer::new_in_memory();
+        let mut sink = Vec::new();
+
+        // 1. Clean open: no incremental highlighter allocated.
+        server
+            .update_document(uri, "x = 1\ny = 2\n".to_string(), &mut sink)
+            .unwrap();
+        {
+            let doc = server.docs.get(uri).unwrap();
+            assert!(!doc.analysis.lex_failed);
+            assert!(doc.highlighter.is_none());
+        }
+
+        // Same-line reversed range on clean doc returns empty data.
+        let rev_params = json_obj(vec![
+            ("textDocument", json_obj(vec![("uri", Json::Str(uri.to_string()))])),
+            (
+                "range",
+                json_obj(vec![
+                    ("start", json_obj(vec![("line", Json::Int(0)), ("character", Json::Int(5))])),
+                    ("end", json_obj(vec![("line", Json::Int(0)), ("character", Json::Int(2))])),
+                ]),
+            ),
+        ]);
+        let rev_clean = server.handle_semantic_tokens_range(Some(&rev_params));
+        assert!(
+            rev_clean
+                .get("data")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty(),
+            "same-line reversed range on clean doc must return empty data"
+        );
+
+        // 2. Edit to lex-broken doc: LSP skips eager full-file fallback highlighting
+        //    and defers `doc.highlighter` creation until semantic tokens are requested.
+        let broken_1 = "record P = { x :: Int }\ndoc = \"\"\"\n  inside\n\"\"\"\nbad = \"unclosed\nafter = 42\n";
+        server
+            .update_document(uri, broken_1.to_string(), &mut sink)
+            .unwrap();
+        {
+            let doc = server.docs.get(uri).unwrap();
+            assert!(doc.analysis.lex_failed);
+            assert!(
+                doc.analysis.semantic_tokens.is_empty(),
+                "LSP update_document should not eagerly re-highlight broken buffers"
+            );
+            assert!(doc.highlighter.is_none());
+        }
+
+        // Standalone `analyze_document` outside LSP still populates fallback tokens.
+        let standalone = analyze_document(Source::named(broken_1, "broken_1.kk"));
+        assert!(standalone.lex_failed);
+        assert!(!standalone.semantic_tokens.is_empty());
+
+        // Same-line reversed range on broken doc returns empty data without creating highlighter.
+        let rev_broken = server.handle_semantic_tokens_range(Some(&rev_params));
+        assert!(
+            rev_broken
+                .get("data")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(server.docs.get(uri).unwrap().highlighter.is_none());
+
+        // 3. `semanticTokens/full` on broken doc lazily initializes and populates `doc.highlighter`.
+        let full_params = json_obj(vec![(
+            "textDocument",
+            json_obj(vec![("uri", Json::Str(uri.to_string()))]),
+        )]);
+        let full_res = server.handle_semantic_tokens_full(Some(&full_params));
+        assert!(
+            !full_res
+                .get("data")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let hl = server
+                .docs
+                .get(uri)
+                .unwrap()
+                .highlighter
+                .as_ref()
+                .expect("semanticTokens/full must cache IncrementalHighlighter on lex_failed doc");
+            assert!(hl.cached_exit_state(0).is_some());
+        }
+
+        // 4. Subsequent broken-buffer `didChange` reuses and updates cached `doc.highlighter`.
+        let broken_2 = "record P = { x :: Int }\ndoc = \"\"\"\n  inside\n\"\"\"\nbad = \"still unclosed\nafter = 99\n";
+        server
+            .update_document(uri, broken_2.to_string(), &mut sink)
+            .unwrap();
+        {
+            let doc = server.docs.get(uri).unwrap();
+            assert!(doc.analysis.lex_failed);
+            let hl = doc
+                .highlighter
+                .as_ref()
+                .expect("broken-to-broken didChange must retain cached highlighter");
+            assert!(
+                hl.cached_exit_state(0).is_some(),
+                "unchanged prefix checkpoint must remain cached across broken didChange"
+            );
+        }
+
+        // 5. Repairing the document drops `doc.highlighter` immediately.
+        let repaired = "record P = { x :: Int }\ndoc = \"\"\"\n  inside\n\"\"\"\ngood = \"closed\"\nafter = 99\n";
+        server
+            .update_document(uri, repaired.to_string(), &mut sink)
+            .unwrap();
+        {
+            let doc = server.docs.get(uri).unwrap();
+            assert!(!doc.analysis.lex_failed);
+            assert!(
+                doc.highlighter.is_none(),
+                "repaired document must drop cached IncrementalHighlighter"
+            );
+        }
+
+        // 6. Broken document exceeding `MAX_HIGHLIGHT_DOC_LINES` drops highlighter and returns empty data.
+        server
+            .update_document(uri, broken_1.to_string(), &mut sink)
+            .unwrap();
+        let _ = server.handle_semantic_tokens_full(Some(&full_params));
+        assert!(server.docs.get(uri).unwrap().highlighter.is_some());
+
+        let mut over_lines = "\"unclosed".to_string();
+        over_lines.push_str(&"\n".repeat(MAX_HIGHLIGHT_DOC_LINES));
+        assert!(over_lines.len() < MAX_HIGHLIGHT_DOC_BYTES);
+        server.update_document(uri, over_lines, &mut sink).unwrap();
+        assert!(
+            server.docs.get(uri).unwrap().highlighter.is_none(),
+            "over-line-cap buffer must drop cached highlighter"
+        );
+        let capped_full = server.handle_semantic_tokens_full(Some(&full_params));
+        assert!(
+            capped_full
+                .get("data")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(server.docs.get(uri).unwrap().highlighter.is_none());
+
+        let range_params = json_obj(vec![
+            ("textDocument", json_obj(vec![("uri", Json::Str(uri.to_string()))])),
+            (
+                "range",
+                json_obj(vec![
+                    ("start", json_obj(vec![("line", Json::Int(0)), ("character", Json::Int(0))])),
+                    ("end", json_obj(vec![("line", Json::Int(5)), ("character", Json::Int(10))])),
+                ]),
+            ),
+        ]);
+        let capped_range = server.handle_semantic_tokens_range(Some(&range_params));
+        assert!(
+            capped_range
+                .get("data")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(server.docs.get(uri).unwrap().highlighter.is_none());
+
+        // 7. Broken document exceeding `MAX_HIGHLIGHT_DOC_BYTES` returns empty data and keeps highlighter None.
+        let mut over_bytes = "\"unclosed ".to_string();
+        over_bytes.push_str(&"a".repeat(MAX_HIGHLIGHT_DOC_BYTES));
+        server.update_document(uri, over_bytes, &mut sink).unwrap();
+        assert!(server.docs.get(uri).unwrap().highlighter.is_none());
+        let over_bytes_full = server.handle_semantic_tokens_full(Some(&full_params));
+        assert!(
+            over_bytes_full
+                .get("data")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(server.docs.get(uri).unwrap().highlighter.is_none());
     }
 }

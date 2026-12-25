@@ -531,7 +531,11 @@ pub fn doc_with_opts(opts: DocOpts) -> Result<(), String> {
             Ok(())
         }
         None => {
-            print!("{}", markdown);
+            let rendered = kikkoscript::docgen::render_markdown_ansi(
+                &markdown,
+                crate::status::stdout_color_enabled(),
+            );
+            print!("{}", rendered);
             Ok(())
         }
     }

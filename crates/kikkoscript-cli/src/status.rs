@@ -1,6 +1,7 @@
 use std::{io::IsTerminal, sync::OnceLock};
 
 static COLOR_ENABLED_CACHE: OnceLock<bool> = OnceLock::new();
+static STDOUT_COLOR_ENABLED_CACHE: OnceLock<bool> = OnceLock::new();
 
 fn detect_color_enabled() -> bool {
     if !cfg!(feature = "color") {
@@ -31,6 +32,25 @@ fn detect_color_enabled() -> bool {
 /// `CLICOLOR_FORCE=1`). Result is cached once per process.
 pub fn color_enabled() -> bool {
     *COLOR_ENABLED_CACHE.get_or_init(detect_color_enabled)
+}
+
+fn detect_stdout_color_enabled() -> bool {
+    if !color_enabled() {
+        return false;
+    }
+    std::io::stdout().is_terminal()
+        || std::env::var("CLICOLOR_FORCE")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Returns `true` when ANSI color styling should be emitted to stdout (such as
+/// `kk repl` output and `kk doc` terminal previews). Respects `NO_COLOR`,
+/// `CLICOLOR=0`, `TERM=dumb`, the `color` feature, and requires stdout to be a
+/// terminal unless overridden via `CLICOLOR_FORCE=1`. Result is cached once per
+/// process.
+pub fn stdout_color_enabled() -> bool {
+    *STDOUT_COLOR_ENABLED_CACHE.get_or_init(detect_stdout_color_enabled)
 }
 
 /// Wraps `text` with an ANSI SGR sequence (`\x1b[<code>m...\x1b[0m`) when

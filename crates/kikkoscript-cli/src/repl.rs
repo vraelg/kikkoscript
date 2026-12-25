@@ -1,8 +1,21 @@
 use std::io::{self, BufRead, Write};
 
 use kikkoscript::{
-    is_balanced_input as is_balanced, kernel, Data, RaisedEffect, ResumeSignal, Session, Source,
+    inspect::highlight_kk_ansi, is_balanced_input as is_balanced, kernel, Data, RaisedEffect,
+    ResumeSignal, Session, Source,
 };
+
+fn format_repl_type(ty: &str, use_color: bool) -> String {
+    highlight_kk_ansi(&format!(":: {}", ty), use_color)
+}
+
+fn format_repl_env_entry(entry: &str, use_color: bool) -> String {
+    format!("  {}", highlight_kk_ansi(entry, use_color))
+}
+
+fn format_repl_value(preview: &str, use_color: bool) -> String {
+    highlight_kk_ansi(&format!("= {}", preview), use_color)
+}
 
 /// Interactive REPL wrapper backed by an incremental [`Session`] (with the
 /// standard prelude pre-loaded once and Common Lisp-style interactive restart
@@ -189,6 +202,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
     let mut reader = stdin.lock();
     let mut session = ReplSession::new(sandbox, allow_shell)?;
     let mut buffer = String::new();
+    let use_color = crate::status::stdout_color_enabled();
 
     loop {
         if buffer.is_empty() {
@@ -224,7 +238,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
                     println!("No user bindings defined.");
                 } else {
                     for entry in entries {
-                        println!("  {}", entry);
+                        println!("{}", format_repl_env_entry(&entry, use_color));
                     }
                 }
                 continue;
@@ -234,7 +248,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
                 .or_else(|| trimmed.strip_prefix(":t "))
             {
                 match session.type_of(expr.trim()) {
-                    Ok(ty) => println!(":: {}", ty),
+                    Ok(ty) => println!("{}", format_repl_type(&ty, use_color)),
                     Err(err) => eprintln!("{}", err),
                 }
                 continue;
@@ -284,7 +298,9 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
         });
 
         match eval_res {
-            Ok(Some(val)) => println!("= {}", val.format_inspect_preview(4096)),
+            Ok(Some(val)) => {
+                println!("{}", format_repl_value(&val.format_inspect_preview(4096), use_color));
+            }
             Ok(None) => {}
             Err(err) => eprintln!("{}", err),
         }

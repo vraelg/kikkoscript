@@ -601,6 +601,39 @@ pub enum PortableTypeDef {
     },
 }
 
+impl PortableTypeDef {
+    /// Returns the canonical provenance-qualified name of this portable type definition.
+    pub(crate) fn qualified_name(&self) -> &str {
+        match self {
+            PortableTypeDef::Adt(adt) => &adt.qualified_name,
+            PortableTypeDef::Record(rec) => &rec.qualified_name,
+            PortableTypeDef::Alias { qualified_name, .. }
+            | PortableTypeDef::Contract { qualified_name, .. } => qualified_name,
+        }
+    }
+}
+
+/// Precomputed immutable summary of trait methods, constrained functions, and
+/// boundary contracts exported by a [`ModuleInterface`] and its nested
+/// submodules, avoiding per-compilation `HashSet` allocations on warm compiles.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ElabNamesSummary {
+    /// Top-level trait method names and constrained value names exposed when
+    /// this module is opened directly into root lexical scope.
+    pub open_names: HashSet<String>,
+    /// Trait method and constrained value names exposed on nested submodules
+    /// (matched against `Base::Field(_, field)` and record patterns).
+    pub nested_field_names: HashSet<String>,
+    /// Contract type names across this module and all nested submodules.
+    pub contract_names: HashSet<String>,
+    /// `true` if this module or any nested submodule exports or hosts any
+    /// boundary contract (including nominal record `where` contracts).
+    pub has_contracts: bool,
+    /// `true` if this module or any nested submodule exports any traits,
+    /// `impl`s, constrained schemes, or boundary contracts.
+    pub has_traits_or_contracts: bool,
+}
+
 /// Portable static trait definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortableTraitDef {
@@ -690,7 +723,7 @@ pub struct ModuleInterface {
     /// Exported compile-time hygienic macros.
     pub(crate) macros: MacroModule,
     /// Export layout for `Hoister` wildcard and type-only `use` resolution.
-    pub(crate) shape: PortableModuleShape,
+    pub(crate) shape: Arc<PortableModuleShape>,
     /// Standalone value/function schemes (quantified vars preserved with
     /// `trait_bounds`; unquantified free vars shared across this module's exports).
     pub value_schemes: BTreeMap<String, Scheme>,
@@ -717,6 +750,11 @@ pub struct ModuleInterface {
     /// needed to check exported aliases, ADTs, or derived contracts whose
     /// underlying contract type is private to this module or a private submodule.
     pub(crate) internal_contract_defs: BTreeMap<String, PortableTypeDef>,
+    /// Private nominal type definitions (keyed by canonical `qualified_name`)
+    /// referenced in exported value, effect, type, or trait signatures so
+    /// consumers register canonical definitions and exact parameter variance
+    /// without exposing private type names or unsealing opaque types.
+    pub(crate) internal_nominal_defs: BTreeMap<String, PortableTypeDef>,
     /// Exported `effect` declarations with deterministic [`EffectTag`]s.
     pub(crate) effect_exports: BTreeMap<String, PortableEffectExport>,
     /// Exported structural `effect Alias = (...)` definitions.
@@ -732,6 +770,8 @@ pub struct ModuleInterface {
     /// name and strictly filtered to `value_schemes`) enabling cross-module
     /// `actions Name for Grammar` and `..Grammar` spreads.
     pub(crate) grammar_schemas: BTreeMap<String, GrammarRuleSchemas>,
+    /// Precomputed elaboration name summary for O(1) warm-compile checks.
+    pub(crate) elab_summary: ElabNamesSummary,
     /// `true` iff initializing this module has zero top-level `mut` bindings,
     /// zero top-level `effect` declarations, and zero effectful top-level calls.
     pub is_pure_init: bool,
@@ -747,7 +787,7 @@ impl ModuleInterface {
             canonical_name: canonical_name.into(),
             dep_order: Vec::new(),
             macros: MacroModule::default(),
-            shape: PortableModuleShape::default(),
+            shape: Arc::new(PortableModuleShape::default()),
             value_schemes: BTreeMap::new(),
             free_var_kinds: BTreeMap::new(),
             free_record_constraints: BTreeMap::new(),
@@ -758,14 +798,73 @@ impl ModuleInterface {
             type_exports: BTreeMap::new(),
             trait_exports: PortableTraitExports::default(),
             internal_contract_defs: BTreeMap::new(),
+            internal_nominal_defs: BTreeMap::new(),
             effect_exports: BTreeMap::new(),
             effect_aliases: BTreeMap::new(),
             nested: BTreeMap::new(),
             std_map_path_exports: BTreeMap::new(),
             grammar_schemas: BTreeMap::new(),
+            elab_summary: ElabNamesSummary::default(),
             is_pure_init: true,
             is_builtin_std,
         }
+    }
+
+    /// Recomputes [`ModuleInterface::elab_summary`] from this interface and its
+    /// nested submodules. Called once when finalizing a [`ModuleInterface`].
+    pub(crate) fn refresh_elab_summary(&mut self) {
+        let mut summary = ElabNamesSummary::default();
+        for method in self.trait_exports.method_to_trait.keys() {
+            summary.open_names.insert(method.clone());
+        }
+        for def in self.trait_exports.traits.values() {
+            for (method, _) in &def.methods {
+                summary.open_names.insert(method.clone());
+            }
+        }
+        for (name, sch) in &self.value_schemes {
+            if !sch.trait_bounds.is_empty() {
+                summary.open_names.insert(name.clone());
+            }
+        }
+        for name in self.trait_exports.contracts.keys() {
+            summary.contract_names.insert(name.clone());
+            summary.has_contracts = true;
+        }
+        if !self.internal_contract_defs.is_empty() {
+            summary.has_contracts = true;
+        }
+        for (name, (td, _)) in &self.type_exports {
+            match td {
+                PortableTypeDef::Contract { .. } => {
+                    summary.contract_names.insert(name.clone());
+                    summary.has_contracts = true;
+                }
+                PortableTypeDef::Record(r) if r.contract_field_name.is_some() => {
+                    summary.contract_names.insert(name.clone());
+                    summary.has_contracts = true;
+                }
+                _ => {}
+            }
+        }
+        summary.has_traits_or_contracts = !self.trait_exports.traits.is_empty()
+            || !self.trait_exports.impls.is_empty()
+            || !summary.open_names.is_empty()
+            || summary.has_contracts;
+        for sub in self.nested.values() {
+            summary
+                .nested_field_names
+                .extend(sub.elab_summary.open_names.iter().cloned());
+            summary
+                .nested_field_names
+                .extend(sub.elab_summary.nested_field_names.iter().cloned());
+            summary
+                .contract_names
+                .extend(sub.elab_summary.contract_names.iter().cloned());
+            summary.has_contracts |= sub.elab_summary.has_contracts;
+            summary.has_traits_or_contracts |= sub.elab_summary.has_traits_or_contracts;
+        }
+        self.elab_summary = summary;
     }
 
     /// Returns `true` if this interface (or any nested submodule) exports any
@@ -785,24 +884,9 @@ impl ModuleInterface {
     /// Returns `true` if this interface (or any nested submodule) exports any
     /// traits, `impl`s, or boundary contracts (including nominal record `where`
     /// contracts) requiring runtime dictionary/checker projection during elaboration.
+    #[inline]
     pub fn has_traits_or_contracts(&self) -> bool {
-        if !self.trait_exports.traits.is_empty()
-            || !self.trait_exports.impls.is_empty()
-            || !self.trait_exports.contracts.is_empty()
-            || !self.internal_contract_defs.is_empty()
-            || self
-                .value_schemes
-                .values()
-                .any(|sch| !sch.trait_bounds.is_empty())
-            || self.type_exports.values().any(|(td, _)| match td {
-                PortableTypeDef::Contract { .. } => true,
-                PortableTypeDef::Record(r) => r.contract_field_name.is_some(),
-                _ => false,
-            })
-        {
-            return true;
-        }
-        self.nested.values().any(|sub| sub.has_traits_or_contracts())
+        self.elab_summary.has_traits_or_contracts
     }
 }
 

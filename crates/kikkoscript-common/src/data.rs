@@ -3215,7 +3215,34 @@ impl Data {
                     }
                     Data::Keyword(k) => {
                         push_str(":", out)?;
-                        push_str(k.as_str(), out)?;
+                        if inspect_mode {
+                            if let Some(limit) = max_bytes {
+                                if k.len() > limit {
+                                    return Err(());
+                                }
+                            }
+                            if k.as_str().chars().any(char::is_control) {
+                                for ch in k.as_str().chars() {
+                                    match ch {
+                                        '\n' => push_str("\\n", out)?,
+                                        '\r' => push_str("\\r", out)?,
+                                        '\t' => push_str("\\t", out)?,
+                                        '\0' => push_str("\\0", out)?,
+                                        c if c.is_control() => {
+                                            push_str(&format!("\\u{{{:x}}}", c as u32), out)?;
+                                        }
+                                        c => {
+                                            let mut buf = [0u8; 4];
+                                            push_str(c.encode_utf8(&mut buf), out)?;
+                                        }
+                                    }
+                                }
+                            } else {
+                                push_str(k.as_str(), out)?;
+                            }
+                        } else {
+                            push_str(k.as_str(), out)?;
+                        }
                     }
                     Data::Bytes(buf) => {
                         let mut tmp = format!("#<bytes {}:", buf.len());
@@ -3244,7 +3271,26 @@ impl Data {
                                 return Err(());
                             }
                         }
-                        push_str(&format!("{}", rx), out)?;
+                        let formatted = format!("{}", rx);
+                        if inspect_mode && formatted.chars().any(char::is_control) {
+                            for ch in formatted.chars() {
+                                match ch {
+                                    '\n' => push_str("\\n", out)?,
+                                    '\r' => push_str("\\r", out)?,
+                                    '\t' => push_str("\\t", out)?,
+                                    '\0' => push_str("\\0", out)?,
+                                    c if c.is_control() => {
+                                        push_str(&format!("\\u{{{:x}}}", c as u32), out)?;
+                                    }
+                                    c => {
+                                        let mut buf = [0u8; 4];
+                                        push_str(c.encode_utf8(&mut buf), out)?;
+                                    }
+                                }
+                            }
+                        } else {
+                            push_str(&formatted, out)?;
+                        }
                     }
                     Data::Lambda(_) | Data::Closure(_) => {
                         push_str(if inspect_mode { "<fn>" } else { "Function" }, out)?
@@ -5443,5 +5489,43 @@ mod tests {
                 .is_err(),
             "Repeated 1 MiB Kind clones in a list must trip structural cost bound"
         );
+    }
+
+    #[test]
+    fn format_inspect_preview_escapes_control_chars_in_regex_and_keyword() {
+        let kw = Data::keyword("alpha\x1b[31m\u{9b}\n\r\t\0beta");
+        let kw_inspect = kw.format_inspect_preview(256);
+        assert_eq!(kw_inspect, ":alpha\\u{1b}[31m\\u{9b}\\n\\r\\t\\0beta");
+        assert!(
+            !kw_inspect.chars().any(char::is_control),
+            "inspect preview of Keyword must not contain raw control characters"
+        );
+        // Plain Display preserves raw keyword output unchanged.
+        assert_eq!(format!("{}", kw), ":alpha\x1b[31m\u{9b}\n\r\t\0beta");
+
+        let rx_prog = Arc::new(
+            crate::regex::RegexProgram::compile(
+                "'a\x1b[31m\u{9b}b'",
+                crate::regex::RegexFlags::default(),
+            )
+            .expect("valid regex with quoted control chars"),
+        );
+        let rx = Data::Regex(rx_prog);
+        let rx_inspect = rx.format_inspect_preview(256);
+        assert_eq!(rx_inspect, "/'a\\u{1b}[31m\\u{9b}b'/");
+        assert!(
+            !rx_inspect.chars().any(char::is_control),
+            "inspect preview of Regex must not contain raw control characters"
+        );
+        // Plain Display preserves raw regex output unchanged.
+        assert_eq!(format!("{}", rx), "/'a\x1b[31m\u{9b}b'/");
+
+        // Non-control Keyword and Regex values keep exact formatting.
+        assert_eq!(Data::keyword("plain").format_inspect_preview(64), ":plain");
+        let plain_rx = Data::Regex(Arc::new(
+            crate::regex::RegexProgram::compile("a+", crate::regex::RegexFlags::default())
+                .expect("valid regex"),
+        ));
+        assert_eq!(plain_rx.format_inspect_preview(64), "/a+/");
     }
 }

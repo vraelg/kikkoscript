@@ -25,9 +25,9 @@ use crate::{
     compiler::{
         collect_top_level_uses_from_tree, compile_sst, elaborate, hidden_mod_name,
         interface::{
-            grammar_rules_cost_capped, grammar_str_cost, CompiledModule, ExternalModuleGrammars,
-            ModuleCache, ModuleGrammarSchemas, ModuleId, ModuleInterface, PortableModuleShape,
-            DEP_PARAM_PREFIX, MAX_GRAMMAR_SCHEMA_BUDGET,
+            grammar_rules_cost_capped, grammar_str_cost, CompiledModule,
+            ExternalModuleGrammars, ModuleCache, ModuleGrammarSchemas, ModuleId, ModuleInterface,
+            PortableModuleShape, DEP_PARAM_PREFIX, MAX_GRAMMAR_SCHEMA_BUDGET,
         },
         sst_contains_decimal, sst_contains_trait_or_impl,
         unify::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec, TypedSideTable},
@@ -158,6 +158,202 @@ pub(crate) fn host_globals_fingerprint(
     out
 }
 
+fn ast_pat_triggers_open_dep_runtime(
+    pat: &Pattern<SharedSymbol>,
+    view: &ElabNamesView<'_>,
+    depth: usize,
+) -> bool {
+    if depth > 128 {
+        return true;
+    }
+    match pat {
+        Pattern::Lit(crate::common::Lit::Decimal(_)) => true,
+        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => false,
+        Pattern::Label(_, inner) | Pattern::As(_, inner) => {
+            ast_pat_triggers_open_dep_runtime(&inner.item, view, depth + 1)
+        }
+        Pattern::Typed(inner, _) => {
+            view.has_contracts
+                || ast_pat_triggers_open_dep_runtime(&inner.item, view, depth + 1)
+        }
+        Pattern::Tuple(elems) => elems
+            .iter()
+            .any(|p| ast_pat_triggers_open_dep_runtime(&p.item, view, depth + 1)),
+        Pattern::List { head, rest } => {
+            head.iter()
+                .any(|p| ast_pat_triggers_open_dep_runtime(&p.item, view, depth + 1))
+                || rest
+                    .as_ref()
+                    .is_some_and(|r| ast_pat_triggers_open_dep_runtime(&r.item, view, depth + 1))
+        }
+        Pattern::Record { name, fields, .. } => {
+            (view.has_contracts && name.is_some())
+                || name
+                    .as_ref()
+                    .is_some_and(|n| view.contains_contract_name(n))
+                || fields.iter().any(|(k, p)| {
+                    view.contains_module_field_name(k)
+                        || ast_pat_triggers_open_dep_runtime(&p.item, view, depth + 1)
+                })
+        }
+        Pattern::Or(alts) => alts
+            .iter()
+            .any(|a| ast_pat_triggers_open_dep_runtime(&a.item, view, depth + 1)),
+    }
+}
+
+fn ast_triggers_open_dep_runtime(
+    ast: &AST,
+    view: &ElabNamesView<'_>,
+    depth: usize,
+) -> bool {
+    if depth > 128 {
+        return true;
+    }
+    match ast {
+        AST::Base(base) => match base {
+            Base::Trait(_)
+            | Base::Impl(_)
+            | Base::Use(_)
+            | Base::TypeUse(_)
+            | Base::TypeDecl(_)
+            | Base::TypeAscribe(_, _) => true,
+            Base::BinOp(crate::construct::tree::BinOp::SmartMatch, _, _) => true,
+            Base::Lit(crate::common::Lit::Decimal(_)) => true,
+            Base::NominalRecord(name, fs) => {
+                view.has_contracts
+                    || view.contains_contract_name(name)
+                    || fs
+                        .iter()
+                        .any(|(_, v)| ast_triggers_open_dep_runtime(&v.item, view, depth + 1))
+            }
+            Base::NominalRecordUpdate(name, base_expr, fs) => {
+                view.has_contracts
+                    || view.contains_contract_name(name)
+                    || ast_triggers_open_dep_runtime(&base_expr.item, view, depth + 1)
+                    || fs
+                        .iter()
+                        .any(|(_, v)| ast_triggers_open_dep_runtime(&v.item, view, depth + 1))
+            }
+            Base::Field(r, field) => {
+                view.contains_module_field_name(field)
+                    || ast_triggers_open_dep_runtime(&r.item, view, depth + 1)
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs
+                .iter()
+                .any(|x| ast_triggers_open_dep_runtime(&x.item, view, depth + 1)),
+            Base::Record(fs) => fs
+                .iter()
+                .any(|(_, v)| ast_triggers_open_dep_runtime(&v.item, view, depth + 1)),
+            Base::RecordUpdate(b, fs) => {
+                ast_triggers_open_dep_runtime(&b.item, view, depth + 1)
+                    || fs
+                        .iter()
+                        .any(|(_, v)| ast_triggers_open_dep_runtime(&v.item, view, depth + 1))
+            }
+            Base::Assign(pat, r) | Base::DeclareMut(pat, r) | Base::MutAssign(pat, r) => {
+                ast_pat_triggers_open_dep_runtime(&pat.item, view, depth + 1)
+                    || ast_triggers_open_dep_runtime(&r.item, view, depth + 1)
+            }
+            Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                ast_triggers_open_dep_runtime(&l.item, view, depth + 1)
+                    || ast_triggers_open_dep_runtime(&r.item, view, depth + 1)
+            }
+            Base::UnaryOp(_, r)
+            | Base::Module(r, _)
+            | Base::Raise(r)
+            | Base::Warn(r)
+            | Base::Defer(r) => ast_triggers_open_dep_runtime(&r.item, view, depth + 1),
+            Base::If(c, t, e) => {
+                ast_triggers_open_dep_runtime(&c.item, view, depth + 1)
+                    || ast_triggers_open_dep_runtime(&t.item, view, depth + 1)
+                    || ast_triggers_open_dep_runtime(&e.item, view, depth + 1)
+            }
+            Base::Match(s, arms) => {
+                ast_triggers_open_dep_runtime(&s.item, view, depth + 1)
+                    || arms.iter().any(|a| {
+                        ast_pat_triggers_open_dep_runtime(&a.pattern.item, view, depth + 1)
+                            || a.guard.as_ref().is_some_and(|g| {
+                                ast_triggers_open_dep_runtime(&g.item, view, depth + 1)
+                            })
+                            || ast_triggers_open_dep_runtime(&a.body.item, view, depth + 1)
+                    })
+            }
+            Base::Handle { body, arms, .. } => {
+                ast_triggers_open_dep_runtime(&body.item, view, depth + 1)
+                    || arms.iter().any(|a| {
+                        let eff_hit = match &a.kind {
+                            crate::construct::tree::HandleArmKind::Effect(e) => {
+                                ast_triggers_open_dep_runtime(&e.item, view, depth + 1)
+                            }
+                            _ => false,
+                        };
+                        eff_hit
+                            || ast_pat_triggers_open_dep_runtime(
+                                &a.pattern.item,
+                                view,
+                                depth + 1,
+                            )
+                            || a.guard.as_ref().is_some_and(|g| {
+                                ast_triggers_open_dep_runtime(&g.item, view, depth + 1)
+                            })
+                            || ast_triggers_open_dep_runtime(&a.body.item, view, depth + 1)
+                    })
+            }
+            Base::Restart { body, arms } => {
+                ast_triggers_open_dep_runtime(&body.item, view, depth + 1)
+                    || arms.iter().any(|a| {
+                        ast_pat_triggers_open_dep_runtime(&a.pattern.item, view, depth + 1)
+                            || ast_triggers_open_dep_runtime(&a.body.item, view, depth + 1)
+                    })
+            }
+            Base::Label(_, _) => view.has_contracts,
+            Base::Lit(_)
+            | Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Builtin(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Pub(_) => false,
+        },
+        AST::Lambda(l) => {
+            ast_pat_triggers_open_dep_runtime(&l.arg.item, view, depth + 1)
+                || ast_triggers_open_dep_runtime(&l.body.item, view, depth + 1)
+        }
+        AST::Sugar(sugar) => match sugar {
+            crate::construct::tree::Sugar::Group(e) => {
+                ast_triggers_open_dep_runtime(&e.item, view, depth + 1)
+            }
+            crate::construct::tree::Sugar::Comp(a, b) => {
+                ast_triggers_open_dep_runtime(&a.item, view, depth + 1)
+                    || ast_triggers_open_dep_runtime(&b.item, view, depth + 1)
+            }
+            crate::construct::tree::Sugar::Form(xs)
+            | crate::construct::tree::Sugar::PatternOr(xs) => xs
+                .iter()
+                .any(|x| ast_triggers_open_dep_runtime(&x.item, view, depth + 1)),
+            crate::construct::tree::Sugar::Spread(e) => e
+                .as_ref()
+                .is_some_and(|x| ast_triggers_open_dep_runtime(&x.item, view, depth + 1)),
+            crate::construct::tree::Sugar::As(p, _) => {
+                ast_triggers_open_dep_runtime(&p.item, view, depth + 1)
+            }
+            _ => true,
+        },
+    }
+}
+
+fn ast_may_need_open_dep_runtime(
+    ast: &AST,
+    symbols: &HashMap<String, SharedSymbol>,
+    view: &ElabNamesView<'_>,
+) -> bool {
+    if symbols.keys().any(|k| view.contains_open_name(k)) {
+        return true;
+    }
+    ast_triggers_open_dep_runtime(ast, view, 0)
+}
+
 /// Builds the synthetic outer dependency + host-global wrapper around `body_ast`.
 ///
 /// Returns:
@@ -174,22 +370,29 @@ fn build_wrapped_ast<'a>(
     deps: &'a [DepInput<'a>],
     host_global_names: &[String],
     force_outer_lambda: bool,
+    allow_elide_trait_only_open_deps: bool,
 ) -> (
     Spanned<AST>,
     Vec<usize>,
-    HashMap<String, PortableModuleShape>,
+    HashMap<String, (Arc<PortableModuleShape>, bool)>,
     Vec<ExternalDep<'a>>,
     bool,
     usize,
 ) {
     let body_span = body_ast.span.clone();
-    let host_set: HashSet<&str> = host_global_names.iter().map(|s| s.as_str()).collect();
+    let host_set: HashSet<&str> = if host_global_names.is_empty() {
+        HashSet::new()
+    } else {
+        host_global_names.iter().map(|s| s.as_str()).collect()
+    };
 
     let mut rebind_stmts: Vec<Spanned<AST>> = Vec::new();
     let mut active_dep_indices: Vec<usize> = Vec::new();
     let mut active_dep_param_syms: Vec<SharedSymbol> = Vec::new();
-    let mut external_shapes: HashMap<String, PortableModuleShape> = HashMap::new();
+    let mut external_shapes: HashMap<String, (Arc<PortableModuleShape>, bool)> = HashMap::new();
     let mut external_deps: Vec<ExternalDep<'a>> = Vec::new();
+    let elab_view = allow_elide_trait_only_open_deps.then(|| ElabNamesView::new(deps));
+    let mut ast_needs_open_dep_runtime: Option<bool> = None;
 
     for (idx, dep) in deps.iter().enumerate() {
         match &dep.kind {
@@ -200,13 +403,26 @@ fn build_wrapped_ast<'a>(
                 let synth_span = Span::point(span_source, 0);
                 let mut needed_fields: Vec<String> = Vec::new();
                 if let Some(allow) = only_fields {
-                    for f in allow {
-                        if !host_set.contains(f.as_str())
-                            && symbols.contains_key(f)
-                            && dep.interface.value_schemes.contains_key(f)
-                        {
-                            needed_fields.push(f.clone());
+                    if !symbols.is_empty() {
+                        for f in allow {
+                            if !host_set.contains(f.as_str())
+                                && symbols.contains_key(f)
+                                && dep.interface.value_schemes.contains_key(f)
+                            {
+                                needed_fields.push(f.clone());
+                            }
                         }
+                    }
+                } else if symbols.len() < dep.interface.value_schemes.len() {
+                    for name in symbols.keys() {
+                        if !host_set.contains(name.as_str())
+                            && dep.interface.value_schemes.contains_key(name)
+                        {
+                            needed_fields.push(name.clone());
+                        }
+                    }
+                    if needed_fields.len() > 1 {
+                        needed_fields.sort();
                     }
                 } else {
                     for name in dep.interface.value_schemes.keys() {
@@ -233,17 +449,32 @@ fn build_wrapped_ast<'a>(
                     needed_value_names,
                 });
 
-                // Also require runtime param if this dep (or any nested
-                // submodule) exports traits, impl dicts, or boundary contracts
-                // (including nominal record `where` contracts) that elaboration
-                // might project at runtime.
-                let needs_runtime = !needed_fields.is_empty()
-                    || dep.interface.has_traits_or_contracts();
+                // Require runtime param if any value binding is referenced, or if
+                // this dep exports traits/impls/contracts and we either run full
+                // typecheck/codegen or the user AST may trigger elaboration.
+                let needs_runtime = if !needed_fields.is_empty() {
+                    true
+                } else if !dep.interface.has_traits_or_contracts() {
+                    false
+                } else if let Some(ref view) = elab_view {
+                    *ast_needs_open_dep_runtime.get_or_insert_with(|| {
+                        ast_may_need_open_dep_runtime(&body_ast.item, symbols, view)
+                    })
+                } else {
+                    true
+                };
+                let bind_shape_eagerly = !dep.interface.nested.is_empty()
+                    && needed_fields
+                        .iter()
+                        .any(|f| dep.interface.nested.contains_key(f));
                 if needs_runtime {
                     let param_sym = intern_sym(symbols, &dep.param_name);
                     active_dep_indices.push(idx);
                     active_dep_param_syms.push(param_sym);
-                    external_shapes.insert(dep.param_name.clone(), dep.interface.shape.clone());
+                    external_shapes.insert(
+                        dep.param_name.clone(),
+                        (Arc::clone(&dep.interface.shape), bind_shape_eagerly),
+                    );
                     for field in needed_fields {
                         let local_sym = intern_sym(symbols, &field);
                         let proj = Spanned::new(
@@ -261,6 +492,11 @@ fn build_wrapped_ast<'a>(
                             synth_span.clone(),
                         ));
                     }
+                } else if dep.param_name.ends_with("prelude") {
+                    external_shapes.insert(
+                        dep.param_name.clone(),
+                        (Arc::clone(&dep.interface.shape), false),
+                    );
                 }
             }
             DepBindingKind::BindNestedAs {
@@ -279,7 +515,10 @@ fn build_wrapped_ast<'a>(
                 let param_sym = intern_sym(symbols, &dep.param_name);
                 active_dep_indices.push(idx);
                 active_dep_param_syms.push(param_sym);
-                external_shapes.insert(dep.param_name.clone(), dep.interface.shape.clone());
+                external_shapes.insert(
+                    dep.param_name.clone(),
+                    (Arc::clone(&dep.interface.shape), true),
+                );
                 let local_sym = intern_sym(symbols, local_name);
                 let mut expr = Spanned::new(AST::Base(Base::Symbol(param_sym)), synth_span.clone());
                 for seg in field_path {
@@ -310,7 +549,10 @@ fn build_wrapped_ast<'a>(
                     let param_sym = intern_sym(symbols, &dep.param_name);
                     active_dep_indices.push(idx);
                     active_dep_param_syms.push(param_sym);
-                    external_shapes.insert(dep.param_name.clone(), dep.interface.shape.clone());
+                    external_shapes.insert(
+                        dep.param_name.clone(),
+                        (Arc::clone(&dep.interface.shape), true),
+                    );
                     let std_sym = intern_sym(symbols, "std");
                     rebind_stmts.push(Spanned::new(
                         AST::Base(Base::assign(
@@ -326,7 +568,7 @@ fn build_wrapped_ast<'a>(
                 let param_sym = intern_sym(symbols, &hidden);
                 active_dep_indices.push(idx);
                 active_dep_param_syms.push(param_sym);
-                external_shapes.insert(hidden.clone(), dep.interface.shape.clone());
+                external_shapes.insert(hidden.clone(), (Arc::clone(&dep.interface.shape), true));
                 external_deps.push(ExternalDep {
                     param_name: hidden,
                     interface: dep.interface,
@@ -634,7 +876,7 @@ pub(crate) fn compile_module_unit_front(
     );
 
     let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer, _) =
-        build_wrapped_ast(module_ast, &mut symbols, deps, &[], true);
+        build_wrapped_ast(module_ast, &mut symbols, deps, &[], true, false);
 
     let dep_order: Vec<(String, ModuleId)> = active_dep_indices
         .iter()
@@ -947,103 +1189,99 @@ fn emit_arg_from_locals(
     Ok(())
 }
 
-fn collect_iface_elab_names(
-    iface: &ModuleInterface,
-    top_names: Option<&mut HashSet<String>>,
-    module_field_names: &mut HashSet<String>,
-    contract_names: &mut HashSet<String>,
-    has_contracts: &mut bool,
-) {
-    let dst = top_names.unwrap_or(module_field_names);
-    for method in iface.trait_exports.method_to_trait.keys() {
-        dst.insert(method.clone());
-    }
-    for def in iface.trait_exports.traits.values() {
-        for (method, _) in &def.methods {
-            dst.insert(method.clone());
-        }
-    }
-    for (name, sch) in &iface.value_schemes {
-        if !sch.trait_bounds.is_empty() {
-            dst.insert(name.clone());
-        }
-    }
-    for name in iface.trait_exports.contracts.keys() {
-        contract_names.insert(name.clone());
-        *has_contracts = true;
-    }
-    if !iface.internal_contract_defs.is_empty() {
-        *has_contracts = true;
-    }
-    for (name, (td, _)) in &iface.type_exports {
-        match td {
-            crate::compiler::interface::PortableTypeDef::Contract { .. } => {
-                contract_names.insert(name.clone());
-                *has_contracts = true;
-            }
-            crate::compiler::interface::PortableTypeDef::Record(r)
-                if r.contract_field_name.is_some() =>
+/// Zero-allocation borrowed view across precomputed `ElabNamesSummary`s on
+/// active dependencies, avoiding per-compilation `HashSet` allocations.
+struct ElabNamesView<'a> {
+    deps: &'a [DepInput<'a>],
+    has_contracts: bool,
+    has_any_name: bool,
+}
+
+impl<'a> ElabNamesView<'a> {
+    fn new(deps: &'a [DepInput<'a>]) -> Self {
+        let mut has_contracts = false;
+        let mut has_any_name = false;
+        for dep in deps {
+            let s = &dep.interface.elab_summary;
+            has_contracts |= s.has_contracts;
+            if !s.open_names.is_empty()
+                || !s.nested_field_names.is_empty()
+                || !s.contract_names.is_empty()
+                || matches!(dep.kind, DepBindingKind::BindNestedAs { .. })
             {
-                contract_names.insert(name.clone());
-                *has_contracts = true;
+                has_any_name = true;
             }
-            _ => {}
+        }
+        Self {
+            deps,
+            has_contracts,
+            has_any_name,
         }
     }
-    for sub in iface.nested.values() {
-        collect_iface_elab_names(sub, None, module_field_names, contract_names, has_contracts);
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.has_contracts && !self.has_any_name
+    }
+
+    #[inline]
+    fn contains_open_name(&self, name: &str) -> bool {
+        self.deps.iter().any(|dep| match &dep.kind {
+            DepBindingKind::OpenTopLevel { .. } => {
+                dep.interface.elab_summary.open_names.contains(name)
+            }
+            DepBindingKind::BindNestedAs { local_name, .. } => local_name == name,
+            DepBindingKind::StdRoot { .. } | DepBindingKind::SiblingMod { .. } => false,
+        })
+    }
+
+    #[inline]
+    fn contains_module_field_name(&self, field: &str) -> bool {
+        self.deps.iter().any(|dep| {
+            let s = &dep.interface.elab_summary;
+            match &dep.kind {
+                DepBindingKind::OpenTopLevel { .. } => s.nested_field_names.contains(field),
+                DepBindingKind::BindNestedAs { .. }
+                | DepBindingKind::StdRoot { .. }
+                | DepBindingKind::SiblingMod { .. } => {
+                    s.open_names.contains(field) || s.nested_field_names.contains(field)
+                }
+            }
+        })
+    }
+
+    #[inline]
+    fn contains_contract_name(&self, name: &str) -> bool {
+        self.deps
+            .iter()
+            .any(|dep| dep.interface.elab_summary.contract_names.contains(name))
     }
 }
 
-fn pat_uses_elab_names(
-    pat: &Pattern<UniqueSymbol>,
-    module_field_names: &HashSet<String>,
-    contract_names: &HashSet<String>,
-    has_contracts: bool,
-) -> bool {
+fn pat_uses_elab_names(pat: &Pattern<UniqueSymbol>, view: &ElabNamesView<'_>) -> bool {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => false,
-        Pattern::Label(_, inner) => {
-            pat_uses_elab_names(&inner.item, module_field_names, contract_names, has_contracts)
+        Pattern::Label(_, inner) | Pattern::As(_, inner) => {
+            pat_uses_elab_names(&inner.item, view)
         }
-        Pattern::Tuple(elems) => elems.iter().any(|p| {
-            pat_uses_elab_names(&p.item, module_field_names, contract_names, has_contracts)
-        }),
+        Pattern::Tuple(elems) => elems.iter().any(|p| pat_uses_elab_names(&p.item, view)),
         Pattern::List { head, rest } => {
-            head.iter().any(|p| {
-                pat_uses_elab_names(&p.item, module_field_names, contract_names, has_contracts)
-            }) || rest.as_ref().is_some_and(|r| {
-                pat_uses_elab_names(&r.item, module_field_names, contract_names, has_contracts)
-            })
+            head.iter().any(|p| pat_uses_elab_names(&p.item, view))
+                || rest
+                    .as_ref()
+                    .is_some_and(|r| pat_uses_elab_names(&r.item, view))
         }
         Pattern::Record { name, fields, .. } => {
-            (has_contracts && name.is_some())
-                || name.as_ref().is_some_and(|n| contract_names.contains(n))
+            (view.has_contracts && name.is_some())
+                || name
+                    .as_ref()
+                    .is_some_and(|n| view.contains_contract_name(n))
                 || fields.iter().any(|(k, p)| {
-                    module_field_names.contains(k)
-                        || pat_uses_elab_names(
-                            &p.item,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        )
+                    view.contains_module_field_name(k) || pat_uses_elab_names(&p.item, view)
                 })
         }
-        Pattern::Typed(inner, _) => {
-            has_contracts
-                || pat_uses_elab_names(
-                    &inner.item,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                )
-        }
-        Pattern::As(_, inner) => {
-            pat_uses_elab_names(&inner.item, module_field_names, contract_names, has_contracts)
-        }
-        Pattern::Or(alts) => alts.iter().any(|a| {
-            pat_uses_elab_names(&a.item, module_field_names, contract_names, has_contracts)
-        }),
+        Pattern::Typed(inner, _) => view.has_contracts || pat_uses_elab_names(&inner.item, view),
+        Pattern::Or(alts) => alts.iter().any(|a| pat_uses_elab_names(&a.item, view)),
     }
 }
 
@@ -1066,262 +1304,105 @@ fn is_dep_rebind_rhs(sst: &SST, meta: &crate::compiler::hoist::HoistMeta) -> boo
 fn sst_uses_elab_names(
     sst: &SST,
     imported_elab_syms: &HashSet<UniqueSymbol>,
-    module_field_names: &HashSet<String>,
-    contract_names: &HashSet<String>,
-    has_contracts: bool,
+    view: &ElabNamesView<'_>,
 ) -> bool {
     match sst {
         SST::Base(base) => match base {
             Base::Symbol(sym) => imported_elab_syms.contains(sym),
             Base::Field(r, field) => {
-                module_field_names.contains(field)
-                    || sst_uses_elab_names(
-                        &r.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
+                view.contains_module_field_name(field)
+                    || sst_uses_elab_names(&r.item, imported_elab_syms, view)
             }
             Base::BinOp(crate::construct::tree::BinOp::SmartMatch, _, _) => true,
             Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                sst_uses_elab_names(
-                    &l.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || sst_uses_elab_names(
-                    &r.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                )
+                sst_uses_elab_names(&l.item, imported_elab_syms, view)
+                    || sst_uses_elab_names(&r.item, imported_elab_syms, view)
             }
             Base::NominalRecord(name, fs) => {
-                has_contracts
-                    || contract_names.contains(name)
-                    || fs.iter().any(|(_, v)| {
-                        sst_uses_elab_names(
-                            &v.item,
-                            imported_elab_syms,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        )
-                    })
+                view.has_contracts
+                    || view.contains_contract_name(name)
+                    || fs
+                        .iter()
+                        .any(|(_, v)| sst_uses_elab_names(&v.item, imported_elab_syms, view))
             }
             Base::NominalRecordUpdate(name, base, fs) => {
-                has_contracts
-                    || contract_names.contains(name)
-                    || sst_uses_elab_names(
-                        &base.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
-                    || fs.iter().any(|(_, v)| {
-                        sst_uses_elab_names(
-                            &v.item,
-                            imported_elab_syms,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        )
-                    })
+                view.has_contracts
+                    || view.contains_contract_name(name)
+                    || sst_uses_elab_names(&base.item, imported_elab_syms, view)
+                    || fs
+                        .iter()
+                        .any(|(_, v)| sst_uses_elab_names(&v.item, imported_elab_syms, view))
             }
             Base::TypeAscribe(e, _) => {
-                has_contracts
-                    || sst_uses_elab_names(
-                        &e.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
+                view.has_contracts || sst_uses_elab_names(&e.item, imported_elab_syms, view)
             }
-            Base::TypeUse(_) => has_contracts,
-            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| {
-                sst_uses_elab_names(
-                    &x.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                )
-            }),
-            Base::Record(fs) => fs.iter().any(|(_, v)| {
-                sst_uses_elab_names(
-                    &v.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                )
-            }),
+            Base::TypeUse(_) => view.has_contracts,
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs
+                .iter()
+                .any(|x| sst_uses_elab_names(&x.item, imported_elab_syms, view)),
+            Base::Record(fs) => fs
+                .iter()
+                .any(|(_, v)| sst_uses_elab_names(&v.item, imported_elab_syms, view)),
             Base::RecordUpdate(base, fs) => {
-                sst_uses_elab_names(
-                    &base.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || fs.iter().any(|(_, v)| {
-                    sst_uses_elab_names(
-                        &v.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
-                })
+                sst_uses_elab_names(&base.item, imported_elab_syms, view)
+                    || fs
+                        .iter()
+                        .any(|(_, v)| sst_uses_elab_names(&v.item, imported_elab_syms, view))
             }
-            Base::Assign(pat, r) | Base::DeclareMut(pat, r) => {
-                pat_uses_elab_names(&pat.item, module_field_names, contract_names, has_contracts)
-                    || sst_uses_elab_names(
-                        &r.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
+            Base::Assign(pat, r) | Base::DeclareMut(pat, r) | Base::MutAssign(pat, r) => {
+                pat_uses_elab_names(&pat.item, view)
+                    || sst_uses_elab_names(&r.item, imported_elab_syms, view)
             }
             Base::UnaryOp(_, r)
             | Base::Module(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
-            | Base::Defer(r)
-            | Base::MutAssign(_, r) => sst_uses_elab_names(
-                &r.item,
-                imported_elab_syms,
-                module_field_names,
-                contract_names,
-                has_contracts,
-            ),
+            | Base::Defer(r) => sst_uses_elab_names(&r.item, imported_elab_syms, view),
             Base::If(c, t, e) => {
-                sst_uses_elab_names(
-                    &c.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || sst_uses_elab_names(
-                    &t.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || sst_uses_elab_names(
-                    &e.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                )
+                sst_uses_elab_names(&c.item, imported_elab_syms, view)
+                    || sst_uses_elab_names(&t.item, imported_elab_syms, view)
+                    || sst_uses_elab_names(&e.item, imported_elab_syms, view)
             }
             Base::Match(scrut, arms) => {
-                sst_uses_elab_names(
-                    &scrut.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || arms.iter().any(|a| {
-                    pat_uses_elab_names(
-                        &a.pattern.item,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    ) || a.guard.as_ref().is_some_and(|g| {
-                        sst_uses_elab_names(
-                            &g.item,
-                            imported_elab_syms,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        )
-                    }) || sst_uses_elab_names(
-                        &a.body.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
-                })
+                sst_uses_elab_names(&scrut.item, imported_elab_syms, view)
+                    || arms.iter().any(|a| {
+                        pat_uses_elab_names(&a.pattern.item, view)
+                            || a.guard
+                                .as_ref()
+                                .is_some_and(|g| sst_uses_elab_names(&g.item, imported_elab_syms, view))
+                            || sst_uses_elab_names(&a.body.item, imported_elab_syms, view)
+                    })
             }
             Base::Handle { body, arms, .. } => {
-                sst_uses_elab_names(
-                    &body.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || arms.iter().any(|a| {
-                    let eff_hit = match &a.kind {
-                        crate::construct::tree::HandleArmKind::Effect(e) => sst_uses_elab_names(
-                            &e.item,
-                            imported_elab_syms,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        ),
-                        _ => false,
-                    };
-                    eff_hit
-                        || pat_uses_elab_names(
-                            &a.pattern.item,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        )
-                        || a.guard.as_ref().is_some_and(|g| {
-                            sst_uses_elab_names(
-                                &g.item,
-                                imported_elab_syms,
-                                module_field_names,
-                                contract_names,
-                                has_contracts,
-                            )
-                        })
-                        || sst_uses_elab_names(
-                            &a.body.item,
-                            imported_elab_syms,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        )
-                })
+                sst_uses_elab_names(&body.item, imported_elab_syms, view)
+                    || arms.iter().any(|a| {
+                        let eff_hit = match &a.kind {
+                            crate::construct::tree::HandleArmKind::Effect(e) => {
+                                sst_uses_elab_names(&e.item, imported_elab_syms, view)
+                            }
+                            _ => false,
+                        };
+                        eff_hit
+                            || pat_uses_elab_names(&a.pattern.item, view)
+                            || a.guard
+                                .as_ref()
+                                .is_some_and(|g| sst_uses_elab_names(&g.item, imported_elab_syms, view))
+                            || sst_uses_elab_names(&a.body.item, imported_elab_syms, view)
+                    })
             }
             Base::Restart { body, arms } => {
-                sst_uses_elab_names(
-                    &body.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || arms.iter().any(|a| {
-                    pat_uses_elab_names(
-                        &a.pattern.item,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    ) || sst_uses_elab_names(
-                        &a.body.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
-                })
+                sst_uses_elab_names(&body.item, imported_elab_syms, view)
+                    || arms.iter().any(|a| {
+                        pat_uses_elab_names(&a.pattern.item, view)
+                            || sst_uses_elab_names(&a.body.item, imported_elab_syms, view)
+                    })
             }
+            Base::Label(_, _) => view.has_contracts,
             Base::Lit(_)
             | Base::Wildcard
             | Base::Builtin(_)
             | Base::Effect(_, _)
             | Base::EffectAlias(_, _)
-            | Base::Label(_, _)
             | Base::TypeDecl(_)
             | Base::Trait(_)
             | Base::Impl(_)
@@ -1329,93 +1410,34 @@ fn sst_uses_elab_names(
             | Base::Pub(_) => false,
         },
         SST::ScopedLambda(l) => {
-            pat_uses_elab_names(&l.arg.item, module_field_names, contract_names, has_contracts)
-                || sst_uses_elab_names(
-                    &l.body.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                )
+            pat_uses_elab_names(&l.arg.item, view)
+                || sst_uses_elab_names(&l.body.item, imported_elab_syms, view)
         }
-        SST::ScopedDefer(l) => sst_uses_elab_names(
-            &l.body.item,
-            imported_elab_syms,
-            module_field_names,
-            contract_names,
-            has_contracts,
-        ),
-        SST::ScopedModule(m) => sst_uses_elab_names(
-            &m.body.item,
-            imported_elab_syms,
-            module_field_names,
-            contract_names,
-            has_contracts,
-        ),
+        SST::ScopedDefer(l) => sst_uses_elab_names(&l.body.item, imported_elab_syms, view),
+        SST::ScopedModule(m) => sst_uses_elab_names(&m.body.item, imported_elab_syms, view),
         SST::ScopedHandle(h) => {
-            sst_uses_elab_names(
-                &h.body.item,
-                imported_elab_syms,
-                module_field_names,
-                contract_names,
-                has_contracts,
-            ) || h.arms.iter().any(|a| {
-                let eff_hit = match &a.matcher {
-                    crate::construct::tree::HandleArmMatch::Effect(e) => sst_uses_elab_names(
-                        &e.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    ),
-                    _ => false,
-                };
-                eff_hit
-                    || pat_uses_elab_names(
-                        &a.pattern.item,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
-                    || a.guard.as_ref().is_some_and(|g| {
-                        sst_uses_elab_names(
-                            &g.item,
-                            imported_elab_syms,
-                            module_field_names,
-                            contract_names,
-                            has_contracts,
-                        )
-                    })
-                    || sst_uses_elab_names(
-                        &a.body.item,
-                        imported_elab_syms,
-                        module_field_names,
-                        contract_names,
-                        has_contracts,
-                    )
-            })
+            sst_uses_elab_names(&h.body.item, imported_elab_syms, view)
+                || h.arms.iter().any(|a| {
+                    let eff_hit = match &a.matcher {
+                        crate::construct::tree::HandleArmMatch::Effect(e) => {
+                            sst_uses_elab_names(&e.item, imported_elab_syms, view)
+                        }
+                        _ => false,
+                    };
+                    eff_hit
+                        || pat_uses_elab_names(&a.pattern.item, view)
+                        || a.guard
+                            .as_ref()
+                            .is_some_and(|g| sst_uses_elab_names(&g.item, imported_elab_syms, view))
+                        || sst_uses_elab_names(&a.body.item, imported_elab_syms, view)
+                })
         }
         SST::ScopedRestart(r) => {
-            sst_uses_elab_names(
-                &r.body.item,
-                imported_elab_syms,
-                module_field_names,
-                contract_names,
-                has_contracts,
-            ) || r.arms.iter().any(|a| {
-                pat_uses_elab_names(
-                    &a.pattern.item,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                ) || sst_uses_elab_names(
-                    &a.body.item,
-                    imported_elab_syms,
-                    module_field_names,
-                    contract_names,
-                    has_contracts,
-                )
-            })
+            sst_uses_elab_names(&r.body.item, imported_elab_syms, view)
+                || r.arms.iter().any(|a| {
+                    pat_uses_elab_names(&a.pattern.item, view)
+                        || sst_uses_elab_names(&a.body.item, imported_elab_syms, view)
+                })
         }
     }
 }
@@ -1427,32 +1449,8 @@ fn sst_references_external_trait_or_contract(
     has_outer: bool,
     rebind_count: usize,
 ) -> bool {
-    let mut open_names = HashSet::new();
-    let mut module_field_names = HashSet::new();
-    let mut contract_names = HashSet::new();
-    let mut has_contracts = false;
-    for dep in deps {
-        let top_names = match &dep.kind {
-            DepBindingKind::OpenTopLevel { .. } => Some(&mut open_names),
-            DepBindingKind::BindNestedAs { local_name, .. } => {
-                open_names.insert(local_name.clone());
-                None
-            }
-            DepBindingKind::StdRoot { .. } | DepBindingKind::SiblingMod { .. } => None,
-        };
-        collect_iface_elab_names(
-            dep.interface,
-            top_names,
-            &mut module_field_names,
-            &mut contract_names,
-            &mut has_contracts,
-        );
-    }
-    if open_names.is_empty()
-        && module_field_names.is_empty()
-        && contract_names.is_empty()
-        && !has_contracts
-    {
+    let view = ElabNamesView::new(deps);
+    if view.is_empty() {
         return false;
     }
     let body = if has_outer {
@@ -1474,31 +1472,19 @@ fn sst_references_external_trait_or_contract(
                             && meta
                                 .symbol_names
                                 .get(&sym)
-                                .is_some_and(|n| open_names.contains(n))
+                                .is_some_and(|n| view.contains_open_name(n))
                         {
                             imported_elab_syms.insert(sym);
                         }
                     }
                 }
             }
-            return stmts[split..].iter().any(|stmt| {
-                sst_uses_elab_names(
-                    &stmt.item,
-                    &imported_elab_syms,
-                    &module_field_names,
-                    &contract_names,
-                    has_contracts,
-                )
-            });
+            return stmts[split..]
+                .iter()
+                .any(|stmt| sst_uses_elab_names(&stmt.item, &imported_elab_syms, &view));
         }
     }
-    sst_uses_elab_names(
-        body,
-        &imported_elab_syms,
-        &module_field_names,
-        &contract_names,
-        has_contracts,
-    )
+    sst_uses_elab_names(body, &imported_elab_syms, &view)
 }
 
 fn intern_const_u16(lam: &mut Lambda, data: Data, span: &Span) -> Result<u16, Syntax> {
@@ -1758,7 +1744,14 @@ pub(crate) fn compile_unit_with_deps<'a>(
         external_deps,
         has_outer,
         rebind_count,
-    ) = build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
+    ) = build_wrapped_ast(
+        user_ast,
+        &mut symbols,
+        deps,
+        host_global_names,
+        false,
+        !run_typecheck,
+    );
     let has_globals = !host_global_names.is_empty();
 
     let cst = Desugarer::desugar(wrapped_ast)?;
@@ -1830,7 +1823,7 @@ pub(crate) fn typecheck_unit_with_deps<'a>(
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
 ) -> Result<(InferredType, HashSet<crate::common::SpanKey>), Syntax> {
     let (wrapped_ast, _active, external_shapes, external_deps, has_outer, _) =
-        build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
+        build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false, false);
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, _scope, meta, _) =
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
@@ -1860,7 +1853,7 @@ pub(crate) fn inspect_unit_with_deps<'a>(
     deps: &'a [DepInput<'a>],
 ) -> Result<SeparateInspectOutput, Syntax> {
     let (wrapped_ast, _active, external_shapes, external_deps, has_outer, _) =
-        build_wrapped_ast(user_ast, &mut symbols, deps, &[], false);
+        build_wrapped_ast(user_ast, &mut symbols, deps, &[], false, false);
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, _scope, meta, _) =
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
@@ -2521,7 +2514,7 @@ pub(crate) fn build_dep_inputs_with_prelude_iface<'a>(
             param_name: format!("{}std", DEP_PARAM_PREFIX),
             interface: bundle,
             kind: DepBindingKind::StdRoot {
-                span_source: Source::builtin_std("", "<std>"),
+                span_source: crate::prelude::empty_std_source(),
             },
         });
     }
@@ -2552,4 +2545,289 @@ pub(crate) fn build_dep_inputs<'a>(
         std_bundle_iface,
         siblings,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{common::Closure, vm::fiber::Fiber};
+
+    #[test]
+    fn open_dep_contracted_adt_ctor_enforces_contract_without_typecheck() {
+        let dep_src = Source::source(
+            r#"
+type Pos = Int where x -> x > 0
+type Boxed = | Mk-Box Pos
+"#,
+        );
+        let dep_mod = compile_module_unit(
+            Arc::clone(&dep_src),
+            "boxdep",
+            false,
+            true,
+            false,
+            &MacroModule::default(),
+            &[],
+            None,
+        )
+        .expect("compile contracted ADT dep");
+
+        let deps = [DepInput {
+            param_name: format!("{}boxdep", DEP_PARAM_PREFIX),
+            interface: &dep_mod.interface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: dep_src,
+                only_fields: None,
+            },
+        }];
+
+        let eval_unchecked = |src_text: &str| {
+            let src = Source::source(src_text);
+            let tokens = Lexer::lex(src).expect("lex");
+            let tree = Reader::read(tokens).expect("read");
+            let mut symbols = HashMap::new();
+            let (ast, _) = Parser::parse_with_symbols_and_grammars(
+                tree,
+                &mut symbols,
+                ExternalModuleGrammars::default(),
+                false,
+            )
+            .expect("parse");
+            let (lam, _) = compile_unit_with_deps(
+                ast,
+                symbols,
+                &deps,
+                &|active| {
+                    let mut nodes = Vec::new();
+                    let mut locals = Vec::new();
+                    for &idx in active {
+                        assert_eq!(idx, 0);
+                        nodes.push(LinkNode::InitModule {
+                            lambda: Arc::clone(&dep_mod.init_lambda),
+                            arg_locals: Vec::new(),
+                            preverified: true,
+                        });
+                        locals.push(0u16);
+                    }
+                    Ok((nodes, locals))
+                },
+                &[],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                false,
+            )
+            .expect("compile unchecked");
+            Fiber::init(Closure::wrap(lam))
+                .with_step_budget(100_000)
+                .eval()
+        };
+
+        // Direct constructor application with invalid payload must fire the
+        // runtime contract check even with `run_typecheck == false` and no `use`.
+        let bad = eval_unchecked("Mk-Box -1");
+        assert!(
+            bad.is_err(),
+            "contracted ADT constructor Mk-Box -1 must fail runtime contract under unchecked compile"
+        );
+
+        // First-class constructor value must also enforce the contract.
+        let bad_fc = eval_unchecked("f = Mk-Box\nf -1");
+        assert!(
+            bad_fc.is_err(),
+            "first-class contracted ADT constructor must fail runtime contract under unchecked compile"
+        );
+
+        // Valid payload succeeds.
+        let ok = eval_unchecked("Mk-Box 7").expect("valid payload must succeed");
+        assert_eq!(ok, Data::label("Mk-Box", Data::Integer(7)));
+    }
+
+    #[test]
+    fn build_wrapped_ast_elides_prelude_on_simple_script_and_retains_on_cross_dep_constrained_field() {
+        let prelude_iface = crate::prelude::cached_prelude_interface();
+        let stream_mod = crate::prelude::cached_std_module(crate::prelude::StdMod::Stream);
+        let std_bundle = crate::prelude::build_std_bundle_interface(&[(
+            crate::prelude::StdMod::Stream,
+            stream_mod,
+        )]);
+
+        let parse = |src_text: &str| {
+            let src = Source::source(src_text);
+            let tokens = Lexer::lex(src).expect("lex");
+            let tree = Reader::read(tokens).expect("read");
+            let mut symbols = HashMap::new();
+            let (ast, _) = Parser::parse_with_symbols_and_grammars(
+                tree,
+                &mut symbols,
+                ExternalModuleGrammars::default(),
+                false,
+            )
+            .expect("parse");
+            (ast, symbols)
+        };
+
+        // Single-dep simple arithmetic script still elides prelude under unchecked mode.
+        let single_deps = [DepInput {
+            param_name: format!("{}prelude", DEP_PARAM_PREFIX),
+            interface: &prelude_iface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: prelude_source(),
+                only_fields: None,
+            },
+        }];
+        let (fast_ast, mut fast_syms) = parse("f = x -> x * 2\nf 21");
+        let (_, fast_active, _, _, _, _) =
+            build_wrapped_ast(fast_ast, &mut fast_syms, &single_deps, &[], false, true);
+        assert!(
+            fast_active.is_empty(),
+            "single-dep simple script must still elide trait-only prelude dep"
+        );
+
+        // Cross-dep constrained field (`to-sum` on `std.stream`) retains prelude dep.
+        let multi_deps = [
+            DepInput {
+                param_name: format!("{}prelude", DEP_PARAM_PREFIX),
+                interface: &prelude_iface,
+                kind: DepBindingKind::OpenTopLevel {
+                    span_source: prelude_source(),
+                    only_fields: None,
+                },
+            },
+            DepInput {
+                param_name: format!("{}std", DEP_PARAM_PREFIX),
+                interface: &std_bundle,
+                kind: DepBindingKind::StdRoot {
+                    span_source: crate::prelude::empty_std_source(),
+                },
+            },
+        ];
+        let (stream_ast, mut stream_syms) =
+            parse("std.stream.collect-raw std.stream.to-sum [1, 2, 3]");
+        let (_, stream_active, _, _, _, _) =
+            build_wrapped_ast(stream_ast, &mut stream_syms, &multi_deps, &[], false, true);
+        assert!(
+            stream_active.contains(&0),
+            "cross-dep constrained field access must retain open prelude dep"
+        );
+
+        // Record destructuring on the LHS of `:=` (`do to-sum end := std.stream`)
+        // must also retain the open prelude dep.
+        let (mut_stream_ast, mut mut_stream_syms) = parse(
+            "mut to-sum = std.stream.to-count\ndo to-sum end := std.stream\nstd.stream.collect-raw to-sum [1, 2, 3]",
+        );
+        let (_, mut_stream_active, _, _, _, _) = build_wrapped_ast(
+            mut_stream_ast,
+            &mut mut_stream_syms,
+            &multi_deps,
+            &[],
+            false,
+            true,
+        );
+        assert!(
+            mut_stream_active.contains(&0),
+            "record pattern on LHS of MutAssign referencing constrained field must retain prelude dep"
+        );
+
+        // Decimal literal on the LHS of `:=` must retain open prelude dep.
+        let (mut_dec_ast, mut mut_dec_syms) = parse("mut x = 0\n(x, 1.5) := (1, 1.5)\nx");
+        let (_, mut_dec_active, _, _, _, _) = build_wrapped_ast(
+            mut_dec_ast,
+            &mut mut_dec_syms,
+            &single_deps,
+            &[],
+            false,
+            true,
+        );
+        assert!(
+            mut_dec_active.contains(&0),
+            "decimal pattern on LHS of MutAssign must retain prelude dep"
+        );
+
+        // Typed pattern on the LHS of `:=` (`(x :: Pos) := -1`) must retain an
+        // open dep exporting contracts and must be detected by `sst_uses_elab_names`.
+        let contract_src = Source::source("type Pos = Int where x -> x > 0");
+        let contract_mod = compile_module_unit(
+            Arc::clone(&contract_src),
+            "posdep",
+            false,
+            true,
+            false,
+            &MacroModule::default(),
+            &[],
+            None,
+        )
+        .expect("compile Pos dep");
+        let contract_deps = [DepInput {
+            param_name: format!("{}posdep", DEP_PARAM_PREFIX),
+            interface: &contract_mod.interface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: contract_src,
+                only_fields: None,
+            },
+        }];
+        let (mut_typed_ast, mut mut_typed_syms) = parse("mut x = 1\n(x :: Pos) := -1\nx");
+        let (_, mut_typed_active, _, _, _, _) = build_wrapped_ast(
+            mut_typed_ast,
+            &mut mut_typed_syms,
+            &contract_deps,
+            &[],
+            false,
+            true,
+        );
+        assert!(
+            mut_typed_active.contains(&0),
+            "typed pattern on LHS of MutAssign must retain contract-exporting open dep"
+        );
+
+        // Direct unit check on `sst_uses_elab_names` for `Base::MutAssign(pat, rhs)`.
+        let synth_src = Source::source("");
+        let synth_span = Span::point(&synth_src, 0);
+        let typed_mut_sst = SST::Base(Base::MutAssign(
+            Box::new(Spanned::new(
+                Pattern::Typed(
+                    Box::new(Spanned::new(
+                        Pattern::Symbol(UniqueSymbol(0)),
+                        synth_span.clone(),
+                    )),
+                    Box::new(Spanned::new(
+                        crate::construct::tree::TypeExpr::Named(String::from("Pos"), Vec::new()),
+                        synth_span.clone(),
+                    )),
+                ),
+                synth_span.clone(),
+            )),
+            Box::new(Spanned::new(
+                SST::Base(Base::Lit(crate::common::Lit::Integer(-1))),
+                synth_span.clone(),
+            )),
+        ));
+        let contract_view = ElabNamesView::new(&contract_deps);
+        assert!(
+            sst_uses_elab_names(&typed_mut_sst, &HashSet::new(), &contract_view),
+            "sst_uses_elab_names must walk typed pattern on LHS of Base::MutAssign"
+        );
+
+        let rec_mut_sst = SST::Base(Base::MutAssign(
+            Box::new(Spanned::new(
+                Pattern::Record {
+                    name: None,
+                    fields: vec![(
+                        String::from("to-sum"),
+                        Spanned::new(Pattern::Symbol(UniqueSymbol(0)), synth_span.clone()),
+                    )],
+                    open: true,
+                },
+                synth_span.clone(),
+            )),
+            Box::new(Spanned::new(
+                SST::Base(Base::Symbol(UniqueSymbol(1))),
+                synth_span,
+            )),
+        ));
+        let stream_view = ElabNamesView::new(&multi_deps);
+        assert!(
+            sst_uses_elab_names(&rec_mut_sst, &HashSet::new(), &stream_view),
+            "sst_uses_elab_names must walk record pattern on LHS of Base::MutAssign"
+        );
+    }
 }

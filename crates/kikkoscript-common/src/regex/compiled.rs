@@ -483,9 +483,7 @@ impl CompiledGrammar {
     /// due to a DFA byte budget limit, without allocating an inspection snapshot.
     #[inline]
     pub fn has_dfa_budget_rejection(&self) -> bool {
-        self.bytecode.dfa_sites.iter().any(|site| {
-            matches!(site.reject_reason, Some(DfaRejectReason::DfaByteBudget { .. }))
-        })
+        self.bytecode.dfa_budget_rejected
     }
 
     /// Returns the declared `:sym<...>` literal for rule `id`, if any.
@@ -2011,6 +2009,42 @@ mod tests {
         assert!(
             neg_fs.may_match_at("\r\n", 0),
             "FirstSet::may_match_at must accept 2-scalar CRLF grapheme cluster"
+        );
+    }
+
+    #[test]
+    fn dfa_budget_rejected_flag_survives_dropped_site_record() {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "top".to_string(),
+            Arc::new(
+                RegexProgram::compile("'alpha' | 'beta' | 'gamma' | 'delta'", RegexFlags::default())
+                    .unwrap(),
+            ),
+        );
+
+        let mut saw_dropped_record_with_flag = false;
+        let mut saw_flag_set = false;
+        for cap in (200usize..=4096).step_by(8) {
+            let mut steps = 500_000usize;
+            if let Ok(cg) = CompiledGrammar::compile_budgeted_bounded(g.clone(), &mut steps, cap) {
+                if cg.has_dfa_budget_rejection() {
+                    saw_flag_set = true;
+                    let inspect = cg.inspect();
+                    if inspect.dfa_sites.is_empty() {
+                        saw_dropped_record_with_flag = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_flag_set,
+            "tight alloc budget must trigger DfaByteBudget rejection and set dfa_budget_rejected"
+        );
+        assert!(
+            saw_dropped_record_with_flag,
+            "dfa_budget_rejected must remain true even when record_dfa_site declines pushing DfaSiteRecord under tight alloc_budget"
         );
     }
 }

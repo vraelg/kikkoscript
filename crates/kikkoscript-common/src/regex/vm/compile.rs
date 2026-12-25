@@ -75,6 +75,7 @@ impl<'a> Compiler<'a> {
                 goal_meta: Vec::new(), lookbehinds: Vec::new(), rules: Vec::new(),
                 name_to_id, proto_pool: Vec::new(), ltm_dfas: Vec::new(), dfa_sites: Vec::new(),
                 dfa_enabled: use_first_sets,
+                dfa_budget_rejected: false,
                 ws_rule, use_first_sets, return_pc: 0,
             },
             str_dedup: BTreeMap::new(), lit_dedup: BTreeMap::new(), fast_quant_sub_dedup: BTreeMap::new(), alt_first_sets,
@@ -582,6 +583,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn record_dfa_site(&mut self, rec: DfaSiteRecord) {
+        if matches!(rec.reject_reason, Some(DfaRejectReason::DfaByteBudget { .. })) {
+            self.module.dfa_budget_rejected = true;
+        }
         let extra = match &rec.reject_reason {
             Some(DfaRejectReason::ParameterizedCandidate { rule }) => rule.len(),
             _ => 0,

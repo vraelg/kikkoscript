@@ -107,11 +107,90 @@ struct RawTree {
     span: Span,
 }
 
+/// Backing compiled or lazily-compiled built-in closure for a [`MacroEntry`].
+///
+/// User-defined macros always compile eagerly at definition time so syntax,
+/// type, and evaluation errors report immediately at the `macro` declaration.
+/// Authenticated built-in stdlib macros (`Source::is_builtin_std`) defer
+/// bytecode compilation until their first invocation and memoize the resulting
+/// [`Closure`] in a shared `OnceLock`, avoiding cold-start compilation of
+/// unused prelude macros.
+#[derive(Debug, Clone)]
+enum MacroClosure {
+    Compiled(Closure),
+    #[cfg(feature = "std")]
+    LazyBuiltin {
+        name: Arc<str>,
+        expanded_rhs: Arc<Spanned<TokenTree>>,
+        rhs_span: Span,
+        compiled: Arc<std::sync::OnceLock<Closure>>,
+    },
+}
+
+impl MacroClosure {
+    fn resolve(&self) -> Result<Closure, Syntax> {
+        match self {
+            MacroClosure::Compiled(c) => Ok(c.clone()),
+            #[cfg(feature = "std")]
+            MacroClosure::LazyBuiltin {
+                name,
+                expanded_rhs,
+                rhs_span,
+                compiled,
+            } => {
+                if let Some(c) = compiled.get() {
+                    return Ok(c.clone());
+                }
+                let (closure, _) = compile_macro_closure_from_tree(
+                    name,
+                    (**expanded_rhs).clone(),
+                    rhs_span,
+                    MAX_MACRO_STEPS,
+                )?;
+                let _ = compiled.set(closure.clone());
+                Ok(compiled.get().cloned().unwrap_or(closure))
+            }
+        }
+    }
+}
+
+fn compile_macro_closure_from_tree(
+    name: &str,
+    expanded_rhs: Spanned<TokenTree>,
+    rhs_span: &Span,
+    step_budget: usize,
+) -> Result<(Closure, usize), Syntax> {
+    let lambda = compile_token_tree(expanded_rhs)?;
+    let mut fiber = Fiber::init(Closure::wrap(lambda))
+        .with_max_frames(MAX_MACRO_FRAMES)
+        .with_step_budget(step_budget)
+        .with_memory_budget(MAX_MACRO_MEMORY_BYTES);
+    let evaluated = fiber.eval().map_err(|trace| {
+        Syntax::error(
+            &format!("Error while evaluating macro `{}` definition:\n{}", name, trace),
+            rhs_span,
+        )
+    })?;
+    let used_steps = step_budget.saturating_sub(fiber.remaining_step_budget().unwrap_or(0));
+    match evaluated {
+        Data::Closure(closure) => Ok((*closure, used_steps)),
+        Data::Lambda(lambda) if lambda.captures.is_empty() => Ok((Closure::wrap(lambda), used_steps)),
+        other => Err(Syntax::error(
+            &format!(
+                "Macro `{}` definition must evaluate to a function, found '{}'",
+                name,
+                other.format_preview(256)
+            ),
+            rhs_span,
+        )),
+    }
+}
+
 /// A compiled compile-time macro together with its defining-module metadata for
 /// Clojure-style automatic module qualification of free helper references.
 #[derive(Debug, Clone)]
 pub struct MacroEntry {
-    pub closure: Closure,
+    closure: MacroClosure,
     /// Public runtime bindings (`name = ...`, `mut`, `effect`, `trait` methods, `use`)
     /// exported by the macro's defining module under their own name.
     pub def_module_exports: Arc<HashSet<String>>,
@@ -167,8 +246,14 @@ impl MacroModule {
     }
 }
 
+/// Entry point for compile-time hygienic token-tree macro expansion.
 #[derive(Debug)]
-pub struct Expander {
+pub struct Expander;
+
+#[derive(Debug)]
+struct ExpanderState<'a> {
+    /// Immutable inherited macro environment borrowed directly without cloning.
+    base_env: &'a MacroModule,
     /// Stack of lexically scoped macro definitions (`macro name = fn`).
     scopes: Vec<HashMap<String, MacroEntry>>,
     /// Stack of lexically bound runtime variables (`pat = ...`, `pat -> ...`,
@@ -177,8 +262,6 @@ pub struct Expander {
     shadowed_scopes: Vec<HashSet<String>>,
     /// Stack of lexically scoped module macro tables (`m = mod do ... end` / explicit `use`).
     module_scopes: Vec<HashMap<String, MacroModule>>,
-    /// Hidden sibling file modules reachable only via explicit `use` / `@pub use`.
-    hidden_module_scopes: Vec<HashMap<String, MacroModule>>,
     /// Active defining-module stack `(module_id, runtime_exports)` for automatic
     /// module qualification of free macro-origin references inside `quote`.
     module_stack: Vec<(usize, Arc<HashSet<String>>)>,
@@ -215,7 +298,7 @@ impl Expander {
         token_tree: Spanned<TokenTree>,
         env: &MacroModule,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
-        Self::expand_with_env_impl(token_tree, env, false, true)
+        ExpanderState::expand_with_env_impl(token_tree, env, false, true)
     }
 
     /// Expands `token_tree` with explicit control over module qualification and
@@ -226,20 +309,22 @@ impl Expander {
         as_module: bool,
         allow_user_macros: bool,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
-        Self::expand_with_env_impl(token_tree, env, as_module, allow_user_macros)
+        ExpanderState::expand_with_env_impl(token_tree, env, as_module, allow_user_macros)
     }
+}
 
+impl<'a> ExpanderState<'a> {
     fn expand_with_env_impl(
         token_tree: Spanned<TokenTree>,
-        env: &MacroModule,
+        env: &'a MacroModule,
         as_module: bool,
         allow_user_macros: bool,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
-        let mut expander = Expander {
-            scopes: vec![env.macros.clone()],
-            shadowed_scopes: vec![HashSet::new()],
-            module_scopes: vec![env.submodules.clone()],
-            hidden_module_scopes: vec![env.hidden_submodules.clone()],
+        let mut expander = ExpanderState {
+            base_env: env,
+            scopes: Vec::new(),
+            shadowed_scopes: Vec::new(),
+            module_scopes: Vec::new(),
             module_stack: Vec::new(),
             next_expansion_id: 1,
             next_synth_id: 1,
@@ -268,6 +353,9 @@ impl Expander {
             };
             Ok((expanded, exported))
         } else {
+            expander.scopes.push(HashMap::new());
+            expander.shadowed_scopes.push(HashSet::new());
+            expander.module_scopes.push(HashMap::new());
             let expanded = expander.walk(Spanned::new(item, span), 0)?;
             Ok((expanded, MacroModule::default()))
         }
@@ -282,7 +370,7 @@ impl Expander {
                 return Some(entry.clone());
             }
         }
-        None
+        self.base_env.macros.get(name).cloned()
     }
 
     fn has_macro_name(&self, name: &str) -> bool {
@@ -294,7 +382,7 @@ impl Expander {
                 return true;
             }
         }
-        false
+        self.base_env.macros.contains_key(name)
     }
 
     fn is_shadowed(&self, name: &str) -> bool {
@@ -324,9 +412,11 @@ impl Expander {
     }
 
     fn has_any_macro_in_scope(&self) -> bool {
-        self.scopes.iter().any(|s| !s.is_empty())
+        !self.base_env.macros.is_empty()
+            || !self.base_env.submodules.is_empty()
+            || !self.base_env.hidden_submodules.is_empty()
+            || self.scopes.iter().any(|s| !s.is_empty())
             || self.module_scopes.iter().any(|s| !s.is_empty())
-            || self.hidden_module_scopes.iter().any(|s| !s.is_empty())
     }
 
     fn lookup_module_ref(&self, name: &str) -> Option<&MacroModule> {
@@ -335,7 +425,7 @@ impl Expander {
                 return Some(m);
             }
         }
-        None
+        self.base_env.submodules.get(name)
     }
 
     fn lookup_module(&self, name: &str) -> Option<MacroModule> {
@@ -346,12 +436,7 @@ impl Expander {
         if let Some(m) = self.lookup_module_ref(name) {
             return Some((m, false));
         }
-        for scope in self.hidden_module_scopes.iter().rev() {
-            if let Some(m) = scope.get(name) {
-                return Some((m, true));
-            }
-        }
-        None
+        self.base_env.hidden_submodules.get(name).map(|m| (m, true))
     }
 
     /// Resolves a module root for `use` / `@pub use`, returning both the
@@ -1994,68 +2079,49 @@ impl Expander {
             ));
         }
 
-        let lambda = compile_token_tree(expanded_rhs)?;
-        let mut fiber = Fiber::init(Closure::wrap(lambda))
-            .with_max_frames(MAX_MACRO_FRAMES)
-            .with_step_budget(step_budget)
-            .with_memory_budget(MAX_MACRO_MEMORY_BYTES);
-        let evaluated = fiber.eval().map_err(|trace| {
-            Syntax::error(
-                &format!("Error while evaluating macro `{}` definition:\n{}", name, trace),
-                &rhs_span,
-            )
-        })?;
-        let used_steps = step_budget.saturating_sub(fiber.remaining_step_budget().unwrap_or(0));
-        self.remaining_total_steps = self.remaining_total_steps.saturating_sub(used_steps);
+        let (def_module_id, def_module_exports) = self
+            .module_stack
+            .last()
+            .map(|(id, ex)| (*id, Arc::clone(ex)))
+            .unwrap_or_else(|| (0, Arc::new(HashSet::new())));
 
-        match evaluated {
-            Data::Closure(closure) => {
-                let (def_module_id, def_module_exports) = self
-                    .module_stack
-                    .last()
-                    .map(|(id, ex)| (*id, Arc::clone(ex)))
-                    .unwrap_or_else(|| (0, Arc::new(HashSet::new())));
-                self.define(
-                    name,
-                    MacroEntry {
-                        closure: *closure,
-                        def_module_exports,
-                        def_module_private_helpers: Arc::new(HashSet::new()),
-                        def_module_id,
-                        qualify_path: Vec::new(),
-                        accepts_zero_args,
+        #[cfg(feature = "std")]
+        if line_span.source().is_builtin_std() && rhs_span.source().is_builtin_std() {
+            let name_arc: Arc<str> = Arc::from(name.as_str());
+            self.define(
+                name,
+                MacroEntry {
+                    closure: MacroClosure::LazyBuiltin {
+                        name: name_arc,
+                        expanded_rhs: Arc::new(expanded_rhs),
+                        rhs_span,
+                        compiled: Arc::new(std::sync::OnceLock::new()),
                     },
-                );
-                Ok(())
-            }
-            Data::Lambda(lambda) if lambda.captures.is_empty() => {
-                let (def_module_id, def_module_exports) = self
-                    .module_stack
-                    .last()
-                    .map(|(id, ex)| (*id, Arc::clone(ex)))
-                    .unwrap_or_else(|| (0, Arc::new(HashSet::new())));
-                self.define(
-                    name,
-                    MacroEntry {
-                        closure: Closure::wrap(lambda),
-                        def_module_exports,
-                        def_module_private_helpers: Arc::new(HashSet::new()),
-                        def_module_id,
-                        qualify_path: Vec::new(),
-                        accepts_zero_args,
-                    },
-                );
-                Ok(())
-            }
-            other => Err(Syntax::error(
-                &format!(
-                    "Macro `{}` definition must evaluate to a function, found '{}'",
-                    name,
-                    other.format_preview(256)
-                ),
-                &rhs_span,
-            )),
+                    def_module_exports,
+                    def_module_private_helpers: Arc::new(HashSet::new()),
+                    def_module_id,
+                    qualify_path: Vec::new(),
+                    accepts_zero_args,
+                },
+            );
+            return Ok(());
         }
+
+        let (closure, used_steps) =
+            compile_macro_closure_from_tree(&name, expanded_rhs, &rhs_span, step_budget)?;
+        self.remaining_total_steps = self.remaining_total_steps.saturating_sub(used_steps);
+        self.define(
+            name,
+            MacroEntry {
+                closure: MacroClosure::Compiled(closure),
+                def_module_exports,
+                def_module_private_helpers: Arc::new(HashSet::new()),
+                def_module_id,
+                qualify_path: Vec::new(),
+                accepts_zero_args,
+            },
+        );
+        Ok(())
     }
 
     fn invoke_macro(
@@ -2103,8 +2169,9 @@ impl Expander {
                 .collect(),
         );
 
+        let closure = macro_entry.closure.resolve()?;
         let (result_data, used_steps) = Fiber::call_closure_bounded_with_steps(
-            macro_entry.closure,
+            closure,
             encoded_args,
             call_span.clone(),
             MAX_MACRO_FRAMES,

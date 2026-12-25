@@ -47,6 +47,102 @@ struct EscapeScanCtx<'a, 'b> {
     span: &'a Span,
 }
 
+macro_rules! define_builtin_nominal_type_names {
+    ($($name:literal),+ $(,)?) => {
+        /// Returns `true` if `name` is a built-in language, prelude, or `std.*`
+        /// nominal type name (or internal compiler type starting with `"__"`) that
+        /// must never match bare-vs-qualified against a provenance-qualified user shadow.
+        pub(in crate::compiler::unify) fn is_builtin_nominal_type_name(name: &str) -> bool {
+            if name.starts_with("__") || crate::common::is_reserved_builtin_type_name(name) {
+                return true;
+            }
+            matches!(name, $($name)|+)
+        }
+
+        #[cfg(test)]
+        const BUILTIN_NOMINAL_TYPE_NAMES: &[&str] = &[$($name),+];
+    };
+}
+
+define_builtin_nominal_type_names!(
+    "Option",
+    "Result",
+    "Cond-Msg",
+    "Op-Cond",
+    "Index-Cond",
+    "Byte-Slice-Cond",
+    "Unwrap-Err-Cond",
+    "Assert-Eq-Cond",
+    "Contract-Fail",
+    "Token-Tree",
+    "Spanned-Token",
+    "Token-Node",
+    "Json",
+    "II",
+    "Parse-Node",
+    "Span-Node",
+    "Parse-Error",
+    "Grammar-Opts",
+    "Action-Ctx",
+    "Span-Action-Ctx",
+    "Action-Env-Ctx",
+    "Stream-Step",
+    "Sink",
+    "Ord-Spec",
+    "Int-Range",
+    "Spec-Problem",
+    "Spec-Report",
+    "Spec",
+    "Keys-Spec",
+    "Tcp-Read",
+    "Tcp-Target",
+    "Tcp-Write-Req",
+    "Tcp-Read-Req",
+    "Proc-Req",
+    "Interactive-Proc-Req",
+    "Proc-Output",
+    "Proc-Error",
+    "Fs-Entry-Kind",
+    "Fs-Stat",
+    "Os-Uid-Info",
+    "Dir-Cap",
+    "Mktemp-Dir",
+    "Dir-Path",
+    "Dir-Write-Req",
+    "Dir-Mode-Req",
+    "Dir-Symlink-Req",
+    "Dir-Rename-Req",
+    "Task-Handle",
+    "Scope-Handle",
+    "Queue",
+    "Scope-Token",
+    "Coop-Sig",
+    "Coop-Fork-Res",
+    "Task-State",
+    "Coop-Scope",
+    "Coop-Step",
+    "Restart-Strategy",
+    "Child-Policy",
+    "Child-Spec",
+    "Supervisor-Opts",
+    "Child-Outcome",
+    "Supervisor-Report",
+    "Sup-Event",
+    "Child-Slot",
+    "Flag-Spec",
+    "Opt-Spec",
+    "Arg-Spec",
+    "Cmd-Info",
+    "Cmd-Spec",
+    "Parsed-Cli",
+    "Cli-Outcome",
+    "Term-Key",
+    "Term-Event",
+    "Map-Select-Spec",
+    "Map-Selected",
+    "Map-Selected-All",
+);
+
 impl Unifier {
     /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
     /// sharing lowercase type variables (`a`, `b`) within the current lexical
@@ -1344,7 +1440,9 @@ impl Unifier {
         if let Some(exact) = self.scopes.canonical_type_defs.get(name) {
             return Some(exact);
         }
-        if name.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
+        if name.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+            || is_builtin_nominal_type_name(name)
+        {
             return None;
         }
         let mut matched: Option<&TypeDef> = None;
@@ -1362,6 +1460,8 @@ impl Unifier {
     /// Returns `true` when `n1` and `n2` refer to the same nominal type:
     /// - Identical strings always match.
     /// - Two distinct provenance-qualified KK types NEVER match.
+    /// - Built-in nominal type names and compiler-internal `__*` names never
+    ///   match bare-vs-qualified against provenance-qualified user shadows.
     /// - One unqualified Rust FFI `#[inject(nominal = "Name")]` matches a
     ///   provenance-qualified KK type ONLY when their display names match and
     ///   no competing definition shares that bare name in `canonical_type_defs`.
@@ -1376,7 +1476,9 @@ impl Unifier {
             return false;
         }
         let (bare, qual) = if q1 { (n2, n1) } else { (n1, n2) };
-        if crate::common::nominal_display_name(qual) != bare {
+        if is_builtin_nominal_type_name(bare)
+            || crate::common::nominal_display_name(qual) != bare
+        {
             return false;
         }
         let mut count = 0usize;
@@ -5531,11 +5633,12 @@ impl Unifier {
             ));
         }
         if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(name) {
-            if adt.is_opaque && adt.sealed {
+            if adt.sealed {
+                let kind = if adt.is_opaque { "opaque" } else { "private" };
                 return Err(Syntax::error(
                     &format!(
-                        "Cannot construct or pattern-match opaque type `{}` outside its defining module",
-                        adt.name
+                        "Cannot construct or pattern-match {} type `{}` outside its defining module",
+                        kind, adt.name
                     ),
                     span,
                 ));
@@ -5597,11 +5700,12 @@ impl Unifier {
             let Some(tdef @ TypeDef::Adt(def)) = self.scopes.type_defs.get(adt_name) else {
                 return Ok(None);
             };
-            if def.is_opaque && def.sealed {
+            if def.sealed {
+                let kind = if def.is_opaque { "opaque" } else { "private" };
                 return Err(Syntax::error(
                     &format!(
-                        "Cannot construct or pattern-match opaque type `{}` outside its defining module",
-                        def.name
+                        "Cannot construct or pattern-match {} type `{}` outside its defining module",
+                        kind, def.name
                     ),
                     span,
                 ));
@@ -5667,9 +5771,10 @@ impl Unifier {
 
     /// Resolves ADT constructors or nominal record fields for pattern
     /// exhaustiveness and dead-arm checking, returning `(info, budget_exhausted)`.
-    /// Sealed opaque types return `(None, false)` so external callers cannot
-    /// pattern-match on them, while budget exhaustion returns `(None, true)`
-    /// BEFORE cloning large declarations.
+    /// Sealed ADTs (opaque or private) and sealed opaque records return `(None, false)`
+    /// so external callers cannot pattern-match on them or observe unimportable private
+    /// constructors in exhaustiveness witnesses, while budget exhaustion returns
+    /// `(None, true)` BEFORE cloning large declarations.
     pub(super) fn resolve_adt_ctors_for_exhaust_checked(
         &mut self,
         type_name: &str,
@@ -5693,12 +5798,12 @@ impl Unifier {
             let capture = !self.scopes.session_dep_capture_stack.is_empty();
             match def {
                 TypeDef::Adt(adt) => {
-                    let is_sealed = adt.is_opaque && adt.sealed;
+                    let is_sealed = adt.sealed;
                     let canon_dep = (capture
                         && adt
                             .qualified_name
                             .contains(crate::common::NOMINAL_PROVENANCE_SEP))
-                    .then(|| (adt.qualified_name.clone(), is_sealed));
+                    .then(|| (adt.qualified_name.clone(), super::type_def_is_sealed(def)));
                     let res = if is_sealed || adt.param_count != type_args.len() {
                         None
                     } else if cost > budget {
@@ -6298,5 +6403,201 @@ mod w12a_decls_tests {
             sealed_captured.deps.is_empty() && sealed_captured.canonical_deps.is_empty(),
             "sealed opaque record lookup must not record local or canonical deps"
         );
+    }
+
+    fn collect_ast_type_decl_names(
+        ast: &crate::construct::tree::AST,
+        out: &mut BTreeSet<String>,
+    ) {
+        use crate::construct::tree::{Base, HandleArmKind, Sugar, AST};
+        match ast {
+            AST::Base(base) => match base {
+                Base::TypeDecl(td) => {
+                    out.insert(td.name.clone());
+                }
+                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                    for x in xs {
+                        collect_ast_type_decl_names(&x.item, out);
+                    }
+                }
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs {
+                        collect_ast_type_decl_names(&v.item, out);
+                    }
+                }
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    collect_ast_type_decl_names(&b.item, out);
+                    for (_, v) in fs {
+                        collect_ast_type_decl_names(&v.item, out);
+                    }
+                }
+                Base::Field(e, _)
+                | Base::Module(e, _)
+                | Base::UnaryOp(_, e)
+                | Base::TypeAscribe(e, _)
+                | Base::Raise(e)
+                | Base::Warn(e)
+                | Base::Defer(e)
+                | Base::Assign(_, e)
+                | Base::DeclareMut(_, e)
+                | Base::MutAssign(_, e) => collect_ast_type_decl_names(&e.item, out),
+                Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                    collect_ast_type_decl_names(&l.item, out);
+                    collect_ast_type_decl_names(&r.item, out);
+                }
+                Base::If(c, t, e) => {
+                    collect_ast_type_decl_names(&c.item, out);
+                    collect_ast_type_decl_names(&t.item, out);
+                    collect_ast_type_decl_names(&e.item, out);
+                }
+                Base::Match(s, arms) => {
+                    collect_ast_type_decl_names(&s.item, out);
+                    for arm in arms {
+                        if let Some(g) = &arm.guard {
+                            collect_ast_type_decl_names(&g.item, out);
+                        }
+                        collect_ast_type_decl_names(&arm.body.item, out);
+                    }
+                }
+                Base::Handle { body, arms, .. } => {
+                    collect_ast_type_decl_names(&body.item, out);
+                    for arm in arms {
+                        if let HandleArmKind::Effect(e) = &arm.kind {
+                            collect_ast_type_decl_names(&e.item, out);
+                        }
+                        if let Some(g) = &arm.guard {
+                            collect_ast_type_decl_names(&g.item, out);
+                        }
+                        collect_ast_type_decl_names(&arm.body.item, out);
+                    }
+                }
+                Base::Restart { body, arms } => {
+                    collect_ast_type_decl_names(&body.item, out);
+                    for arm in arms {
+                        collect_ast_type_decl_names(&arm.body.item, out);
+                    }
+                }
+                Base::Impl(decl) => {
+                    for (_, _, body) in &decl.methods {
+                        collect_ast_type_decl_names(&body.item, out);
+                    }
+                }
+                Base::Wildcard
+                | Base::Symbol(_)
+                | Base::Label(_, _)
+                | Base::Lit(_)
+                | Base::Builtin(_)
+                | Base::Effect(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Trait(_)
+                | Base::Use(_)
+                | Base::Pub(_)
+                | Base::TypeUse(_) => {}
+            },
+            AST::Lambda(l) => collect_ast_type_decl_names(&l.body.item, out),
+            AST::Sugar(sugar) => match sugar {
+                Sugar::Group(e) | Sugar::TypeNot(e) => collect_ast_type_decl_names(&e.item, out),
+                Sugar::Spread(Some(e)) => collect_ast_type_decl_names(&e.item, out),
+                Sugar::Form(xs)
+                | Sugar::TypeUnion(xs)
+                | Sugar::PatternOr(xs)
+                | Sugar::TypeIntersection(xs)
+                | Sugar::TypeApp(_, xs) => {
+                    for x in xs {
+                        collect_ast_type_decl_names(&x.item, out);
+                    }
+                }
+                Sugar::OpenRecord(fs) | Sugar::NominalOpenRecord(_, fs) => {
+                    for (_, v) in fs {
+                        collect_ast_type_decl_names(&v.item, out);
+                    }
+                }
+                Sugar::As(a, b)
+                | Sugar::Arrow(a, b)
+                | Sugar::TypeConstrained(a, b)
+                | Sugar::TypeHasFields(a, b)
+                | Sugar::Is(a, b)
+                | Sugar::Comp(a, b) => {
+                    collect_ast_type_decl_names(&a.item, out);
+                    collect_ast_type_decl_names(&b.item, out);
+                }
+                Sugar::Keyword(_) | Sugar::Spread(None) | Sugar::TypeReduce(_) | Sugar::EffectRow(_) => {}
+            },
+        }
+    }
+
+    #[test]
+    fn is_builtin_nominal_type_name_matches_all_prelude_and_std_declarations() {
+        use crate::compiler::{Expander, Lexer, MacroModule, Parser, Reader};
+        use crate::prelude::{StdMod, PRELUDE_SOURCE};
+
+        let mut declared = BTreeSet::new();
+
+        // Parse prelude first to capture prelude macros for stdlib expansion.
+        let prelude_src = Source::builtin_std(PRELUDE_SOURCE, "<prelude>");
+        let prelude_toks = Lexer::lex(prelude_src).expect("lex prelude");
+        let prelude_tree = Reader::read(prelude_toks).expect("read prelude");
+        let empty_macros = MacroModule::default();
+        let (prelude_expanded, prelude_macros) =
+            Expander::expand_with_env(prelude_tree, &empty_macros).expect("expand prelude");
+        let mut prelude_syms = HashMap::new();
+        let prelude_ast =
+            Parser::parse_with_symbols(prelude_expanded, &mut prelude_syms).expect("parse prelude");
+        collect_ast_type_decl_names(&prelude_ast.item, &mut declared);
+
+        // Parse all 18 std.* modules and extract every TypeDecl name.
+        assert_eq!(StdMod::ALL.len(), 18);
+        for which in StdMod::ALL {
+            let src = Source::builtin_std(which.raw_source(), which.submod_name());
+            let toks = Lexer::lex(src).expect("lex std module");
+            let tree = Reader::read(toks).expect("read std module");
+            let (expanded, _) =
+                Expander::expand_with_env(tree, &prelude_macros).expect("expand std module");
+            let mut syms = HashMap::new();
+            let ast = Parser::parse_with_symbols(expanded, &mut syms).expect("parse std module");
+            collect_ast_type_decl_names(&ast.item, &mut declared);
+        }
+
+        let listed: BTreeSet<String> = BUILTIN_NOMINAL_TYPE_NAMES
+            .iter()
+            .map(|&s| String::from(s))
+            .collect();
+        assert_eq!(
+            listed.len(),
+            BUILTIN_NOMINAL_TYPE_NAMES.len(),
+            "BUILTIN_NOMINAL_TYPE_NAMES must not contain duplicates"
+        );
+        assert_eq!(
+            listed, declared,
+            "is_builtin_nominal_type_name must exactly match all prelude and std.* type/record declarations"
+        );
+
+        for name in &declared {
+            assert!(
+                !name.starts_with("__") && !crate::common::is_reserved_builtin_type_name(name),
+                "stdlib declaration `{}` should not overlap internal or reserved builtin names",
+                name
+            );
+            assert!(
+                is_builtin_nominal_type_name(name),
+                "stdlib declaration `{}` must satisfy is_builtin_nominal_type_name",
+                name
+            );
+        }
+        assert!(is_builtin_nominal_type_name("__Internal"));
+        for removed in [
+            "Grammar-Trace",
+            "Proc-Result",
+            "Cli-Result",
+            "Cli-Error",
+            "Key-Code",
+            "User-Custom",
+        ] {
+            assert!(
+                !is_builtin_nominal_type_name(removed),
+                "non-existent type `{}` must not be in is_builtin_nominal_type_name",
+                removed
+            );
+        }
     }
 }

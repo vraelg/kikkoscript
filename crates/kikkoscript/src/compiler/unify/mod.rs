@@ -7237,9 +7237,10 @@ impl Unifier {
     }
 
     /// Returns `true` when `scheme` is a closed scheme safe to persist across
-    /// REPL `Session` turns without leaking free arena variables, Skolems, or
-    /// non-builtin generative effect IDs (including transitively inside
-    /// nominal `TypeDef` bodies, even when sealed opaque).
+    /// REPL `Session` turns without leaking free arena variables, Skolems,
+    /// unloaded built-in sentinels, or non-builtin generative effect IDs
+    /// (including transitively inside nominal `TypeDef` bodies, even when
+    /// sealed opaque).
     fn scheme_is_session_closed_safe(&self, scheme: &Scheme) -> bool {
         const MAX_STEPS: usize = 4096;
         if !scheme.trait_bounds.is_empty() {
@@ -7374,6 +7375,9 @@ impl Unifier {
                         }
                     }
                     Ty::Named(qname, xs) => {
+                        if qname.starts_with("__kikko_unloaded::") {
+                            return false;
+                        }
                         for x in xs {
                             ty_stack.push(x);
                         }
@@ -7445,6 +7449,9 @@ impl Unifier {
                         pte_stack.push(ty);
                     }
                     PortableTypeExpr::Named(dep_qname, dep_args) => {
+                        if dep_qname.starts_with("__kikko_unloaded::") {
+                            return false;
+                        }
                         for a in dep_args {
                             pte_stack.push(a);
                         }
@@ -12634,6 +12641,49 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                     Vec::new()
                 ))),
                 "R6-B-L1: missing provenance-qualified PortableTypeExpr::Named must fail closed_safe"
+            );
+
+            // Wave 12C A-L1: rigid `__kikko_unloaded::*` sentinels must never persist
+            // across REPL turns (directly, inside compound schemes, or inside TypeDefs).
+            let unloaded_json = Ty::Named("__kikko_unloaded::Json".to_string(), Vec::new());
+            assert!(
+                !u.scheme_is_session_closed_safe(&Scheme::mono(unloaded_json.clone())),
+                "A-L1: direct __kikko_unloaded::Json must fail scheme_is_session_closed_safe"
+            );
+            let unloaded_parse_fn = Scheme::mono(Ty::Function {
+                arg: Box::new(Ty::String),
+                ret: Box::new(Ty::Named(
+                    "Result".to_string(),
+                    vec![unloaded_json, Ty::String],
+                )),
+                effect: EffectRow::Empty,
+            });
+            assert!(
+                !u.scheme_is_session_closed_safe(&unloaded_parse_fn),
+                "A-L1: unloaded json-parse function scheme must fail scheme_is_session_closed_safe"
+            );
+            let ref_unloaded_qname = format!("RefUnloaded{}root.t101", NOMINAL_PROVENANCE_SEP);
+            u.scopes.canonical_type_defs.insert(
+                ref_unloaded_qname.clone(),
+                TypeDef::Record(RecordDef {
+                    name: "RefUnloaded".to_string(),
+                    qualified_name: ref_unloaded_qname.clone(),
+                    param_count: 0,
+                    fields: vec![(
+                        "v".to_string(),
+                        PortableTypeExpr::Named("__kikko_unloaded::II".to_string(), Vec::new()),
+                    )],
+                    is_opaque: false,
+                    sealed: false,
+                    contract: None,
+                }),
+            );
+            assert!(
+                !u.scheme_is_session_closed_safe(&Scheme::mono(Ty::Named(
+                    ref_unloaded_qname,
+                    Vec::new()
+                ))),
+                "A-L1: PortableTypeExpr::Named with __kikko_unloaded::* must fail closed_safe"
             );
         }
     }

@@ -25,6 +25,7 @@ use crate::{
 
 mod docs;
 mod hover;
+mod kk_highlight;
 mod lint;
 mod quickfix;
 mod semantic;
@@ -33,10 +34,21 @@ mod symbols;
 
 pub use docs::{builtin_condition_hover, static_completion_entries, static_signature_entries};
 pub use hover::{MAX_HOVER_ENTRY_BYTES, MAX_TOTAL_HOVER_BYTES};
+pub use kk_highlight::{
+    highlight_doc_line_count_within_cap, highlight_kk_ansi, highlight_kk_html,
+    highlight_kk_range_semantic_tokens, kk_highlight_grammar, kk_rule_to_semantic_token,
+    new_kk_highlighter, DEFAULT_HIGHLIGHT_MAX_ALLOC_BYTES, DEFAULT_HIGHLIGHT_MAX_LINE_BYTES,
+    DEFAULT_HIGHLIGHT_STEP_BUDGET, KK_HIGHLIGHT_GRAMMAR_SOURCE, MAX_HIGHLIGHT_DOC_BYTES,
+    MAX_HIGHLIGHT_DOC_LINES, MAX_HIGHLIGHT_RENDER_BYTES, MAX_HIGHLIGHT_SEMANTIC_TOKENS,
+};
+pub(crate) use kk_highlight::{
+    highlight_kk_ansi_with_shared_budget, push_sanitized_terminal_text,
+};
 pub use lint::lint_module_with_prelude;
 pub use quickfix::{QuickFix, QuickFixEdit};
 pub use semantic::{
-    encode_semantic_tokens, SemanticTokenInfo, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
+    encode_semantic_tokens, encode_semantic_tokens_range, SemanticTokenInfo,
+    SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
 };
 
 use docs::{
@@ -281,6 +293,9 @@ pub struct DocumentAnalysis {
     pub semantic_tokens: Vec<SemanticTokenInfo>,
     pub occurrences: Vec<SymbolOccurrence>,
     pub document_type: Option<String>,
+    /// `true` when lexing failed and `semantic_tokens` was populated by the
+    /// resilient KK-in-KK highlight grammar fallback.
+    pub lex_failed: bool,
 }
 
 impl DocumentAnalysis {
@@ -311,6 +326,12 @@ impl DocumentAnalysis {
     /// Encodes [`Self::semantic_tokens`] as an LSP 3.16 relative integer array.
     pub fn encode_semantic_tokens(&self) -> Vec<u32> {
         encode_semantic_tokens(&self.semantic_tokens)
+    }
+
+    /// Filters [`Self::semantic_tokens`] overlapping `start_line..=end_line`
+    /// and encodes them as an LSP 3.17 `semanticTokens/range` integer array.
+    pub fn encode_semantic_tokens_range(&self, start_line: u32, end_line: u32) -> Vec<u32> {
+        encode_semantic_tokens_range(&self.semantic_tokens, start_line, end_line)
     }
 
     /// Computes ready-to-apply quick-fix code actions for diagnostics and
@@ -398,6 +419,7 @@ struct PreparedDocument {
 
 fn prepare_document_analysis(
     source: &Arc<Source>,
+    eager_lex_fallback_tokens: bool,
 ) -> Result<PreparedDocument, Box<DocumentAnalysis>> {
     let mut analysis = DocumentAnalysis::default();
 
@@ -409,9 +431,16 @@ fn prepare_document_analysis(
     let tokens = match Lexer::lex(Arc::clone(source)) {
         Ok(toks) => toks,
         Err(err) => {
+            analysis.lex_failed = true;
             analysis.diagnostics = syntax_to_diagnostics(&err, source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
+            if eager_lex_fallback_tokens {
+                if let Some(line_count) = highlight_doc_line_count_within_cap(&source.contents) {
+                    analysis.semantic_tokens =
+                        highlight_kk_range_semantic_tokens(&source.contents, 0, line_count, None);
+                }
+            }
             return Err(Box::new(analysis));
         }
     };
@@ -613,6 +642,17 @@ fn finish_document_analysis(
 /// prelude, returning diagnostics, document symbols, `;;` doc comments, hover
 /// signatures, go-to-definition links, completions, and signature help index.
 pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
+    analyze_document_with_options(source, true)
+}
+
+/// Analyzes a single KikkoScript [`Source`] document against the standard
+/// prelude, optionally skipping eager full-file `KK-Highlight` semantic-token
+/// fallback on lex failure (for callers such as `kk lsp` that serve broken-buffer
+/// tokens incrementally from a cached per-document [`crate::IncrementalHighlighter`]).
+pub fn analyze_document_with_options(
+    source: Arc<Source>,
+    eager_lex_fallback_tokens: bool,
+) -> DocumentAnalysis {
     // Authenticate exact built-in stdlib sources (`prelude.kk`, `std_*.kk`) so
     // `kk doc` and `kk lsp` analyze them with their real internal dependencies
     // without ever granting privileges to modified/untrusted user files.
@@ -621,7 +661,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         None => (source, None),
     };
 
-    let mut prepared = match prepare_document_analysis(&source) {
+    let mut prepared = match prepare_document_analysis(&source, eager_lex_fallback_tokens) {
         Ok(p) => p,
         Err(analysis) => return *analysis,
     };
@@ -660,11 +700,22 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
 /// sibling/child modules in scope, resolving cross-module `use` imports,
 /// hover signatures, and cross-file go-to-definition links.
 pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
+    analyze_module_document_with_options(module, true)
+}
+
+/// Multi-file variant of [`analyze_document_with_options`].
+pub fn analyze_module_document_with_options(
+    module: &Module,
+    eager_lex_fallback_tokens: bool,
+) -> DocumentAnalysis {
     if module.children().is_empty() {
-        return analyze_document(Arc::clone(module.source()));
+        return analyze_document_with_options(
+            Arc::clone(module.source()),
+            eager_lex_fallback_tokens,
+        );
     }
     let source = Arc::clone(module.source());
-    let mut prepared = match prepare_document_analysis(&source) {
+    let mut prepared = match prepare_document_analysis(&source, eager_lex_fallback_tokens) {
         Ok(p) => p,
         Err(analysis) => return *analysis,
     };

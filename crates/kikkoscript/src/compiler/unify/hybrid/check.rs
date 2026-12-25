@@ -1996,11 +1996,12 @@ impl Unifier {
     ) -> Result<Option<Ty>, Syntax> {
         let (payload_expr, canon_dep) = match self.lookup_canonical_type_def(adt_name) {
             Some(TypeDef::Adt(def)) => {
-                if def.is_opaque && def.sealed {
+                if def.sealed {
+                    let kind = if def.is_opaque { "opaque" } else { "private" };
                     return Err(Syntax::error(
                         &format!(
-                            "Cannot construct or pattern-match opaque type `{}` outside its defining module",
-                            def.name
+                            "Cannot construct or pattern-match {} type `{}` outside its defining module",
+                            kind, def.name
                         ),
                         span,
                     ));

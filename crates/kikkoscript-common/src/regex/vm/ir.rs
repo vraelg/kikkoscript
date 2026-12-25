@@ -323,6 +323,7 @@ pub struct BytecodeModule {
     pub quants: Vec<QuantSpec>, pub goal_meta: Vec<GoalMeta>, pub lookbehinds: Vec<LookbehindMeta>,
     pub rules: Vec<RuleMeta>, pub name_to_id: BTreeMap<String, RuleId>, pub proto_pool: Vec<RuleId>,
     pub ltm_dfas: Vec<LtmDfa>, pub dfa_sites: Vec<DfaSiteRecord>, pub dfa_enabled: bool,
+    pub dfa_budget_rejected: bool,
     pub ws_rule: Option<RuleId>, pub use_first_sets: bool, pub return_pc: Pc,
 }
 

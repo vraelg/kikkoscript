@@ -884,7 +884,7 @@ impl Unifier {
         if let Some(qname) = self.lookup_session_tracked_builtin_type_qname(name, 0) {
             Ty::Named(qname, Vec::new())
         } else {
-            self.fresh_ty_var(VarKind::Any)
+            Ty::Named(format!("__kikko_unloaded::{}", name), Vec::new())
         }
     }
 

@@ -3918,6 +3918,10 @@ impl Unifier {
         target: &Ty,
         mut canon_deps: Option<&mut Vec<(String, bool)>>,
     ) -> Option<(Vec<Ty>, Vec<Option<EffectRow>>)> {
+        let mut head_budget: usize = 64;
+        if !match_heads_compatible(self, template, param_count, target, 0, &mut head_budget) {
+            return None;
+        }
         let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
         let mut eff_bindings: Vec<Option<EffectRow>> = vec![None; eff_param_count];
         let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
@@ -5411,6 +5415,175 @@ impl Unifier {
     }
 }
 
+/// Zero-allocation head compatibility prefilter for `match_impl_target_inner`.
+fn match_heads_compatible(
+    u: &Unifier,
+    tmpl: &Ty,
+    param_count: usize,
+    target: &Ty,
+    depth: usize,
+    budget: &mut usize,
+) -> bool {
+    if depth > 8 || *budget == 0 {
+        return true;
+    }
+    *budget -= 1;
+    match (tmpl, target) {
+        (Ty::Var(id), _) if id.0 < param_count => true,
+        (Ty::Unit, Ty::Unit)
+        | (Ty::Int, Ty::Int)
+        | (Ty::Float, Ty::Float)
+        | (Ty::Rat, Ty::Rat)
+        | (Ty::Bool, Ty::Bool)
+        | (Ty::String, Ty::String)
+        | (Ty::Keyword, Ty::Keyword)
+        | (Ty::Bytes, Ty::Bytes)
+        | (Ty::FloatArray, Ty::FloatArray)
+        | (Ty::Regex, Ty::Regex)
+        | (Ty::Never, Ty::Never) => true,
+        (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 == s2,
+        (Ty::List(a), Ty::List(b))
+        | (Ty::Set(a), Ty::Set(b))
+        | (Ty::Neg(a), Ty::Neg(b)) => {
+            match_heads_compatible(u, a, param_count, b, depth + 1, budget)
+        }
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+            match_heads_compatible(u, k1, param_count, k2, depth + 1, budget)
+                && match_heads_compatible(u, v1, param_count, v2, depth + 1, budget)
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            if xs.len() != ys.len() {
+                return false;
+            }
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                if *budget == 0 {
+                    return true;
+                }
+                if !match_heads_compatible(u, x, param_count, y, depth + 1, budget) {
+                    return false;
+                }
+            }
+            true
+        }
+        (Ty::Named(n1, a1), Ty::Named(n2, a2)) => {
+            if a1.len() != a2.len() || !u.named_types_match(n1, n2) {
+                return false;
+            }
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                if *budget == 0 {
+                    return true;
+                }
+                if !match_heads_compatible(u, x, param_count, y, depth + 1, budget) {
+                    return false;
+                }
+            }
+            true
+        }
+        (Ty::Union(_), Ty::Union(_))
+        | (Ty::Intersection(_), Ty::Intersection(_))
+        | (Ty::Record(_), Ty::Record(_))
+        | (Ty::Record(_), Ty::Named(_, _))
+        | (Ty::Variant(_), Ty::Variant(_))
+        | (Ty::Function { .. }, Ty::Function { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Zero-allocation head disjointness / identity fast-path for `impl_targets_overlap_with`.
+fn overlap_heads_check(
+    u: &Unifier,
+    a: &Ty,
+    b: &Ty,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<bool> {
+    if depth > 8 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match (a, b) {
+        (Ty::Var(_), _)
+        | (_, Ty::Var(_))
+        | (Ty::Union(_), _)
+        | (_, Ty::Union(_))
+        | (Ty::Intersection(_), _)
+        | (_, Ty::Intersection(_)) => None,
+        (Ty::Unit, Ty::Unit)
+        | (Ty::Int, Ty::Int)
+        | (Ty::Float, Ty::Float)
+        | (Ty::Rat, Ty::Rat)
+        | (Ty::Bool, Ty::Bool)
+        | (Ty::String, Ty::String)
+        | (Ty::Keyword, Ty::Keyword)
+        | (Ty::Bytes, Ty::Bytes)
+        | (Ty::FloatArray, Ty::FloatArray)
+        | (Ty::Regex, Ty::Regex)
+        | (Ty::Never, Ty::Never) => Some(true),
+        (Ty::Singleton(s1), Ty::Singleton(s2)) => Some(s1 == s2),
+        (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) | (Ty::Neg(x), Ty::Neg(y)) => {
+            overlap_heads_check(u, x, y, depth + 1, budget)
+        }
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+            let rk = overlap_heads_check(u, k1, k2, depth + 1, budget);
+            if rk == Some(false) {
+                return Some(false);
+            }
+            let rv = overlap_heads_check(u, v1, v2, depth + 1, budget);
+            if rv == Some(false) {
+                return Some(false);
+            }
+            if rk == Some(true) && rv == Some(true) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            if xs.len() != ys.len() {
+                return Some(false);
+            }
+            let mut all_true = true;
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                if *budget == 0 {
+                    return None;
+                }
+                match overlap_heads_check(u, x, y, depth + 1, budget) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => all_true = false,
+                }
+            }
+            if all_true { Some(true) } else { None }
+        }
+        (Ty::Named(n1, a1), Ty::Named(n2, a2)) => {
+            if a1.len() != a2.len() || !u.named_types_match(n1, n2) {
+                return Some(false);
+            }
+            let mut all_true = true;
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                if *budget == 0 {
+                    return None;
+                }
+                match overlap_heads_check(u, x, y, depth + 1, budget) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => all_true = false,
+                }
+            }
+            if all_true { Some(true) } else { None }
+        }
+        (Ty::Record(_), Ty::Record(_))
+        | (Ty::Record(_), Ty::Named(_, _))
+        | (Ty::Named(_, _), Ty::Record(_))
+        | (Ty::Variant(_), Ty::Variant(_))
+        | (Ty::Function { .. }, Ty::Function { .. }) => None,
+        (Ty::EffectHandle { tag: t1, .. }, Ty::EffectHandle { tag: t2, .. }) => {
+            if t1 != t2 { Some(false) } else { None }
+        }
+        _ => Some(false),
+    }
+}
+
 /// Coherence overlap check: returns `true` if there exists ANY substitution of
 /// `a`'s parameters (`0..a_params`) and `b`'s parameters (`0..b_params`) that
 /// makes `a` and `b` equal (e.g. `Int` & `Int`, `[a]` & `[Int]`, `Tree a` & `Tree b`).
@@ -5421,6 +5594,10 @@ fn impl_targets_overlap_with(
     b: &Ty,
     b_params: usize,
 ) -> bool {
+    let mut head_budget: usize = 64;
+    if let Some(res) = overlap_heads_check(u, a, b, 0, &mut head_budget) {
+        return res;
+    }
     let total = a_params + b_params;
     let mut subst: Vec<Option<Ty>> = vec![None; total];
 
@@ -6065,4 +6242,59 @@ fn impl_targets_overlap_with(
     let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
     let b_shifted = shift_vars(b, a_params, b_params);
     unify_pair(u, a, &b_shifted, &mut subst, &mut ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_prefilters_enforce_node_budget_on_wide_tuples() {
+        let meta = crate::compiler::hoist::HoistMeta::default();
+        let unifier = Unifier::new(&meta);
+
+        let mut wide_a = vec![Ty::Int; 100];
+        let mut wide_b = vec![Ty::Int; 100];
+        // Mismatch placed past the 64-node prefilter cap must return
+        // conservative results once the budget hits zero.
+        wide_b[99] = Ty::String;
+        let tup_a = Ty::Tuple(wide_a.clone());
+        let tup_b = Ty::Tuple(wide_b);
+
+        let mut m_budget = 64usize;
+        assert!(
+            match_heads_compatible(&unifier, &tup_a, 0, &tup_b, 0, &mut m_budget),
+            "match_heads_compatible must return conservative true on budget exhaustion"
+        );
+        assert_eq!(m_budget, 0);
+
+        let mut o_budget = 64usize;
+        assert_eq!(
+            overlap_heads_check(&unifier, &tup_a, &tup_b, 0, &mut o_budget),
+            None,
+            "overlap_heads_check must return conservative None on budget exhaustion"
+        );
+        assert_eq!(o_budget, 0);
+
+        // Arity mismatch still rejects immediately in O(1).
+        wide_a.push(Ty::Int);
+        let tup_wider = Ty::Tuple(wide_a);
+        let mut arity_budget = 64usize;
+        assert!(!match_heads_compatible(
+            &unifier,
+            &tup_a,
+            0,
+            &tup_wider,
+            0,
+            &mut arity_budget
+        ));
+        assert_eq!(arity_budget, 63);
+
+        let mut arity_o_budget = 64usize;
+        assert_eq!(
+            overlap_heads_check(&unifier, &tup_a, &tup_wider, 0, &mut arity_o_budget),
+            Some(false)
+        );
+        assert_eq!(arity_o_budget, 63);
+    }
 }

@@ -13717,29 +13717,53 @@ mod tests {
 
     #[test]
     fn session_builtin_type_def_lookups_track_deps_and_overflow_when_absent() {
-        // 1a. Absent `Json` overflows capture so later lazy `std.json` load does not poison.
+        // 1a. With `std = 1` blocking lazy `std.json` load, raw `json-stringify 1`
+        //     must fail statically against the rigid `__kikko_unloaded::Json`
+        //     sentinel, while a valid unloaded `json-parse` -> `json-stringify`
+        //     round-trip succeeds and overflows session capture fail-closed.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str("wrap = x -> (to-string x, json-stringify 1)")
-                .expect("Prompt 1 with absent Json must succeed");
+            sess.eval_str("std = 1")
+                .expect("Prompt 0 shadowing std must succeed");
+            let err = sess
+                .eval_str("wrap = x -> (to-string x, json-stringify 1)")
+                .expect_err("raw json-stringify 1 with absent Json must fail statically");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for json-stringify 1, got {:?}",
+                err
+            );
+            sess.eval_str(
+                "wrap = x -> (to-string x, match json-parse \"{}\" do\n\
+                   | Ok j -> json-stringify j\n\
+                   | Err _ -> \"\"\n\
+                 end)",
+            )
+            .expect("Prompt 1 with unloaded json-parse -> json-stringify round-trip must succeed");
             assert!(
                 !sess.active_constrained_fns.contains_key("wrap"),
                 "constrained fn relying on absent Json must fail closed and not persist"
             );
-            sess.eval_str("use std.json.{ parse }")
-                .expect("Prompt 2 loading std.json must succeed");
             assert_eq!(
                 sess.eval_str("1 + 1")
-                    .expect("Prompt 3 must succeed cleanly"),
+                    .expect("Prompt 2 must succeed cleanly"),
                 Data::Integer(2)
             );
         }
 
-        // 1b. Absent `Json` with later `type Json = String` also succeeds cleanly.
+        // 1b. Absent `Json` (under `std = 1`) with later `type Json = String`
+        //     keeps Prompt 3 clean after fail-closed overflow.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str("wrap = x -> (to-string x, json-stringify 1)")
-                .expect("Prompt 1 with absent Json must succeed");
+            sess.eval_str("std = 1")
+                .expect("Prompt 0 shadowing std must succeed");
+            sess.eval_str(
+                "wrap = x -> (to-string x, match json-parse \"{}\" do\n\
+                   | Ok j -> json-stringify j\n\
+                   | Err _ -> \"\"\n\
+                 end)",
+            )
+            .expect("Prompt 1 with absent Json round-trip must succeed");
             sess.eval_str("type Json = String")
                 .expect("Prompt 2 declaring type Json = String must succeed");
             assert_eq!(
@@ -13899,21 +13923,23 @@ mod tests {
 
     #[test]
     fn session_builtin_type_exact_qname_and_user_shadow_isolation() {
-        // 1. Local `record Json = { a :: Int }` inside `wrap`, followed by top-level
-        //    `record Json = { b :: String }` on Prompt 2 and `1 + 1` on Prompt 3.
+        // 1. Local `record Json = { a :: Int }` inside `wrap` must be rejected
+        //    statically by `json-stringify` (canonical `Json` vs user `Json`).
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str(
-                "wrap = x -> (do\n\
-                   record Json = { a :: Int }\n\
-                   j = Json { a = 1 }\n\
-                   (to-string x, json-stringify j)\n\
-                 end)",
-            )
-            .expect("Prompt 1 with local record Json inside wrap must succeed");
+            let err = sess
+                .eval_str(
+                    "wrap = x -> (do\n\
+                       record Json = { a :: Int }\n\
+                       j = Json { a = 1 }\n\
+                       (to-string x, json-stringify j)\n\
+                     end)",
+                )
+                .expect_err("local record Json must fail typechecking against canonical Json");
             assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "user-shadowed local record Json inside wrap must fail closed"
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for local record Json, got {:?}",
+                err
             );
             sess.eval_str("record Json = { b :: String }")
                 .expect("Prompt 2 declaring top-level record Json must succeed");
@@ -13924,19 +13950,21 @@ mod tests {
             );
         }
 
-        // 2. Top-level `record Json = { a :: Int }` used with `json-stringify`, followed by
-        //    a private module `record Json = { b :: String }` on Prompt 2 and `1 + 1` on Prompt 3.
+        // 2. Top-level `record Json = { a :: Int }` used with `json-stringify`
+        //    must fail statically, leaving session state clean for later prompts.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str(
-                "record Json = { a :: Int }\n\
-                 j = Json { a = 1 }\n\
-                 wrap = x -> (to-string x, json-stringify j)",
-            )
-            .expect("Prompt 1 with top-level record Json must succeed");
+            let err = sess
+                .eval_str(
+                    "record Json = { a :: Int }\n\
+                     j = Json { a = 1 }\n\
+                     wrap = x -> (to-string x, json-stringify j)",
+                )
+                .expect_err("top-level record Json must fail typechecking against canonical Json");
             assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "user-shadowed top-level record Json must fail closed"
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for top-level record Json, got {:?}",
+                err
             );
             sess.eval_str(
                 "m = mod do\n\
@@ -13954,16 +13982,22 @@ mod tests {
             );
         }
 
-        // 3. Top-level `record Json = { a :: Int }` followed by lazy `use std.json.{ parse }`
-        //    on Prompt 2 and `1 + 1` on Prompt 3.
+        // 3. Top-level `record Json = { a :: Int }` rejected by `json-stringify`,
+        //    followed by `use std.json.{ parse }` and `1 + 1`.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str(
-                "record Json = { a :: Int }\n\
-                 j = Json { a = 1 }\n\
-                 wrap = x -> (to-string x, json-stringify j)",
-            )
-            .expect("Prompt 1 with top-level record Json must succeed");
+            let err = sess
+                .eval_str(
+                    "record Json = { a :: Int }\n\
+                     j = Json { a = 1 }\n\
+                     wrap = x -> (to-string x, json-stringify j)",
+                )
+                .expect_err("top-level record Json must fail typechecking against canonical Json");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for shadowed record Json, got {:?}",
+                err
+            );
             sess.eval_str("use std.json.{ parse }")
                 .expect("Prompt 2 loading std.json must succeed cleanly");
             assert_eq!(
@@ -13973,11 +14007,11 @@ mod tests {
             );
         }
 
-        // 4. Same-prompt competing `record Json` definitions still unify cleanly with
-        //    `json-stringify` because exact provenance-qualified nominal identity is emitted.
+        // 4. Same-prompt competing `record Json` definitions must be rejected
+        //    statically by `json-stringify` instead of unifying with a fresh var.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            let res = sess
+            let err = sess
                 .eval_str(
                     "record Json = { a :: Int }\n\
                      j = Json { a = 1 }\n\
@@ -13990,8 +14024,12 @@ mod tests {
                      f = () -> json-stringify j\n\
                      1 + 1",
                 )
-                .expect("same-prompt competing record Json definitions must not trigger ambiguity");
-            assert_eq!(res, Data::Integer(2));
+                .expect_err("user record Json must fail typechecking against canonical Json");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for competing record Json, got {:?}",
+                err
+            );
         }
 
         // 5a. User-shadowed `record II = { a :: Int }` when `std.ii` lazily loads must be
@@ -14013,18 +14051,33 @@ mod tests {
             );
         }
 
-        // 5b. When `std = 1` prevents `std.ii` from loading, absent canonical `II` falls back
-        //     to a fresh var and overflows capture fail-closed so `wrap` does not persist.
+        // 5b. When `std = 1` prevents `std.ii` from loading, absent canonical `II`
+        //     uses the rigid `__kikko_unloaded::II` sentinel so user `record II`
+        //     is rejected statically, while a valid `ii-parse` -> `ii-stringify`
+        //     round-trip succeeds and overflows capture fail-closed.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str("std = 1")
                 .expect("Prompt 0 shadowing std must succeed");
+            let err = sess
+                .eval_str(
+                    "record II = { a :: Int }\n\
+                     v = II { a = 1 }\n\
+                     wrap = x -> (to-string x, ii-stringify v)",
+                )
+                .expect_err("user record II must fail against rigid unloaded II sentinel");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for user record II under std = 1, got {:?}",
+                err
+            );
             sess.eval_str(
-                "record II = { a :: Int }\n\
-                 v = II { a = 1 }\n\
-                 wrap = x -> (to-string x, ii-stringify v)",
+                "wrap = x -> (to-string x, match ii-parse \"1\" do\n\
+                   | Ok v -> ii-stringify v\n\
+                   | Err _ -> \"\"\n\
+                 end)",
             )
-            .expect("Prompt 1 with absent canonical II must succeed");
+            .expect("Prompt 1 with unloaded ii-parse -> ii-stringify round-trip must succeed");
             assert!(
                 !sess.active_constrained_fns.contains_key("wrap"),
                 "absent canonical II must fail closed and not persist wrap"
@@ -14352,19 +14405,22 @@ mod tests {
             );
         }
 
-        // 3. Before `std.json` is loaded, `type Json = String` must not create an ill-formed
-        //    `Ty::Named` alias node; `json-stringify` falls back to a fresh var and overflows
-        //    session capture so Prompt 2 `use std.json.{ parse }` and Prompt 3 `1 + 1` stay clean.
+        // 3. `type Json = String` paired with `json-stringify "hi"` must fail
+        //    statically (both when `std.json` loads and under `std = 1` against
+        //    the rigid `__kikko_unloaded::Json` sentinel), leaving subsequent
+        //    prompts clean.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str(
-                "type Json = String\n\
-                 wrap = x -> (to-string x, json-stringify \"hi\")",
-            )
-            .expect("Prompt 1 before std.json load must use fresh-var fallback cleanly");
+            let err = sess
+                .eval_str(
+                    "type Json = String\n\
+                     wrap = x -> (to-string x, json-stringify \"hi\")",
+                )
+                .expect_err("json-stringify on String alias shadow must fail statically");
             assert!(
-                !sess.active_constrained_fns.contains_key("wrap"),
-                "absent canonical Json must overflow capture and prevent persisting wrap"
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for json-stringify on String shadow, got {:?}",
+                err
             );
             sess.eval_str("use std.json.{ parse }")
                 .expect("Prompt 2 loading std.json must succeed");
@@ -14416,17 +14472,30 @@ mod tests {
         }
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str("wrap = x -> (to-string x, json-stringify 1)")
-                .expect("Prompt 1 before std.json load must succeed");
+            sess.eval_str("std = 1")
+                .expect("Prompt 0 shadowing std must succeed");
+            let err = sess
+                .eval_str("wrap = x -> (to-string x, json-stringify 1)")
+                .expect_err("json-stringify 1 with absent Json must fail statically");
+            assert!(
+                matches!(err, SessionError::Syntax(_)),
+                "expected static type error for json-stringify 1, got {:?}",
+                err
+            );
+            sess.eval_str(
+                "wrap = x -> (to-string x, match json-parse \"{}\" do\n\
+                   | Ok j -> json-stringify j\n\
+                   | Err _ -> \"\"\n\
+                 end)",
+            )
+            .expect("Prompt 1 with unloaded json-parse -> json-stringify round-trip must succeed");
             assert!(
                 !sess.active_constrained_fns.contains_key("wrap"),
                 "wrap with absent Json must overflow capture and not persist"
             );
-            sess.eval_str("use std.json.{ parse }")
-                .expect("Prompt 2 loading std.json must succeed");
             assert_eq!(
                 sess.eval_str("1 + 1")
-                    .expect("Prompt 3 must succeed cleanly"),
+                    .expect("Prompt 2 must succeed cleanly"),
                 Data::Integer(2)
             );
         }

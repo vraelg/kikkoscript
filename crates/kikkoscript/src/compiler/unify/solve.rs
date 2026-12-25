@@ -573,7 +573,7 @@ impl Unifier {
                     span,
                 ));
             };
-            if (adt_def.is_opaque && adt_def.sealed) || adt_def.param_count != args.len() {
+            if adt_def.sealed || adt_def.param_count != args.len() {
                 if self.limits.silent_mismatch_depth > 0 {
                     return Err(Syntax::error("Type mismatch", span));
                 }
@@ -674,7 +674,8 @@ impl Unifier {
             (Ty::Named(rname, rargs), Ty::Record(host_row)) => {
                 let (rec_fields_pte, canon_dep) = match self.lookup_canonical_type_def(&rname) {
                     Some(TypeDef::Record(rdef))
-                        if !(rdef.is_opaque && rdef.sealed)
+                        if !rdef.is_opaque
+                            && !rdef.sealed
                             && rdef.contract.is_none()
                             && rdef.param_count == rargs.len() =>
                     {

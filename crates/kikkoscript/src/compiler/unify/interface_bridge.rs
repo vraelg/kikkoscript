@@ -12,9 +12,9 @@ use crate::{
         expand::MacroModule,
         hoist::HoistMeta,
         interface::{
-            ModuleId, ModuleInterface, PortableAdtDef, PortableEffectExport, PortableImplDef,
-            PortableModuleShape, PortableRecordDef, PortableTraitDef, PortableTraitExports,
-            PortableTypeDef,
+            ElabNamesSummary, ModuleId, ModuleInterface, PortableAdtDef, PortableEffectExport,
+            PortableImplDef, PortableModuleShape, PortableRecordDef, PortableTraitDef,
+            PortableTraitExports, PortableTypeDef, PortableTypeExpr,
         },
         syntax::Syntax,
     },
@@ -783,6 +783,19 @@ impl Unifier {
         for (qname, ptdef) in &iface.internal_contract_defs {
             let _ = register_imported_typedef(self, Some(qname), ptdef);
         }
+        // Import referenced private nominal definitions strictly into
+        // `canonical_type_defs` (never `traits.types` or `type_defs`), preserving
+        // module privacy while registering canonical identities, sealing, and
+        // exact parameter variance without overwriting existing canonical entries.
+        for (qname, ptdef) in &iface.internal_nominal_defs {
+            if !self.scopes.canonical_type_defs.contains_key(qname) {
+                let tdef = TypeDef::from_portable(ptdef, None, &[]);
+                self.scopes
+                    .canonical_type_defs
+                    .insert(qname.clone(), tdef);
+                self.bump_variance_epoch();
+            }
+        }
         for (aname, tags) in &iface.effect_aliases {
             traits.effect_aliases.insert(aname.clone(), tags.clone());
         }
@@ -1019,7 +1032,7 @@ impl Unifier {
         )?;
         iface.dep_order = spec.dep_order.clone();
         iface.macros = spec.macros.clone();
-        iface.shape = spec.shape.clone();
+        iface.shape = Arc::new(spec.shape.clone());
         iface.effect_aliases = effect_aliases;
         iface.is_pure_init = is_pure_init;
         iface.free_var_kinds = free_var_kinds;
@@ -1028,6 +1041,36 @@ impl Unifier {
         iface.free_lacks_rows = free_lacks_rows;
         iface.free_escape_sink_ty_vars = free_escape_sink_ty_vars;
         iface.free_escape_sink_row_vars = free_escape_sink_row_vars;
+        if !iface.free_record_constraints.is_empty() || !iface.free_homogeneous_rows.is_empty() {
+            let exported_qnames: HashSet<String> = iface
+                .type_exports
+                .values()
+                .map(|(ptdef, _)| ptdef.qualified_name().to_string())
+                .collect();
+            let mut worklist: Vec<String> = Vec::new();
+            let mut seen_qnames: HashSet<String> = HashSet::new();
+            for rc in iface.free_record_constraints.values() {
+                for fty in rc.fields.values() {
+                    Self::enqueue_named_in_ty(fty, &mut worklist, &mut seen_qnames, &mut budget, span)?;
+                }
+                if let Some(ref hom) = rc.homogeneous {
+                    Self::enqueue_named_in_ty(hom, &mut worklist, &mut seen_qnames, &mut budget, span)?;
+                }
+            }
+            for hty in iface.free_homogeneous_rows.values() {
+                Self::enqueue_named_in_ty(hty, &mut worklist, &mut seen_qnames, &mut budget, span)?;
+            }
+            self.drain_internal_nominal_worklist(
+                &mut worklist,
+                &mut seen_qnames,
+                &exported_qnames,
+                &iface.internal_contract_defs,
+                &mut iface.internal_nominal_defs,
+                &mut budget,
+                span,
+            )?;
+        }
+        iface.refresh_elab_summary();
         Ok(iface)
     }
 
@@ -1262,12 +1305,75 @@ impl Unifier {
             .map(|(k, &v)| (k.clone(), v))
             .collect();
 
-        Ok(ModuleInterface {
+        let mut internal_nominal_defs = BTreeMap::new();
+        {
+            let exported_qnames: HashSet<String> = type_exports
+                .values()
+                .map(|(ptdef, _)| ptdef.qualified_name().to_string())
+                .collect();
+            let mut worklist: Vec<String> = Vec::new();
+            let mut seen_qnames: HashSet<String> = HashSet::new();
+            for sch in value_schemes.values() {
+                Self::enqueue_named_in_scheme(sch, &mut worklist, &mut seen_qnames, budget, span)?;
+            }
+            for eff_exp in effect_exports.values() {
+                Self::enqueue_named_in_scheme(
+                    &eff_exp.scheme,
+                    &mut worklist,
+                    &mut seen_qnames,
+                    budget,
+                    span,
+                )?;
+            }
+            for (ptdef, _) in type_exports.values() {
+                Self::enqueue_named_in_portable_typedef(
+                    ptdef,
+                    &mut worklist,
+                    &mut seen_qnames,
+                    budget,
+                    span,
+                )?;
+            }
+            for ptdef in internal_contract_defs.values() {
+                Self::enqueue_named_in_portable_typedef(
+                    ptdef,
+                    &mut worklist,
+                    &mut seen_qnames,
+                    budget,
+                    span,
+                )?;
+            }
+            for tdef in trait_exports.traits.values() {
+                for (_, mte) in &tdef.methods {
+                    Self::enqueue_named_in_pte(mte, &mut worklist, &mut seen_qnames, budget, span)?;
+                }
+            }
+            for imp in &trait_exports.impls {
+                Self::enqueue_named_in_ty(
+                    &imp.target_template,
+                    &mut worklist,
+                    &mut seen_qnames,
+                    budget,
+                    span,
+                )?;
+            }
+            self.drain_internal_nominal_worklist(
+                &mut worklist,
+                &mut seen_qnames,
+                &exported_qnames,
+                &internal_contract_defs,
+                &mut internal_nominal_defs,
+                budget,
+                span,
+            )?;
+        }
+
+        let mut iface = ModuleInterface {
             id,
             canonical_name,
             dep_order: Vec::new(),
             macros: MacroModule::default(),
-            shape: PortableModuleShape::default(),
+            shape: Arc::new(PortableModuleShape::default()),
             value_schemes,
             free_var_kinds: BTreeMap::new(),
             free_record_constraints: BTreeMap::new(),
@@ -1278,14 +1384,274 @@ impl Unifier {
             type_exports,
             trait_exports,
             internal_contract_defs,
+            internal_nominal_defs,
             effect_exports,
             effect_aliases,
             grammar_schemas,
             nested,
             std_map_path_exports,
+            elab_summary: ElabNamesSummary::default(),
             is_pure_init: exports.is_pure_init,
             is_builtin_std,
-        })
+        };
+        iface.refresh_elab_summary();
+        Ok(iface)
+    }
+
+    fn enqueue_named_qname(
+        qname: &str,
+        worklist: &mut Vec<String>,
+        seen_qnames: &mut HashSet<String>,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if seen_qnames.contains(qname) {
+            return Ok(());
+        }
+        Self::debit_export_budget(budget, Self::ty_str_cost(qname), span)?;
+        let owned = qname.to_string();
+        seen_qnames.insert(owned.clone());
+        worklist.push(owned);
+        Ok(())
+    }
+
+    fn enqueue_named_in_scheme(
+        scheme: &Scheme,
+        worklist: &mut Vec<String>,
+        seen_qnames: &mut HashSet<String>,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        Self::enqueue_named_in_ty(&scheme.ty, worklist, seen_qnames, budget, span)?;
+        for (_, rc) in &scheme.record_constraints {
+            for fty in rc.fields.values() {
+                Self::enqueue_named_in_ty(fty, worklist, seen_qnames, budget, span)?;
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                Self::enqueue_named_in_ty(hom, worklist, seen_qnames, budget, span)?;
+            }
+        }
+        for (_, hty) in &scheme.homogeneous_rows {
+            Self::enqueue_named_in_ty(hty, worklist, seen_qnames, budget, span)?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_named_in_ty(
+        root: &Ty,
+        worklist: &mut Vec<String>,
+        seen_qnames: &mut HashSet<String>,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut stack: Vec<&Ty> = vec![root];
+        while let Some(cur) = stack.pop() {
+            Self::debit_export_budget(budget, 1, span)?;
+            match cur {
+                Ty::Named(qname, args) => {
+                    Self::enqueue_named_qname(qname, worklist, seen_qnames, budget, span)?;
+                    if args.len() > *budget {
+                        Self::debit_export_budget(budget, args.len(), span)?;
+                    }
+                    for a in args {
+                        stack.push(a);
+                    }
+                }
+                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(e),
+                Ty::Map(k, v)
+                | Ty::Function { arg: k, ret: v, .. }
+                | Ty::EffectHandle { arg: k, ret: v, .. } => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                    if xs.len() > *budget {
+                        Self::debit_export_budget(budget, xs.len(), span)?;
+                    }
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let mut r = row;
+                    while let FieldRow::Extend { ty, tail, .. } = r {
+                        Self::debit_export_budget(budget, 1, span)?;
+                        stack.push(ty);
+                        r = tail;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_named_in_pte(
+        root: &PortableTypeExpr,
+        worklist: &mut Vec<String>,
+        seen_qnames: &mut HashSet<String>,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut stack: Vec<&PortableTypeExpr> = vec![root];
+        while let Some(cur) = stack.pop() {
+            Self::debit_export_budget(budget, 1, span)?;
+            match cur {
+                PortableTypeExpr::Named(qname, args) => {
+                    Self::enqueue_named_qname(qname, worklist, seen_qnames, budget, span)?;
+                    if args.len() > *budget {
+                        Self::debit_export_budget(budget, args.len(), span)?;
+                    }
+                    for a in args {
+                        stack.push(a);
+                    }
+                }
+                PortableTypeExpr::List(e) | PortableTypeExpr::Neg(e) => stack.push(e),
+                PortableTypeExpr::Function { arg, ret, .. } => {
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                PortableTypeExpr::Tuple(xs)
+                | PortableTypeExpr::Union(xs)
+                | PortableTypeExpr::Intersection(xs) => {
+                    if xs.len() > *budget {
+                        Self::debit_export_budget(budget, xs.len(), span)?;
+                    }
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                PortableTypeExpr::Record { fields, .. } => {
+                    if fields.len() > *budget {
+                        Self::debit_export_budget(budget, fields.len(), span)?;
+                    }
+                    for (_, fte) in fields {
+                        stack.push(fte);
+                    }
+                }
+                PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                    if !has_fields.is_empty() {
+                        Self::debit_export_budget(budget, has_fields.len(), span)?;
+                    }
+                    for hf in has_fields {
+                        if hf.fields.len() > *budget {
+                            Self::debit_export_budget(budget, hf.fields.len(), span)?;
+                        }
+                        for (_, fte) in &hf.fields {
+                            stack.push(fte);
+                        }
+                    }
+                    stack.push(ty);
+                }
+                PortableTypeExpr::Unit
+                | PortableTypeExpr::Int
+                | PortableTypeExpr::Float
+                | PortableTypeExpr::Bool
+                | PortableTypeExpr::String
+                | PortableTypeExpr::Wildcard
+                | PortableTypeExpr::Var(_)
+                | PortableTypeExpr::Never
+                | PortableTypeExpr::LitBool(_)
+                | PortableTypeExpr::LitInt(_)
+                | PortableTypeExpr::LitString(_)
+                | PortableTypeExpr::LitKeyword(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_named_in_portable_typedef(
+        ptdef: &PortableTypeDef,
+        worklist: &mut Vec<String>,
+        seen_qnames: &mut HashSet<String>,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        match ptdef {
+            PortableTypeDef::Adt(adt) => {
+                for payload in adt.constructors.values().flatten() {
+                    Self::enqueue_named_in_pte(payload, worklist, seen_qnames, budget, span)?;
+                }
+            }
+            PortableTypeDef::Record(rec) => {
+                for (_, fte) in &rec.fields {
+                    Self::enqueue_named_in_pte(fte, worklist, seen_qnames, budget, span)?;
+                }
+            }
+            PortableTypeDef::Alias { target, .. } => {
+                Self::enqueue_named_in_pte(target, worklist, seen_qnames, budget, span)?;
+            }
+            PortableTypeDef::Contract { base, .. } => {
+                Self::enqueue_named_in_pte(base, worklist, seen_qnames, budget, span)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_internal_nominal_worklist(
+        &self,
+        worklist: &mut Vec<String>,
+        seen_qnames: &mut HashSet<String>,
+        exported_qnames: &HashSet<String>,
+        internal_contract_defs: &BTreeMap<String, PortableTypeDef>,
+        internal_nominal_defs: &mut BTreeMap<String, PortableTypeDef>,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        while let Some(qname) = worklist.pop() {
+            if exported_qnames.contains(&qname)
+                || internal_contract_defs.contains_key(&qname)
+                || internal_nominal_defs.contains_key(&qname)
+            {
+                continue;
+            }
+            let Some(def) = self.scopes.canonical_type_defs.get(&qname) else {
+                continue;
+            };
+            let cost = super::cost::type_def_cost_capped(def, &[], (*budget).saturating_add(1))
+                .saturating_add(Self::ty_str_cost(&qname));
+            Self::debit_export_budget(budget, cost, span)?;
+            // Lower non-exported `TypeDef::Contract` (absent from `exported_qnames`
+            // and `internal_contract_defs`) into a transparent `PortableTypeDef::Alias`
+            // pointing to `base` so downstream modules can resolve field/payload types
+            // referencing it without exposing the private contract name or fabricating
+            // a dangling runtime checker reference.
+            let mut portable = match def {
+                TypeDef::Contract {
+                    name,
+                    qualified_name,
+                    param_count,
+                    base,
+                    ..
+                } => PortableTypeDef::Alias {
+                    name: name.clone(),
+                    qualified_name: qualified_name.clone(),
+                    param_count: *param_count,
+                    target: base.clone(),
+                },
+                _ => def.to_portable(),
+            };
+            match &mut portable {
+                PortableTypeDef::Adt(adt) => {
+                    adt.sealed = true;
+                }
+                PortableTypeDef::Record(rec) => {
+                    rec.sealed = true;
+                    rec.contract_field_name = None;
+                }
+                PortableTypeDef::Alias { .. } | PortableTypeDef::Contract { .. } => {}
+            }
+            Self::enqueue_named_in_portable_typedef(
+                &portable,
+                worklist,
+                seen_qnames,
+                budget,
+                span,
+            )?;
+            internal_nominal_defs.insert(qname, portable);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1303,8 +1669,8 @@ impl Unifier {
         budget: &mut usize,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|(id, _)| *id).collect();
-        let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
+        let bound_ty = BoundTySet::from_slice(&scheme.ty_vars);
+        let bound_row = BoundRowSet::from_slice(&scheme.row_vars);
         self.collect_free_vars_in_ty(
             &scheme.ty,
             &bound_ty,
@@ -1384,8 +1750,8 @@ impl Unifier {
     fn collect_free_vars_in_ty(
         &self,
         ty: &Ty,
-        bound_ty: &HashSet<TyVarId>,
-        bound_row: &HashSet<RowVarId>,
+        bound_ty: &BoundTySet<'_>,
+        bound_row: &BoundRowSet<'_>,
         free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
         free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
@@ -1639,8 +2005,8 @@ impl Unifier {
     fn collect_free_vars_in_field_row(
         &self,
         row: &FieldRow,
-        bound_ty: &HashSet<TyVarId>,
-        bound_row: &HashSet<RowVarId>,
+        bound_ty: &BoundTySet<'_>,
+        bound_row: &BoundRowSet<'_>,
         free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
         free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
@@ -1735,6 +2101,54 @@ impl Unifier {
                 Ok(())
             }
             FieldRow::Var(_) | FieldRow::Extend { .. } => Ok(()),
+        }
+    }
+}
+
+enum BoundTySet<'a> {
+    Slice(&'a [(TyVarId, crate::common::VarKind)]),
+    Set(HashSet<TyVarId>),
+}
+
+impl<'a> BoundTySet<'a> {
+    #[inline]
+    fn from_slice(s: &'a [(TyVarId, crate::common::VarKind)]) -> Self {
+        if s.len() <= 8 {
+            Self::Slice(s)
+        } else {
+            Self::Set(s.iter().map(|(id, _)| *id).collect())
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: &TyVarId) -> bool {
+        match self {
+            Self::Slice(s) => s.iter().any(|(v, _)| v == id),
+            Self::Set(set) => set.contains(id),
+        }
+    }
+}
+
+enum BoundRowSet<'a> {
+    Slice(&'a [RowVarId]),
+    Set(HashSet<RowVarId>),
+}
+
+impl<'a> BoundRowSet<'a> {
+    #[inline]
+    fn from_slice(s: &'a [RowVarId]) -> Self {
+        if s.len() <= 8 {
+            Self::Slice(s)
+        } else {
+            Self::Set(s.iter().copied().collect())
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: &RowVarId) -> bool {
+        match self {
+            Self::Slice(s) => s.contains(id),
+            Self::Set(set) => set.contains(id),
         }
     }
 }

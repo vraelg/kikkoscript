@@ -1263,3 +1263,38 @@ pub fn encode_semantic_tokens(tokens: &[SemanticTokenInfo]) -> Vec<u32> {
     }
     data
 }
+
+/// Filters sorted [`SemanticTokenInfo`] items overlapping the inclusive 0-based
+/// line range `start_line..=end_line` and encodes them into the flat LSP 3.17
+/// `textDocument/semanticTokens/range` delta integer array.
+pub fn encode_semantic_tokens_range(
+    tokens: &[SemanticTokenInfo],
+    start_line: u32,
+    end_line: u32,
+) -> Vec<u32> {
+    if start_line > end_line {
+        return Vec::new();
+    }
+    let mut data = Vec::new();
+    let mut prev_line = 0u32;
+    let mut prev_start = 0u32;
+    for t in tokens {
+        if t.line < start_line || t.line > end_line {
+            continue;
+        }
+        let delta_line = t.line.saturating_sub(prev_line);
+        let delta_start = if delta_line == 0 {
+            t.start_char.saturating_sub(prev_start)
+        } else {
+            t.start_char
+        };
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(t.length);
+        data.push(t.token_type);
+        data.push(t.modifiers);
+        prev_line = t.line;
+        prev_start = t.start_char;
+    }
+    data
+}

@@ -281,8 +281,11 @@ pub struct Hoister {
     /// Static export layouts of known module bindings (used for `use m.{..}`).
     module_shapes: HashMap<UniqueSymbol, Arc<ModuleShape>>,
     /// Pre-compiled external dependency module shapes keyed by synthetic wrapper
-    /// parameter name (`__kikko_dep_*` / `<name>#mod`).
-    external_shapes: HashMap<String, PortableModuleShape>,
+    /// parameter name (`__kikko_dep_*` / `<name>#mod`), paired with whether
+    /// `bind_external_wrapper_shapes` should eagerly lower the shape into
+    /// `module_shapes` (`false` for `OpenTopLevel` synthetic parameters whose
+    /// raw name can never be targeted by `use`).
+    external_shapes: HashMap<String, (Arc<PortableModuleShape>, bool)>,
     /// Explicitly marks whether the root AST is wrapped in a compiler-generated
     /// outer dependency/global lambda so user lambdas can never spoof wrappers.
     has_synthetic_outer_lambda: bool,
@@ -412,7 +415,7 @@ impl Hoister {
     pub(crate) fn hoist_with_external_shapes(
         tree: Spanned<CST>,
         symbols: HashMap<String, SharedSymbol>,
-        external_shapes: HashMap<String, PortableModuleShape>,
+        external_shapes: HashMap<String, (Arc<PortableModuleShape>, bool)>,
         has_synthetic_outer_lambda: bool,
     ) -> Result<(Spanned<SST>, Scope, HoistMeta, Option<PortableModuleShape>), Syntax> {
         let mut hoister = Hoister::new(symbols);
@@ -514,7 +517,7 @@ impl Hoister {
         // Include prelude exports from `external_shapes` so typos like `fliter`
         // suggest `filter` even under separate compilation where unreferenced
         // prelude bindings are not materialized into local scope.
-        for (dep_name, shape) in &self.external_shapes {
+        for (dep_name, (shape, _)) in &self.external_shapes {
             if dep_name.ends_with("prelude") {
                 for (exp_name, _) in &shape.exports {
                     if !exp_name.starts_with("__") && !exp_name.contains('#') {
@@ -612,7 +615,7 @@ impl Hoister {
                 let shared = self.symbol_table.name(unique);
                 let name = self.shared_names.get(&shared).cloned();
                 if let Some(name) = name {
-                    if let Some(p_shape) = self.external_shapes.get(&name).cloned() {
+                    if let Some((p_shape, true)) = self.external_shapes.get(&name).cloned() {
                         let shape = self.portable_to_shape(&p_shape, &name);
                         self.module_shapes.insert(*unique, shape);
                     }
@@ -2252,7 +2255,7 @@ impl Hoister {
                 && (self.module_pub_stack.iter().any(|outer| {
                     outer.declared_types.contains(local_name)
                         || outer.imported_types.contains_key(local_name)
-                }) || self.external_shapes.values().any(|s| {
+                }) || self.external_shapes.values().any(|(s, _)| {
                     s.type_exports.contains(local_name)
                         || s.exports.iter().any(|(n, _)| n == local_name)
                 }) || self.scopes.iter().any(|s| {
@@ -3047,7 +3050,7 @@ impl Hoister {
                     return Err(err);
                 }
             };
-            if is_top_wrapper && !self.external_shapes.is_empty() {
+            if is_top_wrapper && self.external_shapes.values().any(|(_, bind)| *bind) {
                 self.bind_external_wrapper_shapes(&arg.item);
             }
             frames.push((arg, is_top_wrapper, cur_span));

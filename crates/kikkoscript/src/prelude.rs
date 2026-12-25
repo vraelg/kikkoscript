@@ -116,102 +116,123 @@ pub const STD_SPEC_SOURCE: &str = include_str!("std_spec.kk");
 /// (`std.ii`), lazily loaded when a script references `std.ii` or `II` types.
 pub const STD_II_SOURCE: &str = include_str!("std_ii.kk");
 
+#[cfg(feature = "std")]
+macro_rules! cached_builtin_source {
+    ($src:expr, $label:expr) => {{
+        static SRC: std::sync::OnceLock<Arc<Source>> = std::sync::OnceLock::new();
+        Arc::clone(SRC.get_or_init(|| Source::builtin_std($src, $label)))
+    }};
+}
+
+#[cfg(not(feature = "std"))]
+macro_rules! cached_builtin_source {
+    ($src:expr, $label:expr) => {
+        Source::builtin_std($src, $label)
+    };
+}
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
-    Source::builtin_std(PRELUDE_SOURCE, "<prelude>")
+    cached_builtin_source!(PRELUDE_SOURCE, "<prelude>")
+}
+
+/// Returns a [`Source`] pointing to `<std>` with empty contents for synthetic
+/// `std` bundle spans.
+pub(crate) fn empty_std_source() -> Arc<Source> {
+    cached_builtin_source!("", "<std>")
 }
 
 /// Returns a [`Source`] pointing to `<std.concurrency>` containing
 /// [`STD_CONCURRENCY_SOURCE`].
 pub fn std_concurrency_source() -> Arc<Source> {
-    Source::builtin_std(STD_CONCURRENCY_SOURCE, "<std.concurrency>")
+    cached_builtin_source!(STD_CONCURRENCY_SOURCE, "<std.concurrency>")
 }
 
 /// Returns a [`Source`] pointing to `<std.json>` containing
 /// [`STD_JSON_SOURCE`].
 pub fn std_json_source() -> Arc<Source> {
-    Source::builtin_std(STD_JSON_SOURCE, "<std.json>")
+    cached_builtin_source!(STD_JSON_SOURCE, "<std.json>")
 }
 
 /// Returns a [`Source`] pointing to `<std.par>` containing [`STD_PAR_SOURCE`].
 pub fn std_par_source() -> Arc<Source> {
-    Source::builtin_std(STD_PAR_SOURCE, "<std.par>")
+    cached_builtin_source!(STD_PAR_SOURCE, "<std.par>")
 }
 
 /// Returns a [`Source`] pointing to `<std.os>` containing [`STD_OS_SOURCE`].
 pub fn std_os_source() -> Arc<Source> {
-    Source::builtin_std(STD_OS_SOURCE, "<std.os>")
+    cached_builtin_source!(STD_OS_SOURCE, "<std.os>")
 }
 
 /// Returns a [`Source`] pointing to `<std.stream>` containing
 /// [`STD_STREAM_SOURCE`].
 pub fn std_stream_source() -> Arc<Source> {
-    Source::builtin_std(STD_STREAM_SOURCE, "<std.stream>")
+    cached_builtin_source!(STD_STREAM_SOURCE, "<std.stream>")
 }
 
 /// Returns a [`Source`] pointing to `<std.ord>` containing [`STD_ORD_SOURCE`].
 pub fn std_ord_source() -> Arc<Source> {
-    Source::builtin_std(STD_ORD_SOURCE, "<std.ord>")
+    cached_builtin_source!(STD_ORD_SOURCE, "<std.ord>")
 }
 
 /// Returns a [`Source`] pointing to `<std.net>` containing [`STD_NET_SOURCE`].
 pub fn std_net_source() -> Arc<Source> {
-    Source::builtin_std(STD_NET_SOURCE, "<std.net>")
+    cached_builtin_source!(STD_NET_SOURCE, "<std.net>")
 }
 
 /// Returns a [`Source`] pointing to `<std.grammar>` containing [`STD_GRAMMAR_SOURCE`].
 pub fn std_grammar_source() -> Arc<Source> {
-    Source::builtin_std(STD_GRAMMAR_SOURCE, "<std.grammar>")
+    cached_builtin_source!(STD_GRAMMAR_SOURCE, "<std.grammar>")
 }
 
 /// Returns a [`Source`] pointing to `<std.map>` containing [`STD_MAP_SOURCE`].
 pub fn std_map_source() -> Arc<Source> {
-    Source::builtin_std(STD_MAP_SOURCE, "<std.map>")
+    cached_builtin_source!(STD_MAP_SOURCE, "<std.map>")
 }
 
 /// Returns a [`Source`] pointing to `<std.supervisor>` containing [`STD_SUPERVISOR_SOURCE`].
 pub fn std_supervisor_source() -> Arc<Source> {
-    Source::builtin_std(STD_SUPERVISOR_SOURCE, "<std.supervisor>")
+    cached_builtin_source!(STD_SUPERVISOR_SOURCE, "<std.supervisor>")
 }
 
 /// Returns a [`Source`] pointing to `<std.io>` containing [`STD_IO_SOURCE`].
 pub fn std_io_source() -> Arc<Source> {
-    Source::builtin_std(STD_IO_SOURCE, "<std.io>")
+    cached_builtin_source!(STD_IO_SOURCE, "<std.io>")
 }
 
 /// Returns a [`Source`] pointing to `<std.cli>` containing [`STD_CLI_SOURCE`].
 pub fn std_cli_source() -> Arc<Source> {
-    Source::builtin_std(STD_CLI_SOURCE, "<std.cli>")
+    cached_builtin_source!(STD_CLI_SOURCE, "<std.cli>")
 }
 
 /// Returns a [`Source`] pointing to `<std.term>` containing [`STD_TERM_SOURCE`].
 pub fn std_term_source() -> Arc<Source> {
-    Source::builtin_std(STD_TERM_SOURCE, "<std.term>")
+    cached_builtin_source!(STD_TERM_SOURCE, "<std.term>")
 }
 
 /// Returns a [`Source`] pointing to `<std.path>` containing [`STD_PATH_SOURCE`].
 pub fn std_path_source() -> Arc<Source> {
-    Source::builtin_std(STD_PATH_SOURCE, "<std.path>")
+    cached_builtin_source!(STD_PATH_SOURCE, "<std.path>")
 }
 
 /// Returns a [`Source`] pointing to `<std.fmt>` containing [`STD_FMT_SOURCE`].
 pub fn std_fmt_source() -> Arc<Source> {
-    Source::builtin_std(STD_FMT_SOURCE, "<std.fmt>")
+    cached_builtin_source!(STD_FMT_SOURCE, "<std.fmt>")
 }
 
 /// Returns a [`Source`] pointing to `<std.pred>` containing [`STD_PRED_SOURCE`].
 pub fn std_pred_source() -> Arc<Source> {
-    Source::builtin_std(STD_PRED_SOURCE, "<std.pred>")
+    cached_builtin_source!(STD_PRED_SOURCE, "<std.pred>")
 }
 
 /// Returns a [`Source`] pointing to `<std.spec>` containing [`STD_SPEC_SOURCE`].
 pub fn std_spec_source() -> Arc<Source> {
-    Source::builtin_std(STD_SPEC_SOURCE, "<std.spec>")
+    cached_builtin_source!(STD_SPEC_SOURCE, "<std.spec>")
 }
 
 /// Returns a [`Source`] pointing to `<std.ii>` containing [`STD_II_SOURCE`].
 pub fn std_ii_source() -> Arc<Source> {
-    Source::builtin_std(STD_II_SOURCE, "<std.ii>")
+    cached_builtin_source!(STD_II_SOURCE, "<std.ii>")
 }
 
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
@@ -608,272 +629,240 @@ impl StdNeeds {
     }
 }
 
-/// Returns `true` if `tokens` references `std.<submod>` (e.g.
-/// `use std.concurrency.{..}` or `std.json.parse`).
-fn tokens_reference_std_submod(tokens: &Spanned<Tokens>, submod: &str) -> bool {
+/// Detects lazily required built-in `std.*` submodules in a single linear pass
+/// over `tokens.item`.
+pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
     let toks = &tokens.item;
-    for win in toks.windows(3) {
-        if matches!(&win[0].item, Token::Iden(a) if a == "std")
-            && matches!(&win[1].item, Token::Op(op, _) if op == ".")
-            && matches!(&win[2].item, Token::Iden(b) if b == submod)
-        {
-            return true;
+    let mut needs = StdNeeds::default();
+    for (i, tok) in toks.iter().enumerate() {
+        match &tok.item {
+            Token::Iden(id) => {
+                match id.as_str() {
+                    "std" => {
+                        if let (Some(t1), Some(t2)) = (toks.get(i + 1), toks.get(i + 2)) {
+                            if matches!(&t1.item, Token::Op(op, _) if op == ".") {
+                                if let Token::Iden(submod) = &t2.item {
+                                    match submod.as_str() {
+                                        "concurrency" => needs.concurrency = true,
+                                        "json" => needs.json = true,
+                                        "par" => needs.par = true,
+                                        "os" => needs.os = true,
+                                        "stream" => needs.stream = true,
+                                        "ord" => needs.ord = true,
+                                        "net" => needs.net = true,
+                                        "grammar" => needs.grammar = true,
+                                        "map" => needs.map = true,
+                                        "supervisor" => needs.supervisor = true,
+                                        "io" => needs.io = true,
+                                        "cli" => needs.cli = true,
+                                        "term" => needs.term = true,
+                                        "path" => needs.path = true,
+                                        "fmt" => needs.fmt = true,
+                                        "pred" => needs.pred = true,
+                                        "spec" => needs.spec = true,
+                                        "ii" => needs.ii = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "json-parse"
+                    | "json-parse-exact"
+                    | "json-parse-strict"
+                    | "json-parse-exact-strict"
+                    | "json-stringify"
+                    | "json-stringify-pretty" => {
+                        needs.json = true;
+                    }
+                    "ii-parse"
+                    | "ii-stringify"
+                    | "ii-stringify-pretty"
+                    | "ii-try-stringify"
+                    | "ii-try-stringify-pretty"
+                    | "ii-format" => {
+                        needs.ii = true;
+                    }
+                    "grammar" | "actions" | "grammar-trace" | "__grammar-group-made" => {
+                        needs.grammar = true;
+                    }
+                    s if s.starts_with("grammar-parse") || s.starts_with("__grammar-typed-") => {
+                        needs.grammar = true;
+                    }
+                    _ => {}
+                }
+            }
+            Token::Label(l) => match l.as_str() {
+                "Json"
+                | "Json-Null"
+                | "Json-Bool"
+                | "Json-Int"
+                | "Json-Num"
+                | "Json-Float"
+                | "Json-Rat"
+                | "Json-Str"
+                | "Json-Arr"
+                | "Json-Obj" => {
+                    needs.json = true;
+                }
+                "II"
+                | "II-Unit"
+                | "II-Bool"
+                | "II-Int"
+                | "II-Rat"
+                | "II-Float"
+                | "II-Str"
+                | "II-Keyword"
+                | "II-List"
+                | "II-Map"
+                | "II-Set"
+                | "II-Record"
+                | "II-Some"
+                | "II-None"
+                | "II-Tag" => {
+                    needs.ii = true;
+                }
+                "Exec-Proc"
+                | "Exec-Shell"
+                | "Exec"
+                | "Proc-Req"
+                | "Proc-Output"
+                | "Proc-Error"
+                | "Proc-Denied"
+                | "Proc-Spawn-Failed"
+                | "Proc-Timeout"
+                | "Proc-Output-Limit"
+                | "Proc-Io-Error"
+                | "Fs-Entry-Kind"
+                | "Fs-File"
+                | "Fs-Dir"
+                | "Fs-Symlink"
+                | "Fs-Fifo"
+                | "Fs-Socket"
+                | "Fs-Char-Dev"
+                | "Fs-Block-Dev"
+                | "Fs-Other"
+                | "Fs-Stat"
+                | "Os-Uid-Info"
+                | "Dir-Cap"
+                | "Dir-Lookup"
+                | "Dir-Caps"
+                | "Dir-Write-Bytes-Sync"
+                | "Dir-Open-Sub"
+                | "Dir-Downgrade-Ro"
+                | "Dir-Stat"
+                | "Dir-Walk"
+                | "Dir-Readlink"
+                | "Dir-Sha256-Hex"
+                | "Mktemp-Dir"
+                | "Dir-Path"
+                | "Dir-Write-Req"
+                | "Dir-Mode-Req"
+                | "Interactive-Proc-Req"
+                | "Dir-Symlink-Req"
+                | "Dir-Rename-Req" => {
+                    needs.os = true;
+                }
+                "Tcp-Read"
+                | "Tcp-Data"
+                | "Tcp-Eof"
+                | "Tcp-Would-Block"
+                | "Tcp-Err"
+                | "Tcp-Target"
+                | "Tcp-Write-Req"
+                | "Tcp-Read-Req" => {
+                    needs.net = true;
+                }
+                "Parse-Node"
+                | "Span-Node"
+                | "Parse-Error"
+                | "Grammar-Opts"
+                | "Action-Ctx"
+                | "Span-Action-Ctx"
+                | "Action-Env-Ctx" => {
+                    needs.grammar = true;
+                }
+                "Map-Select-Spec" | "Map-Selected" | "Map-Selected-All" => {
+                    needs.map = true;
+                }
+                "Stream-Step" | "Sink" => {
+                    needs.stream = true;
+                }
+                "Ord-Spec" => {
+                    needs.ord = true;
+                }
+                "Restart-Strategy"
+                | "One-For-One"
+                | "One-For-All"
+                | "Rest-For-One"
+                | "Child-Policy"
+                | "Permanent"
+                | "Transient"
+                | "Temporary"
+                | "Child-Spec"
+                | "Supervisor-Opts"
+                | "Child-Outcome"
+                | "Child-Ok"
+                | "Child-Failed"
+                | "Child-Cancelled"
+                | "Supervisor-Report" => {
+                    needs.supervisor = true;
+                }
+                "Flag-Spec"
+                | "Opt-Spec"
+                | "Arg-Spec"
+                | "Cmd-Info"
+                | "Cmd-Spec"
+                | "Parsed-Cli"
+                | "Cli-Outcome"
+                | "Cli-Ok"
+                | "Cli-Help"
+                | "Cli-Version"
+                | "Cli-Err" => {
+                    needs.cli = true;
+                }
+                "Term-Key"
+                | "Term-Event"
+                | "Key-Char"
+                | "Key-Enter"
+                | "Key-Esc"
+                | "Key-Tab"
+                | "Key-Backtab"
+                | "Key-Backspace"
+                | "Key-Delete"
+                | "Key-Up"
+                | "Key-Down"
+                | "Key-Left"
+                | "Key-Right"
+                | "Key-Home"
+                | "Key-End"
+                | "Key-Page-Up"
+                | "Key-Page-Down"
+                | "Key-Ctrl"
+                | "Key-Alt"
+                | "Key-F"
+                | "Key-Unknown"
+                | "Ev-Key"
+                | "Ev-Resize"
+                | "Ev-Timeout"
+                | "Ev-Eof" => {
+                    needs.term = true;
+                }
+                "Int-Range" => {
+                    needs.pred = true;
+                }
+                "Spec" | "Spec-Problem" | "Spec-Report" | "Keys-Spec" => {
+                    needs.spec = true;
+                }
+                "Read-Password" => {
+                    needs.io = true;
+                }
+                _ => {}
+            },
+            _ => {}
         }
     }
-    false
-}
-
-pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
-    let uses_os_type_or_effect = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Exec-Proc"
-                        | "Exec-Shell"
-                        | "Exec"
-                        | "Proc-Req"
-                        | "Proc-Output"
-                        | "Proc-Error"
-                        | "Proc-Denied"
-                        | "Proc-Spawn-Failed"
-                        | "Proc-Timeout"
-                        | "Proc-Output-Limit"
-                        | "Proc-Io-Error"
-                        | "Fs-Entry-Kind"
-                        | "Fs-File"
-                        | "Fs-Dir"
-                        | "Fs-Symlink"
-                        | "Fs-Fifo"
-                        | "Fs-Socket"
-                        | "Fs-Char-Dev"
-                        | "Fs-Block-Dev"
-                        | "Fs-Other"
-                        | "Fs-Stat"
-                        | "Os-Uid-Info"
-                        | "Dir-Cap"
-                        | "Dir-Lookup"
-                        | "Dir-Caps"
-                        | "Dir-Write-Bytes-Sync"
-                        | "Dir-Open-Sub"
-                        | "Dir-Downgrade-Ro"
-                        | "Dir-Stat"
-                        | "Dir-Walk"
-                        | "Dir-Readlink"
-                        | "Dir-Sha256-Hex"
-                        | "Mktemp-Dir"
-                        | "Dir-Path"
-                        | "Dir-Write-Req"
-                        | "Dir-Mode-Req"
-                        | "Interactive-Proc-Req"
-                        | "Dir-Symlink-Req"
-                        | "Dir-Rename-Req"
-                )
-        )
-    });
-    let uses_net_type_or_effect = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Tcp-Read"
-                        | "Tcp-Data"
-                        | "Tcp-Eof"
-                        | "Tcp-Would-Block"
-                        | "Tcp-Err"
-                        | "Tcp-Target"
-                        | "Tcp-Write-Req"
-                        | "Tcp-Read-Req"
-                )
-        )
-    });
-    let uses_grammar_type_or_kw = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Parse-Node"
-                        | "Span-Node"
-                        | "Parse-Error"
-                        | "Grammar-Opts"
-                        | "Action-Ctx"
-                        | "Span-Action-Ctx"
-                        | "Action-Env-Ctx"
-                )
-        ) || matches!(
-            &t.item,
-            Token::Iden(id)
-                if id == "grammar"
-                    || id == "actions"
-                    || id.starts_with("grammar-parse")
-                    || id == "grammar-trace"
-                    || id == "__grammar-group-made"
-                    || id.starts_with("__grammar-typed-")
-        )
-    });
-    let uses_map_type = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Map-Select-Spec" | "Map-Selected" | "Map-Selected-All"
-                )
-        )
-    });
-    let uses_stream_type = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l) if matches!(l.as_str(), "Stream-Step" | "Sink")
-        )
-    });
-    let uses_ord_type = tokens
-        .item
-        .iter()
-        .any(|t| matches!(&t.item, Token::Label(l) if l == "Ord-Spec"));
-    let uses_supervisor_type = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Restart-Strategy"
-                        | "One-For-One"
-                        | "One-For-All"
-                        | "Rest-For-One"
-                        | "Child-Policy"
-                        | "Permanent"
-                        | "Transient"
-                        | "Temporary"
-                        | "Child-Spec"
-                        | "Supervisor-Opts"
-                        | "Child-Outcome"
-                        | "Child-Ok"
-                        | "Child-Failed"
-                        | "Child-Cancelled"
-                        | "Supervisor-Report"
-                )
-        )
-    });
-    let uses_cli_type = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Flag-Spec"
-                        | "Opt-Spec"
-                        | "Arg-Spec"
-                        | "Cmd-Info"
-                        | "Cmd-Spec"
-                        | "Parsed-Cli"
-                        | "Cli-Outcome"
-                        | "Cli-Ok"
-                        | "Cli-Help"
-                        | "Cli-Version"
-                        | "Cli-Err"
-                )
-        )
-    });
-    let uses_term_type = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Term-Key"
-                        | "Term-Event"
-                        | "Key-Char"
-                        | "Key-Enter"
-                        | "Key-Esc"
-                        | "Key-Tab"
-                        | "Key-Backtab"
-                        | "Key-Backspace"
-                        | "Key-Delete"
-                        | "Key-Up"
-                        | "Key-Down"
-                        | "Key-Left"
-                        | "Key-Right"
-                        | "Key-Home"
-                        | "Key-End"
-                        | "Key-Page-Up"
-                        | "Key-Page-Down"
-                        | "Key-Ctrl"
-                        | "Key-Alt"
-                        | "Key-F"
-                        | "Key-Unknown"
-                        | "Ev-Key"
-                        | "Ev-Resize"
-                        | "Ev-Timeout"
-                        | "Ev-Eof"
-                )
-        )
-    });
-    let uses_pred_type = tokens
-        .item
-        .iter()
-        .any(|t| matches!(&t.item, Token::Label(l) if l == "Int-Range"));
-    let uses_spec_type = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "Spec" | "Spec-Problem" | "Spec-Report" | "Keys-Spec"
-                )
-        )
-    });
-    let uses_io_effect = tokens
-        .item
-        .iter()
-        .any(|t| matches!(&t.item, Token::Label(l) if l.as_str() == "Read-Password"));
-    let uses_ii_type = tokens.item.iter().any(|t| {
-        matches!(
-            &t.item,
-            Token::Label(l)
-                if matches!(
-                    l.as_str(),
-                    "II" | "II-Unit"
-                        | "II-Bool"
-                        | "II-Int"
-                        | "II-Rat"
-                        | "II-Float"
-                        | "II-Str"
-                        | "II-Keyword"
-                        | "II-List"
-                        | "II-Map"
-                        | "II-Set"
-                        | "II-Record"
-                        | "II-Some"
-                        | "II-None"
-                        | "II-Tag"
-                )
-        )
-    });
-    StdNeeds {
-        concurrency: tokens_reference_std_submod(tokens, "concurrency"),
-        json: tokens_reference_std_submod(tokens, "json"),
-        par: tokens_reference_std_submod(tokens, "par"),
-        os: tokens_reference_std_submod(tokens, "os") || uses_os_type_or_effect,
-        stream: tokens_reference_std_submod(tokens, "stream") || uses_stream_type,
-        ord: tokens_reference_std_submod(tokens, "ord") || uses_ord_type,
-        net: tokens_reference_std_submod(tokens, "net") || uses_net_type_or_effect,
-        grammar: tokens_reference_std_submod(tokens, "grammar") || uses_grammar_type_or_kw,
-        map: tokens_reference_std_submod(tokens, "map") || uses_map_type,
-        supervisor: tokens_reference_std_submod(tokens, "supervisor") || uses_supervisor_type,
-        io: tokens_reference_std_submod(tokens, "io") || uses_io_effect,
-        cli: tokens_reference_std_submod(tokens, "cli") || uses_cli_type,
-        term: tokens_reference_std_submod(tokens, "term") || uses_term_type,
-        path: tokens_reference_std_submod(tokens, "path"),
-        fmt: tokens_reference_std_submod(tokens, "fmt"),
-        pred: tokens_reference_std_submod(tokens, "pred") || uses_pred_type,
-        spec: tokens_reference_std_submod(tokens, "spec") || uses_spec_type,
-        ii: tokens_reference_std_submod(tokens, "ii") || uses_ii_type,
-    }
-    .with_transitive()
+    needs.with_transitive()
 }
 
 fn module_std_needs(module: &Module) -> StdNeeds {
@@ -1011,18 +1000,29 @@ pub(crate) fn merge_macro_modules(dst: &mut MacroModule, src: &MacroModule) {
 }
 
 /// Builds the combined inherited [`MacroModule`] from an optional prelude
-/// [`ModuleInterface`] and any lazily loaded built-in `std.*` modules.
-pub(crate) fn build_inherited_macros_from_iface(
-    prelude_iface: Option<&ModuleInterface>,
+/// [`ModuleInterface`] and any lazily loaded built-in `std.*` modules,
+/// borrowing `&prelude_iface.macros` directly whenever `std_mods` contribute
+/// no macros.
+pub(crate) fn build_inherited_macros_from_iface<'a>(
+    prelude_iface: Option<&'a ModuleInterface>,
     std_mods: &[(StdMod, Arc<CompiledModule>)],
-) -> MacroModule {
+) -> alloc::borrow::Cow<'a, MacroModule> {
+    let std_has_macros = std_mods
+        .iter()
+        .any(|(_, cm)| !cm.interface.macros.macros.is_empty() || !cm.interface.macros.submodules.is_empty());
+    if !std_has_macros {
+        if let Some(p) = prelude_iface {
+            return alloc::borrow::Cow::Borrowed(&p.macros);
+        }
+        return alloc::borrow::Cow::Owned(MacroModule::default());
+    }
     let mut macros = prelude_iface.map(|p| p.macros.clone()).unwrap_or_default();
     for (_, cm) in std_mods {
         if !cm.interface.macros.macros.is_empty() || !cm.interface.macros.submodules.is_empty() {
             merge_macro_modules(&mut macros, &cm.interface.macros);
         }
     }
-    macros
+    alloc::borrow::Cow::Owned(macros)
 }
 
 /// Builds the combined inherited [`MacroModule`] from an optional pre-compiled
@@ -1031,7 +1031,7 @@ pub(crate) fn build_inherited_macros(
     prelude_mod: Option<&CompiledModule>,
     std_mods: &[(StdMod, Arc<CompiledModule>)],
 ) -> MacroModule {
-    build_inherited_macros_from_iface(prelude_mod.map(|p| &p.interface), std_mods)
+    build_inherited_macros_from_iface(prelude_mod.map(|p| &p.interface), std_mods).into_owned()
 }
 
 /// Expands and parses [`PRELUDE_SOURCE`] into its AST statements and exported
@@ -1489,12 +1489,13 @@ pub(crate) fn build_std_bundle_interface(
         shape_exports.push((sub_name.to_string(), sub_shape));
     }
 
-    bundle.shape = PortableModuleShape {
+    bundle.shape = Arc::new(PortableModuleShape {
         exports: shape_exports,
         type_exports: BTreeSet::new(),
         internal_origins: BTreeMap::new(),
-    };
+    });
     bundle.is_pure_init = all_pure;
+    bundle.refresh_elab_summary();
     bundle
 }
 
