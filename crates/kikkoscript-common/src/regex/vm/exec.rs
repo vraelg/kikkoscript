@@ -33,9 +33,10 @@ use crate::{
     regex::{
         ast::{sanitize_display_snippet, QuantMode, RegexFlags},
         types::{
-            format_found_at, line_col_at, GrammarOptions, HighlightSpan, ParseError,
-            ParseErrorKind, RegexRuntimeError, RuleId, SliceContext, SpanNode, TraceEvent,
-            TraceEventKind, DEFAULT_MAX_RULE_DEPTH,
+            format_found_at, line_col_at, DfaFallbackReason, DfaSiteInspectKind, DfaTelemetry,
+            FlatCap, FlatCst, FlatCstNode, GrammarOptions, HighlightSpan, ParseError,
+            ParseErrorKind, RegexRuntimeError, RuleId, SliceContext, TraceEvent, TraceEventKind,
+            DEFAULT_MAX_RULE_DEPTH, FLAT_ALIAS_NONE,
         },
     },
     unicode::{
@@ -75,6 +76,21 @@ pub(super) fn vec_push_delta_bytes<T>(v: &Vec<T>) -> usize {
         new_cap.saturating_sub(cap).saturating_mul(core::mem::size_of::<T>())
     } else {
         0
+    }
+}
+
+#[inline]
+fn vec_extend_delta_bytes<T>(v: &Vec<T>, add: usize) -> usize {
+    if add == 0 {
+        return 0;
+    }
+    let needed = v.len().saturating_add(add);
+    let cap = v.capacity();
+    if needed <= cap {
+        0
+    } else {
+        let new_cap = cap.saturating_mul(2).max(needed).max(4);
+        new_cap.saturating_sub(cap).saturating_mul(core::mem::size_of::<T>())
     }
 }
 
@@ -159,7 +175,7 @@ impl VmLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Mark {
     cap_len: u32, pos_len: u32, next_pos_scope: u32, child_len: u32,
-    alias_undo_len: u32, span_len: u32, cap_start_override: usize, cap_end_override: usize,
+    alias_undo_len: u32, span_or_cst_len: u32, cap_start_override: usize, cap_end_override: usize,
 }
 
 impl Mark {
@@ -232,8 +248,20 @@ struct AltFrame {
 #[derive(Debug, Clone)] struct ConjPureCheckState { driver_fidx: usize, table_id: u32, idx: u32, start_pos: usize, target_end: usize, mark: Mark, heights: OpenStackHeights }
 #[derive(Debug, Clone)] struct ConjExactState { driver_fidx: usize, table_id: u32, idx: u32, start_pos: usize, target_end: usize, mark: Mark, hit_target: bool, downstream_override: Option<MatchSignal>, orig_suppress: usize }
 #[derive(Debug, Clone)] struct ConjDriverZeroState { table_id: u32, start_pos: usize, mark: Mark, orig_suppress: usize, own_ratchet_abort: bool, downstream_override: Option<MatchSignal>, diag: Option<SavedDiag> }
-#[derive(Debug, Clone, Default)] struct TrailBackup { caps: Vec<(u32, usize, usize)>, pos: Vec<PosEntry>, children: Vec<SpanNode>, alias_undo: Vec<usize>, spans: Vec<HighlightSpan>, cs: Option<usize>, ce: Option<usize> }
-#[derive(Debug, Clone)] struct ConjNonZeroState { table_id: u32, driver_idx: u32, start_pos: usize, mark: Mark, orig_suppress: usize, orig_trace: bool, seen_ends: BTreeSet<usize>, exact_override: Option<MatchSignal>, own_ratchet_abort: bool, diag: Option<SavedDiag>, pre_driver_furthest: Option<(usize, u32, OptExpected)>, saved: TrailBackup, replaying_trace: bool, post_replay: Option<(MatchSignal, SavedFullDiag, u64)> }
+#[derive(Debug, Clone, Default)]
+struct TrailBackup {
+    caps: Vec<(u32, usize, usize)>,
+    pos: Vec<PosEntry>,
+    child_stage: Vec<u32>,
+    cst_nodes: Vec<FlatCstNode>,
+    cst_child_refs: Vec<u32>,
+    cst_caps: Vec<FlatCap>,
+    alias_undo: Vec<u32>,
+    spans: Vec<HighlightSpan>,
+    cs: Option<usize>,
+    ce: Option<usize>,
+}
+#[derive(Debug, Clone)] struct ConjNonZeroState { table_id: u32, driver_idx: u32, start_pos: usize, mark: Mark, orig_suppress: usize, orig_trace: bool, seen_ends: BTreeSet<usize>, exact_override: Option<MatchSignal>, own_ratchet_abort: bool, diag: Option<SavedDiag>, pre_driver_furthest: Option<(usize, u32, OptExpected)>, saved: Option<Box<TrailBackup>>, replaying_trace: bool, post_replay: Option<(MatchSignal, SavedFullDiag, u64)> }
 #[derive(Debug, Clone)] struct LookaheadState { positive: bool, start_pos: usize, join_pc: Pc, mark: Mark, saved_match_end: usize, heights: OpenStackHeights, diag: Option<SavedDiag> }
 
 #[derive(Debug, Clone)]
@@ -291,7 +319,8 @@ pub(in crate::regex) struct VmScratch {
     sub_open: Vec<usize>, alt_open: Vec<usize>, pos_open: Vec<PosOpenEntry>,
     named_open: Vec<NamedOpenEntry>, flags_open: Vec<(RegexFlags, RegexFlags)>,
     pub(super) cap_trail: Vec<(u32, usize, usize)>, pub(super) pos_trail: Vec<PosEntry>,
-    pub(super) child_trail: Vec<SpanNode>, alias_undo: Vec<usize>,
+    pub(super) child_stage: Vec<u32>, pub(super) cst_nodes: Vec<FlatCstNode>,
+    pub(super) cst_child_refs: Vec<u32>, pub(super) cst_caps: Vec<FlatCap>, alias_undo: Vec<u32>,
     pub(super) span_trail: Vec<HighlightSpan>, pub(super) param_stack: Vec<Option<Arc<[String]>>>,
     pub(super) ltm_scratch: LtmScratch, pub(super) dfa_scratch: Option<Box<DfaScratch>>,
     #[allow(clippy::vec_box)] quant_greedy_pool: Vec<Box<QuantGreedyState>>,
@@ -308,7 +337,8 @@ impl VmScratch {
         self.alt_stack.clear(); self.alt_diag_stack.clear(); self.ranked_buf.clear();
         self.scored_buf.clear(); self.quant_ratchet_stack.clear(); self.lookahead_stack.clear();
         self.sub_open.clear(); self.alt_open.clear(); self.pos_open.clear(); self.named_open.clear();
-        self.flags_open.clear(); self.cap_trail.clear(); self.pos_trail.clear(); self.child_trail.clear();
+        self.flags_open.clear(); self.cap_trail.clear(); self.pos_trail.clear();
+        self.child_stage.clear(); self.cst_nodes.clear(); self.cst_child_refs.clear(); self.cst_caps.clear();
         self.alias_undo.clear();
         if let Some(ds) = self.dfa_scratch.as_mut() { ds.clear_attempt(); }
         if clear_spans { self.span_trail.clear(); }
@@ -333,8 +363,11 @@ impl VmScratch {
         total = total.saturating_add(self.flags_open.capacity().saturating_mul(core::mem::size_of::<(RegexFlags, RegexFlags)>()));
         total = total.saturating_add(self.cap_trail.capacity().saturating_mul(core::mem::size_of::<(u32, usize, usize)>()));
         total = total.saturating_add(self.pos_trail.capacity().saturating_mul(core::mem::size_of::<PosEntry>()));
-        total = total.saturating_add(self.child_trail.capacity().saturating_mul(core::mem::size_of::<SpanNode>()));
-        total = total.saturating_add(self.alias_undo.capacity().saturating_mul(core::mem::size_of::<usize>()));
+        total = total.saturating_add(self.child_stage.capacity().saturating_mul(core::mem::size_of::<u32>()));
+        total = total.saturating_add(self.cst_nodes.capacity().saturating_mul(core::mem::size_of::<FlatCstNode>()));
+        total = total.saturating_add(self.cst_child_refs.capacity().saturating_mul(core::mem::size_of::<u32>()));
+        total = total.saturating_add(self.cst_caps.capacity().saturating_mul(core::mem::size_of::<FlatCap>()));
+        total = total.saturating_add(self.alias_undo.capacity().saturating_mul(core::mem::size_of::<u32>()));
         total = total.saturating_add(self.span_trail.capacity().saturating_mul(core::mem::size_of::<HighlightSpan>()));
         total = total.saturating_add(self.param_stack.capacity().saturating_mul(core::mem::size_of::<Option<Arc<[String]>>>()));
         let cp_elem = core::mem::size_of::<(usize, Mark)>();
@@ -394,13 +427,15 @@ pub(super) fn is_rule_transparent(mask: Option<&[u64]>, rule_id: RuleId) -> bool
 /// Non-recursive explicit heap-stack bytecode VM executing [`BytecodeModule`].
 pub(super) struct Vm<'a> {
     pub(super) module: &'a BytecodeModule, pub(super) input: &'a str, pub(super) match_end: usize,
-    pub(super) flags: RegexFlags, pub(super) step_budget: usize, pub(super) max_depth: usize,
+    pub(super) flags: RegexFlags, pub(super) step_budget: usize, pub(super) initial_step_budget: usize,
+    pub(super) max_depth: usize,
     pub(super) rule_depth: usize, pub(super) alloc_budget: usize, pub(super) alloc_used: usize,
     pub(super) slice_ctx: SliceContext, pub(super) max_lookbehind_bytes: Option<usize>,
     pub(super) current_rule_id: RuleId, pub(super) pos_base: usize, pub(super) cap_base: usize,
     active_pos_scope: u32, next_pos_scope: u32, record_pos_in_flat: bool, record_named_in_flat: bool,
     cap_start_override: Option<usize>, cap_end_override: Option<usize>,
-    pub(super) trace: Vec<TraceEvent>, pub(super) furthest_pos: usize,
+    pub(super) trace: Vec<TraceEvent>, pub(super) telemetry: Option<Box<DfaTelemetry>>,
+    pub(super) furthest_pos: usize,
     furthest_rule: u32, furthest_expected: OptExpected,
     pub(super) committed_fail: Option<CommittedFail>, pub(super) goal_fail: Option<SharedGoalFail>,
     goal_fail_seq: u64, commit_guard_count: u32, pub(super) suppress_failures: usize, pub(super) trace_enabled: bool,
@@ -425,15 +460,35 @@ impl<'a> Vm<'a> {
         let rm = module.rule(start_rule);
         Vm {
             module, input, match_end: input.len(), flags: rm.flags, step_budget: limits.step_budget,
+            initial_step_budget: limits.step_budget,
             max_depth: limits.max_depth, rule_depth: 0, alloc_budget: limits.alloc_budget, alloc_used: 0,
             slice_ctx: SliceContext::full_document(), max_lookbehind_bytes: None, current_rule_id: start_rule,
             pos_base: 0, cap_base: 0, active_pos_scope: 0, next_pos_scope: 1,
             record_pos_in_flat: rm.has_backrefs, record_named_in_flat: rm.has_named_backrefs,
-            cap_start_override: None, cap_end_override: None, trace: Vec::new(),
+            cap_start_override: None, cap_end_override: None, trace: Vec::new(), telemetry: None,
             furthest_pos: 0, furthest_rule: rm.name_id, furthest_expected: None,
             committed_fail: None, goal_fail: None, goal_fail_seq: 0, commit_guard_count: 0, suppress_failures: 0,
             trace_enabled: mode.trace, diag_enabled: mode.diag, flat_spans: mode.flat, record_spans: true,
             highlight_id_map: None, transparent_mask: None, sub_vm_depth: 0, s,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn steps_used(&self) -> usize {
+        self.initial_step_budget.saturating_sub(self.step_budget)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_telemetry_fallback(
+        &mut self,
+        site_kind: DfaSiteInspectKind,
+        offset: usize,
+        reason: DfaFallbackReason,
+    ) {
+        if let Some(t) = self.telemetry.as_deref_mut() {
+            let rule_name = self.module.str_at(self.module.rule(self.current_rule_id).name_id);
+            t.record_fallback(rule_name, site_kind, offset, reason);
         }
     }
 
@@ -474,7 +529,10 @@ impl<'a> Vm<'a> {
         shrink_vec_if_over(&mut self.s.flags_open, max_flat_bytes);
         shrink_vec_if_over(&mut self.s.cap_trail, max_flat_bytes);
         shrink_vec_if_over(&mut self.s.pos_trail, max_flat_bytes);
-        shrink_vec_if_over(&mut self.s.child_trail, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.child_stage, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.cst_nodes, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.cst_child_refs, max_flat_bytes);
+        shrink_vec_if_over(&mut self.s.cst_caps, max_flat_bytes);
         shrink_vec_if_over(&mut self.s.alias_undo, max_flat_bytes);
         shrink_vec_if_over(&mut self.s.span_trail, max_flat_bytes);
         shrink_vec_if_over(&mut self.s.param_stack, max_flat_bytes);
@@ -535,7 +593,8 @@ impl<'a> Vm<'a> {
         }
         if !self.s.frames.is_empty()
             || !self.s.cap_trail.is_empty()
-            || !self.s.child_trail.is_empty()
+            || !self.s.child_stage.is_empty()
+            || !self.s.cst_nodes.is_empty()
             || !self.s.alias_undo.is_empty()
         {
             self.s.clear_attempt(false, false);
@@ -562,7 +621,10 @@ impl<'a> Vm<'a> {
     }
 
     #[inline] pub(super) fn charge_alloc(&mut self, bytes: usize) -> Result<(), RegexRuntimeError> {
-        let next = self.alloc_used.saturating_add(bytes);
+        let next = self
+            .alloc_used
+            .checked_add(bytes)
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget))?;
         if next > self.alloc_budget { return Err(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget)); }
         self.alloc_used = next; Ok(())
     }
@@ -624,8 +686,13 @@ impl<'a> Vm<'a> {
     pub(super) fn mark(&self) -> Mark {
         Mark {
             cap_len: self.s.cap_trail.len() as u32, pos_len: self.s.pos_trail.len() as u32,
-            next_pos_scope: self.next_pos_scope, child_len: self.s.child_trail.len() as u32,
-            alias_undo_len: self.s.alias_undo.len() as u32, span_len: self.s.span_trail.len() as u32,
+            next_pos_scope: self.next_pos_scope, child_len: self.s.child_stage.len() as u32,
+            alias_undo_len: self.s.alias_undo.len() as u32,
+            span_or_cst_len: if self.flat_spans {
+                self.s.span_trail.len() as u32
+            } else {
+                self.s.cst_nodes.len() as u32
+            },
             cap_start_override: self.cap_start_override.unwrap_or(OVERRIDE_NONE),
             cap_end_override: self.cap_end_override.unwrap_or(OVERRIDE_NONE),
         }
@@ -634,8 +701,27 @@ impl<'a> Vm<'a> {
     #[inline]
     pub(super) fn rewind(&mut self, m: Mark) {
         self.s.cap_trail.truncate(m.cap_len as usize); self.s.pos_trail.truncate(m.pos_len as usize);
-        self.next_pos_scope = m.next_pos_scope; self.s.child_trail.truncate(m.child_len as usize);
-        self.s.alias_undo.truncate(m.alias_undo_len as usize); self.s.span_trail.truncate(m.span_len as usize);
+        self.next_pos_scope = m.next_pos_scope; self.s.child_stage.truncate(m.child_len as usize);
+        self.s.alias_undo.truncate(m.alias_undo_len as usize);
+        if self.flat_spans {
+            self.s.span_trail.truncate(m.span_or_cst_len as usize);
+        } else {
+            let n = m.span_or_cst_len as usize;
+            if n < self.s.cst_nodes.len() {
+                self.s.cst_nodes.truncate(n);
+                let (refs_len, caps_len) = if n == 0 {
+                    (0, 0)
+                } else {
+                    let last = self.s.cst_nodes[n - 1];
+                    (
+                        (last.first_child + last.child_count) as usize,
+                        (last.first_cap + last.cap_count) as usize,
+                    )
+                };
+                self.s.cst_child_refs.truncate(refs_len);
+                self.s.cst_caps.truncate(caps_len);
+            }
+        }
         self.cap_start_override = m.cap_start(); self.cap_end_override = m.cap_end();
     }
 
@@ -659,18 +745,135 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    #[inline]
-    fn push_child(&mut self, node: SpanNode) -> Result<(), RegexRuntimeError> {
-        check_u32_idx(self.s.child_trail.len())?;
-        self.charge_alloc(node.rule.len().saturating_add(128))?;
-        self.s.child_trail.push(node);
-        Ok(())
+    /// Compacts the live staged CST arena into a tight BFS-ordered [`FlatCst`]
+    /// where every node's children occupy contiguous `nodes[first_child .. +child_count]`
+    /// and every node's captures occupy contiguous `caps[first_cap .. +cap_count]`.
+    pub(super) fn finalize_flat_cst(
+        &mut self,
+        root_id: RuleId,
+        root_start: usize,
+        root_end: usize,
+    ) -> Result<FlatCst, RegexRuntimeError> {
+        let root_start_u32 = u32::try_from(root_start)
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let root_end_u32 = u32::try_from(root_end)
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let root_child_count = u32::try_from(self.s.child_stage.len())
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let root_cap_count = u32::try_from(self.s.cap_trail.len())
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let total_nodes = 1usize
+            .checked_add(self.s.cst_nodes.len())
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let total_caps = self
+            .s
+            .cap_trail
+            .len()
+            .checked_add(self.s.cst_caps.len())
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+
+        for &(_, cs, ce) in &self.s.cap_trail {
+            if cs > u32::MAX as usize || ce > u32::MAX as usize {
+                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+            }
+        }
+
+        let node_bytes = total_nodes
+            .checked_mul(core::mem::size_of::<FlatCstNode>())
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget))?;
+        let cap_bytes = total_caps
+            .checked_mul(core::mem::size_of::<FlatCap>())
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget))?;
+        let compact_bytes = node_bytes
+            .checked_add(cap_bytes)
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget))?;
+        self.charge_alloc(compact_bytes)?;
+
+        let mut out_nodes: Vec<FlatCstNode> = Vec::with_capacity(total_nodes);
+        let mut out_caps: Vec<FlatCap> = Vec::with_capacity(total_caps);
+
+        let mut compacted_items = 1usize; // root node
+        for i in 0..self.s.cap_trail.len() {
+            let (name_id, cs, ce) = self.s.cap_trail[i];
+            compacted_items = compacted_items.saturating_add(1);
+            if (compacted_items & 63) == 0 {
+                self.tick()?;
+            }
+            out_caps.push(FlatCap {
+                name_id,
+                start: cs as u32,
+                end: ce as u32,
+            });
+        }
+        out_nodes.push(FlatCstNode {
+            rule_id: root_id.0,
+            alias_id: FLAT_ALIAS_NONE,
+            start: root_start_u32,
+            end: root_end_u32,
+            first_child: 1,
+            child_count: root_child_count,
+            first_cap: 0,
+            cap_count: root_cap_count,
+        });
+        for &raw_idx in &self.s.child_stage {
+            out_nodes.push(self.s.cst_nodes[raw_idx as usize]);
+        }
+
+        let mut cursor = 1usize;
+        while cursor < out_nodes.len() {
+            let raw = out_nodes[cursor];
+            let prev_chunks = compacted_items >> 6;
+            compacted_items = compacted_items
+                .saturating_add(1)
+                .saturating_add(raw.cap_count as usize);
+            let ticks = (compacted_items >> 6).saturating_sub(prev_chunks);
+            if ticks > 0 {
+                self.tick_n(ticks)?;
+            }
+            let new_first_cap = out_caps.len() as u32;
+            if raw.cap_count > 0 {
+                let cs = raw.first_cap as usize;
+                let ce = cs + raw.cap_count as usize;
+                out_caps.extend_from_slice(&self.s.cst_caps[cs..ce]);
+            }
+            let new_first_child = out_nodes.len() as u32;
+            if raw.child_count > 0 {
+                let rs = raw.first_child as usize;
+                let re = rs + raw.child_count as usize;
+                for &child_raw_idx in &self.s.cst_child_refs[rs..re] {
+                    out_nodes.push(self.s.cst_nodes[child_raw_idx as usize]);
+                }
+            }
+            out_nodes[cursor].first_child = new_first_child;
+            out_nodes[cursor].first_cap = new_first_cap;
+            cursor += 1;
+        }
+
+        debug_assert_eq!(out_nodes.len(), total_nodes);
+        debug_assert_eq!(out_caps.len(), total_caps);
+
+        self.s.cap_trail.clear();
+        self.s.child_stage.clear();
+        self.s.cst_nodes.clear();
+        self.s.cst_child_refs.clear();
+        self.s.cst_caps.clear();
+        self.s.alias_undo.clear();
+
+        Ok(FlatCst {
+            nodes: out_nodes,
+            caps: out_caps,
+            root: 0,
+        })
     }
 
     #[inline]
-    pub(super) fn push_trace(&mut self, ev: TraceEvent) -> Result<(), RegexRuntimeError> {
+    pub(super) fn push_trace(&mut self, mut ev: TraceEvent) -> Result<(), RegexRuntimeError> {
         let cap_bytes = ev.captures.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()).saturating_add(48));
         self.charge_alloc(ev.rule.len().saturating_add(ev.detail.len()).saturating_add(cap_bytes).saturating_add(96))?;
+        ev.steps_used = self.steps_used();
+        ev.alloc_bytes = self.alloc_used;
         self.trace.push(ev);
         Ok(())
     }
@@ -679,18 +882,53 @@ impl<'a> Vm<'a> {
         let cap_bytes = self.s.cap_trail.iter().fold(0usize, |acc, &(k_id, s, e)| acc.saturating_add(self.module.str_at(k_id).len()).saturating_add(e.saturating_sub(s)).saturating_add(48));
         self.charge_alloc(rule.len().saturating_add(detail.len()).saturating_add(cap_bytes).saturating_add(96))?;
         let captures = self.s.cap_trail.iter().map(|&(k_id, s, e)| (self.module.str_at(k_id).to_string(), self.input[s..e].to_string())).collect();
-        self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail, captures });
+        let steps_used = self.steps_used();
+        let alloc_bytes = self.alloc_used;
+        self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail, captures, steps_used, alloc_bytes });
         Ok(())
     }
 
-    pub(super) fn push_trace_from_map(
-        &mut self, kind: TraceEventKind, rule: &str, depth: usize, offset: usize, end: usize,
-        sub_caps: &BTreeMap<String, (usize, usize)>,
+    pub(super) fn push_trace_from_cap_slice(
+        &mut self,
+        kind: TraceEventKind,
+        rule: &str,
+        depth: usize,
+        offset: usize,
+        end: usize,
+        cap_start: usize,
     ) -> Result<(), RegexRuntimeError> {
-        let cap_bytes = sub_caps.iter().fold(0usize, |acc, (k, &(s, e))| acc.saturating_add(k.len()).saturating_add(e.saturating_sub(s)).saturating_add(48));
-        self.charge_alloc(rule.len().saturating_add(end.saturating_sub(offset)).saturating_add(cap_bytes).saturating_add(96))?;
-        let captures = sub_caps.iter().map(|(k, &(s, e))| (k.clone(), self.input[s..e].to_string())).collect();
-        self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail: self.input[offset..end].to_string(), captures });
+        let slice = &self.s.cap_trail[cap_start..];
+        let cap_bytes = slice.iter().fold(0usize, |acc, &(k_id, s, e)| {
+            acc.saturating_add(self.module.str_at(k_id).len())
+                .saturating_add(e.saturating_sub(s))
+                .saturating_add(48)
+        });
+        self.charge_alloc(
+            rule.len()
+                .saturating_add(end.saturating_sub(offset))
+                .saturating_add(cap_bytes)
+                .saturating_add(96),
+        )?;
+        let mut captures = BTreeMap::new();
+        for &(k_id, s, e) in &self.s.cap_trail[cap_start..] {
+            captures.insert(
+                self.module.str_at(k_id).to_string(),
+                self.input[s..e].to_string(),
+            );
+        }
+        let steps_used = self.steps_used();
+        let alloc_bytes = self.alloc_used;
+        self.trace.push(TraceEvent {
+            kind,
+            rule: rule.to_string(),
+            depth,
+            offset,
+            end,
+            detail: self.input[offset..end].to_string(),
+            captures,
+            steps_used,
+            alloc_bytes,
+        });
         Ok(())
     }
 
@@ -1662,6 +1900,7 @@ impl<'a> Vm<'a> {
                 kind: TraceEventKind::Enter, rule: self.module.str_at(rule.name_id).to_string(),
                 depth: self.rule_depth + 1, offset: pos, end: pos,
                 detail: self.module.str_at(rule.source_id).to_string(), captures: BTreeMap::new(),
+                steps_used: 0, alloc_bytes: 0,
             })?;
         }
         if total_delta > 0 { self.charge_alloc(total_delta)?; }
@@ -1722,28 +1961,80 @@ impl<'a> Vm<'a> {
     #[inline(never)]
     fn finish_rule_call_cst(&mut self, trace: bool, s: RuleCallFrame, node_start: usize, node_end: usize) -> Result<(), RegexRuntimeError> {
         let (cap_start, child_start) = (s.sub_mark.cap_len as usize, s.sub_mark.child_len as usize);
-        let pre_est = self.s.cap_trail[cap_start..].iter().fold(
-            self.s.child_trail.len().saturating_sub(child_start).saturating_mul(core::mem::size_of::<SpanNode>()),
-            |acc, &(k_id, _, _)| acc.saturating_add(self.module.str_at(k_id).len().saturating_mul(2)).saturating_add(96),
-        );
-        if pre_est > 0 { self.charge_alloc(pre_est)?; }
-        let mut sub_caps = BTreeMap::new();
-        let mut sub_caps_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-        for (k_id, cs, ce) in self.s.cap_trail.drain(cap_start..) {
-            let k = self.module.str_at(k_id).to_string();
-            sub_caps_all.entry(k.clone()).or_default().push((cs, ce));
-            sub_caps.insert(k, (cs, ce));
+        let ns_u32 = u32::try_from(node_start)
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let ne_u32 = u32::try_from(node_end)
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let cap_count = self.s.cap_trail.len().saturating_sub(cap_start);
+        let child_count = self.s.child_stage.len().saturating_sub(child_start);
+        let first_cap = check_u32_idx(self.s.cst_caps.len())?;
+        let first_child = check_u32_idx(self.s.cst_child_refs.len())?;
+        let node_idx = check_u32_idx(self.s.cst_nodes.len())?;
+        let cap_count_u32 = u32::try_from(cap_count)
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        let child_count_u32 = u32::try_from(child_count)
+            .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+        if first_cap.checked_add(cap_count_u32).is_none()
+            || first_child.checked_add(child_count_u32).is_none()
+        {
+            return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
         }
+        for &(_, cs, ce) in &self.s.cap_trail[cap_start..] {
+            if cs > u32::MAX as usize || ce > u32::MAX as usize {
+                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+            }
+        }
+        let rule_name_id = self.module.rule(s.rid).name_id;
+        if trace && self.trace_enabled {
+            let rule_name = self.module.str_at(rule_name_id);
+            self.push_trace_from_cap_slice(
+                TraceEventKind::Match,
+                rule_name,
+                self.rule_depth + 1,
+                node_start,
+                node_end,
+                cap_start,
+            )?;
+        }
+        let growth = vec_push_delta_bytes(&self.s.cst_nodes)
+            .saturating_add(vec_extend_delta_bytes(&self.s.cst_child_refs, child_count))
+            .saturating_add(vec_extend_delta_bytes(&self.s.cst_caps, cap_count))
+            .saturating_add(if child_count == 0 { vec_push_delta_bytes(&self.s.child_stage) } else { 0 });
+        if growth > 0 {
+            self.charge_alloc(growth)?;
+        }
+        if cap_count > 0 {
+            self.s.cst_caps.reserve(cap_count);
+            for &(k_id, cs, ce) in &self.s.cap_trail[cap_start..] {
+                self.s.cst_caps.push(FlatCap {
+                    name_id: k_id,
+                    start: cs as u32,
+                    end: ce as u32,
+                });
+            }
+        }
+        self.s.cap_trail.truncate(cap_start);
         self.s.pos_trail.truncate(s.sub_mark.pos_len as usize);
         self.s.alias_undo.truncate(s.sub_mark.alias_undo_len as usize);
-        let sub_children: Vec<SpanNode> = self.s.child_trail.drain(child_start..).collect();
-        let rule_name_id = self.module.rule(s.rid).name_id;
-        let rule_name = self.module.str_at(rule_name_id);
-        if trace && self.trace_enabled {
-            self.push_trace_from_map(TraceEventKind::Match, rule_name, self.rule_depth + 1, node_start, node_end, &sub_caps)?;
+        if child_count > 0 {
+            self.s
+                .cst_child_refs
+                .extend_from_slice(&self.s.child_stage[child_start..]);
+            self.s.child_stage.truncate(child_start);
         }
-        self.push_cap(rule_name_id, node_start, node_end)?;
-        self.push_child(SpanNode { rule: rule_name.to_string(), alias: None, start: node_start, end: node_end, captures: sub_caps, captures_all: sub_caps_all, children: sub_children })
+        self.s.cst_nodes.push(FlatCstNode {
+            rule_id: s.rid.0,
+            alias_id: FLAT_ALIAS_NONE,
+            start: ns_u32,
+            end: ne_u32,
+            first_child,
+            child_count: child_count_u32,
+            first_cap,
+            cap_count: cap_count_u32,
+        });
+        check_u32_idx(self.s.child_stage.len())?;
+        self.s.child_stage.push(node_idx);
+        self.push_cap(rule_name_id, node_start, node_end)
     }
 
     #[cold]
@@ -1795,7 +2086,7 @@ impl<'a> Vm<'a> {
                     (sub_fp.max(s.start_pos), format!("expected {}", sub_fe_slice.join(" or ")))
                 }
             };
-            self.push_trace(TraceEvent { kind: TraceEventKind::Fail, rule: rule_name.to_string(), depth: self.rule_depth + 1, offset: s.start_pos, end: fail_end, detail, captures: BTreeMap::new() })?;
+            self.push_trace(TraceEvent { kind: TraceEventKind::Fail, rule: rule_name.to_string(), depth: self.rule_depth + 1, offset: s.start_pos, end: fail_end, detail, captures: BTreeMap::new(), steps_used: 0, alloc_bytes: 0 })?;
         }
         Ok(())
     }
@@ -1934,13 +2225,17 @@ impl<'a> Vm<'a> {
     #[inline(never)]
     fn exec_named_cap_end(&mut self, pos: usize) -> Result<(), RegexRuntimeError> {
         let entry = self.s.named_open.pop().unwrap();
-        let (cap_mark, alias_undo_len, name_len) = (self.mark(), self.s.alias_undo.len(), self.module.str_at(entry.name_id).len());
-        for idx in entry.begin_child_len..self.s.child_trail.len() {
-            if self.s.child_trail[idx].alias.is_none() {
+        let (cap_mark, alias_undo_len) = (self.mark(), self.s.alias_undo.len());
+        for idx in entry.begin_child_len..self.s.child_stage.len() {
+            let nid = self.s.child_stage[idx];
+            if self.s.cst_nodes[nid as usize].alias_id == FLAT_ALIAS_NONE {
                 check_u32_idx(self.s.alias_undo.len())?;
-                self.charge_alloc(name_len.saturating_add(vec_push_delta_bytes(&self.s.alias_undo)))?;
-                self.s.child_trail[idx].alias = Some(self.module.str_at(entry.name_id).to_string());
-                self.s.alias_undo.push(idx);
+                let delta = vec_push_delta_bytes(&self.s.alias_undo);
+                if delta > 0 {
+                    self.charge_alloc(delta)?;
+                }
+                self.s.cst_nodes[nid as usize].alias_id = entry.name_id;
+                self.s.alias_undo.push(nid);
             }
         }
         self.push_cap(entry.name_id, entry.start_pos, pos)?;
@@ -1984,7 +2279,7 @@ impl<'a> Vm<'a> {
         if self.s.dfa_scratch.is_none() {
             let next = self.alloc_used.saturating_add(core::mem::size_of::<DfaScratch>());
             if next > self.alloc_budget {
-                return Ok(DfaExec::FallbackToVm);
+                return Ok(DfaExec::FallbackToVm(DfaFallbackReason::DfaFallbackTransition));
             }
             self.alloc_used = next;
             self.s.dfa_scratch = Some(Box::new(DfaScratch::default()));
@@ -1996,21 +2291,47 @@ impl<'a> Vm<'a> {
 
     #[inline]
     pub(super) fn run_direct_proto_dfa(&mut self, dfa_id: u32, pos: usize) -> Result<DirectProtoExec, RegexRuntimeError> {
+        if let Some(t) = self.telemetry.as_deref_mut() {
+            t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+        }
         let dfa = &self.module.ltm_dfas[dfa_id as usize];
         let inp = self.dfa_input(0);
         match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
-            DfaWinner::NoMatch => Ok(DirectProtoExec::NoMatch),
+            DfaWinner::NoMatch => {
+                if let Some(t) = self.telemetry.as_deref_mut() {
+                    t.dfa_no_match = t.dfa_no_match.saturating_add(1);
+                }
+                Ok(DirectProtoExec::NoMatch)
+            }
             DfaWinner::Winner { branch, end, unique } => {
                 let meta = dfa.branch_meta[branch];
                 if meta.is_pure_flat() {
+                    if let Some(t) = self.telemetry.as_deref_mut() {
+                        t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                    }
                     Ok(DirectProtoExec::PureTerminal { cand_rid: meta.proto_rule_id(), end })
                 } else if unique || meta.is_infallible() {
+                    if let Some(t) = self.telemetry.as_deref_mut() {
+                        t.dfa_fast_single = t.dfa_fast_single.saturating_add(1);
+                    }
                     Ok(DirectProtoExec::SingleTail { cand_rid: meta.proto_rule_id() })
                 } else {
+                    if self.telemetry.is_some() {
+                        self.record_telemetry_fallback(
+                            DfaSiteInspectKind::ProtoDispatch,
+                            pos,
+                            DfaFallbackReason::DfaFallbackTransition,
+                        );
+                    }
                     Ok(DirectProtoExec::FallbackToVm)
                 }
             }
-            DfaWinner::FallbackToVm => Ok(DirectProtoExec::FallbackToVm),
+            DfaWinner::FallbackToVm(reason) => {
+                if self.telemetry.is_some() {
+                    self.record_telemetry_fallback(DfaSiteInspectKind::ProtoDispatch, pos, reason);
+                }
+                Ok(DirectProtoExec::FallbackToVm)
+            }
         }
     }
 
@@ -2061,6 +2382,14 @@ impl<'a> Vm<'a> {
     fn try_ltm_dfa_fast_path<const IS_PROTO: bool, const TRACE: bool, const FLAT: bool, const DIAG: bool>(
         &mut self, dfa_id: u32, target: ProbeTarget, join: Pc, pos: usize,
     ) -> Result<Option<StepControl>, RegexRuntimeError> {
+        let site_kind = if IS_PROTO {
+            DfaSiteInspectKind::ProtoDispatch
+        } else {
+            DfaSiteInspectKind::AltLongest
+        };
+        if let Some(t) = self.telemetry.as_deref_mut() {
+            t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+        }
         let suppress_ok = !DIAG || self.suppress_failures > 0;
         let finish_pure = |vm: &mut Vm<'a>, meta: BranchMeta, end: usize| -> Result<Option<StepControl>, RegexRuntimeError> {
             if IS_PROTO {
@@ -2094,26 +2423,79 @@ impl<'a> Vm<'a> {
         if self.flags.ratchet && suppress_ok {
             let (dfa, inp, saved_budget) = (&self.module.ltm_dfas[dfa_id as usize], self.dfa_input(self.rule_depth), self.step_budget);
             match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
-                DfaWinner::NoMatch => return Ok(Some(StepControl::Unwind(MatchSignal::Fail))),
+                DfaWinner::NoMatch => {
+                    if let Some(t) = self.telemetry.as_deref_mut() {
+                        t.dfa_no_match = t.dfa_no_match.saturating_add(1);
+                    }
+                    return Ok(Some(StepControl::Unwind(MatchSignal::Fail)));
+                }
                 DfaWinner::Winner { branch, end, unique } => {
                     let meta = dfa.branch_meta[branch];
-                    if let Some(ctrl) = finish_pure(self, meta, end)? { return Ok(Some(ctrl)); }
-                    if meta.is_infallible() || (unique && !DIAG) { return Ok(Some(enter_single(self, branch, meta)?)); }
+                    if let Some(ctrl) = finish_pure(self, meta, end)? {
+                        if let Some(t) = self.telemetry.as_deref_mut() {
+                            t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                        }
+                        return Ok(Some(ctrl));
+                    }
+                    if meta.is_infallible() || (unique && !DIAG) {
+                        if let Some(t) = self.telemetry.as_deref_mut() {
+                            t.dfa_fast_single = t.dfa_fast_single.saturating_add(1);
+                        }
+                        return Ok(Some(enter_single(self, branch, meta)?));
+                    }
                     self.step_budget = saved_budget;
                 }
-                DfaWinner::FallbackToVm => return Ok(None),
+                DfaWinner::FallbackToVm(reason) => {
+                    if self.telemetry.is_some() {
+                        self.record_telemetry_fallback(site_kind, pos, reason);
+                    }
+                    return Ok(None);
+                }
             }
         }
         match self.run_ltm_dfa_at(dfa_id, pos)? {
-            DfaExec::NoMatch if suppress_ok => Ok(Some(StepControl::Unwind(MatchSignal::Fail))),
+            DfaExec::NoMatch { .. } if suppress_ok => {
+                if let Some(t) = self.telemetry.as_deref_mut() {
+                    t.dfa_no_match = t.dfa_no_match.saturating_add(1);
+                }
+                Ok(Some(StepControl::Unwind(MatchSignal::Fail)))
+            }
+            DfaExec::NoMatch { guard_rejected } => {
+                if guard_rejected {
+                    if self.telemetry.is_some() {
+                        self.record_telemetry_fallback(site_kind, pos, DfaFallbackReason::GuardMismatch);
+                    }
+                } else if let Some(t) = self.telemetry.as_deref_mut() {
+                    t.dfa_no_match = t.dfa_no_match.saturating_add(1);
+                }
+                Ok(None)
+            }
             DfaExec::Single { branch, decl_len } => {
                 let meta = self.module.ltm_dfas[dfa_id as usize].branch_meta[branch];
-                if let Some(ctrl) = finish_pure(self, meta, pos + decl_len)? { return Ok(Some(ctrl)); }
+                if let Some(ctrl) = finish_pure(self, meta, pos + decl_len)? {
+                    if let Some(t) = self.telemetry.as_deref_mut() {
+                        t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                    }
+                    return Ok(Some(ctrl));
+                }
+                if let Some(t) = self.telemetry.as_deref_mut() {
+                    t.dfa_fast_single = t.dfa_fast_single.saturating_add(1);
+                }
                 if !DIAG { return Ok(Some(enter_single(self, branch, meta)?)); }
                 Ok(Some(self.enter_dfa_ranked_alt(DIAG, target, join, pos)?))
             }
-            DfaExec::Multi => Ok(Some(self.enter_dfa_ranked_alt(DIAG, target, join, pos)?)),
-            DfaExec::NoMatch | DfaExec::FallbackToVm => Ok(None),
+            DfaExec::Multi => {
+                if let Some(t) = self.telemetry.as_deref_mut() {
+                    t.dfa_ranked_multi = t.dfa_ranked_multi.saturating_add(1);
+                }
+                Ok(Some(self.enter_dfa_ranked_alt(DIAG, target, join, pos)?))
+            }
+            DfaExec::FallbackToVm(reason) => {
+                if self.telemetry.is_some() {
+                    self.record_telemetry_fallback(site_kind, pos, reason);
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -2126,7 +2508,16 @@ impl<'a> Vm<'a> {
                 if let Some(ctrl) = self.try_ltm_dfa_fast_path::<false, TRACE, FLAT, DIAG>(dfa_id, ProbeTarget::Alt(table_id), join, pos)? {
                     return Ok(ctrl);
                 }
+            } else if self.telemetry.is_some() {
+                self.record_telemetry_fallback(DfaSiteInspectKind::AltLongest, pos, DfaFallbackReason::NoDfaForSite);
             }
+        } else if self.telemetry.is_some() {
+            let reason = if TRACE {
+                DfaFallbackReason::TraceMode
+            } else {
+                DfaFallbackReason::DfaDisabled
+            };
+            self.record_telemetry_fallback(DfaSiteInspectKind::AltLongest, pos, reason);
         }
         self.exec_alt_longest_fallback::<TRACE, DIAG>(table_id, join, pos, bytes)
     }
@@ -2167,7 +2558,16 @@ impl<'a> Vm<'a> {
                 if let Some(ctrl) = self.try_ltm_dfa_fast_path::<true, TRACE, FLAT, DIAG>(dfa_id, ProbeTarget::Proto(after_cand_pc), join, pos)? {
                     return Ok(ctrl);
                 }
+            } else if self.telemetry.is_some() {
+                self.record_telemetry_fallback(DfaSiteInspectKind::ProtoDispatch, pos, DfaFallbackReason::NoDfaForSite);
             }
+        } else if self.telemetry.is_some() {
+            let reason = if TRACE {
+                DfaFallbackReason::TraceMode
+            } else {
+                DfaFallbackReason::DfaDisabled
+            };
+            self.record_telemetry_fallback(DfaSiteInspectKind::ProtoDispatch, pos, reason);
         }
         self.exec_proto_dispatch_fallback::<TRACE, DIAG>(cur_rid, cand_len, after_cand_pc, join, pos, bytes)
     }
@@ -2564,22 +2964,57 @@ impl<'a> Vm<'a> {
                 return handoff(self, pos, count, QuantSimpleLazyPhase::TryK, q.join_pc);
             }
             match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
-                DfaWinner::NoMatch => return Ok(fail_clean(self)),
+                DfaWinner::NoMatch => {
+                    if let Some(t) = self.telemetry.as_deref_mut() {
+                        t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                        t.dfa_no_match = t.dfa_no_match.saturating_add(1);
+                    }
+                    return Ok(fail_clean(self));
+                }
                 DfaWinner::Winner { branch, end, unique } => {
                     let meta = dfa.branch_meta[branch];
                     if end > pos {
-                        if meta.is_pure_flat() { pos = end; count = count.saturating_add(1); continue; }
+                        if meta.is_pure_flat() {
+                            if let Some(t) = self.telemetry.as_deref_mut() {
+                                t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                                t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                            }
+                            pos = end; count = count.saturating_add(1); continue;
+                        }
                         if let Some(rid) = meta.single_rule_span() {
+                            if let Some(t) = self.telemetry.as_deref_mut() {
+                                t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                                t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                            }
                             self.push_highlight_span(rid, self.rule_depth + 1, pos, end)?;
                             pos = end; count = count.saturating_add(1); continue;
                         }
-                        let target_pc = if unique || meta.is_infallible() { self.module.alt_tables[target.table_id as usize].branches[branch] } else { q.body_pc };
-                        return handoff(self, pos, count, QuantSimpleLazyPhase::Body, target_pc);
+                        if unique || meta.is_infallible() {
+                            if let Some(t) = self.telemetry.as_deref_mut() {
+                                t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                                t.dfa_fast_single = t.dfa_fast_single.saturating_add(1);
+                            }
+                            let target_pc = self.module.alt_tables[target.table_id as usize].branches[branch];
+                            return handoff(self, pos, count, QuantSimpleLazyPhase::Body, target_pc);
+                        }
+                        // Handing off to `q.body_pc`: skip telemetry here so `Op::AltLongest`
+                        // records the authoritative dispatch without double-counting.
+                        return handoff(self, pos, count, QuantSimpleLazyPhase::Body, q.body_pc);
                     }
-                    if meta.is_pure_flat() || meta.single_rule_span().is_some() { return Ok(fail_clean(self)); }
+                    if meta.is_pure_flat() || meta.single_rule_span().is_some() {
+                        if let Some(t) = self.telemetry.as_deref_mut() {
+                            t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                            t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                        }
+                        return Ok(fail_clean(self));
+                    }
                     return handoff(self, pos, count, QuantSimpleLazyPhase::Body, q.body_pc);
                 }
-                DfaWinner::FallbackToVm => return handoff(self, pos, count, QuantSimpleLazyPhase::Body, q.body_pc),
+                DfaWinner::FallbackToVm(_) => {
+                    // Handing off to `q.body_pc`: skip telemetry here so `Op::AltLongest`
+                    // records the authoritative dispatch or fallback without double-counting.
+                    return handoff(self, pos, count, QuantSimpleLazyPhase::Body, q.body_pc);
+                }
             }
         }
     }
@@ -2604,22 +3039,36 @@ impl<'a> Vm<'a> {
             skip_ascii_mask_run(bytes, match_end, skip_mask, &mut pos, &mut count, &mut self.step_budget)?;
             if pos >= match_end && !start_accepts { return Ok(StepControl::Next(q.join_pc, pos)); }
             match run_ltm_dfa_winner(dfa, inp, pos, &mut self.step_budget)? {
-                DfaWinner::NoMatch => return Ok(StepControl::Next(q.join_pc, pos)),
+                DfaWinner::NoMatch => {
+                    if let Some(t) = self.telemetry.as_deref_mut() {
+                        t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                        t.dfa_no_match = t.dfa_no_match.saturating_add(1);
+                    }
+                    return Ok(StepControl::Next(q.join_pc, pos));
+                }
                 DfaWinner::Winner { branch, end, .. } => {
                     let meta = dfa.branch_meta[branch];
                     if if FLAT { meta.is_pure_flat() } else { meta.is_pure_cst() } {
+                        if let Some(t) = self.telemetry.as_deref_mut() {
+                            t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                            t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                        }
                         if end == pos { return Ok(StepControl::Next(q.join_pc, pos)); }
                         pos = end; count = count.saturating_add(1); continue;
                     }
                     if FLAT {
                         if let Some(rid) = meta.single_rule_span() {
+                            if let Some(t) = self.telemetry.as_deref_mut() {
+                                t.dfa_attempts = t.dfa_attempts.saturating_add(1);
+                                t.dfa_fast_pure = t.dfa_fast_pure.saturating_add(1);
+                            }
                             if end == pos { return Ok(StepControl::Next(q.join_pc, pos)); }
                             self.push_highlight_span(rid, self.rule_depth + 1, pos, end)?;
                             pos = end; count = count.saturating_add(1); continue;
                         }
                     }
                 }
-                DfaWinner::FallbackToVm => {}
+                DfaWinner::FallbackToVm(_) => {}
             }
             let (heights, iter_mark) = (self.open_heights(), self.mark());
             let idx = push_billed(
@@ -3136,34 +3585,76 @@ impl<'a> Vm<'a> {
             self.s.frames.push(Frame::ConjDriverNonZero(Box::new(ConjNonZeroState {
                 table_id: conj_id, driver_idx: driver_idx as u32, start_pos: pos, mark: self.mark(),
                 orig_suppress, orig_trace, seen_ends: BTreeSet::new(), exact_override: None, own_ratchet_abort: false,
-                diag: saved_diag, pre_driver_furthest, saved: TrailBackup::default(), replaying_trace: false, post_replay: None,
+                diag: saved_diag, pre_driver_furthest, saved: None, replaying_trace: false, post_replay: None,
             })));
             self.s.sub_open.push(fidx);
         }
         Ok(StepControl::Next(driver_pc, pos))
     }
 
-    fn split_trail_backup(&mut self, m: Mark) -> Result<TrailBackup, RegexRuntimeError> {
-        let bytes = self.s.cap_trail.len().saturating_sub(m.cap_len as usize).saturating_mul(core::mem::size_of::<(u32, usize, usize)>())
+    fn split_trail_backup(&mut self, m: Mark) -> Result<Option<Box<TrailBackup>>, RegexRuntimeError> {
+        let (cst_n, refs_n, caps_n, span_n) = if self.flat_spans {
+            (0usize, 0usize, 0usize, m.span_or_cst_len as usize)
+        } else {
+            let n = m.span_or_cst_len as usize;
+            let (rn, cn) = if n == 0 {
+                (0, 0)
+            } else {
+                let last = self.s.cst_nodes[n - 1];
+                (
+                    (last.first_child + last.child_count) as usize,
+                    (last.first_cap + last.cap_count) as usize,
+                )
+            };
+            (n, rn, cn, 0)
+        };
+        let has_trail_delta = self.s.cap_trail.len() > m.cap_len as usize
+            || self.s.pos_trail.len() > m.pos_len as usize
+            || self.s.child_stage.len() > m.child_len as usize
+            || (!self.flat_spans
+                && (self.s.cst_nodes.len() > cst_n
+                    || self.s.cst_child_refs.len() > refs_n
+                    || self.s.cst_caps.len() > caps_n))
+            || self.s.alias_undo.len() > m.alias_undo_len as usize
+            || (self.flat_spans && self.s.span_trail.len() > span_n)
+            || self.cap_start_override != m.cap_start()
+            || self.cap_end_override != m.cap_end();
+        if !has_trail_delta {
+            return Ok(None);
+        }
+        let bytes = core::mem::size_of::<TrailBackup>()
+            .saturating_add(self.s.cap_trail.len().saturating_sub(m.cap_len as usize).saturating_mul(core::mem::size_of::<(u32, usize, usize)>()))
             .saturating_add(self.s.pos_trail.len().saturating_sub(m.pos_len as usize).saturating_mul(core::mem::size_of::<PosEntry>()))
-            .saturating_add(self.s.child_trail.len().saturating_sub(m.child_len as usize).saturating_mul(core::mem::size_of::<SpanNode>()))
-            .saturating_add(self.s.alias_undo.len().saturating_sub(m.alias_undo_len as usize).saturating_mul(core::mem::size_of::<usize>()))
-            .saturating_add(self.s.span_trail.len().saturating_sub(m.span_len as usize).saturating_mul(core::mem::size_of::<HighlightSpan>()))
-            .saturating_add(core::mem::size_of::<usize>().saturating_mul(4));
+            .saturating_add(self.s.child_stage.len().saturating_sub(m.child_len as usize).saturating_mul(core::mem::size_of::<u32>()))
+            .saturating_add(if self.flat_spans { 0 } else { self.s.cst_nodes.len().saturating_sub(cst_n).saturating_mul(core::mem::size_of::<FlatCstNode>()) })
+            .saturating_add(if self.flat_spans { 0 } else { self.s.cst_child_refs.len().saturating_sub(refs_n).saturating_mul(core::mem::size_of::<u32>()) })
+            .saturating_add(if self.flat_spans { 0 } else { self.s.cst_caps.len().saturating_sub(caps_n).saturating_mul(core::mem::size_of::<FlatCap>()) })
+            .saturating_add(self.s.alias_undo.len().saturating_sub(m.alias_undo_len as usize).saturating_mul(core::mem::size_of::<u32>()))
+            .saturating_add(if self.flat_spans { self.s.span_trail.len().saturating_sub(span_n).saturating_mul(core::mem::size_of::<HighlightSpan>()) } else { 0 });
         self.charge_alloc(bytes)?;
-        Ok(TrailBackup {
-            caps: self.s.cap_trail.split_off(m.cap_len as usize), pos: self.s.pos_trail.split_off(m.pos_len as usize),
-            children: self.s.child_trail.split_off(m.child_len as usize), alias_undo: self.s.alias_undo.split_off(m.alias_undo_len as usize),
-            spans: self.s.span_trail.split_off(m.span_len as usize),
-            cs: core::mem::replace(&mut self.cap_start_override, m.cap_start()), ce: core::mem::replace(&mut self.cap_end_override, m.cap_end()),
-        })
+        Ok(Some(Box::new(TrailBackup {
+            caps: self.s.cap_trail.split_off(m.cap_len as usize),
+            pos: self.s.pos_trail.split_off(m.pos_len as usize),
+            child_stage: self.s.child_stage.split_off(m.child_len as usize),
+            cst_nodes: if self.flat_spans { Vec::new() } else { self.s.cst_nodes.split_off(cst_n) },
+            cst_child_refs: if self.flat_spans { Vec::new() } else { self.s.cst_child_refs.split_off(refs_n) },
+            cst_caps: if self.flat_spans { Vec::new() } else { self.s.cst_caps.split_off(caps_n) },
+            alias_undo: self.s.alias_undo.split_off(m.alias_undo_len as usize),
+            spans: if self.flat_spans { self.s.span_trail.split_off(span_n) } else { Vec::new() },
+            cs: core::mem::replace(&mut self.cap_start_override, m.cap_start()),
+            ce: core::mem::replace(&mut self.cap_end_override, m.cap_end()),
+        })))
     }
 
-    fn restore_trail_backup(&mut self, m: Mark, b: TrailBackup) {
+    fn restore_trail_backup(&mut self, m: Mark, backup: Option<Box<TrailBackup>>) {
         self.rewind(m);
-        self.s.cap_trail.extend(b.caps); self.s.pos_trail.extend(b.pos); self.s.child_trail.extend(b.children);
-        self.s.alias_undo.extend(b.alias_undo); self.s.span_trail.extend(b.spans);
-        self.cap_start_override = b.cs; self.cap_end_override = b.ce;
+        if let Some(b) = backup {
+            self.s.cap_trail.extend(b.caps); self.s.pos_trail.extend(b.pos);
+            self.s.child_stage.extend(b.child_stage); self.s.cst_nodes.extend(b.cst_nodes);
+            self.s.cst_child_refs.extend(b.cst_child_refs); self.s.cst_caps.extend(b.cst_caps);
+            self.s.alias_undo.extend(b.alias_undo); self.s.span_trail.extend(b.spans);
+            self.cap_start_override = b.cs; self.cap_end_override = b.ce;
+        }
     }
 
     #[cold]
@@ -3331,9 +3822,9 @@ impl<'a> Vm<'a> {
                 Frame::NamedCapUndoBegin { mark } => { self.s.named_open.pop(); self.rewind(mark); }
                 Frame::NamedCapUndoEnd(st) => {
                     let drain_from = st.alias_undo_len.min(self.s.alias_undo.len());
-                    for idx in self.s.alias_undo.drain(drain_from..) {
-                        if let Some(child) = self.s.child_trail.get_mut(idx) {
-                            child.alias = None;
+                    for nid in self.s.alias_undo.drain(drain_from..) {
+                        if let Some(node) = self.s.cst_nodes.get_mut(nid as usize) {
+                            node.alias_id = FLAT_ALIAS_NONE;
                         }
                     }
                     self.rewind(st.cap_mark);

@@ -4,10 +4,13 @@ use super::{
     atoms::tick_budget,
     ir::{
         AltTable, BytecodeModule, CompiledCharSet, CompiledCompositeClass, ConjTable, Dispatch64,
-        GoalDescSpec, GoalMeta, GoalSeqItem, LookbehindMeta, Op, Pc, QuantSpec, RepeatAtom,
-        RuleMeta, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT, CALL_FLAG_ZERO_WIDTH,
+        DfaSiteRecord, GoalDescSpec, GoalMeta, GoalSeqItem, LookbehindMeta, Op, Pc, QuantSpec,
+        RepeatAtom, RuleMeta, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT,
+        CALL_FLAG_ZERO_WIDTH,
     },
-    ltm_dfa::{compile_dfa_site, DfaCompileCache, DfaSiteKind, LtmDfa, MAX_DFA_BYTES},
+    ltm_dfa::{
+        compile_dfa_site, DfaCompileCache, DfaSiteKind, LtmDfa, MAX_DFA_BRANCHES, MAX_DFA_BYTES,
+    },
 };
 use crate::regex::{
     ast::{
@@ -16,19 +19,20 @@ use crate::regex::{
         QuantMode, RegexFlags, RegexProgram, RuleArg, RxNode,
     },
     compiled::{CompiledRule, FirstSet},
-    types::{RegexRuntimeError, RuleId},
+    types::{DfaRejectReason, DfaSiteInspectKind, RegexRuntimeError, RuleId},
 };
 
 type FastQuantSubKey = (u8, u32, usize, Option<usize>, u8, bool, bool);
-type AltDfaSite<'a> = (u32, RuleId, RegexFlags, &'a [RxNode]);
+type AltDfaSite<'a> = (u32, RuleId, RegexFlags, &'a [RxNode], Pc);
 
 struct Compiler<'a> {
     module: BytecodeModule,
     str_dedup: BTreeMap<String, u32>,
     lit_dedup: BTreeMap<String, u32>,
-    fast_quant_sub_dedup: BTreeMap<FastQuantSubKey, Pc>,
+    fast_quant_sub_dedup: BTreeMap<FastQuantSubKey, (Pc, Pc)>,
     alt_first_sets: Option<&'a BTreeMap<(RuleId, usize), Vec<FirstSet>>>,
     alt_dfa_sites: Vec<AltDfaSite<'a>>,
+    proto_site_pcs: BTreeMap<RuleId, Pc>,
     cur_rule_builtin_br_mask: u32,
     cur_rule_has_backrefs: bool,
     cur_rule_has_named_backrefs: bool,
@@ -65,14 +69,16 @@ impl<'a> Compiler<'a> {
         Ok(Compiler {
             module: BytecodeModule {
                 ops: Vec::new(), literals: String::new(), lit_spans: Vec::new(), strings: Vec::new(),
+                str_index: BTreeMap::new(),
                 char_sets: Vec::new(), composite_classes: Vec::new(), rule_args: Vec::new(),
                 alt_tables: Vec::new(), conj_tables: Vec::new(), quants: Vec::new(),
                 goal_meta: Vec::new(), lookbehinds: Vec::new(), rules: Vec::new(),
-                name_to_id, proto_pool: Vec::new(), ltm_dfas: Vec::new(), dfa_enabled: use_first_sets,
+                name_to_id, proto_pool: Vec::new(), ltm_dfas: Vec::new(), dfa_sites: Vec::new(),
+                dfa_enabled: use_first_sets,
                 ws_rule, use_first_sets, return_pc: 0,
             },
             str_dedup: BTreeMap::new(), lit_dedup: BTreeMap::new(), fast_quant_sub_dedup: BTreeMap::new(), alt_first_sets,
-            alt_dfa_sites: Vec::new(), cur_rule_builtin_br_mask: 0,
+            alt_dfa_sites: Vec::new(), proto_site_pcs: BTreeMap::new(), cur_rule_builtin_br_mask: 0,
             cur_rule_has_backrefs: false, cur_rule_has_named_backrefs: false,
             step_budget, tick_stride: tick_stride.max(1), ticks: 0, alloc_budget, alloc_used: map_bytes,
         })
@@ -102,7 +108,9 @@ impl<'a> Compiler<'a> {
         } else {
             self.emit(Op::Return)?
         };
-        Ok((self.module, self.alloc_used))
+        self.module.str_index = self.str_dedup;
+        let retained_bytes = self.module.heap_bytes();
+        Ok((self.module, retained_bytes))
     }
 
     fn cur_pc(&self) -> Result<Pc, RegexRuntimeError> { to_u32(self.module.ops.len()) }
@@ -147,29 +155,42 @@ impl<'a> Compiler<'a> {
         Some((tag, val, *min, *max, *mode as u8, *trailing_sep, body_is_fixed_lit))
     }
 
-    fn compile_sub_ret(&mut self, owner_rid: RuleId, node: &'a RxNode, cur_flags: RegexFlags) -> Result<(Pc, bool), RegexRuntimeError> {
+    fn compile_sub_ret_span(&mut self, owner_rid: RuleId, node: &'a RxNode, cur_flags: RegexFlags) -> Result<(Pc, Pc, bool), RegexRuntimeError> {
         if let Some(key) = self.stateless_fast_quant_key(node) {
-            if let Some(&pc) = self.fast_quant_sub_dedup.get(&key) {
+            if let Some(&(pc, end_pc)) = self.fast_quant_sub_dedup.get(&key) {
                 self.tick()?;
-                return Ok((pc, false));
+                return Ok((pc, end_pc, false));
             }
             let start = self.cur_pc()?;
             let has_cut = self.compile_node(owner_rid, node, cur_flags, false, true)?;
             self.emit(Op::Return)?;
-            self.charge_alloc(core::mem::size_of::<(FastQuantSubKey, Pc)>().saturating_add(24))?;
-            self.fast_quant_sub_dedup.insert(key, start);
-            return Ok((start, has_cut));
+            let end_pc = self.cur_pc()?;
+            self.charge_alloc(core::mem::size_of::<(FastQuantSubKey, (Pc, Pc))>().saturating_add(24))?;
+            self.fast_quant_sub_dedup.insert(key, (start, end_pc));
+            return Ok((start, end_pc, has_cut));
         }
         let start = self.cur_pc()?;
         let has_cut = self.compile_node(owner_rid, node, cur_flags, false, true)?;
         self.emit(Op::Return)?;
+        let end_pc = self.cur_pc()?;
+        Ok((start, end_pc, has_cut))
+    }
+
+    fn compile_sub_ret(&mut self, owner_rid: RuleId, node: &'a RxNode, cur_flags: RegexFlags) -> Result<(Pc, bool), RegexRuntimeError> {
+        let (start, _, has_cut) = self.compile_sub_ret_span(owner_rid, node, cur_flags)?;
         Ok((start, has_cut))
     }
 
     fn intern_str(&mut self, s: &str) -> Result<u32, RegexRuntimeError> {
         if let Some(&id) = self.str_dedup.get(s) { return Ok(id); }
         let id = to_u32(self.module.strings.len())?;
-        self.charge_alloc(s.len().saturating_mul(2).saturating_add(core::mem::size_of::<String>().saturating_mul(2)).saturating_add(24))?;
+        self.charge_alloc(
+            s.len()
+                .saturating_mul(2)
+                .saturating_add(core::mem::size_of::<String>())
+                .saturating_add(core::mem::size_of::<(String, u32)>())
+                .saturating_add(24),
+        )?;
         let owned = s.to_string();
         self.module.strings.push(owned.clone());
         self.str_dedup.insert(owned, id);
@@ -279,12 +300,12 @@ impl<'a> Compiler<'a> {
         let dispatch = has_dispatch.then(|| Box::new(Dispatch64::from_first_sets(first_sets_slice)));
         let first_sets = first_sets_slice.to_vec();
         self.module.alt_tables.push(AltTable { branches: Vec::new(), first_sets, dispatch, has_cut: false, dfa_id: None });
-        if longest && self.module.use_first_sets && branches.len() >= 2 {
-            self.charge_alloc(core::mem::size_of::<AltDfaSite<'a>>())?;
-            self.alt_dfa_sites.push((table_id, owner_rid, cur_flags, branches));
-        }
         let make_op = |join: Pc| if longest { Op::AltLongest { table_id, join } } else { Op::AltOrdered { table_id, join } };
         let alt_pc = self.emit(make_op(0))?;
+        if longest && self.alt_first_sets.is_some() {
+            self.charge_alloc(core::mem::size_of::<AltDfaSite<'a>>())?;
+            self.alt_dfa_sites.push((table_id, owner_rid, cur_flags, branches, alt_pc));
+        }
         let (mut branch_pcs, mut end_pcs) = (Vec::with_capacity(branches.len()), Vec::with_capacity(branches.len()));
         let mut has_cut = false;
         for b in branches {
@@ -389,7 +410,12 @@ impl<'a> Compiler<'a> {
                 self.module.ops[open_pc as usize] = Op::NamedCapBegin { name_id, end_pc };
             }
             RxNode::ProtoDispatch => {
-                let join = self.cur_pc()?.checked_add(2).ok_or(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+                let pc = self.cur_pc()?;
+                let join = pc.checked_add(2).ok_or(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
+                if self.alt_first_sets.is_some() && !self.proto_site_pcs.contains_key(&owner_rid) {
+                    self.charge_alloc(core::mem::size_of::<(RuleId, Pc)>().saturating_add(24))?;
+                    self.proto_site_pcs.insert(owner_rid, pc);
+                }
                 self.emit(Op::ProtoDispatch { join })?;
                 self.emit(Op::AltBranchEnd { join })?;
             }
@@ -528,20 +554,42 @@ impl<'a> Compiler<'a> {
 
     fn try_register_dfa(
         &mut self,
-        dfa: Option<LtmDfa>,
+        dfa_res: Result<LtmDfa, DfaRejectReason>,
         dfa_bytes_used: &mut usize,
-    ) -> Result<Option<u32>, RegexRuntimeError> {
-        let Some(dfa) = dfa else { return Ok(None) };
+    ) -> Result<Result<u32, DfaRejectReason>, RegexRuntimeError> {
+        let dfa = match dfa_res {
+            Ok(d) => d,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let bytes = dfa.heap_bytes();
-        if dfa_bytes_used.saturating_add(bytes) <= MAX_DFA_BYTES
-            && self.charge_alloc(bytes).is_ok()
-        {
-            let dfa_id = to_u32(self.module.ltm_dfas.len())?;
-            *dfa_bytes_used = dfa_bytes_used.saturating_add(bytes);
-            self.module.ltm_dfas.push(dfa);
-            return Ok(Some(dfa_id));
+        let next_total = dfa_bytes_used.saturating_add(bytes);
+        if next_total > MAX_DFA_BYTES {
+            return Ok(Err(DfaRejectReason::DfaByteBudget {
+                needed: next_total,
+                limit: MAX_DFA_BYTES,
+            }));
         }
-        Ok(None)
+        if self.charge_alloc(bytes).is_err() {
+            return Ok(Err(DfaRejectReason::DfaByteBudget {
+                needed: bytes,
+                limit: self.rem_alloc().unwrap_or(0),
+            }));
+        }
+        let dfa_id = to_u32(self.module.ltm_dfas.len())?;
+        *dfa_bytes_used = next_total;
+        self.module.ltm_dfas.push(dfa);
+        Ok(Ok(dfa_id))
+    }
+
+    fn record_dfa_site(&mut self, rec: DfaSiteRecord) {
+        let extra = match &rec.reject_reason {
+            Some(DfaRejectReason::ParameterizedCandidate { rule }) => rule.len(),
+            _ => 0,
+        };
+        let cost = core::mem::size_of::<DfaSiteRecord>().saturating_add(extra);
+        if self.charge_alloc(cost).is_ok() {
+            self.module.dfa_sites.push(rec);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -557,13 +605,13 @@ impl<'a> Compiler<'a> {
         self.cur_rule_builtin_br_mask = prog.builtin_br_mask;
         self.cur_rule_has_backrefs = prog.has_backrefs;
         self.cur_rule_has_named_backrefs = prog.has_named_backrefs;
-        let compiled_res = self.compile_sub_ret(rid, &prog.root, prog.flags);
+        let compiled_res = self.compile_sub_ret_span(rid, &prog.root, prog.flags);
         self.cur_rule_builtin_br_mask = prev_mask;
         self.cur_rule_has_backrefs = prev_has_br;
         self.cur_rule_has_named_backrefs = prev_has_named_br;
-        let (entry_pc, _) = compiled_res?;
+        let (entry_pc, end_pc, _) = compiled_res?;
         self.module.rules.push(RuleMeta {
-            name_id, source_id, entry_pc, flags: prog.flags, has_backrefs: prog.has_backrefs,
+            name_id, source_id, entry_pc, end_pc, flags: prog.flags, has_backrefs: prog.has_backrefs,
             has_named_backrefs: prog.has_named_backrefs,
             first_set, proto_start, proto_len, proto_dispatch, proto_dfa_id: None,
             is_direct_proto_rule: false,
@@ -604,17 +652,38 @@ pub fn compile_compiled_grammar_bounded(
         compiler.emit_rule(rule.id, &rule.name, &rule.program, true, rule.first_set, proto_start, proto_len, proto_dispatch)?;
     }
 
+    let alt_sites = core::mem::take(&mut compiler.alt_dfa_sites);
     if compiler.module.use_first_sets {
         let mut dfa_bytes_used = 0usize;
         let mut dfa_cache =
             DfaCompileCache::new(rules.len(), &compiler.module.name_to_id, compiler.rem_alloc());
-        // 1. Compile LTM-DFAs for every `ProtoDispatch` rule (`<*>`) with >= 2 candidates.
+        // 1. Compile LTM-DFAs for every `ProtoDispatch` rule (`<*>`).
         for rule in rules {
-            if rule.proto_candidates.len() < 2 {
+            let has_proto_op = compiler.proto_site_pcs.contains_key(&rule.id);
+            let branch_count = rule.proto_candidates.len();
+            if branch_count < 2 && !has_proto_op {
+                continue;
+            }
+            let site_pc = compiler
+                .proto_site_pcs
+                .get(&rule.id)
+                .copied()
+                .unwrap_or(compiler.module.rules[rule.id.0 as usize].entry_pc);
+            if !(2..=MAX_DFA_BRANCHES).contains(&branch_count) {
+                compiler.record_dfa_site(DfaSiteRecord {
+                    owner_rule_id: rule.id,
+                    site_kind: DfaSiteInspectKind::ProtoDispatch,
+                    branch_count,
+                    dfa_id: None,
+                    reject_reason: Some(DfaRejectReason::BranchCountOutOfRange {
+                        count: branch_count,
+                    }),
+                    site_pc,
+                });
                 continue;
             }
             let rem_alloc = compiler.rem_alloc().map(|r| r.saturating_sub(dfa_cache.bytes_used()));
-            let dfa = compile_dfa_site(
+            let dfa_res = compile_dfa_site(
                 rules,
                 &compiler.module.name_to_id,
                 DfaSiteKind::Proto(&rule.proto_candidates),
@@ -624,22 +693,63 @@ pub fn compile_compiled_grammar_bounded(
                 16,
                 &mut dfa_cache,
             )?;
-            if let Some(dfa_id) = compiler.try_register_dfa(dfa, &mut dfa_bytes_used)? {
-                let rm = &mut compiler.module.rules[rule.id.0 as usize];
-                rm.proto_dfa_id = Some(dfa_id);
-                rm.is_direct_proto_rule = matches!(rule.program.root, RxNode::ProtoDispatch)
-                    && rule.program.flags.ratchet
-                    && rule.program.params.is_empty();
+            match compiler.try_register_dfa(dfa_res, &mut dfa_bytes_used)? {
+                Ok(dfa_id) => {
+                    let rm = &mut compiler.module.rules[rule.id.0 as usize];
+                    rm.proto_dfa_id = Some(dfa_id);
+                    rm.is_direct_proto_rule = matches!(rule.program.root, RxNode::ProtoDispatch)
+                        && rule.program.flags.ratchet
+                        && rule.program.params.is_empty();
+                    compiler.record_dfa_site(DfaSiteRecord {
+                        owner_rule_id: rule.id,
+                        site_kind: DfaSiteInspectKind::ProtoDispatch,
+                        branch_count,
+                        dfa_id: Some(dfa_id),
+                        reject_reason: None,
+                        site_pc,
+                    });
+                }
+                Err(reason) => {
+                    compiler.record_dfa_site(DfaSiteRecord {
+                        owner_rule_id: rule.id,
+                        site_kind: DfaSiteInspectKind::ProtoDispatch,
+                        branch_count,
+                        dfa_id: None,
+                        reject_reason: Some(reason),
+                        site_pc,
+                    });
+                }
             }
         }
-        // 2. Compile LTM-DFAs for every cut-free `AltLongest` (`|`) table with >= 2 branches.
-        let alt_sites = core::mem::take(&mut compiler.alt_dfa_sites);
-        for (table_id, owner_rid, active_flags, branches) in alt_sites {
+        // 2. Compile LTM-DFAs for every `AltLongest` (`|`) table.
+        for (table_id, owner_rid, active_flags, branches, site_pc) in alt_sites {
+            let branch_count = branches.len();
             if compiler.module.alt_tables[table_id as usize].has_cut {
+                compiler.record_dfa_site(DfaSiteRecord {
+                    owner_rule_id: owner_rid,
+                    site_kind: DfaSiteInspectKind::AltLongest,
+                    branch_count,
+                    dfa_id: None,
+                    reject_reason: Some(DfaRejectReason::HasCut),
+                    site_pc,
+                });
+                continue;
+            }
+            if !(2..=MAX_DFA_BRANCHES).contains(&branch_count) {
+                compiler.record_dfa_site(DfaSiteRecord {
+                    owner_rule_id: owner_rid,
+                    site_kind: DfaSiteInspectKind::AltLongest,
+                    branch_count,
+                    dfa_id: None,
+                    reject_reason: Some(DfaRejectReason::BranchCountOutOfRange {
+                        count: branch_count,
+                    }),
+                    site_pc,
+                });
                 continue;
             }
             let rem_alloc = compiler.rem_alloc().map(|r| r.saturating_sub(dfa_cache.bytes_used()));
-            let dfa = compile_dfa_site(
+            let dfa_res = compile_dfa_site(
                 rules,
                 &compiler.module.name_to_id,
                 DfaSiteKind::Alt { owner_rid, active_flags, branches },
@@ -649,9 +759,60 @@ pub fn compile_compiled_grammar_bounded(
                 16,
                 &mut dfa_cache,
             )?;
-            if let Some(dfa_id) = compiler.try_register_dfa(dfa, &mut dfa_bytes_used)? {
-                compiler.module.alt_tables[table_id as usize].dfa_id = Some(dfa_id);
+            match compiler.try_register_dfa(dfa_res, &mut dfa_bytes_used)? {
+                Ok(dfa_id) => {
+                    compiler.module.alt_tables[table_id as usize].dfa_id = Some(dfa_id);
+                    compiler.record_dfa_site(DfaSiteRecord {
+                        owner_rule_id: owner_rid,
+                        site_kind: DfaSiteInspectKind::AltLongest,
+                        branch_count,
+                        dfa_id: Some(dfa_id),
+                        reject_reason: None,
+                        site_pc,
+                    });
+                }
+                Err(reason) => {
+                    compiler.record_dfa_site(DfaSiteRecord {
+                        owner_rule_id: owner_rid,
+                        site_kind: DfaSiteInspectKind::AltLongest,
+                        branch_count,
+                        dfa_id: None,
+                        reject_reason: Some(reason),
+                        site_pc,
+                    });
+                }
             }
+        }
+    } else {
+        for rule in rules {
+            let has_proto_op = compiler.proto_site_pcs.contains_key(&rule.id);
+            let branch_count = rule.proto_candidates.len();
+            if branch_count < 2 && !has_proto_op {
+                continue;
+            }
+            let site_pc = compiler
+                .proto_site_pcs
+                .get(&rule.id)
+                .copied()
+                .unwrap_or(compiler.module.rules[rule.id.0 as usize].entry_pc);
+            compiler.record_dfa_site(DfaSiteRecord {
+                owner_rule_id: rule.id,
+                site_kind: DfaSiteInspectKind::ProtoDispatch,
+                branch_count,
+                dfa_id: None,
+                reject_reason: Some(DfaRejectReason::FirstSetUnavailable),
+                site_pc,
+            });
+        }
+        for (_, owner_rid, _, branches, site_pc) in alt_sites {
+            compiler.record_dfa_site(DfaSiteRecord {
+                owner_rule_id: owner_rid,
+                site_kind: DfaSiteInspectKind::AltLongest,
+                branch_count: branches.len(),
+                dfa_id: None,
+                reject_reason: Some(DfaRejectReason::FirstSetUnavailable),
+                site_pc,
+            });
         }
     }
 

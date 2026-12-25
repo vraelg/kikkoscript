@@ -1,11 +1,12 @@
-use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
+use core::fmt::Write as _;
 
 use super::ltm_dfa::LtmDfa;
 use crate::{
     regex::{
         ast::{Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass, QuantMode, RegexFlags},
         compiled::FirstSet,
-        types::RuleId,
+        types::{DfaRejectReason, DfaSiteInspectKind, RuleId},
         unicode::FoldedChars,
     },
     unicode::norm::canon_decomp_1,
@@ -295,32 +296,421 @@ pub enum VmRuleArg { Lit(u32), Param(u16) }
 
 #[derive(Debug, Clone)]
 pub struct RuleMeta {
-    pub name_id: u32, pub source_id: u32, pub entry_pc: Pc, pub flags: RegexFlags,
+    pub name_id: u32, pub source_id: u32, pub entry_pc: Pc, pub end_pc: Pc, pub flags: RegexFlags,
     pub has_backrefs: bool, pub has_named_backrefs: bool, pub first_set: FirstSet, pub proto_start: u32, pub proto_len: u32,
     pub proto_dispatch: Option<Box<Dispatch64>>, pub proto_dfa_id: Option<u32>,
     pub is_direct_proto_rule: bool,
+}
+
+/// Per-site LTM-DFA compilation inspection record retained on [`BytecodeModule`].
+#[derive(Debug, Clone)]
+pub struct DfaSiteRecord {
+    pub owner_rule_id: RuleId,
+    pub site_kind: DfaSiteInspectKind,
+    pub branch_count: usize,
+    pub dfa_id: Option<u32>,
+    pub reject_reason: Option<DfaRejectReason>,
+    pub site_pc: Pc,
 }
 
 /// Immutable, flat arena bytecode representation of a compiled grammar or standalone regex.
 #[derive(Debug, Clone)]
 pub struct BytecodeModule {
     pub ops: Vec<Op>, pub literals: String, pub lit_spans: Vec<(u32, u32)>, pub strings: Vec<String>,
+    pub str_index: BTreeMap<String, u32>,
     pub char_sets: Vec<CompiledCharSet>, pub composite_classes: Vec<CompiledCompositeClass>,
     pub rule_args: Vec<VmRuleArg>, pub alt_tables: Vec<AltTable>, pub conj_tables: Vec<ConjTable>,
     pub quants: Vec<QuantSpec>, pub goal_meta: Vec<GoalMeta>, pub lookbehinds: Vec<LookbehindMeta>,
     pub rules: Vec<RuleMeta>, pub name_to_id: BTreeMap<String, RuleId>, pub proto_pool: Vec<RuleId>,
-    pub ltm_dfas: Vec<LtmDfa>, pub dfa_enabled: bool,
+    pub ltm_dfas: Vec<LtmDfa>, pub dfa_sites: Vec<DfaSiteRecord>, pub dfa_enabled: bool,
     pub ws_rule: Option<RuleId>, pub use_first_sets: bool, pub return_pc: Pc,
+}
+
+fn charset_extra_heap_bytes(cs: &CharSet) -> usize {
+    cs.chars
+        .len()
+        .saturating_mul(core::mem::size_of::<char>())
+        .saturating_add(
+            cs.ranges
+                .len()
+                .saturating_mul(core::mem::size_of::<(char, char)>()),
+        )
+}
+
+fn goal_desc_extra_heap_bytes(root: &GoalDescSpec) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&GoalDescSpec> = Vec::new();
+    stack.push(root);
+    while let Some(spec) = stack.pop() {
+        match spec {
+            GoalDescSpec::Seq(items) => {
+                total = total.saturating_add(
+                    items
+                        .len()
+                        .saturating_mul(core::mem::size_of::<GoalSeqItem>()),
+                );
+                for item in items {
+                    if let GoalSeqItem::Other(inner) = item {
+                        stack.push(inner);
+                    }
+                }
+            }
+            GoalDescSpec::OpenFallback { fallback, .. } => {
+                total = total.saturating_add(core::mem::size_of::<GoalDescSpec>());
+                stack.push(fallback);
+            }
+            GoalDescSpec::Static(_)
+            | GoalDescSpec::Param(_)
+            | GoalDescSpec::Backref(_)
+            | GoalDescSpec::NamedBackref(_) => {}
+        }
+    }
+    total
 }
 
 impl BytecodeModule {
     #[inline] pub fn lit(&self, id: u32) -> &str { let (s, l) = self.lit_spans[id as usize]; &self.literals[s as usize..s as usize + l as usize] }
     #[inline] pub fn str_at(&self, id: u32) -> &str { self.strings[id as usize].as_str() }
+    #[inline] pub fn get_str(&self, id: u32) -> Option<&str> { self.strings.get(id as usize).map(String::as_str) }
+    #[inline] pub fn str_id(&self, s: &str) -> Option<u32> { self.str_index.get(s).copied() }
+    #[inline] pub fn string_count(&self) -> usize { self.strings.len() }
     #[inline] pub fn rule(&self, id: RuleId) -> &RuleMeta { &self.rules[id.0 as usize] }
     #[inline] pub fn get_rule(&self, id: RuleId) -> Option<&RuleMeta> { self.rules.get(id.0 as usize) }
     #[inline] pub fn rule_id(&self, name: &str) -> Option<RuleId> { self.name_to_id.get(name).copied() }
     #[inline] pub fn proto_candidates(&self, id: RuleId) -> &[RuleId] { let r = self.rule(id); &self.proto_pool[r.proto_start as usize..r.proto_start as usize + r.proto_len as usize] }
     #[inline] pub fn rule_args_slice(&self, start: u32, len: u16) -> &[VmRuleArg] { &self.rule_args[start as usize..start as usize + len as usize] }
+
+    /// Returns the estimated retained heap footprint (in bytes) of this compiled
+    /// bytecode module, including interned strings, `str_index`, rule metadata,
+    /// and LTM-DFA tables.
+    pub fn heap_bytes(&self) -> usize {
+        use core::mem::size_of;
+
+        let mut total = self.ops.len().saturating_mul(size_of::<Op>());
+        total = total
+            .saturating_add(self.literals.len())
+            .saturating_add(self.lit_spans.len().saturating_mul(size_of::<(u32, u32)>()));
+        total = total.saturating_add(self.strings.len().saturating_mul(size_of::<String>()));
+        for s in &self.strings {
+            total = total.saturating_add(s.len());
+        }
+        let str_idx_overhead = size_of::<(String, u32)>().saturating_add(24);
+        for k in self.str_index.keys() {
+            total = total
+                .saturating_add(k.len())
+                .saturating_add(str_idx_overhead);
+        }
+        for cs in &self.char_sets {
+            total = total
+                .saturating_add(size_of::<CompiledCharSet>())
+                .saturating_add(charset_extra_heap_bytes(&cs.set));
+        }
+        for cc in &self.composite_classes {
+            let extra = cc.class.terms.iter().fold(
+                cc.class
+                    .terms
+                    .len()
+                    .saturating_mul(size_of::<(bool, CharAtom)>()),
+                |acc, (_, atom)| match atom {
+                    CharAtom::Set(set) => acc.saturating_add(charset_extra_heap_bytes(set)),
+                    CharAtom::Builtin(_) => acc,
+                },
+            );
+            total = total
+                .saturating_add(size_of::<CompiledCompositeClass>())
+                .saturating_add(extra);
+        }
+        total = total.saturating_add(self.rule_args.len().saturating_mul(size_of::<VmRuleArg>()));
+        for tbl in &self.alt_tables {
+            total = total
+                .saturating_add(size_of::<AltTable>())
+                .saturating_add(tbl.branches.len().saturating_mul(size_of::<Pc>()))
+                .saturating_add(tbl.first_sets.len().saturating_mul(size_of::<FirstSet>()))
+                .saturating_add(if tbl.dispatch.is_some() {
+                    size_of::<Dispatch64>()
+                } else {
+                    0
+                });
+        }
+        for tbl in &self.conj_tables {
+            total = total
+                .saturating_add(size_of::<ConjTable>())
+                .saturating_add(tbl.branches.len().saturating_mul(size_of::<Pc>()))
+                .saturating_add(tbl.pure_span_preds.len());
+        }
+        total = total.saturating_add(self.quants.len().saturating_mul(size_of::<QuantSpec>()));
+        for gm in &self.goal_meta {
+            total = total
+                .saturating_add(size_of::<GoalMeta>())
+                .saturating_add(goal_desc_extra_heap_bytes(&gm.open_desc))
+                .saturating_add(goal_desc_extra_heap_bytes(&gm.goal_desc));
+        }
+        total = total
+            .saturating_add(self.lookbehinds.len().saturating_mul(size_of::<LookbehindMeta>()));
+        total = total.saturating_add(self.rules.len().saturating_mul(size_of::<RuleMeta>()));
+        for rm in &self.rules {
+            if rm.proto_dispatch.is_some() {
+                total = total.saturating_add(size_of::<Dispatch64>());
+            }
+        }
+        let name_map_overhead = size_of::<(String, RuleId)>().saturating_add(24);
+        for k in self.name_to_id.keys() {
+            total = total
+                .saturating_add(k.len())
+                .saturating_add(name_map_overhead);
+        }
+        total = total.saturating_add(self.proto_pool.len().saturating_mul(size_of::<RuleId>()));
+        for dfa in &self.ltm_dfas {
+            total = total.saturating_add(dfa.heap_bytes());
+        }
+        for site in &self.dfa_sites {
+            let extra = match &site.reject_reason {
+                Some(DfaRejectReason::ParameterizedCandidate { rule }) => rule.len(),
+                _ => 0,
+            };
+            total = total
+                .saturating_add(size_of::<DfaSiteRecord>())
+                .saturating_add(extra);
+        }
+        total
+    }
+
+    /// Formats a human-readable disassembly of rule `rid` from its `entry_pc`
+    /// through `end_pc`, resolving literal, string, rule, class, table, and
+    /// LTM-DFA operands.
+    pub fn disassemble_rule(&self, rid: RuleId) -> Option<String> {
+        let rm = self.get_rule(rid)?;
+        let start = rm.entry_pc as usize;
+        let end = (rm.end_pc as usize).min(self.ops.len());
+        if start > end {
+            return None;
+        }
+        let rule_name = self.str_at(rm.name_id);
+        let adv = rm.flags.format_adverbs();
+        let adv_disp = if adv.is_empty() { "default" } else { adv.as_str() };
+        let mut out = format!(
+            "rule <{}> (id={}, flags={}, pc={}..{}):\n",
+            rule_name, rid.0, adv_disp, start, end
+        );
+        for pc in start..end {
+            let op = self.ops[pc];
+            let _ = write!(out, "  @{:04}  ", pc);
+            match op {
+                Op::Return => { let _ = writeln!(out, "RETURN"); }
+                Op::Lit(id) => { let _ = writeln!(out, "LIT {:?}", self.lit(id)); }
+                Op::LitAsciiByte(b) => { let _ = writeln!(out, "LIT_ASCII {:?}", b as char); }
+                Op::AnyChar => { let _ = writeln!(out, "ANY_CHAR"); }
+                Op::LogicalNewline => { let _ = writeln!(out, "LOGICAL_NEWLINE"); }
+                Op::NotNewline => { let _ = writeln!(out, "NOT_NEWLINE"); }
+                Op::Anchor(a) => { let _ = writeln!(out, "ANCHOR {:?}", a); }
+                Op::CharBuiltin(c) => { let _ = writeln!(out, "CHAR_BUILTIN {:?}", c); }
+                Op::NegBuiltin(c) => { let _ = writeln!(out, "NEG_BUILTIN {:?}", c); }
+                Op::BuiltinOrRule { class, override_rid } => {
+                    match override_rid {
+                        Some(orid) => {
+                            let _ = writeln!(
+                                out,
+                                "BUILTIN_OR_RULE {:?} override=<{}>",
+                                class,
+                                self.str_at(self.rule(orid).name_id)
+                            );
+                        }
+                        None => { let _ = writeln!(out, "BUILTIN_OR_RULE {:?}", class); }
+                    }
+                }
+                Op::SigSpace { ws_rid } => {
+                    match ws_rid {
+                        Some(wrid) => {
+                            let _ = writeln!(
+                                out,
+                                "SIG_SPACE ws=<{}>",
+                                self.str_at(self.rule(wrid).name_id)
+                            );
+                        }
+                        None => { let _ = writeln!(out, "SIG_SPACE ws=default"); }
+                    }
+                }
+                Op::Class(id) => {
+                    let cs = &self.char_sets[id as usize].set;
+                    let _ = writeln!(
+                        out,
+                        "CLASS #{} (negated={}, chars={}, ranges={})",
+                        id,
+                        cs.negated,
+                        cs.chars.len(),
+                        cs.ranges.len()
+                    );
+                }
+                Op::CompositeClass(id) => {
+                    let cc = &self.composite_classes[id as usize].class;
+                    let _ = writeln!(
+                        out,
+                        "COMPOSITE_CLASS #{} (negated={}, terms={})",
+                        id,
+                        cc.negated,
+                        cc.terms.len()
+                    );
+                }
+                Op::MatchParam(i) => { let _ = writeln!(out, "MATCH_PARAM ${}", i); }
+                Op::Backref(i) => { let _ = writeln!(out, "BACKREF ${}", i); }
+                Op::NamedBackref(id) => { let _ = writeln!(out, "NAMED_BACKREF $<{}>", self.str_at(id)); }
+                Op::ParamEq { index, rhs_is_param, positive, rhs } => {
+                    let cmp = if positive { "eq" } else { "ne" };
+                    if rhs_is_param {
+                        let _ = writeln!(out, "PARAM_EQ ${} {} ${}", index, cmp, rhs);
+                    } else {
+                        let _ = writeln!(out, "PARAM_EQ ${} {} {:?}", index, cmp, self.lit(rhs));
+                    }
+                }
+                Op::Commit => { let _ = writeln!(out, "COMMIT ::"); }
+                Op::CommitRule => { let _ = writeln!(out, "COMMIT_RULE :::"); }
+                Op::BareCommit => { let _ = writeln!(out, "BARE_COMMIT ::"); }
+                Op::BareCommitRule => { let _ = writeln!(out, "BARE_COMMIT_RULE :::"); }
+                Op::CaptureStart => { let _ = writeln!(out, "CAPTURE_START"); }
+                Op::CaptureEnd => { let _ = writeln!(out, "CAPTURE_END"); }
+                Op::PushFlags { flags, end_pc } => {
+                    let f = flags.format_adverbs();
+                    let _ = writeln!(out, "PUSH_FLAGS {} end=@{}", if f.is_empty() { "default" } else { f.as_str() }, end_pc);
+                }
+                Op::PopFlags => { let _ = writeln!(out, "POP_FLAGS"); }
+                Op::PosCapBegin { slot, end_pc } => { let _ = writeln!(out, "POS_CAP_BEGIN ${} end=@{}", slot, end_pc); }
+                Op::PosCapEnd(slot) => { let _ = writeln!(out, "POS_CAP_END ${}", slot); }
+                Op::NamedCapBegin { name_id, end_pc } => {
+                    let _ = writeln!(out, "NAMED_CAP_BEGIN $<{}> end=@{}", self.str_at(name_id), end_pc);
+                }
+                Op::NamedCapEnd(name_id) => {
+                    let _ = writeln!(out, "NAMED_CAP_END $<{}>", self.str_at(name_id));
+                }
+                Op::LtmGroupBegin { end_pc } => { let _ = writeln!(out, "LTM_GROUP_BEGIN end=@{}", end_pc); }
+                Op::LtmGroupEnd => { let _ = writeln!(out, "LTM_GROUP_END"); }
+                Op::AltOrdered { table_id, join } => {
+                    let tbl = &self.alt_tables[table_id as usize];
+                    let _ = writeln!(
+                        out,
+                        "ALT_ORDERED table={} branches={:?} join=@{}",
+                        table_id, tbl.branches, join
+                    );
+                }
+                Op::AltLongest { table_id, join } => {
+                    let tbl = &self.alt_tables[table_id as usize];
+                    let _ = writeln!(
+                        out,
+                        "ALT_LONGEST table={} branches={:?} dfa={:?} join=@{}",
+                        table_id, tbl.branches, tbl.dfa_id, join
+                    );
+                }
+                Op::AltBranchEnd { join } => { let _ = writeln!(out, "ALT_BRANCH_END -> @{}", join); }
+                Op::ProtoDispatch { join } => {
+                    let _ = writeln!(
+                        out,
+                        "PROTO_DISPATCH cands={} dfa={:?} join=@{}",
+                        rm.proto_len, rm.proto_dfa_id, join
+                    );
+                }
+                Op::ConjOrdered(id) => {
+                    let tbl = &self.conj_tables[id as usize];
+                    let _ = writeln!(
+                        out,
+                        "CONJ_ORDERED table={} branches={:?} join=@{}",
+                        id, tbl.branches, tbl.join_pc
+                    );
+                }
+                Op::ConjLongest(id) => {
+                    let tbl = &self.conj_tables[id as usize];
+                    let _ = writeln!(
+                        out,
+                        "CONJ_LONGEST table={} branches={:?} driver={} join=@{}",
+                        id, tbl.branches, tbl.fallback_driver_idx, tbl.join_pc
+                    );
+                }
+                Op::Goal(id) => {
+                    let g = &self.goal_meta[id as usize];
+                    let _ = writeln!(
+                        out,
+                        "GOAL #{} open=@{} inner=@{} goal=@{} join=@{} sigspace={}",
+                        id, g.open_pc, g.inner_pc, g.goal_pc, g.join_pc, g.sigspace
+                    );
+                }
+                Op::RepeatRatchetAtom(qid) => {
+                    let q = self.quants[qid as usize];
+                    let _ = writeln!(
+                        out,
+                        "REPEAT_RATCHET_ATOM #{} min={} max={:?} atom={:?} join=@{}",
+                        qid, q.min, q.max, q.fast_atom, q.join_pc
+                    );
+                }
+                Op::QuantRatchet(qid) => {
+                    let q = self.quants[qid as usize];
+                    let _ = writeln!(
+                        out,
+                        "QUANT_RATCHET #{} min={} max={:?} body=@{} sep={:?} join=@{}",
+                        qid, q.min, q.max, q.body_pc, q.sep_pc, q.join_pc
+                    );
+                }
+                Op::QuantSimple(qid) => {
+                    let q = self.quants[qid as usize];
+                    let _ = writeln!(
+                        out,
+                        "QUANT_SIMPLE #{} mode={:?} min={} max={:?} body=@{} sep={:?} fast={:?} join=@{}",
+                        qid, q.mode, q.min, q.max, q.body_pc, q.sep_pc, q.fast_atom, q.join_pc
+                    );
+                }
+                Op::QuantCompound(qid) => {
+                    let q = self.quants[qid as usize];
+                    let _ = writeln!(
+                        out,
+                        "QUANT_COMPOUND #{} mode={:?} min={} max={:?} body=@{} sep={:?} join=@{}",
+                        qid, q.mode, q.min, q.max, q.body_pc, q.sep_pc, q.join_pc
+                    );
+                }
+                Op::Lookahead { positive, has_named_br, body_pc, join_pc } => {
+                    let _ = writeln!(
+                        out,
+                        "LOOKAHEAD pos={} named_br={} body=@{} join=@{}",
+                        positive, has_named_br, body_pc, join_pc
+                    );
+                }
+                Op::Lookbehind(id) => {
+                    let lb = self.lookbehinds[id as usize];
+                    let _ = writeln!(
+                        out,
+                        "LOOKBEHIND #{} pos={} body=@{} join=@{}",
+                        id, lb.positive, lb.body_pc, lb.join_pc
+                    );
+                }
+                Op::CallRule { rid: target_rid, flags, args_start, args_len } => {
+                    let tname = self.str_at(self.rule(target_rid).name_id);
+                    let args = self.rule_args_slice(args_start, args_len);
+                    let _ = write!(out, "CALL_RULE <{}> flags=0x{:02x}", tname, flags);
+                    if !args.is_empty() {
+                        let _ = write!(out, " args=[");
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 { let _ = write!(out, ", "); }
+                            match a {
+                                VmRuleArg::Lit(lid) => { let _ = write!(out, "{:?}", self.lit(*lid)); }
+                                VmRuleArg::Param(p) => { let _ = write!(out, "${}", p); }
+                            }
+                        }
+                        let _ = write!(out, "]");
+                    }
+                    let _ = writeln!(out);
+                }
+                Op::CallBuiltinSubrule { class, name_id, flags } => {
+                    let _ = writeln!(
+                        out,
+                        "CALL_BUILTIN_SUBRULE <{}> ({:?}) flags=0x{:02x}",
+                        self.str_at(name_id),
+                        class,
+                        flags
+                    );
+                }
+                Op::CallMissingRule(name_id) => {
+                    let _ = writeln!(out, "CALL_MISSING_RULE <{}>", self.str_at(name_id));
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

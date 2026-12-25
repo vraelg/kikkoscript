@@ -192,6 +192,9 @@ pub struct Host<'a> {
     /// Optional host-registered custom `.ii` tag registry forwarded into
     /// `std.ii.parse` across all fibers spawned by this host.
     ii_tags: Option<Arc<crate::ii::TagRegistry>>,
+    /// Host-owned bounded weak-keyed LRU cache of compiled grammars shared
+    /// across all fibers and parallel workers spawned by this host.
+    grammar_cache: Arc<crate::common::sync::Lock<crate::vm::fiber::HostGrammarCache>>,
 }
 
 impl<'a> core::fmt::Debug for Host<'a> {
@@ -217,12 +220,20 @@ impl<'a> Host<'a> {
     /// Hindley-Milner + effect-row type checking enabled, and zero ambient
     /// host capabilities.
     pub fn new() -> Self {
+        let grammar_cache = Arc::new(crate::common::sync::Lock::new(
+            crate::vm::fiber::HostGrammarCache::new(),
+        ));
+        #[cfg(feature = "std")]
+        let par_policy = Arc::new(std::sync::Mutex::new(ParPolicy {
+            grammar_cache: Some(Arc::clone(&grammar_cache)),
+            ..ParPolicy::default()
+        }));
         Host {
             compile: CompileConfig::default(),
             sandbox: SandboxConfig::default(),
             caps: RegisteredCaps::default(),
             #[cfg(feature = "std")]
-            par_policy: Arc::new(std::sync::Mutex::new(ParPolicy::default())),
+            par_policy,
             #[cfg(feature = "std")]
             exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
             #[cfg(feature = "std")]
@@ -234,7 +245,20 @@ impl<'a> Host<'a> {
             effect_sigs: BTreeMap::new(),
             handlers: EffectHandlers::default(),
             ii_tags: None,
+            grammar_cache,
         }
+    }
+
+    /// Returns the number of live compiled grammars currently cached on this
+    /// host after pruning any dropped grammar records.
+    pub fn grammar_cache_len(&self) -> usize {
+        self.grammar_cache.lock_unpoisoned().len_pruned()
+    }
+
+    /// Returns the total estimated compiled footprint (in bytes) of live
+    /// grammars currently cached on this host after pruning dropped entries.
+    pub fn grammar_cache_bytes(&self) -> usize {
+        self.grammar_cache.lock_unpoisoned().bytes_pruned()
     }
 
     /// Installs a custom `.ii` [`TagRegistry`](crate::ii::TagRegistry) on this

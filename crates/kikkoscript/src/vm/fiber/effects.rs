@@ -212,7 +212,8 @@ impl Fiber {
                 }
                 PromptKind::Handler { declined: true, .. }
                 | PromptKind::Cleanup { .. }
-                | PromptKind::OverApply { .. } => {}
+                | PromptKind::OverApply { .. }
+                | PromptKind::GrammarReduce(_) => {}
                 PromptKind::Handler {
                     declined: false, ..
                 } => {
@@ -905,31 +906,49 @@ impl Fiber {
 
     /// Delivers a resumed value (`resume` or host `resume_signal`) into the
     /// active frame, immediately dispatching any pending `PromptKind::OverApply`
-    /// anchored at the current frame.
-    pub(super) fn deliver_resume_value(&mut self, val: Data) -> Result<Tick, Trace> {
-        let cur_frame = self.stack.frame_depth() - 1;
-        if self.prompts.last().is_some_and(|p| {
-            p.base_frame == cur_frame && matches!(p.kind, PromptKind::OverApply { .. })
-        }) {
-            let prompt = self.prompts.pop().unwrap();
-            let PromptKind::OverApply {
-                remaining_argc,
-                tail_locals,
-            } = prompt.kind
-            else {
-                unreachable!()
-            };
-            return self.call_callee_n(val, remaining_argc, tail_locals, 0);
+    /// or `PromptKind::GrammarReduce` anchored at the current frame.
+    pub(super) fn deliver_resume_value(&mut self, mut val: Data) -> Result<Tick, Trace> {
+        loop {
+            let cur_frame = self.stack.frame_depth() - 1;
+            if let Some(prompt) = self.prompts.last() {
+                if prompt.base_frame == cur_frame {
+                    match &prompt.kind {
+                        PromptKind::OverApply { .. } => {
+                            let prompt = self.prompts.pop().unwrap();
+                            let PromptKind::OverApply {
+                                remaining_argc,
+                                tail_locals,
+                            } = prompt.kind
+                            else {
+                                unreachable!()
+                            };
+                            return self.call_callee_n(val, remaining_argc, tail_locals, 0);
+                        }
+                        PromptKind::GrammarReduce(_) => {
+                            match self.resume_grammar_reduce(val)? {
+                                super::builtins::GrammarReduceStep::Continue(tick) => {
+                                    return Ok(tick);
+                                }
+                                super::builtins::GrammarReduceStep::Finished(final_val) => {
+                                    val = final_val;
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.stack.push_data(val);
+            return Ok(Tick::Continue);
         }
-        self.stack.push_data(val);
-        Ok(Tick::Continue)
     }
 
     /// Unified iterative multi-argument call dispatcher handling saturated,
     /// partially applied, and over-applied calls across closures, builtins,
     /// host functions, effects, continuations, restarts, labels, keywords,
     /// sets, and regex predicates with zero Rust recursion.
-    fn call_callee_n(
+    pub(super) fn call_callee_n(
         &mut self,
         mut callee: Data,
         mut argc: u8,
@@ -1171,6 +1190,30 @@ impl Fiber {
                         self.ip += ip_advance;
                         return Ok(Tick::Continue);
                     }
+                    if builtin == crate::common::Builtin::GrammarReduceFlat {
+                        let mut args = Vec::with_capacity(arity);
+                        for _ in 0..arity {
+                            args.push(self.stack.pop_data());
+                        }
+                        let span = self.current_span();
+                        self.ip += ip_advance;
+                        let cur_frame = self.stack.frame_depth() - 1;
+                        let extra = (n - arity) as u8;
+                        let over_apply = (extra > 0).then_some((extra, static_tail_locals));
+                        match self.start_grammar_reduce_flat(args, cur_frame, over_apply, &span)? {
+                            super::builtins::GrammarReduceStep::Continue(tick) => return Ok(tick),
+                            super::builtins::GrammarReduceStep::Finished(res) => {
+                                if extra == 0 {
+                                    self.stack.push_data(res);
+                                    return Ok(Tick::Continue);
+                                }
+                                ip_advance = 0;
+                                callee = res;
+                                argc = extra;
+                                continue;
+                            }
+                        }
+                    }
                     let call_arg = if arity == 1 {
                         self.stack.pop_data()
                     } else {
@@ -1320,6 +1363,26 @@ impl Fiber {
                             (n - need) as u8,
                             static_tail_locals,
                         );
+                    }
+                    if builtin == crate::common::Builtin::GrammarReduceFlat {
+                        let span = self.current_span();
+                        self.ip += ip_advance;
+                        let cur_frame = self.stack.frame_depth() - 1;
+                        let extra = (n - need) as u8;
+                        let over_apply = (extra > 0).then_some((extra, static_tail_locals));
+                        match self.start_grammar_reduce_flat(args, cur_frame, over_apply, &span)? {
+                            super::builtins::GrammarReduceStep::Continue(tick) => return Ok(tick),
+                            super::builtins::GrammarReduceStep::Finished(res) => {
+                                if extra == 0 {
+                                    self.stack.push_data(res);
+                                    return Ok(Tick::Continue);
+                                }
+                                ip_advance = 0;
+                                callee = res;
+                                argc = extra;
+                                continue;
+                            }
+                        }
                     }
                     match self.call_builtin_tick(builtin, Data::tuple(args))? {
                         super::builtins::BuiltinOutcome::Value(res) => {
@@ -1821,10 +1884,10 @@ impl Fiber {
 
     /// Completes returning `val` into the now-restored caller frame, popping
     /// any completed `Handler` / `Restart` prompt, advancing an active
-    /// `Cleanup` prompt, or dispatching a pending `OverApply` prompt anchored
-    /// at this frame.
+    /// `Cleanup` or `GrammarReduce` prompt, or dispatching a pending
+    /// `OverApply` prompt anchored at this frame.
     #[inline]
-    pub(super) fn finish_return_to_frame(&mut self, val: Data) -> Result<Tick, Trace> {
+    pub(super) fn finish_return_to_frame(&mut self, mut val: Data) -> Result<Tick, Trace> {
         if !self.prompts.is_empty() {
             let restored_frame = self.stack.frame_depth() - 1;
             while self
@@ -1847,6 +1910,17 @@ impl Fiber {
                             unreachable!()
                         };
                         return self.call_callee_n(val, remaining_argc, tail_locals, 0);
+                    }
+                    PromptKind::GrammarReduce(_) => {
+                        match self.resume_grammar_reduce(val)? {
+                            super::builtins::GrammarReduceStep::Continue(tick) => {
+                                return Ok(tick);
+                            }
+                            super::builtins::GrammarReduceStep::Finished(final_val) => {
+                                val = final_val;
+                                continue;
+                            }
+                        }
                     }
                     PromptKind::Cleanup { .. } => {}
                 }

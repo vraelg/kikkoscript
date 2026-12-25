@@ -15,12 +15,14 @@ use super::{
     },
     grammar::check_grammar_left_recursion_budgeted,
     types::{
-        FlatScanResult, GrammarOptions, HighlightSpan, ParseError, RegexRuntimeError, RuleId,
-        SliceContext, SpanNode, TraceEvent,
+        DfaBranchInspection, DfaRejectReason, DfaSiteInspection, DfaTableInspection, DfaTelemetry,
+        FlatCst, FlatScanResult, GrammarInspection, GrammarOptions, HighlightSpan, ParseError,
+        RegexRuntimeError, RuleId, RuleInspection, SliceContext, SpanNode, TraceEvent,
     },
     vm::{
         compile_compiled_grammar_bounded,
         ir::{builtin_ascii_mask, compute_composite_ascii_masks},
+        ltm_dfa::EMIT_RULE_NONE,
         BytecodeModule,
     },
 };
@@ -433,7 +435,6 @@ impl CompiledGrammar {
     /// Returns a clone of this compiled grammar with LTM byte-transition DFAs
     /// disabled, forcing all `AltLongest` and `ProtoDispatch` dispatch sites
     /// onto the bytecode LTM prober for differential verification.
-    #[doc(hidden)]
     pub fn without_ltm_dfa(&self) -> Self {
         let mut cloned = self.clone();
         cloned.bytecode.dfa_enabled = false;
@@ -456,6 +457,43 @@ impl CompiledGrammar {
     #[inline]
     pub fn rule_name(&self, id: RuleId) -> Option<&str> {
         self.rules.get(id.0 as usize).map(|r| r.name.as_str())
+    }
+
+    /// Resolves an interned string ID from [`FlatCstNode::alias_id`](super::FlatCstNode::alias_id)
+    /// or [`FlatCap::name_id`](super::FlatCap::name_id), or `None` if out of bounds.
+    #[inline]
+    pub fn str_at(&self, id: u32) -> Option<&str> {
+        self.bytecode.get_str(id)
+    }
+
+    /// Returns the interned string ID for `s` in this compiled grammar's string
+    /// pool in `O(log S)` time, or `None` if `s` was not interned.
+    #[inline]
+    pub fn str_id(&self, s: &str) -> Option<u32> {
+        self.bytecode.str_id(s)
+    }
+
+    /// Returns the number of interned strings in this compiled grammar's string pool.
+    #[inline]
+    pub fn string_count(&self) -> usize {
+        self.bytecode.string_count()
+    }
+
+    /// Returns `true` if any LTM-DFA site on this compiled grammar was rejected
+    /// due to a DFA byte budget limit, without allocating an inspection snapshot.
+    #[inline]
+    pub fn has_dfa_budget_rejection(&self) -> bool {
+        self.bytecode.dfa_sites.iter().any(|site| {
+            matches!(site.reject_reason, Some(DfaRejectReason::DfaByteBudget { .. }))
+        })
+    }
+
+    /// Returns the declared `:sym<...>` literal for rule `id`, if any.
+    #[inline]
+    pub fn rule_sym_literal(&self, id: RuleId) -> Option<&str> {
+        self.rules
+            .get(id.0 as usize)
+            .and_then(|r| r.program.sym_literal.as_deref())
     }
 
     /// Returns the precomputed [`FirstSet`] for `id`.
@@ -486,9 +524,154 @@ impl CompiledGrammar {
             .map_or(&[], |r| r.program.params.as_slice())
     }
 
+    /// Returns a full structural and LTM-DFA inspection snapshot of this compiled grammar.
+    pub fn inspect(&self) -> GrammarInspection {
+        let rules = self
+            .rules
+            .iter()
+            .map(|r| {
+                let rm = self.bytecode.rule(r.id);
+                RuleInspection {
+                    id: r.id,
+                    name: r.name.clone(),
+                    entry_pc: rm.entry_pc,
+                    op_count: rm.end_pc.saturating_sub(rm.entry_pc) as usize,
+                    flags: r.program.flags,
+                    sym_literal: r.program.sym_literal.clone(),
+                    params: r.program.params.clone(),
+                    first_set: r.first_set,
+                    proto_candidates: r
+                        .proto_candidates
+                        .iter()
+                        .map(|&cid| (cid, self.rules[cid.0 as usize].name.clone()))
+                        .collect(),
+                }
+            })
+            .collect();
+
+        let dfa_sites = self
+            .bytecode
+            .dfa_sites
+            .iter()
+            .map(|rec| {
+                let owner_rule = self.rules[rec.owner_rule_id.0 as usize].name.clone();
+                let (table, reject_reason) = if !self.bytecode.dfa_enabled && rec.dfa_id.is_some() {
+                    (None, Some(DfaRejectReason::Disabled))
+                } else if let Some(dfa_id) = rec.dfa_id {
+                    let dfa = &self.bytecode.ltm_dfas[dfa_id as usize];
+                    let mut guard_masks = vec![0u16; dfa.branch_meta.len()];
+                    for acc in &dfa.accept_pool {
+                        if let Some(slot) = guard_masks.get_mut(acc.branch_idx as usize) {
+                            *slot |= acc.guard;
+                        }
+                    }
+                    let branches = dfa
+                        .branch_meta
+                        .iter()
+                        .enumerate()
+                        .map(|(bi, &meta)| DfaBranchInspection {
+                            branch_idx: bi as u16,
+                            flags: meta.flags,
+                            pure_flat: meta.is_pure_flat(),
+                            pure_cst: meta.is_pure_cst(),
+                            infallible: meta.is_infallible(),
+                            single_rule_span: meta.single_rule_span().is_some(),
+                            emit_rule: (meta.emit_rule != EMIT_RULE_NONE)
+                                .then(|| self.rule_name(RuleId(meta.emit_rule)).map(String::from))
+                                .flatten(),
+                            guard_mask: guard_masks[bi],
+                        })
+                        .collect();
+                    (
+                        Some(DfaTableInspection {
+                            dfa_id,
+                            state_count: dfa.state_accepts.len(),
+                            num_classes: dfa.num_classes,
+                            heap_bytes: dfa.heap_bytes(),
+                            all_ascii_mode: dfa.all_ascii_mode,
+                            max_call_depth: dfa.max_call_depth,
+                            uses_sub_vm: dfa.uses_sub_vm,
+                            branches,
+                        }),
+                        None,
+                    )
+                } else {
+                    (None, rec.reject_reason.clone())
+                };
+                DfaSiteInspection {
+                    owner_rule,
+                    site_kind: rec.site_kind,
+                    site_pc: rec.site_pc,
+                    branch_count: rec.branch_count,
+                    table,
+                    reject_reason,
+                }
+            })
+            .collect();
+
+        let dfa_heap_bytes = if self.bytecode.dfa_enabled {
+            self.bytecode
+                .ltm_dfas
+                .iter()
+                .fold(0usize, |acc, d| acc.saturating_add(d.heap_bytes()))
+        } else {
+            0
+        };
+
+        GrammarInspection {
+            rules,
+            dfa_sites,
+            dfa_heap_bytes,
+            bytecode_ops: self.bytecode.ops.len(),
+        }
+    }
+
+    /// Formats a human-readable bytecode disassembly of `rule_name`, or `None`
+    /// if no rule with that name exists in this grammar.
+    pub fn disassemble_rule(&self, rule_name: &str) -> Option<String> {
+        let rid = self.rule_id(rule_name)?;
+        self.bytecode.disassemble_rule(rid)
+    }
+
     #[inline]
     pub(super) fn get_rule(&self, id: RuleId) -> Option<&CompiledRule> {
         self.rules.get(id.0 as usize)
+    }
+
+    /// Parses `input` starting at byte 0 with `start_rule`, returning a compact
+    /// arena-allocated [`FlatCst`] with zero intermediate [`SpanNode`] allocations.
+    pub fn parse_flat_cst(
+        &self,
+        start_rule: &str,
+        input: &str,
+        options: GrammarOptions,
+        step_budget: &mut usize,
+    ) -> Result<Result<FlatCst, ParseError>, RegexRuntimeError> {
+        self.bytecode
+            .parse_flat_cst(start_rule, input, options, step_budget)
+    }
+
+    /// Iteratively converts a [`FlatCst`] produced by this grammar into a
+    /// [`SpanNode`] tree while enforcing `max_alloc_bytes`.
+    pub fn flat_cst_to_span_node(
+        &self,
+        cst: &FlatCst,
+        max_alloc_bytes: usize,
+    ) -> Result<SpanNode, RegexRuntimeError> {
+        cst.to_span_node(&self.bytecode, max_alloc_bytes)
+    }
+
+    /// Parses `input` starting at byte 0 with `start_rule` while recording
+    /// opt-in runtime [`DfaTelemetry`] counters and bounded fallback samples.
+    pub fn parse_spans_with_telemetry(
+        &self,
+        start_rule: &str,
+        input: &str,
+        options: GrammarOptions,
+        step_budget: &mut usize,
+    ) -> Result<(Result<SpanNode, ParseError>, DfaTelemetry), RegexRuntimeError> {
+        self.bytecode
+            .parse_spans_with_telemetry(start_rule, input, options, step_budget)
     }
 
     /// Parses `input` starting at byte 0 with `start_rule` using the compiled

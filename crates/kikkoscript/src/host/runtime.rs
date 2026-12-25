@@ -224,6 +224,7 @@ impl<'a> Host<'a> {
                 if let Some(ref tags) = self.ii_tags {
                     boot = boot.with_ii_tags(Arc::clone(tags));
                 }
+                boot = boot.with_grammar_cache(Arc::clone(&self.grammar_cache));
                 let wrapper_fn = match boot.eval()? {
                     Data::Closure(c) => *c,
                     Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
@@ -257,6 +258,7 @@ impl<'a> Host<'a> {
         if let Some(ref tags) = self.ii_tags {
             fiber = fiber.with_ii_tags(Arc::clone(tags));
         }
+        fiber = fiber.with_grammar_cache(Arc::clone(&self.grammar_cache));
         Ok(fiber)
     }
 
@@ -471,6 +473,7 @@ impl<'a> Host<'a> {
                 if let Some(ref tags) = self.ii_tags {
                     fiber = fiber.with_ii_tags(Arc::clone(tags));
                 }
+                fiber = fiber.with_grammar_cache(Arc::clone(&self.grammar_cache));
                 Ok(Ok(fiber))
             }
             Data::Lambda(l) if l.captures.is_empty() => {
@@ -493,6 +496,7 @@ impl<'a> Host<'a> {
                 if let Some(ref tags) = self.ii_tags {
                     fiber = fiber.with_ii_tags(Arc::clone(tags));
                 }
+                fiber = fiber.with_grammar_cache(Arc::clone(&self.grammar_cache));
                 Ok(Ok(fiber))
             }
             Data::Builtin(_)
@@ -512,6 +516,7 @@ impl<'a> Host<'a> {
                 if let Some(ref tags) = self.ii_tags {
                     fiber = fiber.with_ii_tags(Arc::clone(tags));
                 }
+                fiber = fiber.with_grammar_cache(Arc::clone(&self.grammar_cache));
                 Ok(Ok(fiber))
             }
             Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {

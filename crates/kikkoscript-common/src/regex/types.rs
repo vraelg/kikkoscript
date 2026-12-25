@@ -707,6 +707,503 @@ impl fmt::Display for TraceEventKind {
     }
 }
 
+/// Sentinel value for [`FlatCstNode::alias_id`] indicating no named capture alias.
+pub const FLAT_ALIAS_NONE: u32 = u32::MAX;
+
+/// Compact 32-byte `Copy` CST node stored in a contiguous [`FlatCst`] arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatCstNode {
+    pub rule_id: u32,
+    pub alias_id: u32,
+    pub start: u32,
+    pub end: u32,
+    pub first_child: u32,
+    pub child_count: u32,
+    pub first_cap: u32,
+    pub cap_count: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FlatCstNode>() == 32);
+
+/// Compact 12-byte `Copy` named capture entry stored in [`FlatCst::caps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatCap {
+    pub name_id: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FlatCap>() == 12);
+
+/// Flat, arena-allocated concrete syntax tree where every node's children occupy
+/// contiguous `nodes[first_child .. first_child + child_count]` and every node's
+/// named captures occupy contiguous `caps[first_cap .. first_cap + cap_count]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatCst {
+    pub nodes: Vec<FlatCstNode>,
+    pub caps: Vec<FlatCap>,
+    pub root: u32,
+}
+
+impl FlatCst {
+    /// Returns the root [`FlatCstNode`], if present.
+    #[inline]
+    pub fn root_node(&self) -> Option<&FlatCstNode> {
+        self.nodes.get(self.root as usize)
+    }
+
+    /// Returns the contiguous child slice of `node`.
+    #[inline]
+    pub fn children(&self, node: &FlatCstNode) -> &[FlatCstNode] {
+        let start = node.first_child as usize;
+        let end = start.saturating_add(node.child_count as usize);
+        self.nodes.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns the contiguous named-capture slice of `node`.
+    #[inline]
+    pub fn caps(&self, node: &FlatCstNode) -> &[FlatCap] {
+        let start = node.first_cap as usize;
+        let end = start.saturating_add(node.cap_count as usize);
+        self.caps.get(start..end).unwrap_or(&[])
+    }
+
+    /// Iteratively converts this compact [`FlatCst`] arena into a heap-backed
+    /// [`SpanNode`] tree while validating strict tree reachability, bounds, and
+    /// `max_alloc_bytes` before allocating output nodes.
+    pub(super) fn to_span_node(
+        &self,
+        module: &super::vm::BytecodeModule,
+        max_alloc_bytes: usize,
+    ) -> Result<SpanNode, RegexRuntimeError> {
+        Ok(self.to_span_node_with_cost(module, max_alloc_bytes)?.0)
+    }
+
+    /// Same as [`FlatCst::to_span_node`], also returning the exact Pass 1
+    /// retained [`SpanNode`] heap estimate in bytes (including the root node
+    /// and excluding temporary `visited` tracking bytes).
+    pub(crate) fn to_span_node_with_cost(
+        &self,
+        module: &super::vm::BytecodeModule,
+        max_alloc_bytes: usize,
+    ) -> Result<(SpanNode, usize), RegexRuntimeError> {
+        let root_idx = self.root as usize;
+        if root_idx >= self.nodes.len() {
+            return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
+        }
+
+        let charge = |est: &mut usize, add: usize| -> Result<(), RegexRuntimeError> {
+            let next = est
+                .checked_add(add)
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+            if next > max_alloc_bytes {
+                return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
+            }
+            *est = next;
+            Ok(())
+        };
+
+        // Pre-charge the `visited` tracking table and root `SpanNode` before
+        // allocating so malformed arenas fail closed within `max_alloc_bytes`.
+        let mut total_est = 0usize;
+        let visited_bytes = self
+            .nodes
+            .len()
+            .checked_mul(core::mem::size_of::<bool>())
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+        charge(&mut total_est, visited_bytes)?;
+
+        let per_child = core::mem::size_of::<SpanNode>()
+            .checked_add(32)
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+        charge(&mut total_est, per_child)?;
+
+        let mut visited = vec![false; self.nodes.len()];
+        visited[root_idx] = true;
+        let mut work = vec![root_idx];
+
+        // Pass 1: validate strict tree reachability (no cycles or shared DAG
+        // edges), bounds-check every reachable `rule_id`, `alias_id`,
+        // `cap.name_id`, child range, and capture range, and meter total output
+        // allocation against `max_alloc_bytes`.
+        while let Some(node_idx) = work.pop() {
+            let node = self.nodes[node_idx];
+            let rule_meta = module
+                .get_rule(RuleId(node.rule_id))
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+            let rule_len = module
+                .get_str(rule_meta.name_id)
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?
+                .len();
+            let alias_len = if node.alias_id == FLAT_ALIAS_NONE {
+                0
+            } else {
+                module
+                    .get_str(node.alias_id)
+                    .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?
+                    .len()
+            };
+            charge(&mut total_est, rule_len)?;
+            charge(&mut total_est, alias_len)?;
+
+            let cap_start = node.first_cap as usize;
+            let cap_end = cap_start
+                .checked_add(node.cap_count as usize)
+                .filter(|&end| end <= self.caps.len())
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+            for cap in &self.caps[cap_start..cap_end] {
+                let klen = module
+                    .get_str(cap.name_id)
+                    .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?
+                    .len();
+                let cap_est = klen
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(96))
+                    .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+                charge(&mut total_est, cap_est)?;
+            }
+
+            let child_start = node.first_child as usize;
+            let child_end = child_start
+                .checked_add(node.child_count as usize)
+                .filter(|&end| end <= self.nodes.len())
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+            for (offset, seen) in visited[child_start..child_end].iter_mut().enumerate() {
+                if *seen {
+                    return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
+                }
+                *seen = true;
+                charge(&mut total_est, per_child)?;
+                work.push(child_start + offset);
+            }
+        }
+        let retained_bytes = total_est.saturating_sub(visited_bytes);
+        drop(work);
+        drop(visited);
+
+        struct BuildFrame {
+            node_idx: usize,
+            next_child: usize,
+            end_child: usize,
+            children: Vec<SpanNode>,
+        }
+
+        let root = self.nodes[root_idx];
+        let first_c = root.first_child as usize;
+        let end_c = first_c
+            .checked_add(root.child_count as usize)
+            .filter(|&end| end <= self.nodes.len())
+            .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+        let mut stack = vec![BuildFrame {
+            node_idx: root_idx,
+            next_child: first_c,
+            end_child: end_c,
+            children: Vec::with_capacity(end_c - first_c),
+        }];
+        while let Some(top) = stack.last_mut() {
+            if top.next_child < top.end_child {
+                let child_idx = top.next_child;
+                top.next_child += 1;
+                let cnode = self.nodes[child_idx];
+                let cf = cnode.first_child as usize;
+                let ce = cf
+                    .checked_add(cnode.child_count as usize)
+                    .filter(|&end| end <= self.nodes.len())
+                    .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+                stack.push(BuildFrame {
+                    node_idx: child_idx,
+                    next_child: cf,
+                    end_child: ce,
+                    children: Vec::with_capacity(ce - cf),
+                });
+                continue;
+            }
+            let frame = stack.pop().unwrap();
+            let n = self.nodes[frame.node_idx];
+            let rule_meta = module
+                .get_rule(RuleId(n.rule_id))
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+            let rule = module
+                .get_str(rule_meta.name_id)
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?
+                .to_string();
+            let alias = if n.alias_id == FLAT_ALIAS_NONE {
+                None
+            } else {
+                Some(
+                    module
+                        .get_str(n.alias_id)
+                        .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?
+                        .to_string(),
+                )
+            };
+            let cap_start = n.first_cap as usize;
+            let cap_end = cap_start
+                .checked_add(n.cap_count as usize)
+                .filter(|&end| end <= self.caps.len())
+                .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?;
+            let mut captures = BTreeMap::new();
+            let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+            for cap in &self.caps[cap_start..cap_end] {
+                let k = module
+                    .get_str(cap.name_id)
+                    .ok_or(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes))?
+                    .to_string();
+                let span = (cap.start as usize, cap.end as usize);
+                captures_all.entry(k.clone()).or_default().push(span);
+                captures.insert(k, span);
+            }
+            let built = SpanNode {
+                rule,
+                alias,
+                start: n.start as usize,
+                end: n.end as usize,
+                captures,
+                captures_all,
+                children: frame.children,
+            };
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(built);
+            } else {
+                return Ok((built, retained_bytes));
+            }
+        }
+        unreachable!("FlatCst::to_span_node_with_cost stack starts with root")
+    }
+}
+
+/// Dispatch site category inspected by [`CompiledGrammar::inspect`](super::CompiledGrammar::inspect)
+/// and [`DfaTelemetry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DfaSiteInspectKind {
+    ProtoDispatch,
+    AltLongest,
+}
+
+impl DfaSiteInspectKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DfaSiteInspectKind::ProtoDispatch => "proto",
+            DfaSiteInspectKind::AltLongest => "alt-longest",
+        }
+    }
+}
+
+impl fmt::Display for DfaSiteInspectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured reason explaining why an LTM-DFA table was not compiled or enabled
+/// for a particular `ProtoDispatch` or `AltLongest` dispatch site.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DfaRejectReason {
+    BranchCountOutOfRange { count: usize },
+    HasCut,
+    ParameterizedCandidate { rule: String },
+    UnsupportedNode { kind: &'static str },
+    AmbiguousNonTail { detail: &'static str },
+    NfaStateLimit { limit: usize },
+    DfaStateLimit { limit: usize },
+    DfaByteBudget { needed: usize, limit: usize },
+    WorkStepLimit { limit: usize },
+    QuantUnrollLimit { limit: usize },
+    InlineDepthOrCycle,
+    FirstSetUnavailable,
+    Disabled,
+}
+
+impl fmt::Display for DfaRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DfaRejectReason::BranchCountOutOfRange { count } => {
+                write!(f, "branch count {} out of LTM-DFA range", count)
+            }
+            DfaRejectReason::HasCut => write!(f, "alternation contains a cut barrier"),
+            DfaRejectReason::ParameterizedCandidate { rule } => {
+                write!(f, "proto candidate `{}` takes runtime parameters", rule)
+            }
+            DfaRejectReason::UnsupportedNode { kind } => {
+                write!(f, "unsupported construct in DFA prefix ({})", kind)
+            }
+            DfaRejectReason::AmbiguousNonTail { detail } => {
+                write!(f, "ambiguous non-tail prefix ({})", detail)
+            }
+            DfaRejectReason::NfaStateLimit { limit } => {
+                write!(f, "exceeded NFA state limit ({})", limit)
+            }
+            DfaRejectReason::DfaStateLimit { limit } => {
+                write!(f, "exceeded DFA state limit ({})", limit)
+            }
+            DfaRejectReason::DfaByteBudget { needed, limit } => {
+                write!(f, "exceeded DFA byte budget (needed {}, limit {})", needed, limit)
+            }
+            DfaRejectReason::WorkStepLimit { limit } => {
+                write!(f, "exceeded per-site DFA compilation work limit ({})", limit)
+            }
+            DfaRejectReason::QuantUnrollLimit { limit } => {
+                write!(f, "quantifier bound exceeds DFA unroll limit ({})", limit)
+            }
+            DfaRejectReason::InlineDepthOrCycle => {
+                write!(f, "subrule inline depth exceeded or cycle encountered")
+            }
+            DfaRejectReason::FirstSetUnavailable => {
+                write!(f, "FirstSet analysis disabled for grammar")
+            }
+            DfaRejectReason::Disabled => write!(f, "LTM-DFA disabled on compiled grammar"),
+        }
+    }
+}
+
+/// Per-branch metadata reported inside [`DfaTableInspection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfaBranchInspection {
+    pub branch_idx: u16,
+    pub flags: u8,
+    pub pure_flat: bool,
+    pub pure_cst: bool,
+    pub infallible: bool,
+    pub single_rule_span: bool,
+    pub emit_rule: Option<String>,
+    pub guard_mask: u16,
+}
+
+/// Compiled LTM-DFA table metrics reported inside [`DfaSiteInspection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfaTableInspection {
+    pub dfa_id: u32,
+    pub state_count: usize,
+    pub num_classes: u16,
+    pub heap_bytes: usize,
+    pub all_ascii_mode: bool,
+    pub max_call_depth: u8,
+    pub uses_sub_vm: bool,
+    pub branches: Vec<DfaBranchInspection>,
+}
+
+/// Inspection record for a single `ProtoDispatch` or `AltLongest` site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfaSiteInspection {
+    pub owner_rule: String,
+    pub site_kind: DfaSiteInspectKind,
+    pub site_pc: u32,
+    pub branch_count: usize,
+    pub table: Option<DfaTableInspection>,
+    pub reject_reason: Option<DfaRejectReason>,
+}
+
+/// Inspection record for a single compiled grammar rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleInspection {
+    pub id: RuleId,
+    pub name: String,
+    pub entry_pc: u32,
+    pub op_count: usize,
+    pub flags: super::ast::RegexFlags,
+    pub sym_literal: Option<String>,
+    pub params: Vec<String>,
+    pub first_set: super::compiled::FirstSet,
+    pub proto_candidates: Vec<(RuleId, String)>,
+}
+
+/// Full structural and LTM-DFA inspection snapshot returned by
+/// [`CompiledGrammar::inspect`](super::CompiledGrammar::inspect).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrammarInspection {
+    pub rules: Vec<RuleInspection>,
+    pub dfa_sites: Vec<DfaSiteInspection>,
+    pub dfa_heap_bytes: usize,
+    pub bytecode_ops: usize,
+}
+
+/// Maximum number of fallback samples retained in [`DfaTelemetry::fallback_samples`].
+pub const MAX_DFA_TELEMETRY_SAMPLES: usize = 256;
+
+/// Runtime reason why a dispatch site fell back from an LTM-DFA to the bytecode VM prober.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DfaFallbackReason {
+    RuleDepthLimit,
+    SubVmDepthLimit,
+    SliceNotAtEof,
+    DfaFallbackTransition,
+    CombiningMarkAfterDead,
+    WordGuardNonAscii,
+    GuardMismatch,
+    DfaDisabled,
+    TraceMode,
+    NoDfaForSite,
+}
+
+impl DfaFallbackReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DfaFallbackReason::RuleDepthLimit => "rule-depth-limit",
+            DfaFallbackReason::SubVmDepthLimit => "sub-vm-depth-limit",
+            DfaFallbackReason::SliceNotAtEof => "slice-not-at-eof",
+            DfaFallbackReason::DfaFallbackTransition => "dfa-fallback-transition",
+            DfaFallbackReason::CombiningMarkAfterDead => "combining-mark-after-dead",
+            DfaFallbackReason::WordGuardNonAscii => "word-guard-non-ascii",
+            DfaFallbackReason::GuardMismatch => "guard-mismatch",
+            DfaFallbackReason::DfaDisabled => "dfa-disabled",
+            DfaFallbackReason::TraceMode => "trace-mode",
+            DfaFallbackReason::NoDfaForSite => "no-dfa-for-site",
+        }
+    }
+}
+
+impl fmt::Display for DfaFallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Bounded diagnostic sample recording a single runtime LTM-DFA fallback event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfaFallbackSample {
+    pub rule: String,
+    pub site_kind: DfaSiteInspectKind,
+    pub offset: usize,
+    pub reason: DfaFallbackReason,
+}
+
+/// Opt-in runtime LTM-DFA dispatch and fallback counters returned by
+/// [`CompiledGrammar::parse_spans_with_telemetry`](super::CompiledGrammar::parse_spans_with_telemetry).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DfaTelemetry {
+    pub dfa_attempts: usize,
+    pub dfa_fast_single: usize,
+    pub dfa_fast_pure: usize,
+    pub dfa_ranked_multi: usize,
+    pub dfa_no_match: usize,
+    pub vm_fallbacks: usize,
+    pub fallback_by_reason: BTreeMap<&'static str, usize>,
+    pub fallback_samples: Vec<DfaFallbackSample>,
+}
+
+impl DfaTelemetry {
+    pub(super) fn record_fallback(
+        &mut self,
+        rule: &str,
+        site_kind: DfaSiteInspectKind,
+        offset: usize,
+        reason: DfaFallbackReason,
+    ) {
+        self.vm_fallbacks = self.vm_fallbacks.saturating_add(1);
+        *self.fallback_by_reason.entry(reason.as_str()).or_insert(0) += 1;
+        if self.fallback_samples.len() < MAX_DFA_TELEMETRY_SAMPLES {
+            self.fallback_samples.push(DfaFallbackSample {
+                rule: rule.to_string(),
+                site_kind,
+                offset,
+                reason,
+            });
+        }
+    }
+}
+
 /// Single trace event recorded by `grammar-trace` (backing `@jnthn`-style TUI
 /// step-through debugging in `kk debug-grammar`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -718,6 +1215,8 @@ pub struct TraceEvent {
     pub end: usize,
     pub detail: String,
     pub captures: BTreeMap<String, String>,
+    pub steps_used: usize,
+    pub alloc_bytes: usize,
 }
 
 /// Runtime failure while executing a regex or grammar.

@@ -253,6 +253,9 @@ enum PromptKind {
         remaining_argc: u8,
         tail_locals: Option<usize>,
     },
+    /// Active iterative post-order reduction state over an arena-allocated
+    /// [`FlatCst`](crate::common::regex::FlatCst) for `actions Name for Grammar`.
+    GrammarReduce(Box<builtins::GrammarReduceState>),
 }
 
 /// Result of advancing a [`Fiber`] until it either completes or raises an
@@ -387,6 +390,9 @@ pub struct Fiber {
     /// zero ABA), bounded both by entry count and aggregate compiled byte cap.
     grammar_lr_cache: VecDeque<GrammarLrCacheEntry>,
     grammar_lr_cache_bytes: usize,
+    /// Optional host-owned shared weak-keyed LRU cache of compiled grammars
+    /// reused across fibers spawned by the same [`Host`](crate::Host).
+    host_grammar_cache: Option<Arc<crate::common::sync::Lock<HostGrammarCache>>>,
     /// Optional host-registered custom `.ii` tagged literal registry forwarded
     /// into `ii-parse` (`std.ii.parse`).
     ii_tags: Option<Arc<crate::ii::TagRegistry>>,
@@ -397,6 +403,109 @@ type GrammarLrCacheEntry = (
     Result<Arc<CompiledGrammar>, RegexRuntimeError>,
     usize,
 );
+
+/// Maximum number of live compiled grammars retained in a shared [`HostGrammarCache`].
+pub(crate) const HOST_GRAMMAR_CACHE_MAX_ENTRIES: usize = 32;
+
+/// Maximum aggregate compiled footprint (bytes) retained in a shared [`HostGrammarCache`].
+pub(crate) const HOST_GRAMMAR_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded, `#![no_std]`-compatible weak-keyed LRU cache of compiled grammars
+/// owned by [`Host`](crate::Host) and shared across its fibers and parallel workers.
+///
+/// Entries are keyed strictly by live `Weak<RecordData>` pointer identity
+/// (`strong_count() > 0` and `Weak::as_ptr == Arc::as_ptr`), guaranteeing zero
+/// ABA pointer collisions and deterministic reclamation once the host drops a
+/// grammar record.
+#[derive(Debug, Default)]
+pub(crate) struct HostGrammarCache {
+    entries: VecDeque<GrammarLrCacheEntry>,
+    total_bytes: usize,
+}
+
+impl HostGrammarCache {
+    pub(crate) fn new() -> Self {
+        HostGrammarCache {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    pub(crate) fn prune_dead(&mut self) {
+        let mut kept_bytes = 0usize;
+        self.entries.retain(|(w, _, bytes)| {
+            let alive = w.strong_count() > 0;
+            if alive {
+                kept_bytes = kept_bytes.saturating_add(*bytes);
+            }
+            alive
+        });
+        self.total_bytes = kept_bytes;
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        rec: &Arc<RecordData>,
+    ) -> Option<Result<Arc<CompiledGrammar>, RegexRuntimeError>> {
+        self.prune_dead();
+        let idx = self
+            .entries
+            .iter()
+            .position(|(w, _, _)| w.as_ptr() == Arc::as_ptr(rec))?;
+        let cached = self.entries[idx].1.clone();
+        if idx + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(idx) {
+                self.entries.push_back(entry);
+            }
+        }
+        Some(cached)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        rec: &Arc<RecordData>,
+        entry: Result<Arc<CompiledGrammar>, RegexRuntimeError>,
+        entry_bytes: usize,
+    ) {
+        self.prune_dead();
+        if entry_bytes > HOST_GRAMMAR_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|(w, _, _)| w.as_ptr() == Arc::as_ptr(rec))
+        {
+            if idx + 1 < self.entries.len() {
+                if let Some(existing) = self.entries.remove(idx) {
+                    self.entries.push_back(existing);
+                }
+            }
+            return;
+        }
+        while self.entries.len() >= HOST_GRAMMAR_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > HOST_GRAMMAR_CACHE_MAX_BYTES
+        {
+            let Some((_, _, evicted_bytes)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
+        self.entries
+            .push_back((Arc::downgrade(rec), entry, entry_bytes));
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    }
+
+    pub(crate) fn len_pruned(&mut self) -> usize {
+        self.prune_dead();
+        self.entries.len()
+    }
+
+    pub(crate) fn bytes_pruned(&mut self) -> usize {
+        self.prune_dead();
+        self.total_bytes
+    }
+}
 
 pub(crate) const MAX_DATA_ESTIMATE_NODES: usize = 250_000;
 
@@ -677,6 +786,7 @@ impl Fiber {
             upvalue_compact_threshold: 256,
             grammar_lr_cache: VecDeque::new(),
             grammar_lr_cache_bytes: 0,
+            host_grammar_cache: None,
             ii_tags: None,
         }
     }
@@ -794,7 +904,7 @@ impl Fiber {
     /// when a host re-enters the fiber via [`ResumeSignal::RaiseCondition`] so
     /// an infinite host condition re-raise loop cannot bypass `step_budget`).
     #[inline]
-    fn charge_single_step(&mut self) -> Result<(), Trace> {
+    pub(super) fn charge_single_step(&mut self) -> Result<(), Trace> {
         if let Some(ref mut remaining) = self.budgets.step_budget {
             if *remaining == 0 {
                 #[cfg(feature = "std")]
@@ -829,6 +939,16 @@ impl Fiber {
     /// used by `ii-parse` (`std.ii.parse`) executed on this [`Fiber`].
     pub fn with_ii_tags(mut self, tags: Arc<crate::ii::TagRegistry>) -> Self {
         self.ii_tags = Some(tags);
+        self
+    }
+
+    /// Attaches a host-owned shared weak-keyed [`HostGrammarCache`] so repeated
+    /// grammar parses across fibers share compiled bytecode and LTM-DFA tables.
+    pub(crate) fn with_grammar_cache(
+        mut self,
+        cache: Arc<crate::common::sync::Lock<HostGrammarCache>>,
+    ) -> Self {
+        self.host_grammar_cache = Some(cache);
         self
     }
 
@@ -2487,7 +2607,35 @@ pub(crate) fn reclaim_isolated_upvalue_cycles(weak_cells: Vec<Weak<UpvalueCell>>
             while let Some((owner, node)) = work.pop() {
                 match node {
                     Data::Label(lbl) => {
-                        work.push((owner, &lbl.1));
+                        let ptr = node
+                            .heap_identity()
+                            .map(|(_, p, _)| p)
+                            .unwrap_or(0);
+                        let key = ContainerKey(9, ptr);
+                        let sc = lbl.strong_count();
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
+                                }
+                            }
+                        }
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            work.push((Owner::Container(key), &lbl.1));
+                        }
                     }
                     Data::Tuple(t) => {
                         let key = ContainerKey(1, Arc::as_ptr(&t.0) as usize);
@@ -3296,5 +3444,93 @@ mod list_slice_fiber_tests {
             "unexpected error: {}",
             err_nodes
         );
+    }
+
+    #[test]
+    fn wave12c_arc_label_cycle_reclamation_and_host_grammar_cache() {
+        // 1. Isolated cycle through Arc-backed `Data::Label` is cleanly reclaimed.
+        let cell1 = UpvalueCell::new(None);
+        let weak_cell1 = Arc::downgrade(&cell1);
+        let mut clo1 = Closure::wrap(Arc::new(Lambda::empty()));
+        clo1.captures.push(Upvalue::Strong(Arc::clone(&cell1)));
+        let lbl1 = Data::label("Wrap", Data::Closure(Box::new(clo1)));
+        *lock_unpoisoned(&cell1.slot) = Some(lbl1);
+        drop(cell1);
+        assert!(weak_cell1.strong_count() > 0);
+        reclaim_isolated_upvalue_cycles(vec![weak_cell1.clone()]);
+        assert_eq!(
+            weak_cell1.strong_count(),
+            0,
+            "isolated cycle through Arc-backed Label must be reclaimed"
+        );
+
+        // 2. Externally retained clone of Arc-backed `Data::Label` must prevent
+        //    cycle reclamation until the external handle is dropped.
+        let cell2 = UpvalueCell::new(None);
+        let weak_cell2 = Arc::downgrade(&cell2);
+        let mut clo2 = Closure::wrap(Arc::new(Lambda::empty()));
+        clo2.captures.push(Upvalue::Strong(Arc::clone(&cell2)));
+        let lbl2 = Data::label("Wrap", Data::Closure(Box::new(clo2)));
+        let external_lbl = lbl2.clone();
+        *lock_unpoisoned(&cell2.slot) = Some(lbl2);
+        drop(cell2);
+        reclaim_isolated_upvalue_cycles(vec![weak_cell2.clone()]);
+        assert!(
+            weak_cell2.strong_count() > 0,
+            "externally retained Arc Label clone must keep cycle alive"
+        );
+        drop(external_lbl);
+        reclaim_isolated_upvalue_cycles(vec![weak_cell2.clone()]);
+        assert_eq!(
+            weak_cell2.strong_count(),
+            0,
+            "dropping external Label clone must allow cycle reclamation"
+        );
+
+        // 3. `HostGrammarCache` weak-keyed eviction, duplicate dedup, and entry/byte caps.
+        let mut cache = HostGrammarCache::new();
+        let rx = Arc::new(
+            crate::common::regex::RegexProgram::compile_with_inline_adverbs("\\d+")
+                .expect("compile test regex"),
+        );
+        let mut rules = BTreeMap::new();
+        rules.insert(String::from("num"), Arc::clone(&rx));
+        let cg = Arc::new(
+            crate::common::regex::CompiledGrammar::compile(rules)
+                .expect("compile test grammar"),
+        );
+        let make_rec = || {
+            Arc::new(crate::common::RecordData::from_sorted_small(vec![(
+                String::from("num"),
+                Data::Regex(Arc::clone(&rx)),
+            )]))
+        };
+
+        let g1 = make_rec();
+        cache.insert(&g1, Ok(Arc::clone(&cg)), 1024);
+        assert_eq!(cache.len_pruned(), 1);
+        assert_eq!(cache.bytes_pruned(), 1024);
+        assert!(cache.get(&g1).is_some());
+
+        // Duplicate pointer insert (simulating concurrent par_call race) deduplicates.
+        cache.insert(&g1, Ok(Arc::clone(&cg)), 1024);
+        assert_eq!(cache.len_pruned(), 1);
+        assert_eq!(cache.bytes_pruned(), 1024);
+
+        // Dropping the grammar RecordData evicts the weak entry automatically.
+        drop(g1);
+        assert_eq!(cache.len_pruned(), 0);
+        assert_eq!(cache.bytes_pruned(), 0);
+
+        // Entry cap (HOST_GRAMMAR_CACHE_MAX_ENTRIES = 32) evicts oldest live entries.
+        let mut live_grammars = Vec::new();
+        for _ in 0..(HOST_GRAMMAR_CACHE_MAX_ENTRIES + 4) {
+            let g = make_rec();
+            cache.insert(&g, Ok(Arc::clone(&cg)), 256);
+            live_grammars.push(g);
+        }
+        assert_eq!(cache.len_pruned(), HOST_GRAMMAR_CACHE_MAX_ENTRIES);
+        assert!(cache.get(&live_grammars[0]).is_none());
+        assert!(cache.get(live_grammars.last().unwrap()).is_some());
     }
 }

@@ -720,6 +720,22 @@ impl Unifier {
                 let ro = self.fresh_field_row();
                 curried_fn(self, vec![r1, r2], Ty::Record(ro), None)
             }
+            Builtin::GrammarReduceFlat => {
+                // Unreachable when reached via `infer` (blocked at `Base::Builtin(GrammarReduceFlat)`);
+                // handled directly in `infer_call` via `try_infer_grammar_reduce_flat_call`.
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let red_rec = self.fresh_record_var(RecordConstraint::any());
+                let plan_ty = self.fresh_ty_var(VarKind::Any);
+                let ret_val = self.fresh_ty_var(VarKind::Any);
+                let err_ty = self.parse_error_ty();
+                let res = self.result_ty(ret_val, err_ty);
+                curried_fn(
+                    self,
+                    vec![g_rec, Ty::String, red_rec, plan_ty, Ty::String],
+                    res,
+                    None,
+                )
+            }
             Builtin::GrammarTrace => {
                 let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
                 let mut s_fields = BTreeMap::new();
@@ -864,7 +880,7 @@ impl Unifier {
         }
     }
 
-    fn named_or_fresh(&mut self, name: &str) -> Ty {
+    pub(super) fn named_or_fresh(&mut self, name: &str) -> Ty {
         if let Some(qname) = self.lookup_session_tracked_builtin_type_qname(name, 0) {
             Ty::Named(qname, Vec::new())
         } else {
@@ -872,7 +888,7 @@ impl Unifier {
         }
     }
 
-    fn parse_error_ty(&mut self) -> Ty {
+    pub(super) fn parse_error_ty(&mut self) -> Ty {
         if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Parse-Error", 0) {
             return Ty::Named(qname, Vec::new());
         }

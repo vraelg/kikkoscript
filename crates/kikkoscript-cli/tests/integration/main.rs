@@ -6,6 +6,7 @@ mod cli_security_audit;
 mod wave12b_pass1b_cli_pty_build;
 #[cfg(unix)]
 mod wave12b_pass2b_cache_and_pty;
+mod wave12c_debug_grammar_v2;
 mod wave5_umibudo_cargo_parity;
 mod wave6_debug_grammar;
 mod wave8b_lsp_doc_lockstep;

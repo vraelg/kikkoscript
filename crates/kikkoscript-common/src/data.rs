@@ -395,6 +395,34 @@ impl RecordData {
         }
     }
 
+    /// Builds a [`RecordData`] directly from strictly ascending, unique
+    /// `(key, value)` pairs without allocating an intermediate [`BTreeMap`]
+    /// or re-sorting when `entries.len() <= SMALL_RECORD_LIMIT`.
+    ///
+    /// # Preconditions
+    ///
+    /// Callers must pass `entries` sorted in strictly ascending lexicographical
+    /// order by key with no duplicate keys (`entries[i].0 < entries[i + 1].0`
+    /// for every adjacent pair). Violating this precondition triggers a
+    /// `debug_assert` in debug builds and breaks binary-search operations
+    /// (`get`, `insert`, `PartialEq`, `Ord`) in release builds when
+    /// `entries.len() <= SMALL_RECORD_LIMIT`. Use [`RecordData::from_pairs`]
+    /// when key ordering or uniqueness is not guaranteed.
+    ///
+    /// Falls back safely to [`RecordData::from_btree_map`] (sorting and
+    /// deduplicating into a [`BTreeMap`]) if `entries.len()` exceeds
+    /// [`SMALL_RECORD_LIMIT`].
+    #[inline]
+    pub fn from_sorted_small(entries: Vec<(String, Data)>) -> Self {
+        debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
+        if entries.len() <= SMALL_RECORD_LIMIT {
+            RecordData::Small(entries)
+        } else {
+            let map: BTreeMap<String, Data> = entries.into_iter().collect();
+            RecordData::from_btree_map(map)
+        }
+    }
+
     /// Builds a [`RecordData`] directly from `(key, value)` pairs without
     /// allocating an intermediate [`BTreeMap`] when `pairs.len() <= SMALL_RECORD_LIMIT`.
     pub fn from_pairs(pairs: Vec<(String, Data)>) -> Self {
@@ -1656,6 +1684,21 @@ impl ListSlice {
         ListSlice(ListSliceRepr::Owned(Arc::new(items)))
     }
 
+    /// Returns a canonical shared empty [`ListSlice`] (zero allocation per call
+    /// under `std` via `OnceLock`, fresh empty backing under `no_std`).
+    #[inline]
+    pub fn empty_shared() -> Self {
+        #[cfg(feature = "std")]
+        {
+            static EMPTY_LIST: std::sync::OnceLock<ListSlice> = std::sync::OnceLock::new();
+            EMPTY_LIST.get_or_init(|| ListSlice::new(Vec::new())).clone()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            ListSlice::new(Vec::new())
+        }
+    }
+
     #[inline]
     fn backing_and_start(&self) -> (&Arc<Vec<Data>>, usize) {
         match &self.0 {
@@ -2331,6 +2374,23 @@ impl SharedMap {
         SharedMap(Arc::new(entries))
     }
 
+    /// Returns a canonical shared empty [`SharedMap`] (zero allocation per call
+    /// under `std` via `OnceLock`, fresh empty backing under `no_std`).
+    #[inline]
+    pub fn empty_shared() -> Self {
+        #[cfg(feature = "std")]
+        {
+            static EMPTY_MAP: std::sync::OnceLock<SharedMap> = std::sync::OnceLock::new();
+            EMPTY_MAP
+                .get_or_init(|| SharedMap(Arc::new(BTreeMap::new())))
+                .clone()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            SharedMap(Arc::new(BTreeMap::new()))
+        }
+    }
+
     #[inline]
     pub fn strong_count(&self) -> usize {
         Arc::strong_count(&self.0)
@@ -2479,29 +2539,66 @@ impl Drop for SharedSet {
     }
 }
 
-/// Boxed nominal label `(tag, payload)` (`8` bytes inline) with iterative `Drop`.
+/// Shared nominal label `(tag, payload)` (`8` bytes inline on 64-bit targets)
+/// with O(1) cloning and iterative non-recursive `Drop`.
 #[derive(Clone)]
 pub struct LabelBox {
-    inner: Box<(String, Data)>,
+    inner: Arc<(String, Data)>,
 }
+
+const _: () = assert!(core::mem::size_of::<LabelBox>() <= 8);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<LabelBox>() == 8);
 
 impl LabelBox {
     #[inline]
     pub fn new(name: String, payload: Data) -> Self {
         LabelBox {
-            inner: Box::new((name, payload)),
+            inner: Arc::new((name, payload)),
+        }
+    }
+
+    /// Returns a canonical shared `"None"` label wrapping `Data::Unit`
+    /// (zero allocation per call under `std` via `OnceLock`, fresh allocation
+    /// under `no_std`).
+    #[inline]
+    pub fn none_shared() -> Self {
+        #[cfg(feature = "std")]
+        {
+            static NONE_LABEL: std::sync::OnceLock<LabelBox> = std::sync::OnceLock::new();
+            NONE_LABEL
+                .get_or_init(|| LabelBox::new(String::from("None"), Data::Unit))
+                .clone()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            LabelBox::new(String::from("None"), Data::Unit)
         }
     }
 
     #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[inline]
     pub fn payload_mut(&mut self) -> &mut Data {
-        &mut self.inner.1
+        &mut Arc::make_mut(&mut self.inner).1
     }
 
     pub fn into_parts(mut self) -> (String, Data) {
-        let name = core::mem::take(&mut self.inner.0);
-        let val = core::mem::replace(&mut self.inner.1, Data::Unit);
-        (name, val)
+        if let Some(pair) = Arc::get_mut(&mut self.inner) {
+            let name = core::mem::take(&mut pair.0);
+            let val = core::mem::replace(&mut pair.1, Data::Unit);
+            (name, val)
+        } else {
+            (self.inner.0.clone(), self.inner.1.clone())
+        }
     }
 }
 
@@ -2520,6 +2617,36 @@ impl AsRef<(String, Data)> for LabelBox {
     }
 }
 
+impl PartialEq for LabelBox {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
+    }
+}
+
+impl Eq for LabelBox {}
+
+impl Ord for LabelBox {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            Ordering::Equal
+        } else {
+            self.inner
+                .0
+                .cmp(&other.inner.0)
+                .then_with(|| self.inner.1.cmp(&other.inner.1))
+        }
+    }
+}
+
+impl PartialOrd for LabelBox {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Debug for LabelBox {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Debug::fmt(&*self.inner, f)
@@ -2528,9 +2655,11 @@ impl Debug for LabelBox {
 
 impl Drop for LabelBox {
     fn drop(&mut self) {
-        if !matches!(self.inner.1, Data::Unit) {
-            let inner = core::mem::replace(&mut self.inner.1, Data::Unit);
-            drain_drop_stack(vec![inner]);
+        if let Some(pair) = Arc::get_mut(&mut self.inner) {
+            if pair.1.may_nest_containers() {
+                let inner = core::mem::replace(&mut pair.1, Data::Unit);
+                drain_drop_stack(vec![inner]);
+            }
         }
     }
 }
@@ -2542,8 +2671,10 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
     while let Some(mut node) = stack.pop() {
         match &mut node {
             Data::Label(lbl) => {
-                if !matches!(lbl.inner.1, Data::Unit) {
-                    stack.push(core::mem::replace(&mut lbl.inner.1, Data::Unit));
+                if let Some(pair) = Arc::get_mut(&mut lbl.inner) {
+                    if pair.1.may_nest_containers() {
+                        stack.push(core::mem::replace(&mut pair.1, Data::Unit));
+                    }
                 }
             }
             Data::Tuple(t) => {
@@ -2805,6 +2936,14 @@ impl Data {
         Data::Label(LabelBox::new(name.into(), value))
     }
 
+    /// Returns a canonical shared `Data::Label("None", Data::Unit)` singleton
+    /// (zero allocation per call under `std` via `OnceLock`, fresh allocation
+    /// under `no_std`).
+    #[inline]
+    pub fn none_shared() -> Data {
+        Data::Label(LabelBox::none_shared())
+    }
+
     /// Convenience constructor for a first-class `Data::Effect`.
     pub fn effect(id: EffectId, name: impl Into<String>) -> Data {
         Data::Effect(Box::new((id, name.into())))
@@ -2838,9 +2977,52 @@ impl Data {
         Data::List(ListSlice::new(items))
     }
 
+    /// Returns a canonical shared empty `Data::List` singleton.
+    #[inline]
+    pub fn empty_list_shared() -> Data {
+        Data::List(ListSlice::empty_shared())
+    }
+
     /// Convenience constructor for a copy-on-write `Data::Record`.
     pub fn record(fields: BTreeMap<String, Data>) -> Data {
         Data::Record(Arc::new(RecordData::from_btree_map(fields)))
+    }
+
+    /// Returns a canonical shared empty `Data::Record` singleton backed by
+    /// `RecordData::Small(Vec::new())` (zero allocation per call under `std`
+    /// via `OnceLock`, direct `Arc::new` under `no_std`).
+    #[inline]
+    pub fn empty_record_shared() -> Data {
+        #[cfg(feature = "std")]
+        {
+            static EMPTY_RECORD: std::sync::OnceLock<Arc<RecordData>> = std::sync::OnceLock::new();
+            Data::Record(Arc::clone(
+                EMPTY_RECORD.get_or_init(|| Arc::new(RecordData::empty())),
+            ))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Data::Record(Arc::new(RecordData::empty()))
+        }
+    }
+
+    /// Convenience constructor for a copy-on-write `Data::Record` directly from
+    /// strictly ascending, unique `(key, value)` pairs without an intermediate
+    /// `BTreeMap` or re-sorting when `entries.len() <= SMALL_RECORD_LIMIT`.
+    ///
+    /// # Preconditions
+    ///
+    /// Callers must pass `entries` sorted in strictly ascending lexicographical
+    /// order by key with no duplicate keys (`entries[i].0 < entries[i + 1].0`
+    /// for every adjacent pair). Violating this precondition triggers a
+    /// `debug_assert` in debug builds and breaks binary-search operations on
+    /// [`RecordData::Small`] in release builds. Use [`Data::record_from_pairs`]
+    /// when key ordering or uniqueness is not guaranteed. When
+    /// `entries.len() > SMALL_RECORD_LIMIT`, safely falls back through
+    /// [`RecordData::from_btree_map`].
+    #[inline]
+    pub fn record_from_sorted_small(entries: Vec<(String, Data)>) -> Data {
+        Data::Record(Arc::new(RecordData::from_sorted_small(entries)))
     }
 
     /// Convenience constructor for a copy-on-write `Data::Record` directly from
@@ -2852,6 +3034,12 @@ impl Data {
     /// Convenience constructor for a copy-on-write `Data::Map`.
     pub fn map(entries: BTreeMap<Data, Data>) -> Data {
         Data::Map(SharedMap::new(entries))
+    }
+
+    /// Returns a canonical shared empty `Data::Map` singleton.
+    #[inline]
+    pub fn empty_map_shared() -> Data {
+        Data::Map(SharedMap::empty_shared())
     }
 
     /// Convenience constructor for a copy-on-write `Data::Set`.
@@ -3263,19 +3451,18 @@ impl Data {
             UpvalueSlices(&'a [crate::closure::Upvalue], &'a [crate::closure::Upvalue]),
         }
 
-        let mut visits = 0usize;
         let mut work = 0usize;
         let mut seen_pairs: Option<BTreeSet<(u8, usize, usize, usize)>> = None;
         let mut stack = vec![CmpTask::Data(self, other)];
 
         let mut check_seen =
-            |visits: usize,
+            |work: usize,
              rank: u8,
              pa: usize,
              pb: usize,
              extra: usize|
              -> core::result::Result<bool, ()> {
-                if visits <= 64 {
+                if work <= 64 {
                     return Ok(false);
                 }
                 let set = seen_pairs.get_or_insert_with(BTreeSet::new);
@@ -3296,7 +3483,6 @@ impl Data {
             };
 
         while let Some(task) = stack.pop() {
-            visits = visits.saturating_add(1);
             work = work.saturating_add(1);
             if let Some(limit) = max_work {
                 if work > limit {
@@ -3489,7 +3675,7 @@ impl Data {
                         (Data::Label(a), Data::Label(b)) => {
                             let pa = core::ptr::from_ref(a.as_ref()) as usize;
                             let pb = core::ptr::from_ref(b.as_ref()) as usize;
-                            if pa == pb || check_seen(visits, 1, pa, pb, 0)? {
+                            if pa == pb || check_seen(work, 1, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
                                 work = work.saturating_add(a.0.len().min(b.0.len()) / 32);
@@ -3510,7 +3696,7 @@ impl Data {
                         (Data::Tuple(a), Data::Tuple(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if !a.ptr_eq(b) && !check_seen(visits, 2, pa, pb, 0)? {
+                            if !a.ptr_eq(b) && !check_seen(work, 2, pa, pb, 0)? {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
                                 if !a.is_empty() && !b.is_empty() {
                                     stack.push(CmpTask::DataSlices(&a.0, &b.0));
@@ -3522,7 +3708,7 @@ impl Data {
                             let same_slice_seen = a.len() == b.len()
                                 && !a.is_empty()
                                 && check_seen(
-                                    visits,
+                                    work,
                                     3,
                                     a.as_slice().as_ptr() as usize,
                                     b.as_slice().as_ptr() as usize,
@@ -3539,7 +3725,7 @@ impl Data {
                         (Data::Record(a), Data::Record(b)) => {
                             let pa = Arc::as_ptr(a) as usize;
                             let pb = Arc::as_ptr(b) as usize;
-                            if !Arc::ptr_eq(a, b) && !check_seen(visits, 4, pa, pb, 0)? {
+                            if !Arc::ptr_eq(a, b) && !check_seen(work, 4, pa, pb, 0)? {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
                                 if !a.is_empty() && !b.is_empty() {
                                     stack.push(CmpTask::RecordIters(a.iter(), b.iter()));
@@ -3550,7 +3736,7 @@ impl Data {
                         (Data::Map(a), Data::Map(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if !a.ptr_eq(b) && !check_seen(visits, 5, pa, pb, 0)? {
+                            if !a.ptr_eq(b) && !check_seen(work, 5, pa, pb, 0)? {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
                                 if !a.is_empty() && !b.is_empty() {
                                     stack.push(CmpTask::MapIters(a.iter(), b.iter()));
@@ -3561,7 +3747,7 @@ impl Data {
                         (Data::Set(a), Data::Set(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if !a.ptr_eq(b) && !check_seen(visits, 6, pa, pb, 0)? {
+                            if !a.ptr_eq(b) && !check_seen(work, 6, pa, pb, 0)? {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
                                 if !a.is_empty() && !b.is_empty() {
                                     stack.push(CmpTask::SetIters(a.iter(), b.iter()));
@@ -3576,7 +3762,7 @@ impl Data {
                         (Data::PartialBuiltin(a), Data::PartialBuiltin(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if a.ptr_eq(b) || check_seen(visits, 7, pa, pb, 0)? {
+                            if a.ptr_eq(b) || check_seen(work, 7, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
                                 let ord = a.0.builtin.cmp(&b.0.builtin);
@@ -3594,7 +3780,7 @@ impl Data {
                         (Data::Lambda(a), Data::Lambda(b)) => {
                             let pa = Arc::as_ptr(a) as usize;
                             let pb = Arc::as_ptr(b) as usize;
-                            if Arc::ptr_eq(a, b) || check_seen(visits, 9, pa, pb, 0)? {
+                            if Arc::ptr_eq(a, b) || check_seen(work, 9, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
                                 work = work
@@ -3631,7 +3817,7 @@ impl Data {
                         (Data::Closure(a), Data::Closure(b)) => {
                             let pa = core::ptr::from_ref(a.as_ref()) as usize;
                             let pb = core::ptr::from_ref(b.as_ref()) as usize;
-                            if pa == pb || check_seen(visits, 8, pa, pb, 0)? {
+                            if pa == pb || check_seen(work, 8, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
                                 // LIFO order: push later fields first (`partial_args`, then
@@ -3652,7 +3838,7 @@ impl Data {
                                 let la = Arc::as_ptr(&a.lambda) as usize;
                                 let lb = Arc::as_ptr(&b.lambda) as usize;
                                 if Arc::ptr_eq(&a.lambda, &b.lambda)
-                                    || check_seen(visits, 9, la, lb, 0)?
+                                    || check_seen(work, 9, la, lb, 0)?
                                 {
                                     Ordering::Equal
                                 } else {
@@ -3724,6 +3910,27 @@ impl Data {
         Ok((Ordering::Equal, work))
     }
 
+    /// Returns `true` when `self` compares in guaranteed O(1) time without
+    /// scanning variable-length leaf buffers or nested containers.
+    #[inline]
+    fn is_o1_comparable_scalar(&self) -> bool {
+        matches!(
+            self,
+            Data::Unit
+                | Data::Boolean(_)
+                | Data::Integer(_)
+                | Data::Float(_)
+                | Data::Rat(_)
+                | Data::Builtin(_)
+                | Data::Effect(_)
+                | Data::Continuation(_)
+                | Data::RestartInvoker(_)
+                | Data::Decliner(_)
+                | Data::UserData(_)
+                | Data::HostFn(_)
+        )
+    }
+
     /// Computes a bounded worst-case comparison work estimate (in 32-byte /
     /// structural-node units) for using `self` as a `BTreeMap` / `BTreeSet` key,
     /// guarding against unbudgeted large-leaf scans and quadratic shift-DAG
@@ -3734,19 +3941,10 @@ impl Data {
     /// exceeds `max_work`.
     #[allow(clippy::result_unit_err)]
     pub fn key_structural_cost_bounded(&self, max_work: usize) -> core::result::Result<usize, ()> {
+        if self.is_o1_comparable_scalar() {
+            return Ok(0);
+        }
         match self {
-            Data::Unit
-            | Data::Boolean(_)
-            | Data::Integer(_)
-            | Data::Float(_)
-            | Data::Rat(_)
-            | Data::Builtin(_)
-            | Data::Effect(_)
-            | Data::Continuation(_)
-            | Data::RestartInvoker(_)
-            | Data::Decliner(_)
-            | Data::UserData(_)
-            | Data::HostFn(_) => return Ok(0),
             Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
                 let w = s.len() / 32;
                 return if w > max_work { Err(()) } else { Ok(w) };
@@ -3772,12 +3970,13 @@ impl Data {
             _ => {}
         }
 
-        // Walk the unique DAG structure of `self`. Pure trees (`has_dag_sharing
-        // == false`) pay strictly linear cost `O(nodes + leaves)`. Keys with
-        // shared `Arc` DAG back-edges pay `O(compound_nodes^2)` (matching worst-case
-        // `seen_pairs` work in `cmp_bounded_with_work`) and are capped at 256
-        // unique compound nodes so `seen_pairs` (`256^2 = 65_536`) can never
-        // overflow into exponential shift-DAG comparisons inside `BTreeMap`/`BTreeSet`.
+        // Walk the DAG structure of `self`. Pure trees (`has_dag_sharing ==
+        // false`) pay strictly linear cost `O(nodes + leaves)`. Keys with
+        // shared `Arc` DAG back-edges pay `O(compound_nodes * (compound_nodes +
+        // leaf_and_edge_work))` (matching worst-case Cartesian `seen_pairs`
+        // work in `cmp_bounded_with_work`) and are capped at 256 unique
+        // compound nodes so `seen_pairs` (`256^2 = 65_536`) can never overflow
+        // into exponential shift-DAG comparisons inside `BTreeMap`/`BTreeSet`.
         const MAX_SHARED_DAG_KEY_NODES: usize = 256;
         let mut seen: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
         let mut stack: Vec<&Data> = vec![self];
@@ -3786,9 +3985,44 @@ impl Data {
         let mut has_dag_sharing = false;
 
         while let Some(node) = stack.pop() {
-            if let Some(id) = node.value_identity() {
+            // Only deduplicate container variants that `cmp_bounded_with_work`
+            // memoizes in `seen_pairs`. Non-memoized leaf types (`String`,
+            // `Bytes`, `FloatArray`, `Keyword`, `Kind`, `Regex`,
+            // `RestartChecker`) must always accrue `leaf_and_edge_work` on
+            // every occurrence because distinct-address equal leaves are never
+            // memoized during `Ord::cmp`.
+            let compound_id = match node {
+                Data::Label(lbl) => Some((1u8, Arc::as_ptr(&lbl.inner) as usize, lbl.0.len())),
+                Data::Tuple(t) => Some((2, Arc::as_ptr(&t.0) as usize, t.len())),
+                Data::List(ls) => Some((3, ls.as_slice().as_ptr() as usize, ls.len())),
+                Data::Record(rec) => Some((4, Arc::as_ptr(rec) as usize, rec.len())),
+                Data::Map(m) => Some((5, Arc::as_ptr(&m.0) as usize, m.len())),
+                Data::Set(s) => Some((6, Arc::as_ptr(&s.0) as usize, s.len())),
+                Data::PartialBuiltin(pb) => Some((7, Arc::as_ptr(&pb.0) as usize, pb.0.args.len())),
+                _ => None,
+            };
+            if let Some(id) = compound_id {
                 if !seen.insert(id) {
-                    has_dag_sharing = true;
+                    let is_o1_exempt = match node {
+                        Data::Label(lbl) => lbl.0.len() < 32 && lbl.1.is_o1_comparable_scalar(),
+                        Data::Tuple(t) => t.is_empty(),
+                        Data::List(l) => l.is_empty(),
+                        Data::Record(r) => r.is_empty(),
+                        Data::Map(m) => m.is_empty(),
+                        Data::Set(s) => s.is_empty(),
+                        Data::PartialBuiltin(pb) => pb.0.args.is_empty(),
+                        _ => false,
+                    };
+                    if !is_o1_exempt {
+                        has_dag_sharing = true;
+                        if compound_nodes > MAX_SHARED_DAG_KEY_NODES
+                            || compound_nodes
+                                .saturating_mul(compound_nodes.saturating_add(leaf_and_edge_work))
+                                > max_work
+                        {
+                            return Err(());
+                        }
+                    }
                     continue;
                 }
             }
@@ -3922,8 +4156,7 @@ impl Data {
             }
             let total = if has_dag_sharing {
                 compound_nodes
-                    .saturating_mul(compound_nodes)
-                    .saturating_add(leaf_and_edge_work)
+                    .saturating_mul(compound_nodes.saturating_add(leaf_and_edge_work))
             } else {
                 compound_nodes.saturating_add(leaf_and_edge_work)
             };
@@ -3937,8 +4170,7 @@ impl Data {
         }
         let total = if has_dag_sharing {
             compound_nodes
-                .saturating_mul(compound_nodes)
-                .saturating_add(leaf_and_edge_work)
+                .saturating_mul(compound_nodes.saturating_add(leaf_and_edge_work))
         } else {
             compound_nodes.saturating_add(leaf_and_edge_work)
         };
@@ -3953,9 +4185,10 @@ impl Data {
     /// `Arc`-shared heap container variants so traversals (such as host memory
     /// accounting, `EffectTrace` snapshotting, and structural replay equality)
     /// can deduplicate shared DAG subgraphs without ABA pointer reuse on
-    /// uniquely-owned `Box` variants (`Data::Label`, `Data::Closure`).
+    /// uniquely-owned `Box` variants (`Data::Closure`).
     pub fn heap_identity(&self) -> Option<(u8, usize, usize)> {
         match self {
+            Data::Label(lbl) => Some((1, Arc::as_ptr(&lbl.inner) as usize, lbl.0.len())),
             Data::Tuple(t) => Some((2, Arc::as_ptr(&t.0) as usize, t.len())),
             Data::List(ls) => Some((3, ls.as_slice().as_ptr() as usize, ls.len())),
             Data::Record(rec) => Some((4, Arc::as_ptr(rec) as usize, rec.len())),
@@ -4906,6 +5139,309 @@ mod tests {
         assert_eq!(
             synth_large_len.slice_from_alloc_cost(1),
             core::mem::size_of::<LargeListSlice>()
+        );
+    }
+
+    #[test]
+    fn wave12c_phase2a_record_from_sorted_small_empty_singletons_and_arc_label_box() {
+        // 1. Layout invariants.
+        assert!(core::mem::size_of::<LabelBox>() <= core::mem::size_of::<usize>());
+        assert!(core::mem::size_of::<Data>() <= 24);
+
+        // 2. `RecordData::from_sorted_small` and `Data::record_from_sorted_small`.
+        let small_entries = vec![
+            ("a".to_string(), Data::Integer(1)),
+            ("b".to_string(), Data::Integer(2)),
+            ("c".to_string(), Data::Integer(3)),
+            ("d".to_string(), Data::Integer(4)),
+            ("e".to_string(), Data::Integer(5)),
+        ];
+        let small_rec = RecordData::from_sorted_small(small_entries.clone());
+        assert!(matches!(small_rec, RecordData::Small(_)));
+        let small_data = Data::record_from_sorted_small(small_entries.clone());
+        let expected_small = Data::record(small_entries.into_iter().collect());
+        assert_eq!(small_data, expected_small);
+
+        let large_entries: Vec<(String, Data)> = (0..(SMALL_RECORD_LIMIT + 4))
+            .map(|i| (format!("f{i:02}"), Data::Integer(i as i64)))
+            .collect();
+        let large_rec = RecordData::from_sorted_small(large_entries.clone());
+        assert!(matches!(large_rec, RecordData::Large(_)));
+        let large_data = Data::record_from_sorted_small(large_entries.clone());
+        let expected_large = Data::record(large_entries.into_iter().collect());
+        assert_eq!(large_data, expected_large);
+
+        // 3. Canonical empty singletons and CoW safety.
+        let mut el1 = Data::empty_list_shared();
+        let el2 = Data::empty_list_shared();
+        assert_eq!(el1, Data::list(Vec::new()));
+        assert_eq!(el1, el2);
+        #[cfg(feature = "std")]
+        {
+            assert_eq!(el1.heap_identity(), el2.heap_identity());
+            assert!(el1.heap_identity().is_some());
+        }
+        if let Data::List(ref mut ls) = el1 {
+            ls.extend_owned(ListSlice::new(vec![Data::Integer(7)]));
+        }
+        assert_eq!(el1, Data::list(vec![Data::Integer(7)]));
+        assert_eq!(Data::empty_list_shared(), Data::list(Vec::new()));
+
+        let mut em1 = Data::empty_map_shared();
+        let em2 = Data::empty_map_shared();
+        assert_eq!(em1, Data::map(BTreeMap::new()));
+        assert_eq!(em1, em2);
+        #[cfg(feature = "std")]
+        {
+            assert_eq!(em1.heap_identity(), em2.heap_identity());
+            assert!(em1.heap_identity().is_some());
+        }
+        if let Data::Map(ref mut m) = em1 {
+            m.make_mut().insert(Data::Integer(1), Data::Boolean(true));
+        }
+        assert_eq!(Data::empty_map_shared(), Data::map(BTreeMap::new()));
+
+        let n1 = LabelBox::none_shared();
+        let n2 = LabelBox::none_shared();
+        assert_eq!(n1, n2);
+        assert_eq!(n1, LabelBox::new("None".to_string(), Data::Unit));
+        assert_eq!(Data::none_shared(), Data::label("None", Data::Unit));
+        #[cfg(feature = "std")]
+        assert!(LabelBox::ptr_eq(&n1, &n2));
+        let mut n3 = n1.clone();
+        *n3.payload_mut() = Data::Integer(99);
+        assert_eq!(n3.1, Data::Integer(99));
+        assert_eq!(LabelBox::none_shared().1, Data::Unit);
+        #[cfg(feature = "std")]
+        assert!(!LabelBox::ptr_eq(&n1, &n3));
+
+        // 4. `LabelBox` Arc O(1) sharing, ordering, `into_parts`, and `heap_identity`.
+        let lb_a = LabelBox::new("Some".to_string(), Data::Integer(10));
+        assert_eq!(lb_a.strong_count(), 1);
+        let lb_b = lb_a.clone();
+        assert!(LabelBox::ptr_eq(&lb_a, &lb_b));
+        assert_eq!(lb_a.strong_count(), 2);
+        assert_eq!(lb_a, lb_b);
+        assert_eq!(lb_a.cmp(&lb_b), core::cmp::Ordering::Equal);
+
+        let lb_c = LabelBox::new("Some".to_string(), Data::Integer(20));
+        let lb_d = LabelBox::new("Zebra".to_string(), Data::Integer(1));
+        assert!(lb_a < lb_c);
+        assert!(lb_c < lb_d);
+
+        let d_a = Data::Label(lb_a.clone());
+        let d_b = Data::Label(lb_b.clone());
+        assert_eq!(d_a.heap_identity(), d_b.heap_identity());
+        assert!(d_a.heap_identity().is_some());
+
+        let (tag_shared, payload_shared) = lb_b.into_parts();
+        assert_eq!(tag_shared, "Some");
+        assert_eq!(payload_shared, Data::Integer(10));
+        drop(d_a);
+        drop(d_b);
+        assert_eq!(lb_a.strong_count(), 1);
+        let (tag_uniq, payload_uniq) = lb_a.into_parts();
+        assert_eq!(tag_uniq, "Some");
+        assert_eq!(payload_uniq, Data::Integer(10));
+
+        // 5. Repeated childless singletons do not trip `key_structural_cost_bounded`'s
+        //    shared-DAG limit, while a genuine compound `Label` diamond DAG does.
+        let mut flat_singletons = Vec::with_capacity(900);
+        for _ in 0..300 {
+            flat_singletons.push(Data::none_shared());
+            flat_singletons.push(Data::empty_list_shared());
+            flat_singletons.push(Data::empty_map_shared());
+        }
+        let flat_key = Data::list(flat_singletons);
+        assert!(flat_key.key_structural_cost_bounded(100_000).is_ok());
+
+        let mut diamond = Data::label("Leaf", Data::Integer(1));
+        for _ in 0..150 {
+            diamond = Data::label(
+                "Node",
+                Data::Tuple(SharedTuple(Arc::new(vec![diamond.clone(), diamond]))),
+            );
+        }
+        assert!(diamond.key_structural_cost_bounded(100_000).is_err());
+
+        // 6. Deep nested `Data::Label` drops iteratively without overflowing the Rust stack.
+        let mut deep = Data::Unit;
+        for _ in 0..30_000 {
+            deep = Data::label("L", deep);
+        }
+        drop(deep);
+    }
+
+    #[test]
+    fn wave12c_stage2a_key_structural_cost_and_empty_record_shared() {
+        // 1. Canonical `Data::empty_record_shared()` singleton and CoW safety.
+        let mut er1 = Data::empty_record_shared();
+        let er2 = Data::empty_record_shared();
+        assert_eq!(er1, Data::record(BTreeMap::new()));
+        assert_eq!(er1, er2);
+        assert!(matches!(er1, Data::Record(ref r) if matches!(r.as_ref(), RecordData::Small(v) if v.is_empty())));
+        #[cfg(feature = "std")]
+        {
+            assert_eq!(er1.heap_identity(), er2.heap_identity());
+            assert!(er1.heap_identity().is_some());
+        }
+        if let Data::Record(ref mut rec) = er1 {
+            Arc::make_mut(rec).insert(String::from("k"), Data::Integer(42));
+        }
+        assert_eq!(
+            er1,
+            Data::record_from_sorted_small(vec![(String::from("k"), Data::Integer(42))])
+        );
+        assert_eq!(Data::empty_record_shared(), Data::record(BTreeMap::new()));
+
+        // 2. Canonical `Data::none_shared()` and `Data::empty_record_shared()`
+        //    repeated 1,000 times pass `key_structural_cost_bounded` cleanly.
+        let none_1000 = Data::list((0..1_000).map(|_| Data::none_shared()).collect());
+        let none_cost = none_1000
+            .key_structural_cost_bounded(100_000)
+            .expect("1,000 repeated canonical None singletons must pass");
+        assert!(none_cost < 5_000);
+
+        let rec_1000 = Data::list((0..1_000).map(|_| Data::empty_record_shared()).collect());
+        let rec_cost = rec_1000
+            .key_structural_cost_bounded(100_000)
+            .expect("1,000 repeated canonical empty record singletons must pass");
+        assert!(rec_cost < 5_000);
+
+        // 3. Cartesian shift-DAG of `Label("X", 10KB_str)` trips the structural
+        //    cost bound both below and above MAX_SHARED_DAG_KEY_NODES.
+        let ten_kb = "a".repeat(10 * 1024);
+        let shift_labels_small: Vec<Data> = (0..64)
+            .map(|_| Data::label("X", Data::string(ten_kb.clone())))
+            .collect();
+        let mut shift_dag_small = Vec::with_capacity(shift_labels_small.len() * 2);
+        shift_dag_small.extend(shift_labels_small.iter().cloned());
+        shift_dag_small.extend(shift_labels_small.iter().cloned());
+        assert!(
+            Data::list(shift_dag_small)
+                .key_structural_cost_bounded(100_000)
+                .is_err(),
+            "Cartesian shift-DAG of Label(\"X\", 10KB_str) must trip structural cost bound"
+        );
+
+        let shift_labels_large: Vec<Data> = (0..260)
+            .map(|_| Data::label("X", Data::string(ten_kb.clone())))
+            .collect();
+        let mut shift_dag_large = Vec::with_capacity(shift_labels_large.len() * 2);
+        shift_dag_large.extend(shift_labels_large.iter().cloned());
+        shift_dag_large.extend(shift_labels_large.iter().cloned());
+        assert!(
+            Data::list(shift_dag_large)
+                .key_structural_cost_bounded(10_000_000)
+                .is_err(),
+            "Shared DAG of >256 Label(\"X\", 10KB_str) must trip MAX_SHARED_DAG_KEY_NODES"
+        );
+
+        // Large label tag (`len >= 32`) with scalar `Unit` payload is also never exempt.
+        let large_tag = "T".repeat(64);
+        let tag_labels: Vec<Data> = (0..260)
+            .map(|_| Data::label(large_tag.clone(), Data::Unit))
+            .collect();
+        let mut tag_dag = Vec::with_capacity(tag_labels.len() * 2);
+        tag_dag.extend(tag_labels.iter().cloned());
+        tag_dag.extend(tag_labels.iter().cloned());
+        assert!(
+            Data::list(tag_dag)
+                .key_structural_cost_bounded(10_000_000)
+                .is_err(),
+            "Shared DAG of >256 large-tag Labels must not be exempt"
+        );
+
+        // Non-O(1) leaf payloads inside `Label` are never exempt from shared-DAG tracking.
+        let big_bytes_labels: Vec<Data> = (0..64)
+            .map(|_| Data::label("B", Data::bytes(vec![0x42u8; 10 * 1024])))
+            .collect();
+        let mut bytes_dag = Vec::with_capacity(big_bytes_labels.len() * 2);
+        bytes_dag.extend(big_bytes_labels.iter().cloned());
+        bytes_dag.extend(big_bytes_labels.iter().cloned());
+        assert!(
+            Data::list(bytes_dag)
+                .key_structural_cost_bounded(100_000)
+                .is_err(),
+            "Shared DAG of Label(\"B\", 10KB_bytes) must trip structural cost bound"
+        );
+
+        let rx_prog = Arc::new(
+            crate::regex::RegexProgram::compile("a+", crate::regex::RegexFlags::default())
+                .expect("valid regex"),
+        );
+        let rx_labels: Vec<Data> = (0..260)
+            .map(|_| Data::label("R", Data::Regex(Arc::clone(&rx_prog))))
+            .collect();
+        let mut rx_dag = Vec::with_capacity(rx_labels.len() * 2);
+        rx_dag.extend(rx_labels.iter().cloned());
+        rx_dag.extend(rx_labels.iter().cloned());
+        assert!(
+            Data::list(rx_dag)
+                .key_structural_cost_bounded(10_000_000)
+                .is_err(),
+            "Shared DAG of Label(\"R\", Regex) must not be exempt"
+        );
+
+        let rc_arc: Arc<[String]> = Arc::from(vec![String::from("r")]);
+        let rc_labels: Vec<Data> = (0..260)
+            .map(|_| Data::label("C", Data::RestartChecker(Arc::clone(&rc_arc))))
+            .collect();
+        let mut rc_dag = Vec::with_capacity(rc_labels.len() * 2);
+        rc_dag.extend(rc_labels.iter().cloned());
+        rc_dag.extend(rc_labels.iter().cloned());
+        assert!(
+            Data::list(rc_dag)
+                .key_structural_cost_bounded(10_000_000)
+                .is_err(),
+            "Shared DAG of Label(\"C\", RestartChecker) must not be exempt"
+        );
+
+        // 4. Repeated non-memoized 1 MiB leaf values cloned inside a list must
+        //    accrue full `leaf_and_edge_work` on every occurrence.
+        let one_mib_str = Data::string("x".repeat(1024 * 1024));
+        let repeated_str_list = Data::list(vec![one_mib_str; 8]);
+        assert!(
+            repeated_str_list
+                .key_structural_cost_bounded(100_000)
+                .is_err(),
+            "Repeated 1 MiB String clones in a list must trip structural cost bound"
+        );
+
+        let one_mib_bytes = Data::bytes(vec![7u8; 1024 * 1024]);
+        let repeated_bytes_list = Data::list(vec![one_mib_bytes; 8]);
+        assert!(
+            repeated_bytes_list
+                .key_structural_cost_bounded(100_000)
+                .is_err(),
+            "Repeated 1 MiB Bytes clones in a list must trip structural cost bound"
+        );
+
+        let large_f64 = Data::float_array(vec![1.0f64; 256 * 1024]);
+        let repeated_f64_list = Data::list(vec![large_f64; 8]);
+        assert!(
+            repeated_f64_list
+                .key_structural_cost_bounded(100_000)
+                .is_err(),
+            "Repeated large FloatArray clones in a list must trip structural cost bound"
+        );
+
+        let one_mib_kw = Data::keyword("k".repeat(1024 * 1024));
+        let repeated_kw_list = Data::list(vec![one_mib_kw; 8]);
+        assert!(
+            repeated_kw_list
+                .key_structural_cost_bounded(100_000)
+                .is_err(),
+            "Repeated 1 MiB Keyword clones in a list must trip structural cost bound"
+        );
+
+        let one_mib_kind = Data::kind("K".repeat(1024 * 1024));
+        let repeated_kind_list = Data::list(vec![one_mib_kind; 8]);
+        assert!(
+            repeated_kind_list
+                .key_structural_cost_bounded(100_000)
+                .is_err(),
+            "Repeated 1 MiB Kind clones in a list must trip structural cost bound"
         );
     }
 }

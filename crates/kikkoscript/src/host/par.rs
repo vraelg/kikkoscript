@@ -37,6 +37,10 @@ pub(super) struct ParPolicy {
     /// Host-registered custom `.ii` tagged literal registry forwarded to
     /// parallel worker fibers.
     pub(super) ii_tags: Option<Arc<crate::ii::TagRegistry>>,
+    /// Host-owned shared weak-keyed compiled grammar cache forwarded to
+    /// parallel worker fibers.
+    pub(super) grammar_cache:
+        Option<Arc<crate::common::sync::Lock<crate::vm::fiber::HostGrammarCache>>>,
 }
 
 impl Default for ParPolicy {
@@ -52,6 +56,7 @@ impl Default for ParPolicy {
             consumed_bytes: 0,
             failure_kind: None,
             ii_tags: None,
+            grammar_cache: None,
         }
     }
 }
@@ -114,6 +119,7 @@ impl<'a> Host<'a> {
                     eff_steps,
                     eff_mem,
                     snap.ii_tags.as_ref(),
+                    snap.grammar_cache.as_ref(),
                 );
                 {
                     let mut guard = policy.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,6 +182,7 @@ impl<'a> Host<'a> {
             self.sandbox.step_budget,
             self.sandbox.memory_budget,
             self.ii_tags.as_ref(),
+            Some(&self.grammar_cache),
         )
     }
 
@@ -789,6 +796,7 @@ fn charge_shared_data_bytes(
 
 /// Bounded multi-core worker implementation shared by [`Host::par_call`],
 /// [`Host::par_call_with_threads`], and [`Host::with_par`] (`std.par`).
+#[allow(clippy::too_many_arguments)]
 fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
     func: &Data,
     inputs: Vec<A>,
@@ -797,6 +805,7 @@ fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
     ii_tags: Option<&Arc<crate::ii::TagRegistry>>,
+    grammar_cache: Option<&Arc<crate::common::sync::Lock<crate::vm::fiber::HostGrammarCache>>>,
 ) -> Result<Vec<R>, HostError> {
     let (res, _, _) = run_par_call_with_usage(
         func,
@@ -806,10 +815,12 @@ fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
         step_budget,
         memory_budget,
         ii_tags,
+        grammar_cache,
     );
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     func: &Data,
     inputs: Vec<A>,
@@ -818,6 +829,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
     ii_tags: Option<&Arc<crate::ii::TagRegistry>>,
+    grammar_cache: Option<&Arc<crate::common::sync::Lock<crate::vm::fiber::HostGrammarCache>>>,
 ) -> (Result<Vec<R>, HostError>, usize, usize) {
     if inputs.is_empty() {
         return (Ok(Vec::new()), 0, 0);
@@ -831,6 +843,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
         step_budget,
         memory_budget,
         ii_tags,
+        grammar_cache,
     );
     let converted = res.and_then(|vals| {
         let mut out = Vec::with_capacity(vals.len());
@@ -845,6 +858,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
 /// Non-generic core for `Host::par_call` and `Par-Map`, keeping bytecode
 /// verification, shared-mut scanning, atomic budget accounting, and worker
 /// thread management compiled once regardless of `(A, R)` monomorphizations.
+#[allow(clippy::too_many_arguments)]
 fn run_par_call_data(
     func: &Data,
     serialized: Vec<Data>,
@@ -853,6 +867,7 @@ fn run_par_call_data(
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
     ii_tags: Option<&Arc<crate::ii::TagRegistry>>,
+    grammar_cache: Option<&Arc<crate::common::sync::Lock<crate::vm::fiber::HostGrammarCache>>>,
 ) -> (Result<Vec<Data>, HostError>, usize, usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1009,6 +1024,9 @@ fn run_par_call_data(
                     if let Some(tags) = ii_tags {
                         fiber = fiber.with_ii_tags(Arc::clone(tags));
                     }
+                    if let Some(gc) = grammar_cache {
+                        fiber = fiber.with_grammar_cache(Arc::clone(gc));
+                    }
                     match fiber.eval_shared_budget(
                         s_steps.cloned(),
                         Arc::clone(cancel_flag),
@@ -1031,6 +1049,9 @@ fn run_par_call_data(
                     if let Some(tags) = ii_tags {
                         fiber = fiber.with_ii_tags(Arc::clone(tags));
                     }
+                    if let Some(gc) = grammar_cache {
+                        fiber = fiber.with_grammar_cache(Arc::clone(gc));
+                    }
                     match fiber.eval_shared_budget(
                         s_steps.cloned(),
                         Arc::clone(cancel_flag),
@@ -1052,6 +1073,9 @@ fn run_par_call_data(
                     }
                     if let Some(tags) = ii_tags {
                         fiber = fiber.with_ii_tags(Arc::clone(tags));
+                    }
+                    if let Some(gc) = grammar_cache {
+                        fiber = fiber.with_grammar_cache(Arc::clone(gc));
                     }
                     match fiber.eval_shared_budget(
                         s_steps.cloned(),

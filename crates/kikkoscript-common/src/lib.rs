@@ -62,10 +62,13 @@ pub use module::{
 };
 pub use rat::Rat;
 pub use regex::{
-    flatten_non_overlapping, CompiledGrammar, FirstSet, FlatScanResult, GrammarOptions,
-    HighlightSpan, IncrementalHighlighter, LexerState, LineHighlight, ParseError, ParseErrorKind,
-    ParseNode, PartialScanResult, RegexFlags, RegexMatch, RegexProgram, RegexRuntimeError, RuleId,
-    SliceContext, SpanNode, TraceEvent, TraceEventKind, TransitionTarget, ViewportHighlights,
+    flatten_non_overlapping, CompiledGrammar, DfaBranchInspection, DfaFallbackReason,
+    DfaFallbackSample, DfaRejectReason, DfaSiteInspectKind, DfaSiteInspection, DfaTableInspection,
+    DfaTelemetry, FirstSet, FlatCap, FlatCst, FlatCstNode, FlatScanResult, GrammarInspection,
+    GrammarOptions, HighlightSpan, IncrementalHighlighter, LexerState, LineHighlight, ParseError,
+    ParseErrorKind, ParseNode, PartialScanResult, RegexFlags, RegexMatch, RegexProgram,
+    RegexRuntimeError, RuleId, RuleInspection, SliceContext, SpanNode, TraceEvent, TraceEventKind,
+    TransitionTarget, ViewportHighlights, FLAT_ALIAS_NONE, MAX_DFA_TELEMETRY_SAMPLES,
 };
 pub use source::Source;
 pub use span::{FormattedSpan, MacroOrigin, Span, SpanKey, Spanned};
@@ -84,6 +87,7 @@ const _: () = {
     const fn assert_error<T: core::error::Error + Send + Sync + 'static>() {}
 
     assert_send_sync::<Data>();
+    assert_send_sync::<LabelBox>();
     assert_send_sync::<Closure>();
     assert_send_sync::<lambda::Lambda>();
     assert_send_sync::<Source>();
@@ -94,6 +98,11 @@ const _: () = {
     assert_send_sync::<Effect>();
     assert_send_sync::<RegexProgram>();
     assert_send_sync::<CompiledGrammar>();
+    assert_send_sync::<FlatCst>();
+    assert_send_sync::<FlatCstNode>();
+    assert_send_sync::<FlatCap>();
+    assert_send_sync::<GrammarInspection>();
+    assert_send_sync::<DfaTelemetry>();
     assert_send_sync::<IncrementalHighlighter>();
     assert_send_sync::<LexerState>();
     assert_send_sync::<HighlightSpan>();

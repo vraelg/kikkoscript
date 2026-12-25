@@ -946,7 +946,6 @@ impl Parser {
         let sym_many = self.intern_symbol("__grammar-typed-many");
         let sym_cap_one = self.intern_symbol("__grammar-typed-cap-one");
         let sym_cap_many = self.intern_symbol("__grammar-typed-cap-many");
-        let sym_parse = self.intern_symbol("__grammar-typed-parse");
         let sym_ok = self.intern_symbol("Ok");
         let sym_err = self.intern_symbol("Err");
         let sym_some = self.intern_symbol("Some");
@@ -957,6 +956,12 @@ impl Parser {
         let ast_sym = |sym: SharedSymbol, s: &Span| Spanned::new(AST::Base(Base::Symbol(sym)), s.clone());
         let ast_str = |val: &str, s: &Span| {
             Spanned::new(AST::Base(Base::Lit(Lit::String(val.to_string()))), s.clone())
+        };
+        let ast_int = |val: i64, s: &Span| {
+            Spanned::new(AST::Base(Base::Lit(Lit::Integer(val))), s.clone())
+        };
+        let ast_bool = |val: bool, s: &Span| {
+            Spanned::new(AST::Base(Base::Lit(Lit::Boolean(val))), s.clone())
         };
         let ast_call = |f: Spanned<AST>, a: Spanned<AST>, s: &Span| {
             Spanned::new(AST::Base(Base::call(f, a)), s.clone())
@@ -999,10 +1004,13 @@ impl Parser {
         };
 
         let mut stmts: Vec<Spanned<AST>> = Vec::new();
+        let mut needs_children_map: BTreeMap<String, bool> = BTreeMap::new();
 
         // 1. Bind user action expressions once at the top of the `actions` block.
         for rname in &rule_names {
             if let Some((rhs_expr, rspan)) = user_actions.remove(rname) {
+                let needs_kids = ast_may_need_children(&rhs_expr);
+                needs_children_map.insert(rname.clone(), needs_kids);
                 let asym = act_syms[rname];
                 stmts.push(Spanned::new(
                     AST::Base(Base::assign(
@@ -1014,9 +1022,21 @@ impl Parser {
             }
         }
 
-        // 2. Emit mutually recursive typed `Parse-Node -> Result t_r String` reducers.
+        // 2. Emit mutually recursive typed `Parse-Node -> Result t_r String` reducers
+        //    (keeping `Name.reduce.<rule>` 100% intact) while collecting each
+        //    rule's compact `SchemaPlan` tuple for `Builtin::GrammarReduceFlat`.
         const RESERVED_CTX_FIELDS: &[&str] =
             &["rule", "text", "start", "end", "captures", "children"];
+
+        let mut proto_variants_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut plan_entries_map: BTreeMap<String, Spanned<AST>> = BTreeMap::new();
+        let card_code = |c: RuleCard| -> i64 {
+            match c {
+                RuleCard::One => 0,
+                RuleCard::ZeroOrOne => 1,
+                RuleCard::Many => 2,
+            }
+        };
 
         for (r_idx, rname) in rule_names.iter().enumerate() {
             let schema = &schema_map[rname];
@@ -1038,6 +1058,28 @@ impl Parser {
             };
 
             let inner_body = if !proto_variants.is_empty() {
+                proto_variants_map.insert(
+                    rname.clone(),
+                    proto_variants.iter().map(|s| (*s).clone()).collect(),
+                );
+                let pv_ast: Vec<Spanned<AST>> = proto_variants
+                    .iter()
+                    .map(|v| ast_str(v, &sp))
+                    .collect();
+                plan_entries_map.insert(
+                    rname.clone(),
+                    Spanned::new(
+                        AST::Base(Base::Tuple(vec![
+                            ast_str(rname, &sp),
+                            ast_int(1, &sp),
+                            ast_bool(false, &sp),
+                            Spanned::new(AST::Base(Base::List(pv_ast)), sp.clone()),
+                            Spanned::new(AST::Base(Base::List(Vec::new())), sp.clone()),
+                            Spanned::new(AST::Base(Base::List(Vec::new())), sp.clone()),
+                        ])),
+                        sp.clone(),
+                    ),
+                );
                 // Auto-dispatch `proto` rule to its matched `multi` `:sym<...>` child reducer.
                 let kid_sym = self.intern_symbol(&format!("__kikko_pkid_{}_{}", gen_id, r_idx));
                 let kinfo_sym = self.intern_symbol(&format!("__kikko_pkinfo_{}_{}", gen_id, r_idx));
@@ -1250,6 +1292,55 @@ impl Parser {
                         &sp,
                     );
                 }
+
+                let plan_caps_ast: Vec<Spanned<AST>> = schema
+                    .captures
+                    .iter()
+                    .filter(|(cname, _)| is_valid_record_field_ident(cname))
+                    .map(|(cname, &card)| {
+                        Spanned::new(
+                            AST::Base(Base::Tuple(vec![
+                                ast_str(cname, &sp),
+                                ast_int(card_code(card), &sp),
+                            ])),
+                            sp.clone(),
+                        )
+                    })
+                    .collect();
+                let plan_subs_ast: Vec<Spanned<AST>> = schema
+                    .subrules
+                    .iter()
+                    .filter(|(fname, (target_rule, _))| {
+                        !RESERVED_CTX_FIELDS.contains(&fname.as_str())
+                            && is_valid_record_field_ident(fname)
+                            && red_syms.contains_key(target_rule)
+                    })
+                    .map(|(fname, (target_rule, card))| {
+                        Spanned::new(
+                            AST::Base(Base::Tuple(vec![
+                                ast_str(fname, &sp),
+                                ast_str(target_rule, &sp),
+                                ast_int(card_code(*card), &sp),
+                            ])),
+                            sp.clone(),
+                        )
+                    })
+                    .collect();
+                let needs_kids = needs_children_map.get(rname).copied().unwrap_or(true);
+                plan_entries_map.insert(
+                    rname.clone(),
+                    Spanned::new(
+                        AST::Base(Base::Tuple(vec![
+                            ast_str(rname, &sp),
+                            ast_int(2, &sp),
+                            ast_bool(needs_kids, &sp),
+                            Spanned::new(AST::Base(Base::List(Vec::new())), sp.clone()),
+                            Spanned::new(AST::Base(Base::List(plan_caps_ast)), sp.clone()),
+                            Spanned::new(AST::Base(Base::List(plan_subs_ast)), sp.clone()),
+                        ])),
+                        sp.clone(),
+                    ),
+                );
                 body
             };
 
@@ -1280,13 +1371,63 @@ impl Parser {
             ));
         }
 
-        // 3. Export typed `{ parse = { ... }, reduce = { ... } }` record for all valid-ident rules.
-        let mut reduce_fields: Vec<(String, Spanned<AST>)> = Vec::new();
-        let mut parse_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+        // 3. Precompute per-entry-point reachability over `UserAction` and
+        //    `ProtoAuto` rules so each `Name.parse.<rule>` carries only its
+        //    reachable reducers and schema entries (keeping pure rules isolated
+        //    from unrelated effectful rules and bounding total AST size).
+        let mut per_rule_reach: Vec<(usize, &String, Vec<String>, Vec<String>)> = Vec::new();
+        let mut total_plan_refs = 0usize;
         for (r_idx, rname) in rule_names.iter().enumerate() {
             if !is_valid_record_field_ident(rname) {
                 continue;
             }
+            let mut visited: BTreeSet<&str> = BTreeSet::new();
+            let mut queue: Vec<&str> = vec![rname.as_str()];
+            let mut reachable_actions: Vec<String> = Vec::new();
+            let mut reachable_plan_rules: Vec<String> = Vec::new();
+            while let Some(cur_rule) = queue.pop() {
+                if !visited.insert(cur_rule) {
+                    continue;
+                }
+                if act_syms.contains_key(cur_rule) {
+                    reachable_actions.push(cur_rule.to_string());
+                    reachable_plan_rules.push(cur_rule.to_string());
+                    if let Some(schema) = schema_map.get(cur_rule) {
+                        for (fname, (target_rule, _)) in &schema.subrules {
+                            if !RESERVED_CTX_FIELDS.contains(&fname.as_str())
+                                && is_valid_record_field_ident(fname)
+                                && schema_map.contains_key(target_rule)
+                            {
+                                queue.push(target_rule.as_str());
+                            }
+                        }
+                    }
+                } else if let Some(variants) = proto_variants_map.get(cur_rule) {
+                    reachable_plan_rules.push(cur_rule.to_string());
+                    for v in variants {
+                        queue.push(v.as_str());
+                    }
+                }
+            }
+            reachable_actions.sort();
+            reachable_plan_rules.sort();
+            total_plan_refs = total_plan_refs.saturating_add(reachable_plan_rules.len());
+            per_rule_reach.push((r_idx, rname, reachable_actions, reachable_plan_rules));
+        }
+
+        const INLINE_PLAN_ENTRY_BUDGET: usize = 4096;
+        let inline_per_rule_plan = total_plan_refs <= INLINE_PLAN_ENTRY_BUDGET;
+        let sym_parse = (!inline_per_rule_plan).then(|| self.intern_symbol("__grammar-typed-parse"));
+
+        // 4. Export typed `{ parse = { ... }, reduce = { ... } }` record for all
+        //    valid-ident rules, lowering `Name.parse.<rule>` directly to
+        //    `Builtin::GrammarReduceFlat` over compact `FlatCst` when the per-rule
+        //    inline plan fits within `INLINE_PLAN_ENTRY_BUDGET`, and falling back
+        //    cleanly to `__grammar-typed-parse` over the already-typed `Parse-Node`
+        //    reducers otherwise so static schema plan typing never degrades.
+        let mut reduce_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+        let mut parse_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+        for (r_idx, rname, reachable_actions, reachable_plan_rules) in per_rule_reach {
             let rsym = red_syms[rname];
             reduce_fields.push((rname.clone(), ast_sym(rsym, &sp)));
 
@@ -1296,19 +1437,63 @@ impl Parser {
                 let combined = Span::combine(&grammar_ref.span, seg_sp);
                 grammar_ref = ast_field(grammar_ref, seg, &combined);
             }
-            let parse_body = ast_call(
+            let parse_body = if let Some(parse_fn_sym) = sym_parse {
                 ast_call(
                     ast_call(
-                        ast_call(ast_sym(sym_parse, &sp), grammar_ref, &sp),
-                        ast_str(rname, &sp),
+                        ast_call(
+                            ast_call(ast_sym(parse_fn_sym, &sp), grammar_ref, &sp),
+                            ast_str(rname, &sp),
+                            &sp,
+                        ),
+                        ast_sym(rsym, &sp),
                         &sp,
                     ),
-                    ast_sym(rsym, &sp),
+                    ast_sym(in_sym, &sp),
                     &sp,
-                ),
-                ast_sym(in_sym, &sp),
-                &sp,
-            );
+                )
+            } else {
+                let reducers_expr = if reachable_actions.is_empty() {
+                    Spanned::new(AST::Base(Base::Record(Vec::new())), sp.clone())
+                } else {
+                    let subset: Vec<(String, Spanned<AST>)> = reachable_actions
+                        .iter()
+                        .map(|k| (k.clone(), ast_sym(act_syms[k], &sp)))
+                        .collect();
+                    Spanned::new(AST::Base(Base::Record(subset)), sp.clone())
+                };
+
+                let plan_expr = if reachable_plan_rules.is_empty() {
+                    Spanned::new(AST::Base(Base::List(Vec::new())), sp.clone())
+                } else {
+                    let subset: Vec<Spanned<AST>> = reachable_plan_rules
+                        .iter()
+                        .filter_map(|k| plan_entries_map.get(k).cloned())
+                        .collect();
+                    Spanned::new(AST::Base(Base::List(subset)), sp.clone())
+                };
+
+                let reduce_flat_fn = Spanned::new(
+                    AST::Base(Base::Builtin(crate::common::Builtin::GrammarReduceFlat)),
+                    sp.clone(),
+                );
+                ast_call(
+                    ast_call(
+                        ast_call(
+                            ast_call(
+                                ast_call(reduce_flat_fn, grammar_ref, &sp),
+                                ast_str(rname, &sp),
+                                &sp,
+                            ),
+                            reducers_expr,
+                            &sp,
+                        ),
+                        plan_expr,
+                        &sp,
+                    ),
+                    ast_sym(in_sym, &sp),
+                    &sp,
+                )
+            };
             parse_fields.push((rname.clone(), ast_lam(in_sym, parse_body, &sp)));
         }
 
@@ -2624,4 +2809,222 @@ fn is_valid_record_field_ident(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
+fn unwrap_ast_groups(mut expr: &Spanned<AST>) -> &Spanned<AST> {
+    while let AST::Sugar(Sugar::Group(inner)) = &expr.item {
+        expr = inner;
+    }
+    expr
+}
+
+fn pattern_binds_sym(pat: &Pattern<SharedSymbol>, target: SharedSymbol) -> bool {
+    let mut stack: Vec<&Pattern<SharedSymbol>> = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Pattern::Wildcard | Pattern::Lit(_) => {}
+            Pattern::Symbol(s) => {
+                if *s == target {
+                    return true;
+                }
+            }
+            Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+                stack.push(&inner.item);
+            }
+            Pattern::As(alias, inner) => {
+                if alias.item == target {
+                    return true;
+                }
+                stack.push(&inner.item);
+            }
+            Pattern::Tuple(elems) | Pattern::Or(elems) => {
+                for e in elems {
+                    stack.push(&e.item);
+                }
+            }
+            Pattern::List { head, rest } => {
+                for e in head {
+                    stack.push(&e.item);
+                }
+                if let Some(r) = rest {
+                    stack.push(&r.item);
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, fpat) in fields {
+                    stack.push(&fpat.item);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Conservatively determines whether an action RHS expression may inspect
+/// `ctx.children` (or allow `ctx` to escape whole). Returns `false` only when
+/// statically proven that `ctx.children` cannot be observed, allowing
+/// `GrammarReduceFlat` to skip `Parse-Node` child materialization completely.
+fn ast_may_need_children(expr: &Spanned<AST>) -> bool {
+    let AST::Lambda(lam) = &unwrap_ast_groups(expr).item else {
+        return true;
+    };
+    let mut pat = &lam.arg.item;
+    while let Pattern::Typed(inner, _) = pat {
+        pat = &inner.item;
+    }
+    match pat {
+        Pattern::Wildcard => false,
+        Pattern::Record { fields, .. } => fields.iter().any(|(k, _)| k == "children"),
+        Pattern::Symbol(ctx_sym) => ast_sym_escapes_or_reads_children(&lam.body, *ctx_sym),
+        _ => true,
+    }
+}
+
+fn ast_sym_escapes_or_reads_children(root: &Spanned<AST>, ctx_sym: SharedSymbol) -> bool {
+    let mut stack: Vec<&Spanned<AST>> = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.item {
+            AST::Base(base) => match base {
+                Base::Wildcard
+                | Base::Label(_, _)
+                | Base::Lit(_)
+                | Base::Effect(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Builtin(_)
+                | Base::Trait(_)
+                | Base::Use(_)
+                | Base::Pub(_) => {}
+                Base::Symbol(s) => {
+                    if *s == ctx_sym {
+                        return true;
+                    }
+                }
+                Base::Field(base_expr, fname) => {
+                    if let AST::Base(Base::Symbol(s)) = &unwrap_ast_groups(base_expr).item {
+                        if *s == ctx_sym {
+                            if fname == "children" {
+                                return true;
+                            }
+                            continue;
+                        }
+                    }
+                    stack.push(base_expr);
+                }
+                Base::Tuple(elems) | Base::List(elems) => {
+                    for e in elems {
+                        stack.push(e);
+                    }
+                }
+                Base::Record(fields) | Base::NominalRecord(_, fields) => {
+                    for (_, v) in fields {
+                        stack.push(v);
+                    }
+                }
+                Base::RecordUpdate(base_expr, fields)
+                | Base::NominalRecordUpdate(_, base_expr, fields) => {
+                    stack.push(base_expr);
+                    for (_, v) in fields {
+                        stack.push(v);
+                    }
+                }
+                Base::Block(stmts) => {
+                    for stmt in stmts {
+                        match &stmt.item {
+                            AST::Base(Base::Assign(pat, rhs))
+                            | AST::Base(Base::DeclareMut(pat, rhs)) => {
+                                stack.push(rhs);
+                                if pattern_binds_sym(&pat.item, ctx_sym) {
+                                    break;
+                                }
+                            }
+                            _ => stack.push(stmt),
+                        }
+                    }
+                }
+                Base::Call(f, a) | Base::BinOp(_, f, a) => {
+                    stack.push(f);
+                    stack.push(a);
+                }
+                Base::Assign(_, rhs)
+                | Base::DeclareMut(_, rhs)
+                | Base::MutAssign(_, rhs)
+                | Base::UnaryOp(_, rhs)
+                | Base::TypeAscribe(rhs, _)
+                | Base::Raise(rhs)
+                | Base::Warn(rhs)
+                | Base::Defer(rhs)
+                | Base::Module(rhs, _) => {
+                    stack.push(rhs);
+                }
+                Base::TypeUse(tu) => {
+                    stack.push(&tu.0);
+                }
+                Base::If(c, t, e) => {
+                    stack.push(c);
+                    stack.push(t);
+                    stack.push(e);
+                }
+                Base::Match(scrut, arms) => {
+                    stack.push(scrut);
+                    for arm in arms {
+                        if !pattern_binds_sym(&arm.pattern.item, ctx_sym) {
+                            if let Some(ref g) = arm.guard {
+                                stack.push(g);
+                            }
+                            stack.push(&arm.body);
+                        }
+                    }
+                }
+                Base::Restart { body, arms } => {
+                    stack.push(body);
+                    for arm in arms {
+                        if !pattern_binds_sym(&arm.pattern.item, ctx_sym) {
+                            stack.push(&arm.body);
+                        }
+                    }
+                }
+                Base::Handle {
+                    body,
+                    arms,
+                    cap_binding,
+                } => {
+                    stack.push(body);
+                    let cap_shadows = cap_binding.as_ref().is_some_and(|c| c.item == ctx_sym);
+                    for arm in arms {
+                        if let crate::construct::tree::HandleArmKind::Effect(ref eff_expr) =
+                            arm.kind
+                        {
+                            stack.push(eff_expr);
+                        }
+                        let arm_shadows =
+                            cap_shadows || pattern_binds_sym(&arm.pattern.item, ctx_sym);
+                        if !arm_shadows {
+                            if let Some(ref g) = arm.guard {
+                                stack.push(g);
+                            }
+                            stack.push(&arm.body);
+                        }
+                    }
+                }
+                Base::TypeDecl(_) | Base::Impl(_) => return true,
+            },
+            AST::Lambda(inner) => {
+                if !pattern_binds_sym(&inner.arg.item, ctx_sym) {
+                    stack.push(&inner.body);
+                }
+            }
+            AST::Sugar(sugar) => match sugar {
+                Sugar::Group(inner) => stack.push(inner),
+                Sugar::Comp(arg, fun) => {
+                    stack.push(arg);
+                    stack.push(fun);
+                }
+                Sugar::Spread(Some(inner)) => stack.push(inner),
+                Sugar::Spread(None) => {}
+                Sugar::Is(lhs, _) => stack.push(lhs),
+                _ => return true,
+            },
+        }
+    }
+    false
 }

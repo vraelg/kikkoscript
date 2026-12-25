@@ -322,6 +322,39 @@ impl Default for BuildOpts {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProfileSort {
+    #[default]
+    Backtracks,
+    Steps,
+    Alloc,
+    Calls,
+}
+
+impl ProfileSort {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "backtracks" | "backtrack" => Ok(ProfileSort::Backtracks),
+            "steps" => Ok(ProfileSort::Steps),
+            "alloc" => Ok(ProfileSort::Alloc),
+            "calls" | "enters" => Ok(ProfileSort::Calls),
+            other => Err(format!(
+                "Unknown `--sort` value `{}` (expected `steps`, `alloc`, `backtracks`, or `calls`)",
+                other
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProfileSort::Backtracks => "backtracks",
+            ProfileSort::Steps => "steps",
+            ProfileSort::Alloc => "alloc",
+            ProfileSort::Calls => "calls",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugGrammarOpts {
     pub path: PathBuf,
@@ -333,6 +366,12 @@ pub struct DebugGrammarOpts {
     pub profile: bool,
     pub trace: bool,
     pub json: bool,
+    pub dfa_report: bool,
+    pub explain_dfa: bool,
+    pub verify_dfa: bool,
+    pub flamegraph: bool,
+    pub sort: ProfileSort,
+    pub highlight: Option<String>,
     pub breaks: Vec<String>,
     pub break_fail: bool,
     pub ignores: Vec<String>,
@@ -535,7 +574,7 @@ SUBCOMMANDS:
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
     debug-grammar [OPTS] FILE GRAMMAR RULE [INPUT]
-                                             Debugs a grammar (--input-file, --why, --profile, --trace, --json, --break, --break-fail, --ignore, --max-steps)
+                                             Debugs a grammar (--input-file, --why, --profile, --sort, --trace, --flamegraph, --dfa-report, --explain-dfa, --verify-dfa, --highlight, --json, --break, --break-fail, --ignore, --max-steps)
 
 TARGET & WORKSPACE OPTIONS (`run`, `build`, `check`, `test`, `tree`, `add`, `update`, `doc`):
     -p, --package PKG                Select a workspace member package
@@ -916,6 +955,12 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
     let mut profile = false;
     let mut trace = false;
     let mut json = false;
+    let mut dfa_report = false;
+    let mut explain_dfa = false;
+    let mut verify_dfa = false;
+    let mut flamegraph = false;
+    let mut sort = ProfileSort::default();
+    let mut highlight: Option<String> = None;
     let mut breaks: Vec<String> = Vec::new();
     let mut break_fail = false;
     let mut ignores: Vec<String> = Vec::new();
@@ -929,7 +974,30 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
             ("--profile", None) => profile = true,
             ("--trace", None) => trace = true,
             ("--json", None) => json = true,
+            ("--dfa-report", None) => dfa_report = true,
+            ("--explain-dfa", None) => explain_dfa = true,
+            ("--verify-dfa", None) => verify_dfa = true,
+            ("--flamegraph", None) => flamegraph = true,
             ("--break-fail", None) => break_fail = true,
+            ("--sort", v) => {
+                let raw = p
+                    .val(
+                        v,
+                        "`--sort` requires a key (`steps`, `alloc`, `backtracks`, or `calls`)",
+                    )?
+                    .trim();
+                sort = ProfileSort::parse(raw)?;
+            }
+            ("--highlight", v) => {
+                let rule = p.val(v, "`--highlight` requires a token rule name")?.trim();
+                if rule.is_empty() {
+                    return Err(format!(
+                        "`{}` requires a non-empty token rule name",
+                        flag_label("--highlight", v)
+                    ));
+                }
+                highlight = Some(rule.to_string());
+            }
             ("--break", v) => {
                 let spec = p.val(
                     v,
@@ -984,7 +1052,7 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
 
     if positionals.len() < 3 || positionals.len() > 4 {
         return Err(
-            "Usage: `kk debug-grammar [--input-file PATH|-] [--why] [--profile] [--trace] [--json] [--break SPEC] [--break-fail] [--ignore RULE] [--max-steps N] <file.kk> <grammar-expr> <start-rule> [input]`"
+            "Usage: `kk debug-grammar [--input-file PATH|-] [--why] [--profile] [--sort KEY] [--trace] [--flamegraph] [--dfa-report] [--explain-dfa] [--verify-dfa] [--highlight RULE] [--json] [--break SPEC] [--break-fail] [--ignore RULE] [--max-steps N] <file.kk> <grammar-expr> <start-rule> [input]`"
                 .to_string(),
         );
     }
@@ -993,7 +1061,15 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
             "Provide either positional `<input>` or `--input-file <path>`, not both".to_string(),
         );
     }
-    if positionals.len() == 3 && input_file.is_none() {
+    let static_only = dfa_report
+        && !why
+        && !profile
+        && !trace
+        && !explain_dfa
+        && !verify_dfa
+        && !flamegraph
+        && highlight.is_none();
+    if positionals.len() == 3 && input_file.is_none() && !static_only {
         return Err(
             "Missing `<input>` (pass positional input string or `--input-file <path>` / `--input-file -`)"
                 .to_string(),
@@ -1009,6 +1085,12 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
         profile,
         trace,
         json,
+        dfa_report,
+        explain_dfa,
+        verify_dfa,
+        flamegraph,
+        sort,
+        highlight,
         breaks,
         break_fail,
         ignores,
@@ -2460,12 +2542,88 @@ mod tests {
                 profile: false,
                 trace: false,
                 json: false,
+                dfa_report: false,
+                explain_dfa: false,
+                verify_dfa: false,
+                flamegraph: false,
+                sort: ProfileSort::Backtracks,
+                highlight: None,
                 breaks: vec!["paren if fail".to_string(), "expr @ 4".to_string()],
                 break_fail: true,
                 ignores: vec!["ws".to_string()],
                 max_steps: Some(500_000),
             })
         );
+        assert_eq!(
+            Cli::parse_args(&s(&[
+                "debug-grammar",
+                "--dfa-report",
+                "--explain-dfa",
+                "--verify-dfa",
+                "--flamegraph",
+                "--profile",
+                "--sort=steps",
+                "--highlight",
+                "tok",
+                "--json",
+                "g.kk",
+                "Lang",
+                "top",
+                "abc",
+            ]))
+            .unwrap(),
+            Cli::DebugGrammar(DebugGrammarOpts {
+                path: PathBuf::from("g.kk"),
+                grammar_expr: "Lang".to_string(),
+                start_rule: "top".to_string(),
+                input: Some("abc".to_string()),
+                input_file: None,
+                why: false,
+                profile: true,
+                trace: false,
+                json: true,
+                dfa_report: true,
+                explain_dfa: true,
+                verify_dfa: true,
+                flamegraph: true,
+                sort: ProfileSort::Steps,
+                highlight: Some("tok".to_string()),
+                breaks: Vec::new(),
+                break_fail: false,
+                ignores: Vec::new(),
+                max_steps: None,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["debug-grammar", "--dfa-report", "g.kk", "Lang", "top"]))
+                .unwrap(),
+            Cli::DebugGrammar(DebugGrammarOpts {
+                path: PathBuf::from("g.kk"),
+                grammar_expr: "Lang".to_string(),
+                start_rule: "top".to_string(),
+                input: None,
+                input_file: None,
+                why: false,
+                profile: false,
+                trace: false,
+                json: false,
+                dfa_report: true,
+                explain_dfa: false,
+                verify_dfa: false,
+                flamegraph: false,
+                sort: ProfileSort::Backtracks,
+                highlight: None,
+                breaks: Vec::new(),
+                break_fail: false,
+                ignores: Vec::new(),
+                max_steps: None,
+            })
+        );
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--sort", "alloc", "--profile", "g.kk", "G", "top", "x"])).is_ok());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--sort=calls", "--profile", "g.kk", "G", "top", "x"])).is_ok());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--sort=bogus", "g.kk", "G", "top", "x"])).is_err());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--highlight=", "g.kk", "G", "top", "x"])).is_err());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--explain-dfa", "g.kk", "G", "top"])).is_err());
         assert!(Cli::parse_args(&s(&["debug-grammar", "--max-steps=0", "g.kk", "G", "top", "x"])).is_err());
         assert!(Cli::parse_args(&s(&["debug-grammar", "--break", "", "g.kk", "G", "top", "x"])).is_err());
     }

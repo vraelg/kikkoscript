@@ -34,9 +34,9 @@ use ltm_dfa::DirectProtoExec;
 use crate::regex::{
     compiled::FirstSet,
     types::{
-        runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
-        ParseErrorKind, PartialScanResult, RegexMatch, RegexRuntimeError, RuleId, SliceContext,
-        SpanNode, TraceEvent, TraceEventKind,
+        runtime_err_to_parse_error, DfaTelemetry, FlatCst, FlatScanResult, GrammarOptions,
+        HighlightSpan, ParseError, ParseErrorKind, PartialScanResult, RegexMatch,
+        RegexRuntimeError, RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
     },
 };
 
@@ -77,26 +77,6 @@ fn clamp_scan_bounds(input: &str, start_offset: usize, end_offset: usize) -> (us
 #[inline]
 fn missing_rule_id(rid: RuleId) -> RegexRuntimeError {
     RegexRuntimeError::MissingRule(format!("RuleId({})", rid.0))
-}
-
-/// Pre-charges and materializes `vm.s.cap_trail` into `(captures, captures_all)`.
-#[allow(clippy::type_complexity)]
-fn materialize_captures(
-    module: &BytecodeModule, vm: &mut Vm<'_>,
-) -> Result<(BTreeMap<String, (usize, usize)>, BTreeMap<String, Vec<(usize, usize)>>), RegexRuntimeError> {
-    let mut pre_est = 0usize;
-    for &(k_id, _, _) in &vm.s.cap_trail {
-        pre_est = pre_est.saturating_add(module.str_at(k_id).len().saturating_mul(2)).saturating_add(96);
-    }
-    if pre_est > 0 { vm.charge_alloc(pre_est)?; }
-    let mut captures = BTreeMap::new();
-    let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    for (k_id, s, e) in vm.s.cap_trail.drain(..) {
-        let k = module.str_at(k_id).to_string();
-        captures_all.entry(k.clone()).or_default().push((s, e));
-        captures.insert(k, (s, e));
-    }
-    Ok((captures, captures_all))
 }
 
 /// Appends or coalesces an unmatched skipped byte range while pre-charging `vm`.
@@ -408,6 +388,100 @@ impl BytecodeModule {
     }
 
     /// Parses `input` starting at byte 0 with `start_rule` on the explicit-stack VM,
+    /// returning a compact arena-allocated [`FlatCst`] (or detailed [`ParseError`]).
+    pub(super) fn parse_flat_cst(
+        &self,
+        start_rule: &str,
+        input: &str,
+        options: GrammarOptions,
+        step_budget: &mut usize,
+    ) -> Result<Result<FlatCst, ParseError>, RegexRuntimeError> {
+        if input.len() > options.max_bytes {
+            return Err(RegexRuntimeError::InputTooLarge(options.max_bytes));
+        }
+        if input.len() > u32::MAX as usize {
+            return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+        }
+        let root_id = self
+            .rule_id(start_rule)
+            .ok_or_else(|| RegexRuntimeError::MissingRule(start_rule.to_string()))?;
+        let root_rule = self.rule(root_id);
+        let clamp = BudgetClamp::new(*step_budget, options.max_steps);
+        let mut vm = self.make_vm(
+            input,
+            root_id,
+            clamp.effective,
+            SliceContext::full_document(),
+            options,
+            VmMode::parse(false),
+        );
+        let res = vm.run_sub_region::<false, false, true>(root_rule.entry_pc, 0, None);
+        clamp.commit(vm.step_budget, step_budget);
+
+        match res? {
+            MatchSignal::Matched(end) => {
+                let (m_start, m_end) = vm.effective_match_bounds(0, end);
+                let flat = vm.finalize_flat_cst(root_id, m_start, m_end);
+                clamp.commit(vm.step_budget, step_budget);
+                Ok(Ok(flat?))
+            }
+            _ => Ok(Err(vm.build_parse_error(start_rule))),
+        }
+    }
+
+    /// Parses `input` starting at byte 0 with `start_rule` while recording opt-in
+    /// runtime [`DfaTelemetry`] counters and bounded fallback samples.
+    pub(super) fn parse_spans_with_telemetry(
+        &self,
+        start_rule: &str,
+        input: &str,
+        options: GrammarOptions,
+        step_budget: &mut usize,
+    ) -> Result<(Result<SpanNode, ParseError>, DfaTelemetry), RegexRuntimeError> {
+        if input.len() > options.max_bytes {
+            return Err(RegexRuntimeError::InputTooLarge(options.max_bytes));
+        }
+        if input.len() > u32::MAX as usize {
+            return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+        }
+        let root_id = self
+            .rule_id(start_rule)
+            .ok_or_else(|| RegexRuntimeError::MissingRule(start_rule.to_string()))?;
+        let root_rule = self.rule(root_id);
+        let clamp = BudgetClamp::new(*step_budget, options.max_steps);
+        let mut vm = self.make_vm(
+            input,
+            root_id,
+            clamp.effective,
+            SliceContext::full_document(),
+            options,
+            VmMode::parse(false),
+        );
+        vm.telemetry = Some(Box::new(DfaTelemetry::default()));
+        let res = vm.run_sub_region::<false, false, true>(root_rule.entry_pc, 0, None);
+        clamp.commit(vm.step_budget, step_budget);
+        let telemetry = *vm.telemetry.take().unwrap_or_default();
+
+        match res? {
+            MatchSignal::Matched(end) => {
+                let (m_start, m_end) = vm.effective_match_bounds(0, end);
+                let flat = vm.finalize_flat_cst(root_id, m_start, m_end);
+                clamp.commit(vm.step_budget, step_budget);
+                let flat = flat?;
+                let rem = vm.alloc_budget.saturating_sub(vm.alloc_used);
+                let span_node = flat.to_span_node(self, rem).map_err(|err| match err {
+                    RegexRuntimeError::OutputLimitExceeded(_) => {
+                        RegexRuntimeError::OutputLimitExceeded(options.max_alloc_bytes)
+                    }
+                    other => other,
+                })?;
+                Ok((Ok(span_node), telemetry))
+            }
+            _ => Ok((Err(vm.build_parse_error(start_rule)), telemetry)),
+        }
+    }
+
+    /// Parses `input` starting at byte 0 with `start_rule` on the explicit-stack VM,
     /// returning a zero-copy [`SpanNode`] tree (or detailed [`ParseError`]) plus optional trace log.
     pub(super) fn parse_spans_traced<const TRACE: bool>(
         &self, start_rule: &str, input: &str, options: GrammarOptions, step_budget: &mut usize,
@@ -419,6 +493,10 @@ impl BytecodeModule {
                 committed: false,
                 message: format!("Input length ({} bytes) exceeds grammar max_bytes limit ({} bytes)", input.len(), options.max_bytes),
             })), Vec::new());
+        }
+        if input.len() > u32::MAX as usize {
+            let err = RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize);
+            return (Err(Box::new(runtime_err_to_parse_error(&err, start_rule, input, 0))), Vec::new());
         }
         let Some(root_id) = self.rule_id(start_rule) else {
             let err = RegexRuntimeError::MissingRule(start_rule.to_string());
@@ -432,6 +510,7 @@ impl BytecodeModule {
             if let Err(rt_err) = vm.push_trace(TraceEvent {
                 kind: TraceEventKind::Enter, rule: start_rule.to_string(), depth: 0, offset: 0, end: 0,
                 detail: self.str_at(root_rule.source_id).to_string(), captures: BTreeMap::new(),
+                steps_used: 0, alloc_bytes: 0,
             }) {
                 return (Err(Box::new(runtime_err_to_parse_error(&rt_err, start_rule, input, 0))), vm.trace);
             }
@@ -442,21 +521,36 @@ impl BytecodeModule {
         match res {
             Ok(MatchSignal::Matched(end)) => {
                 let (m_start, m_end) = vm.effective_match_bounds(0, end);
-                let (captures, captures_all) = match materialize_captures(self, &mut vm) {
-                    Ok(c) => c,
-                    Err(rt_err) => return (Err(Box::new(runtime_err_to_parse_error(&rt_err, start_rule, input, m_end))), vm.trace),
-                };
                 if TRACE {
-                    if let Err(rt_err) = vm.push_trace_from_map(
-                        TraceEventKind::Match, start_rule, 0, m_start, m_end, &captures,
+                    if let Err(rt_err) = vm.push_trace_from_cap_slice(
+                        TraceEventKind::Match, start_rule, 0, m_start, m_end, 0,
                     ) {
                         return (Err(Box::new(runtime_err_to_parse_error(&rt_err, start_rule, input, m_end))), vm.trace);
                     }
                 }
-                (Ok(SpanNode {
-                    rule: start_rule.to_string(), alias: None, start: m_start, end: m_end,
-                    captures, captures_all, children: vm.s.child_trail,
-                }), vm.trace)
+                let flat = match vm.finalize_flat_cst(root_id, m_start, m_end) {
+                    Ok(f) => {
+                        clamp.commit(vm.step_budget, step_budget);
+                        f
+                    }
+                    Err(rt_err) => {
+                        clamp.commit(vm.step_budget, step_budget);
+                        return (Err(Box::new(runtime_err_to_parse_error(&rt_err, start_rule, input, m_end))), vm.trace);
+                    }
+                };
+                let rem = vm.alloc_budget.saturating_sub(vm.alloc_used);
+                match flat.to_span_node(self, rem) {
+                    Ok(span_node) => (Ok(span_node), vm.trace),
+                    Err(rt_err) => {
+                        let mapped = match rt_err {
+                            RegexRuntimeError::OutputLimitExceeded(_) => {
+                                RegexRuntimeError::OutputLimitExceeded(options.max_alloc_bytes)
+                            }
+                            other => other,
+                        };
+                        (Err(Box::new(runtime_err_to_parse_error(&mapped, start_rule, input, m_end))), vm.trace)
+                    }
+                }
             }
             Ok(_) => {
                 let err = vm.build_parse_error(start_rule);
@@ -464,6 +558,7 @@ impl BytecodeModule {
                     if let Err(rt_err) = vm.push_trace(TraceEvent {
                         kind: TraceEventKind::Fail, rule: start_rule.to_string(), depth: 0, offset: 0,
                         end: err.offset, detail: err.message.clone(), captures: BTreeMap::new(),
+                        steps_used: 0, alloc_bytes: 0,
                     }) {
                         return (Err(Box::new(runtime_err_to_parse_error(&rt_err, start_rule, input, vm.furthest_pos))), vm.trace);
                     }
@@ -558,6 +653,7 @@ impl BytecodeModule {
         slice_ctx: SliceContext, options: GrammarOptions, step_budget: &mut usize,
     ) -> Result<Option<SpanNode>, RegexRuntimeError> {
         if input.len() > options.max_bytes { return Err(RegexRuntimeError::InputTooLarge(options.max_bytes)); }
+        if input.len() > u32::MAX as usize { return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize)); }
         if start_offset > input.len() || !input.is_char_boundary(start_offset) { return Ok(None); }
         let root_id = self.rule_id(start_rule).ok_or_else(|| RegexRuntimeError::MissingRule(start_rule.to_string()))?;
         let root_rule = self.rule(root_id);
@@ -570,11 +666,17 @@ impl BytecodeModule {
         match res? {
             MatchSignal::Matched(end) => {
                 let (m_start, m_end) = vm.effective_match_bounds(start_offset, end);
-                let (captures, captures_all) = materialize_captures(self, &mut vm)?;
-                Ok(Some(SpanNode {
-                    rule: start_rule.to_string(), alias: None, start: m_start, end: m_end,
-                    captures, captures_all, children: vm.s.child_trail,
-                }))
+                let flat = vm.finalize_flat_cst(root_id, m_start, m_end);
+                clamp.commit(vm.step_budget, step_budget);
+                let flat = flat?;
+                let rem = vm.alloc_budget.saturating_sub(vm.alloc_used);
+                let node = flat.to_span_node(self, rem).map_err(|err| match err {
+                    RegexRuntimeError::OutputLimitExceeded(_) => {
+                        RegexRuntimeError::OutputLimitExceeded(options.max_alloc_bytes)
+                    }
+                    other => other,
+                })?;
+                Ok(Some(node))
             }
             _ => Ok(None),
         }
@@ -587,6 +689,7 @@ impl BytecodeModule {
         slice_ctx: SliceContext, options: GrammarOptions, step_budget: &mut usize,
     ) -> Result<PartialScanResult, RegexRuntimeError> {
         if input.len() > options.max_bytes { return Err(RegexRuntimeError::InputTooLarge(options.max_bytes)); }
+        if input.len() > u32::MAX as usize { return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize)); }
         let root_id = self.rule_id(token_rule).ok_or_else(|| RegexRuntimeError::MissingRule(token_rule.to_string()))?;
         let root_rule = self.rule(root_id);
         let clamp = BudgetClamp::new(*step_budget, options.max_steps);
@@ -599,16 +702,21 @@ impl BytecodeModule {
             match vm.run_sub_region::<false, false, false>(root_rule.entry_pc, pos, None) {
                 Ok(MatchSignal::Matched(end)) if end > pos => {
                     let (m_start, m_end) = vm.effective_match_bounds(pos, end);
-                    let (captures, captures_all) = match materialize_captures(self, &mut vm) {
-                        Ok(c) => c,
+                    let flat = match vm.finalize_flat_cst(root_id, m_start, m_end) {
+                        Ok(f) => f,
                         Err(err) => { truncated_by = Some(err); break; }
                     };
-                    let node_est = core::mem::size_of::<SpanNode>().saturating_add(token_rule.len()).saturating_add(128);
-                    if let Err(err) = vm.charge_alloc(node_est) { truncated_by = Some(err); break; }
-                    nodes.push(SpanNode {
-                        rule: token_rule.to_string(), alias: None, start: m_start, end: m_end,
-                        captures, captures_all, children: core::mem::take(&mut vm.s.child_trail),
-                    });
+                    let rem = vm.alloc_budget.saturating_sub(vm.alloc_used);
+                    let (node, retained_bytes) = match flat.to_span_node_with_cost(self, rem) {
+                        Ok(pair) => pair,
+                        Err(RegexRuntimeError::OutputLimitExceeded(_)) => {
+                            truncated_by = Some(RegexRuntimeError::OutputLimitExceeded(options.max_alloc_bytes));
+                            break;
+                        }
+                        Err(err) => { truncated_by = Some(err); break; }
+                    };
+                    if let Err(err) = vm.charge_alloc(retained_bytes) { truncated_by = Some(err); break; }
+                    nodes.push(node);
                     pos = end;
                 }
                 Ok(_) => match advance_skipped(&mut vm, input, &mut skipped, pos, limit) {
@@ -815,9 +923,9 @@ mod tests {
     };
     use crate::regex::{
         ast::{BuiltinClass, CharAtom, CharSet, CompositeCharClass},
-        parse_grammar_spans, scan_grammar_highlights_prechecked, CompiledGrammar, GrammarOptions,
-        HighlightSpan, IncrementalHighlighter, ParseErrorKind, RegexFlags, RegexProgram,
-        RegexRuntimeError, RuleId, SliceContext,
+        parse_grammar_spans, scan_grammar_highlights_prechecked, CompiledGrammar,
+        DfaFallbackReason, GrammarOptions, HighlightSpan, IncrementalHighlighter, ParseErrorKind,
+        RegexFlags, RegexProgram, RegexRuntimeError, RuleId, SliceContext,
     };
 
     fn make_grammar(defs: &[(&str, &str, RegexFlags)]) -> BTreeMap<String, Arc<RegexProgram>> {
@@ -1046,9 +1154,27 @@ mod tests {
             assert_eq!(vm_cg, vm_cgt.map_err(|b| *b), "CompiledGrammar traced mismatch on `{input}`");
             assert_eq!(vm_cg, vm_ndt.map_err(|b| *b), "CompiledGrammar(no-DFA) traced mismatch on `{input}`");
             assert_eq!(unc_res, vm_tr.map_err(|b| *b), "map_bc traced mismatch on `{input}`");
+            let strip_metrics = |tr: &[crate::regex::TraceEvent]| -> Vec<crate::regex::TraceEvent> {
+                tr.iter()
+                    .map(|ev| {
+                        let mut e = ev.clone();
+                        e.steps_used = 0;
+                        e.alloc_bytes = 0;
+                        e
+                    })
+                    .collect()
+            };
             assert_eq!(unc_tr, vm_trace, "uncompiled vs map_bc trace mismatch on `{input}`");
-            assert_eq!(vm_cg_tr, vm_nd_tr, "DFA vs no-DFA trace mismatch on `{input}`");
-            assert_eq!(vm_cg_tr, unc_tr, "compiled vs uncompiled trace mismatch on `{input}`");
+            assert_eq!(
+                strip_metrics(&vm_cg_tr),
+                strip_metrics(&vm_nd_tr),
+                "DFA vs no-DFA trace semantic mismatch on `{input}`"
+            );
+            assert_eq!(
+                strip_metrics(&vm_cg_tr),
+                strip_metrics(&unc_tr),
+                "compiled vs uncompiled trace semantic mismatch on `{input}`"
+            );
 
             let (mut b1, mut b2, mut b3, mut b4) = (200_000usize, 200_000usize, 200_000usize, 200_000usize);
             assert_eq!(
@@ -1771,9 +1897,8 @@ mod tests {
                 sub_vm_depth: 0,
             };
             let w = run_ltm_dfa_winner(dfa, inp, 0, &mut b).unwrap();
-            assert_eq!(
-                w,
-                DfaWinner::FallbackToVm,
+            assert!(
+                matches!(w, DfaWinner::FallbackToVm(_)),
                 "expected FallbackToVm on `{fb_input:?}`, got `{w:?}`"
             );
         }
@@ -2699,7 +2824,7 @@ mod tests {
             };
             let mut cache = DfaCompileCache::new(cg_ws.rules.len(), &cg_ws.name_to_id, None);
             let mut b_first = 10_000usize;
-            compile_dfa_site(
+            let _ = compile_dfa_site(
                 &cg_ws.rules,
                 &cg_ws.name_to_id,
                 DfaSiteKind::Alt { owner_rid: s1_rid, active_flags: toka, branches: s1_bs },
@@ -2712,7 +2837,7 @@ mod tests {
             .unwrap();
             let first_used = 10_000 - b_first;
             let mut b_second = 10_000usize;
-            compile_dfa_site(
+            let _ = compile_dfa_site(
                 &cg_ws.rules,
                 &cg_ws.name_to_id,
                 DfaSiteKind::Alt { owner_rid: s2_rid, active_flags: toka, branches: s2_bs },
@@ -3201,7 +3326,7 @@ mod tests {
                 &mut b_cap,
             )
             .unwrap(),
-            DfaWinner::FallbackToVm
+            DfaWinner::FallbackToVm(DfaFallbackReason::SubVmDepthLimit)
         );
 
         // Nested lookahead inside lookahead at `sub_vm_depth = MAX_SUB_VM_DEPTH - 1`.
@@ -3823,5 +3948,1058 @@ mod tests {
             assert_eq!(r1, r3, "r4_deep_249_max_depth_249 DFA vs uncompiled mismatch");
             assert_eq!(r1.unwrap().end, 1);
         }
+    }
+
+    #[test]
+    fn wave12c_phase2a_flat_cst_arena_layout_parity_and_accessors() {
+        use crate::regex::{FlatCap, FlatCst, FlatCstNode, FLAT_ALIAS_NONE};
+
+        // 1. Layout invariants.
+        assert_eq!(core::mem::size_of::<FlatCstNode>(), 32);
+        assert_eq!(core::mem::size_of::<FlatCap>(), 12);
+        assert!(core::mem::size_of::<FlatCst>() <= 64);
+
+        // 2. Rich grammar exercising proto dispatch, sym literals, backtracking discard,
+        //    named-capture aliasing undo, capture boundary overrides, and non-zero `&` driver.
+        let tok = RegexFlags { ratchet: true, ..RegexFlags::default() };
+        let rule = RegexFlags { ratchet: true, sigspace: true, ..RegexFlags::default() };
+        let def = RegexFlags::default();
+        let mut g = make_grammar(&[
+            ("ws", r#"\s*"#, tok),
+            ("top", r#"<stmt>+ % ';' <.ws> $"#, def),
+            ("stmt", r#"<*>"#, def),
+            ("stmt:sym<bt>", r#"$<first>=<ident> 'NOPE' || $<ok>=<ident> ':' <conj_val>"#, def),
+            ("stmt:sym<clip>", r#"'[' <( <ident> )> ']'"#, def),
+            ("conj_val", r#"[ <alpha>+ & $<exact>='foo' ]"#, def),
+            ("ident", r#"<alpha> <alnum>*"#, tok),
+            ("expr", r#"'(' <expr> ')' | <digit>+ | <ident>"#, def),
+        ]);
+        g.insert(
+            "stmt:sym<let>".to_string(),
+            Arc::new(
+                RegexProgram::compile_with_sym(
+                    r#"<sym> $<lhs>=<ident> '=' <expr>"#,
+                    rule,
+                    Some("let"),
+                )
+                .unwrap(),
+            ),
+        );
+        let cg = CompiledGrammar::compile(g).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        let opts = GrammarOptions::default();
+
+        // Accessor checks: `rule_name`, `rule_sym_literal`, `str_at`.
+        let let_id = cg.rule_id("stmt:sym<let>").unwrap();
+        assert_eq!(cg.rule_name(let_id), Some("stmt:sym<let>"));
+        assert_eq!(cg.rule_sym_literal(let_id), Some("let"));
+        let ident_id = cg.rule_id("ident").unwrap();
+        assert_eq!(cg.rule_name(ident_id), Some("ident"));
+        assert_eq!(cg.rule_sym_literal(ident_id), None);
+        assert_eq!(cg.rule_name(RuleId(u32::MAX)), None);
+        assert_eq!(cg.rule_sym_literal(RuleId(u32::MAX)), None);
+        assert_eq!(cg.str_at(u32::MAX), None);
+
+        for hay in [
+            "let x = (42)",
+            "abc:foo",
+            "[hello]",
+            "let a = 1;abc:foo;[bar]",
+        ] {
+            let (mut b1, mut b2, mut b3) = (200_000usize, 200_000usize, 200_000usize);
+            let flat = cg.parse_flat_cst("top", hay, opts, &mut b1).unwrap().unwrap();
+            let from_flat = cg
+                .flat_cst_to_span_node(&flat, opts.max_alloc_bytes)
+                .unwrap();
+            let direct = cg.parse_spans("top", hay, opts, &mut b2).unwrap();
+            let nodfa = cg_nd.parse_spans("top", hay, opts, &mut b3).unwrap();
+
+            assert_eq!(from_flat, direct, "FlatCst conversion mismatch on `{hay}`");
+            assert_eq!(direct, nodfa, "DFA vs no-DFA mismatch on `{hay}`");
+
+            // Verify BFS invariants on the compacted arena.
+            assert_eq!(flat.root, 0);
+            assert!(!flat.nodes.is_empty());
+            for (idx, node) in flat.nodes.iter().enumerate() {
+                assert!(cg.rule_name(RuleId(node.rule_id)).is_some());
+                if node.alias_id != FLAT_ALIAS_NONE {
+                    assert!(cg.str_at(node.alias_id).is_some());
+                }
+                let child_start = node.first_child as usize;
+                let child_end = child_start + node.child_count as usize;
+                assert!(child_end <= flat.nodes.len());
+                if node.child_count > 0 {
+                    assert!(child_start > idx);
+                }
+                let cap_start = node.first_cap as usize;
+                let cap_end = cap_start + node.cap_count as usize;
+                assert!(cap_end <= flat.caps.len());
+                for cap in flat.caps(node) {
+                    assert!(cg.str_at(cap.name_id).is_some());
+                    assert!(cap.start <= cap.end);
+                    assert!(cap.end as usize <= hay.len());
+                }
+            }
+        }
+
+        // Verify `flat_cst_to_span_node` enforces `max_alloc_bytes` and handles deep trees iteratively.
+        let deep_hay = format!("{}9{}", "(".repeat(250), ")".repeat(250));
+        let deep_opts = GrammarOptions { max_depth: 512, max_steps: 2_000_000, ..opts };
+        let mut b_deep = deep_opts.max_steps;
+        let deep_flat = cg
+            .parse_flat_cst("expr", &deep_hay, deep_opts, &mut b_deep)
+            .unwrap()
+            .unwrap();
+        assert!(deep_flat.nodes.len() > 250);
+        let deep_span = cg
+            .flat_cst_to_span_node(&deep_flat, deep_opts.max_alloc_bytes)
+            .unwrap();
+        assert_eq!((deep_span.start, deep_span.end), (0, deep_hay.len()));
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&deep_flat, 64),
+            Err(RegexRuntimeError::OutputLimitExceeded(64))
+        ));
+    }
+
+    #[test]
+    fn wave12c_phase2a_grammar_inspect_disassemble_and_reject_reasons() {
+        use crate::regex::{DfaRejectReason, DfaSiteInspectKind};
+
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let mut g = make_grammar(&[
+            ("tok", "<*>", toka),
+            ("tok:sym<id>", "<alpha>+", toka),
+            ("tok:sym<num>", "<digit>+", toka),
+            ("op", "'->' | '==' | '='", toka),
+            ("cut_alt", "'a' :: 'b' | 'c'", toka),
+            ("unroll_alt", "'a'**0..200 | 'b'", toka),
+            ("conj_alt", "[ 'a' & 'a' ] | 'b'", toka),
+            ("single_proto", "<*>", toka),
+            ("single_proto:sym<only>", "'only'", toka),
+            ("param_proto", "<*>", toka),
+            ("dedup_a", "'x'+ '1'", toka),
+            ("dedup_b", "'x'+ '2'", toka),
+        ]);
+        g.insert(
+            "tok:sym<fn>".to_string(),
+            Arc::new(RegexProgram::compile_with_sym("<sym> >>", toka, Some("fn")).unwrap()),
+        );
+        g.insert(
+            "param_proto:sym<p>".to_string(),
+            Arc::new(RegexProgram::compile_with_params("$p", toka, &["p"]).unwrap()),
+        );
+        g.insert(
+            "param_proto:sym<q>".to_string(),
+            Arc::new(RegexProgram::compile("'q'", toka).unwrap()),
+        );
+
+        let cg = CompiledGrammar::compile(g).unwrap();
+        let insp = cg.inspect();
+
+        assert!(insp.dfa_heap_bytes > 0);
+        assert!(insp.bytecode_ops > 0);
+        assert_eq!(insp.rules.len(), cg.rule_count());
+
+        let tok_rule = insp.rules.iter().find(|r| r.name == "tok").unwrap();
+        assert_eq!(tok_rule.proto_candidates.len(), 3);
+        let fn_rule = insp.rules.iter().find(|r| r.name == "tok:sym<fn>").unwrap();
+        assert_eq!(fn_rule.sym_literal.as_deref(), Some("fn"));
+
+        // Compiled ProtoDispatch site.
+        let tok_site = insp
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "tok" && s.site_kind == DfaSiteInspectKind::ProtoDispatch)
+            .unwrap();
+        assert!(tok_site.reject_reason.is_none());
+        let tok_tbl = tok_site.table.as_ref().unwrap();
+        assert!(tok_tbl.num_classes >= 2);
+        assert!(tok_tbl.state_count >= 2);
+        assert_eq!(tok_tbl.branches.len(), 3);
+        assert!(tok_tbl.all_ascii_mode);
+        assert!(tok_tbl.branches.iter().any(|b| b.guard_mask != 0));
+
+        // Compiled AltLongest site.
+        let op_site = insp
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "op" && s.site_kind == DfaSiteInspectKind::AltLongest)
+            .unwrap();
+        assert!(op_site.table.is_some());
+        assert!(op_site.reject_reason.is_none());
+
+        // Structured rejection reasons.
+        let cut_site = insp
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "cut_alt")
+            .unwrap();
+        assert!(cut_site.table.is_none());
+        assert_eq!(cut_site.reject_reason, Some(DfaRejectReason::HasCut));
+
+        let single_site = insp
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "single_proto")
+            .unwrap();
+        assert_eq!(
+            single_site.reject_reason,
+            Some(DfaRejectReason::BranchCountOutOfRange { count: 1 })
+        );
+
+        let param_site = insp
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "param_proto")
+            .unwrap();
+        assert_eq!(
+            param_site.reject_reason,
+            Some(DfaRejectReason::ParameterizedCandidate {
+                rule: "param_proto:sym<p>".to_string(),
+            })
+        );
+
+        let unroll_site = insp
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "unroll_alt")
+            .unwrap();
+        assert!(unroll_site.table.is_none());
+        assert!(matches!(
+            unroll_site.reject_reason,
+            Some(DfaRejectReason::QuantUnrollLimit { .. })
+        ));
+
+        let conj_site = insp
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "conj_alt")
+            .unwrap();
+        assert!(conj_site.table.is_none());
+        assert_eq!(
+            conj_site.reject_reason,
+            Some(DfaRejectReason::UnsupportedNode { kind: "conj-longest" })
+        );
+
+        // `without_ltm_dfa()` inspection reports `Disabled` on previously compiled sites.
+        let cg_nd = cg.without_ltm_dfa();
+        let insp_nd = cg_nd.inspect();
+        assert_eq!(insp_nd.dfa_heap_bytes, 0);
+        let tok_site_nd = insp_nd
+            .dfa_sites
+            .iter()
+            .find(|s| s.owner_rule == "tok")
+            .unwrap();
+        assert!(tok_site_nd.table.is_none());
+        assert_eq!(tok_site_nd.reject_reason, Some(DfaRejectReason::Disabled));
+
+        // `Display` formatting for `DfaRejectReason`.
+        assert!(!format!("{}", DfaRejectReason::Disabled).is_empty());
+        assert!(!format!("{}", DfaRejectReason::HasCut).is_empty());
+        assert!(!format!("{}", DfaRejectReason::DfaStateLimit { limit: 256 }).is_empty());
+
+        // `disassemble_rule` works on proto, alt, and fast-quant deduped rules.
+        for name in ["tok", "op", "dedup_a", "dedup_b"] {
+            let dis = cg.disassemble_rule(name).unwrap();
+            assert!(dis.contains(name), "disassembly for `{name}` missing rule name: {dis}");
+            assert!(dis.contains("0000") || dis.contains(':'));
+        }
+        assert!(cg.disassemble_rule("missing_rule").is_none());
+    }
+
+    #[test]
+    fn wave12c_phase2a_dfa_telemetry_and_trace_metrics() {
+        use crate::regex::MAX_DFA_TELEMETRY_SAMPLES;
+
+        let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
+        let uni = RegexFlags { ratchet: true, ..RegexFlags::default() };
+        let g = make_grammar(&[
+            ("tok", "<*>", toka),
+            ("tok:sym<fn>", "'fn' >>", toka),
+            ("tok:sym<id>", "<alpha>+", toka),
+            ("tok:sym<ws>", "' '+", toka),
+            ("cut_alt", "'a' :: 'b' | 'c'", toka),
+            ("leaf", "'x' | 'y'", toka),
+            ("wrap", "<leaf> 'z' | 'q'", toka),
+            ("outer_wrap", "<wrap>", toka),
+            ("uni_alt", "'café' | <alpha>+", uni),
+            ("top", "<tok>+", toka),
+            ("many_cuts", "<cut_alt>+", toka),
+        ]);
+        let cg = CompiledGrammar::compile(g).unwrap();
+        let cg_nd = cg.without_ltm_dfa();
+        let opts = GrammarOptions::default();
+
+        // 1. Hot DFA execution records attempts and fast-path hits with zero fallbacks.
+        let hay = "fn alpha fn beta";
+        let (mut b1, mut b2) = (200_000usize, 200_000usize);
+        let (res_tel, tel) = cg
+            .parse_spans_with_telemetry("top", hay, opts, &mut b1)
+            .unwrap();
+        let res_plain = cg.parse_spans("top", hay, opts, &mut b2);
+        assert_eq!(res_tel.unwrap(), res_plain.unwrap());
+        assert!(tel.dfa_attempts > 0);
+        assert!(tel.dfa_fast_pure + tel.dfa_fast_single + tel.dfa_ranked_multi > 0);
+        assert_eq!(tel.vm_fallbacks, 0);
+        assert!(tel.fallback_samples.is_empty());
+
+        // 2. Disabled DFA records `DfaDisabled` fallbacks.
+        let mut b_nd = 200_000usize;
+        let (res_nd, tel_nd) = cg_nd
+            .parse_spans_with_telemetry("top", hay, opts, &mut b_nd)
+            .unwrap();
+        assert!(res_nd.is_ok());
+        assert!(
+            tel_nd
+                .fallback_by_reason
+                .get(DfaFallbackReason::DfaDisabled.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(tel_nd
+            .fallback_samples
+            .iter()
+            .any(|s| s.reason == DfaFallbackReason::DfaDisabled));
+
+        // 3. Cut-rejected site records `NoDfaForSite` and respects `MAX_DFA_TELEMETRY_SAMPLES`.
+        let many_c = "c".repeat(MAX_DFA_TELEMETRY_SAMPLES + 64);
+        let mut b_cut = 500_000usize;
+        let (res_cut, tel_cut) = cg
+            .parse_spans_with_telemetry("many_cuts", &many_c, opts, &mut b_cut)
+            .unwrap();
+        assert!(res_cut.is_ok());
+        assert!(
+            tel_cut
+                .fallback_by_reason
+                .get(DfaFallbackReason::NoDfaForSite.as_str())
+                .copied()
+                .unwrap_or(0)
+                > MAX_DFA_TELEMETRY_SAMPLES
+        );
+        assert_eq!(tel_cut.fallback_samples.len(), MAX_DFA_TELEMETRY_SAMPLES);
+
+        // 4. Combining mark after dead transition triggers Unicode fallback attribution.
+        let mut b_uni = 200_000usize;
+        let (res_uni, tel_uni) = cg
+            .parse_spans_with_telemetry("uni_alt", "café\u{0301}", opts, &mut b_uni)
+            .unwrap();
+        assert!(res_uni.is_ok());
+        assert!(tel_uni.vm_fallbacks > 0);
+
+        // 5. Tight `max_depth` triggers `RuleDepthLimit` fallback attribution.
+        let tight_depth = GrammarOptions { max_depth: 1, ..opts };
+        let mut b_depth = 200_000usize;
+        let (res_depth, tel_depth) = cg
+            .parse_spans_with_telemetry("outer_wrap", "q", tight_depth, &mut b_depth)
+            .unwrap();
+        assert!(res_depth.is_ok());
+        assert!(
+            tel_depth
+                .fallback_by_reason
+                .get(DfaFallbackReason::RuleDepthLimit.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 0
+        );
+
+        // 6. `TraceEvent::{steps_used, alloc_bytes}` progression is monotonic and non-zero.
+        let init_budget = 200_000usize;
+        let mut b_tr = init_budget;
+        let (res_tr, trace) = cg.parse_spans_traced("top", hay, opts, &mut b_tr, true);
+        assert!(res_tr.is_ok());
+        assert!(!trace.is_empty());
+        let mut prev_steps = 0usize;
+        let mut prev_alloc = 0usize;
+        for ev in &trace {
+            assert!(ev.steps_used >= prev_steps, "steps_used went backwards");
+            assert!(ev.alloc_bytes >= prev_alloc, "alloc_bytes went backwards");
+            prev_steps = ev.steps_used;
+            prev_alloc = ev.alloc_bytes;
+        }
+        let last = trace.last().unwrap();
+        assert!(last.steps_used > 0);
+        assert!(last.steps_used <= init_budget - b_tr);
+        assert!(last.alloc_bytes > 0);
+    }
+
+    #[test]
+    fn wave12c_stage2a_flat_cst_to_span_node_rejects_cycles_dags_and_oob() {
+        use crate::regex::{FlatCap, FlatCst, FlatCstNode, FLAT_ALIAS_NONE};
+
+        let def = RegexFlags::default();
+        let g = make_grammar(&[
+            ("top", r#"$<lhs>=<item>"#, def),
+            ("item", r#"'a'"#, def),
+        ]);
+        let cg = CompiledGrammar::compile(g).unwrap();
+        let top_id = cg.rule_id("top").unwrap().0;
+        let item_id = cg.rule_id("item").unwrap().0;
+        let lhs_id = cg.str_id("lhs").expect("named capture `lhs` must be interned");
+        let item_str_id = cg.str_id("item").expect("rule name `item` must be interned");
+        assert_eq!(cg.str_at(lhs_id), Some("lhs"));
+        assert_eq!(cg.str_at(item_str_id), Some("item"));
+        assert_eq!(cg.str_id("not_present_in_grammar"), None);
+
+        let leaf_node = |rule_id: u32, alias_id: u32, first_child: u32, first_cap: u32| FlatCstNode {
+            rule_id,
+            alias_id,
+            start: 0,
+            end: 1,
+            first_child,
+            child_count: 0,
+            first_cap,
+            cap_count: 0,
+        };
+
+        // Sanity control: valid 2-node tree with valid alias and capture succeeds.
+        let valid_cst = FlatCst {
+            nodes: alloc::vec![
+                FlatCstNode {
+                    rule_id: top_id,
+                    alias_id: FLAT_ALIAS_NONE,
+                    start: 0,
+                    end: 1,
+                    first_child: 1,
+                    child_count: 1,
+                    first_cap: 0,
+                    cap_count: 1,
+                },
+                leaf_node(item_id, lhs_id, 2, 1),
+            ],
+            caps: alloc::vec![FlatCap {
+                name_id: lhs_id,
+                start: 0,
+                end: 1,
+            }],
+            root: 0,
+        };
+        let valid_span = cg.flat_cst_to_span_node(&valid_cst, 64 * 1024).unwrap();
+        assert_eq!(valid_span.rule, "top");
+        assert_eq!(valid_span.children.len(), 1);
+        assert_eq!(valid_span.children[0].alias.as_deref(), Some("lhs"));
+
+        // 1. Empty arena and OOB root.
+        let empty_cst = FlatCst {
+            nodes: Vec::new(),
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&empty_cst, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+        let oob_root = FlatCst {
+            nodes: alloc::vec![leaf_node(top_id, FLAT_ALIAS_NONE, 1, 0)],
+            caps: Vec::new(),
+            root: 5,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&oob_root, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        // 2. Self-cycle (`0 -> 0`) and 2-node cycle (`0 -> 1 -> 0`).
+        let self_cycle = FlatCst {
+            nodes: alloc::vec![FlatCstNode {
+                rule_id: top_id,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: 0,
+                child_count: 1,
+                first_cap: 0,
+                cap_count: 0,
+            }],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&self_cycle, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        let two_cycle = FlatCst {
+            nodes: alloc::vec![
+                FlatCstNode {
+                    rule_id: top_id,
+                    alias_id: FLAT_ALIAS_NONE,
+                    start: 0,
+                    end: 1,
+                    first_child: 1,
+                    child_count: 1,
+                    first_cap: 0,
+                    cap_count: 0,
+                },
+                FlatCstNode {
+                    rule_id: item_id,
+                    alias_id: FLAT_ALIAS_NONE,
+                    start: 0,
+                    end: 1,
+                    first_child: 0,
+                    child_count: 1,
+                    first_cap: 0,
+                    cap_count: 0,
+                },
+            ],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&two_cycle, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        // 3. Shared DAG edges (diamond and exponential 50-node DAG with 2^48 paths).
+        let diamond_dag = FlatCst {
+            nodes: alloc::vec![
+                FlatCstNode {
+                    rule_id: top_id,
+                    alias_id: FLAT_ALIAS_NONE,
+                    start: 0,
+                    end: 1,
+                    first_child: 1,
+                    child_count: 2,
+                    first_cap: 0,
+                    cap_count: 0,
+                },
+                FlatCstNode {
+                    rule_id: item_id,
+                    alias_id: FLAT_ALIAS_NONE,
+                    start: 0,
+                    end: 1,
+                    first_child: 3,
+                    child_count: 1,
+                    first_cap: 0,
+                    cap_count: 0,
+                },
+                FlatCstNode {
+                    rule_id: item_id,
+                    alias_id: FLAT_ALIAS_NONE,
+                    start: 0,
+                    end: 1,
+                    first_child: 3,
+                    child_count: 1,
+                    first_cap: 0,
+                    cap_count: 0,
+                },
+                leaf_node(item_id, FLAT_ALIAS_NONE, 4, 0),
+            ],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&diamond_dag, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        let mut exp_nodes = Vec::with_capacity(50);
+        for i in 0..48u32 {
+            exp_nodes.push(FlatCstNode {
+                rule_id: top_id,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: i + 1,
+                child_count: 2,
+                first_cap: 0,
+                cap_count: 0,
+            });
+        }
+        exp_nodes.push(leaf_node(item_id, FLAT_ALIAS_NONE, 50, 0));
+        exp_nodes.push(leaf_node(item_id, FLAT_ALIAS_NONE, 50, 0));
+        let exp_dag = FlatCst {
+            nodes: exp_nodes,
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&exp_dag, 64 * 1024 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        // 4. OOB child ranges, capture ranges, rule_id, alias_id, and cap.name_id.
+        let oob_children = FlatCst {
+            nodes: alloc::vec![FlatCstNode {
+                rule_id: top_id,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: 1,
+                child_count: 3,
+                first_cap: 0,
+                cap_count: 0,
+            }],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&oob_children, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        let oob_child_overflow = FlatCst {
+            nodes: alloc::vec![FlatCstNode {
+                rule_id: top_id,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: u32::MAX,
+                child_count: 1,
+                first_cap: 0,
+                cap_count: 0,
+            }],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&oob_child_overflow, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        let oob_caps = FlatCst {
+            nodes: alloc::vec![FlatCstNode {
+                rule_id: top_id,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: 1,
+                child_count: 0,
+                first_cap: 0,
+                cap_count: 2,
+            }],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&oob_caps, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        let oob_rule_id = FlatCst {
+            nodes: alloc::vec![leaf_node(999_999, FLAT_ALIAS_NONE, 1, 0)],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&oob_rule_id, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        let oob_alias_id = FlatCst {
+            nodes: alloc::vec![leaf_node(top_id, 999_999, 1, 0)],
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&oob_alias_id, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        let oob_cap_name_id = FlatCst {
+            nodes: alloc::vec![FlatCstNode {
+                rule_id: top_id,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: 1,
+                child_count: 0,
+                first_cap: 0,
+                cap_count: 1,
+            }],
+            caps: alloc::vec![FlatCap {
+                name_id: 999_999,
+                start: 0,
+                end: 1,
+            }],
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&oob_cap_name_id, 64 * 1024),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+
+        // 5. `visited` allocation pre-charge fails closed before allocating.
+        let mut many_unreachable = Vec::with_capacity(200);
+        many_unreachable.push(leaf_node(top_id, FLAT_ALIAS_NONE, 1, 0));
+        for _ in 1..200 {
+            many_unreachable.push(leaf_node(item_id, FLAT_ALIAS_NONE, 200, 0));
+        }
+        let wide_arena = FlatCst {
+            nodes: many_unreachable,
+            caps: Vec::new(),
+            root: 0,
+        };
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&wide_arena, 64),
+            Err(RegexRuntimeError::OutputLimitExceeded(64))
+        ));
+
+        // 6. Overlapping capture ranges shared across distinct tree nodes are
+        //    metered per referencing node, not once per `caps` slot.
+        let mut shared_cap_nodes = Vec::with_capacity(21);
+        shared_cap_nodes.push(FlatCstNode {
+            rule_id: top_id,
+            alias_id: FLAT_ALIAS_NONE,
+            start: 0,
+            end: 1,
+            first_child: 1,
+            child_count: 20,
+            first_cap: 0,
+            cap_count: 0,
+        });
+        for _ in 0..20 {
+            shared_cap_nodes.push(FlatCstNode {
+                rule_id: item_id,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: 21,
+                child_count: 0,
+                first_cap: 0,
+                cap_count: 10,
+            });
+        }
+        let shared_cap_cst = FlatCst {
+            nodes: shared_cap_nodes,
+            caps: alloc::vec![
+                FlatCap {
+                    name_id: lhs_id,
+                    start: 0,
+                    end: 1,
+                };
+                10
+            ],
+            root: 0,
+        };
+        // 20 children * 10 captures * >=96 bytes = >=19,200 bytes, exceeding 8,000.
+        assert!(matches!(
+            cg.flat_cst_to_span_node(&shared_cap_cst, 8_000),
+            Err(RegexRuntimeError::OutputLimitExceeded(8_000))
+        ));
+    }
+
+    #[test]
+    fn wave12c_stage2a_str_id_and_budget_precharge_edge_cases() {
+        use super::exec::{Vm, VmLimits, VmMode};
+        use crate::regex::{FlatCstNode, FLAT_ALIAS_NONE};
+
+        let tok = RegexFlags { ratchet: true, ..RegexFlags::default() };
+        let def = RegexFlags::default();
+
+        // 1. Tight `max_alloc_bytes` during `ProtoDispatch` compilation propagates
+        //    `OutputLimitExceeded` cleanly across every boundary.
+        let mut proto_defs: Vec<(String, String, RegexFlags)> = Vec::new();
+        for i in 0..16 {
+            let pname = format!("p{i}");
+            proto_defs.push((pname.clone(), "<*>".to_string(), tok));
+            proto_defs.push((format!("{pname}:sym<a>"), "'a'".to_string(), tok));
+            proto_defs.push((format!("{pname}:sym<b>"), "'b'".to_string(), tok));
+        }
+        let proto_map: BTreeMap<String, Arc<RegexProgram>> = proto_defs
+            .iter()
+            .map(|(n, pat, f)| (n.clone(), Arc::new(RegexProgram::compile(pat, *f).unwrap())))
+            .collect();
+        let mut full_budget = 5_000_000usize;
+        let full_cg = CompiledGrammar::compile_budgeted_bounded(
+            proto_map.clone(),
+            &mut full_budget,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(full_cg.compiled_bytes() > 0);
+        // Verify `str_id` matches `str_at` for compiled rules and returns `None` for unknowns.
+        for i in 0..16 {
+            let pname = format!("p{i}");
+            let sid = full_cg.str_id(&pname).expect("rule name must be interned");
+            assert_eq!(full_cg.str_at(sid), Some(pname.as_str()));
+        }
+        assert_eq!(full_cg.str_id("__nonexistent__"), None);
+
+        // Tight caps below compiled size must fail cleanly with `OutputLimitExceeded`.
+        for cap in [0usize, 128, 1024, 2048, 4096] {
+            let mut b = 5_000_000usize;
+            let err = CompiledGrammar::compile_budgeted_bounded(proto_map.clone(), &mut b, cap);
+            assert!(
+                matches!(err, Err(RegexRuntimeError::OutputLimitExceeded(_))),
+                "expected OutputLimitExceeded at cap={cap}, got {err:?}"
+            );
+        }
+
+        // 2. `finish_rule_call_cst` reserving `cst_caps` in bulk handles many captures
+        //    in a single subrule call cleanly and matches `parse_spans`.
+        let cap_g = make_grammar(&[
+            ("top", r#"<bag> $"#, def),
+            ("bag", r#"[$<k>='a']+"#, def),
+        ]);
+        let cap_cg = CompiledGrammar::compile(cap_g).unwrap();
+        let hay = "a".repeat(200);
+        let opts = GrammarOptions::default();
+        let (mut b1, mut b2) = (500_000usize, 500_000usize);
+        let flat = cap_cg
+            .parse_flat_cst("top", &hay, opts, &mut b1)
+            .unwrap()
+            .unwrap();
+        let from_flat = cap_cg
+            .flat_cst_to_span_node(&flat, opts.max_alloc_bytes)
+            .unwrap();
+        let direct = cap_cg.parse_spans("top", &hay, opts, &mut b2).unwrap();
+        assert_eq!(from_flat, direct);
+        assert_eq!(from_flat.children[0].captures_all["k"].len(), 200);
+
+        // 3. `finalize_flat_cst` strictly meters step budget every 64 compacted nodes/caps.
+        let simple_g = make_grammar(&[("top", r#"'a'"#, def), ("leaf", r#"'a'"#, def)]);
+        let simple_cg = CompiledGrammar::compile(simple_g).unwrap();
+        let root_id = simple_cg.rule_id("top").unwrap();
+        let leaf_id = simple_cg.rule_id("leaf").unwrap();
+
+        let seed_vm = |step_budget: usize| -> Vm<'_> {
+            let mut vm = Vm::new(
+                &simple_cg.bytecode,
+                "a",
+                root_id,
+                VmLimits::standalone(step_budget, 64 * 1024 * 1024),
+                VmMode::parse(false),
+            );
+            for i in 0..256u32 {
+                vm.s.cst_nodes.push(FlatCstNode {
+                    rule_id: leaf_id.0,
+                    alias_id: FLAT_ALIAS_NONE,
+                    start: 0,
+                    end: 1,
+                    first_child: 0,
+                    child_count: 0,
+                    first_cap: 0,
+                    cap_count: 0,
+                });
+                vm.s.child_stage.push(i);
+            }
+            vm
+        };
+
+        let mut vm_ok = seed_vm(100);
+        let finalized = vm_ok.finalize_flat_cst(root_id, 0, 1).unwrap();
+        assert_eq!(finalized.nodes.len(), 257);
+        assert!(
+            vm_ok.step_budget <= 96,
+            "expected >= 4 step ticks for 257 compacted nodes, remaining={}",
+            vm_ok.step_budget
+        );
+
+        let mut vm_oom_steps = seed_vm(2);
+        assert!(matches!(
+            vm_oom_steps.finalize_flat_cst(root_id, 0, 1),
+            Err(RegexRuntimeError::StepBudgetExceeded)
+        ));
+    }
+
+    #[test]
+    fn wave12c_stage2a_r1_str_index_has_dfa_budget_scan_spans_and_telemetry_conservation() {
+        use crate::regex::types::{
+            DfaFallbackReason, DfaTelemetry, FlatCst, FlatCstNode, SpanNode, FLAT_ALIAS_NONE,
+        };
+
+        let tok = RegexFlags { ratchet: true, ..RegexFlags::default() };
+        let def = RegexFlags::default();
+
+        // 1. O(log S) `str_id` + `string_count` + `BytecodeModule::heap_bytes` +
+        //    zero-alloc `has_dfa_budget_rejection`.
+        let mut alts = Vec::new();
+        for i in 0..24 {
+            alts.push(format!("'kw_{:02}_alpha_beta_gamma_{}'", i, (b'a' + (i as u8 % 26)) as char));
+        }
+        let dfa_map = make_grammar(&[("top", &alts.join(" | "), tok)]);
+        let full_cg = CompiledGrammar::compile(dfa_map.clone()).unwrap();
+        assert_eq!(full_cg.string_count(), full_cg.bytecode.string_count());
+        assert_eq!(full_cg.bytecode.strings.len(), full_cg.bytecode.str_index.len());
+        assert!(full_cg.string_count() >= 1);
+        assert_eq!(
+            full_cg.str_id("top").and_then(|id| full_cg.str_at(id)),
+            Some("top")
+        );
+        assert_eq!(full_cg.str_id("__absent__"), None);
+        assert!(!full_cg.has_dfa_budget_rejection());
+        assert!(full_cg.bytecode.heap_bytes() > 0);
+
+        let full_dfa_bytes = full_cg.inspect().dfa_heap_bytes;
+        assert!(full_dfa_bytes > 4_096);
+        let base_bytes = full_cg.compiled_bytes().saturating_sub(full_dfa_bytes);
+        let tight_cap = base_bytes.saturating_mul(3).saturating_add(1_024).min(full_cg.compiled_bytes().saturating_sub(1_024));
+        let mut b = 5_000_000usize;
+        let stripped_cg = CompiledGrammar::compile_budgeted_bounded(dfa_map, &mut b, tight_cap).unwrap();
+        assert!(stripped_cg.has_dfa_budget_rejection());
+
+        // 2. `FlatCst::to_span_node_with_cost` includes root `SpanNode` cost and
+        //    `scan_spans` enforces `options.max_alloc_bytes` across retained token trees.
+        let nested_g = make_grammar(&[
+            ("tok", r#"<wrap>"#, def),
+            ("wrap", r#"'(' <item>+ ')'"#, def),
+            ("item", r#"$<k>='a'"#, def),
+        ]);
+        let nested_cg = CompiledGrammar::compile(nested_g).unwrap();
+        let root_id = nested_cg.rule_id("tok").unwrap();
+        let single_root = FlatCst {
+            nodes: alloc::vec![FlatCstNode {
+                rule_id: root_id.0,
+                alias_id: FLAT_ALIAS_NONE,
+                start: 0,
+                end: 1,
+                first_child: 0,
+                child_count: 0,
+                first_cap: 0,
+                cap_count: 0,
+            }],
+            caps: Vec::new(),
+            root: 0,
+        };
+        let min_root_cost = core::mem::size_of::<SpanNode>() + 32;
+        assert!(matches!(
+            single_root.to_span_node_with_cost(&nested_cg.bytecode, core::mem::size_of::<SpanNode>()),
+            Err(RegexRuntimeError::OutputLimitExceeded(_))
+        ));
+        let (_root_node, root_retained) = single_root
+            .to_span_node_with_cost(&nested_cg.bytecode, 64 * 1024)
+            .unwrap();
+        assert!(
+            root_retained >= min_root_cost + "tok".len(),
+            "root retained cost {} must include root SpanNode + overhead ({})",
+            root_retained,
+            min_root_cost
+        );
+
+        let token_stream = "(aaaaaaaaaa)".repeat(20);
+        let tight_scan_opts = GrammarOptions {
+            max_alloc_bytes: 20_000,
+            ..GrammarOptions::default()
+        };
+        let mut sb = 5_000_000usize;
+        let tight_scan = nested_cg
+            .bytecode
+            .scan_spans(
+                "tok",
+                &token_stream,
+                0,
+                token_stream.len(),
+                SliceContext::full_document(),
+                tight_scan_opts,
+                &mut sb,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                tight_scan.truncated_by,
+                Some(RegexRuntimeError::OutputLimitExceeded(20_000))
+            ),
+            "scan_spans must halt once retained SpanNode bytes exceed max_alloc_bytes, got: {:?}",
+            tight_scan.truncated_by
+        );
+        assert!(
+            !tight_scan.nodes.is_empty() && tight_scan.nodes.len() < 20,
+            "expected partial scan before cap, got {} nodes",
+            tight_scan.nodes.len()
+        );
+
+        let full_scan_opts = GrammarOptions {
+            max_alloc_bytes: 512 * 1024,
+            ..GrammarOptions::default()
+        };
+        let mut sb2 = 5_000_000usize;
+        let full_scan = nested_cg
+            .bytecode
+            .scan_spans(
+                "tok",
+                &token_stream,
+                0,
+                token_stream.len(),
+                SliceContext::full_document(),
+                full_scan_opts,
+                &mut sb2,
+            )
+            .unwrap();
+        assert_eq!(full_scan.truncated_by, None);
+        assert_eq!(full_scan.nodes.len(), 20);
+
+        // 3. Exact `DfaTelemetry` conservation on ratchet loops with non-pure branches
+        //    and on `GuardMismatch` fallbacks.
+        let assert_conserved = |t: &DfaTelemetry, label: &str| {
+            let pre_dfa = [
+                DfaFallbackReason::NoDfaForSite,
+                DfaFallbackReason::DfaDisabled,
+                DfaFallbackReason::TraceMode,
+            ]
+            .iter()
+            .map(|r| t.fallback_by_reason.get(r.as_str()).copied().unwrap_or(0))
+            .sum::<usize>();
+            let in_attempt_fb = t.vm_fallbacks.checked_sub(pre_dfa).unwrap_or_else(|| {
+                panic!("{label}: pre_dfa_fallbacks ({pre_dfa}) > vm_fallbacks ({})", t.vm_fallbacks)
+            });
+            let handled = t.dfa_fast_single + t.dfa_fast_pure + t.dfa_ranked_multi + t.dfa_no_match;
+            assert_eq!(
+                handled + in_attempt_fb,
+                t.dfa_attempts,
+                "{label}: conservation broken: handled={handled} + in_attempt_fb={in_attempt_fb} != dfa_attempts={} (telemetry={t:?})",
+                t.dfa_attempts
+            );
+            let reason_sum: usize = t.fallback_by_reason.values().copied().sum();
+            assert_eq!(reason_sum, t.vm_fallbacks, "{label}: fallback_by_reason sum mismatch");
+        };
+
+        // 3a. Ratchet DFA loop (`token ws` with `sigspace` invokes `advance_ratchet_dfa_loop`
+        //     with `suppress_failures > 0`) containing both pure 2-byte branches and a non-pure
+        //     capture branch: must record zero phantom attempts on handoff to `q.body_pc`.
+        let rule_flags = RegexFlags { ratchet: true, sigspace: true, ..RegexFlags::default() };
+        let ratchet_g = make_grammar(&[
+            ("top", r#"'S' 'Z'"#, rule_flags),
+            ("ws", r#"[ 'aa' | 'bb' | $<c>='cc' ]*"#, tok),
+        ]);
+        let ratchet_cg = CompiledGrammar::compile(ratchet_g).unwrap();
+        let mut tb1 = 5_000_000usize;
+        let (r1, t1) = ratchet_cg
+            .parse_spans_with_telemetry("top", "SaaccbbccaabbZ", GrammarOptions::default(), &mut tb1)
+            .unwrap();
+        assert!(r1.is_ok(), "ratchet loop input should match: {r1:?}");
+        assert!(t1.dfa_fast_pure > 0, "expected pure ratchet DFA hits: {t1:?}");
+        assert!(t1.dfa_fast_single > 0, "expected non-pure handoff hits: {t1:?}");
+        assert!(t1.dfa_no_match > 0, "expected terminating DFA no-match at 'Z': {t1:?}");
+        assert_conserved(&t1, "ratchet non-pure loop");
+
+        // 3b. Ratchet DFA loop encountering non-ASCII fallback transition (`FallbackToVm`)
+        //     must hand off to `q.body_pc` without double-counting fallback or attempt counters.
+        let ratchet_sub_g = make_grammar(&[
+            ("top", r#"'S' '9'"#, rule_flags),
+            ("ws", r#"[ 'aa' | $<w>=<alpha>+ | 'bb' ]*"#, tok),
+        ]);
+        let ratchet_sub_cg = CompiledGrammar::compile(ratchet_sub_g).unwrap();
+        let mut tb2 = 5_000_000usize;
+        let (r2, t2) = ratchet_sub_cg
+            .parse_spans_with_telemetry("top", "Saa\u{00E9}bb9", GrammarOptions::default(), &mut tb2)
+            .unwrap();
+        assert!(r2.is_ok(), "ratchet unicode fallback input should match: {r2:?}");
+        assert!(t2.vm_fallbacks > 0, "expected non-ASCII VM fallback: {t2:?}");
+        assert_conserved(&t2, "ratchet unicode fallback");
+
+        // 3c. `GuardMismatch`: word boundary `>>` rejected on `"ifdef"` under `DIAG == true`.
+        let guard_g = make_grammar(&[
+            ("top", r#"'if' >> | 'in' >>"#, tok),
+        ]);
+        let guard_cg = CompiledGrammar::compile(guard_g).unwrap();
+        let mut tb3 = 5_000_000usize;
+        let (r3, t3) = guard_cg
+            .parse_spans_with_telemetry("top", "ifdef", GrammarOptions::default(), &mut tb3)
+            .unwrap();
+        assert!(r3.is_err(), "guarded keyword must not match prefix of 'ifdef'");
+        assert_eq!(
+            t3.fallback_by_reason
+                .get(DfaFallbackReason::GuardMismatch.as_str())
+                .copied()
+                .unwrap_or(0),
+            1,
+            "expected exactly one GuardMismatch fallback: {t3:?}"
+        );
+        assert_eq!(
+            t3.dfa_no_match, 0,
+            "GuardMismatch must not double-count dfa_no_match: {t3:?}"
+        );
+        assert_conserved(&t3, "guard mismatch");
     }
 }

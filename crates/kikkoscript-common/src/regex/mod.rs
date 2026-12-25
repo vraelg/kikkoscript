@@ -54,9 +54,12 @@ pub use grammar::{
 pub use types::DEFAULT_MAX_RULE_DEPTH;
 pub use program::{split_inline_regex_adverbs, MAX_REGEX_PATTERN_BYTES};
 pub use types::{
-    flatten_non_overlapping, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
-    ParseErrorKind, ParseNode, PartialScanResult, RegexMatch, RegexRuntimeError, RuleId,
-    SliceContext, SpanNode, TraceEvent, TraceEventKind,
+    flatten_non_overlapping, DfaBranchInspection, DfaFallbackReason, DfaFallbackSample,
+    DfaRejectReason, DfaSiteInspectKind, DfaSiteInspection, DfaTableInspection, DfaTelemetry,
+    FlatCap, FlatCst, FlatCstNode, FlatScanResult, GrammarInspection, GrammarOptions,
+    HighlightSpan, ParseError, ParseErrorKind, ParseNode, PartialScanResult, RegexMatch,
+    RegexRuntimeError, RuleId, RuleInspection, SliceContext, SpanNode, TraceEvent, TraceEventKind,
+    FLAT_ALIAS_NONE, MAX_DFA_TELEMETRY_SAMPLES,
 };
 pub use unicode::FoldedChars;
 

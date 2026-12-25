@@ -290,6 +290,8 @@ define_builtins! {
     GrammarParseOpts => ("grammar-parse-opts", 4, Public),
     GrammarParseSpansOpts => ("grammar-parse-spans-opts", 4, Public),
     GrammarTrace => ("grammar-trace", 3, Public),
+    /// Internal flat-CST grammar reducer (`grammar start_rule reducers schema_plan input`).
+    GrammarReduceFlat => ("__grammar-reduce-flat", 5, CompilerInternal),
     // O(1) UTF-8-boundary-safe byte-offset string slicing (pairs with `Span-Node`)
     StrByteSlice => ("str-byte-slice", 3, BytecodeInternal),
     /// Pure total UTF-8-boundary-safe byte-offset string slice (`Int -> Int -> String -> Option String`).
@@ -362,4 +364,27 @@ define_builtins! {
     /// Internal curried helper backing `err.try-restart :name payload fallback` on
     /// handler capability records (pre-bound with invoker + restart checker).
     TryRestart => ("try-restart", 5, VmInternal),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Builtin, BuiltinVisibility};
+
+    #[test]
+    fn grammar_reduce_flat_builtin_metadata_and_lookup() {
+        assert_eq!(Builtin::GrammarReduceFlat.name(), "__grammar-reduce-flat");
+        assert_eq!(Builtin::GrammarReduceFlat.arity(), 5);
+        assert_eq!(
+            Builtin::GrammarReduceFlat.visibility(),
+            BuiltinVisibility::CompilerInternal
+        );
+        assert_eq!(
+            Builtin::from_name("__grammar-reduce-flat"),
+            Some(Builtin::GrammarReduceFlat)
+        );
+        assert_eq!(
+            Builtin::from_bytecode_name("__grammar-reduce-flat"),
+            Some(Builtin::GrammarReduceFlat)
+        );
+    }
 }

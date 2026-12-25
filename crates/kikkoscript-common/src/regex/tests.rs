@@ -2504,8 +2504,27 @@ fn full_differential_parity_dfa_vs_nodfa_and_uncompiled_tricky_s05_matrix() {
         assert_eq!(cg_res, vm_res, "CompiledGrammar vs uncompiled mismatch on `{input}`");
         assert_eq!(cgt_res.map_err(|b| *b), vm_res, "CompiledGrammar traced mismatch on `{input}`");
         assert_eq!(ndt_res.map_err(|b| *b), vm_res, "CompiledGrammar(no-DFA) traced mismatch on `{input}`");
-        assert_eq!(cgt_trace, ndt_trace, "DFA vs no-DFA TraceEvent mismatch on `{input}`");
-        assert_eq!(cgt_trace, vm_trace, "compiled vs uncompiled TraceEvent mismatch on `{input}`");
+        let strip_metrics =
+            |tr: &[crate::regex::TraceEvent]| -> alloc::vec::Vec<crate::regex::TraceEvent> {
+            tr.iter()
+                .map(|ev| {
+                    let mut e = ev.clone();
+                    e.steps_used = 0;
+                    e.alloc_bytes = 0;
+                    e
+                })
+                .collect()
+        };
+        assert_eq!(
+            strip_metrics(&cgt_trace),
+            strip_metrics(&ndt_trace),
+            "DFA vs no-DFA TraceEvent semantic mismatch on `{input}`"
+        );
+        assert_eq!(
+            strip_metrics(&cgt_trace),
+            strip_metrics(&vm_trace),
+            "compiled vs uncompiled TraceEvent semantic mismatch on `{input}`"
+        );
 
         // Also check materialized `parse_grammar` (traced vs untraced).
         let (mut bp_t, mut bp_u) = (500_000usize, 500_000usize);

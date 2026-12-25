@@ -28,7 +28,7 @@ use crate::regex::{
         BuiltinClass, CharAtom, CharSet, CompositeCharClass, QuantMode, RegexFlags, RxNode,
     },
     compiled::{CompiledRule, FirstSet},
-    types::{RegexRuntimeError, RuleId, SliceContext},
+    types::{DfaFallbackReason, DfaRejectReason, RegexRuntimeError, RuleId, SliceContext},
 };
 
 pub const MAX_DFA_STATES: usize = 2_048;
@@ -115,7 +115,7 @@ const _: () = assert!(core::mem::size_of::<DfaAccept>() <= 6);
 /// pre-multiplied row offset `next_state_id * row_stride + 1`, `DFA_FALLBACK`, or `DFA_DEAD`.
 #[derive(Debug, Clone)]
 pub struct LtmDfa {
-    pub byte_classes: [u8; 256], #[cfg(test)] pub num_classes: u16, pub row_stride_rcp: u16,
+    pub byte_classes: [u8; 256], pub num_classes: u16, pub row_stride_rcp: u16,
     pub transitions: Vec<u16>,
     pub state_accepts: Vec<(u32, u16)>, pub accept_pool: Vec<DfaAccept>, pub branch_meta: Vec<BranchMeta>,
     pub pure_single_byte_mask: u128, pub pure_single_byte_mask_cst: u128,
@@ -229,13 +229,27 @@ impl DfaScratch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DfaExec { NoMatch, Single { branch: usize, decl_len: usize }, Multi, FallbackToVm }
+pub(super) enum DfaExec {
+    NoMatch { guard_rejected: bool },
+    Single { branch: usize, decl_len: usize },
+    Multi,
+    FallbackToVm(DfaFallbackReason),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DfaWinner { NoMatch, Winner { branch: usize, end: usize, unique: bool }, FallbackToVm }
+pub(super) enum DfaWinner {
+    NoMatch,
+    Winner { branch: usize, end: usize, unique: bool },
+    FallbackToVm(DfaFallbackReason),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DirectProtoExec { PureTerminal { cand_rid: RuleId, end: usize }, SingleTail { cand_rid: RuleId }, NoMatch, FallbackToVm }
+pub(super) enum DirectProtoExec {
+    PureTerminal { cand_rid: RuleId, end: usize },
+    SingleTail { cand_rid: RuleId },
+    NoMatch,
+    FallbackToVm,
+}
 
 /// Returns `true` when non-ASCII scalar `ch` is a guaranteed standalone NFC
 /// starter with no canonical singleton decomposition and guaranteed UAX #29
@@ -359,14 +373,24 @@ fn eval_dfa_guard(
 
 #[inline]
 fn record_state_accepts(
-    dfa: &LtmDfa, state: usize, pos: usize, cur: usize, inp: DfaInput<'_>, scratch: &mut DfaScratch,
-) -> Result<(), ()> {
+    dfa: &LtmDfa,
+    state: usize,
+    pos: usize,
+    cur: usize,
+    inp: DfaInput<'_>,
+    scratch: &mut DfaScratch,
+    guard_rejected: &mut bool,
+) -> Result<(), DfaFallbackReason> {
     let (acc_start, acc_len) = dfa.state_accepts[state];
     if acc_len == 0 { return Ok(()); }
     let (decl_len, start) = (cur - pos, acc_start as usize);
     for acc in &dfa.accept_pool[start..start + acc_len as usize] {
-        if acc.guard != GUARD_NONE && !eval_dfa_guard(acc.guard, inp.input, inp.match_end, inp.slice_ctx, cur)? {
-            continue;
+        if acc.guard != GUARD_NONE {
+            match eval_dfa_guard(acc.guard, inp.input, inp.match_end, inp.slice_ctx, cur) {
+                Ok(true) => {}
+                Ok(false) => { *guard_rejected = true; continue; }
+                Err(()) => return Err(DfaFallbackReason::WordGuardNonAscii),
+            }
         }
         scratch.record(acc.branch_idx as usize, decl_len, acc.lit_prefix as usize);
     }
@@ -377,11 +401,17 @@ fn record_state_accepts(
 #[inline(never)]
 fn check_guarded_state_accepts(
     dfa: &LtmDfa, state: usize, cur: usize, inp: DfaInput<'_>,
-) -> Result<(Option<u16>, bool), ()> {
+) -> Result<(Option<u16>, bool), DfaFallbackReason> {
     let (acc_start, acc_len) = dfa.state_accepts[state];
     let (mut winner, mut multi) = (None, false);
     for acc in &dfa.accept_pool[acc_start as usize..acc_start as usize + acc_len as usize] {
-        if acc.guard == GUARD_NONE || eval_dfa_guard(acc.guard, inp.input, inp.match_end, inp.slice_ctx, cur)? {
+        let passed = if acc.guard == GUARD_NONE {
+            true
+        } else {
+            eval_dfa_guard(acc.guard, inp.input, inp.match_end, inp.slice_ctx, cur)
+                .map_err(|()| DfaFallbackReason::WordGuardNonAscii)?
+        };
+        if passed {
             match winner {
                 None => winner = Some(acc.branch_idx),
                 Some(w) if w != acc.branch_idx => { multi = true; break; }
@@ -404,10 +434,17 @@ pub(super) struct DfaInput<'a> {
 }
 
 #[inline]
-fn can_run_dfa(dfa: &LtmDfa, inp: DfaInput<'_>) -> bool {
-    inp.rule_depth.saturating_add(dfa.max_call_depth as usize) <= inp.max_depth
-        && !(dfa.uses_sub_vm && inp.sub_vm_depth >= MAX_SUB_VM_DEPTH)
-        && (dfa.all_ascii_mode || inp.match_end == inp.input.len())
+fn can_run_dfa(dfa: &LtmDfa, inp: DfaInput<'_>) -> Result<(), DfaFallbackReason> {
+    if inp.rule_depth.saturating_add(dfa.max_call_depth as usize) > inp.max_depth {
+        return Err(DfaFallbackReason::RuleDepthLimit);
+    }
+    if dfa.uses_sub_vm && inp.sub_vm_depth >= MAX_SUB_VM_DEPTH {
+        return Err(DfaFallbackReason::SubVmDepthLimit);
+    }
+    if !dfa.all_ascii_mode && inp.match_end != inp.input.len() {
+        return Err(DfaFallbackReason::SliceNotAtEof);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -428,37 +465,42 @@ fn next_scalar_requires_unicode_fallback(input: &str, after: usize, match_end: u
     }
 }
 
-enum Utf8Step { Next { row: usize, next_cur: usize }, Dead { next_cur: usize }, Fallback }
+enum Utf8Step { Next { row: usize, next_cur: usize }, Dead { next_cur: usize }, Fallback(DfaFallbackReason) }
 
 #[inline(always)]
 fn step_utf8_scalar(
     input: &str, match_end: usize, cur: usize, row: usize,
     classes: &[u8; 256], transitions: &[u16], has_uni_icase: bool,
 ) -> Utf8Step {
-    if has_uni_icase { return Utf8Step::Fallback; }
-    let Some(ch) = input[cur..match_end].chars().next() else { return Utf8Step::Fallback; };
-    if !is_dfa_safe_non_ascii_char(ch) { return Utf8Step::Fallback; }
+    if has_uni_icase { return Utf8Step::Fallback(DfaFallbackReason::DfaFallbackTransition); }
+    let Some(ch) = input[cur..match_end].chars().next() else {
+        return Utf8Step::Fallback(DfaFallbackReason::CombiningMarkAfterDead);
+    };
+    if !is_dfa_safe_non_ascii_char(ch) {
+        return Utf8Step::Fallback(DfaFallbackReason::CombiningMarkAfterDead);
+    }
     let (bytes, next_cur) = (input.as_bytes(), cur + ch.len_utf8());
     let mut step_row = row;
     for &ub in &bytes[cur..next_cur] {
         let nr = transitions[step_row + classes[ub as usize] as usize];
-        if nr == DFA_FALLBACK { return Utf8Step::Fallback; }
+        if nr == DFA_FALLBACK { return Utf8Step::Fallback(DfaFallbackReason::DfaFallbackTransition); }
         if nr == DFA_DEAD { return Utf8Step::Dead { next_cur }; }
         step_row = nr as usize;
     }
     Utf8Step::Next { row: step_row, next_cur }
 }
 
-/// Shared pre-multiplied byte scan kernel. Returns `Ok(true)` if scanning completed
-/// normally, `Ok(false)` to fall back to the bytecode VM prober, or `Err(StepBudgetExceeded)`.
+/// Shared pre-multiplied byte scan kernel. Returns `Ok(None)` if scanning completed
+/// normally, `Ok(Some(reason))` to fall back to the bytecode VM prober, or
+/// `Err(StepBudgetExceeded)`.
 #[inline(always)]
-fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
+fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), DfaFallbackReason>>(
     dfa: &LtmDfa, input: &str, match_end: usize, pos: usize, step_budget: &mut usize, mut on_state: F,
-) -> Result<bool, RegexRuntimeError> {
+) -> Result<Option<DfaFallbackReason>, RegexRuntimeError> {
     if *step_budget == 0 { return Err(RegexRuntimeError::StepBudgetExceeded); }
     *step_budget -= 1;
     let (bytes, classes, transitions) = (input.as_bytes(), &dfa.byte_classes, dfa.transitions.as_slice());
-    if on_state(1, pos, transitions[0]).is_err() { return Ok(false); }
+    if let Err(reason) = on_state(1, pos, transitions[0]) { return Ok(Some(reason)); }
 
     let scan_limit = match_end.min(pos.saturating_add((*step_budget).saturating_mul(64).saturating_add(63)));
     let (mut row, mut cur) = (1usize, pos);
@@ -467,20 +509,20 @@ fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
         for &b in &bytes[pos..scan_limit] {
             let next_row = transitions[row + classes[b as usize] as usize];
             if next_row >= DFA_FALLBACK {
-                if next_row == DFA_FALLBACK { return Ok(false); }
+                if next_row == DFA_FALLBACK { return Ok(Some(DfaFallbackReason::DfaFallbackTransition)); }
                 break;
             }
             cur += 1;
             row = next_row as usize;
-            if on_state(row, cur, transitions[row - 1]).is_err() { return Ok(false); }
+            if let Err(reason) = on_state(row, cur, transitions[row - 1]) { return Ok(Some(reason)); }
         }
         *step_budget = step_budget.saturating_sub((cur - pos) >> 6);
         if cur == scan_limit && scan_limit < match_end {
             let next_row = transitions[row + classes[bytes[cur] as usize] as usize];
-            if next_row == DFA_FALLBACK { return Ok(false); }
+            if next_row == DFA_FALLBACK { return Ok(Some(DfaFallbackReason::DfaFallbackTransition)); }
             if next_row != DFA_DEAD { *step_budget = 0; return Err(RegexRuntimeError::StepBudgetExceeded); }
         }
-        return Ok(true);
+        return Ok(None);
     }
 
     let has_uni_icase = dfa.has_unicode_icase;
@@ -489,21 +531,21 @@ fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
         if b < 0x80 {
             let next_row = transitions[row + classes[b as usize] as usize];
             if next_row >= DFA_FALLBACK {
-                if next_row == DFA_FALLBACK { return Ok(false); }
+                if next_row == DFA_FALLBACK { return Ok(Some(DfaFallbackReason::DfaFallbackTransition)); }
                 if next_scalar_requires_unicode_fallback(input, cur + 1, match_end, has_uni_icase) {
-                    return Ok(false);
+                    return Ok(Some(DfaFallbackReason::CombiningMarkAfterDead));
                 }
                 break;
             }
             cur += 1;
             row = next_row as usize;
-            if on_state(row, cur, transitions[row - 1]).is_err() { return Ok(false); }
+            if let Err(reason) = on_state(row, cur, transitions[row - 1]) { return Ok(Some(reason)); }
         } else {
             match step_utf8_scalar(input, match_end, cur, row, classes, transitions, has_uni_icase) {
-                Utf8Step::Fallback => return Ok(false),
+                Utf8Step::Fallback(reason) => return Ok(Some(reason)),
                 Utf8Step::Dead { next_cur } => {
                     if next_scalar_requires_unicode_fallback(input, next_cur, match_end, false) {
-                        return Ok(false);
+                        return Ok(Some(DfaFallbackReason::CombiningMarkAfterDead));
                     }
                     break;
                 }
@@ -514,7 +556,7 @@ fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
                     }
                     cur = next_cur;
                     row = next_row;
-                    if on_state(row, cur, transitions[row - 1]).is_err() { return Ok(false); }
+                    if let Err(reason) = on_state(row, cur, transitions[row - 1]) { return Ok(Some(reason)); }
                 }
             }
         }
@@ -524,24 +566,24 @@ fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
         let b = bytes[cur];
         if b < 0x80 {
             let next_row = transitions[row + classes[b as usize] as usize];
-            if next_row == DFA_FALLBACK { return Ok(false); }
+            if next_row == DFA_FALLBACK { return Ok(Some(DfaFallbackReason::DfaFallbackTransition)); }
             if next_row != DFA_DEAD { *step_budget = 0; return Err(RegexRuntimeError::StepBudgetExceeded); }
             if next_scalar_requires_unicode_fallback(input, cur + 1, match_end, has_uni_icase) {
-                return Ok(false);
+                return Ok(Some(DfaFallbackReason::CombiningMarkAfterDead));
             }
         } else {
             match step_utf8_scalar(input, match_end, cur, row, classes, transitions, has_uni_icase) {
-                Utf8Step::Fallback => return Ok(false),
+                Utf8Step::Fallback(reason) => return Ok(Some(reason)),
                 Utf8Step::Next { .. } => { *step_budget = 0; return Err(RegexRuntimeError::StepBudgetExceeded); }
                 Utf8Step::Dead { next_cur } => {
                     if next_scalar_requires_unicode_fallback(input, next_cur, match_end, false) {
-                        return Ok(false);
+                        return Ok(Some(DfaFallbackReason::CombiningMarkAfterDead));
                     }
                 }
             }
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Zero-scratch single-winner LTM-DFA hot loop for ratchet / direct-proto dispatch.
@@ -549,9 +591,9 @@ fn scan_dfa_bytes<F: FnMut(usize, usize, u16) -> Result<(), ()>>(
 pub(super) fn run_ltm_dfa_winner(
     dfa: &LtmDfa, inp: DfaInput<'_>, pos: usize, step_budget: &mut usize,
 ) -> Result<DfaWinner, RegexRuntimeError> {
-    if !can_run_dfa(dfa, inp) { return Ok(DfaWinner::FallbackToVm); }
+    if let Err(reason) = can_run_dfa(dfa, inp) { return Ok(DfaWinner::FallbackToVm(reason)); }
     let (mut best_branch, mut best_end, mut seen_multi) = (u16::MAX, pos, false);
-    if !scan_dfa_bytes(dfa, inp.input, inp.match_end, pos, step_budget, |row, cur, fa| {
+    if let Some(reason) = scan_dfa_bytes(dfa, inp.input, inp.match_end, pos, step_budget, |row, cur, fa| {
         if fa < FAST_ACC_CHECK_POOL {
             let win_b = fa & FAST_ACC_BRANCH_MASK;
             seen_multi |= (fa >= FAST_ACC_MULTI_BIT) | (best_branch != u16::MAX && best_branch != win_b);
@@ -565,7 +607,7 @@ pub(super) fn run_ltm_dfa_winner(
             }
         }
         Ok(())
-    })? { return Ok(DfaWinner::FallbackToVm); }
+    })? { return Ok(DfaWinner::FallbackToVm(reason)); }
     Ok(if best_branch == u16::MAX {
         DfaWinner::NoMatch
     } else {
@@ -578,19 +620,21 @@ pub(super) fn run_ltm_dfa(
     dfa: &LtmDfa, inp: DfaInput<'_>, pos: usize, step_budget: &mut usize,
     alloc_used: &mut usize, alloc_budget: usize, scratch: &mut DfaScratch,
 ) -> Result<DfaExec, RegexRuntimeError> {
-    if !can_run_dfa(dfa, inp)
-        || !scratch.prepare(dfa.num_branches as usize, alloc_used, alloc_budget)
-    { return Ok(DfaExec::FallbackToVm); }
-    if !scan_dfa_bytes(dfa, inp.input, inp.match_end, pos, step_budget, |row, cur, fa| {
+    if let Err(reason) = can_run_dfa(dfa, inp) { return Ok(DfaExec::FallbackToVm(reason)); }
+    if !scratch.prepare(dfa.num_branches as usize, alloc_used, alloc_budget) {
+        return Ok(DfaExec::FallbackToVm(DfaFallbackReason::DfaFallbackTransition));
+    }
+    let mut guard_rejected = false;
+    if let Some(reason) = scan_dfa_bytes(dfa, inp.input, inp.match_end, pos, step_budget, |row, cur, fa| {
         if fa != FAST_ACC_NONE {
             record_state_accepts(
-                dfa, dfa.state_id_from_row(row), pos, cur, inp, scratch,
+                dfa, dfa.state_id_from_row(row), pos, cur, inp, scratch, &mut guard_rejected,
             )?;
         }
         Ok(())
-    })? { return Ok(DfaExec::FallbackToVm); }
+    })? { return Ok(DfaExec::FallbackToVm(reason)); }
     Ok(match scratch.touched.len() {
-        0 => DfaExec::NoMatch,
+        0 => DfaExec::NoMatch { guard_rejected },
         1 => { let branch = scratch.touched[0] as usize; DfaExec::Single { branch, decl_len: scratch.best[branch].0 } }
         _ => DfaExec::Multi,
     })
@@ -600,7 +644,7 @@ pub(super) fn run_ltm_dfa(
 // Compiler: Declarative Prefix NFA -> Equivalence-Class Compressed Byte DFA
 // =============================================================================
 
-enum BuildAbort { FailClosed, Fatal(RegexRuntimeError) }
+enum BuildAbort { Rejected(DfaRejectReason), Fatal(RegexRuntimeError) }
 type BuildRes<T> = Result<T, BuildAbort>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -668,7 +712,13 @@ impl LitState {
     #[inline] const fn freeze(self) -> Self { LitState::Frozen(self.lit_prefix()) }
     #[inline] fn add_lit(self, bytes: usize) -> BuildRes<Self> {
         match self {
-            LitState::StillLit(k) => u16::try_from(bytes).ok().and_then(|inc| k.checked_add(inc)).map(LitState::StillLit).ok_or(BuildAbort::FailClosed),
+            LitState::StillLit(k) => u16::try_from(bytes)
+                .ok()
+                .and_then(|inc| k.checked_add(inc))
+                .map(LitState::StillLit)
+                .ok_or(BuildAbort::Rejected(DfaRejectReason::UnsupportedNode {
+                    kind: "literal-prefix-u16-overflow",
+                })),
             LitState::Frozen(k) => Ok(LitState::Frozen(k)),
         }
     }
@@ -676,8 +726,16 @@ impl LitState {
         match caller {
             LitState::Frozen(base) => Ok(LitState::Frozen(base)),
             LitState::StillLit(base) => match rel {
-                LitState::StillLit(d) => base.checked_add(d).map(LitState::StillLit).ok_or(BuildAbort::FailClosed),
-                LitState::Frozen(d) => base.checked_add(d).map(LitState::Frozen).ok_or(BuildAbort::FailClosed),
+                LitState::StillLit(d) => base.checked_add(d).map(LitState::StillLit).ok_or(
+                    BuildAbort::Rejected(DfaRejectReason::UnsupportedNode {
+                        kind: "literal-prefix-u16-overflow",
+                    }),
+                ),
+                LitState::Frozen(d) => base.checked_add(d).map(LitState::Frozen).ok_or(
+                    BuildAbort::Rejected(DfaRejectReason::UnsupportedNode {
+                        kind: "literal-prefix-u16-overflow",
+                    }),
+                ),
             },
         }
     }
@@ -1100,7 +1158,11 @@ impl<'a> DfaSiteBudget<'a> {
 
     #[inline]
     fn step(&mut self) -> BuildRes<()> {
-        if self.site_ticks >= MAX_SITE_WORK_STEPS { return Err(BuildAbort::FailClosed); }
+        if self.site_ticks >= MAX_SITE_WORK_STEPS {
+            return Err(BuildAbort::Rejected(DfaRejectReason::WorkStepLimit {
+                limit: MAX_SITE_WORK_STEPS,
+            }));
+        }
         let n = self.site_ticks;
         self.site_ticks += 1;
         if n % self.tick_stride == 0 {
@@ -1112,8 +1174,12 @@ impl<'a> DfaSiteBudget<'a> {
 
     #[inline]
     fn charge(&mut self, bytes: usize, retained: bool) -> BuildRes<()> {
-        if self.scratch_bytes.saturating_add(self.retained_bytes).saturating_add(bytes) > self.site_cap {
-            return Err(BuildAbort::FailClosed);
+        let needed = self.scratch_bytes.saturating_add(self.retained_bytes).saturating_add(bytes);
+        if needed > self.site_cap {
+            return Err(BuildAbort::Rejected(DfaRejectReason::DfaByteBudget {
+                needed,
+                limit: self.site_cap,
+            }));
         }
         if retained { self.retained_bytes += bytes; } else { self.scratch_bytes += bytes; }
         Ok(())
@@ -1123,7 +1189,14 @@ impl<'a> DfaSiteBudget<'a> {
 #[inline]
 fn reserve_vec_billed<T>(v: &mut Vec<T>, additional: usize, cap_max: usize, retained: bool, budget: &mut DfaSiteBudget<'_>) -> BuildRes<()> {
     let needed = v.len().saturating_add(additional);
-    if needed > cap_max { return Err(BuildAbort::FailClosed); }
+    if needed > cap_max {
+        let reason = if cap_max == MAX_NFA_STATES {
+            DfaRejectReason::NfaStateLimit { limit: MAX_NFA_STATES }
+        } else {
+            DfaRejectReason::DfaStateLimit { limit: MAX_DFA_STATES }
+        };
+        return Err(BuildAbort::Rejected(reason));
+    }
     if needed <= v.capacity() { return Ok(()); }
     let next_cap = v.capacity().saturating_mul(2).max(needed).max(8).min(cap_max);
     let delta = next_cap.saturating_sub(v.capacity()).saturating_mul(core::mem::size_of::<T>());
@@ -1791,6 +1864,7 @@ struct NfaBuilder<'a, 'b, 'c, 'd> {
     all_ascii_mode: bool, has_unicode_icase: bool, max_call_depth: u8, uses_sub_vm: bool,
     overridden_builtin_mask: u32,
     ws_is_deterministic_atomic: Option<bool>,
+    first_fallback_reason: Option<DfaRejectReason>,
     budget: &'b mut DfaSiteBudget<'c>,
     cache: Option<&'d mut DfaCompileCache>,
 }
@@ -1809,7 +1883,14 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
             rules, name_to_id, nodes: Vec::new(), visiting: Vec::new(),
             all_ascii_mode: true, has_unicode_icase: false, max_call_depth: base_call_depth,
             uses_sub_vm: false, overridden_builtin_mask,
-            ws_is_deterministic_atomic, budget, cache,
+            ws_is_deterministic_atomic, first_fallback_reason: None, budget, cache,
+        }
+    }
+
+    #[inline]
+    fn note_fallback_reason(&mut self, reason: DfaRejectReason) {
+        if self.first_fallback_reason.is_none() {
+            self.first_fallback_reason = Some(reason);
         }
     }
 
@@ -1827,7 +1908,7 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
         if info.max_depth_delta > 0 {
             let depth = inline_depth
                 .checked_add(info.max_depth_delta)
-                .ok_or(BuildAbort::FailClosed)?;
+                .ok_or(BuildAbort::Rejected(DfaRejectReason::InlineDepthOrCycle))?;
             self.max_call_depth = self.max_call_depth.max(depth);
         }
         self.uses_sub_vm |= info.uses_sub_vm;
@@ -1837,7 +1918,11 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
 
     fn alloc_node(&mut self) -> BuildRes<u16> {
         self.budget.step()?;
-        if self.nodes.len() >= MAX_NFA_STATES { return Err(BuildAbort::FailClosed); }
+        if self.nodes.len() >= MAX_NFA_STATES {
+            return Err(BuildAbort::Rejected(DfaRejectReason::NfaStateLimit {
+                limit: MAX_NFA_STATES,
+            }));
+        }
         reserve_vec_billed(&mut self.nodes, 1, MAX_NFA_STATES, false, self.budget)?;
         let id = self.nodes.len() as u16;
         self.nodes.push(NfaNode::default());
@@ -2529,7 +2614,11 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
             if let Some((dst, _)) = grouped.iter().find(|(_, s)| *s == ls).copied() {
                 self.link_eps(node, dst)?;
             } else {
-                if grouped.len() >= MAX_LIT_FRONTIERS { return Err(BuildAbort::FailClosed); }
+                if grouped.len() >= MAX_LIT_FRONTIERS {
+                    return Err(BuildAbort::Rejected(DfaRejectReason::AmbiguousNonTail {
+                        detail: "literal-prefix-frontier-limit",
+                    }));
+                }
                 let merge = self.alloc_node()?;
                 self.link_eps(node, merge)?;
                 grouped.push((merge, ls));
@@ -2844,6 +2933,15 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
             }
             RxNode::ParamRef(_) | RxNode::ParamEq { .. } | RxNode::ProtoDispatch
             | RxNode::ConjOrdered { .. } | RxNode::ConjLongest { .. } => {
+                let kind = match node {
+                    RxNode::ParamRef(_) => "param-ref",
+                    RxNode::ParamEq { .. } => "param-eq",
+                    RxNode::ProtoDispatch => "nested-proto",
+                    RxNode::ConjOrdered { .. } => "conj-ordered",
+                    RxNode::ConjLongest { .. } => "conj-longest",
+                    _ => "unsupported",
+                };
+                self.note_fallback_reason(DfaRejectReason::UnsupportedNode { kind });
                 self.emit_fallback_frontier(frontier, bflags)
             }
         }
@@ -2873,14 +2971,14 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
                 }
                 Ok(det)
             }
-            Err(BuildAbort::FailClosed) => {
+            Err(BuildAbort::Rejected(reason)) => {
                 if self.budget.site_ticks.saturating_sub(start_ticks) >= MAX_SITE_WORK_STEPS / 2 {
                     self.ws_is_deterministic_atomic = Some(false);
                     if let Some(c) = self.cache.as_deref_mut() {
                         c.ws_is_deterministic_atomic = Some(false);
                     }
                 }
-                Err(BuildAbort::FailClosed)
+                Err(BuildAbort::Rejected(reason))
             }
             Err(BuildAbort::Fatal(e)) => Err(BuildAbort::Fatal(e)),
         }
@@ -3047,7 +3145,7 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
         let depth = ctx
             .inline_depth
             .checked_add(cached.sub_max_depth_delta)
-            .ok_or(BuildAbort::FailClosed)?;
+            .ok_or(BuildAbort::Rejected(DfaRejectReason::InlineDepthOrCycle))?;
         self.max_call_depth = self.max_call_depth.max(depth);
         self.uses_sub_vm |= cached.sub_uses_sub_vm;
         bflags.merge_from(cached.bflags_delta);
@@ -3056,7 +3154,9 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
         for (src_node, caller_ls) in frontier {
             self.budget.step()?;
             if self.nodes.len().saturating_add(nlen) > MAX_NFA_STATES {
-                return Err(BuildAbort::FailClosed);
+                return Err(BuildAbort::Rejected(DfaRejectReason::NfaStateLimit {
+                    limit: MAX_NFA_STATES,
+                }));
             }
             reserve_vec_billed(&mut self.nodes, nlen, MAX_NFA_STATES, false, self.budget)?;
             let offset = self.nodes.len() as u16;
@@ -3091,6 +3191,13 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
     fn build_inlined_subrule(&mut self, rid: RuleId, frontier: Vec<(u16, LitState)>, ctx: LowerCtx, bflags: &mut BranchFlags) -> BuildRes<Vec<(u16, LitState)>> {
         let rule = &self.rules[rid.0 as usize];
         if ctx.inline_depth >= MAX_INLINE_DEPTH || self.visiting.contains(&rid) || !rule.program.params.is_empty() {
+            if !rule.program.params.is_empty() {
+                self.note_fallback_reason(DfaRejectReason::ParameterizedCandidate {
+                    rule: rule.name.clone(),
+                });
+            } else {
+                self.note_fallback_reason(DfaRejectReason::InlineDepthOrCycle);
+            }
             self.max_call_depth = self.max_call_depth.max(ctx.inline_depth.saturating_add(1));
             if self.rule_is_call_and_lookaround_free(rule) {
                 let callee_flags = rule.program.flags;
@@ -3194,7 +3301,7 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
                             self.record_cache_entry(cache_key, None);
                         }
                     }
-                    Err(BuildAbort::FailClosed) => {}
+                    Err(BuildAbort::Rejected(_)) => {}
                     Err(BuildAbort::Fatal(e)) => return Err(BuildAbort::Fatal(e)),
                 }
             }
@@ -3408,7 +3515,9 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
                     if let Some(ti) = ti_opt {
                         if ti.immediate_lazy {
                             if !ctx.allow_barriers {
-                                return Err(BuildAbort::FailClosed);
+                                return Err(BuildAbort::Rejected(DfaRejectReason::AmbiguousNonTail {
+                                    detail: "lazy-barrier-non-tail",
+                                }));
                             }
                             bflags.has_tail = true;
                         } else if !ti.is_empty {
@@ -3510,7 +3619,13 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
         match &plan.kind {
             SepItemKind::Literal(s) => {
                 let out = self.emit_literal_frontier(s, frontier, plan.flags, bflags)?;
-                if out.is_empty() { Err(BuildAbort::FailClosed) } else { self.freeze_frontier(out) }
+                if out.is_empty() {
+                    Err(BuildAbort::Rejected(DfaRejectReason::UnsupportedNode {
+                        kind: "separator-literal-fallback",
+                    }))
+                } else {
+                    self.freeze_frontier(out)
+                }
             }
             SepItemKind::Single(spec) => self.emit_single_unit_frontier(frontier, spec),
             SepItemKind::Ident(word_spec) => {
@@ -3693,6 +3808,9 @@ impl<'a, 'b, 'c, 'd> NfaBuilder<'a, 'b, 'c, 'd> {
             return self.emit_fallback_frontier(frontier, bflags);
         }
         if min > MAX_QUANT_UNROLL || max.is_some_and(|m| m > MAX_QUANT_UNROLL) {
+            self.note_fallback_reason(DfaRejectReason::QuantUnrollLimit {
+                limit: MAX_QUANT_UNROLL,
+            });
             if min >= 1 {
                 if let Some(bi) = self.conservative_first_info(body, ctx.flags, 0)? {
                     if !bi.nullable && !bi.barrier_at_zero {
@@ -3972,7 +4090,9 @@ impl NfaBuilder<'_, '_, '_, '_> {
             if let Some(&id) = map.get(subset) { return Ok(id); }
             let next_count = wl.len() + 1;
             if wl.len() >= MAX_DFA_STATES || next_count.checked_mul(row_stride).is_none_or(|n| n >= DFA_FALLBACK as usize) {
-                return Err(BuildAbort::FailClosed);
+                return Err(BuildAbort::Rejected(DfaRejectReason::DfaStateLimit {
+                    limit: MAX_DFA_STATES,
+                }));
             }
             let cost = subset.len().saturating_mul(size_of::<u16>())
                 .saturating_add(size_of::<SubsetKey>().saturating_mul(2))
@@ -3988,7 +4108,11 @@ impl NfaBuilder<'_, '_, '_, '_> {
 
         let start_has_fb = eps_closure(nodes, &[start_node], &mut visited, &mut eps_stack, &mut closure_buf, budget)?;
         if start_has_fb {
-            return Err(BuildAbort::FailClosed);
+            return Err(BuildAbort::Rejected(
+                self.first_fallback_reason.unwrap_or(DfaRejectReason::AmbiguousNonTail {
+                    detail: "start-state-reaches-fallback",
+                }),
+            ));
         }
         intern_state(&closure_buf, &mut subset_to_id, &mut worklist, budget)?;
 
@@ -4023,8 +4147,10 @@ impl NfaBuilder<'_, '_, '_, '_> {
                 }
                 Some(_) => FAST_ACC_CHECK_POOL,
             };
-            let acc_start = u32::try_from(accept_pool.len()).map_err(|_| BuildAbort::FailClosed)?;
-            let acc_len = u16::try_from(acc_buf.len()).map_err(|_| BuildAbort::FailClosed)?;
+            let acc_start = u32::try_from(accept_pool.len())
+                .map_err(|_| BuildAbort::Rejected(DfaRejectReason::DfaStateLimit { limit: MAX_DFA_STATES }))?;
+            let acc_len = u16::try_from(acc_buf.len())
+                .map_err(|_| BuildAbort::Rejected(DfaRejectReason::DfaStateLimit { limit: MAX_DFA_STATES }))?;
             if !acc_buf.is_empty() {
                 reserve_vec_billed(&mut accept_pool, acc_buf.len(), usize::MAX, true, budget)?;
                 accept_pool.extend_from_slice(&acc_buf);
@@ -4080,7 +4206,7 @@ impl NfaBuilder<'_, '_, '_, '_> {
         }
         transitions.shrink_to_fit(); state_accepts.shrink_to_fit(); accept_pool.shrink_to_fit(); branch_meta.shrink_to_fit();
         Ok(LtmDfa {
-            byte_classes, #[cfg(test)] num_classes, row_stride_rcp, transitions, state_accepts, accept_pool, branch_meta,
+            byte_classes, num_classes, row_stride_rcp, transitions, state_accepts, accept_pool, branch_meta,
             pure_single_byte_mask, pure_single_byte_mask_cst, num_branches, all_ascii_mode,
             has_unicode_icase, max_call_depth, uses_sub_vm,
         })
@@ -4097,9 +4223,11 @@ pub(super) fn compile_dfa_site(
     rules: &[CompiledRule], name_to_id: &BTreeMap<String, RuleId>, site: DfaSiteKind<'_>,
     dfa_bytes_used: usize, compiler_rem_alloc: Option<usize>, step_budget: &mut usize, tick_stride: usize,
     cache: &mut DfaCompileCache,
-) -> Result<Option<LtmDfa>, RegexRuntimeError> {
+) -> Result<Result<LtmDfa, DfaRejectReason>, RegexRuntimeError> {
     let branch_count = match site { DfaSiteKind::Proto(c) => c.len(), DfaSiteKind::Alt { branches, .. } => branches.len() };
-    if !(2..=MAX_DFA_BRANCHES).contains(&branch_count) { return Ok(None); }
+    if !(2..=MAX_DFA_BRANCHES).contains(&branch_count) {
+        return Ok(Err(DfaRejectReason::BranchCountOutOfRange { count: branch_count }));
+    }
     let mut budget = DfaSiteBudget::new(step_budget, tick_stride, dfa_bytes_used, compiler_rem_alloc);
     let res: BuildRes<LtmDfa> = (|| {
         budget.charge(branch_count.saturating_mul(core::mem::size_of::<BranchMeta>()), true)?;
@@ -4119,7 +4247,11 @@ pub(super) fn compile_dfa_site(
             let (visit_rid, branch_node, branch_flags, owner_has_backrefs, owner_has_named_backrefs, owner_builtin_br_mask, proto_cid) = match site {
                 DfaSiteKind::Proto(cands) => {
                     let (cid, cr) = (cands[bi], &rules[cands[bi].0 as usize]);
-                    if !cr.program.params.is_empty() { return Err(BuildAbort::FailClosed); }
+                    if !cr.program.params.is_empty() {
+                        return Err(BuildAbort::Rejected(DfaRejectReason::ParameterizedCandidate {
+                            rule: cr.name.clone(),
+                        }));
+                    }
                     (cid, &cr.program.root, cr.program.flags, cr.program.has_backrefs, cr.program.has_named_backrefs, cr.program.builtin_br_mask, Some(cid))
                 }
                 DfaSiteKind::Alt { owner_rid, active_flags, branches } => {
@@ -4171,5 +4303,9 @@ pub(super) fn compile_dfa_site(
         }
         builder.into_dfa(root, branch_count as u16, branch_meta)
     })();
-    match res { Ok(dfa) => Ok(Some(dfa)), Err(BuildAbort::FailClosed) => Ok(None), Err(BuildAbort::Fatal(e)) => Err(e) }
+    match res {
+        Ok(dfa) => Ok(Ok(dfa)),
+        Err(BuildAbort::Rejected(reason)) => Ok(Err(reason)),
+        Err(BuildAbort::Fatal(e)) => Err(e),
+    }
 }

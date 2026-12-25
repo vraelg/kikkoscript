@@ -17,7 +17,7 @@ mod numeric;
 mod regex_grammar;
 mod strings;
 
-pub(super) use regex_grammar::regex_err_to_outcome;
+pub(super) use regex_grammar::{regex_err_to_outcome, GrammarReduceState, GrammarReduceStep};
 
 /// Outcome of invoking a built-in VM primitive: either an immediate value or a
 /// recoverable Lisp condition yielded to enclosing `handle` / `restart` frames.

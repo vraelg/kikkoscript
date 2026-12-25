@@ -130,6 +130,10 @@ impl Unifier {
                     "`record-merge` must be applied directly to two records (`record-merge override base`)",
                     span,
                 )),
+                Base::Builtin(Builtin::GrammarReduceFlat) => Err(Syntax::error(
+                    "`__grammar-reduce-flat` must be applied directly to all 5 arguments",
+                    span,
+                )),
                 Base::Builtin(Builtin::MapGetIn) if !span.source().is_builtin_std() => {
                     Err(Self::bare_std_map_path_fn_err(1, span))
                 }
@@ -5649,6 +5653,495 @@ impl Unifier {
         Ok(None)
     }
 
+    /// Order-independent Hybrid-B join for two `proto` variant return types.
+    /// Joins effect rows covariantly via `join_effect_types`, and when at least
+    /// one side already carries a bidirectional/set-theoretic type (such as an
+    /// explicit union `Int | String`), accepts a symmetric subtype relationship
+    /// (`a <: b` or `b <: a`) without ever synthesizing an implicit union.
+    fn join_proto_variant_types(
+        &mut self,
+        a: &Ty,
+        b: &Ty,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let mark = self.begin_trail();
+        match self.join_effect_types(a, b, span) {
+            Ok(joined) => {
+                self.commit_trail(mark);
+                return Ok(joined);
+            }
+            Err(err) => {
+                self.rollback_trail(mark);
+                if err.reason().contains("exceeded") {
+                    return Err(err);
+                }
+            }
+        }
+        if self.ty_needs_bidirectional(a) || self.ty_needs_bidirectional(b) {
+            let mark_ab = self.begin_trail();
+            match self.with_silent_mismatch(|u| u.check_subtype(a, b, span)) {
+                Ok(()) => {
+                    self.commit_trail(mark_ab);
+                    return Ok(b.clone());
+                }
+                Err(err) => {
+                    self.rollback_trail(mark_ab);
+                    if err.reason().contains("exceeded") {
+                        return Err(err);
+                    }
+                }
+            }
+            let mark_ba = self.begin_trail();
+            match self.with_silent_mismatch(|u| u.check_subtype(b, a, span)) {
+                Ok(()) => {
+                    self.commit_trail(mark_ba);
+                    return Ok(a.clone());
+                }
+                Err(err) => {
+                    self.rollback_trail(mark_ba);
+                    if err.reason().contains("exceeded") {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        self.unify(a, b, span)?;
+        Ok(a.clone())
+    }
+
+    /// Joins a set of `proto` variant return types in an order-independent
+    /// Hybrid-B manner, checking/binding the resulting type against `proto_slot`
+    /// when provided.
+    fn join_proto_variants(
+        &mut self,
+        proto_slot: Option<&Ty>,
+        variant_tys: Vec<Ty>,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let self_var = proto_slot.and_then(|slot| match self.prune_ty(slot) {
+            Ty::Var(id) => Some(id),
+            _ => None,
+        });
+        let mut ordered: Vec<(usize, bool, bool, Ty)> = Vec::with_capacity(variant_tys.len());
+        for vty in variant_tys {
+            let pruned = self.prune_ty(&vty);
+            if let (Some(sv), Ty::Var(vid)) = (self_var, &pruned) {
+                if sv == *vid {
+                    continue;
+                }
+            }
+            let union_width = match &pruned {
+                Ty::Union(ms) => ms.len(),
+                _ => 0,
+            };
+            let has_union = self.ty_contains_union(&pruned);
+            let needs_bidir = self.ty_needs_bidirectional(&pruned);
+            ordered.push((union_width, has_union, needs_bidir, pruned));
+        }
+        if ordered.is_empty() {
+            return Ok(proto_slot.cloned().unwrap_or(Ty::String));
+        }
+        ordered.sort_by_key(|a| core::cmp::Reverse((a.0, a.1, a.2)));
+        let mut iter = ordered.into_iter().map(|(_, _, _, ty)| ty);
+        let mut acc = iter.next().unwrap();
+        for vty in iter {
+            acc = self.join_proto_variant_types(&acc, &vty, span)?;
+        }
+        if let Some(slot) = proto_slot {
+            if self.ty_needs_bidirectional(&acc) || self.ty_needs_bidirectional(slot) {
+                self.check_subtype(&acc, slot, span)?;
+            } else {
+                self.unify(&acc, slot, span)?;
+            }
+            Ok(slot.clone())
+        } else {
+            Ok(acc)
+        }
+    }
+
+    /// Static Hybrid-B HM typing rule for compiler-internal
+    /// `__grammar-reduce-flat grammar start_rule reducers_record schema_plan input`.
+    fn try_infer_grammar_reduce_flat_call(
+        &mut self,
+        fun: &Spanned<SST>,
+        input_arg: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Option<Ty>, Syntax> {
+        let SST::Base(Base::Call(f3, plan_arg)) = &fun.item else {
+            return Ok(None);
+        };
+        let SST::Base(Base::Call(f2, reducers_arg)) = &f3.item else {
+            return Ok(None);
+        };
+        let SST::Base(Base::Call(f1, start_arg)) = &f2.item else {
+            return Ok(None);
+        };
+        let SST::Base(Base::Call(f0, grammar_arg)) = &f1.item else {
+            return Ok(None);
+        };
+        if !matches!(&f0.item, SST::Base(Base::Builtin(Builtin::GrammarReduceFlat))) {
+            return Ok(None);
+        }
+
+        self.record_session_builtin_ref(Builtin::GrammarReduceFlat.name());
+
+        // 1. Grammar must be a homogeneous record of Regex rules.
+        let g_ty = self.infer(grammar_arg, eff)?;
+        let g_req = self.fresh_record_var_checked(
+            RecordConstraint::homogeneous(Ty::Regex),
+            &grammar_arg.span,
+        )?;
+        self.unify(&g_ty, &g_req, &grammar_arg.span)?;
+
+        // 2. Start rule must be a string literal so `T_start` is known statically.
+        let start_ty = self.infer(start_arg, eff)?;
+        self.unify(&start_ty, &Ty::String, &start_arg.span)?;
+        let SST::Base(Base::Lit(Lit::String(start_name))) = &start_arg.item else {
+            return Err(Syntax::error(
+                "`__grammar-reduce-flat` requires a string literal start rule name",
+                &start_arg.span,
+            ));
+        };
+
+        // 3. Reducers must be a closed record of unary callable actions whose
+        //    effect rows propagate covariantly into `eff`.
+        let reducers_ty = self.infer(reducers_arg, eff)?;
+        let (red_fields, red_tail) =
+            self.extract_structural_record_fields(&reducers_ty, &reducers_arg.span)?;
+        if red_tail.is_some() {
+            return Err(Syntax::error(
+                "`__grammar-reduce-flat` requires a closed record of rule reducer functions",
+                &reducers_arg.span,
+            ));
+        }
+
+        // 4. Schema plan must match the uniform `SchemaPlan` list type.
+        let plan_ty = self.infer(plan_arg, eff)?;
+        let cap_entry_ty = Ty::Tuple(vec![Ty::String, Ty::Int]);
+        let sub_entry_ty = Ty::Tuple(vec![Ty::String, Ty::String, Ty::Int]);
+        let rule_plan_ty = Ty::Tuple(vec![
+            Ty::String,
+            Ty::Int,
+            Ty::Bool,
+            Ty::List(Box::new(Ty::String)),
+            Ty::List(Box::new(cap_entry_ty)),
+            Ty::List(Box::new(sub_entry_ty)),
+        ]);
+        let expected_plan_ty = Ty::List(Box::new(rule_plan_ty));
+        self.unify(&plan_ty, &expected_plan_ty, &plan_arg.span)?;
+
+        // 5. Input must be a `String`.
+        let input_ty = self.infer(input_arg, eff)?;
+        self.unify(&input_ty, &Ty::String, &input_arg.span)?;
+
+        // 6. Require `schema_plan` to be a well-formed static syntactic literal
+        //    so every reducer is checked fail-closed against its exact closed
+        //    `Ctx_r` (subrules, captures, `proto` variants) in bottom-up
+        //    post-order via Hybrid-B subtyping.
+        struct StaticPlanRule {
+            kind: i64,
+            proto_variants: Vec<String>,
+            captures: Vec<(String, i64)>,
+            subrules: Vec<(String, String, i64)>,
+        }
+
+        const RESERVED_CTX_FIELDS: &[&str] =
+            &["captures", "children", "end", "rule", "start", "text"];
+
+        let bad_plan = || {
+            Syntax::error(
+                "`__grammar-reduce-flat` requires a static literal schema plan",
+                &plan_arg.span,
+            )
+        };
+
+        let pmap: BTreeMap<String, StaticPlanRule> = (|| -> Result<BTreeMap<String, StaticPlanRule>, Syntax> {
+            let SST::Base(Base::List(items)) = &plan_arg.item else {
+                return Err(bad_plan());
+            };
+            let mut map = BTreeMap::new();
+            for item in items {
+                let SST::Base(Base::Tuple(elems)) = &item.item else {
+                    return Err(bad_plan());
+                };
+                if elems.len() != 6 {
+                    return Err(bad_plan());
+                }
+                let SST::Base(Base::Lit(Lit::String(rname))) = &elems[0].item else {
+                    return Err(bad_plan());
+                };
+                if map.contains_key(rname) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "`__grammar-reduce-flat` duplicate rule `{}` in schema plan",
+                            rname
+                        ),
+                        &elems[0].span,
+                    ));
+                }
+                let SST::Base(Base::Lit(Lit::Integer(kind))) = &elems[1].item else {
+                    return Err(bad_plan());
+                };
+                if !matches!(*kind, 0..=2) {
+                    return Err(bad_plan());
+                }
+                if !matches!(&elems[2].item, SST::Base(Base::Lit(Lit::Boolean(_)))) {
+                    return Err(bad_plan());
+                }
+                let SST::Base(Base::List(pv_nodes)) = &elems[3].item else {
+                    return Err(bad_plan());
+                };
+                let mut proto_variants = Vec::with_capacity(pv_nodes.len());
+                for pv in pv_nodes {
+                    let SST::Base(Base::Lit(Lit::String(s))) = &pv.item else {
+                        return Err(bad_plan());
+                    };
+                    proto_variants.push(s.clone());
+                }
+                let SST::Base(Base::List(cap_nodes)) = &elems[4].item else {
+                    return Err(bad_plan());
+                };
+                let mut seen_caps: BTreeSet<&str> = BTreeSet::new();
+                let mut captures = Vec::with_capacity(cap_nodes.len());
+                for cn in cap_nodes {
+                    let SST::Base(Base::Tuple(ce)) = &cn.item else {
+                        return Err(bad_plan());
+                    };
+                    if ce.len() != 2 {
+                        return Err(bad_plan());
+                    }
+                    let SST::Base(Base::Lit(Lit::String(cname))) = &ce[0].item else {
+                        return Err(bad_plan());
+                    };
+                    let SST::Base(Base::Lit(Lit::Integer(card))) = &ce[1].item else {
+                        return Err(bad_plan());
+                    };
+                    if !matches!(*card, 0..=2) {
+                        return Err(bad_plan());
+                    }
+                    if !seen_caps.insert(cname.as_str()) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "`__grammar-reduce-flat` duplicate capture `{}` in rule `{}` schema plan",
+                                cname, rname
+                            ),
+                            &ce[0].span,
+                        ));
+                    }
+                    captures.push((cname.clone(), *card));
+                }
+                let SST::Base(Base::List(sub_nodes)) = &elems[5].item else {
+                    return Err(bad_plan());
+                };
+                let mut seen_subs: BTreeSet<&str> = BTreeSet::new();
+                let mut subrules = Vec::with_capacity(sub_nodes.len());
+                for sn in sub_nodes {
+                    let SST::Base(Base::Tuple(se)) = &sn.item else {
+                        return Err(bad_plan());
+                    };
+                    if se.len() != 3 {
+                        return Err(bad_plan());
+                    }
+                    let SST::Base(Base::Lit(Lit::String(fname))) = &se[0].item else {
+                        return Err(bad_plan());
+                    };
+                    if RESERVED_CTX_FIELDS.contains(&fname.as_str()) {
+                        return Err(bad_plan());
+                    }
+                    if !seen_subs.insert(fname.as_str()) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "`__grammar-reduce-flat` duplicate subrule field `{}` in rule `{}` schema plan",
+                                fname, rname
+                            ),
+                            &se[0].span,
+                        ));
+                    }
+                    let SST::Base(Base::Lit(Lit::String(target))) = &se[1].item else {
+                        return Err(bad_plan());
+                    };
+                    let SST::Base(Base::Lit(Lit::Integer(card))) = &se[2].item else {
+                        return Err(bad_plan());
+                    };
+                    if !matches!(*card, 0..=2) {
+                        return Err(bad_plan());
+                    }
+                    subrules.push((fname.clone(), target.clone(), *card));
+                }
+                map.insert(
+                    rname.clone(),
+                    StaticPlanRule {
+                        kind: *kind,
+                        proto_variants,
+                        captures,
+                        subrules,
+                    },
+                );
+            }
+            Ok(map)
+        })()?;
+
+        for rname in red_fields.keys() {
+            if !pmap.get(rname).is_some_and(|spec| spec.kind == 2) {
+                return Err(Syntax::error(
+                    &format!(
+                        "`__grammar-reduce-flat` reducer `{}` has no matching UserAction entry in schema plan",
+                        rname
+                    ),
+                    &reducers_arg.span,
+                ));
+            }
+        }
+        for (rname, spec) in &pmap {
+            if spec.kind == 2 && !red_fields.contains_key(rname) {
+                return Err(Syntax::error(
+                    &format!(
+                        "`__grammar-reduce-flat` schema plan rule `{}` is missing its reducer function",
+                        rname
+                    ),
+                    &reducers_arg.span,
+                ));
+            }
+        }
+
+        let parse_node_ty = self.named_or_fresh("Parse-Node");
+        let mut rule_ret_tys: BTreeMap<String, Ty> = BTreeMap::new();
+        for (rname, spec) in &pmap {
+            let ty = match spec.kind {
+                0 => Ty::String,
+                1 | 2 => self.fresh_ty_var(VarKind::Any),
+                _ => unreachable!("static_plan validated kind in 0..=2"),
+            };
+            rule_ret_tys.insert(rname.clone(), ty);
+        }
+
+        // Compute iterative bottom-up (post-order DFS) evaluation order so leaf
+        // rule return types resolve before parent reducers check against them.
+        let mut order: Vec<String> = Vec::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let seeds: Vec<String> = pmap.keys().cloned().collect();
+        let mut dfs_stack: Vec<(String, bool)> = Vec::new();
+        for seed in seeds {
+            if !visited.insert(seed.clone()) {
+                continue;
+            }
+            dfs_stack.push((seed, false));
+            while let Some((cur, expanded)) = dfs_stack.pop() {
+                if expanded {
+                    order.push(cur);
+                    continue;
+                }
+                dfs_stack.push((cur.clone(), true));
+                if let Some(spec) = pmap.get(&cur) {
+                    for (_, target, _) in &spec.subrules {
+                        if rule_ret_tys.contains_key(target) && visited.insert(target.clone()) {
+                            dfs_stack.push((target.clone(), false));
+                        }
+                    }
+                    for v in &spec.proto_variants {
+                        if rule_ret_tys.contains_key(v) && visited.insert(v.clone()) {
+                            dfs_stack.push((v.clone(), false));
+                        }
+                    }
+                }
+            }
+        }
+
+        for rname in order {
+            let spec = &pmap[&rname];
+            if spec.kind == 1 {
+                let proto_slot = rule_ret_tys[&rname].clone();
+                let variant_tys: Vec<Ty> = spec
+                    .proto_variants
+                    .iter()
+                    .map(|vname| rule_ret_tys.get(vname).cloned().unwrap_or(Ty::String))
+                    .collect();
+                let joined = self.join_proto_variants(Some(&proto_slot), variant_tys, span)?;
+                rule_ret_tys.insert(rname, joined);
+                continue;
+            }
+            let Some(rty) = red_fields.get(&rname).cloned() else {
+                continue;
+            };
+            let mut ctx_fields = BTreeMap::new();
+            ctx_fields.insert("rule".to_string(), Ty::String);
+            ctx_fields.insert("text".to_string(), Ty::String);
+            ctx_fields.insert("start".to_string(), Ty::Int);
+            ctx_fields.insert("end".to_string(), Ty::Int);
+            ctx_fields.insert(
+                "children".to_string(),
+                Ty::List(Box::new(parse_node_ty.clone())),
+            );
+            let mut cap_fields = BTreeMap::new();
+            for (cname, card) in &spec.captures {
+                let cty = match card {
+                    0 => Ty::String,
+                    1 => self.option_ty(Ty::String),
+                    _ => Ty::List(Box::new(Ty::String)),
+                };
+                cap_fields.insert(cname.clone(), cty);
+            }
+            ctx_fields.insert(
+                "captures".to_string(),
+                Ty::Record(FieldRow::from_fields(cap_fields, None)),
+            );
+            for (fname, target, card) in &spec.subrules {
+                let target_ty = rule_ret_tys.get(target).cloned().unwrap_or(Ty::String);
+                let fty = match card {
+                    0 => target_ty,
+                    1 => self.option_ty(target_ty),
+                    _ => Ty::List(Box::new(target_ty)),
+                };
+                ctx_fields.insert(fname.clone(), fty);
+            }
+            let ctx_ty = Ty::Record(FieldRow::from_fields(ctx_fields, None));
+
+            let actual_ret = if let Ty::Intersection(arms) = self.prune_ty(&rty) {
+                if arms
+                    .iter()
+                    .all(|a| matches!(self.prune_ty(a), Ty::Function { .. }))
+                {
+                    self.apply_intersection_arrows(&arms, &ctx_ty, eff, span, &reducers_arg.span)?
+                } else {
+                    self.infer_call_applied_with_arg(
+                        rty,
+                        ctx_ty,
+                        &reducers_arg.span,
+                        eff,
+                        span,
+                        None,
+                    )?
+                }
+            } else {
+                self.infer_call_applied_with_arg(
+                    rty,
+                    ctx_ty,
+                    &reducers_arg.span,
+                    eff,
+                    span,
+                    None,
+                )?
+            };
+            let slot = rule_ret_tys[&rname].clone();
+            if self.ty_needs_bidirectional(&actual_ret) || self.ty_needs_bidirectional(&slot) {
+                self.check_subtype(&actual_ret, &slot, &reducers_arg.span)?;
+            } else {
+                self.unify(&actual_ret, &slot, &reducers_arg.span)?;
+            }
+        }
+
+        // 7. Determine exact `T_start`: explicit/proto plan entry, otherwise `Ty::String`
+        //    matching runtime `CompiledRulePlan::DefaultText`.
+        let t_start = rule_ret_tys
+            .get(start_name.as_str())
+            .cloned()
+            .unwrap_or(Ty::String);
+
+        let err_ty = self.parse_error_ty();
+        Ok(Some(self.result_ty(t_start, err_ty)))
+    }
+
     pub(super) fn infer_call(
         &mut self,
         fun: &Spanned<SST>,
@@ -5696,6 +6189,11 @@ impl Unifier {
 
         // Sound nested-map path typing for `std.map.{ map-get-in, map-assoc-in, map-update-in }`:
         if let Some(ty) = self.try_infer_std_map_path_call(fun, arg, eff, span)? {
+            return Ok(ty);
+        }
+
+        // Static heterogeneous typing for compiler-internal `__grammar-reduce-flat`:
+        if let Some(ty) = self.try_infer_grammar_reduce_flat_call(fun, arg, eff, span)? {
             return Ok(ty);
         }
 
@@ -6949,6 +7447,311 @@ mod w12a_infer_tests {
             assert!(
                 err.to_string().contains("unification complexity limit"),
                 "unexpected error: {}",
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn w12c_grammar_reduce_flat_fail_closed_and_order_independent_proto_join() {
+        use crate::construct::symbol::UniqueSymbol;
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        let sst_sym = |id: usize| Spanned::new(SST::Base(Base::Symbol(UniqueSymbol(id))), sp.clone());
+        let sst_str = |s: &str| Spanned::new(SST::Base(Base::Lit(Lit::String(s.to_string()))), sp.clone());
+        let sst_int = |n: i64| Spanned::new(SST::Base(Base::Lit(Lit::Integer(n))), sp.clone());
+        let sst_bool = |b: bool| Spanned::new(SST::Base(Base::Lit(Lit::Boolean(b))), sp.clone());
+        let sst_list = |xs: Vec<Spanned<SST>>| Spanned::new(SST::Base(Base::List(xs)), sp.clone());
+        let sst_tuple = |xs: Vec<Spanned<SST>>| Spanned::new(SST::Base(Base::Tuple(xs)), sp.clone());
+        let sst_call = |f: Spanned<SST>, a: Spanned<SST>| {
+            Spanned::new(SST::Base(Base::Call(Box::new(f), Box::new(a))), sp.clone())
+        };
+
+        let mk_call = |g_sym: usize, start: &str, red_sym: usize, plan_sst: Spanned<SST>| {
+            let b = Spanned::new(SST::Base(Base::Builtin(Builtin::GrammarReduceFlat)), sp.clone());
+            let f1 = sst_call(b, sst_sym(g_sym));
+            let f2 = sst_call(f1, sst_str(start));
+            let f3 = sst_call(f2, sst_sym(red_sym));
+            let fun = sst_call(f3, plan_sst);
+            let input = sst_str("42");
+            (fun, input)
+        };
+
+        let mk_ctx_fn = |u: &mut Unifier, ret: Ty| -> Ty {
+            let arg = u.fresh_ty_var(VarKind::Any);
+            Ty::Function {
+                arg: Box::new(arg),
+                ret: Box::new(ret),
+                effect: EffectRow::Empty,
+            }
+        };
+
+        let mk_grammar_ty = |rules: &[&str]| -> Ty {
+            let mut fields = BTreeMap::new();
+            for &r in rules {
+                fields.insert(r.to_string(), Ty::Regex);
+            }
+            Ty::Record(FieldRow::from_fields(fields, None))
+        };
+
+        // 1. Non-literal schema plan symbol must fail closed (never forge polymorphic Result[a, Parse-Error]).
+        {
+            let mut u = Unifier::new(&meta);
+            let g_sym = UniqueSymbol(1);
+            let red_sym = UniqueSymbol(2);
+            let plan_sym = UniqueSymbol(3);
+
+            u.scopes
+                .env
+                .insert(g_sym, Scheme::mono(mk_grammar_ty(&["num"])));
+            let mut red_fields = BTreeMap::new();
+            red_fields.insert("num".to_string(), mk_ctx_fn(&mut u, Ty::Int));
+            u.scopes.env.insert(
+                red_sym,
+                Scheme::mono(Ty::Record(FieldRow::from_fields(red_fields, None))),
+            );
+            let plan_ty = Ty::List(Box::new(Ty::Tuple(vec![
+                Ty::String,
+                Ty::Int,
+                Ty::Bool,
+                Ty::List(Box::new(Ty::String)),
+                Ty::List(Box::new(Ty::Tuple(vec![Ty::String, Ty::Int]))),
+                Ty::List(Box::new(Ty::Tuple(vec![Ty::String, Ty::String, Ty::Int]))),
+            ])));
+            u.scopes.env.insert(plan_sym, Scheme::mono(plan_ty));
+
+            let (fun, input) = mk_call(1, "num", 2, sst_sym(3));
+            let err = u
+                .try_infer_grammar_reduce_flat_call(&fun, &input, &EffectRow::Empty, &sp)
+                .expect_err("non-literal schema plan must fail closed");
+            assert!(
+                err.to_string().contains("static literal schema plan"),
+                "unexpected error for non-literal schema plan: {}",
+                err
+            );
+        }
+
+        // Helper running `try_infer_grammar_reduce_flat_call` on a `proto` rule `lit`
+        // with the given ordered `(variant_name, variant_return_ty)` list.
+        let infer_proto_variants = |variants: Vec<(&str, Ty)>| -> Result<Ty, Syntax> {
+            let mut u = Unifier::new(&meta);
+            let g_sym = UniqueSymbol(10);
+            let red_sym = UniqueSymbol(11);
+
+            let mut rule_names: Vec<&str> = vec!["lit"];
+            let mut red_fields = BTreeMap::new();
+            let mut pv_asts = Vec::new();
+            let mut plan_items = Vec::new();
+
+            for (vname, vret) in &variants {
+                rule_names.push(vname);
+                red_fields.insert((*vname).to_string(), mk_ctx_fn(&mut u, vret.clone()));
+                pv_asts.push(sst_str(vname));
+                plan_items.push(sst_tuple(vec![
+                    sst_str(vname),
+                    sst_int(2),
+                    sst_bool(false),
+                    sst_list(Vec::new()),
+                    sst_list(Vec::new()),
+                    sst_list(Vec::new()),
+                ]));
+            }
+            plan_items.push(sst_tuple(vec![
+                sst_str("lit"),
+                sst_int(1),
+                sst_bool(false),
+                sst_list(pv_asts),
+                sst_list(Vec::new()),
+                sst_list(Vec::new()),
+            ]));
+
+            u.scopes
+                .env
+                .insert(g_sym, Scheme::mono(mk_grammar_ty(&rule_names)));
+            u.scopes.env.insert(
+                red_sym,
+                Scheme::mono(Ty::Record(FieldRow::from_fields(red_fields, None))),
+            );
+
+            let (fun, input) = mk_call(10, "lit", 11, sst_list(plan_items));
+            let ty = u
+                .try_infer_grammar_reduce_flat_call(&fun, &input, &EffectRow::Empty, &sp)?
+                .expect("call must match GrammarReduceFlat");
+            Ok(u.resolve_ty(&ty))
+        };
+
+        // 2. Proto variants mixing concrete `Int` and explicit union supertype `Int | String`
+        //    must infer identical `Result[Int | String, Parse-Error]` in either declaration order.
+        let union_ty = Ty::union(vec![Ty::Int, Ty::String]);
+        let res_ab = infer_proto_variants(vec![
+            ("lit:sym<a>", Ty::Int),
+            ("lit:sym<b>", union_ty.clone()),
+        ])
+        .expect("proto [Int, Int | String] must succeed");
+        let res_ba = infer_proto_variants(vec![
+            ("lit:sym<a>", union_ty.clone()),
+            ("lit:sym<b>", Ty::Int),
+        ])
+        .expect("proto [Int | String, Int] must succeed");
+        assert_eq!(res_ab, res_ba);
+        assert!(
+            res_ab.to_string().contains("Int | String")
+                || res_ab.to_string().contains("String | Int"),
+            "expected union result type, got {}",
+            res_ab
+        );
+
+        // 3. Three-variant order independence: `[Int, String, Int | String]` and
+        //    `[Int | String, Int, String]` both infer `Result[Int | String, Parse-Error]`.
+        let res_3a = infer_proto_variants(vec![
+            ("lit:sym<a>", Ty::Int),
+            ("lit:sym<b>", Ty::String),
+            ("lit:sym<c>", union_ty.clone()),
+        ])
+        .expect("proto [Int, String, Int | String] must succeed");
+        let res_3b = infer_proto_variants(vec![
+            ("lit:sym<a>", union_ty),
+            ("lit:sym<b>", Ty::Int),
+            ("lit:sym<c>", Ty::String),
+        ])
+        .expect("proto [Int | String, Int, String] must succeed");
+        assert_eq!(res_3a, res_3b);
+        assert_eq!(res_3a, res_ab);
+
+        // 4. Negative control: disjoint concrete types `[Int, String]` without an explicit
+        //    union supertype must fail closed identically in both orders.
+        infer_proto_variants(vec![("lit:sym<a>", Ty::Int), ("lit:sym<b>", Ty::String)])
+            .expect_err("proto [Int, String] must reject implicit union widening");
+        infer_proto_variants(vec![("lit:sym<a>", Ty::String), ("lit:sym<b>", Ty::Int)])
+            .expect_err("proto [String, Int] must reject implicit union widening");
+
+        // 5. Omitted `start_name` absent from `rule_ret_tys` must directly infer `Ty::String`
+        //    matching runtime `CompiledRulePlan::DefaultText`, even when `:sym<...>` variants
+        //    exist in the grammar and schema plan.
+        {
+            let mut u = Unifier::new(&meta);
+            let g_sym = UniqueSymbol(20);
+            let red_sym = UniqueSymbol(21);
+            u.scopes.env.insert(
+                g_sym,
+                Scheme::mono(mk_grammar_ty(&["lit", "lit:sym<a>", "lit:sym<b>"])),
+            );
+            let mut red_fields = BTreeMap::new();
+            red_fields.insert("lit:sym<a>".to_string(), mk_ctx_fn(&mut u, Ty::Int));
+            red_fields.insert("lit:sym<b>".to_string(), mk_ctx_fn(&mut u, Ty::Int));
+            u.scopes.env.insert(
+                red_sym,
+                Scheme::mono(Ty::Record(FieldRow::from_fields(red_fields, None))),
+            );
+            let plan = sst_list(vec![
+                sst_tuple(vec![
+                    sst_str("lit:sym<a>"),
+                    sst_int(2),
+                    sst_bool(false),
+                    sst_list(Vec::new()),
+                    sst_list(Vec::new()),
+                    sst_list(Vec::new()),
+                ]),
+                sst_tuple(vec![
+                    sst_str("lit:sym<b>"),
+                    sst_int(2),
+                    sst_bool(false),
+                    sst_list(Vec::new()),
+                    sst_list(Vec::new()),
+                    sst_list(Vec::new()),
+                ]),
+            ]);
+            let (fun, input) = mk_call(20, "lit", 21, plan);
+            let ty = u
+                .try_infer_grammar_reduce_flat_call(&fun, &input, &EffectRow::Empty, &sp)
+                .expect("omitted start_name must infer cleanly")
+                .expect("call must match GrammarReduceFlat");
+            let resolved = u.resolve_ty(&ty);
+            let err_ty = u.parse_error_ty();
+            let expected_str = u.result_ty(Ty::String, err_ty.clone());
+            let expected_int = u.result_ty(Ty::Int, err_ty);
+            assert!(
+                resolved.to_string().contains("Ok String"),
+                "omitted start_name must infer Ok String, got {}",
+                resolved
+            );
+            u.unify(&resolved, &expected_int, &sp)
+                .expect_err("omitted start_name must not unify with Result[Int, Parse-Error]");
+            u.unify(&resolved, &expected_str, &sp)
+                .expect("omitted start_name must unify with Result[String, Parse-Error]");
+        }
+
+        // 6. Duplicate capture `cname` in `static_plan` must fail closed with Syntax error.
+        {
+            let mut u = Unifier::new(&meta);
+            let g_sym = UniqueSymbol(30);
+            let red_sym = UniqueSymbol(31);
+            u.scopes
+                .env
+                .insert(g_sym, Scheme::mono(mk_grammar_ty(&["tok"])));
+            let mut red_fields = BTreeMap::new();
+            red_fields.insert("tok".to_string(), mk_ctx_fn(&mut u, Ty::String));
+            u.scopes.env.insert(
+                red_sym,
+                Scheme::mono(Ty::Record(FieldRow::from_fields(red_fields, None))),
+            );
+            let dup_cap_plan = sst_list(vec![sst_tuple(vec![
+                sst_str("tok"),
+                sst_int(2),
+                sst_bool(false),
+                sst_list(Vec::new()),
+                sst_list(vec![
+                    sst_tuple(vec![sst_str("dup"), sst_int(0)]),
+                    sst_tuple(vec![sst_str("dup"), sst_int(2)]),
+                ]),
+                sst_list(Vec::new()),
+            ])]);
+            let (fun, input) = mk_call(30, "tok", 31, dup_cap_plan);
+            let err = u
+                .try_infer_grammar_reduce_flat_call(&fun, &input, &EffectRow::Empty, &sp)
+                .expect_err("duplicate capture name must fail closed");
+            assert!(
+                err.to_string().contains("duplicate capture"),
+                "expected duplicate capture diagnostic, got: {}",
+                err
+            );
+        }
+
+        // 7. Duplicate subrule `fname` in `static_plan` must fail closed with Syntax error.
+        {
+            let mut u = Unifier::new(&meta);
+            let g_sym = UniqueSymbol(40);
+            let red_sym = UniqueSymbol(41);
+            u.scopes
+                .env
+                .insert(g_sym, Scheme::mono(mk_grammar_ty(&["top", "num"])));
+            let mut red_fields = BTreeMap::new();
+            red_fields.insert("top".to_string(), mk_ctx_fn(&mut u, Ty::String));
+            u.scopes.env.insert(
+                red_sym,
+                Scheme::mono(Ty::Record(FieldRow::from_fields(red_fields, None))),
+            );
+            let dup_sub_plan = sst_list(vec![sst_tuple(vec![
+                sst_str("top"),
+                sst_int(2),
+                sst_bool(false),
+                sst_list(Vec::new()),
+                sst_list(Vec::new()),
+                sst_list(vec![
+                    sst_tuple(vec![sst_str("x"), sst_str("num"), sst_int(0)]),
+                    sst_tuple(vec![sst_str("x"), sst_str("num"), sst_int(1)]),
+                ]),
+            ])]);
+            let (fun, input) = mk_call(40, "top", 41, dup_sub_plan);
+            let err = u
+                .try_infer_grammar_reduce_flat_call(&fun, &input, &EffectRow::Empty, &sp)
+                .expect_err("duplicate subrule field must fail closed");
+            assert!(
+                err.to_string().contains("duplicate subrule"),
+                "expected duplicate subrule diagnostic, got: {}",
                 err
             );
         }
