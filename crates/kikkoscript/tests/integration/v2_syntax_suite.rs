@@ -485,6 +485,7 @@ captured = do
                 stdout = bytes-from-str (cwd-prefix ~ str-join "|" req.argv),
                 stderr = bytes-empty (),
                 exit-code = 0,
+                signal = None,
             }))
         end
     end

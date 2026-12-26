@@ -174,6 +174,7 @@ capture = thunk -> handle do thunk () end with k do
         stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ option-or "NONE" req.cwd),
         stderr = bytes-empty (),
         exit-code = 0,
+        signal = None,
     }))
 end
 
@@ -245,6 +246,7 @@ cmd ["echo", s]
                     fields.insert("stdout".to_string(), Data::bytes(b"mock-ok".to_vec()));
                     fields.insert("stderr".to_string(), Data::bytes(Vec::new()));
                     fields.insert("exit-code".to_string(), Data::Integer(0));
+                    fields.insert("signal".to_string(), Data::label("None", Data::Unit));
                     Ok(ResumeSignal::Value(Data::label(
                         "Ok",
                         Data::label("Proc-Output", Data::record(fields)),
@@ -855,6 +857,7 @@ capture = thunk -> handle do thunk () end with k do
         stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ option-or "NONE" req.cwd ~ "#" ~ to-string (bytes-len req.stdin)),
         stderr = bytes-empty (),
         exit-code = 0,
+        signal = None,
     }))
 end
 
@@ -876,7 +879,7 @@ test-hygiene = () -> do
     p1 = (cmd ["echo", "a"] |> extract, 1)
     p2 = (2, cmd ["echo", "b"] |> extract)
     xs = [cmd ["echo", "x"] |> extract, cmd ["echo", "y"] |> extract]
-    c = if cmd ["echo", "z"] == Ok (Proc-Output { stdout = bytes-from-str "echo|z@NONE#0", stderr = bytes-from-str "", exit-code = 0 }) do 1 else 0 end
+    c = if cmd ["echo", "z"] == Ok (Proc-Output { stdout = bytes-from-str "echo|z@NONE#0", stderr = bytes-from-str "", exit-code = 0, signal = None }) do 1 else 0 end
     param-fn = (a, cmd) -> a + cmd
     param-fn2 = (cmd, b) -> cmd + b
     _ = (map, to-string, bytes-empty)
@@ -916,6 +919,7 @@ end with k do
         stdout = bytes-from-str (str-join "," req.argv),
         stderr = bytes-empty (),
         exit-code = 0,
+        signal = None,
     }))
 end
 "#,

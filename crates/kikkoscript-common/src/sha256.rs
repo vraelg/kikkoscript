@@ -55,8 +55,9 @@ impl Sha256 {
             self.buf_len += take;
             offset += take;
             if self.buf_len == 64 {
-                let block = self.buf;
+                let mut block = self.buf;
                 self.compress(&block);
+                zeroize_slice(&mut block);
                 self.buf_len = 0;
             }
         }
@@ -64,6 +65,7 @@ impl Sha256 {
             let mut block = [0u8; 64];
             block.copy_from_slice(&data[offset..offset + 64]);
             self.compress(&block);
+            zeroize_slice(&mut block);
             offset += 64;
         }
         if offset < data.len() {
@@ -100,14 +102,16 @@ impl Sha256 {
         self.buf_len += 1;
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
+            let mut block = self.buf;
             self.compress(&block);
+            zeroize_slice(&mut block);
             self.buf_len = 0;
         }
         self.buf[self.buf_len..56].fill(0);
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
+        let mut block = self.buf;
         self.compress(&block);
+        zeroize_slice(&mut block);
 
         let mut out = [0u8; 32];
         for (i, word) in self.state.iter().enumerate() {
@@ -192,6 +196,18 @@ impl Sha256 {
         self.state[5] = self.state[5].wrapping_add(f);
         self.state[6] = self.state[6].wrapping_add(g);
         self.state[7] = self.state[7].wrapping_add(h);
+
+        w.fill(0);
+        core::hint::black_box(&mut w);
+        a = 0;
+        b = 0;
+        c = 0;
+        d = 0;
+        e = 0;
+        f = 0;
+        g = 0;
+        h = 0;
+        core::hint::black_box((a, b, c, d, e, f, g, h));
     }
 }
 

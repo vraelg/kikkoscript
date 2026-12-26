@@ -158,7 +158,7 @@ pub use prelude::{
     std_ii_source, std_io_source, std_json_source, std_map_source, std_net_source, std_ord_source,
     std_os_source, std_par_source, std_path_source, std_pred_source, std_spec_source,
     std_stream_source, std_supervisor_source, std_term_source, typecheck_module_with_prelude,
-    typecheck_with_prelude, PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE,
+    typecheck_module_with_prelude_with_edition, typecheck_with_prelude, PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE,
     STD_FMT_SOURCE, STD_GRAMMAR_SOURCE, STD_II_SOURCE, STD_IO_SOURCE, STD_JSON_SOURCE,
     STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE,
     STD_PATH_SOURCE, STD_PRED_SOURCE, STD_SPEC_SOURCE, STD_STREAM_SOURCE, STD_SUPERVISOR_SOURCE,

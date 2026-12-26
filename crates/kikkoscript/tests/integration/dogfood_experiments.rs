@@ -276,6 +276,7 @@ end with k do
         stdout = bytes-from-str ("argv:" ~ str-join "|" req.argv),
         stderr = bytes-empty (),
         exit-code = 0,
+        signal = None,
     }))
 end
 

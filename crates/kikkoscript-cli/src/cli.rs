@@ -8,70 +8,21 @@ use std::{
 pub const MAX_CLI_IO_BYTES: usize = 256 * 1024 * 1024;
 
 /// Validates a subprocess environment variable allowlist key for
-/// `--allow-exec-env` and `[build].allow-exec-env`.
-///
-/// Rejects empty keys, `=`, whitespace, control characters, and dynamic-linker,
-/// shell-startup, interpreter, OpenSSL/resolver, build-tool, pager, or Nix
-/// code-injection keys (`LD_*`, `DYLD_*`, `BASH_FUNC_*`, `NIX_*`, `BASH_ENV`,
-/// `ENV`, `IFS`, `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `CDPATH`,
-/// `GLOBIGNORE`, `PERL5OPT`, `PERL5LIB`, `PYTHONSTARTUP`, `PYTHONPATH`,
-/// `RUBYOPT`, `NODE_OPTIONS`, `GCONV_PATH`, `LOCPATH`, `HOSTALIASES`,
-/// `RESOLV_HOST_CONF`, `RES_OPTIONS`, `OPENSSL_CONF`, `JAVA_TOOL_OPTIONS`,
-/// `_JAVA_OPTIONS`, `RUSTC_WRAPPER`, `MAKEFLAGS`, `ZDOTDIR`, `SSH_ASKPASS`,
-/// `LESSOPEN`, `LESSCLOSE`), while permitting host-inherited keys such as
-/// `PATH`, `HOME`, `TERM`, `LC_*`, `LANG`, `TMPDIR`, `USER`, `XDG_*`, and
-/// application keys like `KIKKO_*`.
+/// `--allow-exec-env`, `--allow-exec-env-override`, `[build].allow-exec-env`,
+/// and `[build].allow-exec-env-override` using the canonical KikkoScript exec
+/// environment policy in [`kikkoscript::host`].
 pub(crate) fn validate_exec_env_key(key: &str) -> Result<(), String> {
-    if key.is_empty()
-        || key.contains('=')
-        || key.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(format!("Invalid exec env allowlist entry `{}`", key));
+    kikkoscript::host::validate_exec_env_allowlist_key(key)
+}
+
+/// Validates a CLI or manifest executable allowlist entry (`--allow-exec` /
+/// `--allow-exec-interactive`), rejecting whitespace-only entries in addition to
+/// the core `validate_exec_program_spec` rules.
+pub(crate) fn validate_cli_exec_program(prog: &str) -> Result<(), String> {
+    if prog.trim().is_empty() {
+        return Err(format!("Invalid executable allowlist entry `{}`", prog));
     }
-    let upper = key.to_ascii_uppercase();
-    let forbidden = upper.starts_with("LD_")
-        || upper.starts_with("DYLD_")
-        || upper.starts_with("BASH_FUNC_")
-        || upper.starts_with("NIX_")
-        || matches!(
-            upper.as_str(),
-            "BASH_ENV"
-                | "ENV"
-                | "IFS"
-                | "PROMPT_COMMAND"
-                | "SHELLOPTS"
-                | "BASHOPTS"
-                | "PS4"
-                | "CDPATH"
-                | "GLOBIGNORE"
-                | "PERL5OPT"
-                | "PERL5LIB"
-                | "PYTHONSTARTUP"
-                | "PYTHONPATH"
-                | "RUBYOPT"
-                | "NODE_OPTIONS"
-                | "GCONV_PATH"
-                | "LOCPATH"
-                | "HOSTALIASES"
-                | "RESOLV_HOST_CONF"
-                | "RES_OPTIONS"
-                | "OPENSSL_CONF"
-                | "JAVA_TOOL_OPTIONS"
-                | "_JAVA_OPTIONS"
-                | "RUSTC_WRAPPER"
-                | "MAKEFLAGS"
-                | "ZDOTDIR"
-                | "SSH_ASKPASS"
-                | "LESSOPEN"
-                | "LESSCLOSE"
-        );
-    if forbidden {
-        return Err(format!(
-            "Forbidden subprocess environment key `{}` in `--allow-exec-env`",
-            key
-        ));
-    }
-    Ok(())
+    kikkoscript::host::validate_exec_program_spec(prog)
 }
 
 pub fn package_dir(path: &OsStr) -> Result<PathBuf, crate::error::CliError> {
@@ -169,6 +120,20 @@ pub struct CleanOpts {
     pub path: PathBuf,
     pub deps: bool,
     pub all: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub no_cache: bool,
+}
+
+impl Default for CleanOpts {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("."),
+            deps: false,
+            all: false,
+            cache_dir: None,
+            no_cache: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +143,11 @@ pub struct TestOpts {
     pub filter: Option<String>,
     pub locked: bool,
     pub offline: bool,
+    pub step_budget: Option<usize>,
+    pub max_frames: Option<usize>,
+    pub json: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub no_cache: bool,
 }
 
 impl Default for TestOpts {
@@ -188,6 +158,11 @@ impl Default for TestOpts {
             filter: None,
             locked: false,
             offline: false,
+            step_budget: None,
+            max_frames: None,
+            json: false,
+            cache_dir: None,
+            no_cache: false,
         }
     }
 }
@@ -207,6 +182,12 @@ pub struct CheckOpts {
     pub locked: bool,
     /// Forbid network git fetches
     pub offline: bool,
+    /// Check a standalone `.kk` file in the context of the package at `DIR` (`--in-package DIR`)
+    pub in_package: Option<PathBuf>,
+    /// Optional external persistent cache root (`--cache-dir DIR`)
+    pub cache_dir: Option<PathBuf>,
+    /// Disable reading and writing the persistent cache (`--no-cache`)
+    pub no_cache: bool,
 }
 
 impl Default for CheckOpts {
@@ -219,6 +200,9 @@ impl Default for CheckOpts {
             tests: false,
             locked: false,
             offline: false,
+            in_package: None,
+            cache_dir: None,
+            no_cache: false,
         }
     }
 }
@@ -275,6 +259,7 @@ pub struct BuildOpts {
     pub allow_exec: Vec<String>,
     pub allow_exec_interactive: Vec<String>,
     pub allow_exec_env: Vec<String>,
+    pub allow_exec_env_override: Vec<String>,
     pub allow_env: Vec<String>,
     pub allow_tcp: Vec<(String, u16)>,
     pub allow_clock: Option<bool>,
@@ -283,10 +268,16 @@ pub struct BuildOpts {
     pub allow_ro_dir: bool,
     pub allow_rw_dir: bool,
     pub allow_shell: bool,
+    pub allow_par: bool,
+    pub max_par_threads: Option<usize>,
     pub trust_manifest_caps: bool,
     pub max_io_bytes: Option<usize>,
     pub step_budget: Option<usize>,
     pub memory_budget: Option<usize>,
+    pub max_frames: Option<usize>,
+    pub exec_timeout_ms: Option<u64>,
+    pub cache_dir: Option<PathBuf>,
+    pub no_cache: bool,
 }
 
 impl Default for BuildOpts {
@@ -306,6 +297,7 @@ impl Default for BuildOpts {
             allow_exec: Vec::new(),
             allow_exec_interactive: Vec::new(),
             allow_exec_env: Vec::new(),
+            allow_exec_env_override: Vec::new(),
             allow_env: Vec::new(),
             allow_tcp: Vec::new(),
             allow_clock: None,
@@ -314,10 +306,16 @@ impl Default for BuildOpts {
             allow_ro_dir: false,
             allow_rw_dir: false,
             allow_shell: false,
+            allow_par: false,
+            max_par_threads: None,
             trust_manifest_caps: false,
             max_io_bytes: None,
             step_budget: None,
             memory_budget: None,
+            max_frames: None,
+            exec_timeout_ms: None,
+            cache_dir: None,
+            no_cache: false,
         }
     }
 }
@@ -405,15 +403,17 @@ pub struct RunOpts {
     pub allow_exec: Vec<String>,
     /// Allowlisted executables for interactive stdio-inheriting `Exec-Interactive`
     pub allow_exec_interactive: Vec<String>,
-    /// Allowlisted guest environment variable keys permitted in `Exec-Proc` / `Exec-Interactive` `env` maps
+    /// Allowlisted host environment variable keys inherited read-only by `Exec-Proc` / `Exec-Interactive`
     pub allow_exec_env: Vec<String>,
+    /// Allowlisted guest environment variable keys permitted to be overridden in `Exec-Proc` / `Exec-Interactive` `env` maps
+    pub allow_exec_env_override: Vec<String>,
     /// Jailed read-only directory capabilities (`--ro-dir [NAME=]PATH`)
     pub ro_dirs: Vec<(Option<String>, PathBuf)>,
     /// Jailed read-write directory capabilities (`--rw-dir [NAME=]PATH`)
     pub rw_dirs: Vec<(Option<String>, PathBuf)>,
     /// Explicitly grant OS CSPRNG (`Csprng-Bytes`)
     pub allow_csprng: bool,
-    /// Explicitly grant fork-free `Os-Uid` / `Os-Umask` inspection
+    /// Explicitly grant `Os-Uid` / `Os-Umask` inspection (procfs on Linux, shell-free `ps`/`id` on other Unix)
     pub allow_uid: bool,
     /// Explicitly grant atomic `0o700` `Fs-Mktemp-Dir` strictly confined under this base directory
     pub allow_mktemp: Option<PathBuf>,
@@ -445,6 +445,8 @@ pub struct RunOpts {
     pub memory_budget: Option<usize>,
     /// Optional VM call-stack frame limit override (`--max-frames N`)
     pub max_frames: Option<usize>,
+    /// Optional wall-clock subprocess timeout in milliseconds (`--exec-timeout-ms MS`)
+    pub exec_timeout_ms: Option<u64>,
     /// Optional external persistent bytecode cache root (`--cache-dir DIR`)
     pub cache_dir: Option<PathBuf>,
     /// Disable reading and writing the persistent bytecode cache (`--no-cache`)
@@ -470,6 +472,7 @@ impl Default for RunOpts {
             allow_exec: Vec::new(),
             allow_exec_interactive: Vec::new(),
             allow_exec_env: Vec::new(),
+            allow_exec_env_override: Vec::new(),
             ro_dirs: Vec::new(),
             rw_dirs: Vec::new(),
             allow_csprng: false,
@@ -489,6 +492,7 @@ impl Default for RunOpts {
             step_budget: None,
             memory_budget: None,
             max_frames: None,
+            exec_timeout_ms: None,
             cache_dir: None,
             no_cache: false,
             script_args: Vec::new(),
@@ -560,17 +564,18 @@ SUBCOMMANDS:
     update [DEP] [--ref REF] [-p PKG] [PATH] Resolves git refs to pinned 40-hex SHAs & refreshes Umibudo.lock
     tree [-p PKG] [--dev] [--locked] [--offline] [PATH]
                                              Prints the resolved dependency tree
-    clean [--deps | --all] [PATH]            Removes `.umibudo/cache/` (and optionally `.umibudo/deps/`)
+    clean [--deps | --all] [--cache-dir DIR | --no-cache] [PATH]
+                                             Removes persistent cache (and optionally `.umibudo/deps/`)
     fetch [--locked] [--offline] [PATH]      Fetches pinned dependencies and verifies/writes Umibudo.lock
     lock [--offline] [PATH]                  Resolves workspace dependencies and writes Umibudo.lock
-    check [-p PKG] [--tests] [--json] [--strict-effects] [--locked] [--offline] [PATH]
+    check [-p PKG] [--in-package DIR] [--tests] [--json] [--strict-effects] [--locked] [--offline] [--cache-dir DIR | --no-cache] [PATH]
                                              Statically type-checks a `.kk` file, package, or workspace
     fmt [--check] [PATH]                     Formats `.kk` and `.ii` files in canonical style
-    doc [-p PKG] [--output FILE] [PATH]      Generates Markdown docs from `;;;`/`;;;;` comments & signatures
-    test [-p PKG] [--filter PAT] [--locked] [--offline] [PATH] [FILTER]
+    doc [-p PKG] [-o, --output FILE] [PATH]  Generates Markdown docs from `;;;`/`;;;;` comments & signatures
+    test [-p PKG] [-k, --filter PAT] [--step-budget N] [--max-frames N] [--json] [--locked] [--offline] [--cache-dir DIR | --no-cache] [PATH] [FILTER]
                                              Runs tests & doctests (with `[dev-dependencies]` isolated)
     run [RUN-OPTIONS] [PATH] [-- ARGS...]    Runs a `.kk` file, `.kkb` bytecode, or package target (`--bin`/`--example`)
-    build [BUILD-OPTIONS] [PATH]             Builds a least-privilege standalone binary (`--profile`, `-o`, `--bytecode`, `--emit-rust`)
+    build [BUILD-OPTIONS] [PATH]             Builds a least-privilege standalone binary (`--profile`, `-o`, `--bytecode`, `--emit-rust`, `--no-typecheck`)
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
     debug-grammar [OPTS] FILE GRAMMAR RULE [INPUT]
@@ -582,26 +587,36 @@ TARGET & WORKSPACE OPTIONS (`run`, `build`, `check`, `test`, `tree`, `add`, `upd
     --example NAME                   Select example target (`examples/<name>.kk`, `examples/<name>/main.kk`)
     --locked                         Require an existing, up-to-date `Umibudo.lock`
     --offline                        Forbid network git fetches (use `.umibudo/deps/` cache only)
+    --in-package DIR                 (`check`) Type-check a single `.kk` file inside the package at `DIR`
+    --cache-dir DIR                  Store/clean persistent cache under `DIR` (overrides `KK_CACHE_DIR` / `XDG_CACHE_HOME`)
+    --no-cache                       Disable reading and writing the persistent cache
 
 BUILD PROFILE OPTIONS (`kk build`):
     --profile pure|sandbox|cli|script
                                      Select standalone runtime capability profile (default: `cli`, no ambient shell or term)
+    --no-typecheck                   Skip static type checking when compiling bytecode
     --forbid-root                    Refuse execution in built binary when real, effective, saved, or fs UID is 0
     --allow-exec PROG[,PROG...]      Allowlist shell-free executables for built binary
     --allow-exec-interactive PROG    Allowlist stdio-inheriting executables for built binary
-    --allow-exec-env KEY[,KEY...]    Allowlist subprocess env keys for built binary
+    --allow-exec-env KEY[,KEY...]    Forward allowlisted host env vars read-only to built binary subprocesses
+    --allow-exec-env-override KEY[,KEY...]
+                                     Allow explicit guest `Proc-Req.env` overrides for operational vars (e.g. `CARGO_TARGET_DIR`, `RUSTC`, `RUSTFLAGS`, `PATH`) in built binary
+    --exec-timeout-ms MS             Set wall-clock subprocess timeout in milliseconds for built binary
     --allow-env KEY[,KEY...]         Allowlist environment variables for built binary
     --allow-tcp HOST:PORT[,...]      Allowlist outbound TCP endpoints for built binary
     --allow-clock / --no-clock       Enable or disable wall/monotonic clock in built binary
-    --allow-mktemp                   Enable temp dir creation in built binary
+    --allow-mktemp / --no-mktemp     Enable or disable temp dir creation in built binary
     --allow-term                     Enable POSIX terminal/TUI driver (`Term-*`) in built binary
     --allow-ro-dir                   Permit runtime `--ro-dir [NAME=]PATH` flags on built binary
     --allow-rw-dir                   Permit runtime `--rw-dir [NAME=]PATH` flags on built binary
     --allow-shell                    Explicitly opt in to `Exec-Shell` in built binary
-    --trust-manifest-caps            Explicitly opt in to `[build]` capability grants from `Umibudo.toml`
+    --allow-par                      Grant multi-core pure data parallelism (`std.par`) in built binary
+    --max-par-threads N              Cap worker threads for `std.par` in built binary
+    --trust-manifest-caps            Explicitly opt in to `[build]` / `[[bin]]` capability grants from `Umibudo.toml`
     --max-io-bytes BYTES             Set per-operation I/O byte cap in built binary (default: 4 MiB)
     --step-budget N                  Set VM instruction step budget in built binary
     --memory-budget BYTES            Set VM heap memory budget in built binary
+    --max-frames N                   Set VM call-stack frame limit in built binary
 
 RUN OPTIONS (`kk run`):
     --sandbox                        Bounded steps/memory/frames/io, no shell/exec/rw-dir/mktemp/tcp/env/term/csprng/uid/pid/cwd/which/clock/par/cache-dir, no user macros
@@ -611,11 +626,14 @@ RUN OPTIONS (`kk run`):
     --forbid-net                     Explicitly forbid TCP network effects and git fetches
     --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec`
     --allow-exec-interactive PROG    Allowlist executables for stdio-inheriting `Exec-Interactive`
-    --allow-exec-env KEY[,KEY...]    Allowlist subprocess env keys for `Exec-Proc` / `Exec-Interactive`
+    --allow-exec-env KEY[,KEY...]    Forward allowlisted host env vars read-only to `Exec-Proc` / `Exec-Interactive`
+    --allow-exec-env-override KEY[,KEY...]
+                                     Allow explicit guest `Proc-Req.env` overrides for operational vars (e.g. `CARGO_TARGET_DIR`, `RUSTC`, `RUSTFLAGS`, `PATH`)
+    --exec-timeout-ms MS             Set wall-clock subprocess timeout in milliseconds
     --ro-dir [NAME=]PATH             Register jailed read-only `Dir-Cap` for `std.os.dir-cap` (default name: `ro-dir`)
     --rw-dir [NAME=]PATH             Register jailed read-write `Dir-Cap` for `std.os.dir-cap` (default name: `rw-dir`)
     --allow-csprng                   Grant OS CSPRNG (`Csprng-Bytes`)
-    --allow-uid                      Grant fork-free `Os-Uid` and `Os-Umask`
+    --allow-uid                      Grant `Os-Uid` and `Os-Umask` (procfs on Linux, shell-free `ps`/`id` on other Unix)
     --allow-mktemp DIR               Grant atomic `0o700` `Fs-Mktemp-Dir` under `DIR`
     --allow-env KEY[,KEY...]         Allowlist environment variable names for `Read-Env`
     --allow-clock                    Grant `Clock-Now`, `Clock-Monotonic`, and bounded `Clock-Sleep`
@@ -767,6 +785,41 @@ impl<'a> ArgParser<'a> {
         parse_positive_usize(flag, raw)
     }
 
+    fn positive_u64(&mut self, inline: Option<&'a str>, flag: &str) -> Result<u64, String> {
+        let msg = format!("Expected positive integer after `{}`", flag);
+        let raw = self.val(inline, &msg)?;
+        parse_positive_u64(flag, raw)
+    }
+
+    fn parse_dir_no_parent(
+        &mut self,
+        inline: Option<&'a str>,
+        flag: &str,
+        slot: &mut Option<PathBuf>,
+    ) -> Result<(), String> {
+        if slot.is_some() {
+            return Err(format!("Duplicate `{}` flag on `kk {}`", flag, self.cmd));
+        }
+        let msg = format!("Expected a directory path after `{}`", flag);
+        let val = self.val(inline, &msg)?;
+        if val.is_empty() || val.bytes().any(|b| b == 0) {
+            return Err(format!(
+                "Expected a valid non-empty directory path after `{}`",
+                flag_label(flag, inline)
+            ));
+        }
+        let dir = PathBuf::from(val);
+        if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "Invalid directory '{}' for `{}`: parent directory traversal (`..`) is forbidden",
+                dir.display(),
+                flag
+            ));
+        }
+        *slot = Some(dir);
+        Ok(())
+    }
+
     fn set_path(
         &self,
         slot: &mut Option<String>,
@@ -818,11 +871,13 @@ struct SharedExecCaps<'a> {
     allow_exec: &'a mut Vec<String>,
     allow_exec_interactive: &'a mut Vec<String>,
     allow_exec_env: &'a mut Vec<String>,
+    allow_exec_env_override: &'a mut Vec<String>,
     allow_env: &'a mut Vec<String>,
     allow_tcp: &'a mut Vec<(String, u16)>,
     max_io_bytes: &'a mut Option<usize>,
     step_budget: &'a mut Option<usize>,
     memory_budget: &'a mut Option<usize>,
+    exec_timeout_ms: &'a mut Option<u64>,
 }
 
 impl SharedExecCaps<'_> {
@@ -856,7 +911,7 @@ impl SharedExecCaps<'_> {
                 self.allow_exec,
                 p.val(v, "Expected executable name(s) after `--allow-exec`")?,
             )?,
-            ("--allow-exec-interactive", v) => push_csv_nonempty(
+            ("--allow-exec-interactive", v) => push_allow_exec_with_flag(
                 "--allow-exec-interactive",
                 self.allow_exec_interactive,
                 p.val(
@@ -864,11 +919,20 @@ impl SharedExecCaps<'_> {
                     "Expected executable name(s) after `--allow-exec-interactive`",
                 )?,
             )?,
-            ("--allow-exec-env", v) => push_allow_exec_env(
+            ("--allow-exec-env", v) => push_allow_exec_env_with_flag(
+                "--allow-exec-env",
                 self.allow_exec_env,
                 p.val(
                     v,
                     "Expected environment variable key(s) after `--allow-exec-env`",
+                )?,
+            )?,
+            ("--allow-exec-env-override", v) => push_allow_exec_env_with_flag(
+                "--allow-exec-env-override",
+                self.allow_exec_env_override,
+                p.val(
+                    v,
+                    "Expected environment variable key(s) after `--allow-exec-env-override`",
                 )?,
             )?,
             ("--allow-env", v) => push_csv_nonempty(
@@ -897,6 +961,9 @@ impl SharedExecCaps<'_> {
             ("--memory-budget", v) => {
                 *self.memory_budget = Some(p.positive_usize(v, "--memory-budget")?);
             }
+            ("--exec-timeout-ms", v) => {
+                *self.exec_timeout_ms = Some(p.positive_u64(v, "--exec-timeout-ms")?);
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -917,11 +984,13 @@ impl RunOpts {
             allow_exec: &mut self.allow_exec,
             allow_exec_interactive: &mut self.allow_exec_interactive,
             allow_exec_env: &mut self.allow_exec_env,
+            allow_exec_env_override: &mut self.allow_exec_env_override,
             allow_env: &mut self.allow_env,
             allow_tcp: &mut self.allow_tcp,
             max_io_bytes: &mut self.max_io_bytes,
             step_budget: &mut self.step_budget,
             memory_budget: &mut self.memory_budget,
+            exec_timeout_ms: &mut self.exec_timeout_ms,
         }
     }
 }
@@ -940,11 +1009,13 @@ impl BuildOpts {
             allow_exec: &mut self.allow_exec,
             allow_exec_interactive: &mut self.allow_exec_interactive,
             allow_exec_env: &mut self.allow_exec_env,
+            allow_exec_env_override: &mut self.allow_exec_env_override,
             allow_env: &mut self.allow_env,
             allow_tcp: &mut self.allow_tcp,
             max_io_bytes: &mut self.max_io_bytes,
             step_budget: &mut self.step_budget,
             memory_budget: &mut self.memory_budget,
+            exec_timeout_ms: &mut self.exec_timeout_ms,
         }
     }
 }
@@ -1373,22 +1444,31 @@ fn parse_tree(args: &[String]) -> Result<Cli, String> {
 fn parse_clean(args: &[String]) -> Result<Cli, String> {
     let mut deps = false;
     let mut all = false;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut no_cache = false;
     let mut path: Option<String> = None;
     let mut p = ArgParser::new("clean", args);
     while let Some(arg) = p.next() {
-        match arg {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--deps" => deps = true,
-            "--all" => all = true,
-            "--" => p.take_single_rest(&mut path, false)?,
-            s if s.starts_with('-') => return p.unknown(s),
-            pos => p.set_path(&mut path, pos, false)?,
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--deps", None) => deps = true,
+            ("--all", None) => all = true,
+            ("--no-cache", None) => no_cache = true,
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut cache_dir)?,
+            ("--", None) => p.take_single_rest(&mut path, false)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, false)?,
         }
+    }
+    if cache_dir.is_some() && no_cache {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk clean`".to_string());
     }
     Ok(Cli::Clean(CleanOpts {
         path: resolve_default_path(path)?,
         deps,
         all,
+        cache_dir,
+        no_cache,
     }))
 }
 
@@ -1442,6 +1522,15 @@ fn parse_test(args: &[String]) -> Result<Cli, String> {
             ("-h" | "--help", None) => return Ok(Cli::Help),
             ("--locked", None) => opts.locked = true,
             ("--offline", None) => opts.offline = true,
+            ("--json", None) => opts.json = true,
+            ("--no-cache", None) => opts.no_cache = true,
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut opts.cache_dir)?,
+            ("--step-budget", v) => {
+                opts.step_budget = Some(p.positive_usize(v, "--step-budget")?);
+            }
+            ("--max-frames", v) => {
+                opts.max_frames = Some(p.positive_usize(v, "--max-frames")?);
+            }
             ("-p" | "--package", v) => opts.package = Some(p.package(v)?),
             ("-k" | "--filter", v) => {
                 opts.filter = Some(p.nonempty(
@@ -1454,6 +1543,10 @@ fn parse_test(args: &[String]) -> Result<Cli, String> {
             _ if arg.starts_with('-') => return p.unknown(arg),
             _ => positionals.push(arg.to_string()),
         }
+    }
+
+    if opts.cache_dir.is_some() && opts.no_cache {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk test`".to_string());
     }
 
     let path_str = match positionals.len() {
@@ -1494,11 +1587,19 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
             ("--tests", None) => opts.tests = true,
             ("--locked", None) => opts.locked = true,
             ("--offline", None) => opts.offline = true,
+            ("--no-cache", None) => opts.no_cache = true,
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut opts.cache_dir)?,
+            ("--in-package", v) => {
+                p.parse_dir_no_parent(v, "--in-package", &mut opts.in_package)?;
+            }
             ("-p" | "--package", v) => opts.package = Some(p.package(v)?),
             ("--", None) => p.take_single_rest(&mut path, false)?,
             _ if arg.starts_with('-') => return p.unknown(arg),
             _ => p.set_path(&mut path, arg, false)?,
         }
+    }
+    if opts.cache_dir.is_some() && opts.no_cache {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk check`".to_string());
     }
     opts.path = resolve_default_path(path)?;
     Ok(Cli::Check(opts))
@@ -1546,33 +1647,43 @@ pub(crate) fn parse_named_dir(flag: &str, raw: &str) -> Result<(Option<String>, 
 }
 
 fn push_allow_exec(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    push_allow_exec_with_flag("--allow-exec", dst, raw)
+}
+
+fn push_allow_exec_with_flag(flag: &str, dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
     if raw.is_empty() {
-        return Err("Expected at least one executable name for `--allow-exec`".to_string());
+        return Err(format!("Expected at least one executable name for `{}`", flag));
     }
     if raw.bytes().any(|b| b == 0) {
-        return Err("Executable entry in `--allow-exec` contains NUL byte".to_string());
+        return Err(format!("Executable entry in `{}` contains NUL byte", flag));
     }
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
-            return Err("Empty executable entry in `--allow-exec`".to_string());
+            return Err(format!("Empty executable entry in `{}`", flag));
         }
+        kikkoscript::host::validate_exec_program_spec(trimmed)
+            .map_err(|err| format!("Invalid `{}` entry `{}`: {}", flag, trimmed, err))?;
         dst.push(trimmed.to_string());
     }
     Ok(())
 }
 
-fn push_allow_exec_env(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
+fn push_allow_exec_env_with_flag(
+    flag: &str,
+    dst: &mut Vec<String>,
+    raw: &str,
+) -> Result<(), String> {
     if raw.is_empty() {
-        return Err("Expected at least one value for `--allow-exec-env`".to_string());
+        return Err(format!("Expected at least one value for `{}`", flag));
     }
     if raw.bytes().any(|b| b == 0) {
-        return Err("Entry in `--allow-exec-env` contains NUL byte".to_string());
+        return Err(format!("Entry in `{}` contains NUL byte", flag));
     }
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
-            return Err("Empty entry in `--allow-exec-env`".to_string());
+            return Err(format!("Empty entry in `{}`", flag));
         }
         validate_exec_env_key(trimmed)?;
         dst.push(trimmed.to_string());
@@ -1646,6 +1757,20 @@ fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
     Ok(val)
 }
 
+fn parse_positive_u64(flag: &str, raw: &str) -> Result<u64, String> {
+    let val: u64 = raw
+        .parse()
+        .map_err(|_| format!("Expected positive integer for `{}`, got `{}`", flag, raw))?;
+    if val == 0 || i64::try_from(val).is_err() {
+        return Err(format!(
+            "Value for `{}` must be between 1 and {}",
+            flag,
+            i64::MAX
+        ));
+    }
+    Ok(val)
+}
+
 fn parse_run(args: &[String]) -> Result<Cli, String> {
     let mut opts = RunOpts::default();
     let mut path: Option<String> = None;
@@ -1707,26 +1832,7 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
                 opts.allow_mktemp = Some(PathBuf::from(val));
             }
             ("--no-cache", None) => opts.no_cache = true,
-            ("--cache-dir", v) => {
-                if opts.cache_dir.is_some() {
-                    return Err("Duplicate `--cache-dir` flag on `kk run`".to_string());
-                }
-                let val = p.val(v, "Expected a directory path after `--cache-dir`")?;
-                if val.is_empty() || val.bytes().any(|b| b == 0) {
-                    return Err(format!(
-                        "Expected a valid non-empty directory path after `{}`",
-                        flag_label("--cache-dir", v)
-                    ));
-                }
-                let dir = PathBuf::from(val);
-                if dir.components().any(|c| matches!(c, Component::ParentDir)) {
-                    return Err(format!(
-                        "Invalid directory '{}' for `--cache-dir`: parent directory traversal (`..`) is forbidden",
-                        dir.display()
-                    ));
-                }
-                opts.cache_dir = Some(dir);
-            }
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut opts.cache_dir)?,
             _ if arg.starts_with('-') => return p.unknown(arg),
             _ => {
                 if arg.bytes().any(|b| b == 0) {
@@ -1752,6 +1858,11 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             opts.sandbox && !opts.allow_exec_env.is_empty(),
             "--sandbox",
             "--allow-exec-env",
+        ),
+        (
+            opts.sandbox && !opts.allow_exec_env_override.is_empty(),
+            "--sandbox",
+            "--allow-exec-env-override",
         ),
         (
             opts.sandbox && !opts.rw_dirs.is_empty(),
@@ -1793,6 +1904,16 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             "--allow-clock",
         ),
         (opts.sandbox && opts.allow_par, "--sandbox", "--allow-par"),
+        (
+            opts.sandbox && opts.max_par_threads.is_some(),
+            "--sandbox",
+            "--max-par-threads",
+        ),
+        (
+            opts.sandbox && opts.exec_timeout_ms.is_some(),
+            "--sandbox",
+            "--exec-timeout-ms",
+        ),
         (
             opts.sandbox && opts.cache_dir.is_some(),
             "--sandbox",
@@ -1909,9 +2030,19 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
             ("--allow-clock", None) => opts.allow_clock = Some(true),
             ("--no-clock", None) => opts.allow_clock = Some(false),
             ("--allow-mktemp", None) => opts.allow_mktemp = Some(true),
+            ("--no-mktemp", None) => opts.allow_mktemp = Some(false),
             ("--allow-term", None) => opts.allow_term = true,
             ("--allow-ro-dir", None) => opts.allow_ro_dir = true,
             ("--allow-rw-dir", None) => opts.allow_rw_dir = true,
+            ("--allow-par", None) => opts.allow_par = true,
+            ("--max-par-threads", v) => {
+                opts.max_par_threads = Some(p.positive_usize(v, "--max-par-threads")?);
+            }
+            ("--max-frames", v) => {
+                opts.max_frames = Some(p.positive_usize(v, "--max-frames")?);
+            }
+            ("--no-cache", None) => opts.no_cache = true,
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut opts.cache_dir)?,
             ("--trust-manifest-caps", None) => opts.trust_manifest_caps = true,
             ("--profile", v) => {
                 let val = p.val(
@@ -1964,6 +2095,10 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
                 "--allow-exec-interactive",
             ),
             (!opts.allow_exec_env.is_empty(), "--allow-exec-env"),
+            (
+                !opts.allow_exec_env_override.is_empty(),
+                "--allow-exec-env-override",
+            ),
             (!opts.allow_env.is_empty(), "--allow-env"),
             (!opts.allow_tcp.is_empty(), "--allow-tcp"),
             (opts.allow_clock == Some(true), "--allow-clock"),
@@ -1971,6 +2106,9 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
             (opts.allow_term, "--allow-term"),
             (opts.allow_ro_dir, "--allow-ro-dir"),
             (opts.allow_rw_dir, "--allow-rw-dir"),
+            (opts.allow_par, "--allow-par"),
+            (opts.max_par_threads.is_some(), "--max-par-threads"),
+            (opts.exec_timeout_ms.is_some(), "--exec-timeout-ms"),
         ] {
             if conflict {
                 return Err(format!(
@@ -1979,6 +2117,9 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
                 ));
             }
         }
+    }
+    if opts.cache_dir.is_some() && opts.no_cache {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk build`".to_string());
     }
     if opts.allow_shell && !opts.allow_exec.is_empty() {
         return Err("Cannot combine `--allow-shell` with `--allow-exec` on `kk build`".to_string());
@@ -2042,9 +2183,15 @@ fn parse_doc(args: &[String]) -> Result<Cli, String> {
         match split_long_flag(arg) {
             ("-h" | "--help", None) => return Ok(Cli::Help),
             ("-o" | "--output", v) => {
-                let val = p.val(v, "Expected a file path after `--output` for `kk doc`")?;
-                if v.is_some() && val.is_empty() {
-                    return Err("Expected a non-empty file path after `--output=`".to_string());
+                let val = p.val(
+                    v,
+                    "Expected a file path after `-o` / `--output` for `kk doc`",
+                )?;
+                if val.is_empty() || val.bytes().any(|b| b == 0) {
+                    return Err(format!(
+                        "Output path for `{}` on `kk doc` cannot be empty or contain NUL",
+                        flag_label("--output", v)
+                    ));
                 }
                 output = Some(PathBuf::from(val));
             }
@@ -2176,6 +2323,7 @@ mod tests {
                 path: PathBuf::from("ws"),
                 deps: false,
                 all: true,
+                ..CleanOpts::default()
             })
         );
         assert_eq!(
@@ -2186,6 +2334,7 @@ mod tests {
                 filter: Some("math".to_string()),
                 locked: true,
                 offline: false,
+                ..TestOpts::default()
             })
         );
         assert_eq!(
@@ -2196,6 +2345,7 @@ mod tests {
                 filter: Some("filter-me".to_string()),
                 locked: false,
                 offline: false,
+                ..TestOpts::default()
             })
         );
         assert_eq!(
@@ -2418,6 +2568,7 @@ mod tests {
                 path: PathBuf::from("-ws"),
                 deps: false,
                 all: true,
+                ..CleanOpts::default()
             })
         );
         assert_eq!(
@@ -2464,6 +2615,9 @@ mod tests {
             })
         );
         assert!(Cli::parse_args(&s(&["doc", "--output"])).is_err());
+        assert!(Cli::parse_args(&s(&["doc", "-o", ""])).is_err());
+        assert!(Cli::parse_args(&s(&["doc", "--output", ""])).is_err());
+        assert!(Cli::parse_args(&s(&["doc", "--output="])).is_err());
         assert_eq!(
             Cli::parse_args(&s(&[
                 "check",
@@ -2485,6 +2639,7 @@ mod tests {
                 tests: true,
                 locked: true,
                 offline: true,
+                ..CheckOpts::default()
             })
         );
         assert_eq!(
@@ -2661,6 +2816,15 @@ mod tests {
                 &["run", "--sandbox", "--allow-exec-env=LC_ALL", "app.kk"],
                 "--allow-exec-env",
             ),
+            (
+                &[
+                    "run",
+                    "--sandbox",
+                    "--allow-exec-env-override=CARGO_TARGET_DIR",
+                    "app.kk",
+                ],
+                "--allow-exec-env-override",
+            ),
             (&["run", "--sandbox", "--rw-dir=out=/tmp", "app.kk"], "--rw-dir"),
             (&["run", "--sandbox", "--allow-mktemp=/tmp", "app.kk"], "--allow-mktemp"),
             (
@@ -2762,7 +2926,10 @@ mod tests {
             "LOCPATH",
             "HOSTALIASES",
             "RESOLV_HOST_CONF",
-            "NIX_CONFIG",
+            "GIT_SSH_COMMAND",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "GLIBC_TUNABLES",
+            "KK_CACHE_DIR",
             "FOO=BAR",
             "BAD KEY",
         ] {
@@ -2777,13 +2944,49 @@ mod tests {
                 "kk build {} must be rejected",
                 flag
             );
+            let ov_flag = format!("--allow-exec-env-override={}", bad);
+            assert!(
+                Cli::parse_args(&s(&["run", &ov_flag, "app.kk"])).is_err(),
+                "kk run {} must be rejected",
+                ov_flag
+            );
+            assert!(
+                Cli::parse_args(&s(&["build", &ov_flag, "app.kk"])).is_err(),
+                "kk build {} must be rejected",
+                ov_flag
+            );
         }
+        // Tier 2 operational and allowed benign keys are permitted in `--allow-exec-env`.
         assert!(Cli::parse_args(&s(&[
             "run",
-            "--allow-exec-env=PATH,HOME,TERM,LC_ALL,LANG,TMPDIR,USER,XDG_CONFIG_HOME,KIKKO_ONLY",
+            "--allow-exec-env=PATH,HOME,TERM,LC_ALL,LANG,TMPDIR,USER,XDG_CONFIG_HOME,CARGO_TARGET_DIR,NIX_CONFIG,KIKKO_ONLY",
             "app.kk",
         ]))
         .is_ok());
+
+        // Relative executable paths and invalid specs are rejected upfront in `--allow-exec` and `--allow-exec-interactive`.
+        for bad_prog in ["./tool", "../tool", "bin/helper", "/usr/../bin/sh", "echo\nbad", "."] {
+            assert!(
+                Cli::parse_args(&s(&["run", &format!("--allow-exec={}", bad_prog), "app.kk"])).is_err(),
+                "kk run --allow-exec={} must be rejected",
+                bad_prog
+            );
+            assert!(
+                Cli::parse_args(&s(&["build", &format!("--allow-exec={}", bad_prog), "app.kk"])).is_err(),
+                "kk build --allow-exec={} must be rejected",
+                bad_prog
+            );
+            assert!(
+                Cli::parse_args(&s(&[
+                    "run",
+                    &format!("--allow-exec-interactive={}", bad_prog),
+                    "app.kk",
+                ]))
+                .is_err(),
+                "kk run --allow-exec-interactive={} must be rejected",
+                bad_prog
+            );
+        }
 
         // Verify `parse_named_dir` empty-path error has no stray quote typo.
         let empty_dir_err = parse_named_dir("--ro-dir", "repo=").unwrap_err();
@@ -2805,6 +3008,7 @@ mod tests {
             "--allow-exec=git,nix",
             "--allow-exec-interactive=less",
             "--allow-exec-env=PATH,LC_ALL",
+            "--allow-exec-env-override=CARGO_TARGET_DIR,PATH",
             "--max-io-bytes=8388608",
             "app.kk",
         ]))
@@ -2820,6 +3024,7 @@ mod tests {
                 allow_exec: vec!["git".to_string(), "nix".to_string()],
                 allow_exec_interactive: vec!["less".to_string()],
                 allow_exec_env: vec!["PATH".to_string(), "LC_ALL".to_string()],
+                allow_exec_env_override: vec!["CARGO_TARGET_DIR".to_string(), "PATH".to_string()],
                 max_io_bytes: Some(8_388_608),
                 ..BuildOpts::default()
             })
@@ -2870,6 +3075,7 @@ mod tests {
             "--allow-rw-dir",
             "--allow-exec-interactive=less",
             "--allow-exec-env=LC_ALL",
+            "--allow-exec-env-override=CARGO_TARGET_DIR",
         ] {
             assert!(
                 Cli::parse_args(&s(&["build", "--profile=pure", flag, "app.kk"])).is_err(),

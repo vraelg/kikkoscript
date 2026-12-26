@@ -163,7 +163,7 @@ run-fleet-tui-with-queue = no-color initial-hosts queue on-tick -> with-tui (-> 
                     ingested = model.ingested + added,
                 })
             end
-            | Ev-Key (Key-Char "q" | Key-Esc) | Ev-Eof -> None
+            | Ev-Key (Key-Char "q" | Key-Esc | Key-Ctrl "c") | Ev-Eof -> None
             | _ -> Some model
         end
     end

@@ -10,13 +10,13 @@ use std::{
 
 use kikkoscript::{
     extract_module_doc, extract_module_doc_in_module, extract_referenced_modules,
-    render_module_markdown, render_package_markdown, Module, ModuleDoc, Source,
+    render_module_markdown, render_package_markdown, Edition, Module, ModuleDoc, Source,
 };
 
 use crate::{
     cli::DocOpts,
     deps::{self, ResolveOptions},
-    manifest::{Manifest, ResolvedTarget, TargetKind, WorkspaceContext, WorkspaceMember},
+    manifest::{Manifest, WorkspaceContext, WorkspaceMember},
     SOURCE,
 };
 
@@ -24,6 +24,17 @@ use crate::{
 /// `<mod>.<member>` (excluding built-in `std`).
 pub(crate) fn referenced_module_names(source: &Arc<Source>) -> BTreeSet<String> {
     extract_referenced_modules(source)
+}
+
+fn collect_module_referenced_names(m: &Module, out: &mut BTreeSet<String>) {
+    out.extend(referenced_module_names(m.source()));
+    if !m.is_isolated_scope() {
+        for child in m.children() {
+            if !child.is_isolated_scope() {
+                collect_module_referenced_names(child, out);
+            }
+        }
+    }
 }
 
 /// Selects the transitive closure of sibling/dependency modules referenced by
@@ -59,7 +70,9 @@ pub(crate) fn select_referenced_siblings(
             continue;
         }
         if !m.is_isolated_scope() {
-            for dep in referenced_module_names(m.source()) {
+            let mut nested_refs = BTreeSet::new();
+            collect_module_referenced_names(m, &mut nested_refs);
+            for dep in nested_refs {
                 if !selected.contains(&dep) && exclude_name != Some(dep.as_str()) {
                     queue.push((dep, false));
                 }
@@ -72,109 +85,96 @@ pub(crate) fn select_referenced_siblings(
         .collect()
 }
 
-/// Loads candidate sibling modules, `src/lib.kk` (under `"lib"` and package
-/// name), `[dependencies]`, and (when `opts.include_dev` is `true`) direct
-/// `[dev-dependencies]` for `member`, returning any dependency or lock error.
+/// Returns `true` when `file_path` is a test or example source file inside
+/// `pkg_root` (`tests/**`, `examples/**`, or `*-test.kk` / `*_test.kk`) that
+/// may directly import `[dev-dependencies]`.
+pub(crate) fn is_dev_target_file(pkg_root: &Path, file_path: &Path) -> bool {
+    if file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.ends_with("-test") || stem.ends_with("_test"))
+    {
+        return true;
+    }
+    let canon_root = fs::canonicalize(pkg_root).unwrap_or_else(|_| pkg_root.to_path_buf());
+    let canon_file = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let Ok(rel) = canon_file.strip_prefix(&canon_root) else {
+        return false;
+    };
+    matches!(
+        rel.components().next(),
+        Some(std::path::Component::Normal(seg))
+            if seg == std::ffi::OsStr::new("tests") || seg == std::ffi::OsStr::new("examples")
+    )
+}
+
+/// Loads candidate sibling modules (recursively across `src/`, matching
+/// `deps::load_target_module` for companion dirs, `mod.kk` dirs, and nested
+/// namespace dirs like `src/lib/policy.kk`), `src/lib.kk` (under `"lib"` and
+/// package name), `[dependencies]`, and (when `opts.include_dev` is `true`)
+/// direct `[dev-dependencies]` for `member`, returning any dependency or lock
+/// error.
 pub(crate) fn load_workspace_member_candidates(
     ws_ctx: &WorkspaceContext,
     member: &WorkspaceMember,
     opts: &ResolveOptions,
 ) -> Result<BTreeMap<String, Module>, String> {
+    let empty = BTreeMap::new();
+    load_workspace_member_candidates_with_overrides(ws_ctx, member, opts, &empty, None)
+}
+
+/// Like [`load_workspace_member_candidates`], overlaying in-memory unsaved
+/// buffer `overrides` (for `kk lsp`) and optionally excluding `exclude_path`
+/// from the scanned `src/` tree to prevent self-import cycles.
+pub(crate) fn load_workspace_member_candidates_with_overrides(
+    ws_ctx: &WorkspaceContext,
+    member: &WorkspaceMember,
+    opts: &ResolveOptions,
+    overrides: &BTreeMap<PathBuf, Arc<Source>>,
+    exclude_path: Option<&Path>,
+) -> Result<BTreeMap<String, Module>, String> {
     let mut candidates: BTreeMap<String, Module> = BTreeMap::new();
     let pkg = member.manifest.pkg()?;
-    let src_dir = member.root.join(SOURCE);
-
-    if let Ok(sm) = fs::symlink_metadata(&src_dir) {
-        if sm.file_type().is_symlink() {
-            return Err(format!(
-                "Security error: `{}` cannot be a symlink",
-                src_dir.display()
-            ));
-        }
-    }
 
     // Always resolve package `[dependencies]` and (when requested) direct
-    // `[dev-dependencies]`, even for test-only or `src/mod.kk` packages, so
-    // `--locked` and checksum verification are unconditionally enforced.
+    // `[dev-dependencies]`, even for multi-bin, test-only, or `src/mod.kk`
+    // packages without `src/main.kk`/`src/lib.kk`, so `--locked` and checksum
+    // verification are unconditionally enforced.
     let (runtime_deps, dev_deps) = deps::resolve_member_dep_modules(ws_ctx, member, opts)?;
-    for dep in runtime_deps {
+    for dep in &runtime_deps {
         if let Some(name) = dep.name() {
-            candidates.insert(name, dep);
+            candidates.insert(name, dep.clone());
         }
     }
 
-    // Load `src/lib.kk` (if present) strictly WITHOUT `[dev-dependencies]` so
-    // library code can never access `[dev-dependencies]`.
-    let lib_kk = src_dir.join("lib.kk");
-    if let Ok(lm) = fs::symlink_metadata(&lib_kk) {
-        if lm.file_type().is_symlink() {
-            return Err(format!(
-                "Security error: `{}` cannot be a symlink",
-                lib_kk.display()
-            ));
-        }
-        if lm.file_type().is_file() {
-            let lib_target = ResolvedTarget {
-                name: pkg.name.clone(),
-                path: lib_kk,
-                kind: TargetKind::Lib,
-            };
-            let mut lib_opts = opts.clone();
-            lib_opts.include_dev = false;
-            let lib_mod =
-                deps::load_target_module(ws_ctx, member, Some(&lib_target), &lib_opts)?;
-            for child in lib_mod.children() {
-                if let Some(name) = child.name() {
-                    if !child.is_root_only() {
-                        candidates.entry(name).or_insert_with(|| child.clone());
-                    }
+    // Recursively load hierarchical `src/` modules (companion dirs, `mod.kk`,
+    // nested namespace subdirs like `src/lib/policy.kk`, skipping `src/bin/`
+    // and test files, rejecting symlinks).
+    let (lib_base_opt, src_siblings) =
+        deps::load_src_sibling_modules_with_overrides(&member.root, overrides, exclude_path)?;
+
+    if let Some(lib_base) = lib_base_opt {
+        let mut lib_children: Vec<Module> = lib_base.children().to_vec();
+        let mut seen: BTreeSet<String> = lib_children.iter().filter_map(|c| c.name()).collect();
+        for dep in &runtime_deps {
+            if let Some(name) = dep.name() {
+                if seen.insert(name) {
+                    lib_children.push(dep.clone());
                 }
             }
-            candidates.insert("lib".to_string(), lib_mod.clone().with_name("lib"));
-            let dep_uses_pkg_name = member.manifest.dependencies.contains_key(&pkg.name)
-                || (opts.include_dev && member.manifest.dev_dependencies.contains_key(&pkg.name));
-            if !dep_uses_pkg_name && pkg.name != "lib" && !candidates.contains_key(&pkg.name) {
-                candidates.insert(pkg.name.clone(), lib_mod.with_name(pkg.name.clone()));
-            }
+        }
+        let lib_mod = Module::from_parts(Arc::clone(lib_base.source()), lib_children);
+        candidates.insert("lib".to_string(), lib_mod.clone().with_name("lib"));
+        let dep_uses_pkg_name = member.manifest.dependencies.contains_key(&pkg.name)
+            || (opts.include_dev && member.manifest.dev_dependencies.contains_key(&pkg.name));
+        if !dep_uses_pkg_name && pkg.name != "lib" && !candidates.contains_key(&pkg.name) {
+            candidates.insert(pkg.name.clone(), lib_mod.with_name(pkg.name.clone()));
         }
     }
 
-    // Pick up standalone non-test `.kk` files directly in `src/`, refusing
-    // symlinked `.kk` sources.
-    if let Ok(entries) = fs::read_dir(&src_dir) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                if p.extension().and_then(|e| e.to_str()) == Some("kk") {
-                    return Err(format!(
-                        "Security error: `{}` cannot be a symlink",
-                        p.display()
-                    ));
-                }
-                continue;
-            }
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            if p.extension().and_then(|e| e.to_str()) != Some("kk") {
-                continue;
-            }
-            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if stem == "main" || stem == "lib" || stem.ends_with("-test") || stem.ends_with("_test") {
-                continue;
-            }
-            let text = crate::manifest::read_regular_utf8_nofollow_bounded(&p, MAX_DOC_SOURCE_BYTES)
-                .map_err(|e| format!("Could not read source file '{}': {}", p.display(), e))?;
-            let src = Source::named(&text, &p.display().to_string());
-            candidates
-                .entry(stem.to_string())
-                .or_insert_with(|| Module::from_parts(src, Vec::new()).with_name(stem));
+    for sib in src_siblings {
+        if let Some(name) = sib.name() {
+            candidates.entry(name).or_insert(sib);
         }
     }
 
@@ -189,42 +189,217 @@ pub(crate) fn load_workspace_member_candidates(
     Ok(candidates)
 }
 
+/// Discovered enclosing Umibudo package context for a single `.kk` file
+/// (`kk check`, `kk run`, `kk build`, and `kk check --in-package <dir>`).
+pub(crate) struct SingleFilePackageContext {
+    pub ws_ctx: WorkspaceContext,
+    pub member: WorkspaceMember,
+    pub edition: Edition,
+    pub siblings: Vec<Module>,
+}
+
+/// Discovers an enclosing Umibudo package for `file_path` (or uses
+/// `explicit_pkg_dir` when `--in-package <dir>` is supplied), resolves its
+/// sibling `src/` modules + `[dependencies]` (+ `[dev-dependencies]` for test
+/// or example files), and returns `Ok(None)` cleanly when no `Umibudo.toml`
+/// exists (unless `locked` or `explicit_pkg_dir` is set).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_single_file_package_context(
+    file_path: &Path,
+    source: &Arc<Source>,
+    explicit_pkg_dir: Option<&Path>,
+    package_filter: Option<&str>,
+    action: &str,
+    allow_fetch: bool,
+    locked: bool,
+    force_include_dev: bool,
+) -> Result<Option<SingleFilePackageContext>, String> {
+    let clean_file = crate::manifest::strip_trailing_slashes(file_path);
+    let ws_ctx = if let Some(pkg_dir) = explicit_pkg_dir {
+        let canon_pkg = crate::run::validate_cli_dir("--in-package", pkg_dir)?;
+        WorkspaceContext::discover(&canon_pkg)?
+    } else {
+        let search_dir = clean_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match WorkspaceContext::discover(search_dir) {
+            Ok(ws) => ws,
+            Err(err) if err == "The manifest file could not be found" => {
+                if locked {
+                    return Err(format!(
+                        "`--locked` requires an Umibudo package with `Umibudo.lock` (none found for '{}')",
+                        file_path.display()
+                    ));
+                }
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let member = match ws_ctx.select_single_package(package_filter, action) {
+        Ok(m) => m,
+        Err(_)
+            if explicit_pkg_dir.is_none()
+                && package_filter.is_none()
+                && !locked
+                && ws_ctx.current_manifest.is_virtual_workspace() =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let edition = match member.manifest.pkg()?.edition.as_deref() {
+        Some(ed) => Edition::parse(ed).map_err(|e| e.to_string())?,
+        None => Edition::default(),
+    };
+    let include_dev = force_include_dev
+        || (explicit_pkg_dir.is_none() && is_dev_target_file(&member.root, &clean_file));
+    let resolve_opts = ResolveOptions {
+        lock_root: ws_ctx.lock_root.clone(),
+        allow_fetch,
+        locked,
+        verify_lock_if_present: true,
+        include_dev,
+    };
+
+    let empty = BTreeMap::new();
+    let exclude_self = Some(clean_file.as_path());
+    let mut candidates = load_workspace_member_candidates_with_overrides(
+        &ws_ctx,
+        &member,
+        &resolve_opts,
+        &empty,
+        exclude_self,
+    )?;
+
+    // Also include direct local sibling `.kk` files next to `file_path` when
+    // `file_path` lives inside `member.root` outside `src/` (e.g.
+    // `src/bin/beta/main.kk` + `src/bin/beta/helper.kk`, `src/lib/policy.kk`
+    // + `src/lib/util.kk`, or bare `kk check main.kk` run from CWD).
+    if explicit_pkg_dir.is_none() {
+        let parent_dir = clean_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_member =
+            fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
+        let canon_parent =
+            fs::canonicalize(parent_dir).unwrap_or_else(|_| parent_dir.to_path_buf());
+        let canon_src = fs::canonicalize(member.root.join(SOURCE))
+            .unwrap_or_else(|_| member.root.join(SOURCE));
+        if canon_parent.starts_with(&canon_member) && canon_parent != canon_src {
+            let local = load_candidate_sibling_modules(parent_dir, None, &empty, exclude_self);
+            for (name, m) in local {
+                candidates.entry(name).or_insert(m);
+            }
+        }
+    }
+
+    // Path-based self-exclusion (`exclude_self`) already excluded `clean_file`
+    // from both `src/` and local sibling candidates, so pass `None` for
+    // `exclude_name` to allow e.g. `src/bin/foo.kk`, `examples/foo.kk`, or
+    // `tests/foo.kk` in package `foo` to import `use foo.{ ... }`.
+    let siblings = select_referenced_siblings(source, None, &candidates);
+
+    Ok(Some(SingleFilePackageContext {
+        ws_ctx,
+        member,
+        edition,
+        siblings,
+    }))
+}
+
 const MAX_DOC_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SIBLING_DIR_ENTRIES: usize = 512;
 const MAX_SIBLING_KK_FILES: usize = 64;
 
+fn canonicalize_path_for_exclude(path: &Path) -> PathBuf {
+    let clean = crate::manifest::strip_trailing_slashes(path);
+    if let Ok(canon) = fs::canonicalize(&clean) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (clean.parent(), clean.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent_dir) {
+            return canon_parent.join(name);
+        }
+    }
+    clean
+}
+
 /// Loads available sibling modules in `dir` (non-symlink `.kk` files, capped in
 /// entry scan count, loaded file count, and per-file bytes) plus any offline
-/// Umibudo package dependencies when `pkg_root` is provided.
+/// Umibudo package `src/` modules and `[dependencies]` when `pkg_context` is
+/// provided (supporting multi-bin packages without `src/main.kk`/`src/lib.kk`
+/// and nested `src/<subdir>/*.kk` modules).
+///
+/// When `exclude_file` is `Some(path)`, any disk or in-memory override file
+/// whose canonical path matches `path` is excluded to prevent self-import
+/// cycles without blocking same-stem package imports such as `src/bin/foo.kk`
+/// importing package `foo` (`src/lib.kk`).
 pub(crate) fn load_candidate_sibling_modules(
     dir: &Path,
     pkg_context: Option<(&Path, &Manifest)>,
     overrides: &BTreeMap<PathBuf, Arc<Source>>,
+    exclude_file: Option<&Path>,
 ) -> BTreeMap<String, Module> {
     let mut candidates: BTreeMap<String, Module> = BTreeMap::new();
+    let canon_exclude: Option<PathBuf> = exclude_file.map(canonicalize_path_for_exclude);
+    let is_excluded = |p: &Path| -> bool {
+        let Some(ref ex) = canon_exclude else {
+            return false;
+        };
+        canonicalize_path_for_exclude(p) == *ex
+    };
 
     if let Some((root, manifest)) = pkg_context {
         if let Ok(pkg) = manifest.pkg() {
-            if let Ok(pkg_mod) = deps::load_package_module(root, manifest, false) {
-                for child in pkg_mod.children() {
-                    if let Some(name) = child.name() {
-                        candidates.insert(name, child.clone());
+            let member = WorkspaceMember {
+                name: pkg.name.clone(),
+                root: root.to_path_buf(),
+                manifest: manifest.clone(),
+            };
+            let ws_ctx = WorkspaceContext {
+                lock_root: root.to_path_buf(),
+                current_root: root.to_path_buf(),
+                current_manifest: manifest.clone(),
+                is_workspace: false,
+                members: vec![member.clone()],
+            };
+            let resolve_opts = ResolveOptions {
+                lock_root: root.to_path_buf(),
+                allow_fetch: false,
+                locked: false,
+                verify_lock_if_present: true,
+                include_dev: false,
+            };
+            if let Ok(ws_cands) = load_workspace_member_candidates_with_overrides(
+                &ws_ctx,
+                &member,
+                &resolve_opts,
+                overrides,
+                exclude_file,
+            ) {
+                candidates.extend(ws_cands);
+            } else if let Ok((lib_opt, src_sibs)) =
+                deps::load_src_sibling_modules_with_overrides(root, overrides, exclude_file)
+            {
+                if let Some(lib_mod) = lib_opt {
+                    candidates.insert("lib".to_string(), lib_mod.clone().with_name("lib"));
+                    if pkg.name != "lib" {
+                        candidates.insert(pkg.name.clone(), lib_mod.with_name(pkg.name.clone()));
                     }
                 }
-                let src_lib = root.join(SOURCE).join("lib.kk");
-                if let Ok(contents) = crate::manifest::read_regular_utf8_nofollow_bounded(
-                    &src_lib,
-                    MAX_DOC_SOURCE_BYTES,
-                ) {
-                    let lib_src = Source::named(&contents, &src_lib.display().to_string());
-                    let lib_mod = Module::from_parts(lib_src, Vec::new());
-                    candidates
-                        .entry("lib".to_string())
-                        .or_insert_with(|| lib_mod.clone().with_name("lib"));
-                    if pkg.name != "lib" {
-                        candidates
-                            .entry(pkg.name.clone())
-                            .or_insert_with(|| lib_mod.with_name(pkg.name.clone()));
+                for sib in src_sibs {
+                    if let Some(name) = sib.name() {
+                        candidates.entry(name).or_insert(sib);
                     }
                 }
             }
@@ -244,6 +419,9 @@ pub(crate) fn load_candidate_sibling_modules(
                 break;
             }
             if p.extension().and_then(|e| e.to_str()) != Some("kk") {
+                continue;
+            }
+            if is_excluded(&p) {
                 continue;
             }
             let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
@@ -269,32 +447,34 @@ pub(crate) fn load_candidate_sibling_modules(
         }
     }
 
-    // Apply in-memory overrides (e.g. unsaved LSP buffers) on top of disk files.
-    let pkg_src_dir = pkg_context.map(|(root, _)| root.join(SOURCE));
-    let pkg_name = pkg_context.and_then(|(_, m)| m.pkg().ok().map(|p| p.name.clone()));
+    // Apply in-memory overrides directly in `dir` (not already folded into `src/`).
+    let norm_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     for (p, src) in overrides {
-        let in_dir = p.parent() == Some(dir);
-        let in_pkg_src = pkg_src_dir
-            .as_deref()
-            .is_some_and(|sd| p.parent() == Some(sd));
-        if in_dir || in_pkg_src {
+        if is_excluded(p) {
+            continue;
+        }
+        let p_parent = p
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if p_parent == norm_dir {
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 if stem != "main" {
-                    candidates.insert(
-                        stem.to_string(),
-                        Module::from_parts(Arc::clone(src), Vec::new()).with_name(stem),
-                    );
-                    if stem == "lib" && in_pkg_src {
-                        if let Some(ref pname) = pkg_name {
-                            if pname != "lib" {
-                                candidates.insert(
-                                    pname.clone(),
-                                    Module::from_parts(Arc::clone(src), Vec::new())
-                                        .with_name(pname.clone()),
-                                );
+                    candidates
+                        .entry(stem.to_string())
+                        .and_modify(|existing| {
+                            if existing.children().is_empty() {
+                                *existing =
+                                    Module::from_parts(Arc::clone(src), Vec::new()).with_name(stem);
                             }
-                        }
-                    }
+                        })
+                        .or_insert_with(|| {
+                            Module::from_parts(Arc::clone(src), Vec::new()).with_name(stem)
+                        });
                 }
             }
         }
@@ -415,7 +595,18 @@ pub fn generate_markdown_with_package(
                 verify_lock_if_present: true,
                 include_dev: false,
             };
-            let cands = load_workspace_member_candidates(ws_ctx, member, &doc_resolve_opts)?;
+            let empty_overrides = BTreeMap::new();
+            let cands = if path_meta.is_dir() {
+                load_workspace_member_candidates(ws_ctx, member, &doc_resolve_opts)?
+            } else {
+                load_workspace_member_candidates_with_overrides(
+                    ws_ctx,
+                    member,
+                    &doc_resolve_opts,
+                    &empty_overrides,
+                    Some(&clean_path),
+                )?
+            };
             let doc_target = if path_meta.is_dir() {
                 member.root.join(SOURCE)
             } else {
@@ -452,16 +643,41 @@ pub fn generate_markdown_with_package(
                 .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
         let display_path = file.display().to_string();
         let src = Source::named(&contents, &display_path);
-        let parent_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        let candidates = dir_cache.entry(parent_dir.clone()).or_insert_with(|| {
+        let parent_dir = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let is_under_src_bin = resolved_pkg.as_ref().is_some_and(|(_, m)| {
+            let src_bin = m.root.join(SOURCE).join("bin");
+            let canon_bin = fs::canonicalize(&src_bin).unwrap_or(src_bin);
+            let canon_f = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+            canon_f.starts_with(&canon_bin)
+        });
+        let siblings = if !path_meta.is_dir() || is_under_src_bin {
             let mut merged = pkg_candidates.clone().unwrap_or_default();
-            for (k, v) in load_candidate_sibling_modules(&parent_dir, None, &empty_overrides) {
+            for (k, v) in load_candidate_sibling_modules(
+                &parent_dir,
+                None,
+                &empty_overrides,
+                Some(file),
+            ) {
                 merged.entry(k).or_insert(v);
             }
-            merged
-        });
-        let self_stem = file.file_stem().and_then(|s| s.to_str());
-        let siblings = select_referenced_siblings(&src, self_stem, candidates);
+            select_referenced_siblings(&src, None, &merged)
+        } else {
+            let candidates = dir_cache.entry(parent_dir.clone()).or_insert_with(|| {
+                let mut merged = pkg_candidates.clone().unwrap_or_default();
+                for (k, v) in
+                    load_candidate_sibling_modules(&parent_dir, None, &empty_overrides, None)
+                {
+                    merged.entry(k).or_insert(v);
+                }
+                merged
+            });
+            let self_stem = file.file_stem().and_then(|s| s.to_str());
+            select_referenced_siblings(&src, self_stem, candidates)
+        };
         let doc = if siblings.is_empty() {
             extract_module_doc(src)
         } else {

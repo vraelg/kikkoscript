@@ -291,9 +291,10 @@ fn wave12b_exec_proc_overlay_nix_denylist_cwd_policy_output_cap_and_no_execvp() 
     fs::create_dir_all(&real_sub).unwrap();
     symlink(jail.join("real"), jail.join("sym")).unwrap();
 
-    // 1. Env overlay keeps allowlisted host `PATH` while overlaying `LC_ALL=C`,
-    //    and blocks `NIX_*`, `PROMPT_COMMAND`, and `RESOLV_HOST_CONF` even if
-    //    present in `with_exec_env_allowlist`.
+    // 1. Env overlay keeps allowlisted host `PATH` while overlaying benign `LC_ALL=C`,
+    //    blocks Tier 1 keys (`NIX_USER_CONF_FILES`, `PROMPT_COMMAND`, `RESOLV_HOST_CONF`)
+    //    unconditionally, and DENIES guest overrides of Tier 2 operational keys
+    //    (`NIX_CONFIG`) when only read-only host-inherit `with_exec_env_allowlist` is granted.
     let overlay_ok: Vec<bool> = Host::sandbox(1_000_000)
         .with_exec_env_allowlist([
             "PATH",
@@ -324,7 +325,7 @@ end
 nix-cfg-denied = match exec-proc (Proc-Req {
     ..default-proc,
     argv = [env-bin],
-    env = Some { "NIX_CONFIG" "sandbox = false" },
+    env = Some { "NIX_CONFIG" "sandbox = true" },
 }) do
     | Err (Proc-Denied _) -> true
     | _ -> false
@@ -360,12 +361,12 @@ end
 [overlay-res, nix-cfg-denied, nix-ucf-denied, prompt-cmd-denied, resolv-denied]
 "#,
         )
-        .expect("exec env overlay and forbidden env denylist checks must run");
+        .expect("exec env overlay and two-tier env policy checks must run");
     assert_eq!(overlay_ok, vec![true; 5]);
 
-    // 2. Fail-closed `resolve_exec_program`: nonexistent bare program AND Unix
-    //    backslash-containing bare name `"foo\\bar"` both fail via `os_which`
-    //    with zero `execvp` fallback.
+    // 2. Fail-closed `resolve_exec_program`: nonexistent bare program fails via
+    //    `os_which` with zero `execvp` fallback, and relative/backslash path
+    //    `"foo\\bar"` fails closed with `Proc-Denied` via `validate_exec_program_spec`.
     let missing_prog_checks: Vec<bool> = Host::sandbox(500_000)
         .with_exec_proc_allowlist(["kk-definitely-nonexistent-binary-w12b", r"foo\bar"])
         .eval_str_as(
@@ -376,7 +377,7 @@ missing-bare = match exec-proc (Proc-Req { ..default-proc, argv = ["kk-definitel
     | _ -> false
 end
 backslash-unix = match exec-proc (Proc-Req { ..default-proc, argv = ["foo\\bar"] }) do
-    | Err (Proc-Spawn-Failed msg) -> str-contains "absolute host PATH" msg
+    | Err (Proc-Denied _) -> true
     | _ -> false
 end
 [missing-bare, backslash-unix]

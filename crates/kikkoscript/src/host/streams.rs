@@ -108,6 +108,12 @@ impl<'a> Host<'a> {
 
     /// Like [`Host::with_posix_read_password`], with an explicit maximum
     /// password length in bytes.
+    ///
+    /// Note: because this crate enforces `#![forbid(unsafe_code)]`, it cannot
+    /// install a POSIX `SIGINT` signal handler around `stty -echo`; terminating
+    /// via `SIGINT` while prompting may leave terminal echo disabled. TUI
+    /// callers running in raw mode should prefer a masked input widget over
+    /// `read-password`.
     pub fn with_posix_read_password_max_bytes(self, max_bytes: usize) -> Self {
         let limit = host_os::clamp_safe_io_bytes(max_bytes);
         self.on_builtin_effect::<ReadPassword, Result<Option<String>, String>, _>(

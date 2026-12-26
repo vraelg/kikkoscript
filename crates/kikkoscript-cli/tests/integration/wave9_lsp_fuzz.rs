@@ -440,7 +440,8 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
         "S2 .kkb cache signed with wrong key must be ignored"
     );
 
-    // Attack 3: tamper `.umibudo/cache/check/*.ii` payload and verify `kk check` ignores it.
+    // Attack 3: tamper XDG `check/*.ii` payload and verify `kk check` ignores it
+    // while keeping the source repo free of `.umibudo/` under `XDG_CACHE_HOME`.
     let chk_app = dir.join("chk_app");
     fs::create_dir_all(chk_app.join("src")).unwrap();
     fs::write(
@@ -451,6 +452,7 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
     fs::write(chk_app.join("src/main.kk"), "42\n").unwrap();
 
     let chk1 = r1_kk()
+        .env_remove("KK_CACHE_DIR")
         .env("XDG_CACHE_HOME", &victim_xdg)
         .args(["check", "--json"])
         .arg(&chk_app)
@@ -458,13 +460,29 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
         .unwrap();
     assert!(chk1.status.success());
     assert!(String::from_utf8_lossy(&chk1.stdout).contains("\"Int\""));
+    assert!(
+        !chk_app.join(".umibudo").exists(),
+        "XDG_CACHE_HOME check must keep source repo free of .umibudo/"
+    );
 
-    let check_ii_path = fs::read_dir(chk_app.join(".umibudo/cache/check"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("ii"))
-        .expect("check cache ii file");
+    let find_first_check_ii = |xdg: &std::path::Path| -> std::path::PathBuf {
+        let umibudo_cache = xdg.join("kikkoscript/umibudo-cache");
+        for repo_entry in fs::read_dir(&umibudo_cache).unwrap().flatten() {
+            let check_dir = repo_entry.path().join("check");
+            if let Ok(entries) = fs::read_dir(&check_dir) {
+                if let Some(found) = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.extension().and_then(|s| s.to_str()) == Some("ii"))
+                {
+                    return found;
+                }
+            }
+        }
+        panic!("expected check cache ii file under {}", umibudo_cache.display());
+    };
+
+    let check_ii_path = find_first_check_ii(&victim_xdg);
     let orig_ii = fs::read_to_string(&check_ii_path).unwrap();
     assert!(
         orig_ii.starts_with("; kk-cache-mac-v1:"),
@@ -474,6 +492,7 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
     fs::write(&check_ii_path, tampered_ii).unwrap();
 
     let chk2 = r1_kk()
+        .env_remove("KK_CACHE_DIR")
         .env("XDG_CACHE_HOME", &victim_xdg)
         .args(["check", "--json"])
         .arg(&chk_app)

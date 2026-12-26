@@ -497,6 +497,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                         stdout: kikkoscript::Bytes(Vec::new()),
                         stderr: kikkoscript::Bytes(Vec::new()),
                         exit_code: 0,
+                        signal: None,
                     }))
                 });
                 prop_assert!(

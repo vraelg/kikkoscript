@@ -555,10 +555,15 @@ end
         "default ExecEnvPolicy::Clear must deny guest env overrides"
     );
 
-    // 2. Even when allowlisted, forbidden execution-hijack keys (`PATH`, `HOME`, `GIT_EXTERNAL_DIFF`) remain denied.
+    // 2. Split host-inherit vs guest-writable env policy:
+    //    `with_exec_env_allowlist` forwards allowlisted host vars (`PATH`) read-only
+    //    and permits benign Tier 3 guest overrides (`SAFE_KEY`), while DENYING guest
+    //    `Proc-Req.env` overrides of Tier 2 operational vars (`PATH`, `HOME`) unless
+    //    explicitly granted via `with_exec_guest_env_allowlist`; Tier 1 keys
+    //    (`GIT_EXTERNAL_DIFF`) are unconditionally denied everywhere.
     let (safe_ok, path_denied, home_denied, git_denied): (bool, bool, bool, bool) =
         Host::sandbox(500_000)
-            .with_exec_env_allowlist(["SAFE_KEY", "PATH", "HOME", "GIT_EXTERNAL_DIFF"])
+            .with_exec_env_allowlist(["SAFE_KEY", "PATH", "GIT_EXTERNAL_DIFF"])
             .with_exec_allowlist([&env_bin])
             .with_value("env-bin", env_bin.clone())
             .eval_str_as(

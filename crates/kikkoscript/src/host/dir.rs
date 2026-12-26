@@ -7,14 +7,26 @@ use crate::{
     kernel::{
         DirCaps, DirChmod, DirDowngradeRo, DirList, DirLookup, DirLstat, DirMkdir, DirMkdirAll,
         DirOpenSub, DirPathQuery, DirReadBytes, DirReadFile, DirReadlink, DirRemove, DirRemoveAll,
-        DirRename, DirSha256Hex, DirStat, DirSymlink, DirWalk, DirWriteBytes, DirWriteBytesSync,
-        FsLstat, FsMktempDir, FsStat, MktempDirResult, ReadBytes, ReadFile,
+        DirRemoveTemp, DirRename, DirSha256Hex, DirStat, DirSymlink, DirWalk, DirWriteBytes,
+        DirWriteBytesSync, FsLstat, FsMktempDir, FsStat, MktempDirResult, ReadBytes, ReadFile,
     },
 };
 
 use super::{Host, SANDBOX_MAX_READ_BYTES};
 
 impl<'a> Host<'a> {
+    /// Sets the maximum file size (in bytes) hashed by a single
+    /// `Dir-Sha256-Hex` invocation (defaults to
+    /// [`DEFAULT_MAX_HASH_BYTES`](crate::host::DEFAULT_MAX_HASH_BYTES) on
+    /// `Host::new()` and [`SANDBOX_MAX_READ_BYTES`] on `Host::sandbox()`).
+    pub fn with_max_hash_bytes(self, max_bytes: usize) -> Self {
+        let clamped = host_os::clamp_safe_io_bytes(max_bytes);
+        self.hash_budget
+            .max_bytes
+            .store(clamped, std::sync::atomic::Ordering::Release);
+        self
+    }
+
     /// Grants sandboxed, read-only `Read-File`, `Read-Bytes`, and `Fs-Lstat`
     /// access jailed strictly within `root_dir`, enforcing
     /// [`SANDBOX_MAX_READ_BYTES`] and rejecting symlinks escaping `root_dir`,
@@ -72,14 +84,16 @@ impl<'a> Host<'a> {
     /// `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Write-Bytes`,
     /// `Dir-Write-Bytes-Sync`, `Dir-Lstat`, `Dir-Stat`, `Dir-List`, `Dir-Walk`,
     /// `Dir-Mkdir`, `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`,
-    /// `Dir-Remove-All`, `Dir-Path-Query`, `Dir-Symlink`, `Dir-Readlink`,
-    /// `Dir-Rename`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Sha256-Hex`).
+    /// `Dir-Remove-All`, `Dir-Remove-Temp`, `Dir-Path-Query`, `Dir-Symlink`,
+    /// `Dir-Readlink`, `Dir-Rename`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`,
+    /// `Dir-Sha256-Hex`).
     /// Called automatically by [`Host::with_ro_dir`], [`Host::with_rw_dir`],
     /// [`Host::with_dir_cap_handle`], and [`Host::with_mktemp_dir`].
     pub fn with_dir_cap_handlers(self) -> Self {
         use crate::common::effect as eff_ids;
         let lookup_caps = Arc::clone(&self.dir_caps);
         let list_caps = Arc::clone(&self.dir_caps);
+        let hash_budget = Arc::clone(&self.hash_budget);
         self.on_builtin_effect::<DirLookup, Result<UserDataHandle, String>, _>(
             eff_ids::DIR_LOOKUP_EFFECT_ID,
             move |DirLookup(name)| {
@@ -355,16 +369,35 @@ impl<'a> Host<'a> {
         )
         .on_builtin_effect::<DirSha256Hex, Result<String, String>, _>(
             eff_ids::DIR_SHA256_HEX_EFFECT_ID,
-            |DirSha256Hex { dir, path }| {
+            move |DirSha256Hex { dir, path }| {
                 let cap = match host_os::downcast_dir_cap(&dir) {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
-                Ok(host_os::sha256_hex_jailed_pinned(
+                let configured_limit = hash_budget
+                    .max_bytes
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let step_cap = hash_budget
+                    .active_budget_bytes
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let limit = configured_limit.min(step_cap);
+                Ok(host_os::sha256_hex_jailed_pinned_counted(
                     &cap.root,
                     cap.root_dev_ino,
                     &path,
+                    limit,
+                    Some(&hash_budget.last_bytes),
                 ))
+            },
+        )
+        .on_builtin_effect::<DirRemoveTemp, Result<(), String>, _>(
+            eff_ids::DIR_REMOVE_TEMP_EFFECT_ID,
+            |DirRemoveTemp(dir)| {
+                let cap = match host_os::downcast_dir_cap_raw(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::remove_temp_jailed(cap))
             },
         )
     }
@@ -480,6 +513,7 @@ impl<'a> Host<'a> {
                     &prefix,
                     max_bytes,
                     max_bytes,
+                    Arc::clone(&created),
                 );
                 if res.is_err() {
                     created.fetch_sub(1, Ordering::AcqRel);

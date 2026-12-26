@@ -182,27 +182,110 @@ std = mod do
         clear-line :: String
         clear-line = "\x1B[2K"
 
-        ;;; Truncates plain UTF-8 `text` cleanly at UAX #29 grapheme boundaries
-        ;;; so its terminal display width (`str-display-width`) never exceeds `max-w`.
+        ;; Replaces tabs with 4 spaces and CR/LF line breaks with spaces so
+        ;; single-line widgets and `draw-box` borders align with `str-display-width`.
+        sanitize-line :: String -> String
+        sanitize-line = s -> s
+            |> str-replace "\r\n" " "
+            |> str-replace "\n" " "
+            |> str-replace "\r" " "
+            |> str-replace "\t" "    "
+
+        ;;; Truncates UTF-8 `text` cleanly at UAX #29 grapheme boundaries so its
+        ;;; terminal display width (`str-display-width`) never exceeds `max-w`,
+        ;;; preserving ANSI CSI/OSC/ESC sequences zero-width, closing any open
+        ;;; OSC 8 hyperlink with `\x1B]8;;\x07\x1B[0m`, and appending an SGR
+        ;;; reset (`\x1B[0m`) whenever styling was active before truncation.
         truncate-width :: Int -> String -> String
         truncate-width = max-w text -> if max-w <= 0 do
             ""
         else if str-display-width text <= max-w do
             text
-        else
-            clusters = str-graphemes (str-scrub-ansi text)
-            go = (rem, used, acc) -> match rem do
-                | [] -> acc
+        else if not (str-contains "\x1B" text) do
+            go-plain = (rem, used, acc) -> match rem do
+                | [] -> str-concat (list-reverse acc)
                 | [g, ..tail] -> do
                     gw = str-display-width g
                     if used + gw > max-w do
-                        acc
+                        str-concat (list-reverse acc)
                     else
-                        go (tail, used + gw, acc ~ g)
+                        go-plain (tail, used + gw, [g, ..acc])
                     end
                 end
             end
-            go (clusters, 0, "")
+            go-plain (str-graphemes text, 0, [])
+        else
+            ansi-matches = regex-find-all /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <[\x40..\x7E]> | \e ']' .*? [ '\x07' | '\e\\' ] | \e ./ text
+            total-len = str-byte-len text
+            next-osc8 = (seq, was-open) -> if not (str-starts-with "\x1B]8;" seq) do
+                was-open
+            else
+                n = str-byte-len seq
+                end-idx = if str-ends-with "\x1B\\" seq do
+                    n - 2
+                else if str-ends-with "\x07" seq do
+                    n - 1
+                else
+                    n
+                end
+                body = option-or "" (str-byte-slice-opt 4 end-idx seq)
+                match str-split ";" body do
+                    | [_, ""] -> false
+                    | [_, ..rest] -> not (is-empty rest)
+                    | _ -> false
+                end
+            end
+            flush-pending = (rem, acc, osc8-open) -> match rem do
+                | [] -> (acc, osc8-open)
+                | [seq, ..tail] ->
+                    flush-pending (tail, [seq, ..acc], next-osc8 (seq, osc8-open))
+            end
+            finish = (acc, emitted-ansi, osc8-open) -> do
+                out = if osc8-open do
+                    ["\x1B]8;;\x07\x1B[0m", ..acc]
+                else if emitted-ansi do
+                    ["\x1B[0m", ..acc]
+                else
+                    acc
+                end
+                str-concat (list-reverse out)
+            end
+            take-plain = (clusters, used, acc, pending, emitted-ansi, osc8-open) -> match clusters do
+                | [] -> (false, used, acc, pending, emitted-ansi, osc8-open)
+                | [g, ..tail] -> do
+                    gw = str-display-width g
+                    if used + gw > max-w do
+                        (true, used, acc, pending, emitted-ansi, osc8-open)
+                    else if is-empty pending do
+                        take-plain (tail, used + gw, [g, ..acc], [], emitted-ansi, osc8-open)
+                    else
+                        (flushed-acc, next-open) =
+                            flush-pending (list-reverse pending, acc, osc8-open)
+                        take-plain (tail, used + gw, [g, ..flushed-acc], [], true, next-open)
+                    end
+                end
+            end
+            walk = (cursor, rem-matches, used, acc, pending, emitted-ansi, osc8-open) -> match rem-matches do
+                | [] -> do
+                    tail-seg = option-or "" (str-byte-slice-opt cursor total-len text)
+                    (_, _, final-acc, _, final-ansi, final-open) =
+                        take-plain (str-graphemes tail-seg, used, acc, pending, emitted-ansi, osc8-open)
+                    finish (final-acc, final-ansi, final-open)
+                end
+                | [m, ..more] -> do
+                    seg-start = max cursor m.start
+                    next-cursor = max seg-start m.end
+                    plain-seg = option-or "" (str-byte-slice-opt cursor seg-start text)
+                    (stopped, next-used, next-acc, next-pending, next-ansi, next-open) =
+                        take-plain (str-graphemes plain-seg, used, acc, pending, emitted-ansi, osc8-open)
+                    if stopped or next-used >= max-w do
+                        finish (next-acc, next-ansi, next-open)
+                    else
+                        walk (next-cursor, more, next-used, next-acc, [m.text, ..next-pending], next-ansi, next-open)
+                    end
+                end
+            end
+            walk (0, ansi-matches, 0, [], [], false, false)
         end
 
         ;;; Pads `text` on the right with spaces to terminal display width `width`.
@@ -232,14 +315,21 @@ std = mod do
         draw-box :: Int -> String -> List[String] -> String
         draw-box = width title lines -> do
             inner = max 2 (width - 2)
-            top = if str-is-empty title do
+            clean-title = sanitize-line title
+            title-budget = inner - 2
+            top = if str-is-empty clean-title or title-budget <= 0 do
                 "┌" ~ (str-repeat inner "─") ~ "┐"
             else
-                label = " " ~ (truncate-width (max 1 (inner - 2)) title) ~ " "
-                rem = max 0 (inner - str-display-width label)
-                "┌" ~ label ~ (str-repeat rem "─") ~ "┐"
+                clipped = truncate-width title-budget clean-title
+                if str-is-empty clipped do
+                    "┌" ~ (str-repeat inner "─") ~ "┐"
+                else
+                    label = " " ~ clipped ~ " "
+                    rem = max 0 (inner - str-display-width label)
+                    "┌" ~ label ~ (str-repeat rem "─") ~ "┐"
+                end
             end
-            body = map (line -> "│" ~ (pad-right inner line) ~ "│") lines
+            body = map (line -> "│" ~ (pad-right inner (sanitize-line line)) ~ "│") lines
             bot = "└" ~ (str-repeat inner "─") ~ "┘"
             str-join "\n" ([top] ++ body ++ [bot])
         end
@@ -288,11 +378,12 @@ std = mod do
         ;;; Renders a Unicode progress bar (`[████░░░░] 50%`) of bar width `bar-width`.
         render-progress :: Int -> Int -> Int -> String
         render-progress = bar-width done total -> do
+            safe-width = max 0 bar-width
             safe-total = max 1 total
             clamped = clamp 0 safe-total done
-            filled = (clamped * bar-width) / safe-total
+            filled = (clamped * safe-width) / safe-total
             pct = (clamped * 100) / safe-total
-            "[${str-repeat filled "█"}${str-repeat (max 0 (bar-width - filled)) "░"}] ${pct}%"
+            "[${str-repeat filled "█"}${str-repeat (max 0 (safe-width - filled)) "░"}] ${pct}%"
         end
 
         ;;; Pure Elm-architecture TUI event loop: renders `view state` via `Term-Write`,

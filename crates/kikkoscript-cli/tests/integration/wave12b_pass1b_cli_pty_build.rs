@@ -561,7 +561,16 @@ run-plan = tag -> do
                             end
                             | Err _ -> false
                         end
-                        body = render-plan tag seed ~ "|caps=" ~ str-join "," caps ~ "|big=" ~ to-string big-capped ~ "|env=" ~ to-string env-ok
+                        path-override-denied = match exec-proc (Proc-Req {{
+                            ..default-proc,
+                            argv = ["{env}"],
+                            cwd = Some repo-path,
+                            env = Some {{ "PATH" "/tmp/kk-denied-path" }},
+                        }}) do
+                            | Err (Proc-Denied _) -> true
+                            | _ -> false
+                        end
+                        body = render-plan tag seed ~ "|caps=" ~ str-join "," caps ~ "|big=" ~ to-string big-capped ~ "|env=" ~ to-string (env-ok and path-override-denied)
                         match dir-write-bytes-sync out "plan.txt" (bytes-from-str body) do
                             | Err e -> Err e
                             | Ok () -> Ok body
@@ -694,7 +703,6 @@ assert-eq mocked (["out", "repo"], Err "mock-denied-repo", Err "missing:other")
             "--ro-dir",
             &format!("repo={}", repo.display()),
             &format!("--rw-dir=out={}", out_build.display()),
-            "--",
             "--tag",
             "build-mode",
         ])
@@ -876,6 +884,7 @@ ok-unwrap (dir-read-file repo "msg.txt")
         &["--allow-exec=cat"],
         &["--allow-exec-interactive=less"],
         &["--allow-exec-env=LC_ALL"],
+        &["--allow-exec-env-override=CARGO_TARGET_DIR"],
         &[&rw_arg],
         &[&mk_arg],
         &["--allow-tcp=127.0.0.1:443"],
@@ -939,34 +948,49 @@ ok-unwrap (dir-read-file repo "msg.txt")
         );
     }
 
-    // Forbidden `--allow-exec-env` keys fail closed on `kk run` end-to-end.
+    // Tier 1 hard-forbidden `--allow-exec-env` and `--allow-exec-env-override`
+    // keys fail closed on `kk run` end-to-end.
     for bad_key in [
         "LD_PRELOAD",
         "PROMPT_COMMAND",
         "RESOLV_HOST_CONF",
-        "NIX_CONFIG",
+        "GIT_SSH_COMMAND",
+        "GLIBC_TUNABLES",
+        "KK_CACHE_DIR",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTFLAGS",
         "NODE_OPTIONS",
         "PYTHONSTARTUP",
         "RUSTC_WRAPPER",
+        "RUSTDOC",
         "OPENSSL_CONF",
+        "PAGER",
+        "EDITOR",
+        "SHELL",
+        "NIX_USER_CONF_FILES",
+        "GIT_TRACE",
     ] {
-        let out = Command::new(kk_bin())
-            .args(["run", &format!("--allow-exec-env={}", bad_key)])
-            .arg(&script)
-            .output()
-            .expect("spawn kk");
-        assert!(
-            !out.status.success(),
-            "`kk run --allow-exec-env={}` unexpectedly succeeded:\n{}",
-            bad_key,
-            combined_output(&out)
-        );
-        assert!(
-            combined_output(&out).contains("Forbidden subprocess environment key"),
-            "expected forbidden exec-env error for {}, got:\n{}",
-            bad_key,
-            combined_output(&out)
-        );
+        for flag in ["--allow-exec-env", "--allow-exec-env-override"] {
+            let out = Command::new(kk_bin())
+                .args(["run", &format!("{}={}", flag, bad_key)])
+                .arg(&script)
+                .output()
+                .expect("spawn kk");
+            assert!(
+                !out.status.success(),
+                "`kk run {}={}` unexpectedly succeeded:\n{}",
+                flag,
+                bad_key,
+                combined_output(&out)
+            );
+            assert!(
+                combined_output(&out).contains("Forbidden subprocess environment key"),
+                "expected forbidden exec-env error for {}={}, got:\n{}",
+                flag,
+                bad_key,
+                combined_output(&out)
+            );
+        }
     }
 
     let _ = fs::remove_dir_all(&base);

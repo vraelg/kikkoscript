@@ -3,6 +3,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use kikkoscript::{
@@ -10,18 +11,22 @@ use kikkoscript::{
         bytecode::MAX_BYTECODE_BYTES,
         sha256::{ct_eq, Sha256},
     },
+    host::validate_temp_base_dir,
     ii::{self, IIValue},
-    kernel::{Exec, ExecInteractive, ExecProc, ExecShell, ProcError, ProcOutput},
-    Data, Edition, Host, HostBytecode, HostError, ModuleCache, SANDBOX_MAX_READ_BYTES,
+    Data, Edition, Host, HostBytecode, HostError, Module, ModuleCache, SANDBOX_MAX_FRAMES,
+    SANDBOX_MAX_READ_BYTES,
 };
 
 use crate::{
     cache::PersistentCache,
-    cli::{parse_named_dir, validate_exec_env_key, BuildMode, BuildOpts, BuildProfile, MAX_CLI_IO_BYTES},
+    cli::{
+        parse_named_dir, validate_cli_exec_program, validate_exec_env_key, BuildMode, BuildOpts,
+        BuildProfile, MAX_CLI_IO_BYTES,
+    },
     deps::{self, ResolveOptions},
     manifest::{
         select_run_target, validate_host_port_entry, write_bytes_atomic_excl, BuildProfileConfig,
-        TargetKind, WorkspaceContext,
+        Manifest, TargetKind, WorkspaceContext,
     },
     run::{enforce_forbid_root, validate_cli_dir, PerCallStdin, CLI_MAX_PASSWORD_BYTES},
     status::Status,
@@ -47,6 +52,126 @@ const FOOTER_V2_LEN: usize = 56;
 const MAX_META_II_BYTES: usize = 64 * 1024;
 const PURE_DEFAULT_STEP_BUDGET: usize = 5_000_000;
 
+/// Writable `.data` sentinel patched from `0x00` to `0x01` by `kk build` when
+/// emitting a self-extracting `KKBEXEC2` standalone executable.
+///
+/// If a standalone executable is later stripped (`strip`), truncated, or run
+/// without `/proc/self/exe`, `is_standalone_sentinel_set()` still returns
+/// `true`, forcing `try_run_embedded_executable()` to fail closed with exit
+/// status 1 rather than falling through to the interactive `kk` CLI.
+static STANDALONE_SENTINEL: [AtomicU8; 24] = [
+    AtomicU8::new(0x9b),
+    AtomicU8::new(0x4c),
+    AtomicU8::new(0xe7),
+    AtomicU8::new(0x13),
+    AtomicU8::new(0xa8),
+    AtomicU8::new(0x6d),
+    AtomicU8::new(0xf2),
+    AtomicU8::new(0x35),
+    AtomicU8::new(0x81),
+    AtomicU8::new(0x5e),
+    AtomicU8::new(0xc4),
+    AtomicU8::new(0x29),
+    AtomicU8::new(0xd6),
+    AtomicU8::new(0x7a),
+    AtomicU8::new(0xb0),
+    AtomicU8::new(0x0f),
+    AtomicU8::new(0xe1),
+    AtomicU8::new(0x43),
+    AtomicU8::new(0x98),
+    AtomicU8::new(0x2d),
+    AtomicU8::new(0x67),
+    AtomicU8::new(0xbc),
+    AtomicU8::new(0x54),
+    AtomicU8::new(0x00),
+];
+
+const STANDALONE_SENTINEL_XOR_MASK: u8 = 0xa5;
+const STANDALONE_SENTINEL_NEEDLE_XOR: [u8; 24] = [
+    0x9b ^ 0xa5,
+    0x4c ^ 0xa5,
+    0xe7 ^ 0xa5,
+    0x13 ^ 0xa5,
+    0xa8 ^ 0xa5,
+    0x6d ^ 0xa5,
+    0xf2 ^ 0xa5,
+    0x35 ^ 0xa5,
+    0x81 ^ 0xa5,
+    0x5e ^ 0xa5,
+    0xc4 ^ 0xa5,
+    0x29 ^ 0xa5,
+    0xd6 ^ 0xa5,
+    0x7a ^ 0xa5,
+    0xb0 ^ 0xa5,
+    0x0f ^ 0xa5,
+    0xe1 ^ 0xa5,
+    0x43 ^ 0xa5,
+    0x98 ^ 0xa5,
+    0x2d ^ 0xa5,
+    0x67 ^ 0xa5,
+    0xbc ^ 0xa5,
+    0x54 ^ 0xa5,
+    STANDALONE_SENTINEL_XOR_MASK,
+];
+
+fn standalone_sentinel_needle() -> [u8; 24] {
+    let mask = std::hint::black_box(STANDALONE_SENTINEL_XOR_MASK);
+    let mut out = [0u8; 24];
+    for (i, b) in STANDALONE_SENTINEL_NEEDLE_XOR.iter().enumerate() {
+        out[i] = b ^ mask;
+    }
+    out
+}
+
+fn is_standalone_sentinel_set() -> bool {
+    // Reference the full 24-byte array and keep a compiler-opaque store site so
+    // neither LTO nor `--gc-sections` can shrink, fold, or move the sentinel
+    // into read-only memory.
+    let sentinel = std::hint::black_box(&STANDALONE_SENTINEL);
+    if std::hint::black_box(false) {
+        sentinel[23].store(0x01, Ordering::Relaxed);
+    }
+    sentinel[23].load(Ordering::Acquire) != 0
+}
+
+fn patch_standalone_sentinel(bundle: &mut [u8]) -> Result<(), String> {
+    // Retain `STANDALONE_SENTINEL` even in binaries (such as `cargo test`)
+    // whose entry point does not invoke `try_run_embedded_executable`.
+    let _ = std::hint::black_box(is_standalone_sentinel_set());
+    let needle = standalone_sentinel_needle();
+    if bundle.len() < needle.len() {
+        return Err(
+            "Unable to locate standalone fail-closed sentinel in base `kk` executable".to_string(),
+        );
+    }
+    let mut match_offset: Option<usize> = None;
+    let mut match_count: usize = 0;
+    let last = bundle.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last {
+        if bundle[i..i + needle.len()] == needle {
+            match_offset = Some(i);
+            match_count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    match (match_count, match_offset) {
+        (1, Some(off)) => {
+            bundle[off + 23] = 0x01;
+            Ok(())
+        }
+        (0, _) => Err(
+            "Unable to locate standalone fail-closed sentinel in base `kk` executable".to_string(),
+        ),
+        (n, _) => Err(format!(
+            "Expected exactly 1 standalone fail-closed sentinel in base `kk` executable, found {}",
+            n
+        )),
+    }
+}
+
 /// Effective least-privilege capability policy embedded into standalone
 /// binaries (`KKBEXEC2`) and `--emit-rust` wrappers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +181,7 @@ pub struct BuildCapabilities {
     pub allow_exec: Vec<String>,
     pub allow_exec_interactive: Vec<String>,
     pub allow_exec_env: Vec<String>,
+    pub allow_exec_env_override: Vec<String>,
     pub allow_env: Vec<String>,
     pub allow_tcp: Vec<(String, u16)>,
     pub allow_clock: bool,
@@ -64,9 +190,13 @@ pub struct BuildCapabilities {
     pub allow_ro_dir: bool,
     pub allow_rw_dir: bool,
     pub allow_shell: bool,
+    pub allow_par: bool,
+    pub max_par_threads: Option<usize>,
     pub max_io_bytes: Option<usize>,
     pub step_budget: Option<usize>,
     pub memory_budget: Option<usize>,
+    pub max_frames: Option<usize>,
+    pub exec_timeout_ms: Option<u64>,
 }
 
 impl BuildCapabilities {
@@ -78,6 +208,7 @@ impl BuildCapabilities {
                 allow_exec: Vec::new(),
                 allow_exec_interactive: Vec::new(),
                 allow_exec_env: Vec::new(),
+                allow_exec_env_override: Vec::new(),
                 allow_env: Vec::new(),
                 allow_tcp: Vec::new(),
                 allow_clock: false,
@@ -86,9 +217,13 @@ impl BuildCapabilities {
                 allow_ro_dir: false,
                 allow_rw_dir: false,
                 allow_shell: false,
+                allow_par: false,
+                max_par_threads: None,
                 max_io_bytes: None,
                 step_budget: Some(PURE_DEFAULT_STEP_BUDGET),
                 memory_budget: Some(kikkoscript::SANDBOX_MEMORY_BUDGET),
+                max_frames: Some(SANDBOX_MAX_FRAMES),
+                exec_timeout_ms: None,
             },
             BuildProfile::Cli => Self {
                 profile,
@@ -96,6 +231,7 @@ impl BuildCapabilities {
                 allow_exec: Vec::new(),
                 allow_exec_interactive: Vec::new(),
                 allow_exec_env: Vec::new(),
+                allow_exec_env_override: Vec::new(),
                 allow_env: Vec::new(),
                 allow_tcp: Vec::new(),
                 allow_clock: true,
@@ -104,9 +240,13 @@ impl BuildCapabilities {
                 allow_ro_dir: false,
                 allow_rw_dir: false,
                 allow_shell: false,
+                allow_par: false,
+                max_par_threads: None,
                 max_io_bytes: None,
                 step_budget: None,
                 memory_budget: None,
+                max_frames: None,
+                exec_timeout_ms: None,
             },
             BuildProfile::Script => Self {
                 profile,
@@ -114,6 +254,7 @@ impl BuildCapabilities {
                 allow_exec: Vec::new(),
                 allow_exec_interactive: Vec::new(),
                 allow_exec_env: Vec::new(),
+                allow_exec_env_override: Vec::new(),
                 allow_env: Vec::new(),
                 allow_tcp: Vec::new(),
                 allow_clock: true,
@@ -122,24 +263,31 @@ impl BuildCapabilities {
                 allow_ro_dir: false,
                 allow_rw_dir: false,
                 allow_shell: false,
+                allow_par: false,
+                max_par_threads: None,
                 max_io_bytes: None,
                 step_budget: None,
                 memory_budget: None,
+                max_frames: None,
+                exec_timeout_ms: None,
             },
         }
     }
 
-    /// Merges optional `[build]` manifest defaults with explicit CLI flags.
+    /// Merges optional `[build]` (or per-`[[bin]]`) manifest defaults with
+    /// explicit CLI flags.
     ///
-    /// Security: untrusted `Umibudo.toml` `[build]` tables NEVER silently
+    /// Security: untrusted `Umibudo.toml` capability tables NEVER silently
     /// escalate capabilities (`profile = "script"`, `allow-shell`, `allow-exec`,
-    /// `allow-exec-interactive`, `allow-exec-env`, `allow-env`, `allow-tcp`,
-    /// `allow-mktemp = true`, `allow-clock = true`, `allow-term = true`,
-    /// `allow-ro-dir = true`, `allow-rw-dir = true`, or raising `max-io-bytes`
-    /// above `SANDBOX_MAX_READ_BYTES`) unless the user explicitly passes
-    /// `--trust-manifest-caps` on the CLI (and never when `--profile pure` /
-    /// `--profile sandbox` is set). Security restrictions (`forbid-root = true`,
-    /// disabling clock/mktemp, or lowering `max-io-bytes`) are always honored.
+    /// `allow-exec-interactive`, `allow-exec-env`, `allow-exec-env-override`,
+    /// `allow-env`, `allow-tcp`, `allow-mktemp = true`, `allow-clock = true`,
+    /// `allow-term = true`, `allow-ro-dir = true`, `allow-rw-dir = true`,
+    /// `allow-par = true`, `max-par-threads`, `exec-timeout-ms`, or raising
+    /// `max-io-bytes` above `SANDBOX_MAX_READ_BYTES`) unless the user explicitly
+    /// passes `--trust-manifest-caps` on the CLI (and never when
+    /// `--profile pure` / `--profile sandbox` is set). Security restrictions
+    /// (`forbid-root = true`, disabling clock/mktemp/par, or lowering budgets)
+    /// are always honored.
     pub fn resolve(
         manifest_cfg: Option<&BuildProfileConfig>,
         opts: &BuildOpts,
@@ -184,14 +332,25 @@ impl BuildCapabilities {
             // (and never under `--profile pure`). Narrowing grants (`false`)
             // and tighter resource budgets are always honored.
             if trust_manifest {
-                caps.allow_exec.extend(cfg.allow_exec.iter().cloned());
-                caps.allow_exec_interactive
-                    .extend(cfg.allow_exec_interactive.iter().cloned());
-                caps.allow_exec_env
-                    .extend(cfg.allow_exec_env.iter().cloned());
-                caps.allow_env.extend(cfg.allow_env.iter().cloned());
-                for raw in &cfg.allow_tcp {
-                    caps.allow_tcp.push(validate_host_port_entry(raw)?);
+                if let Some(ref list) = cfg.allow_exec {
+                    caps.allow_exec.extend(list.iter().cloned());
+                }
+                if let Some(ref list) = cfg.allow_exec_interactive {
+                    caps.allow_exec_interactive.extend(list.iter().cloned());
+                }
+                if let Some(ref list) = cfg.allow_exec_env {
+                    caps.allow_exec_env.extend(list.iter().cloned());
+                }
+                if let Some(ref list) = cfg.allow_exec_env_override {
+                    caps.allow_exec_env_override.extend(list.iter().cloned());
+                }
+                if let Some(ref list) = cfg.allow_env {
+                    caps.allow_env.extend(list.iter().cloned());
+                }
+                if let Some(ref list) = cfg.allow_tcp {
+                    for raw in list {
+                        caps.allow_tcp.push(validate_host_port_entry(raw)?);
+                    }
                 }
                 if let Some(v) = cfg.allow_clock {
                     caps.allow_clock = v;
@@ -211,12 +370,24 @@ impl BuildCapabilities {
                 if let Some(v) = cfg.allow_shell {
                     caps.allow_shell = v;
                 }
+                if let Some(v) = cfg.allow_par {
+                    caps.allow_par = v;
+                }
+                if let Some(v) = cfg.max_par_threads {
+                    caps.max_par_threads = Some(v);
+                }
+                if let Some(v) = cfg.exec_timeout_ms {
+                    caps.exec_timeout_ms = Some(v);
+                }
             } else {
                 if cfg.allow_clock == Some(false) {
                     caps.allow_clock = false;
                 }
                 if cfg.allow_mktemp == Some(false) {
                     caps.allow_mktemp = false;
+                }
+                if cfg.allow_par == Some(false) {
+                    caps.allow_par = false;
                 }
             }
             if let Some(v) = cfg.max_io_bytes {
@@ -242,6 +413,12 @@ impl BuildCapabilities {
                     _ => v,
                 });
             }
+            if let Some(v) = cfg.max_frames {
+                caps.max_frames = Some(match caps.max_frames {
+                    Some(existing) if profile == BuildProfile::Pure => existing.min(v),
+                    _ => v,
+                });
+            }
         }
 
         if opts.forbid_root {
@@ -252,6 +429,8 @@ impl BuildCapabilities {
             .extend(opts.allow_exec_interactive.iter().cloned());
         caps.allow_exec_env
             .extend(opts.allow_exec_env.iter().cloned());
+        caps.allow_exec_env_override
+            .extend(opts.allow_exec_env_override.iter().cloned());
         caps.allow_env.extend(opts.allow_env.iter().cloned());
         caps.allow_tcp.extend(opts.allow_tcp.iter().cloned());
         if let Some(v) = opts.allow_clock {
@@ -272,6 +451,12 @@ impl BuildCapabilities {
         if opts.allow_shell {
             caps.allow_shell = true;
         }
+        if opts.allow_par {
+            caps.allow_par = true;
+        }
+        if let Some(v) = opts.max_par_threads {
+            caps.max_par_threads = Some(v);
+        }
         if let Some(v) = opts.max_io_bytes {
             caps.max_io_bytes = Some(v);
         }
@@ -280,6 +465,12 @@ impl BuildCapabilities {
         }
         if let Some(v) = opts.memory_budget {
             caps.memory_budget = Some(v);
+        }
+        if let Some(v) = opts.max_frames {
+            caps.max_frames = Some(v);
+        }
+        if let Some(v) = opts.exec_timeout_ms {
+            caps.exec_timeout_ms = Some(v);
         }
 
         caps.dedup_and_validate()?;
@@ -293,6 +484,8 @@ impl BuildCapabilities {
         self.allow_exec_interactive.dedup();
         self.allow_exec_env.sort();
         self.allow_exec_env.dedup();
+        self.allow_exec_env_override.sort();
+        self.allow_exec_env_override.dedup();
         self.allow_env.sort();
         self.allow_env.dedup();
         self.allow_tcp.sort();
@@ -303,16 +496,20 @@ impl BuildCapabilities {
                 || !self.allow_exec.is_empty()
                 || !self.allow_exec_interactive.is_empty()
                 || !self.allow_exec_env.is_empty()
+                || !self.allow_exec_env_override.is_empty()
                 || !self.allow_env.is_empty()
                 || !self.allow_tcp.is_empty()
                 || self.allow_clock
                 || self.allow_mktemp
                 || self.allow_term
                 || self.allow_ro_dir
-                || self.allow_rw_dir)
+                || self.allow_rw_dir
+                || self.allow_par
+                || self.max_par_threads.is_some()
+                || self.exec_timeout_ms.is_some())
         {
             return Err(
-                "Profile `pure` forbids OS capabilities (`--allow-shell`, `--allow-exec`, `--allow-exec-interactive`, `--allow-exec-env`, `--allow-env`, `--allow-tcp`, `--allow-clock`, `--allow-mktemp`, `--allow-term`, `--allow-ro-dir`, `--allow-rw-dir`); use `--profile cli` or `--profile script`"
+                "Profile `pure` forbids OS capabilities (`--allow-shell`, `--allow-exec`, `--allow-exec-interactive`, `--allow-exec-env`, `--allow-exec-env-override`, `--allow-env`, `--allow-tcp`, `--allow-clock`, `--allow-mktemp`, `--allow-term`, `--allow-ro-dir`, `--allow-rw-dir`, `--allow-par`, `--max-par-threads`, `--exec-timeout-ms`); use `--profile cli` or `--profile script`"
                     .to_string(),
             );
         }
@@ -328,19 +525,15 @@ impl BuildCapabilities {
             );
         }
         for prog in &self.allow_exec {
-            if prog.trim().is_empty() || prog.contains(['\0', '\n', '\r']) {
-                return Err(format!("Invalid executable allowlist entry `{}`", prog));
-            }
+            validate_cli_exec_program(prog)?;
         }
         for prog in &self.allow_exec_interactive {
-            if prog.trim().is_empty() || prog.contains(['\0', '\n', '\r']) {
-                return Err(format!(
-                    "Invalid interactive executable allowlist entry `{}`",
-                    prog
-                ));
-            }
+            validate_cli_exec_program(prog)?;
         }
         for key in &self.allow_exec_env {
+            validate_exec_env_key(key)?;
+        }
+        for key in &self.allow_exec_env_override {
             validate_exec_env_key(key)?;
         }
         for key in &self.allow_env {
@@ -352,6 +545,14 @@ impl BuildCapabilities {
             if host.trim().is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7f) || *port == 0
             {
                 return Err(format!("Invalid TCP endpoint `{}:{}`", host, port));
+            }
+        }
+        if let Some(threads) = self.max_par_threads {
+            if threads == 0 || i64::try_from(threads).is_err() {
+                return Err(format!(
+                    "`--max-par-threads` must be between 1 and {}",
+                    i64::MAX
+                ));
             }
         }
         if let Some(bytes) = self.max_io_bytes {
@@ -371,6 +572,19 @@ impl BuildCapabilities {
             if mem == 0 || i64::try_from(mem).is_err() {
                 return Err(format!(
                     "`--memory-budget` must be between 1 and {}",
+                    i64::MAX
+                ));
+            }
+        }
+        if let Some(frames) = self.max_frames {
+            if frames == 0 || i64::try_from(frames).is_err() {
+                return Err(format!("`--max-frames` must be between 1 and {}", i64::MAX));
+            }
+        }
+        if let Some(ms) = self.exec_timeout_ms {
+            if ms == 0 || i64::try_from(ms).is_err() {
+                return Err(format!(
+                    "`--exec-timeout-ms` must be between 1 and {}",
                     i64::MAX
                 ));
             }
@@ -420,6 +634,15 @@ impl BuildCapabilities {
             ),
         );
         m.insert(
+            kw("allow-exec-env-override"),
+            IIValue::List(
+                self.allow_exec_env_override
+                    .iter()
+                    .map(|s| IIValue::Str(s.clone()))
+                    .collect(),
+            ),
+        );
+        m.insert(
             kw("allow-env"),
             IIValue::List(
                 self.allow_env
@@ -443,6 +666,18 @@ impl BuildCapabilities {
         m.insert(kw("allow-ro-dir"), IIValue::Bool(self.allow_ro_dir));
         m.insert(kw("allow-rw-dir"), IIValue::Bool(self.allow_rw_dir));
         m.insert(kw("allow-shell"), IIValue::Bool(self.allow_shell));
+        m.insert(kw("allow-par"), IIValue::Bool(self.allow_par));
+        m.insert(
+            kw("max-par-threads"),
+            match self.max_par_threads {
+                Some(n) => {
+                    let v = i64::try_from(n)
+                        .map_err(|_| format!("`--max-par-threads` exceeds {}", i64::MAX))?;
+                    IIValue::Some(Box::new(IIValue::Int(v)))
+                }
+                None => IIValue::None,
+            },
+        );
         m.insert(
             kw("max-io-bytes"),
             match self.max_io_bytes {
@@ -476,6 +711,28 @@ impl BuildCapabilities {
                 None => IIValue::None,
             },
         );
+        m.insert(
+            kw("max-frames"),
+            match self.max_frames {
+                Some(n) => {
+                    let v = i64::try_from(n)
+                        .map_err(|_| format!("`--max-frames` exceeds {}", i64::MAX))?;
+                    IIValue::Some(Box::new(IIValue::Int(v)))
+                }
+                None => IIValue::None,
+            },
+        );
+        m.insert(
+            kw("exec-timeout-ms"),
+            match self.exec_timeout_ms {
+                Some(n) => {
+                    let v = i64::try_from(n)
+                        .map_err(|_| format!("`--exec-timeout-ms` exceeds {}", i64::MAX))?;
+                    IIValue::Some(Box::new(IIValue::Int(v)))
+                }
+                None => IIValue::None,
+            },
+        );
         let text = ii::stringify(&IIValue::Map(m));
         Ok(text.into_bytes())
     }
@@ -501,6 +758,7 @@ impl BuildCapabilities {
             "allow-exec",
             "allow-exec-interactive",
             "allow-exec-env",
+            "allow-exec-env-override",
             "allow-env",
             "allow-tcp",
             "allow-clock",
@@ -509,9 +767,13 @@ impl BuildCapabilities {
             "allow-ro-dir",
             "allow-rw-dir",
             "allow-shell",
+            "allow-par",
+            "max-par-threads",
             "max-io-bytes",
             "step-budget",
             "memory-budget",
+            "max-frames",
+            "exec-timeout-ms",
         ];
         for k in m.keys() {
             let IIValue::Keyword(ks) = k else {
@@ -573,11 +835,25 @@ impl BuildCapabilities {
                 _ => Err(format!("Missing embedded option `:{}`", key)),
             }
         };
+        let parse_opt_u64 = |key: &str, required: bool| -> Result<Option<u64>, String> {
+            match m.get(&kw(key)) {
+                Some(IIValue::None) => Ok(None),
+                Some(IIValue::Some(inner)) => match inner.as_ref() {
+                    IIValue::Int(n) if *n > 0 => {
+                        u64::try_from(*n).map(Some).map_err(|_| format!("Invalid `:{}`", key))
+                    }
+                    _ => Err(format!("Invalid positive integer for `:{}`", key)),
+                },
+                None if !required => Ok(None),
+                _ => Err(format!("Missing embedded option `:{}`", key)),
+            }
+        };
 
         let forbid_root = parse_bool("forbid-root", false)?;
         let allow_exec = parse_str_list("allow-exec", true)?;
         let allow_exec_interactive = parse_str_list("allow-exec-interactive", false)?;
         let allow_exec_env = parse_str_list("allow-exec-env", false)?;
+        let allow_exec_env_override = parse_str_list("allow-exec-env-override", false)?;
         let allow_env = parse_str_list("allow-env", true)?;
         let raw_tcp = parse_str_list("allow-tcp", true)?;
         let mut allow_tcp = Vec::with_capacity(raw_tcp.len());
@@ -590,9 +866,13 @@ impl BuildCapabilities {
         let allow_ro_dir = parse_bool("allow-ro-dir", false)?;
         let allow_rw_dir = parse_bool("allow-rw-dir", false)?;
         let allow_shell = parse_bool("allow-shell", true)?;
+        let allow_par = parse_bool("allow-par", false)?;
+        let max_par_threads = parse_opt_usize("max-par-threads", false)?;
         let max_io_bytes = parse_opt_usize("max-io-bytes", false)?;
         let step_budget = parse_opt_usize("step-budget", true)?;
         let memory_budget = parse_opt_usize("memory-budget", true)?;
+        let max_frames = parse_opt_usize("max-frames", false)?;
+        let exec_timeout_ms = parse_opt_u64("exec-timeout-ms", false)?;
 
         let mut caps = Self {
             profile,
@@ -600,6 +880,7 @@ impl BuildCapabilities {
             allow_exec,
             allow_exec_interactive,
             allow_exec_env,
+            allow_exec_env_override,
             allow_env,
             allow_tcp,
             allow_clock,
@@ -608,9 +889,13 @@ impl BuildCapabilities {
             allow_ro_dir,
             allow_rw_dir,
             allow_shell,
+            allow_par,
+            max_par_threads,
             max_io_bytes,
             step_budget,
             memory_budget,
+            max_frames,
+            exec_timeout_ms,
         };
         caps.dedup_and_validate()?;
         Ok(caps)
@@ -637,8 +922,21 @@ struct StandaloneDirBindings {
     script_args: Vec<String>,
 }
 
-/// Peels leading runtime `--ro-dir` / `--rw-dir` capability bindings from
-/// standalone executable arguments when permitted by `caps`.
+/// Peels runtime `--ro-dir` / `--rw-dir` capability bindings from standalone
+/// executable arguments when permitted by `caps`.
+///
+/// Dir-cap flags are peeled ONLY at the leading position before any other
+/// flag or positional, OR immediately after at most one leading bare
+/// subcommand token (not starting with `-`, e.g. `app verify --ro-dir stage=/tmp/work`).
+/// As soon as any other script flag (`-...`) or a second non-dir-cap positional
+/// token is encountered, peeling stops immediately and all remaining arguments
+/// are forwarded verbatim to `Os-Args`.
+///
+/// When `--` is encountered while scanning, peeling stops; `--` is consumed
+/// only when leading dir-cap flags were peeled with no preceding script args
+/// AND no remaining argument after `--` starts with `-` (so `app --ro-dir a=/tmp -- -file`
+/// preserves `-- -file` for `std.cli`, while `app --ro-dir a=/tmp -- subcmd arg`
+/// forwards `["subcmd", "arg"]`).
 ///
 /// When neither `allow_ro_dir` nor `allow_rw_dir` is enabled on the binary,
 /// all arguments are returned untouched for `Os-Args`.
@@ -655,12 +953,22 @@ fn peel_standalone_dir_caps(
     }
     let mut ro_dirs = Vec::new();
     let mut rw_dirs = Vec::new();
+    let mut script_args = Vec::new();
     let mut bound_names: BTreeSet<String> = BTreeSet::new();
+    let mut peeled_any = false;
     let mut i = 0usize;
     while i < argv.len() {
         let arg = argv[i].as_str();
         if arg == "--" {
-            i += 1;
+            let rest = &argv[i + 1..];
+            if peeled_any
+                && script_args.is_empty()
+                && !rest.iter().any(|a| a.starts_with('-'))
+            {
+                script_args.extend(rest.iter().cloned());
+            } else {
+                script_args.extend(argv[i..].iter().cloned());
+            }
             break;
         }
         let (is_rw, inline) = if arg == "--ro-dir" {
@@ -671,7 +979,12 @@ fn peel_standalone_dir_caps(
             (true, None)
         } else if let Some(val) = arg.strip_prefix("--rw-dir=") {
             (true, Some(val))
+        } else if i == 0 && !arg.is_empty() && !arg.starts_with('-') {
+            script_args.push(argv[i].clone());
+            i += 1;
+            continue;
         } else {
+            script_args.extend(argv[i..].iter().cloned());
             break;
         };
         let flag = if is_rw { "--rw-dir" } else { "--ro-dir" };
@@ -722,11 +1035,12 @@ fn peel_standalone_dir_caps(
         } else {
             ro_dirs.push((binding, canon_dir));
         }
+        peeled_any = true;
     }
     Ok(StandaloneDirBindings {
         ro_dirs,
         rw_dirs,
-        script_args: argv[i..].to_vec(),
+        script_args,
     })
 }
 
@@ -734,6 +1048,9 @@ fn peel_standalone_dir_caps(
 ///
 /// Fast path for normal `kk` invocations reads only the last 56 bytes of the
 /// executable and returns `None` immediately when the trailer magic is absent.
+/// When `STANDALONE_SENTINEL` was patched by `kk build`, missing trailers or
+/// `current_exe()` failures always fail closed with exit status `1` instead of
+/// falling through to the interactive `kk` CLI.
 ///
 /// # Platform & Sandbox Caveats
 ///
@@ -748,10 +1065,31 @@ fn peel_standalone_dir_caps(
 /// `kk` binary alongside a separate `.kkb` bundle (`kk build --bytecode` and
 /// `kk run app.kkb`) instead of a self-extracting `KKBEXEC2` executable.
 pub fn try_run_embedded_executable() -> Option<i32> {
-    let exe_path = std::env::current_exe().ok()?;
+    let standalone_mode = is_standalone_sentinel_set();
+    let exe_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            if standalone_mode {
+                Status::fatal().log(&format!(
+                    "Standalone executable cannot locate its own image (`current_exe` failed: {}); refusing to fall back to `kk` CLI",
+                    err
+                ));
+                return Some(1);
+            }
+            return None;
+        }
+    };
     let (payload, caps) = match read_embedded_payload_and_caps(&exe_path) {
         Ok(Some(pair)) => pair,
-        Ok(None) => return None,
+        Ok(None) => {
+            if standalone_mode {
+                Status::fatal().log(
+                    "Standalone executable embedded bytecode trailer is missing or was stripped; refusing to fall back to `kk` CLI",
+                );
+                return Some(1);
+            }
+            return None;
+        }
         Err(err) => {
             Status::fatal().log(&format!(
                 "Embedded standalone executable integrity check failed: {}",
@@ -794,13 +1132,19 @@ pub fn try_run_embedded_executable() -> Option<i32> {
     let mut stderr = io::stderr();
     let mut stdin_reader = PerCallStdin::new();
 
-    let mut host = configure_host_for_caps(
+    let mut host = match configure_host_for_caps(
         &caps,
         dir_bindings,
         &mut stdout,
         &mut stderr,
         &mut stdin_reader,
-    );
+    ) {
+        Ok(host) => host,
+        Err(err) => {
+            Status::fatal().log(&err);
+            return Some(1);
+        }
+    };
 
     match host.run_bytecode(bytecode) {
         Ok(val) => {
@@ -817,13 +1161,22 @@ pub fn try_run_embedded_executable() -> Option<i32> {
     }
 }
 
+const BUILD_EXEC_SHELL_DISABLED_MSG: &str =
+    "Subprocess effect `Exec-Shell` is disabled by this binary's least-privilege build profile (rebuild with `--allow-shell` to opt in)";
+const BUILD_EXEC_DISABLED_MSG: &str =
+    "Subprocess effect `Exec` is disabled by this binary's build profile (rebuild with `--allow-exec=PROG` or `--allow-shell`)";
+const BUILD_EXEC_PROC_DISABLED_MSG: &str =
+    "Subprocess effect `Exec-Proc` is disabled by this binary's build profile (rebuild with `--allow-exec=PROG` or `--allow-shell`)";
+const BUILD_EXEC_INTERACTIVE_DISABLED_MSG: &str =
+    "Subprocess effect `Exec-Interactive` is disabled by this binary's build profile (rebuild with `--allow-exec-interactive=PROG` or `--allow-shell`)";
+
 fn configure_host_for_caps<'a>(
     caps: &BuildCapabilities,
     dir_bindings: StandaloneDirBindings,
     stdout: &'a mut dyn io::Write,
     stderr: &'a mut dyn io::Write,
     stdin_reader: &'a mut dyn io::BufRead,
-) -> Host<'a> {
+) -> Result<Host<'a>, String> {
     let max_io = caps.max_io_bytes.unwrap_or(SANDBOX_MAX_READ_BYTES);
     let mut host = if caps.profile == BuildProfile::Pure {
         Host::sandbox(caps.step_budget.unwrap_or(PURE_DEFAULT_STEP_BUDGET)).with_macros(false)
@@ -836,6 +1189,14 @@ fn configure_host_for_caps<'a>(
     }
     if let Some(mem) = caps.memory_budget {
         host = host.with_memory_budget(mem);
+    }
+    if let Some(frames) = caps.max_frames {
+        let effective = if caps.profile == BuildProfile::Pure {
+            frames.min(SANDBOX_MAX_FRAMES)
+        } else {
+            frames
+        };
+        host = host.with_max_frames(effective);
     }
 
     host = host
@@ -864,6 +1225,13 @@ fn configure_host_for_caps<'a>(
         host = host.with_clock().with_clock_sleep();
     }
 
+    if let Some(threads) = caps.max_par_threads {
+        host = host.with_max_parallel_threads(threads);
+    }
+    if caps.allow_par {
+        host = host.with_par();
+    }
+
     if !caps.allow_env.is_empty() {
         let mut env_map = BTreeMap::new();
         for key in &caps.allow_env {
@@ -872,6 +1240,10 @@ fn configure_host_for_caps<'a>(
             }
         }
         host = host.with_env_map(env_map);
+    }
+
+    if caps.max_io_bytes.is_some() {
+        host = host.with_max_hash_bytes(max_io);
     }
 
     let mut allowed_cwd_roots: Vec<PathBuf> = Vec::new();
@@ -889,20 +1261,30 @@ fn configure_host_for_caps<'a>(
 
     if caps.allow_mktemp {
         let tmp_base = std::env::temp_dir();
-        let canon_tmp = std::fs::canonicalize(&tmp_base).unwrap_or(tmp_base);
-        allowed_cwd_roots.push(canon_tmp.clone());
+        let canon_tmp = validate_temp_base_dir(&tmp_base).map_err(|err| {
+            format!(
+                "Invalid temporary base directory '{}' for `allow-mktemp`: {}",
+                tmp_base.display(),
+                err
+            )
+        })?;
         host = host.with_mktemp_dir_max_bytes(&canon_tmp, max_io);
     }
 
     host = host.with_exec_max_output_bytes(max_io);
+    if let Some(ms) = caps.exec_timeout_ms {
+        host = host.with_exec_timeout(std::time::Duration::from_millis(ms));
+    }
     if !caps.allow_exec_env.is_empty() {
         host = host.with_exec_env_allowlist(caps.allow_exec_env.iter().cloned());
+    }
+    if !caps.allow_exec_env_override.is_empty() {
+        host = host.with_exec_guest_env_allowlist(&caps.allow_exec_env_override);
     }
 
     if caps.allow_shell {
         host = host.with_shell();
     } else if !caps.allow_exec.is_empty() || !caps.allow_exec_interactive.is_empty() {
-        host = host.forbid_shell();
         if allowed_cwd_roots.is_empty() {
             host = host.forbid_exec_explicit_cwd();
         } else {
@@ -912,35 +1294,21 @@ fn configure_host_for_caps<'a>(
             host = host.with_exec_proc_allowlist(caps.allow_exec.iter().cloned());
         } else {
             host = host
-                .on_effect::<Exec, String, _>(|_| {
-                    Err("Subprocess effect `Exec` is disabled by this binary's build profile (rebuild with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-                })
-                .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(|_| {
-                    Err("Subprocess effect `Exec-Proc` is disabled by this binary's build profile (rebuild with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-                });
+                .forbid_exec_with_message(BUILD_EXEC_DISABLED_MSG)
+                .forbid_exec_proc_with_message(BUILD_EXEC_PROC_DISABLED_MSG);
         }
         if !caps.allow_exec_interactive.is_empty() {
             host = host.with_exec_interactive_allowlist(caps.allow_exec_interactive.iter().cloned());
         } else {
-            host = host.on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
-                Err("Subprocess effect `Exec-Interactive` is disabled by this binary's build profile (rebuild with `--allow-exec-interactive=PROG` or `--allow-shell`)".to_string())
-            });
+            host = host.forbid_exec_interactive_with_message(BUILD_EXEC_INTERACTIVE_DISABLED_MSG);
         }
+        host = host.forbid_shell_with_message(BUILD_EXEC_SHELL_DISABLED_MSG);
     } else {
         host = host
-            .forbid_shell()
-            .on_effect::<ExecShell, String, _>(|_| {
-                Err("Subprocess effect `Exec-Shell` is disabled by this binary's least-privilege build profile (rebuild with `--allow-shell` to opt in)".to_string())
-            })
-            .on_effect::<Exec, String, _>(|_| {
-                Err("Subprocess effect `Exec` is disabled by this binary's build profile (rebuild with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-            })
-            .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(|_| {
-                Err("Subprocess effect `Exec-Proc` is disabled by this binary's build profile (rebuild with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-            })
-            .on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
-                Err("Subprocess effect `Exec-Interactive` is disabled by this binary's build profile (rebuild with `--allow-exec-interactive=PROG` or `--allow-shell`)".to_string())
-            });
+            .forbid_shell_with_message(BUILD_EXEC_SHELL_DISABLED_MSG)
+            .forbid_exec_with_message(BUILD_EXEC_DISABLED_MSG)
+            .forbid_exec_proc_with_message(BUILD_EXEC_PROC_DISABLED_MSG)
+            .forbid_exec_interactive_with_message(BUILD_EXEC_INTERACTIVE_DISABLED_MSG);
     }
 
     if !caps.allow_tcp.is_empty() {
@@ -949,7 +1317,7 @@ fn configure_host_for_caps<'a>(
         host = host.forbid_net();
     }
 
-    host
+    Ok(host)
 }
 
 /// Checks if `exe_path` has a valid `KKBEXEC2` (or legacy `KKBEXEC1`) trailer
@@ -1094,7 +1462,71 @@ fn base_exe_len(exe_path: &Path) -> io::Result<u64> {
     Ok(file_len)
 }
 
+fn effective_manifest_build_cfg(
+    manifest: &Manifest,
+    bin_name: Option<&str>,
+) -> Option<BuildProfileConfig> {
+    let base = manifest.build.as_ref();
+    let bin_cfg = bin_name.and_then(|name| {
+        manifest
+            .bins
+            .iter()
+            .find(|b| b.name == name)
+            .and_then(|b| b.build.as_ref())
+    });
+    match (base, bin_cfg) {
+        (Some(b), Some(ov)) => Some(ov.merge_over(b)),
+        (None, Some(ov)) => Some(ov.clone()),
+        (Some(b), None) => Some(b.clone()),
+        (None, None) => None,
+    }
+}
+
+fn compile_module_with_optional_cache(
+    module: &Module,
+    edition: Edition,
+    typecheck: bool,
+    allow_macros: bool,
+    caps: &BuildCapabilities,
+    opts: &BuildOpts,
+    lock_root: &Path,
+) -> Result<HostBytecode, String> {
+    let cache = if caps.profile == BuildProfile::Pure {
+        None
+    } else {
+        crate::cache::resolve_persistent_cache(opts.cache_dir.as_deref(), opts.no_cache, lock_root)?
+    };
+    let fp = format!("build:typecheck={};macros={}", typecheck, allow_macros);
+    let key = PersistentCache::compute_module_tree_key(module, edition, allow_macros, fp.as_bytes());
+    if let Some(ref cache) = cache {
+        if let Some(cached_bc) = cache.load_bytecode(key, false) {
+            return Ok(cached_bc);
+        }
+    }
+
+    let host = Host::new()
+        .with_typecheck(typecheck)
+        .with_macros(allow_macros)
+        .with_edition(edition);
+    let mut mod_cache = ModuleCache::new();
+    let bc = host
+        .compile_module_bytecode_with_cache(module, &mut mod_cache)
+        .map_err(|e| e.to_string())?;
+    if let Some(ref cache) = cache {
+        let _ = cache.store_bytecode(key, &bc);
+        let _ = cache.store_module_interfaces(&mod_cache);
+    }
+    Ok(bc)
+}
+
 fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabilities), String> {
+    if opts.no_cache && opts.cache_dir.is_some() {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk build`".to_string());
+    }
+    if let Some(ref cache_dir) = opts.cache_dir {
+        crate::cache::validate_cache_dir_flag(cache_dir)?;
+    }
+
     let is_file = crate::manifest::classify_cli_target_path(&opts.path)?;
     let typecheck = !opts.no_typecheck;
     if is_file {
@@ -1104,13 +1536,7 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
                     .to_string(),
             );
         }
-        let caps = BuildCapabilities::resolve(None, opts)?;
-        let allow_macros = caps.profile != BuildProfile::Pure;
-        let host = Host::new()
-            .with_typecheck(typecheck)
-            .with_macros(allow_macros);
         let source = crate::manifest::read_source_nofollow_bounded(&opts.path)?;
-        let bc = host.compile_bytecode(source).map_err(|e| e.to_string())?;
         let stem = opts
             .path
             .file_stem()
@@ -1118,6 +1544,62 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
             .filter(|s| !s.is_empty())
             .unwrap_or("app")
             .to_string();
+        if opts.profile != Some(BuildProfile::Pure) {
+            if let Some(pkg_ctx) = crate::doc::discover_single_file_package_context(
+                &opts.path,
+                &source,
+                None,
+                None,
+                "kk build",
+                !opts.offline,
+                opts.locked,
+                false,
+            )? {
+                let matched_bin_name = {
+                    let canon_file = std::fs::canonicalize(&opts.path).ok();
+                    pkg_ctx.member.manifest.bins.iter().find_map(|b| {
+                        let bin_path = pkg_ctx.member.root.join(&b.path);
+                        let canon_bin = std::fs::canonicalize(&bin_path).ok()?;
+                        if canon_file.as_ref() == Some(&canon_bin) {
+                            Some(b.name.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let manifest_cfg =
+                    effective_manifest_build_cfg(&pkg_ctx.member.manifest, matched_bin_name);
+                let caps = BuildCapabilities::resolve(manifest_cfg.as_ref(), opts)?;
+                let allow_macros = caps.profile != BuildProfile::Pure;
+                let bc = if !pkg_ctx.siblings.is_empty() {
+                    let module = Module::from_parts(source, pkg_ctx.siblings);
+                    compile_module_with_optional_cache(
+                        &module,
+                        pkg_ctx.edition,
+                        typecheck,
+                        allow_macros,
+                        &caps,
+                        opts,
+                        &pkg_ctx.ws_ctx.lock_root,
+                    )?
+                } else {
+                    let host = Host::new()
+                        .with_typecheck(typecheck)
+                        .with_macros(allow_macros)
+                        .with_edition(pkg_ctx.edition);
+                    host.compile_bytecode(source).map_err(|e| e.to_string())?
+                };
+                let out_name = matched_bin_name.map(str::to_string).unwrap_or(stem);
+                return Ok((bc, out_name, caps));
+            }
+        }
+
+        let caps = BuildCapabilities::resolve(None, opts)?;
+        let allow_macros = caps.profile != BuildProfile::Pure;
+        let host = Host::new()
+            .with_typecheck(typecheck)
+            .with_macros(allow_macros);
+        let bc = host.compile_bytecode(source).map_err(|e| e.to_string())?;
         Ok((bc, stem, caps))
     } else {
         let ws_ctx = WorkspaceContext::discover(&opts.path)?;
@@ -1128,7 +1610,9 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
             opts.bin.as_deref(),
             opts.example.as_deref(),
         )?;
-        let caps = BuildCapabilities::resolve(member.manifest.build.as_ref(), opts)?;
+        let bin_name = (target.kind == TargetKind::Bin).then_some(target.name.as_str());
+        let manifest_cfg = effective_manifest_build_cfg(&member.manifest, bin_name);
+        let caps = BuildCapabilities::resolve(manifest_cfg.as_ref(), opts)?;
         let allow_macros = caps.profile != BuildProfile::Pure;
         let edition = match member.manifest.pkg()?.edition.as_deref() {
             Some(ed) => Edition::parse(ed).map_err(|e| e.to_string())?,
@@ -1142,36 +1626,15 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
             include_dev: target.kind == TargetKind::Example,
         };
         let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
-
-        let cache = PersistentCache::new(ws_ctx.lock_root.clone());
-        let fp = format!(
-            "build:typecheck={};macros={}",
-            typecheck, allow_macros
-        );
-        let key = PersistentCache::compute_module_tree_key(
+        let bc = compile_module_with_optional_cache(
             &module,
             edition,
+            typecheck,
             allow_macros,
-            fp.as_bytes(),
-        );
-        if caps.profile != BuildProfile::Pure {
-            if let Some(cached_bc) = cache.load_bytecode(key, false) {
-                return Ok((cached_bc, target.name, caps));
-            }
-        }
-
-        let host = Host::new()
-            .with_typecheck(typecheck)
-            .with_macros(allow_macros)
-            .with_edition(edition);
-        let mut mod_cache = ModuleCache::new();
-        let bc = host
-            .compile_module_bytecode_with_cache(&module, &mut mod_cache)
-            .map_err(|e| e.to_string())?;
-        if caps.profile != BuildProfile::Pure {
-            let _ = cache.store_bytecode(key, &bc);
-            let _ = cache.store_module_interfaces(&mod_cache);
-        }
+            &caps,
+            opts,
+            &ws_ctx.lock_root,
+        )?;
 
         let name = if target.name.is_empty() {
             "app".to_string()
@@ -1381,12 +1844,22 @@ fn peel_dir_caps(
 ) -> Result<(Vec<(String, PathBuf)>, Vec<(String, PathBuf)>, Vec<String>), String> {{
     let mut ro = Vec::new();
     let mut rw = Vec::new();
+    let mut script_args = Vec::new();
     let mut names = BTreeSet::new();
+    let mut peeled_any = false;
     let mut i = 0usize;
     while i < argv.len() {{
         let arg = argv[i].as_str();
         if arg == "--" {{
-            i += 1;
+            let rest = &argv[i + 1..];
+            if peeled_any
+                && script_args.is_empty()
+                && !rest.iter().any(|a| a.starts_with('-'))
+            {{
+                script_args.extend(rest.iter().cloned());
+            }} else {{
+                script_args.extend(argv[i..].iter().cloned());
+            }}
             break;
         }}
         let (is_rw, inline) = if arg == "--ro-dir" {{
@@ -1397,7 +1870,12 @@ fn peel_dir_caps(
             (true, None)
         }} else if let Some(v) = arg.strip_prefix("--rw-dir=") {{
             (true, Some(v))
+        }} else if i == 0 && !arg.is_empty() && !arg.starts_with('-') {{
+            script_args.push(argv[i].clone());
+            i += 1;
+            continue;
         }} else {{
+            script_args.extend(argv[i..].iter().cloned());
             break;
         }};
         let flag = if is_rw {{ "--rw-dir" }} else {{ "--ro-dir" }};
@@ -1447,8 +1925,9 @@ fn peel_dir_caps(
         }} else {{
             ro.push((binding, canon));
         }}
+        peeled_any = true;
     }}
-    Ok((ro, rw, argv[i..].to_vec()))
+    Ok((ro, rw, script_args))
 }}
 
 "#,
@@ -1511,6 +1990,18 @@ fn peel_dir_caps(
             ));
         }
     }
+    if caps.allow_mktemp {
+        out.push_str(
+            r#"    let mktemp_base = match kikkoscript::host::validate_temp_base_dir(&std::env::temp_dir()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("Fatal: Invalid temporary base directory for `allow-mktemp`: {}", err);
+            std::process::exit(1);
+        }
+    };
+"#,
+        );
+    }
     out.push_str("    let mut stdout = io::stdout();\n");
     out.push_str("    let mut stderr = io::stderr();\n");
     if needs_stdin {
@@ -1530,6 +2021,14 @@ fn peel_dir_caps(
     }
     if let Some(mem) = caps.memory_budget {
         out.push_str(&format!("        .with_memory_budget({})\n", mem));
+    }
+    if let Some(frames) = caps.max_frames {
+        let effective = if caps.profile == BuildProfile::Pure {
+            frames.min(SANDBOX_MAX_FRAMES)
+        } else {
+            frames
+        };
+        out.push_str(&format!("        .with_max_frames({})\n", effective));
     }
     out.push_str("        .with_stdout(&mut stdout)\n");
     out.push_str("        .with_stderr(&mut stderr)\n");
@@ -1558,12 +2057,21 @@ fn peel_dir_caps(
         out.push_str("        .with_clock()\n");
         out.push_str("        .with_clock_sleep()\n");
     }
+    if let Some(threads) = caps.max_par_threads {
+        out.push_str(&format!("        .with_max_parallel_threads({})\n", threads));
+    }
+    if caps.allow_par {
+        out.push_str("        .with_par()\n");
+    }
     if !caps.allow_env.is_empty() {
         out.push_str("        .with_env_map(env_map)\n");
     }
+    if caps.max_io_bytes.is_some() {
+        out.push_str(&format!("        .with_max_hash_bytes({})\n", max_io));
+    }
     if caps.allow_mktemp {
         out.push_str(&format!(
-            "        .with_mktemp_dir_max_bytes(std::env::temp_dir(), {})\n",
+            "        .with_mktemp_dir_max_bytes(&mktemp_base, {})\n",
             max_io
         ));
     }
@@ -1571,6 +2079,12 @@ fn peel_dir_caps(
         out.push_str(&format!(
             "        .with_exec_max_output_bytes({})\n",
             max_io
+        ));
+    }
+    if let Some(ms) = caps.exec_timeout_ms {
+        out.push_str(&format!(
+            "        .with_exec_timeout(std::time::Duration::from_millis({}))\n",
+            ms
         ));
     }
     if !caps.allow_exec_env.is_empty() {
@@ -1581,6 +2095,17 @@ fn peel_dir_caps(
             .collect();
         out.push_str(&format!(
             "        .with_exec_env_allowlist([{}])\n",
+            items.join(", ")
+        ));
+    }
+    if !caps.allow_exec_env_override.is_empty() {
+        let items: Vec<String> = caps
+            .allow_exec_env_override
+            .iter()
+            .map(|s| rust_string_literal(s))
+            .collect();
+        out.push_str(&format!(
+            "        .with_exec_guest_env_allowlist([{}])\n",
             items.join(", ")
         ));
     }
@@ -1610,9 +2135,6 @@ fn peel_dir_caps(
                 "    for (name, dir) in rw_dirs {{\n        cwd_roots.push(dir.clone());\n        host = host.with_rw_dir_max_bytes(name, &dir, {}, {});\n    }}\n",
                 max_io, max_io
             ));
-            if caps.allow_mktemp {
-                out.push_str("    cwd_roots.push(std::env::temp_dir());\n");
-            }
         } else {
             out.push_str(&format!(
                 "    for (name, dir) in ro_dirs {{\n        host = host.with_ro_dir_max_bytes(name, &dir, {});\n    }}\n",
@@ -1625,16 +2147,18 @@ fn peel_dir_caps(
         }
     }
 
+    let shell_msg = rust_string_literal(BUILD_EXEC_SHELL_DISABLED_MSG);
+    let exec_msg = rust_string_literal(BUILD_EXEC_DISABLED_MSG);
+    let exec_proc_msg = rust_string_literal(BUILD_EXEC_PROC_DISABLED_MSG);
+    let exec_interactive_msg = rust_string_literal(BUILD_EXEC_INTERACTIVE_DISABLED_MSG);
+
     if caps.allow_shell {
         out.push_str("    host = host.with_shell();\n");
     } else if has_exec {
-        out.push_str("    host = host.forbid_shell();\n");
         if has_dir_caps {
             out.push_str(
                 "    host = if cwd_roots.is_empty() {\n        host.forbid_exec_explicit_cwd()\n    } else {\n        host.with_exec_cwd_roots(cwd_roots)\n    };\n",
             );
-        } else if caps.allow_mktemp {
-            out.push_str("    host = host.with_exec_cwd_roots([std::env::temp_dir()]);\n");
         } else {
             out.push_str("    host = host.forbid_exec_explicit_cwd();\n");
         }
@@ -1648,6 +2172,11 @@ fn peel_dir_caps(
                 "    host = host.with_exec_proc_allowlist([{}]);\n",
                 items.join(", ")
             ));
+        } else {
+            out.push_str(&format!(
+                "    host = host.forbid_exec_with_message({}).forbid_exec_proc_with_message({});\n",
+                exec_msg, exec_proc_msg
+            ));
         }
         if !caps.allow_exec_interactive.is_empty() {
             let items: Vec<String> = caps
@@ -1659,9 +2188,21 @@ fn peel_dir_caps(
                 "    host = host.with_exec_interactive_allowlist([{}]);\n",
                 items.join(", ")
             ));
+        } else {
+            out.push_str(&format!(
+                "    host = host.forbid_exec_interactive_with_message({});\n",
+                exec_interactive_msg
+            ));
         }
+        out.push_str(&format!(
+            "    host = host.forbid_shell_with_message({});\n",
+            shell_msg
+        ));
     } else {
-        out.push_str("    host = host.forbid_shell();\n");
+        out.push_str(&format!(
+            "    host = host\n        .forbid_shell_with_message({})\n        .forbid_exec_with_message({})\n        .forbid_exec_proc_with_message({})\n        .forbid_exec_interactive_with_message({});\n",
+            shell_msg, exec_msg, exec_proc_msg, exec_interactive_msg
+        ));
     }
 
     out.push_str("    match host.run_bytecode(bytecode) {\n");
@@ -1722,6 +2263,7 @@ pub fn build(opts: BuildOpts) -> Result<(), String> {
                 .take(base_len)
                 .read_to_end(&mut bundle)
                 .map_err(|e| format!("Unable to copy `kk` runtime bytes: {}", e))?;
+            patch_standalone_sentinel(&mut bundle)?;
 
             let digest = compute_v2_digest(&kkb_bytes, &meta_bytes);
             bundle.extend_from_slice(&kkb_bytes);
@@ -1834,7 +2376,10 @@ exit 5
             rs_text
         );
         assert!(rs_text.contains("struct PerCallStdin"));
-        assert!(rs_text.contains(".forbid_shell()"));
+        assert!(rs_text.contains(".forbid_shell_with_message("));
+        assert!(rs_text.contains(".forbid_exec_with_message("));
+        assert!(rs_text.contains(".forbid_exec_proc_with_message("));
+        assert!(rs_text.contains(".forbid_exec_interactive_with_message("));
         assert!(rs_text.contains(".forbid_net()"));
 
         // 3. Standalone binary embeds an authenticated `KKBEXEC2` trailer that decodes identically
@@ -1877,26 +2422,38 @@ exit 5
         let cfg = BuildProfileConfig {
             profile: Some("script".to_string()),
             forbid_root: Some(true),
-            allow_exec: vec!["git".to_string()],
-            allow_exec_interactive: vec!["less".to_string()],
-            allow_exec_env: vec!["PATH".to_string(), "HOME".to_string(), "LC_ALL".to_string()],
-            allow_env: vec!["USER".to_string()],
-            allow_tcp: vec!["127.0.0.1:443".to_string()],
+            allow_exec: Some(vec!["git".to_string()]),
+            allow_exec_interactive: Some(vec!["less".to_string()]),
+            allow_exec_env: Some(vec![
+                "PATH".to_string(),
+                "HOME".to_string(),
+                "LC_ALL".to_string(),
+            ]),
+            allow_exec_env_override: Some(vec![
+                "CARGO_TARGET_DIR".to_string(),
+                "PATH".to_string(),
+            ]),
+            allow_env: Some(vec!["USER".to_string()]),
+            allow_tcp: Some(vec!["127.0.0.1:443".to_string()]),
             allow_clock: Some(true),
             allow_mktemp: Some(true),
             allow_term: Some(true),
             allow_ro_dir: Some(true),
             allow_rw_dir: Some(true),
             allow_shell: Some(false),
+            allow_par: Some(true),
+            max_par_threads: Some(4),
             max_io_bytes: Some(16 * 1024 * 1024),
             step_budget: Some(2_000_000),
             memory_budget: Some(32 * 1024 * 1024),
+            max_frames: Some(128),
+            exec_timeout_ms: Some(5000),
         };
 
-        // Without `--trust-manifest-caps`: security restrictions (`forbid-root`) ARE honored,
-        // `max-io-bytes` above default is clamped to `SANDBOX_MAX_READ_BYTES`, and all opt-in
-        // capabilities (including `allow-term`, `allow-ro-dir`, `allow-rw-dir`, `allow-exec-*`)
-        // are ignored.
+        // Without `--trust-manifest-caps`: security restrictions (`forbid-root`, `max-frames`)
+        // ARE honored, `max-io-bytes` above default is clamped to `SANDBOX_MAX_READ_BYTES`,
+        // and all opt-in capabilities (including `allow-term`, `allow-ro-dir`, `allow-rw-dir`,
+        // `allow-par`, `max-par-threads`, `exec-timeout-ms`, `allow-exec-*`) are ignored.
         let untrusted = BuildCapabilities::resolve(Some(&cfg), &BuildOpts::default())
             .expect("untrusted resolve must succeed");
         assert_eq!(untrusted.profile, BuildProfile::Cli);
@@ -1905,9 +2462,14 @@ exit 5
         assert!(!untrusted.allow_ro_dir);
         assert!(!untrusted.allow_rw_dir);
         assert!(!untrusted.allow_mktemp);
+        assert!(!untrusted.allow_par);
+        assert_eq!(untrusted.max_par_threads, None);
+        assert_eq!(untrusted.exec_timeout_ms, None);
+        assert_eq!(untrusted.max_frames, Some(128));
         assert!(untrusted.allow_exec.is_empty());
         assert!(untrusted.allow_exec_interactive.is_empty());
         assert!(untrusted.allow_exec_env.is_empty());
+        assert!(untrusted.allow_exec_env_override.is_empty());
         assert_eq!(untrusted.max_io_bytes, Some(SANDBOX_MAX_READ_BYTES));
 
         // Lowering `max-io-bytes` below default from manifest IS honored without `--trust-manifest-caps`.
@@ -1933,17 +2495,32 @@ exit 5
         assert!(trusted.allow_term);
         assert!(trusted.allow_ro_dir);
         assert!(trusted.allow_rw_dir);
+        assert!(trusted.allow_par);
+        assert_eq!(trusted.max_par_threads, Some(4));
+        assert_eq!(trusted.max_frames, Some(128));
+        assert_eq!(trusted.exec_timeout_ms, Some(5000));
         assert_eq!(trusted.allow_exec, vec!["git".to_string()]);
         assert_eq!(trusted.allow_exec_interactive, vec!["less".to_string()]);
         assert_eq!(
             trusted.allow_exec_env,
             vec!["HOME".to_string(), "LC_ALL".to_string(), "PATH".to_string()]
         );
+        assert_eq!(
+            trusted.allow_exec_env_override,
+            vec!["CARGO_TARGET_DIR".to_string(), "PATH".to_string()]
+        );
         assert_eq!(trusted.max_io_bytes, Some(16 * 1024 * 1024));
 
         let ii_bytes = trusted.to_ii_bytes().expect("serialize caps");
         let decoded = BuildCapabilities::from_ii_bytes(&ii_bytes).expect("decode caps");
         assert_eq!(decoded, trusted);
+
+        // Older `:schema 2` `.ii` metadata omitting `:allow-exec-env-override`
+        // decodes backward-compatibly with `allow_exec_env_override == []`.
+        let legacy_ii = r#"{:schema 2 :profile "cli" :allow-exec [] :allow-env [] :allow-tcp [] :allow-clock true :allow-mktemp false :allow-shell false :step-budget None :memory-budget None}"#;
+        let legacy_decoded =
+            BuildCapabilities::from_ii_bytes(legacy_ii.as_bytes()).expect("legacy schema 2");
+        assert!(legacy_decoded.allow_exec_env_override.is_empty());
 
         // `from_ii_bytes` rejects payloads exceeding `MAX_META_II_BYTES` upfront.
         let oversized_ii = vec![b' '; MAX_META_II_BYTES + 1];
@@ -1964,7 +2541,7 @@ exit 5
             .is_err()
         );
 
-        // Forbidden injection keys in `--allow-exec-env` are rejected.
+        // Tier 1 hard-forbidden injection keys in `--allow-exec-env` are rejected.
         for bad_key in [
             "LD_PRELOAD",
             "ld_library_path",
@@ -1978,8 +2555,10 @@ exit 5
             "LOCPATH",
             "HOSTALIASES",
             "RESOLV_HOST_CONF",
-            "NIX_CONFIG",
-            "NIX_SSL_CERT_FILE",
+            "GLIBC_TUNABLES",
+            "GIT_SSH_COMMAND",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "KK_CACHE_DIR",
             "FOO=BAR",
             "BAD\0KEY",
         ] {
@@ -1994,6 +2573,39 @@ exit 5
                 res.is_err(),
                 "expected forbidden --allow-exec-env key `{}` to fail",
                 bad_key
+            );
+        }
+
+        // Tier 2 operational keys ARE permitted when explicitly allowlisted.
+        for ok_key in ["NIX_CONFIG", "NIX_SSL_CERT_FILE", "CARGO_TARGET_DIR", "PATH"] {
+            let res = BuildCapabilities::resolve(
+                None,
+                &BuildOpts {
+                    allow_exec_env: vec![ok_key.to_string()],
+                    ..BuildOpts::default()
+                },
+            );
+            assert!(
+                res.is_ok(),
+                "expected operational --allow-exec-env key `{}` to succeed: {:?}",
+                ok_key,
+                res
+            );
+        }
+
+        // Relative `--allow-exec` paths are rejected upfront.
+        for bad_prog in ["./tool", "../bin/tool", "sub/helper"] {
+            let res = BuildCapabilities::resolve(
+                None,
+                &BuildOpts {
+                    allow_exec: vec![bad_prog.to_string()],
+                    ..BuildOpts::default()
+                },
+            );
+            assert!(
+                res.is_err(),
+                "expected relative --allow-exec `{}` to fail",
+                bad_prog
             );
         }
     }
@@ -2018,10 +2630,12 @@ exit 5
         assert!(untouched.rw_dirs.is_empty());
         assert_eq!(untouched.script_args, raw);
 
-        // 2. With allow_ro_dir only: `--ro-dir` peels, `--rw-dir` is rejected, `--` stops peeling.
+        // 2. With allow_ro_dir only: leading `--ro-dir` peels; `--` before `-...`
+        //    is preserved for `std.cli`, while `--` before bare args is consumed;
+        //    `--rw-dir` is rejected.
         let mut ro_only = BuildCapabilities::for_profile(BuildProfile::Cli);
         ro_only.allow_ro_dir = true;
-        let peeled = peel_standalone_dir_caps(
+        let peeled_dash = peel_standalone_dir_caps(
             &ro_only,
             vec![
                 format!("--ro-dir=repo={}", ro.display()),
@@ -2031,12 +2645,45 @@ exit 5
             ],
         )
         .unwrap();
-        assert_eq!(peeled.ro_dirs.len(), 1);
-        assert_eq!(peeled.ro_dirs[0].0, "repo");
-        assert_eq!(peeled.ro_dirs[0].1, fs::canonicalize(&ro).unwrap());
+        assert_eq!(peeled_dash.ro_dirs.len(), 1);
+        assert_eq!(peeled_dash.ro_dirs[0].0, "repo");
+        assert_eq!(peeled_dash.ro_dirs[0].1, fs::canonicalize(&ro).unwrap());
         assert_eq!(
-            peeled.script_args,
-            vec!["--ro-dir".to_string(), "literal-arg".to_string()]
+            peeled_dash.script_args,
+            vec![
+                "--".to_string(),
+                "--ro-dir".to_string(),
+                "literal-arg".to_string(),
+            ]
+        );
+        let peeled_dash_file = peel_standalone_dir_caps(
+            &ro_only,
+            vec![
+                format!("--ro-dir=repo={}", ro.display()),
+                "--".to_string(),
+                "-file".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(peeled_dash_file.ro_dirs.len(), 1);
+        assert_eq!(
+            peeled_dash_file.script_args,
+            vec!["--".to_string(), "-file".to_string()]
+        );
+        let peeled_subcmd_sep = peel_standalone_dir_caps(
+            &ro_only,
+            vec![
+                format!("--ro-dir=repo={}", ro.display()),
+                "--".to_string(),
+                "subcmd".to_string(),
+                "arg".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(peeled_subcmd_sep.ro_dirs.len(), 1);
+        assert_eq!(
+            peeled_subcmd_sep.script_args,
+            vec!["subcmd".to_string(), "arg".to_string()]
         );
         let rw_err = peel_standalone_dir_caps(
             &ro_only,
@@ -2046,30 +2693,119 @@ exit 5
         .expect("--rw-dir must be rejected when allow_rw_dir is false");
         assert!(rw_err.contains("Runtime `--rw-dir` is disabled"));
 
-        // 3. With both enabled: leading `--ro-dir` and `--rw-dir` peel until first non-dir-cap arg.
+        // 3. With both enabled: peels at leading position or after at most ONE
+        //    leading bare subcommand, and stops immediately at any other script
+        //    flag or second positional token (preventing argument injection).
         let mut both = ro_only;
         both.allow_rw_dir = true;
-        let both_peeled = peel_standalone_dir_caps(
+        let subcmd_peeled = peel_standalone_dir_caps(
             &both,
             vec![
+                "verify".to_string(),
                 "--ro-dir".to_string(),
                 format!("repo={}", ro.display()),
                 format!("--rw-dir=out={}", rw.display()),
+                "--tag".to_string(),
+                "v1".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(subcmd_peeled.ro_dirs.len(), 1);
+        assert_eq!(subcmd_peeled.rw_dirs.len(), 1);
+        assert_eq!(
+            subcmd_peeled.script_args,
+            vec!["verify".to_string(), "--tag".to_string(), "v1".to_string()]
+        );
+
+        let after_script_flag = peel_standalone_dir_caps(
+            &both,
+            vec![
+                "--label".to_string(),
+                format!("--rw-dir=evil={}", rw.display()),
+            ],
+        )
+        .unwrap();
+        assert!(after_script_flag.ro_dirs.is_empty());
+        assert!(after_script_flag.rw_dirs.is_empty());
+        assert_eq!(
+            after_script_flag.script_args,
+            vec![
+                "--label".to_string(),
+                format!("--rw-dir=evil={}", rw.display()),
+            ]
+        );
+
+        let after_second_positional = peel_standalone_dir_caps(
+            &both,
+            vec![
+                "subcmd".to_string(),
+                "positional".to_string(),
+                format!("--rw-dir=evil={}", rw.display()),
+            ],
+        )
+        .unwrap();
+        assert!(after_second_positional.ro_dirs.is_empty());
+        assert!(after_second_positional.rw_dirs.is_empty());
+        assert_eq!(
+            after_second_positional.script_args,
+            vec![
+                "subcmd".to_string(),
+                "positional".to_string(),
+                format!("--rw-dir=evil={}", rw.display()),
+            ]
+        );
+
+        let after_peeled_and_positional = peel_standalone_dir_caps(
+            &both,
+            vec![
+                format!("--ro-dir=repo={}", ro.display()),
+                "positional".to_string(),
+                format!("--rw-dir=evil={}", rw.display()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(after_peeled_and_positional.ro_dirs.len(), 1);
+        assert!(after_peeled_and_positional.rw_dirs.is_empty());
+        assert_eq!(
+            after_peeled_and_positional.script_args,
+            vec![
+                "positional".to_string(),
+                format!("--rw-dir=evil={}", rw.display()),
+            ]
+        );
+
+        let subcmd_dashdash = peel_standalone_dir_caps(
+            &both,
+            vec![
                 "verify".to_string(),
+                "--".to_string(),
                 "--ro-dir".to_string(),
                 "passed-to-script".to_string(),
             ],
         )
         .unwrap();
-        assert_eq!(both_peeled.ro_dirs.len(), 1);
-        assert_eq!(both_peeled.rw_dirs.len(), 1);
+        assert!(subcmd_dashdash.ro_dirs.is_empty());
+        assert!(subcmd_dashdash.rw_dirs.is_empty());
         assert_eq!(
-            both_peeled.script_args,
+            subcmd_dashdash.script_args,
             vec![
                 "verify".to_string(),
+                "--".to_string(),
                 "--ro-dir".to_string(),
                 "passed-to-script".to_string(),
             ]
+        );
+
+        let leading_dashdash = peel_standalone_dir_caps(
+            &both,
+            vec!["--".to_string(), "-file".to_string()],
+        )
+        .unwrap();
+        assert!(leading_dashdash.ro_dirs.is_empty());
+        assert!(leading_dashdash.rw_dirs.is_empty());
+        assert_eq!(
+            leading_dashdash.script_args,
+            vec!["--".to_string(), "-file".to_string()]
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -2088,7 +2824,9 @@ exit 5
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut stdin = io::Cursor::new(Vec::<u8>::new());
-        let mut host = configure_host_for_caps(&caps, empty_bindings, &mut out, &mut err, &mut stdin);
+        let mut host =
+            configure_host_for_caps(&caps, empty_bindings, &mut out, &mut err, &mut stdin)
+                .expect("configure_host_for_caps must succeed");
 
         let res: (Vec<String>, bool) = host
             .eval_str_as(
@@ -2108,7 +2846,11 @@ end
         // Verify `render_rust_wrapper` emits unconditional `with_dir_cap_handlers()`,
         // explicit `with_posix_read_password_max_bytes`, 1-byte TTY reads in
         // `PerCallStdin::fill_buf`, and relative intermediate symlink checks,
-        // while `Pure` profile omits stdin and POSIX password prompting.
+        // while `Pure` profile omits stdin/password prompting and intentionally
+        // uses `HostBytecode::from_bytes` (protected by `KKBEXEC2` SHA-256 in
+        // standalone binaries and compile-time embedding in `--emit-rust`) with
+        // `Host::sandbox` and explicit `forbid_*` so `Pure` binaries can still
+        // use `println`, `exit`, and `args`.
         let rendered = render_rust_wrapper(&[0x00], &caps);
         assert!(rendered.contains("host = host.with_dir_cap_handlers();"));
         assert!(rendered.contains(".with_posix_read_password_max_bytes(4096)"));
@@ -2118,7 +2860,133 @@ end
 
         let pure_rendered =
             render_rust_wrapper(&[0x00], &BuildCapabilities::for_profile(BuildProfile::Pure));
+        assert!(pure_rendered.contains("Host::sandbox("));
+        assert!(pure_rendered.contains("HostBytecode::from_bytes("));
+        assert!(pure_rendered.contains(".forbid_net()"));
         assert!(!pure_rendered.contains(".with_stdin_max_bytes"));
         assert!(!pure_rendered.contains(".with_posix_read_password_max_bytes"));
+    }
+
+    #[test]
+    fn patch_standalone_sentinel_rejects_short_buffers_without_panicking() {
+        for len in [0usize, 1, 12, 23] {
+            let mut short_buf = vec![0u8; len];
+            let err = patch_standalone_sentinel(&mut short_buf)
+                .expect_err("buffers shorter than 24 bytes must return Err cleanly");
+            assert!(
+                err.contains("Unable to locate standalone fail-closed sentinel"),
+                "unexpected error for len {}: {}",
+                len,
+                err
+            );
+        }
+
+        // Exact 24-byte matching buffer patches byte 23 to `0x01`.
+        let mut exact = standalone_sentinel_needle().to_vec();
+        patch_standalone_sentinel(&mut exact)
+            .expect("exact 24-byte matching sentinel buffer must patch cleanly");
+        assert_eq!(exact[23], 0x01);
+
+        // Duplicate sentinels fail closed.
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&standalone_sentinel_needle());
+        dup.extend_from_slice(&standalone_sentinel_needle());
+        let dup_err = patch_standalone_sentinel(&mut dup)
+            .expect_err("duplicate sentinels must fail closed");
+        assert!(dup_err.contains("found 2"), "got: {}", dup_err);
+    }
+
+    #[test]
+    fn effective_manifest_build_cfg_honors_bin_explicit_empty_allow_exec() {
+        let manifest = Manifest::parse(
+            r#"
+[package]
+name = "multi"
+version = "0.1.0"
+
+[build]
+profile = "cli"
+allow-exec = ["echo"]
+allow-env = ["HOME"]
+
+[[bin]]
+name = "restricted"
+path = "src/bin/restricted.kk"
+allow-exec = []
+
+[[bin]]
+name = "defaulted"
+path = "src/bin/defaulted.kk"
+"#,
+        )
+        .expect("manifest must parse");
+
+        let opts = BuildOpts {
+            trust_manifest_caps: true,
+            ..BuildOpts::default()
+        };
+
+        let restricted_cfg = effective_manifest_build_cfg(&manifest, Some("restricted"));
+        let restricted_caps = BuildCapabilities::resolve(restricted_cfg.as_ref(), &opts)
+            .expect("restricted bin capabilities must resolve");
+        assert!(
+            restricted_caps.allow_exec.is_empty(),
+            "explicit `allow-exec = []` on [[bin]] must clear [build].allow-exec"
+        );
+        assert_eq!(restricted_caps.allow_env, vec!["HOME".to_string()]);
+
+        let defaulted_cfg = effective_manifest_build_cfg(&manifest, Some("defaulted"));
+        let defaulted_caps = BuildCapabilities::resolve(defaulted_cfg.as_ref(), &opts)
+            .expect("defaulted bin capabilities must resolve");
+        assert_eq!(defaulted_caps.allow_exec, vec!["echo".to_string()]);
+        assert_eq!(defaulted_caps.allow_env, vec!["HOME".to_string()]);
+    }
+
+    #[test]
+    fn allow_exec_preserves_custom_build_exec_shell_disabled_message_and_emits_guest_env_and_tight_peel() {
+        let mut caps = BuildCapabilities::for_profile(BuildProfile::Cli);
+        caps.allow_exec = vec!["echo".to_string()];
+        caps.allow_ro_dir = true;
+        caps.allow_exec_env = vec!["PATH".to_string()];
+        caps.allow_exec_env_override = vec!["CARGO_TARGET_DIR".to_string(), "PATH".to_string()];
+
+        let empty_bindings = StandaloneDirBindings {
+            ro_dirs: Vec::new(),
+            rw_dirs: Vec::new(),
+            script_args: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdin = io::Cursor::new(Vec::<u8>::new());
+        let mut host =
+            configure_host_for_caps(&caps, empty_bindings, &mut out, &mut err, &mut stdin)
+                .expect("configure_host_for_caps must succeed");
+
+        let shell_err = host
+            .eval_str("use std.os.{ exec-shell }\nexec-shell \"echo nope\"\n")
+            .expect_err("Exec-Shell must fail when only allow_exec is granted")
+            .to_string();
+        assert!(
+            shell_err.contains(BUILD_EXEC_SHELL_DISABLED_MSG),
+            "expected BUILD_EXEC_SHELL_DISABLED_MSG to survive with_exec_proc_allowlist, got: {}",
+            shell_err
+        );
+
+        let rendered = render_rust_wrapper(&[0x00], &caps);
+        assert!(rendered.contains(".with_exec_env_allowlist([\"PATH\"])"));
+        assert!(rendered.contains(".with_exec_guest_env_allowlist([\"CARGO_TARGET_DIR\", \"PATH\"])"));
+        assert!(rendered.contains("else if i == 0 && !arg.is_empty() && !arg.starts_with('-')"));
+        assert!(rendered.contains("!rest.iter().any(|a| a.starts_with('-'))"));
+        let allow_pos = rendered
+            .find("host = host.with_exec_proc_allowlist([\"echo\"]);")
+            .expect("expected with_exec_proc_allowlist in rendered wrapper");
+        let forbid_pos = rendered
+            .find("host = host.forbid_shell_with_message(")
+            .expect("expected forbid_shell_with_message in rendered wrapper");
+        assert!(
+            forbid_pos > allow_pos,
+            "forbid_shell_with_message must be emitted AFTER with_exec_proc_allowlist:\n{}",
+            rendered
+        );
     }
 }

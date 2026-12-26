@@ -30,6 +30,86 @@ use super::{
     EffectEvent, EffectTrace, Host, HostBytecode, HostError,
 };
 
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermSuspendKind {
+    ExecInteractive,
+    ReadPassword,
+}
+
+#[cfg(feature = "std")]
+fn classify_term_suspend_effect(effect: &RaisedEffect) -> Option<TermSuspendKind> {
+    use crate::common::effect as eff_ids;
+    use crate::common::EffectType as _;
+
+    if effect.id() == eff_ids::EXEC_INTERACTIVE_EFFECT_ID
+        && effect.name() == crate::kernel::ExecInteractive::NAME
+    {
+        Some(TermSuspendKind::ExecInteractive)
+    } else if effect.id() == eff_ids::READ_PASSWORD_EFFECT_ID
+        && effect.name() == crate::kernel::ReadPassword::NAME
+    {
+        Some(TermSuspendKind::ReadPassword)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "std")]
+fn term_suspend_denied_signal(
+    kind: TermSuspendKind,
+    err: &crate::host_term::TermError,
+) -> ResumeSignal {
+    match kind {
+        TermSuspendKind::ExecInteractive => ResumeSignal::Value(Data::label(
+            "Err",
+            Data::label(
+                "Proc-Denied",
+                Data::string(format!(
+                    "cannot run Exec-Interactive while terminal is active: {}",
+                    err
+                )),
+            ),
+        )),
+        TermSuspendKind::ReadPassword => ResumeSignal::Value(Data::label(
+            "Err",
+            Data::string(format!(
+                "cannot run Read-Password while terminal is active: {}",
+                err
+            )),
+        )),
+    }
+}
+
+#[cfg(feature = "std")]
+struct ResumeTermOnDrop<'d, 't> {
+    driver: Option<&'d mut (dyn crate::host_term::TermDriver + 't)>,
+}
+
+#[cfg(feature = "std")]
+impl Drop for ResumeTermOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            let _ = driver.resume();
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct ResetHashBudgetOnDrop<'a> {
+    state: &'a super::HashBudgetState,
+    restore: usize,
+}
+
+#[cfg(feature = "std")]
+impl Drop for ResetHashBudgetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.state
+            .active_budget_bytes
+            .store(self.restore, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn data_contains_builtin_std_effect(root: &Data) -> bool {
     use alloc::collections::BTreeSet;
     use crate::common::{
@@ -683,6 +763,59 @@ impl<'a> Host<'a> {
             }
             None
         } else {
+            #[cfg(feature = "std")]
+            if let Some(kind) = classify_term_suspend_effect(effect) {
+                if !(kind == TermSuspendKind::ExecInteractive && self.caps.forbid_exec_interactive)
+                    && (self.handlers.named.contains_key(effect.name())
+                        || !self.handlers.fallback.is_empty())
+                {
+                    if let Some(driver) = self
+                        .streams
+                        .as_mut()
+                        .and_then(|s| s.term_driver.as_mut())
+                        .filter(|d| d.is_active())
+                    {
+                        if let Err(err) = driver.suspend() {
+                            let _ = driver.resume();
+                            return Some(Ok(term_suspend_denied_signal(kind, &err)));
+                        }
+                        let mut guard = ResumeTermOnDrop {
+                            driver: Some(driver.as_mut()),
+                        };
+                        let mut res = self
+                            .handlers
+                            .named
+                            .get_mut(effect.name())
+                            .and_then(|handler| handler(effect));
+                        if res.is_none() {
+                            for handler in self.handlers.fallback.iter_mut() {
+                                if let Some(fallback_res) = handler(effect) {
+                                    res = Some(fallback_res);
+                                    break;
+                                }
+                            }
+                        }
+                        let resume_res = guard.driver.take().unwrap().resume();
+                        drop(guard);
+                        if let Err(resume_err) = resume_res {
+                            return Some(match res {
+                                Some(Err(handler_err)) => Err(format!(
+                                    "{}; also failed to resume terminal after {}: {}",
+                                    handler_err,
+                                    effect.name(),
+                                    resume_err
+                                )),
+                                _ => Err(format!(
+                                    "Failed to resume terminal after {}: {}",
+                                    effect.name(),
+                                    resume_err
+                                )),
+                            });
+                        }
+                        return res;
+                    }
+                }
+            }
             if let Some(handler) = self.handlers.named.get_mut(effect.name()) {
                 if let Some(res) = handler(effect) {
                     return Some(res);
@@ -699,6 +832,99 @@ impl<'a> Host<'a> {
             }
             None
         }
+    }
+
+    #[inline(never)]
+    fn dispatch_sync_effect_with_budgets(
+        &mut self,
+        fiber: &mut Fiber,
+        effect: &mut RaisedEffect,
+        auto_resume_warnings: bool,
+    ) -> (Option<Result<ResumeSignal, String>>, Option<&'static str>) {
+        #[cfg(not(feature = "std"))]
+        let _ = fiber;
+        #[cfg(feature = "std")]
+        let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
+        #[cfg(feature = "std")]
+        if is_par_map {
+            let mut p = self
+                .par_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.active_step_budget = Some(fiber.remaining_step_budget());
+            p.active_memory_budget = Some(fiber.remaining_memory_budget());
+            p.consumed_steps = 0;
+            p.consumed_bytes = 0;
+            p.failure_kind = None;
+        }
+
+        #[cfg(feature = "std")]
+        let is_dir_sha256 = effect.id() == crate::common::effect::DIR_SHA256_HEX_EFFECT_ID;
+        #[cfg(feature = "std")]
+        let hash_budget_arc = if is_dir_sha256 {
+            Some(Arc::clone(&self.hash_budget))
+        } else {
+            None
+        };
+        #[cfg(feature = "std")]
+        let hash_budget_guard = if let Some(ref hb) = hash_budget_arc {
+            hb.last_bytes
+                .store(0, std::sync::atomic::Ordering::Release);
+            fiber.remaining_step_budget().map(|rem_steps| {
+                let cap = rem_steps.saturating_mul(4096);
+                let prev = hb
+                    .active_budget_bytes
+                    .swap(cap, std::sync::atomic::Ordering::AcqRel);
+                ResetHashBudgetOnDrop {
+                    state: hb,
+                    restore: prev,
+                }
+            })
+        } else {
+            None
+        };
+
+        let outcome = self.dispatch_sync_effect(effect, auto_resume_warnings);
+
+        #[cfg(feature = "std")]
+        drop(hash_budget_guard);
+
+        #[cfg(feature = "std")]
+        if let Some(ref hb) = hash_budget_arc {
+            let hashed = hb
+                .last_bytes
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            if hashed > 0 {
+                let steps = usize::try_from(hashed.div_ceil(4096))
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+                fiber.debit_parent_budgets(steps, 0);
+            }
+        }
+
+        #[cfg(feature = "std")]
+        let par_failure_kind: Option<&'static str> = if is_par_map {
+            let (used_steps, used_bytes, kind) = {
+                let mut p = self
+                    .par_policy
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                p.active_step_budget = None;
+                p.active_memory_budget = None;
+                let s = core::mem::take(&mut p.consumed_steps);
+                let b = core::mem::take(&mut p.consumed_bytes);
+                let k = p.failure_kind.take();
+                (s, b, k)
+            };
+            fiber.debit_parent_budgets(used_steps, used_bytes);
+            kind
+        } else {
+            None
+        };
+        #[cfg(not(feature = "std"))]
+        let par_failure_kind: Option<&'static str> = None;
+
+        (outcome, par_failure_kind)
     }
 
     #[inline(never)]
@@ -744,44 +970,8 @@ impl<'a> Host<'a> {
                         None
                     };
 
-                    #[cfg(feature = "std")]
-                    let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
-                    #[cfg(feature = "std")]
-                    if is_par_map {
-                        let mut p = self
-                            .par_policy
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        p.active_step_budget = Some(fiber.remaining_step_budget());
-                        p.active_memory_budget = Some(fiber.remaining_memory_budget());
-                        p.consumed_steps = 0;
-                        p.consumed_bytes = 0;
-                        p.failure_kind = None;
-                    }
-
-                    let outcome = self.dispatch_sync_effect(&mut effect, true);
-
-                    #[cfg(feature = "std")]
-                    let par_failure_kind: Option<&'static str> = if is_par_map {
-                        let (used_steps, used_bytes, kind) = {
-                            let mut p = self
-                                .par_policy
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            p.active_step_budget = None;
-                            p.active_memory_budget = None;
-                            let s = core::mem::take(&mut p.consumed_steps);
-                            let b = core::mem::take(&mut p.consumed_bytes);
-                            let k = p.failure_kind.take();
-                            (s, b, k)
-                        };
-                        fiber.debit_parent_budgets(used_steps, used_bytes);
-                        kind
-                    } else {
-                        None
-                    };
-                    #[cfg(not(feature = "std"))]
-                    let par_failure_kind: Option<&'static str> = None;
+                    let (outcome, par_failure_kind) =
+                        self.dispatch_sync_effect_with_budgets(&mut fiber, &mut effect, true);
 
                     if outcome.is_none()
                         && self.caps.exit
@@ -905,48 +1095,65 @@ impl<'a> Host<'a> {
                     return Ok(val);
                 }
                 Step::Effect(mut effect) => {
-                    #[cfg(feature = "std")]
-                    let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
-                    #[cfg(feature = "std")]
-                    if is_par_map {
-                        let mut p = self
-                            .par_policy
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        p.active_step_budget = Some(fiber.remaining_step_budget());
-                        p.active_memory_budget = Some(fiber.remaining_memory_budget());
-                        p.consumed_steps = 0;
-                        p.consumed_bytes = 0;
-                        p.failure_kind = None;
-                    }
-
-                    let sync_outcome = self.dispatch_sync_effect(&mut effect, false);
-
-                    #[cfg(feature = "std")]
-                    let par_failure_kind: Option<&'static str> = if is_par_map {
-                        let (used_steps, used_bytes, kind) = {
-                            let mut p = self
-                                .par_policy
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            p.active_step_budget = None;
-                            p.active_memory_budget = None;
-                            let s = core::mem::take(&mut p.consumed_steps);
-                            let b = core::mem::take(&mut p.consumed_bytes);
-                            let k = p.failure_kind.take();
-                            (s, b, k)
-                        };
-                        fiber.debit_parent_budgets(used_steps, used_bytes);
-                        kind
-                    } else {
-                        None
-                    };
-                    #[cfg(not(feature = "std"))]
-                    let par_failure_kind: Option<&'static str> = None;
+                    let (sync_outcome, par_failure_kind) =
+                        self.dispatch_sync_effect_with_budgets(&mut fiber, &mut effect, false);
 
                     let outcome = match sync_outcome {
                         Some(res) => Some(res),
-                        None => async_handler(effect.clone()).await,
+                        None => {
+                            #[cfg(feature = "std")]
+                            if let Some(kind) = classify_term_suspend_effect(&effect) {
+                                if !(kind == TermSuspendKind::ExecInteractive
+                                    && self.caps.forbid_exec_interactive)
+                                {
+                                    if let Some(driver) = self
+                                        .streams
+                                        .as_mut()
+                                        .and_then(|s| s.term_driver.as_mut())
+                                        .filter(|d| d.is_active())
+                                    {
+                                        if let Err(err) = driver.suspend() {
+                                            let _ = driver.resume();
+                                            Some(Ok(term_suspend_denied_signal(kind, &err)))
+                                        } else {
+                                            let mut guard = ResumeTermOnDrop {
+                                                driver: Some(driver.as_mut()),
+                                            };
+                                            let res = async_handler(effect.clone()).await;
+                                            let resume_res = guard.driver.take().unwrap().resume();
+                                            drop(guard);
+                                            if let Err(resume_err) = resume_res {
+                                                Some(match res {
+                                                    Some(Err(handler_err)) => Err(format!(
+                                                        "{}; also failed to resume terminal after {}: {}",
+                                                        handler_err,
+                                                        effect.name(),
+                                                        resume_err
+                                                    )),
+                                                    _ => Err(format!(
+                                                        "Failed to resume terminal after {}: {}",
+                                                        effect.name(),
+                                                        resume_err
+                                                    )),
+                                                })
+                                            } else {
+                                                res
+                                            }
+                                        }
+                                    } else {
+                                        async_handler(effect.clone()).await
+                                    }
+                                } else {
+                                    async_handler(effect.clone()).await
+                                }
+                            } else {
+                                async_handler(effect.clone()).await
+                            }
+                            #[cfg(not(feature = "std"))]
+                            {
+                                async_handler(effect.clone()).await
+                            }
+                        }
                     };
                     if outcome.is_none()
                         && self.caps.exit
@@ -1157,5 +1364,395 @@ impl<'a> Host<'a> {
     pub fn eval_module_dir_as<T: Inject>(&mut self, dir: impl AsRef<Path>) -> Result<T, HostError> {
         let data = self.eval_module_dir(dir)?;
         deserialize_as::<T>(data)
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::host_term::{MockTermDriver, TermDriver, TermError, TermEvent};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
+
+    struct SharedMockDriver {
+        inner: Arc<Mutex<MockTermDriver>>,
+    }
+
+    impl TermDriver for SharedMockDriver {
+        fn enter_raw(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().enter_raw()
+        }
+        fn exit_raw(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().exit_raw()
+        }
+        fn enter_alt(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().enter_alt()
+        }
+        fn exit_alt(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().exit_alt()
+        }
+        fn hide_cursor(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().hide_cursor()
+        }
+        fn show_cursor(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().show_cursor()
+        }
+        fn size(&mut self) -> Result<(i64, i64), TermError> {
+            self.inner.lock().unwrap().size()
+        }
+        fn write(&mut self, data: &str) -> Result<(), TermError> {
+            self.inner.lock().unwrap().write(data)
+        }
+        fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, TermError> {
+            self.inner.lock().unwrap().read_event(timeout_ms)
+        }
+        fn is_raw(&self) -> bool {
+            self.inner.lock().unwrap().is_raw()
+        }
+        fn is_active(&self) -> bool {
+            self.inner.lock().unwrap().is_active()
+        }
+        fn suspend(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().suspend()
+        }
+        fn resume(&mut self) -> Result<(), TermError> {
+            self.inner.lock().unwrap().resume()
+        }
+    }
+
+    #[test]
+    fn wave12d_fallback_effect_handler_suspends_and_resumes_active_term_driver() {
+        let shared = Arc::new(Mutex::new(MockTermDriver::new(80, 24, [])));
+        let mock_in_fb = Arc::clone(&shared);
+        let saw_inactive_in_fb = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_inactive_in_fb);
+
+        // Case 1: Only a fallback handler is registered (no named handler for Read-Password).
+        let mut host = Host::sandbox(1_000_000).with_term_driver(Box::new(SharedMockDriver {
+            inner: Arc::clone(&shared),
+        }));
+        host.handlers.fallback.push(Box::new(move |eff| {
+            if eff.name() == "Read-Password" {
+                let active_now = mock_in_fb.lock().unwrap().is_active();
+                saw_flag.store(!active_now, Ordering::SeqCst);
+                Some(Ok(ResumeSignal::Value(Data::label(
+                    "Ok",
+                    Data::label("Some", Data::string("fallback-secret")),
+                ))))
+            } else {
+                None
+            }
+        }));
+
+        let pw: Option<String> = host
+            .eval_str_as(
+                r#"
+use std.term.{ term-size }
+use std.io.{ read-password }
+_ = term-size ()
+_ = Term-Enter-Raw ()
+_ = Term-Enter-Alt ()
+_ = Term-Hide-Cursor ()
+match read-password "PW: " do
+    | Ok opt -> opt
+    | Err _ -> None
+end
+"#,
+            )
+            .expect("fallback handler must handle Read-Password with active TermDriver");
+        assert_eq!(pw, Some("fallback-secret".to_string()));
+        assert!(
+            saw_inactive_in_fb.load(Ordering::SeqCst),
+            "TermDriver must be suspended while fallback handler runs"
+        );
+        {
+            let m = shared.lock().unwrap();
+            assert_eq!(m.suspend_count(), 1);
+            assert_eq!(m.resume_count(), 1);
+            assert!(m.raw_mode && m.alt_screen && m.cursor_hidden);
+        }
+
+        // Case 2: Named handler returns None and falls through to fallback handler
+        // while staying inside the same ResumeTermOnDrop guard (still suspended).
+        let shared2 = Arc::new(Mutex::new(MockTermDriver::new(80, 24, [])));
+        let mock_in_fb2 = Arc::clone(&shared2);
+        let saw_inactive_fallthrough = Arc::new(AtomicBool::new(false));
+        let saw_flag2 = Arc::clone(&saw_inactive_fallthrough);
+        let mut host2 = Host::sandbox(1_000_000).with_term_driver(Box::new(SharedMockDriver {
+            inner: Arc::clone(&shared2),
+        }));
+        host2.handlers.named.insert("Read-Password", Box::new(|_| None));
+        host2.handlers.fallback.push(Box::new(move |eff| {
+            if eff.name() == "Read-Password" {
+                let active_now = mock_in_fb2.lock().unwrap().is_active();
+                saw_flag2.store(!active_now, Ordering::SeqCst);
+                Some(Ok(ResumeSignal::Value(Data::label(
+                    "Ok",
+                    Data::label("Some", Data::string("fallthrough-secret")),
+                ))))
+            } else {
+                None
+            }
+        }));
+
+        let pw2: Option<String> = host2
+            .eval_str_as(
+                r#"
+use std.term.{ term-size }
+use std.io.{ read-password }
+_ = term-size ()
+_ = Term-Enter-Raw ()
+match read-password "PW2: " do
+    | Ok opt -> opt
+    | Err _ -> None
+end
+"#,
+            )
+            .expect("fallthrough to fallback handler must succeed");
+        assert_eq!(pw2, Some("fallthrough-secret".to_string()));
+        assert!(
+            saw_inactive_fallthrough.load(Ordering::SeqCst),
+            "TermDriver must remain suspended when falling through from named to fallback handler"
+        );
+        {
+            let m = shared2.lock().unwrap();
+            assert_eq!(m.suspend_count(), 1);
+            assert_eq!(m.resume_count(), 1);
+            assert!(m.raw_mode);
+        }
+
+        // Case 3: Neither named nor fallback handler registered: no spurious suspend/resume.
+        let shared3 = Arc::new(Mutex::new(MockTermDriver::new(80, 24, [])));
+        let mut host3 = Host::sandbox(1_000_000).with_term_driver(Box::new(SharedMockDriver {
+            inner: Arc::clone(&shared3),
+        }));
+        let err = host3
+            .eval_str(
+                r#"
+use std.term.{ term-size }
+use std.io.{ read-password }
+_ = term-size ()
+_ = Term-Enter-Raw ()
+read-password "PW3: "
+"#,
+            )
+            .expect_err("unhandled Read-Password must fail");
+        assert!(err.to_string().contains("Unhandled effect"));
+        {
+            let m = shared3.lock().unwrap();
+            assert_eq!(m.suspend_count(), 0);
+            assert_eq!(m.resume_count(), 0);
+        }
+    }
+
+    #[test]
+    fn wave12d_forbid_exec_interactive_with_active_non_suspendable_driver_fails_fatally_without_suspend() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct NonSuspendableDriver {
+            raw: bool,
+            suspend_calls: Arc<AtomicUsize>,
+        }
+
+        impl TermDriver for NonSuspendableDriver {
+            fn enter_raw(&mut self) -> Result<(), TermError> {
+                self.raw = true;
+                Ok(())
+            }
+            fn exit_raw(&mut self) -> Result<(), TermError> {
+                self.raw = false;
+                Ok(())
+            }
+            fn enter_alt(&mut self) -> Result<(), TermError> {
+                Ok(())
+            }
+            fn exit_alt(&mut self) -> Result<(), TermError> {
+                Ok(())
+            }
+            fn hide_cursor(&mut self) -> Result<(), TermError> {
+                Ok(())
+            }
+            fn show_cursor(&mut self) -> Result<(), TermError> {
+                Ok(())
+            }
+            fn size(&mut self) -> Result<(i64, i64), TermError> {
+                Ok((80, 24))
+            }
+            fn write(&mut self, _data: &str) -> Result<(), TermError> {
+                Ok(())
+            }
+            fn read_event(&mut self, _timeout_ms: i64) -> Result<TermEvent, TermError> {
+                Ok(TermEvent::Eof)
+            }
+            fn is_raw(&self) -> bool {
+                self.raw
+            }
+            fn is_active(&self) -> bool {
+                self.raw
+            }
+            fn suspend(&mut self) -> Result<(), TermError> {
+                self.suspend_calls.fetch_add(1, Ordering::SeqCst);
+                Err(TermError::new("non-suspendable driver"))
+            }
+        }
+
+        let suspend_calls = Arc::new(AtomicUsize::new(0));
+        let mut host = Host::sandbox(1_000_000)
+            .with_term_driver(Box::new(NonSuspendableDriver {
+                raw: false,
+                suspend_calls: Arc::clone(&suspend_calls),
+            }))
+            .forbid_exec_interactive_with_message("custom-fatal-interactive-ban");
+
+        let err = host
+            .eval_str(
+                r#"
+use std.term.{ term-size }
+use std.os.{ exec-interactive, default-interactive-proc }
+_ = term-size ()
+_ = Term-Enter-Raw ()
+exec-interactive (Interactive-Proc-Req { ..default-interactive-proc, argv = ["true"] })
+"#,
+            )
+            .expect_err("forbid_exec_interactive_with_message must fail fatally, not return Proc-Denied");
+        assert!(
+            err.to_string().contains("custom-fatal-interactive-ban"),
+            "expected fatal custom message, got: {}",
+            err
+        );
+        assert_eq!(
+            suspend_calls.load(Ordering::SeqCst),
+            0,
+            "forbidden Exec-Interactive must not invoke driver.suspend()"
+        );
+    }
+
+    #[test]
+    fn wave12d_partial_suspend_failure_rolls_back_via_resume_in_dispatch_sync_effect() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PartialFailState {
+            raw: bool,
+            alt: bool,
+            cursor_hidden: bool,
+            partially_torn_down: bool,
+            suspend_calls: usize,
+            resume_calls: usize,
+        }
+
+        struct PartialSuspendFailDriver {
+            state: Arc<Mutex<PartialFailState>>,
+        }
+
+        impl TermDriver for PartialSuspendFailDriver {
+            fn enter_raw(&mut self) -> Result<(), TermError> {
+                self.state.lock().unwrap().raw = true;
+                Ok(())
+            }
+            fn exit_raw(&mut self) -> Result<(), TermError> {
+                self.state.lock().unwrap().raw = false;
+                Ok(())
+            }
+            fn enter_alt(&mut self) -> Result<(), TermError> {
+                self.state.lock().unwrap().alt = true;
+                Ok(())
+            }
+            fn exit_alt(&mut self) -> Result<(), TermError> {
+                self.state.lock().unwrap().alt = false;
+                Ok(())
+            }
+            fn hide_cursor(&mut self) -> Result<(), TermError> {
+                self.state.lock().unwrap().cursor_hidden = true;
+                Ok(())
+            }
+            fn show_cursor(&mut self) -> Result<(), TermError> {
+                self.state.lock().unwrap().cursor_hidden = false;
+                Ok(())
+            }
+            fn size(&mut self) -> Result<(i64, i64), TermError> {
+                Ok((80, 24))
+            }
+            fn write(&mut self, _data: &str) -> Result<(), TermError> {
+                Ok(())
+            }
+            fn read_event(&mut self, _timeout_ms: i64) -> Result<TermEvent, TermError> {
+                Ok(TermEvent::Eof)
+            }
+            fn is_raw(&self) -> bool {
+                self.state.lock().unwrap().raw
+            }
+            fn is_active(&self) -> bool {
+                let s = self.state.lock().unwrap();
+                s.raw || s.alt || s.cursor_hidden
+            }
+            fn suspend(&mut self) -> Result<(), TermError> {
+                let mut s = self.state.lock().unwrap();
+                s.suspend_calls += 1;
+                // Simulate tearing down cursor and alt-screen before failing on raw exit.
+                s.cursor_hidden = false;
+                s.alt = false;
+                s.partially_torn_down = true;
+                Err(TermError::new("partial suspend failure"))
+            }
+            fn resume(&mut self) -> Result<(), TermError> {
+                let mut s = self.state.lock().unwrap();
+                s.resume_calls += 1;
+                if s.partially_torn_down {
+                    s.alt = true;
+                    s.cursor_hidden = true;
+                    s.partially_torn_down = false;
+                }
+                Ok(())
+            }
+        }
+
+        let state = Arc::new(Mutex::new(PartialFailState {
+            raw: false,
+            alt: false,
+            cursor_hidden: false,
+            partially_torn_down: false,
+            suspend_calls: 0,
+            resume_calls: 0,
+        }));
+        let handler_calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls_clone = Arc::clone(&handler_calls);
+        let mut host = Host::sandbox(1_000_000)
+            .with_term_driver(Box::new(PartialSuspendFailDriver {
+                state: Arc::clone(&state),
+            }))
+            .with_read_password(move |_| {
+                handler_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("should-not-run".to_string()))
+            });
+
+        let msg: String = host
+            .eval_str_as(
+                r#"
+use std.term.{ term-size }
+use std.io.{ read-password }
+_ = term-size ()
+_ = Term-Enter-Raw ()
+_ = Term-Enter-Alt ()
+_ = Term-Hide-Cursor ()
+match read-password "PW: " do
+    | Err e -> e
+    | Ok _ -> "unexpected-ok"
+end
+"#,
+            )
+            .expect("Read-Password should return guest Err when suspend fails");
+        assert!(
+            msg.contains("partial suspend failure"),
+            "unexpected guest error message: {}",
+            msg
+        );
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
+        let s = state.lock().unwrap();
+        assert_eq!(s.suspend_calls, 1);
+        assert_eq!(s.resume_calls, 1, "failed suspend must immediately roll back via resume");
+        assert!(s.raw && s.alt && s.cursor_hidden, "rollback resume must restore active modes");
+        assert!(!s.partially_torn_down);
     }
 }

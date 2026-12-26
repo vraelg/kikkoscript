@@ -1,27 +1,125 @@
 use std::{
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use kikkoscript::{
+    common::effect::{FLUSH_EFFECT_ID, WRITE_ERR_EFFECT_ID},
     compile_module_with_prelude,
     doctest::{
         format_condition_failure, run_kk_doctests, run_markdown_doctests,
         try_discover_test_functions, DocTestOutcome, DocTestResult,
     },
-    kernel, typecheck_module_with_prelude, typecheck_with_prelude, Closure, Data, Fiber, Module,
-    ResumeSignal, Session, Source, Step,
+    json::escape_string as json_escape,
+    kernel, typecheck_module_with_prelude_with_edition, typecheck_with_prelude, Closure, Data,
+    Edition, Fiber, Module, RaisedEffect, ResumeSignal, Session, Source, Step,
 };
 
 use crate::{
     cli::TestOpts,
     deps::ResolveOptions,
-    doc::{load_workspace_member_candidates, select_referenced_siblings},
+    doc::{
+        discover_single_file_package_context, load_workspace_member_candidates,
+        select_referenced_siblings,
+    },
+    error::CliError,
     fs_walk::{collect_optional_dir_files, WalkOptions, TEST_SKIP_DIRS},
     manifest::WorkspaceContext,
     SOURCE,
 };
+
+const DEFAULT_TEST_STEP_BUDGET: usize = 2_000_000;
+const DEFAULT_TEST_MAX_FRAMES: usize = 256;
+const DEFAULT_TEST_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
+const MAX_TEST_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct TestLimits {
+    step_budget: usize,
+    max_frames: usize,
+    memory_budget: usize,
+}
+
+impl Default for TestLimits {
+    fn default() -> Self {
+        Self {
+            step_budget: DEFAULT_TEST_STEP_BUDGET,
+            max_frames: DEFAULT_TEST_MAX_FRAMES,
+            memory_budget: DEFAULT_TEST_MEMORY_BUDGET,
+        }
+    }
+}
+
+impl TestLimits {
+    fn from_opts(opts: &TestOpts) -> Result<Self, String> {
+        if let Some(0) = opts.step_budget {
+            return Err("`--step-budget` must be greater than 0".to_string());
+        }
+        if let Some(0) = opts.max_frames {
+            return Err("`--max-frames` must be greater than 0".to_string());
+        }
+        Ok(Self {
+            step_budget: opts.step_budget.unwrap_or(DEFAULT_TEST_STEP_BUDGET),
+            max_frames: opts.max_frames.unwrap_or(DEFAULT_TEST_MAX_FRAMES),
+            memory_budget: DEFAULT_TEST_MEMORY_BUDGET,
+        })
+    }
+}
+
+struct BoundedTestSink {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedTestSink {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl Write for BoundedTestSink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if remaining > 0 {
+            self.buf.extend_from_slice(&data[..data.len().min(remaining)]);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Handles standard output, stderr (`Write-Err`), flush (`Flush`), and
+/// standard kernel effects (`Write`, `Show`, `Choice`, warnings) inside `kk test`.
+fn handle_test_effect(
+    eff: &mut RaisedEffect,
+    out: &mut BoundedTestSink,
+) -> Option<Result<Data, String>> {
+    if eff.matches_builtin::<kernel::Flush>(FLUSH_EFFECT_ID).is_some() {
+        return Some(Ok(Data::Unit));
+    }
+    if let Some(kernel::WriteErr(data)) =
+        eff.matches_builtin::<kernel::WriteErr>(WRITE_ERR_EFFECT_ID)
+    {
+        return Some(match data.format_bounded(kernel::MAX_EXEC_OUTPUT_BYTES) {
+            Ok(rendered) => out
+                .write_all(rendered.as_bytes())
+                .map(|()| Data::Unit)
+                .map_err(|e| format!("Write-Err IO error: {}", e)),
+            Err(()) => Err(format!(
+                "Write-Err output exceeded maximum limit of {} bytes",
+                kernel::MAX_EXEC_OUTPUT_BYTES
+            )),
+        });
+    }
+    kernel::handle_io(eff, out).map(|res| res.map_err(|e| e.to_string()))
+}
 
 /// Outcome of a single discovered test or doctest case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,13 +203,14 @@ pub fn run_markdown_file(label: &str, markdown: &str) -> Vec<TestCaseResult> {
 #[cfg(test)]
 pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> {
     let mut filtered_out = 0usize;
-    run_test_source_filtered(label, source, None, &mut filtered_out)
+    run_test_source_filtered(label, source, None, TestLimits::default(), &mut filtered_out)
 }
 
 fn run_test_source_filtered(
     label: &str,
     source: Arc<Source>,
     filter: Option<&str>,
+    limits: TestLimits,
     filtered_out: &mut usize,
 ) -> Vec<TestCaseResult> {
     // Fast-path filter check before evaluating a file whose test names + label
@@ -149,7 +248,10 @@ fn run_test_source_filtered(
         }
 
         let mut session = match Session::with_prelude() {
-            Ok(s) => s,
+            Ok(s) => s
+                .with_step_budget(limits.step_budget)
+                .with_max_frames(limits.max_frames)
+                .with_memory_budget(limits.memory_budget),
             Err(err) => {
                 return vec![TestCaseResult {
                     name: label.to_string(),
@@ -161,10 +263,10 @@ fn run_test_source_filtered(
         };
 
         let prelude_keys: Vec<String> = session.values().keys().cloned().collect();
-        let mut captured_out = Vec::new();
+        let mut captured_out = BoundedTestSink::new(MAX_TEST_CAPTURE_BYTES);
         let eval_res = session.eval_source(Arc::clone(&source), |mut eff, _| {
-            if let Some(res) = kernel::handle_io(&mut eff, &mut captured_out) {
-                return res.map(ResumeSignal::Value).map_err(|e| e.to_string());
+            if let Some(res) = handle_test_effect(&mut eff, &mut captured_out) {
+                return res.map(ResumeSignal::Value);
             }
             Err(format_condition_failure(&eff))
         });
@@ -221,7 +323,7 @@ fn run_test_source_filtered(
                     *filtered_out += 1;
                     continue;
                 }
-                results.push(run_test_closure(case_name, closure, span.clone()));
+                results.push(run_test_closure(case_name, closure, span.clone(), limits));
             }
         }
     }
@@ -237,22 +339,20 @@ fn run_test_source_filtered(
     results
 }
 
-fn run_test_fiber(fiber: Fiber) -> Result<Data, String> {
-    let mut fiber = fiber.with_step_budget(2_000_000).with_max_frames(256);
-    let mut out = Vec::new();
+fn run_test_fiber(fiber: Fiber, limits: TestLimits) -> Result<Data, String> {
+    let mut fiber = fiber
+        .with_step_budget(limits.step_budget)
+        .with_max_frames(limits.max_frames)
+        .with_memory_budget(limits.memory_budget);
+    let mut out = BoundedTestSink::new(MAX_TEST_CAPTURE_BYTES);
     let mut input: Option<ResumeSignal> = None;
     loop {
         match fiber.resume_signal(input) {
             Ok(Step::Done(val)) => return Ok(val),
             Ok(Step::Effect(mut eff)) => {
-                if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
-                    match res {
-                        Ok(val) => {
-                            input = Some(ResumeSignal::Value(val));
-                            continue;
-                        }
-                        Err(msg) => return Err(msg.to_string()),
-                    }
+                if let Some(res) = handle_test_effect(&mut eff, &mut out) {
+                    input = Some(ResumeSignal::Value(res?));
+                    continue;
                 }
                 return Err(format_condition_failure(&eff));
             }
@@ -283,8 +383,9 @@ fn run_test_closure(
     case_name: String,
     closure: Closure,
     span: kikkoscript::Span,
+    limits: TestLimits,
 ) -> TestCaseResult {
-    let outcome = run_test_fiber(Fiber::init_call(closure, Data::Unit, span)).map(|_| ());
+    let outcome = run_test_fiber(Fiber::init_call(closure, Data::Unit, span), limits).map(|_| ());
     outcome_to_case(case_name, outcome)
 }
 
@@ -292,11 +393,13 @@ fn run_test_source_with_siblings(
     label: &str,
     source: Arc<Source>,
     siblings: Vec<Module>,
+    edition: Edition,
     filter: Option<&str>,
+    limits: TestLimits,
     filtered_out: &mut usize,
 ) -> Vec<TestCaseResult> {
     if siblings.is_empty() {
-        return run_test_source_filtered(label, source, filter, filtered_out);
+        return run_test_source_filtered(label, source, filter, limits, filtered_out);
     }
 
     let test_names = match try_discover_test_functions(&source) {
@@ -323,7 +426,7 @@ fn run_test_source_with_siblings(
         *filtered_out += test_names.len().max(1);
     } else {
         let test_mod = Module::from_parts(Arc::clone(&source), siblings.clone());
-        if let Err(syntax) = typecheck_module_with_prelude(&test_mod) {
+        if let Err(syntax) = typecheck_module_with_prelude_with_edition(&test_mod, edition) {
             return vec![TestCaseResult {
                 name: label.to_string(),
                 passed: false,
@@ -346,7 +449,7 @@ fn run_test_source_with_siblings(
                     }]
                 }
             };
-            let outcome = run_test_fiber(Fiber::init(closure)).map(|_| ());
+            let outcome = run_test_fiber(Fiber::init(closure), limits).map(|_| ());
             results.push(outcome_to_case(label.to_string(), outcome));
         } else {
             let tail = if test_names.len() == 1 {
@@ -368,7 +471,7 @@ fn run_test_source_with_siblings(
                     }]
                 }
             };
-            let collected = match run_test_fiber(Fiber::init(init_closure)) {
+            let collected = match run_test_fiber(Fiber::init(init_closure), limits) {
                 Ok(val) => {
                     if test_names.len() == 1 {
                         vec![val]
@@ -403,7 +506,7 @@ fn run_test_source_with_siblings(
                         continue;
                     }
                     matched_any_closure = true;
-                    results.push(run_test_closure(case_name, c, span.clone()));
+                    results.push(run_test_closure(case_name, c, span.clone(), limits));
                 }
             }
             if !ran_any && !matched_any_closure {
@@ -459,6 +562,50 @@ fn is_markdown_path(path: &Path) -> bool {
     )
 }
 
+fn format_test_json_summary(summary: &TestRunSummary) -> String {
+    let ok = summary.failed() == 0;
+    let mut tests = String::from("[");
+    for (idx, case) in summary.cases.iter().enumerate() {
+        if idx > 0 {
+            tests.push(',');
+        }
+        let status = if case.ignored {
+            "ignored"
+        } else if case.passed {
+            "ok"
+        } else {
+            "failed"
+        };
+        let err_json = match &case.detail {
+            Some(detail) => json_escape(detail),
+            None => "null".to_string(),
+        };
+        tests.push_str(&format!(
+            "{{\"name\":{},\"status\":{},\"error\":{}}}",
+            json_escape(&case.name),
+            json_escape(status),
+            err_json,
+        ));
+    }
+    tests.push(']');
+    format!(
+        "{{\"ok\":{},\"passed\":{},\"failed\":{},\"ignored\":{},\"filtered_out\":{},\"tests\":{}}}",
+        ok,
+        summary.passed(),
+        summary.failed(),
+        summary.ignored(),
+        summary.filtered_out,
+        tests,
+    )
+}
+
+fn format_test_json_error(msg: &str) -> String {
+    format!(
+        "{{\"ok\":false,\"passed\":0,\"failed\":0,\"ignored\":0,\"filtered_out\":0,\"tests\":[],\"error\":{}}}",
+        json_escape(msg),
+    )
+}
+
 /// Discovers and runs KikkoScript tests & doctests under [`TestOpts`]:
 /// - A single `.md` / `.markdown` file -> runs all fenced ```` ```kk ```` doctests.
 /// - A single `.kk` file -> runs `test-*` functions / file assertions + `;;` doctests.
@@ -470,6 +617,14 @@ pub fn run_tests_with_opts(
     opts: &TestOpts,
     out: &mut dyn Write,
 ) -> Result<TestRunSummary, String> {
+    if opts.no_cache && opts.cache_dir.is_some() {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk test`".to_string());
+    }
+    if let Some(ref cache_dir) = opts.cache_dir {
+        crate::cache::validate_cache_dir_flag(cache_dir)?;
+    }
+    let limits = TestLimits::from_opts(opts)?;
+
     let path = &opts.path;
     let clean_path = crate::manifest::strip_trailing_slashes(path);
     let is_file = crate::manifest::classify_cli_target_path(path)?;
@@ -506,56 +661,26 @@ pub fn run_tests_with_opts(
             }
         } else {
             let source = crate::manifest::read_source_nofollow_bounded(&clean_path)?;
-            let siblings = if let Some(parent) = clean_path.parent() {
-                let search_dir = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                match WorkspaceContext::discover(search_dir) {
-                    Ok(ws_ctx) => match ws_ctx.select_single_package(None, "kk test") {
-                        Ok(member) => {
-                            let resolve_opts = ResolveOptions {
-                                lock_root: ws_ctx.lock_root.clone(),
-                                allow_fetch: !opts.offline,
-                                locked: opts.locked,
-                                verify_lock_if_present: true,
-                                include_dev: true,
-                            };
-                            let cands =
-                                load_workspace_member_candidates(&ws_ctx, &member, &resolve_opts)?;
-                            let self_stem = clean_path.file_stem().and_then(|s| s.to_str());
-                            select_referenced_siblings(&source, self_stem, &cands)
-                        }
-                        Err(_) if !opts.locked && ws_ctx.current_manifest.is_virtual_workspace() => {
-                            Vec::new()
-                        }
-                        Err(err) => return Err(err),
-                    },
-                    Err(err) if err == "The manifest file could not be found" => {
-                        if opts.locked {
-                            return Err(format!(
-                                "`--locked` requires an Umibudo package with `Umibudo.lock` (none found for '{}')",
-                                path.display()
-                            ));
-                        }
-                        Vec::new()
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else if opts.locked {
-                return Err(format!(
-                    "`--locked` requires an Umibudo package with `Umibudo.lock` (none found for '{}')",
-                    path.display()
-                ));
-            } else {
-                Vec::new()
+            let (edition, siblings) = match discover_single_file_package_context(
+                &clean_path,
+                &source,
+                None,
+                None,
+                "kk test",
+                !opts.offline,
+                opts.locked,
+                true,
+            )? {
+                Some(pkg_ctx) => (pkg_ctx.edition, pkg_ctx.siblings),
+                None => (Edition::default(), Vec::new()),
             };
             all_cases.extend(run_test_source_with_siblings(
                 &label,
                 source,
                 siblings,
+                edition,
                 filter,
+                limits,
                 &mut filtered_out,
             ));
         }
@@ -573,6 +698,10 @@ pub fn run_tests_with_opts(
                 let prefix_pkg_name = ws_ctx.is_workspace && members.len() > 1;
 
                 for member in &members {
+                    let edition = match member.manifest.pkg()?.edition.as_deref() {
+                        Some(ed) => Edition::parse(ed).map_err(|e| e.to_string())?,
+                        None => Edition::default(),
+                    };
                     let mut test_kk_files = Vec::new();
                     let mut doc_kk_files = Vec::new();
                     collect_files_with_ext(
@@ -622,13 +751,17 @@ pub fn run_tests_with_opts(
                         } else {
                             rel_label
                         };
-                        let self_stem = file.file_stem().and_then(|s| s.to_str());
-                        let siblings = select_referenced_siblings(&source, self_stem, &cands);
+                        // `cands` is built exclusively from non-test `src/`
+                        // modules and dependencies, so pass `None` for `exclude_name`
+                        // (allowing `tests/foo.kk` in package `foo` to import `use foo`).
+                        let siblings = select_referenced_siblings(&source, None, &cands);
                         all_cases.extend(run_test_source_with_siblings(
                             &label,
                             source,
                             siblings,
+                            edition,
                             filter,
+                            limits,
                             &mut filtered_out,
                         ));
                     }
@@ -673,9 +806,9 @@ pub fn run_tests_with_opts(
                 }
                 let mut test_kk_files = Vec::new();
                 let mut md_files = Vec::new();
-                collect_files_with_ext(&clean_path, "kk", None, false, &mut test_kk_files)?;
-                collect_files_with_ext(&clean_path, "md", None, false, &mut md_files)?;
-                collect_files_with_ext(&clean_path, "markdown", None, false, &mut md_files)?;
+                collect_files_with_ext(&clean_path, "kk", None, true, &mut test_kk_files)?;
+                collect_files_with_ext(&clean_path, "md", None, true, &mut md_files)?;
+                collect_files_with_ext(&clean_path, "markdown", None, true, &mut md_files)?;
                 if !test_kk_files.is_empty() || !md_files.is_empty() {
                     found_any_files = true;
                 }
@@ -690,6 +823,7 @@ pub fn run_tests_with_opts(
                         &label,
                         source,
                         filter,
+                        limits,
                         &mut filtered_out,
                     ));
                 }
@@ -716,29 +850,37 @@ pub fn run_tests_with_opts(
         }
     }
 
-    if !found_any_files {
-        let _ = writeln!(out, "No KikkoScript test files found in '{}'", path.display());
-        return Ok(TestRunSummary {
-            cases: Vec::new(),
-            filtered_out,
-        });
+    let summary = TestRunSummary {
+        cases: all_cases,
+        filtered_out,
+    };
+
+    if opts.json {
+        let _ = writeln!(out, "{}", format_test_json_summary(&summary));
+        return Ok(summary);
     }
 
-    if all_cases.is_empty() && filtered_out == 0 {
-        let _ = writeln!(out, "No KikkoScript tests or doctests found in '{}'", path.display());
-        return Ok(TestRunSummary {
-            cases: Vec::new(),
-            filtered_out: 0,
-        });
+    if !found_any_files {
+        let _ = writeln!(out, "No KikkoScript test files found in '{}'", path.display());
+        return Ok(summary);
+    }
+
+    if summary.cases.is_empty() && summary.filtered_out == 0 {
+        let _ = writeln!(
+            out,
+            "No KikkoScript tests or doctests found in '{}'",
+            path.display()
+        );
+        return Ok(summary);
     }
 
     let _ = writeln!(
         out,
         "running {} test{}",
-        all_cases.len(),
-        if all_cases.len() == 1 { "" } else { "s" }
+        summary.cases.len(),
+        if summary.cases.len() == 1 { "" } else { "s" }
     );
-    for case in &all_cases {
+    for case in &summary.cases {
         if case.ignored {
             let _ = writeln!(out, "test {} ... ignored", case.name);
         } else if case.passed {
@@ -753,10 +895,6 @@ pub fn run_tests_with_opts(
         }
     }
 
-    let summary = TestRunSummary {
-        cases: all_cases,
-        filtered_out,
-    };
     let status = if summary.failed() == 0 {
         "ok"
     } else {
@@ -797,13 +935,31 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
     )
 }
 
-pub fn test_with_opts(opts: TestOpts) -> Result<(), String> {
+pub fn test_with_opts(opts: TestOpts) -> Result<(), CliError> {
     let mut stdout = std::io::stdout();
-    let summary = run_tests_with_opts(&opts, &mut stdout)?;
-    if summary.failed() > 0 {
-        Err(format!("{} test(s) failed", summary.failed()))
-    } else {
-        Ok(())
+    match run_tests_with_opts(&opts, &mut stdout) {
+        Ok(summary) => {
+            if summary.failed() > 0 {
+                if opts.json {
+                    Err(CliError::SilentExit(1))
+                } else {
+                    Err(CliError::Message(format!(
+                        "{} test(s) failed",
+                        summary.failed()
+                    )))
+                }
+            } else {
+                Ok(())
+            }
+        }
+        Err(msg) => {
+            if opts.json {
+                println!("{}", format_test_json_error(&msg));
+                Err(CliError::SilentExit(1))
+            } else {
+                Err(CliError::Message(msg))
+            }
+        }
     }
 }
 
@@ -813,6 +969,7 @@ pub fn test(path: PathBuf) -> Result<(), String> {
         path,
         ..TestOpts::default()
     })
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

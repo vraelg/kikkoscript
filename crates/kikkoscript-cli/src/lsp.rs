@@ -444,12 +444,34 @@ impl LspServer {
         let Some(parent_dir) = file_path.parent() else {
             return analyze_document_with_options(source, false);
         };
-        let pkg_ctx = if self.allow_disk_reads {
-            Manifest::package(parent_dir).ok()
+        let search_dir = if parent_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent_dir
+        };
+        let ws_member = if self.allow_disk_reads {
+            crate::manifest::WorkspaceContext::discover(search_dir)
+                .ok()
+                .and_then(|ws| {
+                    ws.select_single_package(None, "kk lsp")
+                        .ok()
+                        .map(|m| (ws, m))
+                })
         } else {
             None
         };
-        let pkg_src_dir = pkg_ctx.as_ref().map(|(_, r)| r.join(crate::SOURCE));
+        let pkg_ctx_fallback = if self.allow_disk_reads && ws_member.is_none() {
+            Manifest::package(search_dir).ok()
+        } else {
+            None
+        };
+        let pkg_src_dir = ws_member
+            .as_ref()
+            .map(|(_, m)| m.root.join(crate::SOURCE))
+            .or_else(|| pkg_ctx_fallback.as_ref().map(|(_, r)| r.join(crate::SOURCE)));
+        let canon_pkg_src = pkg_src_dir
+            .as_deref()
+            .and_then(|sd| std::fs::canonicalize(sd).ok());
         let mut overrides: BTreeMap<PathBuf, Arc<Source>> = BTreeMap::new();
         for (open_uri, open_doc) in &self.docs {
             if open_uri == uri {
@@ -459,18 +481,81 @@ impl LspServer {
             let in_parent = open_path.parent() == Some(parent_dir);
             let in_pkg_src = pkg_src_dir
                 .as_deref()
-                .is_some_and(|sd| open_path.parent() == Some(sd));
+                .is_some_and(|sd| open_path.starts_with(sd))
+                || canon_pkg_src.as_deref().is_some_and(|csd| {
+                    open_path
+                        .parent()
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        .is_some_and(|cp| cp.starts_with(csd))
+                });
             if in_parent || in_pkg_src {
                 let open_disp = open_path.display().to_string();
                 overrides.insert(open_path, Source::named(&open_doc.text, &open_disp));
             }
         }
         let candidates = if self.allow_disk_reads {
-            let pkg_ref = pkg_ctx.as_ref().map(|(m, r)| (*r, m));
-            load_candidate_sibling_modules(parent_dir, pkg_ref, &overrides)
+            let mut merged: BTreeMap<String, Module> = BTreeMap::new();
+            if let Some((ref ws_ctx, ref member)) = ws_member {
+                let include_dev = crate::doc::is_dev_target_file(&member.root, file_path);
+                let resolve_opts = crate::deps::ResolveOptions {
+                    lock_root: ws_ctx.lock_root.clone(),
+                    allow_fetch: false,
+                    locked: false,
+                    verify_lock_if_present: true,
+                    include_dev,
+                };
+                if let Ok(ws_cands) = crate::doc::load_workspace_member_candidates_with_overrides(
+                    ws_ctx,
+                    member,
+                    &resolve_opts,
+                    &overrides,
+                    Some(file_path),
+                ) {
+                    merged.extend(ws_cands);
+                } else if let Ok((lib_opt, src_sibs)) =
+                    crate::deps::load_src_sibling_modules_with_overrides(
+                        &member.root,
+                        &overrides,
+                        Some(file_path),
+                    )
+                {
+                    if let Some(lib_mod) = lib_opt {
+                        merged.insert("lib".to_string(), lib_mod.clone().with_name("lib"));
+                        if member.name != "lib" {
+                            merged.insert(member.name.clone(), lib_mod.with_name(member.name.clone()));
+                        }
+                    }
+                    for sib in src_sibs {
+                        if let Some(name) = sib.name() {
+                            merged.entry(name).or_insert(sib);
+                        }
+                    }
+                }
+                let local = load_candidate_sibling_modules(
+                    search_dir,
+                    None,
+                    &overrides,
+                    Some(file_path),
+                );
+                for (k, v) in local {
+                    merged.entry(k).or_insert(v);
+                }
+            } else {
+                let pkg_ref = pkg_ctx_fallback.as_ref().map(|(m, r)| (*r, m));
+                merged = load_candidate_sibling_modules(
+                    search_dir,
+                    pkg_ref,
+                    &overrides,
+                    Some(file_path),
+                );
+            }
+            merged
         } else {
             let mut in_mem = BTreeMap::new();
             for (path, src) in overrides {
+                if path == file_path {
+                    continue;
+                }
                 if path.extension().and_then(|e| e.to_str()) != Some("kk") {
                     continue;
                 }
@@ -483,8 +568,12 @@ impl LspServer {
             }
             in_mem
         };
-        let self_stem = file_path.file_stem().and_then(|s| s.to_str());
-        let siblings = select_referenced_siblings(&source, self_stem, &candidates);
+        let exclude_name = if self.allow_disk_reads {
+            None
+        } else {
+            file_path.file_stem().and_then(|s| s.to_str())
+        };
+        let siblings = select_referenced_siblings(&source, exclude_name, &candidates);
         if siblings.is_empty() {
             analyze_document_with_options(source, false)
         } else {

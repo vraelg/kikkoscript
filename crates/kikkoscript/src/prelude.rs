@@ -723,8 +723,10 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                     needs.ii = true;
                 }
                 "Exec-Proc"
+                | "Exec-Proc-Batch"
                 | "Exec-Shell"
                 | "Exec"
+                | "Exec-Interactive"
                 | "Proc-Req"
                 | "Proc-Output"
                 | "Proc-Error"
@@ -754,6 +756,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Dir-Walk"
                 | "Dir-Readlink"
                 | "Dir-Sha256-Hex"
+                | "Dir-Remove-Temp"
                 | "Mktemp-Dir"
                 | "Dir-Path"
                 | "Dir-Write-Req"
@@ -1929,6 +1932,17 @@ pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Sy
         None,
     )?;
     Ok(inferred.expect("typecheck enabled"))
+}
+
+/// Statically type-checks a multi-file [`Module`] tree with the standard
+/// prelude under an explicit KikkoScript language [`Edition`](crate::host::Edition).
+pub fn typecheck_module_with_prelude_with_edition(
+    module: &Module,
+    edition: crate::host::Edition,
+) -> Result<InferredType, Syntax> {
+    match edition {
+        crate::host::Edition::E2026 => typecheck_module_with_prelude(module),
+    }
 }
 
 /// Statically type-checks and compiles a multi-file [`Module`] tree with the

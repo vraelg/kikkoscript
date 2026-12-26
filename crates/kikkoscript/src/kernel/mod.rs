@@ -246,18 +246,28 @@ impl_record_effect!(ExecProc, "Exec-Proc", {
     timeout_ms: Option<i64> => "timeout-ms",
 });
 
+/// Bounded parallel shell-free subprocess batch invocation (`effect Exec-Proc-Batch`;
+/// takes `(max-parallel, [Proc-Req])` and returns `List[Result[Proc-Output, Proc-Error]]`
+/// preserving exact input order).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecProcBatch(pub (i64, Vec<ExecProc>));
+impl_newtype_effect!(ExecProcBatch, "Exec-Proc-Batch", (i64, Vec<ExecProc>));
+
 /// Captured structured output returned as `Ok Proc-Output` by `Exec-Proc`
-/// (including non-zero exit codes so callers can inspect `exit-code` directly).
+/// (including non-zero exit codes and optional Unix termination signal so
+/// callers can inspect `exit-code` and `signal` directly).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcOutput {
     pub stdout: Bytes,
     pub stderr: Bytes,
     pub exit_code: i64,
+    pub signal: Option<i64>,
 }
 impl_record_inject!(ProcOutput, {
     stdout: Bytes => "stdout",
     stderr: Bytes => "stderr",
     exit_code: i64 => "exit-code",
+    signal: Option<i64> => "signal",
 });
 
 /// Structured failure ADT returned as `Err Proc-Error` by `Exec-Proc`.
@@ -720,6 +730,13 @@ impl_record_effect!(DirSha256Hex, "Dir-Sha256-Hex", {
     path: String => "path",
 });
 
+/// Jailed directory capability (`Dir-Cap`): recursively remove a temporary
+/// directory created via `Fs-Mktemp-Dir`, revoking its capability handle and
+/// releasing its per-host quota slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirRemoveTemp(pub UserDataHandle);
+impl_newtype_effect!(DirRemoveTemp, "Dir-Remove-Temp", UserDataHandle);
+
 /// Process argument vector capability (`effect Os-Args`; `() -> [String]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OsArgs(pub ());
@@ -1061,38 +1078,97 @@ impl ProcError {
 }
 
 #[cfg(feature = "std")]
+struct PipeReadOutcome {
+    buf: Vec<u8>,
+    item_truncated: bool,
+    batch_truncated: bool,
+}
+
+#[cfg(feature = "std")]
 fn spawn_bounded_pipe_reader<R: io::Read + Send + 'static>(
+    thread_name: &str,
     pipe: Option<R>,
     limit: u64,
     truncated_flag: alloc::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::sync::mpsc::Receiver<Result<(Vec<u8>, bool), io::Error>> {
-    use std::io::Read as _;
+    shared_budget: Option<alloc::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    batch_truncated_flag: Option<alloc::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<std::sync::mpsc::Receiver<Result<PipeReadOutcome, io::Error>>, io::Error> {
     use std::sync::{atomic::Ordering, mpsc};
 
+    const CHUNK_SIZE: usize = 8 * 1024;
+
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(Vec<u8>, bool), io::Error> {
-            let mut buf = Vec::new();
-            let mut truncated = false;
-            if let Some(p) = pipe {
-                let mut take = p.take(limit.saturating_add(1));
-                take.read_to_end(&mut buf)?;
-                if buf.len() as u64 > limit {
-                    truncated = true;
-                    truncated_flag.store(true, Ordering::Release);
+    std::thread::Builder::new()
+        .name(String::from(thread_name))
+        .spawn(move || {
+            let res = (|| -> Result<PipeReadOutcome, io::Error> {
+                let mut buf = Vec::new();
+                let mut item_truncated = false;
+                let mut batch_truncated = false;
+                if let Some(mut p) = pipe {
+                    let mut chunk = [0u8; CHUNK_SIZE];
+                    loop {
+                        if truncated_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match p.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let next_len = (buf.len() as u64).saturating_add(n as u64);
+                                if next_len > limit {
+                                    item_truncated = true;
+                                    truncated_flag.store(true, Ordering::Release);
+                                    break;
+                                }
+                                if let Some(ref budget) = shared_budget {
+                                    let mut avail = budget.load(Ordering::Acquire);
+                                    let debited = loop {
+                                        if avail == 0 || n > avail {
+                                            break false;
+                                        }
+                                        match budget.compare_exchange_weak(
+                                            avail,
+                                            avail - n,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        ) {
+                                            Ok(_) => break true,
+                                            Err(actual) => avail = actual,
+                                        }
+                                    };
+                                    if !debited {
+                                        batch_truncated = true;
+                                        if let Some(ref bf) = batch_truncated_flag {
+                                            bf.store(true, Ordering::Release);
+                                        }
+                                        truncated_flag.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
                 }
-            }
-            Ok((buf, truncated))
-        })();
-        let _ = tx.send(res);
-    });
-    rx
+                Ok(PipeReadOutcome {
+                    buf,
+                    item_truncated,
+                    batch_truncated,
+                })
+            })();
+            let _ = tx.send(res);
+        })?;
+    Ok(rx)
 }
 
 /// Spawns `cmd` with optional deadlock-free `stdin` piping, concurrent bounded
-/// `stdout`/`stderr` reader threads capped at `max_bytes`, optional wall-clock
-/// timeout, RAII child cleanup, and bounded pipe-drain joins (preventing hangs
-/// when a killed subprocess leaves a grandchild holding stdio open).
+/// `stdout`/`stderr` reader threads capped at `max_bytes` (and optionally an
+/// atomic shared batch output budget across concurrent workers and streams),
+/// optional wall-clock timeout, RAII child cleanup, and bounded pipe-drain
+/// joins (preventing hangs when a killed subprocess leaves a grandchild holding
+/// stdio open).
 #[cfg(feature = "std")]
 fn run_child_bounded(
     cmd: &mut std::process::Command,
@@ -1100,6 +1176,7 @@ fn run_child_bounded(
     stdin_bytes: Option<&[u8]>,
     max_bytes: usize,
     timeout: Option<std::time::Duration>,
+    shared_budget: Option<&alloc::sync::Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus), ProcError> {
     use std::io::Write;
     use std::process::Stdio;
@@ -1111,10 +1188,14 @@ fn run_child_bounded(
 
     const DRAIN_GRACE: Duration = Duration::from_millis(200);
 
-    let has_stdin = stdin_bytes.is_some_and(|b| !b.is_empty());
-    cmd.stdin(if has_stdin { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let stdin_bytes = stdin_bytes.filter(|b| !b.is_empty());
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let child = cmd
         .spawn()
@@ -1127,32 +1208,72 @@ fn run_child_bounded(
     let stderr_pipe = guard.0.as_mut().unwrap().stderr.take();
     let limit = max_bytes as u64;
     let truncated_flag = Arc::new(AtomicBool::new(false));
+    let batch_truncated_flag = shared_budget
+        .is_some()
+        .then(|| Arc::new(AtomicBool::new(false)));
     let mut timed_out = false;
     let mut exit_status = None;
 
-    let in_rx = stdin_pipe.map(|mut p| {
-        let stdin_owned = stdin_bytes.unwrap_or(&[]).to_vec();
-        let (in_tx, in_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let res = (|| -> Result<(), io::Error> {
-                match p.write_all(&stdin_owned) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
-                    Err(e) => return Err(e),
-                }
-                let _ = p.flush();
-                drop(p);
-                Ok(())
-            })();
-            let _ = in_tx.send(res);
-        });
-        in_rx
-    });
+    let in_rx = match (stdin_pipe, stdin_bytes) {
+        (Some(mut p), Some(bytes)) => {
+            let stdin_owned = bytes.to_vec();
+            let (in_tx, in_rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name(String::from("kk-proc-stdin"))
+                .spawn(move || {
+                    let res = (|| -> Result<(), io::Error> {
+                        match p.write_all(&stdin_owned) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                            Err(e) => return Err(e),
+                        }
+                        let _ = p.flush();
+                        drop(p);
+                        Ok(())
+                    })();
+                    let _ = in_tx.send(res);
+                })
+                .map_err(|err| {
+                    ProcError::IoError(format!(
+                        "{} failed to spawn stdin writer thread: {}",
+                        label, err
+                    ))
+                })?;
+            Some(in_rx)
+        }
+        _ => None,
+    };
 
-    let out_rx = spawn_bounded_pipe_reader(stdout_pipe, limit, Arc::clone(&truncated_flag));
-    let err_rx = spawn_bounded_pipe_reader(stderr_pipe, limit, Arc::clone(&truncated_flag));
+    let out_rx = spawn_bounded_pipe_reader(
+        "kk-proc-stdout",
+        stdout_pipe,
+        limit,
+        Arc::clone(&truncated_flag),
+        shared_budget.cloned(),
+        batch_truncated_flag.as_ref().map(Arc::clone),
+    )
+    .map_err(|err| {
+        ProcError::IoError(format!(
+            "{} failed to spawn stdout reader thread: {}",
+            label, err
+        ))
+    })?;
+    let err_rx = spawn_bounded_pipe_reader(
+        "kk-proc-stderr",
+        stderr_pipe,
+        limit,
+        Arc::clone(&truncated_flag),
+        shared_budget.cloned(),
+        batch_truncated_flag.as_ref().map(Arc::clone),
+    )
+    .map_err(|err| {
+        ProcError::IoError(format!(
+            "{} failed to spawn stderr reader thread: {}",
+            label, err
+        ))
+    })?;
 
-    let deadline = timeout.map(|d| Instant::now() + d);
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let mut poll_sleep = Duration::from_micros(100);
     loop {
         if truncated_flag.load(Ordering::Acquire) {
@@ -1212,6 +1333,15 @@ fn run_child_bounded(
                 label, ms
             )));
         }
+        if batch_truncated_flag
+            .as_ref()
+            .is_some_and(|bf| bf.load(Ordering::Acquire))
+        {
+            return Err(ProcError::OutputLimit(format!(
+                "{} exceeded shared batch output limit",
+                label
+            )));
+        }
         return Err(ProcError::OutputLimit(format!(
             "{} output exceeded maximum limit of {} bytes",
             label, max_bytes
@@ -1219,11 +1349,27 @@ fn run_child_bounded(
     }
 
     if let Some(rx) = in_rx {
-        if let Ok(in_res) = rx.recv_timeout(Duration::from_secs(2)) {
-            in_res.map_err(|e| ProcError::IoError(format!("{} stdin write error: {}", label, e)))?;
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(in_res) => {
+                in_res.map_err(|e| {
+                    ProcError::IoError(format!("{} stdin write error: {}", label, e))
+                })?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(ProcError::Timeout(format!(
+                    "{} stdin pipe drain timed out (descendant process may still hold stdin open)",
+                    label
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ProcError::IoError(format!(
+                    "{} stdin writer terminated unexpectedly",
+                    label
+                )));
+            }
         }
     }
-    let (out_buf, out_trunc) = match out_rx.recv_timeout(Duration::from_secs(2)) {
+    let out = match out_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(r) => r.map_err(|e| ProcError::IoError(format!("{} stdout read error: {}", label, e)))?,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return Err(ProcError::Timeout(format!(
@@ -1238,7 +1384,7 @@ fn run_child_bounded(
             )));
         }
     };
-    let (err_buf, err_trunc) = match err_rx.recv_timeout(Duration::from_secs(2)) {
+    let err = match err_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(r) => r.map_err(|e| ProcError::IoError(format!("{} stderr read error: {}", label, e)))?,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return Err(ProcError::Timeout(format!(
@@ -1254,7 +1400,18 @@ fn run_child_bounded(
         }
     };
 
-    if out_trunc || err_trunc {
+    if out.batch_truncated
+        || err.batch_truncated
+        || batch_truncated_flag
+            .as_ref()
+            .is_some_and(|bf| bf.load(Ordering::Acquire))
+    {
+        return Err(ProcError::OutputLimit(format!(
+            "{} exceeded shared batch output limit",
+            label
+        )));
+    }
+    if out.item_truncated || err.item_truncated || truncated_flag.load(Ordering::Acquire) {
         return Err(ProcError::OutputLimit(format!(
             "{} output exceeded maximum limit of {} bytes",
             label, max_bytes
@@ -1263,7 +1420,7 @@ fn run_child_bounded(
 
     let status =
         exit_status.ok_or_else(|| ProcError::IoError(format!("{} exited unexpectedly", label)))?;
-    Ok((out_buf, err_buf, status))
+    Ok((out.buf, err.buf, status))
 }
 
 /// Runs `cmd` capturing `stdout` and `stderr` concurrently with strict
@@ -1277,7 +1434,8 @@ pub(crate) fn run_command_bounded_with_timeout(
     timeout: Option<std::time::Duration>,
 ) -> Result<String, String> {
     let (out_buf, err_buf, status) =
-        run_child_bounded(cmd, label, None, max_bytes, timeout).map_err(ProcError::into_message)?;
+        run_child_bounded(cmd, label, None, max_bytes, timeout, None)
+            .map_err(ProcError::into_message)?;
     if status.success() {
         Ok(String::from_utf8_lossy(&out_buf).into_owned())
     } else {
@@ -1294,8 +1452,9 @@ pub(crate) fn run_command_bounded_with_timeout(
 
 /// Runs a structured shell-free subprocess (`Exec-Proc`) with concurrent
 /// deadlock-free `stdin` piping, bounded `stdout`/`stderr` raw byte capture,
-/// RAII child cleanup, bounded pipe-drain joins, and optional wall-clock
-/// timeout. Non-zero exit codes are returned in `Ok(ProcOutput { ... })`.
+/// optional atomic shared batch output budget, RAII child cleanup, bounded
+/// pipe-drain joins, and optional wall-clock timeout. Non-zero exit codes are
+/// returned in `Ok(ProcOutput { ... })`.
 #[cfg(feature = "std")]
 pub(crate) fn run_proc_bounded_with_timeout(
     cmd: &mut std::process::Command,
@@ -1303,14 +1462,28 @@ pub(crate) fn run_proc_bounded_with_timeout(
     stdin_bytes: &[u8],
     max_bytes: usize,
     timeout: Option<std::time::Duration>,
+    shared_budget: Option<&alloc::sync::Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<ProcOutput, ProcError> {
+    let stdin_opt = if stdin_bytes.is_empty() {
+        None
+    } else {
+        Some(stdin_bytes)
+    };
     let (out_buf, err_buf, status) =
-        run_child_bounded(cmd, label, Some(stdin_bytes), max_bytes, timeout)?;
+        run_child_bounded(cmd, label, stdin_opt, max_bytes, timeout, shared_budget)?;
     let exit_code = status.code().unwrap_or(-1) as i64;
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(|s| s as i64)
+    };
+    #[cfg(not(unix))]
+    let signal = None;
     Ok(ProcOutput {
         stdout: Bytes(out_buf),
         stderr: Bytes(err_buf),
         exit_code,
+        signal,
     })
 }
 
@@ -1419,6 +1592,34 @@ pub(crate) fn validate_exec_cwd(
         collapsed.push(Component::CurDir);
     }
     check_prefix(&collapsed)?;
+    if allowed_roots.is_none() {
+        // Check intermediate components along `collapsed` for symlinks even
+        // when no explicit `allowed_roots` confinement is configured, while
+        // tolerating canonical OS top-level directory aliases.
+        let mut cur = PathBuf::new();
+        for comp in collapsed.components() {
+            cur.push(comp);
+            if matches!(comp, Component::Normal(_)) && !is_os_root_symlink_alias(&cur) {
+                let meta = fs::symlink_metadata(&cur).map_err(|err| {
+                    ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(ProcError::Denied(format!(
+                        "{} cwd '{}' cannot traverse symlink component '{}'",
+                        op,
+                        cwd,
+                        cur.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(ProcError::SpawnFailed(format!(
+                        "{} cwd '{}' is not a directory",
+                        op, cwd
+                    )));
+                }
+            }
+        }
+    }
     let canon_cwd = fs::canonicalize(&collapsed).map_err(|err| {
         ProcError::SpawnFailed(format!("{} cwd '{}' unavailable: {}", op, cwd, err))
     })?;
@@ -1547,29 +1748,63 @@ pub(crate) fn validate_ambient_exec_cwd(
     Ok(canon_ambient)
 }
 
-/// Validates caller-supplied subprocess environment entries, rejecting empty or
-/// NUL/`=`-containing keys/values and security-forbidden environment variables.
+/// Returns `true` for standard OS-level root symlink aliases (such as macOS
+/// `/tmp -> /private/tmp` and `/var -> /private/var`, or Linux `/var/run -> /run`)
+/// that must be tolerated as intermediate ancestors when `allowed_roots` is `None`.
+#[cfg(feature = "std")]
+fn is_os_root_symlink_alias(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        matches!(path.to_str(), Some("/var/run" | "/var/lock"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Validates caller-supplied subprocess environment entries against the
+/// canonical two-tier exec environment policy, rejecting invalid syntax,
+/// NUL bytes, Tier 1 (`HardForbidden`) keys unconditionally, and Tier 2
+/// (`Operational`) keys unless explicitly allowlisted in `guest_allowlist`.
 #[cfg(feature = "std")]
 pub(crate) fn validate_exec_env_entries(
     env_map: &BTreeMap<String, String>,
+    guest_allowlist: &alloc::collections::BTreeSet<String>,
     op: &str,
 ) -> Result<(), ProcError> {
+    use crate::host::{classify_exec_env_key, ExecEnvKeyTier};
+
     for (k, v) in env_map {
-        if k.is_empty()
-            || k.contains('=')
-            || k.bytes().any(|b| b == 0)
-            || v.bytes().any(|b| b == 0)
-        {
+        if v.bytes().any(|b| b == 0) {
             return Err(ProcError::Denied(format!(
-                "{} env entry '{}' is invalid",
+                "{} env entry '{}' contains NUL byte in value",
                 op, k
             )));
         }
-        if crate::host::is_forbidden_exec_env_key(k) {
-            return Err(ProcError::Denied(format!(
-                "{} env key '{}' is forbidden by security policy",
-                op, k
-            )));
+        let tier = classify_exec_env_key(k)
+            .map_err(|reason| ProcError::Denied(format!("{} {}", op, reason)))?;
+        match tier {
+            ExecEnvKeyTier::HardForbidden => {
+                return Err(ProcError::Denied(format!(
+                    "{} env key '{}' is forbidden by security policy",
+                    op, k
+                )));
+            }
+            ExecEnvKeyTier::Operational => {
+                if !guest_allowlist.contains(k) {
+                    return Err(ProcError::Denied(format!(
+                        "{} operational environment variable '{}' requires explicit allowlisting",
+                        op, k
+                    )));
+                }
+            }
+            ExecEnvKeyTier::Allowed => {}
         }
     }
     Ok(())
@@ -1616,8 +1851,9 @@ impl From<String> for KernelError {
 /// - All handlers require authenticated reserved built-in [`EffectId`]s
 ///   (`EXEC_SHELL_EFFECT_ID`, `EXEC_EFFECT_ID`, `EXEC_PROC_EFFECT_ID`).
 /// - Child environments are cleared (`env_clear`), NUL bytes and symlinked
-///   `cwd` values are rejected, forbidden env keys (`is_forbidden_exec_env_key`)
-///   are denied, and a default 30-second timeout applies.
+///   `cwd` values are rejected, forbidden and non-allowlisted operational env
+///   keys (`classify_exec_env_key`) are denied, and a default 30-second timeout
+///   applies.
 /// - Because this crate enforces `#![forbid(unsafe_code)]`, `Child::kill()`
 ///   terminates only the direct child PID; detached grandchild processes holding
 ///   inherited stdio descriptors are not killed across process groups.
@@ -1701,7 +1937,8 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
             }
             c.env_clear();
             if let Some(ref env_map) = req.env {
-                validate_exec_env_entries(env_map, "Exec-Proc")?;
+                let empty_guest_allowlist = alloc::collections::BTreeSet::new();
+                validate_exec_env_entries(env_map, &empty_guest_allowlist, "Exec-Proc")?;
                 for (k, v) in env_map {
                     c.env(k, v);
                 }
@@ -1724,6 +1961,7 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
                 &req.stdin.0,
                 MAX_EXEC_OUTPUT_BYTES,
                 effective_timeout,
+                None,
             )
         })();
         return Some(Ok(Result::<ProcOutput, ProcError>::serialize(res)));
@@ -2011,12 +2249,87 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         // Direct child exits immediately while grandchild holds stdout open for 3s (> 2s drain).
         cmd.args(["-c", "(sleep 3) & exit 0"]);
-        let err = run_child_bounded(&mut cmd, "grandchild-pipe", None, 4096, None)
+        let err = run_child_bounded(&mut cmd, "grandchild-pipe", None, 4096, None, None)
             .expect_err("grandchild holding stdout open past drain deadline must return Timeout");
         assert!(
             matches!(err, ProcError::Timeout(_)),
             "expected ProcError::Timeout, got {:?}",
             err
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12d_validate_exec_cwd_rejects_intermediate_symlink_when_unrestricted() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_kernel_w12d_unrestricted_sym_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_sub = base.join("real").join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let sym = base.join("sym");
+        symlink(base.join("real"), &sym).unwrap();
+
+        let via_sym = sym.join("sub");
+        let err = validate_exec_cwd(&via_sym.to_string_lossy(), "Exec-Proc", None)
+            .expect_err("intermediate symlink must be rejected even when allowed_roots is None");
+        assert!(
+            matches!(err, ProcError::Denied(_)),
+            "expected ProcError::Denied, got {:?}",
+            err
+        );
+
+        let ok = validate_exec_cwd(&real_sub.to_string_lossy(), "Exec-Proc", None)
+            .expect("real non-symlink path must succeed");
+        assert_eq!(ok, fs::canonicalize(&real_sub).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12d_proc_output_populates_signal_on_sigkill_and_sigterm() {
+        use std::process::Command;
+
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let mut kill9 = Command::new("/bin/sh");
+        kill9.args(["-c", "kill -9 $$"]);
+        let out9 = run_proc_bounded_with_timeout(&mut kill9, "sigkill", &[], 4096, None, None)
+            .expect("SIGKILL subprocess returns Ok ProcOutput with signal");
+        assert_eq!(out9.exit_code, -1);
+        assert_eq!(out9.signal, Some(9));
+
+        let mut kill15 = Command::new("/bin/sh");
+        kill15.args(["-c", "kill -15 $$"]);
+        let out15 = run_proc_bounded_with_timeout(&mut kill15, "sigterm", &[], 4096, None, None)
+            .expect("SIGTERM subprocess returns Ok ProcOutput with signal");
+        assert_eq!(out15.exit_code, -1);
+        assert_eq!(out15.signal, Some(15));
+
+        let mut normal = Command::new("/bin/sh");
+        normal.args(["-c", "exit 7"]);
+        let out_norm = run_proc_bounded_with_timeout(&mut normal, "exit7", &[], 4096, None, None)
+            .expect("normal non-zero exit returns Ok ProcOutput without signal");
+        assert_eq!(out_norm.exit_code, 7);
+        assert_eq!(out_norm.signal, None);
+
+        // Overflow-safe deadline arithmetic: Duration::MAX must not panic.
+        let mut max_timeout_cmd = Command::new("/bin/sh");
+        max_timeout_cmd.args(["-c", "printf ok"]);
+        let out_max = run_proc_bounded_with_timeout(
+            &mut max_timeout_cmd,
+            "max-timeout",
+            &[],
+            4096,
+            Some(std::time::Duration::MAX),
+            None,
+        )
+        .expect("Duration::MAX timeout must not overflow Instant::now");
+        assert_eq!(out_max.stdout.0, b"ok");
     }
 }

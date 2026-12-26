@@ -56,8 +56,10 @@ pub const DEPS_CACHE_REL: &str = ".umibudo/deps";
 
 const MAX_DIR_DEPTH: usize = 64;
 const MAX_PKG_FILES: usize = 4_096;
+const MAX_SRC_SCAN_ENTRIES: usize = crate::fs_walk::MAX_WALK_ENTRIES;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_KK_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SRC_TREE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESOLVED_DEPS: usize = 256;
 const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -321,6 +323,7 @@ fn read_existing_lockfile(lock_path: &Path) -> Result<Option<Lockfile>, String> 
 /// When `verify_existing_lock` is `true` and `Umibudo.lock` already exists,
 /// verifies exact 1-to-1 package set equality and matching `version`, `source`,
 /// `rev`, and `checksum` for every dependency.
+#[cfg(test)]
 pub fn resolve_package_module(
     root: &Path,
     manifest: &Manifest,
@@ -650,6 +653,7 @@ fn verify_lockfile_exact(expected: &Lockfile, actual: &Lockfile) -> Result<(), S
 }
 
 /// Convenience helper for `kk run`, `kk check`, and `kk doc` on single packages.
+#[cfg(test)]
 pub fn load_package_module(
     root: &Path,
     manifest: &Manifest,
@@ -882,14 +886,13 @@ fn load_explicit_target_module(
             let canon_target_dir = fs::canonicalize(target_dir).ok();
             let canon_src_dir = fs::canonicalize(&src_dir).ok();
             if canon_target_dir != canon_src_dir {
-                let mut dummy_files = 0usize;
-                let mut dummy_hashed = BTreeMap::new();
+                let mut limits = SrcScanLimits::new(false);
                 let target_tree = scan_src_dir_in_memory(
                     pkg_root,
                     target_dir,
                     0,
-                    &mut dummy_files,
-                    &mut dummy_hashed,
+                    &mut limits,
+                    None,
                 )?;
                 let target_mod = build_in_memory_module(&target_tree, target_dir, false, false)?;
                 for c in target_mod.children() {
@@ -918,21 +921,61 @@ fn load_explicit_target_module(
         }
         let mut src_subdirs = BTreeMap::new();
         for (dname, sub) in &src_tree.subdirs {
-            if dname != "bin" {
+            if dname != "bin" && !(lib_file.is_some() && dname == LIB_ENTRY_POINT) {
                 src_subdirs.insert(dname.clone(), sub);
             }
         }
         let src_siblings =
             resolve_in_memory_children_refs(&src_file_children, &src_subdirs, &src_dir)?;
 
-        // Attach `src/lib.kk` (with its `src/` siblings and runtime `[dependencies]`,
-        // NEVER `[dev-dependencies]`) under `"lib"` and `pkg.name` unless the
-        // target itself IS `src/lib.kk`.
+        // Resolve optional Rust 2018 companion children under `src/lib/` when
+        // `src/lib.kk` is present (rejecting `src/lib/mod.kk` collision).
+        let lib_companion_children = if let (Some((lib_path, _)), Some(lib_sub)) =
+            (lib_file, src_tree.subdirs.get(LIB_ENTRY_POINT))
+        {
+            if lib_sub.files.contains_key(MOD_ENTRY_POINT)
+                || lib_sub.files.contains_key(ENTRY_POINT)
+            {
+                return Err(format!(
+                    "Ambiguous module `{}`: both `{}` and `{}` exist",
+                    LIB_ENTRY_POINT,
+                    lib_path.display(),
+                    src_dir.join(LIB_ENTRY_POINT).display()
+                ));
+            }
+            let sub_files: BTreeMap<String, &(PathBuf, Arc<Source>)> =
+                lib_sub.files.iter().map(|(k, v)| (k.clone(), v)).collect();
+            let sub_dirs: BTreeMap<String, &InMemoryDir> =
+                lib_sub.subdirs.iter().map(|(k, v)| (k.clone(), v)).collect();
+            resolve_in_memory_children_refs(
+                &sub_files,
+                &sub_dirs,
+                &src_dir.join(LIB_ENTRY_POINT),
+            )?
+        } else {
+            Vec::new()
+        };
+
+        // Attach `src/lib.kk` (with its companion `src/lib/` children, `src/`
+        // siblings, and runtime `[dependencies]`, NEVER `[dev-dependencies]`)
+        // under `"lib"` and `pkg.name` unless the target itself IS `src/lib.kk`.
         let target_is_lib = fs::canonicalize(&target.path).ok()
             == fs::canonicalize(src_dir.join("lib.kk")).ok();
         if !target_is_lib {
             if let Some((_, lib_src)) = lib_file {
-                let lib_base = Module::from_parts(Arc::clone(lib_src), src_siblings.clone());
+                let mut lib_children = lib_companion_children;
+                let mut lib_names: BTreeSet<String> = lib_children
+                    .iter()
+                    .filter_map(|c| c.name())
+                    .collect();
+                for sib in &src_siblings {
+                    if let Some(n) = sib.name() {
+                        if lib_names.insert(n) {
+                            lib_children.push(sib.clone());
+                        }
+                    }
+                }
+                let lib_base = Module::from_parts(Arc::clone(lib_src), lib_children);
                 let lib_mod = resolve_children_recursive(
                     state,
                     lib_base,
@@ -951,6 +994,14 @@ fn load_explicit_target_module(
                     && existing_names.insert(pkg.name.clone())
                 {
                     children.push(lib_mod.with_name(pkg.name.clone()));
+                }
+            }
+        } else if !lib_companion_children.is_empty() {
+            for child in lib_companion_children {
+                if let Some(name) = child.name() {
+                    if existing_names.insert(name) {
+                        children.push(child);
+                    }
                 }
             }
         }
@@ -1509,13 +1560,13 @@ fn scan_and_hash_package_in_memory(
     let mut hashed_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     hashed_files.insert(MANIFEST.to_string(), manifest_bytes);
 
-    let mut total_files = 0usize;
+    let mut limits = SrcScanLimits::new(false);
     let src_tree = scan_src_dir_in_memory(
         pkg_root,
         &src_dir,
         0,
-        &mut total_files,
-        &mut hashed_files,
+        &mut limits,
+        Some(&mut hashed_files),
     )?;
 
     let mut hasher = Sha256::new();
@@ -1541,12 +1592,34 @@ fn load_and_hash_package_in_memory(
     Ok((module, manifest, checksum))
 }
 
+struct SrcScanLimits {
+    total_files: usize,
+    total_entries: usize,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    skip_root_bin_dir: bool,
+}
+
+impl SrcScanLimits {
+    fn new(skip_root_bin_dir: bool) -> Self {
+        Self {
+            total_files: 0,
+            total_entries: 0,
+            total_bytes: 0,
+            max_entries: MAX_SRC_SCAN_ENTRIES,
+            max_bytes: MAX_SRC_TREE_BYTES,
+            skip_root_bin_dir,
+        }
+    }
+}
+
 fn scan_src_dir_in_memory(
     pkg_root: &Path,
     dir: &Path,
     depth: usize,
-    total_files: &mut usize,
-    hashed_files: &mut BTreeMap<String, Vec<u8>>,
+    limits: &mut SrcScanLimits,
+    mut hashed_files: Option<&mut BTreeMap<String, Vec<u8>>>,
 ) -> Result<InMemoryDir, String> {
     if depth > MAX_DIR_DEPTH {
         return Err(format!(
@@ -1562,6 +1635,14 @@ fn scan_src_dir_in_memory(
         let entry = item.map_err(|e| {
             format!("Error reading directory entry in `{}`: {}", dir.display(), e)
         })?;
+        limits.total_entries = limits.total_entries.saturating_add(1);
+        if limits.total_entries > limits.max_entries {
+            return Err(format!(
+                "Package source tree exceeded maximum directory entry limit ({}) at `{}`",
+                limits.max_entries,
+                dir.display()
+            ));
+        }
         entries.push(entry.path());
     }
     entries.sort();
@@ -1583,13 +1664,22 @@ fn scan_src_dir_in_memory(
                     path.display()
                 ));
             };
-            let sub = scan_src_dir_in_memory(pkg_root, &path, depth + 1, total_files, hashed_files)?;
+            if limits.skip_root_bin_dir && depth == 0 && name == "bin" {
+                continue;
+            }
+            let sub = scan_src_dir_in_memory(
+                pkg_root,
+                &path,
+                depth + 1,
+                limits,
+                hashed_files.as_deref_mut(),
+            )?;
             node.subdirs.insert(name.to_string(), sub);
         } else if meta.file_type().is_file()
             && path.extension().and_then(|e| e.to_str()) == Some(EXTENSION)
         {
-            *total_files += 1;
-            if *total_files > MAX_PKG_FILES {
+            limits.total_files = limits.total_files.saturating_add(1);
+            if limits.total_files > MAX_PKG_FILES {
                 return Err(format!(
                     "Package source tree exceeded maximum file limit ({}) at `{}`",
                     MAX_PKG_FILES,
@@ -1599,17 +1689,60 @@ fn scan_src_dir_in_memory(
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let bytes = read_regular_file_bounded(&path, MAX_KK_SOURCE_BYTES)?;
-            let contents = String::from_utf8(bytes.clone()).map_err(|_| {
+            if meta.len() > MAX_KK_SOURCE_BYTES as u64 {
+                return Err(format!(
+                    "File `{}` exceeds maximum size limit ({} > {} bytes)",
+                    path.display(),
+                    meta.len(),
+                    MAX_KK_SOURCE_BYTES
+                ));
+            }
+            let remaining_bytes = limits.max_bytes.saturating_sub(limits.total_bytes);
+            if meta.len() > remaining_bytes as u64 {
+                return Err(format!(
+                    "Package source tree exceeded maximum total size ({} bytes) at `{}`",
+                    limits.max_bytes,
+                    path.display()
+                ));
+            }
+            let single_cap = MAX_KK_SOURCE_BYTES.min(remaining_bytes);
+            let bytes = match read_regular_file_bounded(&path, single_cap) {
+                Ok(b) => b,
+                Err(err)
+                    if remaining_bytes < MAX_KK_SOURCE_BYTES
+                        && (err.contains("exceeds maximum size limit")
+                            || err.contains("exceeded maximum size limit")) =>
+                {
+                    return Err(format!(
+                        "Package source tree exceeded maximum total size ({} bytes) at `{}`",
+                        limits.max_bytes,
+                        path.display()
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            let next_total_bytes = limits.total_bytes.saturating_add(bytes.len());
+            if next_total_bytes > limits.max_bytes {
+                return Err(format!(
+                    "Package source tree exceeded maximum total size ({} bytes) at `{}`",
+                    limits.max_bytes,
+                    path.display()
+                ));
+            }
+            limits.total_bytes = next_total_bytes;
+
+            let contents = String::from_utf8(bytes).map_err(|_| {
                 format!("Source file `{}` is not valid UTF-8", path.display())
             })?;
-            let rel = path
-                .strip_prefix(pkg_root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            hashed_files.insert(rel, bytes);
             let source = Source::named(&contents, &path.to_string_lossy());
+            if let Some(ref mut map) = hashed_files {
+                let rel = path
+                    .strip_prefix(pkg_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                map.insert(rel, contents.into_bytes());
+            }
             node.files.insert(stem.to_string(), (path, source));
         }
     }
@@ -1686,16 +1819,101 @@ fn build_in_memory_module(
             })?
     };
 
+    let root_is_lib = is_pkg_root
+        && lib_file.is_some()
+        && (prefer_lib || main_file.is_none());
+
     // Skip `src/bin/` directory as a library submodule at package root (it holds
     // multi-binary targets, though its files are still hashed in checksums).
     let subdirs_refs: BTreeMap<String, &InMemoryDir> = dir
         .subdirs
         .iter()
-        .filter(|(k, _)| !(is_pkg_root && k.as_str() == "bin"))
+        .filter(|(k, _)| {
+            !(is_pkg_root && k.as_str() == "bin")
+                && !(root_is_lib && k.as_str() == LIB_ENTRY_POINT)
+        })
         .map(|(k, v)| (k.clone(), v))
         .collect();
-    let children = resolve_in_memory_children_refs(&file_children, &subdirs_refs, dir_path)?;
+    let mut children = resolve_in_memory_children_refs(&file_children, &subdirs_refs, dir_path)?;
+    if root_is_lib {
+        if let (Some((lib_path, _)), Some(lib_sub)) =
+            (lib_file, dir.subdirs.get(LIB_ENTRY_POINT))
+        {
+            if lib_sub.files.contains_key(MOD_ENTRY_POINT)
+                || lib_sub.files.contains_key(ENTRY_POINT)
+            {
+                return Err(format!(
+                    "Ambiguous module `{}`: both `{}` and `{}` exist",
+                    LIB_ENTRY_POINT,
+                    lib_path.display(),
+                    dir_path.join(LIB_ENTRY_POINT).display()
+                ));
+            }
+            let sub_files: BTreeMap<String, &(PathBuf, Arc<Source>)> =
+                lib_sub.files.iter().map(|(k, v)| (k.clone(), v)).collect();
+            let sub_dirs: BTreeMap<String, &InMemoryDir> =
+                lib_sub.subdirs.iter().map(|(k, v)| (k.clone(), v)).collect();
+            let companion = resolve_in_memory_children_refs(
+                &sub_files,
+                &sub_dirs,
+                &dir_path.join(LIB_ENTRY_POINT),
+            )?;
+            let mut seen: BTreeSet<String> = children.iter().filter_map(|c| c.name()).collect();
+            for child in companion {
+                if let Some(name) = child.name() {
+                    if seen.insert(name) {
+                        children.push(child);
+                    }
+                }
+            }
+            children.sort_by_key(|a| a.name());
+        }
+    }
     Ok(Module::from_parts(root_source, children))
+}
+
+fn is_valid_namespace_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_test_stem(stem: &str) -> bool {
+    stem.ends_with("-test") || stem.ends_with("_test")
+}
+
+fn synthesize_namespace_module(
+    dir_name: &str,
+    sub_path: &Path,
+    children: Vec<Module>,
+) -> Option<Module> {
+    let mut export_lines = String::new();
+    let mut kept = Vec::with_capacity(children.len());
+    for child in children {
+        let Some(cname) = child.name() else {
+            continue;
+        };
+        if is_test_stem(&cname) || !is_valid_namespace_ident(&cname) {
+            continue;
+        }
+        export_lines.push_str("@pub use ");
+        export_lines.push_str(&cname);
+        export_lines.push('\n');
+        kept.push(child);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let src = Source::named(
+        &export_lines,
+        &format!("<namespace:{}>", sub_path.display()),
+    );
+    Some(Module::from_parts(src, kept).with_name(dir_name.to_string()))
 }
 
 fn resolve_in_memory_children_refs(
@@ -1741,18 +1959,220 @@ fn resolve_in_memory_children_refs(
         if consumed_dirs.contains(dir_name.as_str()) {
             continue;
         }
+        let sub_path = parent_path.join(dir_name);
         let has_entry =
             sub_dir.files.contains_key(MOD_ENTRY_POINT) || sub_dir.files.contains_key(ENTRY_POINT);
         if has_entry {
             let sub_mod =
-                build_in_memory_module(sub_dir, &parent_path.join(dir_name), false, false)?
+                build_in_memory_module(sub_dir, &sub_path, false, false)?
                     .with_name(dir_name.clone());
             children.push(sub_mod);
+        } else if is_valid_namespace_ident(dir_name) {
+            let sub_files: BTreeMap<String, &(PathBuf, Arc<Source>)> = sub_dir
+                .files
+                .iter()
+                .filter(|(k, _)| !is_test_stem(k))
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let nested_subdirs: BTreeMap<String, &InMemoryDir> = sub_dir
+                .subdirs
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let nested =
+                resolve_in_memory_children_refs(&sub_files, &nested_subdirs, &sub_path)?;
+            if let Some(ns_mod) = synthesize_namespace_module(dir_name, &sub_path, nested) {
+                children.push(ns_mod);
+            }
         }
     }
 
     children.sort_by_key(|a| a.name());
     Ok(children)
+}
+
+fn apply_override_to_tree(
+    mut node: &mut InMemoryDir,
+    rel_components: &[&str],
+    full_path: PathBuf,
+    source: Arc<Source>,
+) {
+    let Some((file_name, dirs)) = rel_components.split_last() else {
+        return;
+    };
+    let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if is_test_stem(stem) {
+        return;
+    }
+    for dir_name in dirs {
+        node = node.subdirs.entry((*dir_name).to_string()).or_default();
+    }
+    node.files.insert(stem.to_string(), (full_path, source));
+}
+
+fn prune_excluded_from_tree(node: &mut InMemoryDir, canon_exclude: &Path) {
+    node.files.retain(|_, (p, _)| {
+        fs::canonicalize(&*p).unwrap_or_else(|_| p.clone()) != canon_exclude
+    });
+    for sub in node.subdirs.values_mut() {
+        prune_excluded_from_tree(sub, canon_exclude);
+    }
+}
+
+/// Scans `pkg_root/src/` recursively (enforcing symlink rejection and file/depth
+/// caps) and builds the hierarchical sibling modules matching `load_target_module`
+/// (`src/common.kk`, `src/net.kk` + `src/net/http.kk`, `src/a/mod.kk` + `src/a/b.kk`,
+/// and namespace subdirs like `src/lib/policy.kk`), skipping `src/bin/` and test
+/// files (`*-test.kk`, `*_test.kk`).
+///
+/// Returns `(optional_lib_module_without_external_deps, non_lib_src_siblings)`
+/// without requiring `src/main.kk`, `src/lib.kk`, or `src/mod.kk` to exist.
+pub(crate) fn load_src_sibling_modules_with_overrides(
+    pkg_root: &Path,
+    overrides: &BTreeMap<PathBuf, Arc<Source>>,
+    exclude_path: Option<&Path>,
+) -> Result<(Option<Module>, Vec<Module>), String> {
+    let src_dir = pkg_root.join(SOURCE);
+    let mut src_tree = match fs::symlink_metadata(&src_dir) {
+        Ok(sm) => {
+            if sm.file_type().is_symlink() {
+                return Err(format!(
+                    "Security error: `{}` cannot be a symlink",
+                    src_dir.display()
+                ));
+            }
+            if !sm.file_type().is_dir() {
+                return Ok((None, Vec::new()));
+            }
+            let mut limits = SrcScanLimits::new(true);
+            scan_src_dir_in_memory(pkg_root, &src_dir, 0, &mut limits, None)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => InMemoryDir::default(),
+        Err(e) => return Err(format!("Could not inspect `{}`: {}", src_dir.display(), e)),
+    };
+
+    // Strip test files from the root of `src/` (nested dirs are also filtered).
+    src_tree.files.retain(|stem, _| !is_test_stem(stem));
+
+    // Apply unsaved in-memory overrides (e.g., from `kk lsp`) residing under `src/`.
+    let canon_src = fs::canonicalize(&src_dir).ok();
+    for (ov_path, ov_src) in overrides {
+        if ov_path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
+            continue;
+        }
+        let rel_owned: Option<PathBuf> = if let Ok(rel) = ov_path.strip_prefix(&src_dir) {
+            Some(rel.to_path_buf())
+        } else if let Some(ref cs) = canon_src {
+            ov_path
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .and_then(|cp| {
+                    cp.strip_prefix(cs)
+                        .ok()
+                        .map(|r| r.join(ov_path.file_name().unwrap_or_default()))
+                })
+        } else {
+            None
+        };
+        let Some(rel) = rel_owned else {
+            continue;
+        };
+        let mut comps: Vec<&str> = Vec::new();
+        let mut valid_rel = true;
+        for c in rel.components() {
+            match c {
+                Component::Normal(s) => match s.to_str() {
+                    Some(name) => comps.push(name),
+                    None => {
+                        valid_rel = false;
+                        break;
+                    }
+                },
+                Component::CurDir => {}
+                _ => {
+                    valid_rel = false;
+                    break;
+                }
+            }
+            if comps.len() > MAX_DIR_DEPTH {
+                valid_rel = false;
+                break;
+            }
+        }
+        if !valid_rel || comps.is_empty() || comps[0] == "bin" {
+            continue;
+        }
+        apply_override_to_tree(&mut src_tree, &comps, ov_path.clone(), Arc::clone(ov_src));
+    }
+
+    if let Some(ex) = exclude_path {
+        let canon_ex = fs::canonicalize(ex).unwrap_or_else(|_| ex.to_path_buf());
+        prune_excluded_from_tree(&mut src_tree, &canon_ex);
+    }
+
+    let lib_file = src_tree.files.get(LIB_ENTRY_POINT);
+    let mut src_file_children: BTreeMap<String, &(PathBuf, Arc<Source>)> = BTreeMap::new();
+    for (stem, entry) in &src_tree.files {
+        if matches!(stem.as_str(), ENTRY_POINT | LIB_ENTRY_POINT | MOD_ENTRY_POINT)
+            || is_test_stem(stem)
+        {
+            continue;
+        }
+        src_file_children.insert(stem.clone(), entry);
+    }
+    let mut src_subdirs: BTreeMap<String, &InMemoryDir> = BTreeMap::new();
+    for (dname, sub) in &src_tree.subdirs {
+        if dname != "bin" && !(lib_file.is_some() && dname == LIB_ENTRY_POINT) {
+            src_subdirs.insert(dname.clone(), sub);
+        }
+    }
+    let src_siblings =
+        resolve_in_memory_children_refs(&src_file_children, &src_subdirs, &src_dir)?;
+
+    let lib_mod = if let Some((lib_path, lib_src)) = lib_file {
+        let mut lib_children = if let Some(lib_sub) = src_tree.subdirs.get(LIB_ENTRY_POINT) {
+            if lib_sub.files.contains_key(MOD_ENTRY_POINT)
+                || lib_sub.files.contains_key(ENTRY_POINT)
+            {
+                return Err(format!(
+                    "Ambiguous module `{}`: both `{}` and `{}` exist",
+                    LIB_ENTRY_POINT,
+                    lib_path.display(),
+                    src_dir.join(LIB_ENTRY_POINT).display()
+                ));
+            }
+            let sub_files: BTreeMap<String, &(PathBuf, Arc<Source>)> = lib_sub
+                .files
+                .iter()
+                .filter(|(k, _)| !is_test_stem(k))
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let sub_dirs: BTreeMap<String, &InMemoryDir> =
+                lib_sub.subdirs.iter().map(|(k, v)| (k.clone(), v)).collect();
+            resolve_in_memory_children_refs(
+                &sub_files,
+                &sub_dirs,
+                &src_dir.join(LIB_ENTRY_POINT),
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut seen: BTreeSet<String> = lib_children.iter().filter_map(|c| c.name()).collect();
+        for sib in &src_siblings {
+            if let Some(n) = sib.name() {
+                if seen.insert(n) {
+                    lib_children.push(sib.clone());
+                }
+            }
+        }
+        Some(Module::from_parts(Arc::clone(lib_src), lib_children))
+    } else {
+        None
+    };
+
+    Ok((lib_mod, src_siblings))
 }
 
 /// Computes a deterministic `sha256:<64-hex>` checksum over `Umibudo.toml`
@@ -2244,12 +2664,48 @@ impl Drop for GitChildGuard {
     }
 }
 
+#[cfg(unix)]
+fn resolve_git_binary() -> Result<PathBuf, String> {
+    if std::env::var_os("PATH").is_none() {
+        return Err("Unable to resolve `git` executable: `PATH` is not set".to_string());
+    }
+    kikkoscript::host::os_which("git")
+        .map(PathBuf::from)
+        .ok_or_else(|| "Unable to resolve `git` executable in absolute host PATH".to_string())
+}
+
+#[cfg(not(unix))]
+fn resolve_git_binary() -> Result<PathBuf, String> {
+    let path_var = std::env::var_os("PATH")
+        .ok_or_else(|| "Unable to resolve `git` executable: `PATH` is not set".to_string())?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        #[cfg(windows)]
+        let candidates = [dir.join("git.exe"), dir.join("git")];
+        #[cfg(not(windows))]
+        let candidates = [dir.join("git")];
+        for cand in candidates {
+            let Ok(meta) = fs::metadata(&cand) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            return Ok(cand);
+        }
+    }
+    Err("Unable to resolve `git` executable in absolute host PATH".to_string())
+}
+
 fn run_git_hardened(
     args: &[&str],
     allow_file_protocol: bool,
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut cmd = Command::new("git");
+    let git_bin = resolve_git_binary()?;
+    let mut cmd = Command::new(git_bin);
     cmd.env_clear();
     // Forward strictly safe operational env vars (never `LD_*`, `GIT_CONFIG_*`,
     // `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, etc.).
@@ -2270,6 +2726,12 @@ fn run_git_hardened(
         "http_proxy",
         "no_proxy",
     ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR", "USERPROFILE", "TEMP", "TMP"] {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
         }
@@ -2323,19 +2785,19 @@ fn run_git_hardened(
 
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
-    let limit = MAX_GIT_OUTPUT_BYTES as u64;
+    let sentinel_limit = (MAX_GIT_OUTPUT_BYTES as u64).saturating_add(1);
 
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stdout_pipe {
-            let _ = p.take(limit).read_to_end(&mut buf);
+            let _ = p.take(sentinel_limit).read_to_end(&mut buf);
         }
         let _ = out_tx.send(buf);
     });
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stderr_pipe {
-            let _ = p.take(limit).read_to_end(&mut buf);
+            let _ = p.take(sentinel_limit).read_to_end(&mut buf);
         }
         let _ = err_tx.send(buf);
     });
@@ -2368,10 +2830,25 @@ fn run_git_hardened(
 
     let stdout_bytes = out_rx
         .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
+        .map_err(|_| format!("`git {}` stdout reader timed out", args.join(" ")))?;
     let stderr_bytes = err_rx
         .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
+        .map_err(|_| format!("`git {}` stderr reader timed out", args.join(" ")))?;
+
+    if stdout_bytes.len() > MAX_GIT_OUTPUT_BYTES {
+        return Err(format!(
+            "`git {}` stdout exceeded maximum output limit ({} bytes)",
+            args.join(" "),
+            MAX_GIT_OUTPUT_BYTES
+        ));
+    }
+    if stderr_bytes.len() > MAX_GIT_OUTPUT_BYTES {
+        return Err(format!(
+            "`git {}` stderr exceeded maximum output limit ({} bytes)",
+            args.join(" "),
+            MAX_GIT_OUTPUT_BYTES
+        ));
+    }
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -2783,6 +3260,104 @@ mod tests {
             cyc_err.contains("a -> b -> a"),
             "expected cycle chain, got: {}",
             cyc_err
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_src_sibling_modules_bounds_deep_virtual_overrides_and_skips_bin() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_deps_deep_override_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let bin_dir = src_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(src_dir.join("helper.kk"), "@pub { v }\nv = 1\n").unwrap();
+        // Invalid UTF-8 inside `src/bin/` proves `load_src_sibling_modules_with_overrides`
+        // skips scanning `src/bin/` altogether rather than reading binary targets.
+        fs::write(bin_dir.join("tool.kk"), [0xffu8, 0xfe, 0xfd]).unwrap();
+
+        let mut deep_path = src_dir.clone();
+        for _ in 0..200 {
+            deep_path.push("a");
+        }
+        deep_path.push("x.kk");
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            deep_path,
+            Source::named("@pub { deep }\ndeep = 99\n", "deep.kk"),
+        );
+        overrides.insert(
+            src_dir.join("live.kk"),
+            Source::named("@pub { ok }\nok = 7\n", "live.kk"),
+        );
+        overrides.insert(
+            src_dir.join("sub/../escape.kk"),
+            Source::named("@pub { bad }\nbad = 0\n", "escape.kk"),
+        );
+
+        let (lib_opt, siblings) =
+            load_src_sibling_modules_with_overrides(&base, &overrides, None)
+                .expect("deep virtual overrides must be skipped safely without stack overflow");
+        assert!(lib_opt.is_none());
+        let names: Vec<String> = siblings.iter().filter_map(|m| m.name()).collect();
+        assert_eq!(names, vec!["helper".to_string(), "live".to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_src_dir_in_memory_enforces_entry_and_cumulative_byte_caps() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_deps_scan_caps_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // 1. Non-`.kk` files count toward the cumulative directory entry cap.
+        for i in 0..6 {
+            fs::write(src_dir.join(format!("noise_{}.txt", i)), "x").unwrap();
+        }
+        let mut entry_limits = SrcScanLimits::new(false);
+        entry_limits.max_entries = 5;
+        let entry_err = scan_src_dir_in_memory(&base, &src_dir, 0, &mut entry_limits, None)
+            .err()
+            .expect("directory entry cap must reject excess non-.kk entries");
+        assert!(
+            entry_err.contains("maximum directory entry limit (5)"),
+            "unexpected entry cap error: {}",
+            entry_err
+        );
+
+        // 2. Cumulative `.kk` source-byte cap rejects total bytes across multiple small files.
+        let _ = fs::remove_dir_all(&src_dir);
+        fs::create_dir_all(&src_dir).unwrap();
+        let body = "x".repeat(64);
+        fs::write(src_dir.join("a.kk"), &body).unwrap();
+        fs::write(src_dir.join("b.kk"), &body).unwrap();
+        fs::write(src_dir.join("c.kk"), &body).unwrap();
+
+        let mut ok_limits = SrcScanLimits::new(false);
+        ok_limits.max_bytes = 64 * 3;
+        scan_src_dir_in_memory(&base, &src_dir, 0, &mut ok_limits, None)
+            .expect("exact cumulative byte budget must succeed");
+        assert_eq!(ok_limits.total_bytes, 64 * 3);
+
+        let mut tight_limits = SrcScanLimits::new(false);
+        tight_limits.max_bytes = 64 * 2 + 10;
+        let byte_err = scan_src_dir_in_memory(&base, &src_dir, 0, &mut tight_limits, None)
+            .err()
+            .expect("cumulative source-byte cap must fail closed");
+        assert!(
+            byte_err.contains("maximum total size"),
+            "unexpected byte cap error: {}",
+            byte_err
         );
 
         let _ = fs::remove_dir_all(&base);

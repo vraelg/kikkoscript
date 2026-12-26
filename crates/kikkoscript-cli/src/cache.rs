@@ -106,10 +106,24 @@ fn hex_nibble(c: u8) -> Option<u8> {
 fn generate_csprng_key_32() -> [u8; 32] {
     #[cfg(unix)]
     {
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            let mut key = [0u8; 32];
-            if f.read_exact(&mut key).is_ok() {
-                return key;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let dev_urandom = Path::new("/dev/urandom");
+        if fs::symlink_metadata(dev_urandom)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_char_device())
+        {
+            let mut opts = OpenOptions::new();
+            opts.read(true).custom_flags(
+                kikkoscript::platform_o_nofollow() | kikkoscript::platform_o_nonblock(),
+            );
+            if let Ok(mut f) = opts.open(dev_urandom) {
+                if f.metadata()
+                    .is_ok_and(|m| m.file_type().is_char_device())
+                {
+                    let mut key = [0u8; 32];
+                    if f.read_exact(&mut key).is_ok() {
+                        return key;
+                    }
+                }
             }
         }
     }
@@ -137,6 +151,36 @@ fn ephemeral_cache_key() -> [u8; 32] {
     *EPHEMERAL_CACHE_KEY.get_or_init(generate_csprng_key_32)
 }
 
+#[cfg(unix)]
+fn current_euid_u32() -> Option<u32> {
+    let uids = kikkoscript::host::current_os_all_uids().ok()?;
+    u32::try_from(uids[1]).ok()
+}
+
+fn xdg_cache_key_path(xdg_cache_home: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = xdg_cache_home.filter(|v| !v.is_empty())?;
+    let base = validate_xdg_cache_base(Path::new(raw))?;
+    let app_dir = base.join(XDG_APP_DIR);
+    if verify_optional_real_dir(&app_dir).is_ok() {
+        Some(app_dir.join("cache.key"))
+    } else {
+        None
+    }
+}
+
+fn home_cache_key_path(home: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = home.filter(|v| !v.is_empty())?;
+    let base = validate_absolute_env_dir("HOME", Path::new(raw))?;
+    let dot_cache = base.join(".cache");
+    let app_dir = dot_cache.join(XDG_APP_DIR);
+    if verify_optional_real_dir(&dot_cache).is_ok() && verify_optional_real_dir(&app_dir).is_ok() {
+        Some(app_dir.join("cache.key"))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 fn user_private_cache_key_path_with_env(
     xdg_cache_home: Option<&OsStr>,
     home: Option<&OsStr>,
@@ -150,28 +194,23 @@ fn user_private_cache_key_path_with_env(
             return None;
         }
     }
-    if let Some(raw) = home.filter(|v| !v.is_empty()) {
-        if let Some(base) = validate_absolute_env_dir("HOME", Path::new(raw)) {
-            let dot_cache = base.join(".cache");
-            let app_dir = dot_cache.join(XDG_APP_DIR);
-            if verify_optional_real_dir(&dot_cache).is_ok()
-                && verify_optional_real_dir(&app_dir).is_ok()
-            {
-                return Some(app_dir.join("cache.key"));
-            }
-            return None;
-        }
-    }
-    None
-}
-
-fn user_private_cache_key_path() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CACHE_HOME");
-    let home = std::env::var_os("HOME");
-    user_private_cache_key_path_with_env(xdg.as_deref(), home.as_deref())
+    home_cache_key_path(home)
 }
 
 fn read_verified_key_file(path: &Path) -> Option<[u8; 32]> {
+    if let Some(parent) = path.parent() {
+        let pmeta = fs::symlink_metadata(parent).ok()?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let smeta = fs::symlink_metadata(path).ok()?;
+        if smeta.file_type().is_symlink() || !smeta.file_type().is_file() {
+            return None;
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -188,8 +227,9 @@ fn read_verified_key_file(path: &Path) -> Option<[u8; 32]> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if (meta.permissions().mode() & 0o077) != 0 {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = current_euid_u32()?;
+        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
             return None;
         }
     }
@@ -205,26 +245,81 @@ fn read_verified_key_file(path: &Path) -> Option<[u8; 32]> {
 
 fn ensure_private_key_dir(dir: &Path) -> Result<(), ()> {
     if let Some(parent) = dir.parent() {
-        if let Ok(meta) = fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(());
+        if !parent.as_os_str().is_empty() {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(parent).map_err(|_| ())?;
+                }
+                Err(_) => return Err(()),
             }
-        } else {
-            fs::create_dir_all(parent).map_err(|_| ())?;
         }
     }
+
+    #[cfg(unix)]
+    let euid = current_euid_u32().ok_or(())?;
+
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 return Err(());
             }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(dir).map_err(|_| ())?;
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if meta.uid() != euid {
+                    return Err(());
+                }
+                if (meta.permissions().mode() & 0o077) != 0 {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                        .map_err(|_| ())?;
+                    let after = fs::symlink_metadata(dir).map_err(|_| ())?;
+                    if after.file_type().is_symlink()
+                        || !after.file_type().is_dir()
+                        || after.uid() != euid
+                        || (after.permissions().mode() & 0o077) != 0
+                    {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(dir) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(()),
+                }
+                let after = fs::symlink_metadata(dir).map_err(|_| ())?;
+                if after.file_type().is_symlink()
+                    || !after.file_type().is_dir()
+                    || after.uid() != euid
+                    || (after.permissions().mode() & 0o077) != 0
+                {
+                    return Err(());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                match fs::create_dir(dir) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let after = fs::symlink_metadata(dir).map_err(|_| ())?;
+                        if after.file_type().is_symlink() || !after.file_type().is_dir() {
+                            return Err(());
+                        }
+                    }
+                    Err(_) => return Err(()),
+                }
             }
         }
         Err(_) => return Err(()),
@@ -232,22 +327,36 @@ fn ensure_private_key_dir(dir: &Path) -> Result<(), ()> {
     Ok(())
 }
 
-/// Loads or lazily initializes the user-private 32-byte HMAC authentication key
-/// stored outside any workspace at `$XDG_CACHE_HOME/kikkoscript/cache.key`
-/// (falling back to `$HOME/.cache/kikkoscript/cache.key`, or a per-process
-/// ephemeral CSPRNG key if no private cache directory is available/safe).
-pub(crate) fn local_cache_auth_key() -> [u8; 32] {
-    let Some(key_path) = user_private_cache_key_path() else {
-        return ephemeral_cache_key();
-    };
-    if let Some(existing) = read_verified_key_file(&key_path) {
-        return existing;
+fn ensure_owner_non_world_writable_dir(dir: &Path) -> Result<(), ()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let euid = current_euid_u32().ok_or(())?;
+                if meta.uid() != euid || (meta.permissions().mode() & 0o022) != 0 {
+                    return Err(());
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_private_key_dir(dir),
+        Err(_) => Err(()),
     }
-    let Some(parent) = key_path.parent() else {
-        return ephemeral_cache_key();
-    };
-    if ensure_private_key_dir(parent).is_err() {
-        return ephemeral_cache_key();
+}
+
+fn load_or_init_cache_key_at(key_path: &Path, require_0700_dir: bool) -> Option<[u8; 32]> {
+    if let Some(existing) = read_verified_key_file(key_path) {
+        return Some(existing);
+    }
+    let parent = key_path.parent()?;
+    if require_0700_dir {
+        ensure_private_key_dir(parent).ok()?;
+    } else {
+        ensure_owner_non_world_writable_dir(parent).ok()?;
     }
     let fresh = generate_csprng_key_32();
     let mut opts = OpenOptions::new();
@@ -258,20 +367,65 @@ pub(crate) fn local_cache_auth_key() -> [u8; 32] {
         opts.mode(0o600);
         opts.custom_flags(kikkoscript::platform_o_nofollow());
     }
-    match opts.open(&key_path) {
+    match opts.open(key_path) {
         Ok(mut f) => {
             if f.write_all(&fresh).is_ok() && f.sync_all().is_ok() {
-                fresh
+                Some(fresh)
             } else {
-                let _ = fs::remove_file(&key_path);
-                ephemeral_cache_key()
+                let _ = fs::remove_file(key_path);
+                None
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            read_verified_key_file(&key_path).unwrap_or_else(ephemeral_cache_key)
-        }
-        Err(_) => ephemeral_cache_key(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_verified_key_file(key_path),
+        Err(_) => None,
     }
+}
+
+fn local_cache_auth_key_with_env_and_fallback(
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    explicit_cache_base: Option<&Path>,
+) -> [u8; 32] {
+    if let Some(key_path) = xdg_cache_key_path(xdg_cache_home) {
+        if let Some(key) = load_or_init_cache_key_at(&key_path, true) {
+            return key;
+        }
+    }
+    if let Some(key_path) = home_cache_key_path(home) {
+        if let Some(key) = load_or_init_cache_key_at(&key_path, true) {
+            return key;
+        }
+    }
+    if let Some(base) = explicit_cache_base {
+        if let Some(key) = load_or_init_cache_key_at(&base.join("cache.key"), false) {
+            return key;
+        }
+        #[cfg(unix)]
+        if let Some(euid) = current_euid_u32() {
+            let private_sub = base.join(format!(".kikkoscript-key-{}", euid));
+            if let Some(key) = load_or_init_cache_key_at(&private_sub.join("cache.key"), true) {
+                return key;
+            }
+        }
+    }
+    ephemeral_cache_key()
+}
+
+/// Loads or lazily initializes the user-private 32-byte HMAC authentication key
+/// stored outside any workspace at `$XDG_CACHE_HOME/kikkoscript/cache.key`
+/// (falling back to `$HOME/.cache/kikkoscript/cache.key`, then an explicit
+/// writable `--cache-dir` / `KK_CACHE_DIR` base when `$HOME` is read-only, and
+/// finally a per-process ephemeral CSPRNG key if no private directory is
+/// available/safe).
+pub(crate) fn local_cache_auth_key_with_fallback(explicit_cache_base: Option<&Path>) -> [u8; 32] {
+    let xdg = std::env::var_os("XDG_CACHE_HOME");
+    let home = std::env::var_os("HOME");
+    local_cache_auth_key_with_env_and_fallback(xdg.as_deref(), home.as_deref(), explicit_cache_base)
+}
+
+/// Convenience wrapper without an explicit external cache base fallback.
+pub(crate) fn local_cache_auth_key() -> [u8; 32] {
+    local_cache_auth_key_with_fallback(None)
 }
 
 fn path_contains_nul(path: &Path) -> bool {
@@ -552,7 +706,66 @@ pub(crate) fn validate_cache_dir_flag(dir: &Path) -> Result<PathBuf, String> {
     validate_cache_base_dir("--cache-dir", dir, None)
 }
 
-/// Resolves the persistent bytecode cache directory for `kk run`, returning
+/// Resolved cache directory, its validated base anchor, and optional explicit
+/// external base (`--cache-dir` / `KK_CACHE_DIR`) used as a fallback location
+/// for `cache.key`.
+pub(crate) struct ResolvedCacheDir {
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) cache_base: PathBuf,
+    pub(crate) explicit_key_base: Option<PathBuf>,
+}
+
+/// Resolves the persistent cache directory AND optional explicit external base
+/// (`--cache-dir` / `KK_CACHE_DIR`) used as a fallback location for `cache.key`
+/// when `$HOME` and `$XDG_CACHE_HOME` are read-only or unavailable.
+pub(crate) fn resolve_persistent_cache(
+    cli_cache_dir: Option<&Path>,
+    no_cache: bool,
+    lock_root: &Path,
+) -> Result<Option<PersistentCache>, String> {
+    let kk_cache_dir = std::env::var_os("KK_CACHE_DIR");
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    let Some(resolved) = resolve_cache_dir_and_base_with_env(
+        cli_cache_dir,
+        no_cache,
+        lock_root,
+        kk_cache_dir.as_deref(),
+        xdg_cache_home.as_deref(),
+        None,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PersistentCache::with_cache_dir_and_key_fallback(
+        resolved.cache_dir,
+        resolved.explicit_key_base.as_deref(),
+    )))
+}
+
+/// Injectable variant for deterministic unit tests without mutating process
+/// environment variables.
+#[cfg(test)]
+pub(crate) fn resolve_cache_dir_with_env(
+    cli_cache_dir: Option<&Path>,
+    no_cache: bool,
+    lock_root: &Path,
+    kk_cache_dir: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    cwd_override: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    Ok(resolve_cache_dir_and_base_with_env(
+        cli_cache_dir,
+        no_cache,
+        lock_root,
+        kk_cache_dir,
+        xdg_cache_home,
+        cwd_override,
+    )?
+    .map(|r| r.cache_dir))
+}
+
+/// Resolves the persistent cache directory and its validated base directory
+/// for `kk run`, `kk check`, `kk build`, `kk test`, and `kk clean`, returning
 /// `Ok(None)` when caching is disabled (`--no-cache`).
 ///
 /// Precedence:
@@ -562,38 +775,21 @@ pub(crate) fn validate_cache_dir_flag(dir: &Path) -> Result<PathBuf, String> {
 /// 3. Non-empty `KK_CACHE_DIR` -> validated directory namespaced by the same
 ///    16-hex `lock_root` digest.
 /// 4. Valid absolute `XDG_CACHE_HOME` (non-empty, no NUL, no `..`, not a leaf
-///    symlink) -> `<XDG_CACHE_HOME>/kikkoscript/umibudo-cache/<repo_hash>`.
+///    symlink) -> `<XDG_CACHE_HOME>/kikkoscript/umibudo-cache/<repo_hash>`,
+///    failing closed if any managed segment under `XDG_CACHE_HOME` is a
+///    symlink or non-directory.
 /// 5. Fallback -> `<lock_root>/.umibudo/cache`.
-pub(crate) fn resolve_cache_dir(
-    cli_cache_dir: Option<&Path>,
-    no_cache: bool,
-    lock_root: &Path,
-) -> Result<Option<PathBuf>, String> {
-    let kk_cache_dir = std::env::var_os("KK_CACHE_DIR");
-    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
-    resolve_cache_dir_with_env(
-        cli_cache_dir,
-        no_cache,
-        lock_root,
-        kk_cache_dir.as_deref(),
-        xdg_cache_home.as_deref(),
-        None,
-    )
-}
-
-/// Injectable variant of [`resolve_cache_dir`] for deterministic unit tests
-/// without mutating process environment variables.
-pub(crate) fn resolve_cache_dir_with_env(
+pub(crate) fn resolve_cache_dir_and_base_with_env(
     cli_cache_dir: Option<&Path>,
     no_cache: bool,
     lock_root: &Path,
     kk_cache_dir: Option<&OsStr>,
     xdg_cache_home: Option<&OsStr>,
     cwd_override: Option<&Path>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<ResolvedCacheDir>, String> {
     if no_cache {
         if cli_cache_dir.is_some() {
-            return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk run`".to_string());
+            return Err("Cannot combine `--cache-dir` with `--no-cache`".to_string());
         }
         return Ok(None);
     }
@@ -602,43 +798,78 @@ pub(crate) fn resolve_cache_dir_with_env(
         let base = validate_cache_base_dir("--cache-dir", dir, cwd_override)?;
         let namespaced = base.join(repo_cache_namespace(lock_root));
         verify_optional_real_dir(&namespaced)?;
-        return Ok(Some(namespaced));
+        return Ok(Some(ResolvedCacheDir {
+            cache_dir: namespaced,
+            cache_base: base.clone(),
+            explicit_key_base: Some(base),
+        }));
     }
 
     if let Some(raw) = kk_cache_dir.filter(|v| !v.is_empty()) {
         let base = validate_cache_base_dir("KK_CACHE_DIR", Path::new(raw), cwd_override)?;
         let namespaced = base.join(repo_cache_namespace(lock_root));
         verify_optional_real_dir(&namespaced)?;
-        return Ok(Some(namespaced));
+        return Ok(Some(ResolvedCacheDir {
+            cache_dir: namespaced,
+            cache_base: base.clone(),
+            explicit_key_base: Some(base),
+        }));
     }
 
     if let Some(raw) = xdg_cache_home.filter(|v| !v.is_empty()) {
         if let Some(xdg_base) = validate_xdg_cache_base(Path::new(raw)) {
-            let repo_hash = repo_cache_namespace(lock_root);
-            return Ok(Some(
-                xdg_base
-                    .join(XDG_APP_DIR)
-                    .join(XDG_CACHE_SUBDIR)
-                    .join(repo_hash),
-            ));
+            let app_dir = xdg_base.join(XDG_APP_DIR);
+            verify_optional_real_dir(&app_dir)?;
+            let cache_sub = app_dir.join(XDG_CACHE_SUBDIR);
+            verify_optional_real_dir(&cache_sub)?;
+            let namespaced = cache_sub.join(repo_cache_namespace(lock_root));
+            verify_optional_real_dir(&namespaced)?;
+            return Ok(Some(ResolvedCacheDir {
+                cache_dir: namespaced,
+                cache_base: xdg_base,
+                explicit_key_base: None,
+            }));
         }
     }
 
-    Ok(Some(
-        strip_trailing_slashes(lock_root)
-            .join(UMIBUDO_DIR)
-            .join(CACHE_SUBDIR),
-    ))
+    let clean_root = strip_trailing_slashes(lock_root);
+    Ok(Some(ResolvedCacheDir {
+        cache_dir: clean_root.join(UMIBUDO_DIR).join(CACHE_SUBDIR),
+        cache_base: clean_root,
+        explicit_key_base: None,
+    }))
 }
 
-fn verify_optional_real_dir(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(format!(
-                "Security error: `{}` must be a real directory (not a symlink)",
-                path.display()
-            ));
+pub(crate) fn verify_optional_real_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Security error: `{}` must be a real directory (not a symlink)",
+                    path.display()
+                ));
+            }
+            Ok(())
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Security error: could not inspect `{}`: {}",
+            path.display(),
+            e
+        )),
+    }
+}
+
+/// Verifies that the cache directory anchor and every managed segment down to
+/// `cache_dir` are real non-symlink directories (or absent).
+pub(crate) fn verify_cache_dir_no_symlinks(cache_dir: &Path) -> Result<(), String> {
+    let clean = strip_trailing_slashes(cache_dir);
+    let (anchor, subpath) = split_cache_anchor(&clean);
+    verify_optional_real_dir(&anchor)?;
+    let mut cur = anchor;
+    for seg in subpath {
+        cur.push(seg);
+        verify_optional_real_dir(&cur)?;
     }
     Ok(())
 }
@@ -739,6 +970,7 @@ pub struct PersistentCache {
 }
 
 impl PersistentCache {
+    #[cfg(test)]
     pub fn new(lock_root: PathBuf) -> Self {
         let anchor = strip_trailing_slashes(&lock_root);
         let cache_dir = anchor.join(UMIBUDO_DIR).join(CACHE_SUBDIR);
@@ -753,14 +985,26 @@ impl PersistentCache {
     /// Creates a persistent cache rooted directly at `cache_dir`, verifying
     /// and creating missing directory segments step-by-step without symlink
     /// traversal.
+    #[allow(dead_code)]
     pub fn with_cache_dir(cache_dir: PathBuf) -> Self {
+        Self::with_cache_dir_and_key_fallback(cache_dir, None)
+    }
+
+    /// Creates a persistent cache rooted directly at `cache_dir` with an
+    /// optional explicit external cache base (`--cache-dir` / `KK_CACHE_DIR`)
+    /// used to store `cache.key` when `$HOME` and `$XDG_CACHE_HOME` are
+    /// read-only or unavailable.
+    pub fn with_cache_dir_and_key_fallback(
+        cache_dir: PathBuf,
+        explicit_key_base: Option<&Path>,
+    ) -> Self {
         let clean = strip_trailing_slashes(&cache_dir);
         let (anchor, subpath) = split_cache_anchor(&clean);
         Self {
             anchor,
             subpath,
             cache_dir: clean,
-            auth_key: local_cache_auth_key(),
+            auth_key: local_cache_auth_key_with_fallback(explicit_key_base),
         }
     }
 
@@ -1685,5 +1929,85 @@ mod tests {
             root.get(&kw("grammars")),
             Some(&IIValue::List(vec![IIValue::Str("Calc".to_string())]))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cache_dir_rejects_symlink_at_any_xdg_cache_segment() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_cache_xdg_seg_symlink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let victim = base.join("victim");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        let repo_hash = repo_cache_namespace(&repo);
+
+        // 1. Symlink at `<xdg>/kikkoscript`.
+        let xdg_1 = base.join("xdg_1");
+        fs::create_dir_all(&xdg_1).unwrap();
+        symlink(&victim, xdg_1.join(XDG_APP_DIR)).unwrap();
+        let err_1 = resolve_cache_dir_with_env(
+            None,
+            false,
+            &repo,
+            None,
+            Some(xdg_1.as_os_str()),
+            None,
+        )
+        .expect_err("symlinked <xdg>/kikkoscript must fail closed");
+        assert!(err_1.contains("Security error"), "got: {}", err_1);
+
+        // 2. Symlink at `<xdg>/kikkoscript/umibudo-cache`.
+        let xdg_2 = base.join("xdg_2");
+        fs::create_dir_all(xdg_2.join(XDG_APP_DIR)).unwrap();
+        symlink(&victim, xdg_2.join(XDG_APP_DIR).join(XDG_CACHE_SUBDIR)).unwrap();
+        let err_2 = resolve_cache_dir_with_env(
+            None,
+            false,
+            &repo,
+            None,
+            Some(xdg_2.as_os_str()),
+            None,
+        )
+        .expect_err("symlinked <xdg>/kikkoscript/umibudo-cache must fail closed");
+        assert!(err_2.contains("Security error"), "got: {}", err_2);
+
+        // 3. Symlink at `<xdg>/kikkoscript/umibudo-cache/<repo_hash>`.
+        let xdg_3 = base.join("xdg_3");
+        let xdg_3_sub = xdg_3.join(XDG_APP_DIR).join(XDG_CACHE_SUBDIR);
+        fs::create_dir_all(&xdg_3_sub).unwrap();
+        symlink(&victim, xdg_3_sub.join(&repo_hash)).unwrap();
+        let err_3 = resolve_cache_dir_with_env(
+            None,
+            false,
+            &repo,
+            None,
+            Some(xdg_3.as_os_str()),
+            None,
+        )
+        .expect_err("symlinked <xdg>/kikkoscript/umibudo-cache/<hash> must fail closed");
+        assert!(err_3.contains("Security error"), "got: {}", err_3);
+
+        // 4. Regular file at `<xdg>/kikkoscript`.
+        let xdg_4 = base.join("xdg_4");
+        fs::create_dir_all(&xdg_4).unwrap();
+        fs::write(xdg_4.join(XDG_APP_DIR), "not-a-dir").unwrap();
+        let err_4 = resolve_cache_dir_with_env(
+            None,
+            false,
+            &repo,
+            None,
+            Some(xdg_4.as_os_str()),
+            None,
+        )
+        .expect_err("non-directory <xdg>/kikkoscript must fail closed");
+        assert!(err_4.contains("Security error"), "got: {}", err_4);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

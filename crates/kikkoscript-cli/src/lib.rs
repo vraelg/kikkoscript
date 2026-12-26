@@ -82,7 +82,7 @@ pub fn run_cli() -> ! {
         Cli::Check(opts) => check::check_with_opts(opts),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check).map_err(CliError::from),
         Cli::Doc(opts) => doc::doc_with_opts(opts).map_err(CliError::from),
-        Cli::Test(opts) => test::test_with_opts(opts).map_err(CliError::from),
+        Cli::Test(opts) => test::test_with_opts(opts),
         Cli::Run(opts) => match run::run(opts) {
             Ok(0) => Ok(()),
             Ok(code) => Err(CliError::SilentExit(code)),

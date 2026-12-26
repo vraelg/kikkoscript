@@ -6,6 +6,7 @@
 //! - `kk clean` — safely remove `.umibudo/cache/` (and optionally `.umibudo/deps/`) refusing symlinks
 
 use std::{
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -513,10 +514,24 @@ pub fn tree_to_writer(opts: TreeOpts, out: &mut dyn Write) -> Result<(), String>
     Ok(())
 }
 
-/// Implements `kk clean [--deps] [--all] [PATH]`, strictly refusing symlinks
-/// on the target directory, `.umibudo/`, and child directories before removing
-/// `.umibudo/cache/` and/or `.umibudo/deps/`.
+/// Implements `kk clean [--deps] [--all] [--cache-dir DIR | --no-cache] [PATH]`,
+/// strictly refusing symlinks on the target directory, `.umibudo/`, external
+/// cache directories, and child directories before removing cache and/or
+/// `.umibudo/deps/`.
 pub fn clean(opts: CleanOpts) -> Result<(), String> {
+    let kk_cache_dir = std::env::var_os("KK_CACHE_DIR");
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    clean_with_env(opts, kk_cache_dir.as_deref(), xdg_cache_home.as_deref())
+}
+
+fn clean_with_env(
+    opts: CleanOpts,
+    kk_cache_dir: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+) -> Result<(), String> {
+    if opts.no_cache && opts.cache_dir.is_some() {
+        return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk clean`".to_string());
+    }
     let clean_path = strip_trailing_slashes(&opts.path);
     let path_meta = fs::symlink_metadata(&clean_path)
         .map_err(|_| format!("Path '{}' does not exist", clean_path.display()))?;
@@ -549,13 +564,45 @@ pub fn clean(opts: CleanOpts) -> Result<(), String> {
         verify_no_symlink_components_under(&root, &clean_path)?;
     }
 
+    let resolved_cache = crate::cache::resolve_cache_dir_and_base_with_env(
+        opts.cache_dir.as_deref(),
+        opts.no_cache,
+        &root,
+        kk_cache_dir,
+        xdg_cache_home,
+        None,
+    )?;
+
+    let clean_cache = opts.all || !opts.deps;
+    let clean_deps = opts.all || opts.deps;
+    let mut removed: Vec<String> = Vec::new();
+
     let umibudo_dir = root.join(UMIBUDO_DIR);
-    let meta = match fs::symlink_metadata(&umibudo_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!("Nothing to clean under '{}'", root.display());
-            return Ok(());
+    let local_cache_dir = umibudo_dir.join(CACHE_SUBDIR);
+
+    if clean_cache {
+        if let Some(ref resolved) = resolved_cache {
+            let ext_cache = &resolved.cache_dir;
+            if *ext_cache != local_cache_dir {
+                verify_cache_ancestors_under_base(&resolved.cache_base, ext_cache)?;
+                if remove_dir_no_symlink(ext_cache)? {
+                    removed.push(ext_cache.display().to_string());
+                }
+            }
         }
+    }
+
+    let umibudo_meta = match fs::symlink_metadata(&umibudo_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                return Err(format!(
+                    "Security error: refusing to clean `{}` because it is a symlink or non-directory",
+                    umibudo_dir.display()
+                ));
+            }
+            Some(m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(format!(
                 "Could not inspect `{}`: {}",
@@ -564,65 +611,58 @@ pub fn clean(opts: CleanOpts) -> Result<(), String> {
             ))
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
-            "Security error: refusing to clean `{}` because it is a symlink or non-directory",
-            umibudo_dir.display()
-        ));
-    }
 
-    #[cfg(unix)]
-    let umibudo_id = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
+    if let Some(meta) = umibudo_meta {
+        #[cfg(unix)]
+        let umibudo_id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let _ = meta;
 
-    let clean_cache = opts.all || !opts.deps;
-    let clean_deps = opts.all || opts.deps;
-    let mut removed: Vec<String> = Vec::new();
-
-    if clean_cache {
-        verify_umibudo_unchanged(&umibudo_dir, {
-            #[cfg(unix)]
-            {
-                umibudo_id
+        if clean_cache && !opts.no_cache {
+            verify_umibudo_unchanged(&umibudo_dir, {
+                #[cfg(unix)]
+                {
+                    umibudo_id
+                }
+                #[cfg(not(unix))]
+                {
+                    ()
+                }
+            })?;
+            if remove_dir_no_symlink(&local_cache_dir)? {
+                removed.push(local_cache_dir.display().to_string());
             }
-            #[cfg(not(unix))]
-            {
-                ()
-            }
-        })?;
-        let cache_dir = umibudo_dir.join(CACHE_SUBDIR);
-        if remove_dir_no_symlink(&cache_dir)? {
-            removed.push(cache_dir.display().to_string());
         }
-    }
-    if clean_deps {
-        verify_umibudo_unchanged(&umibudo_dir, {
-            #[cfg(unix)]
-            {
-                umibudo_id
+        if clean_deps {
+            verify_umibudo_unchanged(&umibudo_dir, {
+                #[cfg(unix)]
+                {
+                    umibudo_id
+                }
+                #[cfg(not(unix))]
+                {
+                    ()
+                }
+            })?;
+            let deps_dir = root.join(DEPS_CACHE_REL);
+            if remove_dir_no_symlink(&deps_dir)? {
+                removed.push(deps_dir.display().to_string());
             }
-            #[cfg(not(unix))]
-            {
-                ()
-            }
-        })?;
-        let deps_dir = root.join(DEPS_CACHE_REL);
-        if remove_dir_no_symlink(&deps_dir)? {
-            removed.push(deps_dir.display().to_string());
         }
-    }
 
-    // Remove `.umibudo/` itself if now completely empty (still verifying it is not a symlink).
-    if let Ok(m) = fs::symlink_metadata(&umibudo_dir) {
-        if !m.file_type().is_symlink()
-            && m.file_type().is_dir()
-            && fs::read_dir(&umibudo_dir)
-                .ok()
-                .is_some_and(|mut it| it.next().is_none())
-        {
-            let _ = fs::remove_dir(&umibudo_dir);
+        // Remove `.umibudo/` itself if now completely empty (still verifying it is not a symlink).
+        if let Ok(m) = fs::symlink_metadata(&umibudo_dir) {
+            if !m.file_type().is_symlink()
+                && m.file_type().is_dir()
+                && fs::read_dir(&umibudo_dir)
+                    .ok()
+                    .is_some_and(|mut it| it.next().is_none())
+            {
+                let _ = fs::remove_dir(&umibudo_dir);
+            }
         }
     }
 
@@ -666,6 +706,18 @@ fn verify_umibudo_unchanged(umibudo_dir: &Path, _expected: ()) -> Result<(), Str
     Ok(())
 }
 
+fn verify_cache_ancestors_under_base(cache_base: &Path, ext_cache: &Path) -> Result<(), String> {
+    crate::cache::verify_optional_real_dir(cache_base)?;
+    if let Ok(rel) = ext_cache.strip_prefix(cache_base) {
+        let mut cur = cache_base.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            crate::cache::verify_optional_real_dir(&cur)?;
+        }
+    }
+    crate::cache::verify_cache_dir_no_symlinks(ext_cache)
+}
+
 fn remove_dir_no_symlink(dir: &Path) -> Result<bool, String> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
@@ -681,4 +733,123 @@ fn remove_dir_no_symlink(dir: &Path) -> Result<bool, String> {
     fs::remove_dir_all(dir)
         .map_err(|e| format!("Could not remove `{}`: {}", dir.display(), e))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_refuses_symlinked_xdg_cache_segments_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_pkg_ops_clean_xdg_symlink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let pkg = base.join("app");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(
+            pkg.join("Umibudo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/main.kk"), "1\n").unwrap();
+
+        // Compute the repo cache namespace via a clean XDG probe so our victim
+        // directory mirrors the exact `<umibudo-cache>/<repo_hash>` path that
+        // a symlink traversal would otherwise delete.
+        let clean_xdg = base.join("clean_xdg");
+        fs::create_dir_all(&clean_xdg).unwrap();
+        let probe = crate::cache::resolve_cache_dir_and_base_with_env(
+            None,
+            false,
+            &pkg,
+            None,
+            Some(clean_xdg.as_os_str()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let repo_hash = probe
+            .cache_dir
+            .file_name()
+            .unwrap()
+            .to_os_string();
+
+        // 1. Symlink at `<XDG_CACHE_HOME>/kikkoscript` pointing to `victim_root`.
+        let victim_root = base.join("victim_root");
+        let victim_repo_dir = victim_root.join("umibudo-cache").join(&repo_hash);
+        fs::create_dir_all(&victim_repo_dir).unwrap();
+        let canary_1 = victim_repo_dir.join("canary.txt");
+        fs::write(&canary_1, "do-not-delete").unwrap();
+
+        let xdg_sym_app = base.join("xdg_sym_app");
+        fs::create_dir_all(&xdg_sym_app).unwrap();
+        symlink(&victim_root, xdg_sym_app.join("kikkoscript")).unwrap();
+
+        let err_1 = clean_with_env(
+            CleanOpts {
+                path: pkg.clone(),
+                deps: false,
+                all: false,
+                cache_dir: None,
+                no_cache: false,
+            },
+            None,
+            Some(xdg_sym_app.as_os_str()),
+        )
+        .expect_err("kk clean must fail closed on symlinked <XDG_CACHE_HOME>/kikkoscript");
+        assert!(err_1.contains("Security error"), "got: {}", err_1);
+        assert!(
+            canary_1.exists(),
+            "symlink target under victim_root must remain completely untouched"
+        );
+
+        // 2. Direct ancestor verification helper catches intermediate symlink under base
+        //    even if created between resolution and removal.
+        let direct_err = verify_cache_ancestors_under_base(
+            &xdg_sym_app,
+            &xdg_sym_app
+                .join("kikkoscript")
+                .join("umibudo-cache")
+                .join(&repo_hash),
+        )
+        .expect_err("ancestor check must reject intermediate symlink under cache base");
+        assert!(direct_err.contains("Security error"), "got: {}", direct_err);
+
+        // 3. Symlink at `<XDG_CACHE_HOME>/kikkoscript/umibudo-cache`.
+        let victim_sub = base.join("victim_sub");
+        let victim_sub_repo = victim_sub.join(&repo_hash);
+        fs::create_dir_all(&victim_sub_repo).unwrap();
+        let canary_2 = victim_sub_repo.join("canary.txt");
+        fs::write(&canary_2, "do-not-delete").unwrap();
+
+        let xdg_sym_sub = base.join("xdg_sym_sub");
+        fs::create_dir_all(xdg_sym_sub.join("kikkoscript")).unwrap();
+        symlink(&victim_sub, xdg_sym_sub.join("kikkoscript").join("umibudo-cache")).unwrap();
+
+        let err_2 = clean_with_env(
+            CleanOpts {
+                path: pkg.clone(),
+                deps: false,
+                all: false,
+                cache_dir: None,
+                no_cache: false,
+            },
+            None,
+            Some(xdg_sym_sub.as_os_str()),
+        )
+        .expect_err("kk clean must fail closed on symlinked umibudo-cache");
+        assert!(err_2.contains("Security error"), "got: {}", err_2);
+        assert!(
+            canary_2.exists(),
+            "symlink target under victim_sub must remain completely untouched"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

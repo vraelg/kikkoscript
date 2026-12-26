@@ -15,6 +15,9 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Strips trailing path separators so POSIX `lstat()` (`fs::symlink_metadata`)
 /// inspects a symlink itself instead of dereferencing it via a trailing `/`.
 pub fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     let mut out = PathBuf::new();
     for comp in path.components() {
         out.push(comp);
@@ -332,11 +335,13 @@ pub struct WorkspaceConfig {
     pub members: Vec<String>,
 }
 
-/// One `[[bin]]` binary target entry in `Umibudo.toml`.
+/// One `[[bin]]` binary target entry in `Umibudo.toml`, optionally overriding
+/// package `[build]` capability defaults for this binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinTarget {
     pub name: String,
     pub path: String,
+    pub build: Option<BuildProfileConfig>,
 }
 
 /// Optional `[host]` metadata pairing a `.kk` companion shim package with its
@@ -357,25 +362,336 @@ pub struct EffectsMetadata {
     pub provides: Vec<String>,
 }
 
-/// Optional `[build]` least-privilege capability profile defaults for `kk build`.
+/// Optional `[build]` or per-`[[bin]]` least-privilege capability profile
+/// defaults for `kk build`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BuildProfileConfig {
     pub profile: Option<String>,
     pub forbid_root: Option<bool>,
-    pub allow_exec: Vec<String>,
-    pub allow_exec_interactive: Vec<String>,
-    pub allow_exec_env: Vec<String>,
-    pub allow_env: Vec<String>,
-    pub allow_tcp: Vec<String>,
+    pub allow_exec: Option<Vec<String>>,
+    pub allow_exec_interactive: Option<Vec<String>>,
+    pub allow_exec_env: Option<Vec<String>>,
+    pub allow_exec_env_override: Option<Vec<String>>,
+    pub allow_env: Option<Vec<String>>,
+    pub allow_tcp: Option<Vec<String>>,
     pub allow_clock: Option<bool>,
     pub allow_mktemp: Option<bool>,
     pub allow_term: Option<bool>,
     pub allow_ro_dir: Option<bool>,
     pub allow_rw_dir: Option<bool>,
     pub allow_shell: Option<bool>,
+    pub allow_par: Option<bool>,
+    pub max_par_threads: Option<usize>,
     pub max_io_bytes: Option<usize>,
     pub step_budget: Option<usize>,
     pub memory_budget: Option<usize>,
+    pub max_frames: Option<usize>,
+    pub exec_timeout_ms: Option<u64>,
+}
+
+impl BuildProfileConfig {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.forbid_root.is_none()
+            && self.allow_exec.is_none()
+            && self.allow_exec_interactive.is_none()
+            && self.allow_exec_env.is_none()
+            && self.allow_exec_env_override.is_none()
+            && self.allow_env.is_none()
+            && self.allow_tcp.is_none()
+            && self.allow_clock.is_none()
+            && self.allow_mktemp.is_none()
+            && self.allow_term.is_none()
+            && self.allow_ro_dir.is_none()
+            && self.allow_rw_dir.is_none()
+            && self.allow_shell.is_none()
+            && self.allow_par.is_none()
+            && self.max_par_threads.is_none()
+            && self.max_io_bytes.is_none()
+            && self.step_budget.is_none()
+            && self.memory_budget.is_none()
+            && self.max_frames.is_none()
+            && self.exec_timeout_ms.is_none()
+    }
+
+    pub fn write_toml_fields(&self, out: &mut String) {
+        if let Some(ref profile) = self.profile {
+            out.push_str(&format!("profile = {}\n", toml_quote(profile)));
+        }
+        if let Some(v) = self.forbid_root {
+            out.push_str(&format!("forbid-root = {}\n", v));
+        }
+        if let Some(ref list) = self.allow_exec {
+            let items: Vec<String> = list.iter().map(|s| toml_quote(s)).collect();
+            out.push_str(&format!("allow-exec = [{}]\n", items.join(", ")));
+        }
+        if let Some(ref list) = self.allow_exec_interactive {
+            let items: Vec<String> = list.iter().map(|s| toml_quote(s)).collect();
+            out.push_str(&format!("allow-exec-interactive = [{}]\n", items.join(", ")));
+        }
+        if let Some(ref list) = self.allow_exec_env {
+            let items: Vec<String> = list.iter().map(|s| toml_quote(s)).collect();
+            out.push_str(&format!("allow-exec-env = [{}]\n", items.join(", ")));
+        }
+        if let Some(ref list) = self.allow_exec_env_override {
+            let items: Vec<String> = list.iter().map(|s| toml_quote(s)).collect();
+            out.push_str(&format!(
+                "allow-exec-env-override = [{}]\n",
+                items.join(", ")
+            ));
+        }
+        if let Some(ref list) = self.allow_env {
+            let items: Vec<String> = list.iter().map(|s| toml_quote(s)).collect();
+            out.push_str(&format!("allow-env = [{}]\n", items.join(", ")));
+        }
+        if let Some(ref list) = self.allow_tcp {
+            let items: Vec<String> = list.iter().map(|s| toml_quote(s)).collect();
+            out.push_str(&format!("allow-tcp = [{}]\n", items.join(", ")));
+        }
+        if let Some(v) = self.allow_clock {
+            out.push_str(&format!("allow-clock = {}\n", v));
+        }
+        if let Some(v) = self.allow_mktemp {
+            out.push_str(&format!("allow-mktemp = {}\n", v));
+        }
+        if let Some(v) = self.allow_term {
+            out.push_str(&format!("allow-term = {}\n", v));
+        }
+        if let Some(v) = self.allow_ro_dir {
+            out.push_str(&format!("allow-ro-dir = {}\n", v));
+        }
+        if let Some(v) = self.allow_rw_dir {
+            out.push_str(&format!("allow-rw-dir = {}\n", v));
+        }
+        if let Some(v) = self.allow_shell {
+            out.push_str(&format!("allow-shell = {}\n", v));
+        }
+        if let Some(v) = self.allow_par {
+            out.push_str(&format!("allow-par = {}\n", v));
+        }
+        if let Some(v) = self.max_par_threads {
+            out.push_str(&format!("max-par-threads = {}\n", v));
+        }
+        if let Some(v) = self.max_io_bytes {
+            out.push_str(&format!("max-io-bytes = {}\n", v));
+        }
+        if let Some(v) = self.step_budget {
+            out.push_str(&format!("step-budget = {}\n", v));
+        }
+        if let Some(v) = self.memory_budget {
+            out.push_str(&format!("memory-budget = {}\n", v));
+        }
+        if let Some(v) = self.max_frames {
+            out.push_str(&format!("max-frames = {}\n", v));
+        }
+        if let Some(v) = self.exec_timeout_ms {
+            out.push_str(&format!("exec-timeout-ms = {}\n", v));
+        }
+    }
+
+    /// Parses a single build capability key/value pair into `self`, returning
+    /// `Ok(true)` if recognized and `Ok(false)` otherwise.
+    fn parse_key(&mut self, key: &str, val: &str, line_no: usize) -> Result<bool, String> {
+        match key {
+            "profile" => self.profile = Some(parse_toml_string(val, line_no)?),
+            "forbid-root" => self.forbid_root = Some(parse_toml_bool(val, line_no)?),
+            "allow-exec" => self.allow_exec = Some(parse_toml_string_array(val, line_no)?),
+            "allow-exec-interactive" => {
+                self.allow_exec_interactive = Some(parse_toml_string_array(val, line_no)?)
+            }
+            "allow-exec-env" => {
+                self.allow_exec_env = Some(parse_toml_string_array(val, line_no)?)
+            }
+            "allow-exec-env-override" => {
+                self.allow_exec_env_override = Some(parse_toml_string_array(val, line_no)?)
+            }
+            "allow-env" => self.allow_env = Some(parse_toml_string_array(val, line_no)?),
+            "allow-tcp" => self.allow_tcp = Some(parse_toml_string_array(val, line_no)?),
+            "allow-clock" => self.allow_clock = Some(parse_toml_bool(val, line_no)?),
+            "allow-mktemp" => self.allow_mktemp = Some(parse_toml_bool(val, line_no)?),
+            "allow-term" => self.allow_term = Some(parse_toml_bool(val, line_no)?),
+            "allow-ro-dir" => self.allow_ro_dir = Some(parse_toml_bool(val, line_no)?),
+            "allow-rw-dir" => self.allow_rw_dir = Some(parse_toml_bool(val, line_no)?),
+            "allow-shell" => self.allow_shell = Some(parse_toml_bool(val, line_no)?),
+            "allow-par" => self.allow_par = Some(parse_toml_bool(val, line_no)?),
+            "max-par-threads" => self.max_par_threads = Some(parse_toml_usize(val, line_no)?),
+            "max-io-bytes" => self.max_io_bytes = Some(parse_toml_usize(val, line_no)?),
+            "step-budget" => self.step_budget = Some(parse_toml_usize(val, line_no)?),
+            "memory-budget" => self.memory_budget = Some(parse_toml_usize(val, line_no)?),
+            "max-frames" => self.max_frames = Some(parse_toml_usize(val, line_no)?),
+            "exec-timeout-ms" => self.exec_timeout_ms = Some(parse_toml_u64(val, line_no)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub fn validate(&self, section: &str) -> Result<(), String> {
+        if let Some(ref prof) = self.profile {
+            if !matches!(prof.as_str(), "pure" | "sandbox" | "cli" | "script") {
+                return Err(format!(
+                    "Invalid `{}.profile` `{}` (expected `pure`, `sandbox`, `cli`, or `script`)",
+                    section, prof
+                ));
+            }
+        }
+        for prog in self.allow_exec.iter().flatten() {
+            crate::cli::validate_cli_exec_program(prog).map_err(|err| {
+                format!("Invalid `{}.allow-exec` entry `{}`: {}", section, prog, err)
+            })?;
+        }
+        for prog in self.allow_exec_interactive.iter().flatten() {
+            crate::cli::validate_cli_exec_program(prog).map_err(|err| {
+                format!(
+                    "Invalid `{}.allow-exec-interactive` entry `{}`: {}",
+                    section, prog, err
+                )
+            })?;
+        }
+        for key in self.allow_exec_env.iter().flatten() {
+            crate::cli::validate_exec_env_key(key).map_err(|err| {
+                format!("Invalid `{}.allow-exec-env` entry `{}`: {}", section, key, err)
+            })?;
+        }
+        for key in self.allow_exec_env_override.iter().flatten() {
+            crate::cli::validate_exec_env_key(key).map_err(|err| {
+                format!(
+                    "Invalid `{}.allow-exec-env-override` entry `{}`: {}",
+                    section, key, err
+                )
+            })?;
+        }
+        for key in self.allow_env.iter().flatten() {
+            if key.trim().is_empty() || key.contains(['=', '\0', '\n', '\r']) {
+                return Err(format!("Invalid `{}.allow-env` entry `{}`", section, key));
+            }
+        }
+        for ep in self.allow_tcp.iter().flatten() {
+            validate_host_port_entry(ep)?;
+        }
+        if let Some(threads) = self.max_par_threads {
+            if threads == 0 || i64::try_from(threads).is_err() {
+                return Err(format!(
+                    "`{}.max-par-threads` must be between 1 and {}",
+                    section,
+                    i64::MAX
+                ));
+            }
+        }
+        if let Some(bytes) = self.max_io_bytes {
+            if bytes == 0 || bytes > crate::cli::MAX_CLI_IO_BYTES {
+                return Err(format!(
+                    "`{}.max-io-bytes` must be between 1 and {}",
+                    section,
+                    crate::cli::MAX_CLI_IO_BYTES
+                ));
+            }
+        }
+        if let Some(steps) = self.step_budget {
+            if steps == 0 || i64::try_from(steps).is_err() {
+                return Err(format!(
+                    "`{}.step-budget` must be between 1 and {}",
+                    section,
+                    i64::MAX
+                ));
+            }
+        }
+        if let Some(mem) = self.memory_budget {
+            if mem == 0 || i64::try_from(mem).is_err() {
+                return Err(format!(
+                    "`{}.memory-budget` must be between 1 and {}",
+                    section,
+                    i64::MAX
+                ));
+            }
+        }
+        if let Some(frames) = self.max_frames {
+            if frames == 0 || i64::try_from(frames).is_err() {
+                return Err(format!(
+                    "`{}.max-frames` must be between 1 and {}",
+                    section,
+                    i64::MAX
+                ));
+            }
+        }
+        if let Some(ms) = self.exec_timeout_ms {
+            if ms == 0 || i64::try_from(ms).is_err() {
+                return Err(format!(
+                    "`{}.exec-timeout-ms` must be between 1 and {}",
+                    section,
+                    i64::MAX
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges per-`[[bin]]` overrides (`self`) on top of package `[build]`
+    /// defaults (`base`). When `self` selects `pure` / `sandbox`, privileged OS
+    /// capabilities from `base` are never inherited; only safety restrictions
+    /// and resource ceilings carry over.
+    pub fn merge_over(&self, base: &BuildProfileConfig) -> BuildProfileConfig {
+        let bin_is_pure = matches!(self.profile.as_deref(), Some("pure" | "sandbox"));
+        if bin_is_pure {
+            return BuildProfileConfig {
+                profile: self.profile.clone(),
+                forbid_root: self.forbid_root.or(base.forbid_root),
+                allow_exec: self.allow_exec.clone(),
+                allow_exec_interactive: self.allow_exec_interactive.clone(),
+                allow_exec_env: self.allow_exec_env.clone(),
+                allow_exec_env_override: self.allow_exec_env_override.clone(),
+                allow_env: self.allow_env.clone(),
+                allow_tcp: self.allow_tcp.clone(),
+                allow_clock: self.allow_clock,
+                allow_mktemp: self.allow_mktemp,
+                allow_term: self.allow_term,
+                allow_ro_dir: self.allow_ro_dir,
+                allow_rw_dir: self.allow_rw_dir,
+                allow_shell: self.allow_shell,
+                allow_par: self.allow_par,
+                max_par_threads: self.max_par_threads,
+                max_io_bytes: self.max_io_bytes.or(base.max_io_bytes),
+                step_budget: self.step_budget.or(base.step_budget),
+                memory_budget: self.memory_budget.or(base.memory_budget),
+                max_frames: self.max_frames.or(base.max_frames),
+                exec_timeout_ms: self.exec_timeout_ms,
+            };
+        }
+        BuildProfileConfig {
+            profile: self.profile.clone().or_else(|| base.profile.clone()),
+            forbid_root: self.forbid_root.or(base.forbid_root),
+            allow_exec: self
+                .allow_exec
+                .clone()
+                .or_else(|| base.allow_exec.clone()),
+            allow_exec_interactive: self
+                .allow_exec_interactive
+                .clone()
+                .or_else(|| base.allow_exec_interactive.clone()),
+            allow_exec_env: self
+                .allow_exec_env
+                .clone()
+                .or_else(|| base.allow_exec_env.clone()),
+            allow_exec_env_override: self
+                .allow_exec_env_override
+                .clone()
+                .or_else(|| base.allow_exec_env_override.clone()),
+            allow_env: self.allow_env.clone().or_else(|| base.allow_env.clone()),
+            allow_tcp: self.allow_tcp.clone().or_else(|| base.allow_tcp.clone()),
+            allow_clock: self.allow_clock.or(base.allow_clock),
+            allow_mktemp: self.allow_mktemp.or(base.allow_mktemp),
+            allow_term: self.allow_term.or(base.allow_term),
+            allow_ro_dir: self.allow_ro_dir.or(base.allow_ro_dir),
+            allow_rw_dir: self.allow_rw_dir.or(base.allow_rw_dir),
+            allow_shell: self.allow_shell.or(base.allow_shell),
+            allow_par: self.allow_par.or(base.allow_par),
+            max_par_threads: self.max_par_threads.or(base.max_par_threads),
+            max_io_bytes: self.max_io_bytes.or(base.max_io_bytes),
+            step_budget: self.step_budget.or(base.step_budget),
+            memory_budget: self.memory_budget.or(base.memory_budget),
+            max_frames: self.max_frames.or(base.max_frames),
+            exec_timeout_ms: self.exec_timeout_ms.or(base.exec_timeout_ms),
+        }
+    }
 }
 
 /// Parsed `Umibudo.toml` package or workspace manifest using a zero-dependency
@@ -534,6 +850,11 @@ impl Manifest {
             out.push_str("[[bin]]\n");
             out.push_str(&format!("name = {}\n", toml_quote(&bin.name)));
             out.push_str(&format!("path = {}\n", toml_quote(&bin.path)));
+            if let Some(ref bld) = bin.build {
+                if !bld.is_empty() {
+                    bld.write_toml_fields(&mut out);
+                }
+            }
             need_sep = true;
         }
 
@@ -574,85 +895,12 @@ impl Manifest {
         }
 
         if let Some(ref bld) = self.build {
-            let has_any = bld.profile.is_some()
-                || bld.forbid_root.is_some()
-                || !bld.allow_exec.is_empty()
-                || !bld.allow_exec_interactive.is_empty()
-                || !bld.allow_exec_env.is_empty()
-                || !bld.allow_env.is_empty()
-                || !bld.allow_tcp.is_empty()
-                || bld.allow_clock.is_some()
-                || bld.allow_mktemp.is_some()
-                || bld.allow_term.is_some()
-                || bld.allow_ro_dir.is_some()
-                || bld.allow_rw_dir.is_some()
-                || bld.allow_shell.is_some()
-                || bld.max_io_bytes.is_some()
-                || bld.step_budget.is_some()
-                || bld.memory_budget.is_some();
-            if has_any {
+            if !bld.is_empty() {
                 if need_sep {
                     out.push('\n');
                 }
                 out.push_str("[build]\n");
-                if let Some(ref profile) = bld.profile {
-                    out.push_str(&format!("profile = {}\n", toml_quote(profile)));
-                }
-                if let Some(v) = bld.forbid_root {
-                    out.push_str(&format!("forbid-root = {}\n", v));
-                }
-                if !bld.allow_exec.is_empty() {
-                    let items: Vec<String> = bld.allow_exec.iter().map(|s| toml_quote(s)).collect();
-                    out.push_str(&format!("allow-exec = [{}]\n", items.join(", ")));
-                }
-                if !bld.allow_exec_interactive.is_empty() {
-                    let items: Vec<String> = bld
-                        .allow_exec_interactive
-                        .iter()
-                        .map(|s| toml_quote(s))
-                        .collect();
-                    out.push_str(&format!("allow-exec-interactive = [{}]\n", items.join(", ")));
-                }
-                if !bld.allow_exec_env.is_empty() {
-                    let items: Vec<String> =
-                        bld.allow_exec_env.iter().map(|s| toml_quote(s)).collect();
-                    out.push_str(&format!("allow-exec-env = [{}]\n", items.join(", ")));
-                }
-                if !bld.allow_env.is_empty() {
-                    let items: Vec<String> = bld.allow_env.iter().map(|s| toml_quote(s)).collect();
-                    out.push_str(&format!("allow-env = [{}]\n", items.join(", ")));
-                }
-                if !bld.allow_tcp.is_empty() {
-                    let items: Vec<String> = bld.allow_tcp.iter().map(|s| toml_quote(s)).collect();
-                    out.push_str(&format!("allow-tcp = [{}]\n", items.join(", ")));
-                }
-                if let Some(v) = bld.allow_clock {
-                    out.push_str(&format!("allow-clock = {}\n", v));
-                }
-                if let Some(v) = bld.allow_mktemp {
-                    out.push_str(&format!("allow-mktemp = {}\n", v));
-                }
-                if let Some(v) = bld.allow_term {
-                    out.push_str(&format!("allow-term = {}\n", v));
-                }
-                if let Some(v) = bld.allow_ro_dir {
-                    out.push_str(&format!("allow-ro-dir = {}\n", v));
-                }
-                if let Some(v) = bld.allow_rw_dir {
-                    out.push_str(&format!("allow-rw-dir = {}\n", v));
-                }
-                if let Some(v) = bld.allow_shell {
-                    out.push_str(&format!("allow-shell = {}\n", v));
-                }
-                if let Some(v) = bld.max_io_bytes {
-                    out.push_str(&format!("max-io-bytes = {}\n", v));
-                }
-                if let Some(v) = bld.step_budget {
-                    out.push_str(&format!("step-budget = {}\n", v));
-                }
-                if let Some(v) = bld.memory_budget {
-                    out.push_str(&format!("memory-budget = {}\n", v));
-                }
+                bld.write_toml_fields(&mut out);
                 need_sep = true;
             }
         }
@@ -815,6 +1063,9 @@ impl Manifest {
                 ));
             }
             validate_relative_package_path("[[bin]].path", &bin.path, true)?;
+            if let Some(ref bld) = bin.build {
+                bld.validate(&format!("[[bin]] `{}`", bin.name))?;
+            }
         }
 
         if let Some(ref host) = self.host {
@@ -851,64 +1102,7 @@ impl Manifest {
         }
 
         if let Some(ref bld) = self.build {
-            if let Some(ref prof) = bld.profile {
-                if !matches!(prof.as_str(), "pure" | "sandbox" | "cli" | "script") {
-                    return Err(format!(
-                        "Invalid `[build].profile` `{}` (expected `pure`, `sandbox`, `cli`, or `script`)",
-                        prof
-                    ));
-                }
-            }
-            for prog in &bld.allow_exec {
-                if prog.trim().is_empty() || prog.contains(['\0', '\n', '\r']) {
-                    return Err(format!("Invalid `[build].allow-exec` entry `{}`", prog));
-                }
-            }
-            for prog in &bld.allow_exec_interactive {
-                if prog.trim().is_empty() || prog.contains(['\0', '\n', '\r']) {
-                    return Err(format!(
-                        "Invalid `[build].allow-exec-interactive` entry `{}`",
-                        prog
-                    ));
-                }
-            }
-            for key in &bld.allow_exec_env {
-                crate::cli::validate_exec_env_key(key).map_err(|err| {
-                    format!("Invalid `[build].allow-exec-env` entry `{}`: {}", key, err)
-                })?;
-            }
-            for key in &bld.allow_env {
-                if key.trim().is_empty() || key.contains(['=', '\0', '\n', '\r']) {
-                    return Err(format!("Invalid `[build].allow-env` entry `{}`", key));
-                }
-            }
-            for ep in &bld.allow_tcp {
-                validate_host_port_entry(ep)?;
-            }
-            if let Some(bytes) = bld.max_io_bytes {
-                if bytes == 0 || bytes > crate::cli::MAX_CLI_IO_BYTES {
-                    return Err(format!(
-                        "`[build].max-io-bytes` must be between 1 and {}",
-                        crate::cli::MAX_CLI_IO_BYTES
-                    ));
-                }
-            }
-            if let Some(steps) = bld.step_budget {
-                if steps == 0 || i64::try_from(steps).is_err() {
-                    return Err(format!(
-                        "`[build].step-budget` must be between 1 and {}",
-                        i64::MAX
-                    ));
-                }
-            }
-            if let Some(mem) = bld.memory_budget {
-                if mem == 0 || i64::try_from(mem).is_err() {
-                    return Err(format!(
-                        "`[build].memory-budget` must be between 1 and {}",
-                        i64::MAX
-                    ));
-                }
-            }
+            bld.validate("[build]")?;
         }
 
         validate_dep_map(pkg_label, "[dependencies]", &self.dependencies)?;
@@ -937,6 +1131,7 @@ impl Manifest {
             Host,
             Effects,
             Build,
+            BinBuild,
         }
 
         let mut section = Section::Root;
@@ -958,6 +1153,8 @@ impl Manifest {
         let mut bins: Vec<BinTarget> = Vec::new();
         let mut cur_bin_name: Option<String> = None;
         let mut cur_bin_path: Option<String> = None;
+        let mut cur_bin_build = BuildProfileConfig::default();
+        let mut saw_bin_build = false;
         let mut seen_bin_keys: BTreeSet<String> = BTreeSet::new();
 
         let mut dependencies: BTreeMap<String, DependencySpec> = BTreeMap::new();
@@ -985,6 +1182,8 @@ impl Manifest {
                          bins: &mut Vec<BinTarget>,
                          cur_name: &mut Option<String>,
                          cur_path: &mut Option<String>,
+                         cur_build: &mut BuildProfileConfig,
+                         saw_build_cfg: &mut bool,
                          seen: &mut BTreeSet<String>|
          -> Result<(), String> {
             if !in_bin {
@@ -997,9 +1196,16 @@ impl Manifest {
             let bpath = cur_path
                 .take()
                 .ok_or_else(|| format!("Could not parse manifest file: `[[bin]]` `{}` missing required `path`", bname))?;
+            let bld = if *saw_build_cfg {
+                *saw_build_cfg = false;
+                Some(std::mem::take(cur_build))
+            } else {
+                None
+            };
             bins.push(BinTarget {
                 name: bname,
                 path: bpath,
+                build: bld,
             });
             Ok(())
         };
@@ -1022,10 +1228,12 @@ impl Manifest {
                     ));
                 }
                 flush_bin(
-                    section == Section::Bin,
+                    matches!(section, Section::Bin | Section::BinBuild),
                     &mut bins,
                     &mut cur_bin_name,
                     &mut cur_bin_path,
+                    &mut cur_bin_build,
+                    &mut saw_bin_build,
                     &mut seen_bin_keys,
                 )?;
                 let header = line[2..line.len() - 2].trim();
@@ -1047,14 +1255,26 @@ impl Manifest {
                         line_no
                     ));
                 }
+                let header = line[1..line.len() - 1].trim();
+                if header == "bin.build" {
+                    if section != Section::Bin {
+                        return Err(format!(
+                            "Could not parse manifest file: `[bin.build]` must immediately follow `[[bin]]` on line {}",
+                            line_no
+                        ));
+                    }
+                    section = Section::BinBuild;
+                    continue;
+                }
                 flush_bin(
-                    section == Section::Bin,
+                    matches!(section, Section::Bin | Section::BinBuild),
                     &mut bins,
                     &mut cur_bin_name,
                     &mut cur_bin_path,
+                    &mut cur_bin_build,
+                    &mut saw_bin_build,
                     &mut seen_bin_keys,
                 )?;
-                let header = line[1..line.len() - 1].trim();
                 section = match header {
                     "workspace" => {
                         if saw_workspace {
@@ -1222,10 +1442,14 @@ impl Manifest {
                         "name" => cur_bin_name = Some(parse_toml_string(val, line_no)?),
                         "path" => cur_bin_path = Some(parse_toml_string(val, line_no)?),
                         other => {
-                            return Err(format!(
-                                "Could not parse manifest file: unknown `[[bin]]` key `{}` on line {}",
-                                other, line_no
-                            ));
+                            if cur_bin_build.parse_key(other, val, line_no)? {
+                                saw_bin_build = true;
+                            } else {
+                                return Err(format!(
+                                    "Could not parse manifest file: unknown `[[bin]]` key `{}` on line {}",
+                                    other, line_no
+                                ));
+                            }
                         }
                     }
                 }
@@ -1292,70 +1516,39 @@ impl Manifest {
                             key, line_no
                         ));
                     }
-                    match key {
-                        "profile" => build_cfg.profile = Some(parse_toml_string(val, line_no)?),
-                        "forbid-root" => {
-                            build_cfg.forbid_root = Some(parse_toml_bool(val, line_no)?)
-                        }
-                        "allow-exec" => {
-                            build_cfg.allow_exec = parse_toml_string_array(val, line_no)?
-                        }
-                        "allow-exec-interactive" => {
-                            build_cfg.allow_exec_interactive =
-                                parse_toml_string_array(val, line_no)?
-                        }
-                        "allow-exec-env" => {
-                            build_cfg.allow_exec_env = parse_toml_string_array(val, line_no)?
-                        }
-                        "allow-env" => {
-                            build_cfg.allow_env = parse_toml_string_array(val, line_no)?
-                        }
-                        "allow-tcp" => {
-                            build_cfg.allow_tcp = parse_toml_string_array(val, line_no)?
-                        }
-                        "allow-clock" => {
-                            build_cfg.allow_clock = Some(parse_toml_bool(val, line_no)?)
-                        }
-                        "allow-mktemp" => {
-                            build_cfg.allow_mktemp = Some(parse_toml_bool(val, line_no)?)
-                        }
-                        "allow-term" => {
-                            build_cfg.allow_term = Some(parse_toml_bool(val, line_no)?)
-                        }
-                        "allow-ro-dir" => {
-                            build_cfg.allow_ro_dir = Some(parse_toml_bool(val, line_no)?)
-                        }
-                        "allow-rw-dir" => {
-                            build_cfg.allow_rw_dir = Some(parse_toml_bool(val, line_no)?)
-                        }
-                        "allow-shell" => {
-                            build_cfg.allow_shell = Some(parse_toml_bool(val, line_no)?)
-                        }
-                        "max-io-bytes" => {
-                            build_cfg.max_io_bytes = Some(parse_toml_usize(val, line_no)?)
-                        }
-                        "step-budget" => {
-                            build_cfg.step_budget = Some(parse_toml_usize(val, line_no)?)
-                        }
-                        "memory-budget" => {
-                            build_cfg.memory_budget = Some(parse_toml_usize(val, line_no)?)
-                        }
-                        other => {
-                            return Err(format!(
-                                "Could not parse manifest file: unknown `[build]` key `{}` on line {}",
-                                other, line_no
-                            ));
-                        }
+                    if !build_cfg.parse_key(key, val, line_no)? {
+                        return Err(format!(
+                            "Could not parse manifest file: unknown `[build]` key `{}` on line {}",
+                            key, line_no
+                        ));
+                    }
+                }
+                Section::BinBuild => {
+                    if !seen_bin_keys.insert(key.to_string()) {
+                        return Err(format!(
+                            "Could not parse manifest file: duplicate `[bin.build]` key `{}` on line {}",
+                            key, line_no
+                        ));
+                    }
+                    if cur_bin_build.parse_key(key, val, line_no)? {
+                        saw_bin_build = true;
+                    } else {
+                        return Err(format!(
+                            "Could not parse manifest file: unknown `[bin.build]` key `{}` on line {}",
+                            key, line_no
+                        ));
                     }
                 }
             }
         }
 
         flush_bin(
-            section == Section::Bin,
+            matches!(section, Section::Bin | Section::BinBuild),
             &mut bins,
             &mut cur_bin_name,
             &mut cur_bin_path,
+            &mut cur_bin_build,
+            &mut saw_bin_build,
             &mut seen_bin_keys,
         )?;
 
@@ -2426,6 +2619,24 @@ fn parse_toml_usize(val: &str, line_no: usize) -> Result<usize, String> {
     Ok(parsed)
 }
 
+fn parse_toml_u64(val: &str, line_no: usize) -> Result<u64, String> {
+    let clean: String = val.chars().filter(|&c| c != '_').collect();
+    let parsed = clean.parse::<u64>().map_err(|_| {
+        format!(
+            "Could not parse manifest file: expected positive integer on line {}",
+            line_no
+        )
+    })?;
+    if parsed == 0 || i64::try_from(parsed).is_err() {
+        return Err(format!(
+            "Could not parse manifest file: expected positive integer (1..={}) on line {}",
+            i64::MAX,
+            line_no
+        ));
+    }
+    Ok(parsed)
+}
+
 fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
     if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
         let inner = &val[1..val.len() - 1];
@@ -2770,6 +2981,11 @@ mod tests {
         m.bins.push(BinTarget {
             name: "cli-tool".to_string(),
             path: "src/bin/cli-tool.kk".to_string(),
+            build: Some(BuildProfileConfig {
+                profile: Some("pure".to_string()),
+                max_frames: Some(512),
+                ..BuildProfileConfig::default()
+            }),
         });
         m.host = Some(HostMetadata {
             crate_name: "kikko-vault".to_string(),
@@ -2784,20 +3000,25 @@ mod tests {
         m.build = Some(BuildProfileConfig {
             profile: Some("cli".to_string()),
             forbid_root: Some(true),
-            allow_exec: vec!["git".to_string()],
-            allow_exec_interactive: vec!["less".to_string()],
-            allow_exec_env: vec!["PATH".to_string(), "LC_ALL".to_string()],
-            allow_env: vec!["HOME".to_string()],
-            allow_tcp: vec!["127.0.0.1:443".to_string()],
+            allow_exec: Some(vec!["git".to_string()]),
+            allow_exec_interactive: Some(vec!["less".to_string()]),
+            allow_exec_env: Some(vec!["PATH".to_string(), "LC_ALL".to_string()]),
+            allow_exec_env_override: Some(vec!["CARGO_TARGET_DIR".to_string()]),
+            allow_env: Some(vec!["HOME".to_string()]),
+            allow_tcp: Some(vec!["127.0.0.1:443".to_string()]),
             allow_clock: Some(true),
             allow_mktemp: Some(false),
             allow_term: Some(true),
             allow_ro_dir: Some(true),
             allow_rw_dir: Some(true),
             allow_shell: Some(false),
+            allow_par: Some(true),
+            max_par_threads: Some(4),
             max_io_bytes: Some(8 * 1024 * 1024),
             step_budget: Some(500_000),
             memory_budget: Some(16 * 1024 * 1024),
+            max_frames: Some(512),
+            exec_timeout_ms: Some(30_000),
         });
         m.dependencies.insert(
             "local-math".to_string(),
@@ -2942,11 +3163,11 @@ util = { git = "https://example.org/util.git", rev = "deadbeef" }
         });
         assert!(m_zero.validate().is_err());
 
-        // Invalid `allow-exec-interactive` entries fail `validate()`.
-        for bad_prog in ["", "   ", "less\n", "less\r", "less\0"] {
+        // Invalid `allow-exec-interactive` entries (including relative paths) fail `validate()`.
+        for bad_prog in ["", "   ", "less\n", "less\r", "less\0", "./tool", "bin/helper"] {
             let mut m = Manifest::new("demo".to_string());
             m.build = Some(BuildProfileConfig {
-                allow_exec_interactive: vec![bad_prog.to_string()],
+                allow_exec_interactive: Some(vec![bad_prog.to_string()]),
                 ..BuildProfileConfig::default()
             });
             assert!(
@@ -2956,7 +3177,7 @@ util = { git = "https://example.org/util.git", rev = "deadbeef" }
             );
         }
 
-        // Forbidden or malformed `allow-exec-env` entries fail `validate()`.
+        // Tier 1 forbidden or malformed `allow-exec-env` entries fail `validate()`.
         for bad_key in [
             "",
             "FOO=BAR",
@@ -2964,12 +3185,15 @@ util = { git = "https://example.org/util.git", rev = "deadbeef" }
             "LD_PRELOAD",
             "PROMPT_COMMAND",
             "RESOLV_HOST_CONF",
-            "NIX_CONFIG",
+            "GIT_SSH_COMMAND",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "GLIBC_TUNABLES",
+            "KK_CACHE_DIR",
             "BASH_ENV",
         ] {
             let mut m = Manifest::new("demo".to_string());
             m.build = Some(BuildProfileConfig {
-                allow_exec_env: vec![bad_key.to_string()],
+                allow_exec_env: Some(vec![bad_key.to_string()]),
                 ..BuildProfileConfig::default()
             });
             assert!(
@@ -2977,22 +3201,107 @@ util = { git = "https://example.org/util.git", rev = "deadbeef" }
                 "allow-exec-env {:?} must fail validate",
                 bad_key
             );
+            let mut m_ov = Manifest::new("demo".to_string());
+            m_ov.build = Some(BuildProfileConfig {
+                allow_exec_env_override: Some(vec![bad_key.to_string()]),
+                ..BuildProfileConfig::default()
+            });
+            assert!(
+                m_ov.validate().is_err(),
+                "allow-exec-env-override {:?} must fail validate",
+                bad_key
+            );
         }
 
-        // Valid `[build]` configuration passes `validate()`.
+        // Valid `[build]` configuration (including Tier 2 operational env keys) passes `validate()`.
         let mut ok_m = Manifest::new("demo".to_string());
         ok_m.build = Some(BuildProfileConfig {
-            allow_exec_interactive: vec!["less".to_string()],
-            allow_exec_env: vec![
+            allow_exec_interactive: Some(vec!["less".to_string()]),
+            allow_exec_env: Some(vec![
                 "PATH".to_string(),
                 "HOME".to_string(),
                 "LC_ALL".to_string(),
                 "TERM".to_string(),
+                "CARGO_TARGET_DIR".to_string(),
+                "NIX_CONFIG".to_string(),
                 "KIKKO_ONLY".to_string(),
-            ],
+            ]),
             max_io_bytes: Some(crate::cli::MAX_CLI_IO_BYTES),
+            allow_par: Some(true),
+            max_par_threads: Some(4),
+            max_frames: Some(512),
+            exec_timeout_ms: Some(15_000),
             ..BuildProfileConfig::default()
         });
         ok_m.validate().expect("valid [build] config must validate");
+    }
+
+    #[test]
+    fn bin_explicit_empty_allow_lists_override_package_build_defaults() {
+        let src = r#"
+[package]
+name = "multi"
+version = "0.1.0"
+
+[build]
+profile = "cli"
+allow-exec = ["echo"]
+allow-env = ["HOME"]
+
+[[bin]]
+name = "cleared"
+path = "src/bin/cleared.kk"
+allow-exec = []
+
+[[bin]]
+name = "inherited"
+path = "src/bin/inherited.kk"
+allow-clock = false
+"#;
+        let parsed = Manifest::parse(src).expect("manifest must parse");
+        parsed.validate().expect("manifest must validate");
+
+        let base = parsed.build.as_ref().expect("[build] must be present");
+        let cleared_bin = parsed
+            .bins
+            .iter()
+            .find(|b| b.name == "cleared")
+            .and_then(|b| b.build.as_ref())
+            .expect("cleared bin build config must be present");
+        assert_eq!(cleared_bin.allow_exec, Some(Vec::new()));
+        assert!(!cleared_bin.is_empty());
+
+        let merged_cleared = cleared_bin.merge_over(base);
+        assert_eq!(merged_cleared.allow_exec, Some(Vec::new()));
+        assert_eq!(merged_cleared.allow_env, Some(vec!["HOME".to_string()]));
+
+        let inherited_bin = parsed
+            .bins
+            .iter()
+            .find(|b| b.name == "inherited")
+            .and_then(|b| b.build.as_ref())
+            .expect("inherited bin build config must be present");
+        let merged_inherited = inherited_bin.merge_over(base);
+        assert_eq!(merged_inherited.allow_exec, Some(vec!["echo".to_string()]));
+        assert_eq!(merged_inherited.allow_clock, Some(false));
+
+        // Explicit `allow-exec = []` survives `to_toml_string()` -> `Manifest::parse()`.
+        let rendered = parsed.to_toml_string();
+        assert!(rendered.contains("allow-exec = []"), "rendered:\n{}", rendered);
+        let reparsed = Manifest::parse(&rendered).expect("reparsed manifest must succeed");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn strip_trailing_slashes_preserves_empty_path() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(super::strip_trailing_slashes(Path::new("")), PathBuf::new());
+        assert_eq!(super::strip_trailing_slashes(Path::new(".")), PathBuf::from("."));
+        assert_eq!(super::strip_trailing_slashes(Path::new("./")), PathBuf::from("."));
+        assert_eq!(super::strip_trailing_slashes(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(
+            super::strip_trailing_slashes(Path::new("/tmp/foo///")),
+            PathBuf::from("/tmp/foo")
+        );
     }
 }

@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, fs, io::Cursor};
 use kikkoscript::{
     format_source,
     kernel::{TermEvent, TermKey},
-    Data, Host, HostError, MockTermDriver, Session,
+    Data, Host, HostError, MockTermDriver, Session, TermDriver,
 };
 
 use crate::test_helpers::{find_program, unique_temp_dir};
@@ -571,4 +571,422 @@ c-ok and j-ok and o-ok and s-ok and ord-ok and m-ok and io-ok and cli-ok and ter
         )
         .expect("loading all 16 lazy std modules simultaneously must typecheck and run cleanly");
     assert!(ok);
+}
+
+#[test]
+fn wave12d_std_term_ansi_truncate_draw_box_sanitization_and_ctrl_c_fleet_tui() {
+    let checks: Vec<bool> = Host::sandbox(2_000_000)
+        .eval_str_as(
+            r#"
+use std.term.{ truncate-width, pad-right, draw-box, render-progress, style-fg, style-bold }
+
+;; 1. ANSI-preserving `truncate-width` preserves escapes zero-width and resets on truncation.
+t1 = truncate-width 5 "\x1B[31mhello world\x1B[0m" == "\x1B[31mhello\x1B[0m"
+t2 = truncate-width 5 "\x1B[31mhello\x1B[32mworld\x1B[0m" == "\x1B[31mhello\x1B[0m"
+t3 = truncate-width 5 "\x1B[31m日本語abc\x1B[0m" == "\x1B[31m日本\x1B[0m"
+t4 = truncate-width 4 "ab\x1B[31mcdef\x1B[0m" == "ab\x1B[31mcd\x1B[0m"
+t5 = truncate-width 2 "ab\x1B[31mcdef\x1B[0m" == "ab"
+t6 = truncate-width 1 "\x1B[31m日\x1B[0m" == ""
+t7 = truncate-width 5 "\x1B[31mhello\x1B[0m" == "\x1B[31mhello\x1B[0m"
+t8 = truncate-width 0 "\x1B[31mhello\x1B[0m" == ""
+styled-wide = style-bold false (style-fg false :cyan "status-running-ok")
+t9 = str-display-width (truncate-width 6 styled-wide) == 6
+    and str-ends-with "\x1B[0m" (truncate-width 6 styled-wide)
+    and str-contains "\x1B[1m" (truncate-width 6 styled-wide)
+t10 = str-display-width (pad-right 8 "\x1B[32mabcdefghij\x1B[0m") == 8
+    and str-ends-with "\x1B[0m" (pad-right 8 "\x1B[32mabcdefghij\x1B[0m")
+
+;; 1b. OSC 8 hyperlinks are closed cleanly with `\x1B]8;;\x07\x1B[0m` on truncation.
+t11 = truncate-width 5 "\x1B]8;;https://example.com\x07hello world\x1B]8;;\x07"
+    == "\x1B]8;;https://example.com\x07hello\x1B]8;;\x07\x1B[0m"
+t12 = truncate-width 5 "\x1B]8;id=1;https://example.com\x1B\\hello world\x1B]8;;\x1B\\"
+    == "\x1B]8;id=1;https://example.com\x1B\\hello\x1B]8;;\x07\x1B[0m"
+t13 = truncate-width 4 "\x1B]8;;https://example.com\x07hi\x1B]8;;\x07 world"
+    == "\x1B]8;;https://example.com\x07hi\x1B]8;;\x07 w\x1B[0m"
+t14 = truncate-width 2 "ab\x1B]8;;https://example.com\x07cdef\x1B]8;;\x07" == "ab"
+t15 = truncate-width 1 "\x1B]8;;https://example.com\x07日\x1B]8;;\x07" == ""
+t16 = truncate-width 5 "\x1B]8;;https://example.com\x07\x1B[36mhello world\x1B[0m\x1B]8;;\x07"
+    == "\x1B]8;;https://example.com\x07\x1B[36mhello\x1B]8;;\x07\x1B[0m"
+t17 = truncate-width 500 (str-repeat 600 "a") == str-repeat 500 "a"
+
+;; 2. `draw-box` sanitizes tabs, CR, and LF in title and body lines while keeping exact column alignment.
+box-ctrl = draw-box 16 "A\tB\nC" ["col1\tcol2", "line1\r\nline2", "pre\rpost"]
+box-ctrl-lines = str-lines box-ctrl
+b1 = count box-ctrl-lines == 5
+    and not (str-contains "\t" box-ctrl)
+    and not (str-contains "\r" box-ctrl)
+    and all (l -> str-display-width l == 16) box-ctrl-lines
+
+;; 3. `draw-box` with inner == 2 (width <= 4) and narrow wide-char title never overflows border width.
+box-tiny = draw-box 4 "Info" ["abcd"]
+tiny-lines = str-lines box-tiny
+b2 = count tiny-lines == 3
+    and all (l -> str-display-width l == 4) tiny-lines
+    and list-get 0 tiny-lines == Some "┌──┐"
+
+box-wide-title = draw-box 5 "日本" ["xy"]
+wide-lines = str-lines box-wide-title
+b3 = count wide-lines == 3
+    and all (l -> str-display-width l == 5) wide-lines
+    and list-get 0 wide-lines == Some "┌───┐"
+
+;; 3b. `render-progress` clamps negative and zero bar widths cleanly.
+p1 = render-progress (-5) 5 10 == "[] 50%"
+p2 = render-progress 0 5 10 == "[] 50%"
+p3 = render-progress 10 5 10 == "[█████░░░░░] 50%"
+
+[t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, b1, b2, b3, p1, p2, p3]
+"#,
+        )
+        .expect("std.term Wave 12D checks must pass");
+    assert_eq!(checks, vec![true; 23]);
+
+    // 4. `examples/kikko-fleet-tui.kk` exits cleanly on `Ctrl-C` under `-isig` raw mode.
+    let src = include_str!("../../../../examples/kikko-fleet-tui.kk");
+    let mut driver = MockTermDriver::new(
+        76,
+        24,
+        vec![
+            TermEvent::Key(TermKey::Down),
+            TermEvent::Key(TermKey::Ctrl("c".to_string())),
+        ],
+    );
+    let ctrl_c_script = format!(
+        r#"
+{}
+use std.concurrency.{{ scope, make-queue }}
+final-m = scope (s -> do
+    q = make-queue s 2
+    hosts = [
+        Host-Telemetry {{ name = "node-a", region = "tyo", healthy = true, cpu-load = 0.5, mem-mib = 1024, latency-ms = 8 }},
+        Host-Telemetry {{ name = "node-b", region = "osa", healthy = false, cpu-load = 1.25, mem-mib = 2048, latency-ms = 95 }},
+    ]
+    run-fleet-tui-with-queue true hosts q (-> ())
+end)
+final-m.selected
+"#,
+        src.rsplit_once("mod do").map(|(head, _)| head).unwrap_or(src)
+    );
+    let sel: i64 = Host::sandbox(5_000_000)
+        .with_term_driver(Box::new(&mut driver))
+        .eval_str_as(&ctrl_c_script)
+        .expect("fleet TUI must exit cleanly on Ctrl-C");
+    assert_eq!(sel, 1);
+    assert!(!driver.is_active());
+    assert_eq!(driver.frames.len(), 2);
+}
+
+#[test]
+fn wave12d_std_cli_inherited_flags_posix_double_dash_and_diagnostics() {
+    let checks: Vec<bool> = Host::sandbox(3_000_000)
+        .eval_str_as(
+            r#"
+use std.cli.{
+    flag-spec, opt-spec, arg-spec, format-help, parse-args,
+    has-flag, get-opt, get-opts, get-arg
+}
+
+verify-cmd = Cmd-Spec (Cmd-Info {
+    name = "verify",
+    version = "",
+    about = "Verify a staged plan directory",
+    flags = [flag-spec "strict" (Some "s") "Enable strict checks"],
+    opts = [
+        Opt-Spec {
+            name = "mode",
+            short = Some "m",
+            value-name = "MODE",
+            required = false,
+            multiple = false,
+            default = Some "fast",
+            help = "Verification mode",
+        },
+    ],
+    args = [arg-spec "DIR" true "Staged output directory"],
+    subcommands = [],
+    subcommand-required = true,
+})
+
+plan-cmd = Cmd-Spec (Cmd-Info {
+    name = "kikko-plan",
+    version = "0.1.0",
+    about = "Interactive planner and verifier",
+    flags = [flag-spec "verbose" (Some "v") "Verbose output"],
+    opts = [
+        Opt-Spec {
+            name = "out",
+            short = Some "o",
+            value-name = "PATH",
+            required = false,
+            multiple = false,
+            default = Some "/var/tmp/out",
+            help = "Output directory",
+        },
+        Opt-Spec {
+            name = "offset",
+            short = None,
+            value-name = "N",
+            required = false,
+            multiple = false,
+            default = None,
+            help = "Numeric offset",
+        },
+        Opt-Spec {
+            name = "ack-downgrade",
+            short = None,
+            value-name = "PAIR",
+            required = false,
+            multiple = true,
+            default = None,
+            help = "Acknowledge downgrade",
+        },
+    ],
+    args = [arg-spec "TARGET" false "Optional target plan path"],
+    subcommands = [verify-cmd],
+    subcommand-required = false,
+})
+
+;; 1. Inherited parent flags and options work AFTER subcommand (long, short, bundled, and `--opt=val`).
+c-inh-after = match parse-args plan-cmd ["verify", "-vs", "--out=/tmp/x", "--ack-downgrade", "a=b", "/tmp/stage"] do
+    | Cli-Ok p ->
+        p.command == ["kikko-plan", "verify"]
+            and has-flag "verbose" p
+            and has-flag "strict" p
+            and get-opt "out" p == Some "/tmp/x"
+            and get-opts "ack-downgrade" p == ["a=b"]
+            and get-arg 0 p == Some "/tmp/stage"
+    | _ -> false
+end
+
+c-inh-short-opt = match parse-args plan-cmd ["verify", "-o/tmp/y", "--verbose", "/tmp/stage"] do
+    | Cli-Ok p -> has-flag "verbose" p and get-opt "out" p == Some "/tmp/y" and get-arg 0 p == Some "/tmp/stage"
+    | _ -> false
+end
+
+;; 2. True POSIX `--` feeds positional `Arg-Spec` slots up to capacity and puts excess into `rest`.
+c-dd-fixed = match parse-args plan-cmd ["verify", "--", "-my-dir"] do
+    | Cli-Ok p -> p.args == ["-my-dir"] and p.rest == []
+    | _ -> false
+end
+
+c-dd-overflow = match parse-args plan-cmd ["verify", "--", "-my-dir", "extra1", "extra2"] do
+    | Cli-Ok p -> p.args == ["-my-dir"] and p.rest == ["extra1", "extra2"]
+    | _ -> false
+end
+
+c-dd-dash-h = match parse-args plan-cmd ["verify", "--", "-h"] do
+    | Cli-Ok p -> p.args == ["-h"] and p.rest == []
+    | _ -> false
+end
+
+var-cmd = Cmd-Spec (Cmd-Info {
+    name = "hash",
+    version = "",
+    about = "Hash files",
+    flags = [],
+    opts = [],
+    args = [Arg-Spec { name = "FILES", required = true, variadic = true, help = "Files" }],
+    subcommands = [],
+    subcommand-required = true,
+})
+c-dd-variadic = match parse-args var-cmd ["--", "-a", "--help", "-b"] do
+    | Cli-Ok p -> p.args == ["-a", "--help", "-b"] and p.rest == []
+    | _ -> false
+end
+
+empty-args-cmd = Cmd-Spec (Cmd-Info {
+    name = "run",
+    version = "",
+    about = "Pass through",
+    flags = [],
+    opts = [],
+    args = [],
+    subcommands = [],
+    subcommand-required = false,
+})
+c-dd-empty = match parse-args empty-args-cmd ["--", "x", "y"] do
+    | Cli-Ok p -> p.args == [] and p.rest == ["x", "y"]
+    | _ -> false
+end
+
+;; 3. Bundled `-vh` / `-vV` return `Cli-Help` / `Cli-Version` unless claimed by a declared short flag.
+c-bundle-help = match parse-args plan-cmd ["-vh"] do
+    | Cli-Help txt -> str-contains "USAGE:\n    kikko-plan [OPTIONS]" txt
+    | _ -> false
+end
+
+c-bundle-ver = match parse-args plan-cmd ["-vV"] do
+    | Cli-Version v -> v == "kikko-plan 0.1.0"
+    | _ -> false
+end
+
+c-sub-bundle-help = match parse-args plan-cmd ["verify", "-sh"] do
+    | Cli-Help txt -> str-contains "USAGE:\n    kikko-plan verify [OPTIONS] <DIR>" txt
+    | _ -> false
+end
+
+custom-h-cmd = Cmd-Spec (Cmd-Info {
+    name = "du",
+    version = "",
+    about = "Disk usage",
+    flags = [
+        flag-spec "verbose" (Some "v") "Verbose",
+        flag-spec "human" (Some "h") "Human readable",
+    ],
+    opts = [],
+    args = [],
+    subcommands = [],
+    subcommand-required = false,
+})
+c-custom-h = match parse-args custom-h-cmd ["-vh"] do
+    | Cli-Ok p -> has-flag "verbose" p and has-flag "human" p
+    | _ -> false
+end
+
+;; 4. `--flag=val` on a boolean flag returns clear error instead of `Unknown option`.
+c-flag-eq = match parse-args plan-cmd ["--verbose=true"] do
+    | Cli-Err msg -> msg == "Flag '--verbose' does not take a value"
+    | _ -> false
+end
+
+c-sub-flag-eq = match parse-args plan-cmd ["verify", "--verbose=0", "/tmp/stage"] do
+    | Cli-Err msg -> msg == "Flag '--verbose' does not take a value"
+    | _ -> false
+end
+
+;; 5. `--opt --other` / `-o -v` rejects consuming known flags as values, while allowing `-5` and `-`.
+c-opt-swallow-long = match parse-args plan-cmd ["--out", "--verbose"] do
+    | Cli-Err msg -> msg == "Option '--out' requires a value (got '--verbose')"
+    | _ -> false
+end
+
+c-opt-swallow-short = match parse-args plan-cmd ["-o", "-v"] do
+    | Cli-Err msg -> msg == "Option '--out' requires a value (got '-v')"
+    | _ -> false
+end
+
+c-opt-swallow-help = match parse-args plan-cmd ["--out", "--help"] do
+    | Cli-Err msg -> msg == "Option '--out' requires a value (got '--help')"
+    | _ -> false
+end
+
+c-opt-swallow-dd = match parse-args plan-cmd ["--out", "--"] do
+    | Cli-Err msg -> msg == "Option '--out' requires a value (got '--')"
+    | _ -> false
+end
+
+c-neg-num-ok = match parse-args plan-cmd ["--offset", "-5"] do
+    | Cli-Ok p -> get-opt "offset" p == Some "-5"
+    | _ -> false
+end
+
+c-dash-val-ok = match parse-args plan-cmd ["--out", "-"] do
+    | Cli-Ok p -> get-opt "out" p == Some "-"
+    | _ -> false
+end
+
+c-inline-eq-ok = match parse-args plan-cmd ["--out=--verbose"] do
+    | Cli-Ok p -> get-opt "out" p == Some "--verbose"
+    | _ -> false
+end
+
+;; 6. `format-help` shows full subcommand path, defaults, repeatable notes, and `GLOBAL OPTIONS:`.
+c-root-help = do
+    txt = format-help plan-cmd
+    str-contains "[default: /var/tmp/out]" txt and str-contains "[repeatable]" txt
+end
+
+c-sub-help = match parse-args plan-cmd ["verify", "--help"] do
+    | Cli-Help txt ->
+        str-contains "USAGE:\n    kikko-plan verify [OPTIONS] <DIR>" txt
+            and str-contains "[default: fast]" txt
+            and str-contains "GLOBAL OPTIONS:" txt
+            and str-contains "--verbose" txt
+            and str-contains "[default: /var/tmp/out]" txt
+            and str-contains "[repeatable]" txt
+    | _ -> false
+end
+
+[
+    c-inh-after, c-inh-short-opt,
+    c-dd-fixed, c-dd-overflow, c-dd-dash-h, c-dd-variadic, c-dd-empty,
+    c-bundle-help, c-bundle-ver, c-sub-bundle-help, c-custom-h,
+    c-flag-eq, c-sub-flag-eq,
+    c-opt-swallow-long, c-opt-swallow-short, c-opt-swallow-help, c-opt-swallow-dd,
+    c-neg-num-ok, c-dash-val-ok, c-inline-eq-ok,
+    c-root-help, c-sub-help,
+]
+"#,
+        )
+        .expect("std.cli Wave 12D checks must pass");
+    assert_eq!(checks, vec![true; 22]);
+}
+
+#[test]
+fn wave12d_std_path_edge_cases() {
+    let checks: Vec<bool> = Host::sandbox(1_000_000)
+        .eval_str_as(
+            r#"
+use std.path.{ split, dirname, basename, ext, stem, with-ext, relative }
+
+p1 = split "///a" == ("/", "a")
+p2 = split "foo//bar" == ("foo", "bar")
+p3 = split "///a///b" == ("/a", "b")
+p4 = split "///" == ("/", "")
+p5 = split "dir/.." == ("dir", "..")
+p6 = dirname "///a" == "/" and basename "///a" == "a"
+
+e1 = ext ".." == None and stem ".." == ".."
+e2 = ext "." == None and stem "." == "."
+e3 = ext "foo." == None and stem "foo." == "foo."
+e4 = ext "dir/.." == None and stem "dir/.." == ".."
+e5 = ext ".env.local" == Some ".local" and stem ".env.local" == ".env"
+
+w1 = with-ext "bak" ".." == ".."
+w2 = with-ext "bak" "." == "."
+w3 = with-ext "bak" "" == ""
+w4 = with-ext "bak" "/" == "/"
+w5 = with-ext "bak" "dir/.." == "dir/.."
+w6 = with-ext "bak" "./main.kk" == "./main.bak"
+
+r1 = relative "../a" "b" == "b"
+r2 = relative "../a" "../b" == "../b"
+r3 = relative "../../a" "../b" == "../b"
+r4 = relative "../a" "../../b" == "../../b"
+r5 = relative ".." "." == "."
+r6 = relative ".." ".." == "."
+r7 = relative "a/b" "../c" == "../../../c"
+
+[
+    p1, p2, p3, p4, p5, p6,
+    e1, e2, e3, e4, e5,
+    w1, w2, w3, w4, w5, w6,
+    r1, r2, r3, r4, r5, r6, r7,
+]
+"#,
+        )
+        .expect("std.path Wave 12D edge cases must pass");
+    assert_eq!(checks, vec![true; 24]);
+}
+
+#[test]
+fn wave12d_modified_kk_files_format_cleanly_and_idempotently() {
+    for (name, src) in [
+        ("std_term.kk", include_str!("../../src/std_term.kk")),
+        ("std_cli.kk", include_str!("../../src/std_cli.kk")),
+        ("std_path.kk", include_str!("../../src/std_path.kk")),
+        (
+            "kikko-fleet-tui.kk",
+            include_str!("../../../../examples/kikko-fleet-tui.kk"),
+        ),
+    ] {
+        let formatted = format_source(src).unwrap_or_else(|e| panic!("format {} failed: {}", name, e));
+        let formatted_twice = format_source(&formatted)
+            .unwrap_or_else(|e| panic!("second format pass {} failed: {}", name, e));
+        assert_eq!(
+            formatted, formatted_twice,
+            "{} formatting must be idempotent",
+            name
+        );
+    }
 }

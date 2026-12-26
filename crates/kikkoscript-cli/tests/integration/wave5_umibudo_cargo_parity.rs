@@ -942,8 +942,10 @@ dev-kit = { path = "../dev-kit" }
 fn wave5_r1_pure_profile_and_exec_cwd_confinement() {
     let dir = temp_dir("r1_pure_exec");
 
-    // 1. `--emit-rust` with `--allow-exec` (no dir/mktemp roots) emits `.forbid_exec_explicit_cwd()`,
-    //    and with `--allow-mktemp` emits `.with_exec_cwd_roots(...)`.
+    // 1. `--emit-rust` with `--allow-exec` (even with `--allow-mktemp`) emits
+    //    `.forbid_exec_explicit_cwd()` (never widening exec cwd roots to `/tmp`)
+    //    and validates temp base via `validate_temp_base_dir`, while `--allow-ro-dir`
+    //    emits `.with_exec_cwd_roots(...)`.
     let script = dir.join("hello.kk");
     fs::write(
         &script,
@@ -965,7 +967,7 @@ fn wave5_r1_pure_profile_and_exec_cwd_confinement() {
     let rs_src = fs::read_to_string(&gen_rs).unwrap();
     assert!(
         rs_src.contains("forbid_exec_explicit_cwd"),
-        "emitted Rust wrapper without dir/mktemp roots must forbid explicit exec cwd overrides:\n{}",
+        "emitted Rust wrapper without dir roots must forbid explicit exec cwd overrides:\n{}",
         rs_src
     );
     let gen_rs_mk = dir.join("gen_mk.rs");
@@ -988,9 +990,39 @@ fn wave5_r1_pure_profile_and_exec_cwd_confinement() {
     );
     let rs_mk_src = fs::read_to_string(&gen_rs_mk).unwrap();
     assert!(
-        rs_mk_src.contains("with_exec_cwd_roots"),
-        "emitted Rust wrapper with --allow-mktemp must confine exec cwd roots:\n{}",
+        rs_mk_src.contains("validate_temp_base_dir"),
+        "emitted Rust wrapper with --allow-mktemp must validate temp base dir:\n{}",
         rs_mk_src
+    );
+    assert!(
+        rs_mk_src.contains("forbid_exec_explicit_cwd")
+            && !rs_mk_src.contains("with_exec_cwd_roots"),
+        "emitted Rust wrapper with --allow-mktemp alone must NOT widen exec cwd roots to /tmp:\n{}",
+        rs_mk_src
+    );
+    let gen_rs_ro = dir.join("gen_ro.rs");
+    let emit_ro = kk()
+        .args([
+            "build",
+            "--allow-exec=cat",
+            "--allow-ro-dir",
+            "--emit-rust",
+            "-o",
+        ])
+        .arg(&gen_rs_ro)
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        emit_ro.status.success(),
+        "emit-rust with --allow-ro-dir failed: {}",
+        String::from_utf8_lossy(&emit_ro.stderr)
+    );
+    let rs_ro_src = fs::read_to_string(&gen_rs_ro).unwrap();
+    assert!(
+        rs_ro_src.contains("with_exec_cwd_roots"),
+        "emitted Rust wrapper with --allow-ro-dir must confine exec cwd roots:\n{}",
+        rs_ro_src
     );
 
     // 2. `--profile pure` binary runs pure computation + `println` + `args` + `exit` cleanly.

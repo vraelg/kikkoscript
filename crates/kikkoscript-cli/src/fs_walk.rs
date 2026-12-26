@@ -119,7 +119,18 @@ fn walk_dir_with_limit(
     let rd = fs::read_dir(dir)
         .map_err(|e| format!("Could not read directory '{}': {}", dir.display(), e))?;
     let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in rd.flatten() {
+    for item in rd {
+        let entry = match item {
+            Ok(e) => e,
+            Err(_) if opts.ignore_stat_errors => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Could not read directory entry in '{}': {}",
+                    dir.display(),
+                    e
+                ))
+            }
+        };
         *visited = visited.saturating_add(1);
         if *visited > max_entries {
             return Err(format!(
@@ -277,6 +288,56 @@ mod tests {
             "unexpected error: {}",
             err
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_dir_surfaces_read_dir_errors_when_ignore_stat_errors_is_false() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let is_root = kikkoscript::host::current_os_all_uids()
+            .map(|u| u.contains(&0))
+            .unwrap_or(false);
+        if is_root {
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_fs_walk_io_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let locked_sub = base.join("unreadable");
+        fs::create_dir_all(&locked_sub).unwrap();
+        fs::write(locked_sub.join("a.kk"), "1\n").unwrap();
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let strict_opts = WalkOptions {
+            extensions: &["kk"],
+            suffixes: None,
+            skip_dirs: DEFAULT_SKIP_DIRS,
+            skip_hidden_dirs: false,
+            reject_symlinks: true,
+            ignore_stat_errors: false,
+        };
+        let mut out_strict = Vec::new();
+        let mut visited_strict = 0usize;
+        let err = walk_dir(&base, &strict_opts, &mut out_strict, 0, &mut visited_strict)
+            .expect_err("unreadable subdir must surface error");
+        assert!(
+            err.contains("Could not read directory"),
+            "unexpected error: {}",
+            err
+        );
+
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut out_ok = Vec::new();
+        let mut visited_ok = 0usize;
+        walk_dir(&base, &strict_opts, &mut out_ok, 0, &mut visited_ok)
+            .expect("readable subdir must succeed");
+        assert_eq!(out_ok, vec![locked_sub.join("a.kk")]);
 
         let _ = fs::remove_dir_all(&base);
     }

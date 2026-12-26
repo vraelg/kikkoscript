@@ -49,7 +49,9 @@ use crate::{
 };
 
 #[cfg(feature = "std")]
-pub use crate::host_os::{JailedDirCap, MAX_CSPRNG_BYTES};
+pub use crate::host_os::{
+    os_which, validate_temp_base_dir, DEFAULT_MAX_HASH_BYTES, JailedDirCap, MAX_CSPRNG_BYTES,
+};
 
 /// Queries the current process real/effective/saved/fs UIDs, returning a typed
 /// [`KernelError`](crate::KernelError) on failure.
@@ -63,7 +65,12 @@ mod dir;
 #[cfg(feature = "std")]
 mod exec;
 #[cfg(feature = "std")]
-pub(crate) use exec::{is_forbidden_exec_env_key, resolve_exec_program};
+pub use exec::{
+    classify_exec_env_key, validate_exec_env_allowlist_key, validate_exec_program_spec,
+    ExecEnvKeyTier, MAX_EXEC_BATCH_LEN,
+};
+#[cfg(feature = "std")]
+pub(crate) use exec::resolve_exec_program;
 mod module;
 #[cfg(feature = "std")]
 mod net;
@@ -154,6 +161,8 @@ struct RegisteredCaps {
     stdin: bool,
     term: bool,
     exit: bool,
+    #[cfg(feature = "std")]
+    forbid_exec_interactive: bool,
 }
 
 /// Registered runtime effect, condition, and warning handler callbacks.
@@ -163,6 +172,24 @@ struct EffectHandlers<'a> {
     fallback: Vec<EffectHandler<'a>>,
     conditions: Vec<ConditionHandler<'a>>,
     warning: Option<WarningHandler<'a>>,
+}
+
+#[cfg(feature = "std")]
+pub(super) struct HashBudgetState {
+    pub(super) max_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) active_budget_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) last_bytes: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "std")]
+impl HashBudgetState {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: std::sync::atomic::AtomicUsize::new(max_bytes),
+            active_budget_bytes: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            last_bytes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 /// Capability-based KikkoScript embedding host and sandbox.
@@ -176,6 +203,8 @@ pub struct Host<'a> {
     exec_policy: Arc<std::sync::Mutex<ExecPolicy>>,
     #[cfg(feature = "std")]
     dir_caps: Arc<std::sync::Mutex<BTreeMap<String, crate::common::UserDataHandle>>>,
+    #[cfg(feature = "std")]
+    hash_budget: Arc<HashBudgetState>,
     #[cfg(feature = "std")]
     streams: Option<Box<HostStreams<'a>>>,
     /// Native host functions, values, `UserData`, and `HostModule`s bound in
@@ -238,6 +267,8 @@ impl<'a> Host<'a> {
             exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
             #[cfg(feature = "std")]
             dir_caps: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            #[cfg(feature = "std")]
+            hash_budget: Arc::new(HashBudgetState::new(DEFAULT_MAX_HASH_BYTES)),
             #[cfg(feature = "std")]
             streams: None,
             globals: BTreeMap::new(),
@@ -320,9 +351,15 @@ impl<'a> Host<'a> {
 
     /// Creates a resource-bounded [`Host`] suitable for running untrusted or
     /// plugin scripts, capping VM steps to `step_budget`, call frames to
-    /// [`SANDBOX_MAX_FRAMES`], and heap growth to [`SANDBOX_MEMORY_BUDGET`].
+    /// [`SANDBOX_MAX_FRAMES`], heap growth to [`SANDBOX_MEMORY_BUDGET`], and
+    /// `Dir-Sha256-Hex` streaming hash size to [`SANDBOX_MAX_READ_BYTES`].
     pub fn sandbox(step_budget: usize) -> Self {
-        Host::new().with_sandbox_config(SandboxConfig::sandbox(step_budget))
+        let host = Host::new().with_sandbox_config(SandboxConfig::sandbox(step_budget));
+        #[cfg(feature = "std")]
+        host.hash_budget
+            .max_bytes
+            .store(SANDBOX_MAX_READ_BYTES, std::sync::atomic::Ordering::Release);
+        host
     }
 
     /// Replaces this host's compile-time policy with a reusable [`CompileConfig`].

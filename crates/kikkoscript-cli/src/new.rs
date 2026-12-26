@@ -19,12 +19,20 @@ pub fn new(opts: NewOpts) -> Result<(), String> {
             }
             explicit
         }
-        None => package
-            .file_name()
-            .ok_or("Can not determine directory name")?
-            .to_str()
-            .ok_or("Directory name is not representable")?
-            .to_owned(),
+        None => {
+            let raw = package
+                .file_name()
+                .ok_or("Can not determine directory name")?
+                .to_str()
+                .ok_or("Directory name is not representable")?;
+            if !is_valid_dep_name(raw) {
+                return Err(format!(
+                    "Directory name `{}` is not a valid lowercase kebab-case package name (pass `--name <pkg>`)",
+                    raw
+                ));
+            }
+            raw.to_owned()
+        }
     };
 
     let clean_pkg = crate::manifest::strip_trailing_slashes(&package);
@@ -59,6 +67,7 @@ pub fn new(opts: NewOpts) -> Result<(), String> {
         ))
     } else {
         let manifest = Manifest::new(name.clone());
+        manifest.validate()?;
         crate::manifest::write_bytes_atomic_excl(
             &manifest_path,
             manifest.to_toml_string().as_bytes(),
@@ -111,7 +120,7 @@ pub fn new(opts: NewOpts) -> Result<(), String> {
     } else {
         crate::manifest::write_bytes_atomic_excl(
             &entry_path,
-            b"effect Write\n\nWrite \"Hello, KikkoScript.\\n\"\n",
+            b"use std.io.{ println }\n\nprintln \"Hello, KikkoScript.\"\n",
             false,
         )
         .map_err(|e| format!("Could not create source entrypoint: {}", e))?;

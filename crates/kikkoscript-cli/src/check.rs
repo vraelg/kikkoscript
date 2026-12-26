@@ -4,14 +4,17 @@ use kikkoscript::{
     analyze_document,
     inspect::{lint_module_with_prelude, DiagnosticInfo},
     json::escape_string as json_escape,
-    typecheck_module_with_prelude, typecheck_with_prelude, Edition, Module, Syntax,
+    typecheck_module_with_prelude_with_edition, typecheck_with_prelude, Edition, Module, Syntax,
 };
 
 use crate::{
     cache::{CheckCacheEntry, PersistentCache},
     cli::CheckOpts,
     deps::{self, ResolveOptions},
-    doc::{load_workspace_member_candidates, select_referenced_siblings},
+    doc::{
+        discover_single_file_package_context, load_workspace_member_candidates,
+        select_referenced_siblings,
+    },
     fs_walk::{collect_optional_dir_files, WalkOptions, DEFAULT_SKIP_DIRS},
     manifest::{discover_bins, discover_examples, ResolvedTarget, TargetKind, WorkspaceContext},
     SOURCE,
@@ -30,14 +33,15 @@ struct CheckSuccess {
 fn check_module_with_cache(
     module: &Module,
     edition: Edition,
-    cache: &PersistentCache,
+    cache: Option<&PersistentCache>,
     strict_effects: bool,
 ) -> Result<CheckSuccess, CheckFailure> {
     let key = PersistentCache::compute_module_tree_key(module, edition, true, b"check");
-    let entry = if let Some(hit) = cache.load_check(key) {
+    let entry = if let Some(hit) = cache.and_then(|c| c.load_check(key)) {
         hit
     } else {
-        let inf = typecheck_module_with_prelude(module).map_err(CheckFailure::Syntax)?;
+        let inf = typecheck_module_with_prelude_with_edition(module, edition)
+            .map_err(CheckFailure::Syntax)?;
         let ws = lint_module_with_prelude(module);
         let unhandled_effects: Vec<String> = inf
             .effects
@@ -50,7 +54,9 @@ fn check_module_with_cache(
             unhandled_effects,
             warnings: ws,
         };
-        let _ = cache.store_check(key, &fresh);
+        if let Some(c) = cache {
+            let _ = c.store_check(key, &fresh);
+        }
         fresh
     };
 
@@ -90,24 +96,53 @@ fn collect_test_kk_files_for_check(
 }
 
 fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
+    if opts.no_cache && opts.cache_dir.is_some() {
+        return Err(CheckFailure::Io(
+            "Cannot combine `--cache-dir` with `--no-cache` on `kk check`".to_string(),
+        ));
+    }
+    if let Some(ref cache_dir) = opts.cache_dir {
+        crate::cache::validate_cache_dir_flag(cache_dir).map_err(CheckFailure::Io)?;
+    }
+
     let path = &opts.path;
     let is_file = crate::manifest::classify_cli_target_path(path).map_err(CheckFailure::Io)?;
 
     if is_file {
-        if opts.package.is_some() {
+        if opts.package.is_some() && opts.in_package.is_none() {
             return Err(CheckFailure::Io(
-                "`-p` / `--package` can only be used on a package or workspace directory"
-                    .to_string(),
-            ));
-        }
-        if opts.locked {
-            return Err(CheckFailure::Io(
-                "`--locked` can only be used on an Umibudo package or workspace directory"
+                "`-p` / `--package` can only be used on a package or workspace directory (or with `--in-package`)"
                     .to_string(),
             ));
         }
         let source = crate::manifest::read_source_nofollow_bounded(path)
             .map_err(CheckFailure::Io)?;
+        if let Some(pkg_ctx) = discover_single_file_package_context(
+            path,
+            &source,
+            opts.in_package.as_deref(),
+            opts.package.as_deref(),
+            "kk check",
+            !opts.offline,
+            opts.locked,
+            opts.tests,
+        )
+        .map_err(CheckFailure::Io)?
+        {
+            let cache = crate::cache::resolve_persistent_cache(
+                opts.cache_dir.as_deref(),
+                opts.no_cache,
+                &pkg_ctx.ws_ctx.lock_root,
+            )
+            .map_err(CheckFailure::Io)?;
+            let module = Module::from_parts(source, pkg_ctx.siblings);
+            return check_module_with_cache(
+                &module,
+                pkg_ctx.edition,
+                cache.as_ref(),
+                opts.strict_effects,
+            );
+        }
         let inf = typecheck_with_prelude(Arc::clone(&source)).map_err(CheckFailure::Syntax)?;
         let analysis = analyze_document(Arc::clone(&source));
         let display_path = source.path_display();
@@ -139,11 +174,22 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
         });
     }
 
+    if opts.in_package.is_some() {
+        return Err(CheckFailure::Io(
+            "`--in-package` can only be used when checking a single `.kk` file".to_string(),
+        ));
+    }
+
     let ws_ctx = WorkspaceContext::discover(path).map_err(CheckFailure::Io)?;
     let members = ws_ctx
         .select_packages(opts.package.as_deref())
         .map_err(CheckFailure::Io)?;
-    let cache = PersistentCache::new(ws_ctx.lock_root.clone());
+    let cache = crate::cache::resolve_persistent_cache(
+        opts.cache_dir.as_deref(),
+        opts.no_cache,
+        &ws_ctx.lock_root,
+    )
+    .map_err(CheckFailure::Io)?;
 
     let mut all_warnings: Vec<(String, DiagnosticInfo)> = Vec::new();
     let mut rendered_summaries: Vec<String> = Vec::new();
@@ -187,7 +233,12 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             // Fall back to default package module (e.g., `src/mod.kk`).
             let module = deps::load_target_module(&ws_ctx, member, None, &base_resolve)
                 .map_err(CheckFailure::Io)?;
-            let res = check_module_with_cache(&module, edition, &cache, opts.strict_effects)?;
+            let res = check_module_with_cache(
+                &module,
+                edition,
+                cache.as_ref(),
+                opts.strict_effects,
+            )?;
             all_warnings.extend(res.warnings);
             rendered_summaries.push(res.rendered_type);
         } else {
@@ -195,7 +246,12 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             for target in &targets {
                 let module = deps::load_target_module(&ws_ctx, member, Some(target), &base_resolve)
                     .map_err(CheckFailure::Io)?;
-                let res = check_module_with_cache(&module, edition, &cache, opts.strict_effects)?;
+                let res = check_module_with_cache(
+                    &module,
+                    edition,
+                    cache.as_ref(),
+                    opts.strict_effects,
+                )?;
                 all_warnings.extend(res.warnings);
                 if multi_in_pkg {
                     rendered_summaries.push(format!("{}: {}", target.name, res.rendered_type));
@@ -213,7 +269,12 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             for ex in &examples {
                 let module = deps::load_target_module(&ws_ctx, member, Some(ex), &dev_resolve)
                     .map_err(CheckFailure::Io)?;
-                let res = check_module_with_cache(&module, edition, &cache, opts.strict_effects)?;
+                let res = check_module_with_cache(
+                    &module,
+                    edition,
+                    cache.as_ref(),
+                    opts.strict_effects,
+                )?;
                 all_warnings.extend(res.warnings);
                 rendered_summaries.push(format!("example:{}: {}", ex.name, res.rendered_type));
             }
@@ -234,11 +295,17 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
                 for tf in &test_files {
                     let src = crate::manifest::read_source_nofollow_bounded(tf)
                         .map_err(CheckFailure::Io)?;
-                    let self_stem = tf.file_stem().and_then(|s| s.to_str());
-                    let siblings = select_referenced_siblings(&src, self_stem, &candidates);
+                    // `candidates` is built exclusively from non-test `src/`
+                    // modules and dependencies, so pass `None` for `exclude_name`
+                    // (allowing `tests/foo.kk` in package `foo` to import `use foo`).
+                    let siblings = select_referenced_siblings(&src, None, &candidates);
                     let test_mod = Module::from_parts(src, siblings);
-                    let res =
-                        check_module_with_cache(&test_mod, edition, &cache, opts.strict_effects)?;
+                    let res = check_module_with_cache(
+                        &test_mod,
+                        edition,
+                        cache.as_ref(),
+                        opts.strict_effects,
+                    )?;
                     all_warnings.extend(res.warnings);
                     let label = tf
                         .strip_prefix(&member.root)

@@ -28,6 +28,7 @@ record Proc-Output = {
     stdout :: Bytes,
     stderr :: Bytes,
     exit-code :: Int,
+    signal :: Option[Int],
 }
 
 ;;; Structured subprocess failure ADT returned by `exec-proc` / `exec-interactive`.
@@ -113,6 +114,7 @@ record Dir-Rename-Req = {
 }
 
 effect Exec-Proc
+effect Exec-Proc-Batch
 effect Exec-Shell
 effect Exec
 effect Exec-Interactive
@@ -153,6 +155,7 @@ effect Dir-Downgrade-Ro
 effect Dir-Stat
 effect Dir-Walk
 effect Dir-Sha256-Hex
+effect Dir-Remove-Temp
 
 std = mod do
     @pub { os }
@@ -160,7 +163,7 @@ std = mod do
         @pub {
             cmd, cmd-in,
             default-proc, default-interactive-proc,
-            exec-proc, exec-shell, exec, exec-interactive,
+            exec-proc, exec-proc-batch, exec-shell, exec, exec-interactive,
             env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
             args, pid, cwd, which,
             read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir,
@@ -168,7 +171,7 @@ std = mod do
             dir-path, dir-read-file, dir-read-bytes, dir-sha256-hex,
             dir-write-bytes, dir-write-bytes-sync, dir-write-bytes-mode, dir-write-file,
             dir-lstat, dir-stat, dir-list, dir-walk, dir-mkdir, dir-mkdir-all,
-            dir-chmod, dir-remove, dir-remove-all,
+            dir-chmod, dir-remove, dir-remove-all, dir-remove-temp,
             dir-symlink, dir-readlink, dir-rename,
         }
 
@@ -353,9 +356,17 @@ std = mod do
         ;;; Runs a shell-free subprocess directly via `argv` (zero `/bin/sh -c`),
         ;;; with optional `cwd`, raw binary `stdin`, clean `env_clear()` by
         ;;; default, and optional per-call `timeout-ms`. Non-zero exit codes
-        ;;; return `Ok Proc-Output` with captured `stdout`, `stderr`, and `exit-code`.
+        ;;; return `Ok Proc-Output` with captured `stdout`, `stderr`, `exit-code`,
+        ;;; and optional Unix termination `signal`.
         exec-proc :: Proc-Req -> Result[Proc-Output, Proc-Error] can Exec-Proc
         exec-proc = req -> Exec-Proc req
+
+        ;;; Runs a batch of shell-free subprocesses concurrently using at most
+        ;;; `max-par` worker threads (clamped to the host parallel thread cap),
+        ;;; enforcing the same allowlist, cwd, env, timeout, and output budgets
+        ;;; as `exec-proc` while preserving exact input order.
+        exec-proc-batch :: Int -> List[Proc-Req] -> List[Result[Proc-Output, Proc-Error]] can Exec-Proc-Batch
+        exec-proc-batch = max-par reqs -> Exec-Proc-Batch (max-par, reqs)
 
         ;;; Runs a command via the host's explicit `Exec-Shell` handler (denied by default).
         exec-shell :: String -> String can Exec-Shell
@@ -549,6 +560,12 @@ std = mod do
         ;;; a writable jailed `Dir-Cap` without following symlinks.
         dir-remove-all :: Dir-Cap -> String -> Result[(), String] can Dir-Remove-All
         dir-remove-all = dir path -> Dir-Remove-All (Dir-Path { dir = dir, path = path })
+
+        ;;; Recursively removes a temporary directory created via `mktemp-dir`,
+        ;;; revoking its `Dir-Cap` handle and releasing its per-host quota slot.
+        ;;; Fails closed on non-temp or attenuated directory capabilities.
+        dir-remove-temp :: Dir-Cap -> Result[(), String] can Dir-Remove-Temp
+        dir-remove-temp = dir -> Dir-Remove-Temp dir
 
         ;;; Creates a symbolic link at `link-path` pointing to `target` inside a
         ;;; writable jailed `Dir-Cap`.

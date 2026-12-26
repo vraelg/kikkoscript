@@ -6,14 +6,13 @@ use std::{
 };
 
 use kikkoscript::{
-    host::{current_os_all_uids, Host, HostError, SANDBOX_MAX_READ_BYTES},
-    kernel::{Exec, ExecInteractive, ExecProc, ExecShell, ProcError, ProcOutput},
-    Data, Edition, ModuleCache, SANDBOX_MAX_FRAMES, SANDBOX_MEMORY_BUDGET,
+    host::{current_os_all_uids, validate_temp_base_dir, Host, HostError, SANDBOX_MAX_READ_BYTES},
+    Data, Edition, Module, ModuleCache, SANDBOX_MAX_FRAMES, SANDBOX_MEMORY_BUDGET,
 };
 
 use crate::{
     cache::PersistentCache,
-    cli::{validate_exec_env_key, RunOpts, MAX_CLI_IO_BYTES},
+    cli::{validate_cli_exec_program, validate_exec_env_key, RunOpts, MAX_CLI_IO_BYTES},
     deps::{self, ResolveOptions},
     manifest::{select_run_target, TargetKind, WorkspaceContext},
 };
@@ -299,6 +298,10 @@ fn run_with_streams_inner<'a>(
                 "--allow-exec-interactive",
             ),
             (!opts.allow_exec_env.is_empty(), "--allow-exec-env"),
+            (
+                !opts.allow_exec_env_override.is_empty(),
+                "--allow-exec-env-override",
+            ),
             (!opts.rw_dirs.is_empty(), "--rw-dir"),
             (opts.allow_mktemp.is_some(), "--allow-mktemp"),
             (!opts.allow_tcp.is_empty(), "--allow-tcp"),
@@ -311,6 +314,8 @@ fn run_with_streams_inner<'a>(
             (opts.allow_which, "--allow-which"),
             (opts.allow_clock, "--allow-clock"),
             (opts.allow_par, "--allow-par"),
+            (opts.max_par_threads.is_some(), "--max-par-threads"),
+            (opts.exec_timeout_ms.is_some(), "--exec-timeout-ms"),
             (opts.cache_dir.is_some(), "--cache-dir"),
         ] {
             if conflict {
@@ -329,7 +334,16 @@ fn run_with_streams_inner<'a>(
         crate::cache::validate_cache_dir_flag(cache_dir)?;
     }
 
+    for prog in &opts.allow_exec {
+        validate_cli_exec_program(prog)?;
+    }
+    for prog in &opts.allow_exec_interactive {
+        validate_cli_exec_program(prog)?;
+    }
     for key in &opts.allow_exec_env {
+        validate_exec_env_key(key)?;
+    }
+    for key in &opts.allow_exec_env_override {
         validate_exec_env_key(key)?;
     }
 
@@ -460,19 +474,43 @@ fn run_with_streams_inner<'a>(
     if opts.allow_uid {
         host = host.with_os_uid();
     }
+    if opts.max_io_bytes.is_some() {
+        host = host.with_max_hash_bytes(max_io_bytes);
+    }
     if let Some(ref mktemp_base) = opts.allow_mktemp {
         let canon_mktemp = validate_cli_dir("--allow-mktemp", mktemp_base)?;
-        allowed_cwd_roots.push(canon_mktemp.clone());
+        let canon_mktemp = validate_temp_base_dir(&canon_mktemp).map_err(|err| {
+            format!(
+                "Invalid directory '{}' for `--allow-mktemp`: {}",
+                mktemp_base.display(),
+                err
+            )
+        })?;
         host = host.with_mktemp_dir_max_bytes(&canon_mktemp, max_io_bytes);
     }
 
     // Configure subprocess policy (default-deny; `--allow-exec` allows only
-    // shell-free allowlisted programs, confining cwd to granted dir/mktemp
+    // shell-free allowlisted programs, confining cwd to granted dir capability
     // roots when present or forbidding explicit cwd overrides otherwise).
     host = host.with_exec_max_output_bytes(max_io_bytes);
+    if let Some(ms) = opts.exec_timeout_ms {
+        host = host.with_exec_timeout(std::time::Duration::from_millis(ms));
+    }
     if !opts.allow_exec_env.is_empty() {
         host = host.with_exec_env_allowlist(opts.allow_exec_env.iter().cloned());
     }
+    if !opts.allow_exec_env_override.is_empty() {
+        host = host.with_exec_guest_env_allowlist(&opts.allow_exec_env_override);
+    }
+    const EXEC_DISABLED_MSG: &str =
+        "Subprocess effect `Exec` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)";
+    const EXEC_PROC_DISABLED_MSG: &str =
+        "Subprocess effect `Exec-Proc` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)";
+    const EXEC_INTERACTIVE_DISABLED_MSG: &str =
+        "Subprocess effect `Exec-Interactive` is disabled by default in `kk run` (re-run with `--allow-exec-interactive=PROG` or `--allow-shell`)";
+    const EXEC_SHELL_DISABLED_MSG: &str =
+        "Subprocess effect `Exec-Shell` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` for shell-free execution or `--allow-shell` for shell execution)";
+
     if opts.allow_shell {
         host = host.with_shell();
     } else if !opts.allow_exec.is_empty() || !opts.allow_exec_interactive.is_empty() {
@@ -485,37 +523,31 @@ fn run_with_streams_inner<'a>(
             host = host.with_exec_proc_allowlist(opts.allow_exec.iter().cloned());
         } else {
             host = host
-                .forbid_shell()
-                .on_effect::<Exec, String, _>(|_| {
-                    Err("Subprocess effect `Exec` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-                })
-                .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(|_| {
-                    Err("Subprocess effect `Exec-Proc` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-                });
+                .forbid_exec_with_message(EXEC_DISABLED_MSG)
+                .forbid_exec_proc_with_message(EXEC_PROC_DISABLED_MSG);
         }
         if !opts.allow_exec_interactive.is_empty() {
             host = host.with_exec_interactive_allowlist(opts.allow_exec_interactive.iter().cloned());
         } else {
-            host = host.on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
-                Err("Subprocess effect `Exec-Interactive` is disabled by default in `kk run` (re-run with `--allow-exec-interactive=PROG` or `--allow-shell`)".to_string())
-            });
+            host = host.forbid_exec_interactive_with_message(EXEC_INTERACTIVE_DISABLED_MSG);
+        }
+        if opts.forbid_shell {
+            host = host.forbid_shell();
+        } else {
+            host = host.forbid_shell_with_message(EXEC_SHELL_DISABLED_MSG);
         }
     } else if opts.forbid_shell {
-        host = host.forbid_shell();
+        host = host
+            .forbid_shell()
+            .forbid_exec_with_message(EXEC_DISABLED_MSG)
+            .forbid_exec_proc_with_message(EXEC_PROC_DISABLED_MSG)
+            .forbid_exec_interactive_with_message(EXEC_INTERACTIVE_DISABLED_MSG);
     } else {
         host = host
-            .on_effect::<ExecShell, String, _>(|_| {
-                Err("Subprocess effect `Exec-Shell` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` for shell-free execution or `--allow-shell` for shell execution)".to_string())
-            })
-            .on_effect::<Exec, String, _>(|_| {
-                Err("Subprocess effect `Exec` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-            })
-            .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(|_| {
-                Err("Subprocess effect `Exec-Proc` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
-            })
-            .on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
-                Err("Subprocess effect `Exec-Interactive` is disabled by default in `kk run` (re-run with `--allow-exec-interactive=PROG` or `--allow-shell`)".to_string())
-            });
+            .forbid_shell_with_message(EXEC_SHELL_DISABLED_MSG)
+            .forbid_exec_with_message(EXEC_DISABLED_MSG)
+            .forbid_exec_proc_with_message(EXEC_PROC_DISABLED_MSG)
+            .forbid_exec_interactive_with_message(EXEC_INTERACTIVE_DISABLED_MSG);
     }
 
     if opts.forbid_net {
@@ -560,7 +592,37 @@ fn run_with_streams_inner<'a>(
                 )
             })?;
             let display_path = opts.path.display().to_string();
-            host.eval_source(kikkoscript::common::Source::named(&contents, &display_path))
+            let source = kikkoscript::common::Source::named(&contents, &display_path);
+            if !opts.sandbox {
+                if let Some(pkg_ctx) = crate::doc::discover_single_file_package_context(
+                    &opts.path,
+                    &source,
+                    None,
+                    None,
+                    "kk run",
+                    allow_fetch,
+                    opts.locked,
+                    false,
+                )? {
+                    host = host.with_edition(pkg_ctx.edition);
+                    if !pkg_ctx.siblings.is_empty() {
+                        let module = Module::from_parts(source, pkg_ctx.siblings);
+                        run_module_with_optional_cache(
+                            &mut host,
+                            &module,
+                            pkg_ctx.edition,
+                            &opts,
+                            &pkg_ctx.ws_ctx.lock_root,
+                        )?
+                    } else {
+                        host.eval_source(source)
+                    }
+                } else {
+                    host.eval_source(source)
+                }
+            } else {
+                host.eval_source(source)
+            }
         }
     } else {
         let ws_ctx = WorkspaceContext::discover(&opts.path)?;
@@ -584,68 +646,72 @@ fn run_with_streams_inner<'a>(
             include_dev: target.kind == TargetKind::Example,
         };
         let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
-
-        // Under `--sandbox` or `--no-cache`, never read from or write to any
-        // persistent cache directory.
-        let resolved_cache_dir = if opts.sandbox {
-            None
-        } else {
-            crate::cache::resolve_cache_dir(
-                opts.cache_dir.as_deref(),
-                opts.no_cache,
-                &ws_ctx.lock_root,
-            )?
-        };
-        if let Some(cache_dir) = resolved_cache_dir {
-            // Key persistent bytecode cache by module tree, edition, macro policy,
-            // registered effect handlers, and explicit forbid flags (directory
-            // capabilities are acquired dynamically via `Dir-Lookup` so the same
-            // `.kkb` works across `--ro-dir`/`--rw-dir` bindings).
-            let mut fp = String::from("run:");
-            if opts.forbid_shell {
-                fp.push_str("forbid_shell;");
-            }
-            if opts.forbid_net {
-                fp.push_str("forbid_net;");
-            }
-            for eff in host.registered_effect_names() {
-                fp.push_str("eff=");
-                fp.push_str(&eff);
-                fp.push(';');
-            }
-            let cache = PersistentCache::with_cache_dir(cache_dir);
-            let key = PersistentCache::compute_module_tree_key(
-                &module,
-                edition,
-                true,
-                fp.as_bytes(),
-            );
-            if let Some(cached_bc) = cache.load_bytecode(key, false) {
-                host.run_bytecode(cached_bc)
-            } else {
-                let mut mod_cache = ModuleCache::new();
-                match host.compile_module_bytecode_with_cache(&module, &mut mod_cache) {
-                    Ok(bc) => {
-                        let _ = cache.store_bytecode(key, &bc);
-                        let _ = cache.store_module_interfaces(&mod_cache);
-                        host.run_bytecode(bc)
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-        } else {
-            let mut mod_cache = ModuleCache::new();
-            match host.compile_module_bytecode_with_cache(&module, &mut mod_cache) {
-                Ok(bc) => host.run_bytecode(bc),
-                Err(err) => Err(err),
-            }
-        }
+        run_module_with_optional_cache(
+            &mut host,
+            &module,
+            edition,
+            &opts,
+            &ws_ctx.lock_root,
+        )?
     };
 
     match eval_res {
         Ok(val) => Ok(RunOutcome::Value(val)),
         Err(HostError::Exit(code)) => Ok(RunOutcome::Exit(code)),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+fn run_module_with_optional_cache(
+    host: &mut Host<'_>,
+    module: &Module,
+    edition: Edition,
+    opts: &RunOpts,
+    lock_root: &Path,
+) -> Result<Result<Data, HostError>, String> {
+    // Under `--sandbox` or `--no-cache`, never read from or write to any
+    // persistent cache directory.
+    let cache = if opts.sandbox {
+        None
+    } else {
+        crate::cache::resolve_persistent_cache(opts.cache_dir.as_deref(), opts.no_cache, lock_root)?
+    };
+    if let Some(cache) = cache {
+        // Key persistent bytecode cache by module tree, edition, macro policy,
+        // registered effect handlers, and explicit forbid flags (directory
+        // capabilities are acquired dynamically via `Dir-Lookup` so the same
+        // `.kkb` works across `--ro-dir`/`--rw-dir` bindings).
+        let mut fp = String::from("run:");
+        if opts.forbid_shell {
+            fp.push_str("forbid_shell;");
+        }
+        if opts.forbid_net {
+            fp.push_str("forbid_net;");
+        }
+        for eff in host.registered_effect_names() {
+            fp.push_str("eff=");
+            fp.push_str(&eff);
+            fp.push(';');
+        }
+        let key = PersistentCache::compute_module_tree_key(module, edition, true, fp.as_bytes());
+        if let Some(cached_bc) = cache.load_bytecode(key, false) {
+            return Ok(host.run_bytecode(cached_bc));
+        }
+        let mut mod_cache = ModuleCache::new();
+        match host.compile_module_bytecode_with_cache(module, &mut mod_cache) {
+            Ok(bc) => {
+                let _ = cache.store_bytecode(key, &bc);
+                let _ = cache.store_module_interfaces(&mod_cache);
+                Ok(host.run_bytecode(bc))
+            }
+            Err(err) => Ok(Err(err)),
+        }
+    } else {
+        let mut mod_cache = ModuleCache::new();
+        match host.compile_module_bytecode_with_cache(module, &mut mod_cache) {
+            Ok(bc) => Ok(host.run_bytecode(bc)),
+            Err(err) => Ok(Err(err)),
+        }
     }
 }
 

@@ -24,7 +24,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -52,6 +52,10 @@ pub const MAX_DIR_WALK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum password length in bytes accepted by default in `Read-Password`.
 pub const MAX_PASSWORD_BYTES: usize = 4096;
+
+/// Default maximum file size in bytes hashed by a single `Dir-Sha256-Hex` call
+/// on non-sandbox hosts (64 MiB; sandbox hosts default to `SANDBOX_MAX_READ_BYTES`).
+pub const DEFAULT_MAX_HASH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum `Fs-Mktemp-Dir` collision retry attempts.
 const MAX_MKTEMP_ATTEMPTS: usize = 8;
@@ -276,6 +280,17 @@ fn init_dir_cap_seed(root: &Path) -> [u8; 32] {
     hasher.finalize_bytes()
 }
 
+/// Metadata tracked for a host-minted temporary directory created by
+/// `Fs-Mktemp-Dir`, enabling safe revocation, parent/root `(dev, ino)`
+/// verification, and quota accounting in `Dir-Remove-Temp`.
+#[derive(Debug)]
+pub(crate) struct TempDirMeta {
+    pub(crate) parent: PathBuf,
+    pub(crate) parent_dev_ino: Option<(u64, u64)>,
+    pub(crate) revoked: Arc<AtomicBool>,
+    pub(crate) host_counter: Arc<AtomicUsize>,
+}
+
 /// Opaque jailed directory capability handle stored inside [`UserDataHandle`].
 ///
 /// Separate read-only (`Read-Dir`) and read-write (`Write-Dir`) capabilities
@@ -290,6 +305,8 @@ pub struct JailedDirCap {
     pub(crate) max_write_bytes: usize,
     rng_seed: [u8; 32],
     rng_counter: Arc<AtomicU64>,
+    pub(crate) revoked: Option<Arc<AtomicBool>>,
+    pub(crate) temp_meta: Option<Arc<TempDirMeta>>,
 }
 
 impl JailedDirCap {
@@ -304,6 +321,8 @@ impl JailedDirCap {
             max_write_bytes: 0,
             rng_seed: [0u8; 32],
             rng_counter: Arc::new(AtomicU64::new(0)),
+            revoked: None,
+            temp_meta: None,
         }
     }
 
@@ -319,7 +338,48 @@ impl JailedDirCap {
             max_write_bytes: clamp_safe_io_bytes(max_write_bytes),
             rng_seed,
             rng_counter: Arc::new(AtomicU64::new(0)),
+            revoked: None,
+            temp_meta: None,
         }
+    }
+
+    fn read_write_temp(
+        root: PathBuf,
+        max_read_bytes: usize,
+        max_write_bytes: usize,
+        parent: PathBuf,
+        parent_dev_ino: Option<(u64, u64)>,
+        host_counter: Arc<AtomicUsize>,
+    ) -> Self {
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        let root_dev_ino = pin_root_dev_ino(&root);
+        let rng_seed = init_dir_cap_seed(&root);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let meta = Arc::new(TempDirMeta {
+            parent,
+            parent_dev_ino,
+            revoked: Arc::clone(&revoked),
+            host_counter,
+        });
+        JailedDirCap {
+            root,
+            root_dev_ino,
+            writable: true,
+            max_read_bytes: clamp_safe_io_bytes(max_read_bytes),
+            max_write_bytes: clamp_safe_io_bytes(max_write_bytes),
+            rng_seed,
+            rng_counter: Arc::new(AtomicU64::new(0)),
+            revoked: Some(revoked),
+            temp_meta: Some(meta),
+        }
+    }
+
+    /// Returns `true` if this capability (or the temporary directory it was
+    /// derived from) has been revoked by `Dir-Remove-Temp`.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Generates an unpredictable 24-hex-char (96-bit) temporary filename suffix
@@ -332,6 +392,106 @@ impl JailedDirCap {
         let hex = hasher.finalize_hex();
         hex[..24].to_string()
     }
+}
+
+/// Fails closed when `cap` (or its originating temp directory) has been revoked.
+pub(crate) fn verify_cap_active(cap: &JailedDirCap) -> Result<(), String> {
+    if cap.is_revoked() {
+        return Err("Access denied: directory capability has been revoked".to_string());
+    }
+    Ok(())
+}
+
+/// Validates a base directory candidate for `Host::with_mktemp_dir` (such as
+/// `TMPDIR` or `std::env::temp_dir()`): rejects empty paths, NUL bytes, `..`
+/// components, filesystem roots (`/`), leaf symlinks, and non-directories,
+/// canonicalizes once, and rejects canonical filesystem roots.
+pub fn validate_temp_base_dir(dir: &Path) -> Result<PathBuf, String> {
+    let raw = dir.as_os_str().as_encoded_bytes();
+    if raw.is_empty() {
+        return Err("Temporary base directory path cannot be empty".to_string());
+    }
+    if raw.contains(&0) {
+        return Err("Temporary base directory path cannot contain NUL byte".to_string());
+    }
+    let mut normalized = PathBuf::new();
+    let mut has_normal = false;
+    for comp in dir.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(format!(
+                    "Temporary base directory '{}' cannot contain `..` components",
+                    dir.display()
+                ));
+            }
+            Component::CurDir => {
+                if normalized.as_os_str().is_empty() {
+                    normalized.push(comp);
+                }
+            }
+            Component::Normal(_) => {
+                has_normal = true;
+                normalized.push(comp);
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                normalized.push(comp);
+            }
+        }
+    }
+    if !has_normal && normalized.parent().is_none() {
+        return Err(format!(
+            "Temporary base directory '{}' cannot be a filesystem root",
+            dir.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(&normalized).map_err(|err| {
+        format!(
+            "Temporary base directory '{}' is unavailable: {}",
+            dir.display(),
+            err
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        #[cfg(target_os = "macos")]
+        {
+            if normalized == Path::new("/tmp") {
+                if let Ok(canon_tmp) = fs::canonicalize(&normalized) {
+                    if canon_tmp == Path::new("/private/tmp") {
+                        if let Ok(priv_meta) = fs::symlink_metadata(&canon_tmp) {
+                            if !priv_meta.file_type().is_symlink() && priv_meta.file_type().is_dir()
+                            {
+                                return Ok(canon_tmp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Err(format!(
+            "Temporary base directory '{}' cannot be a symlink",
+            dir.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "Temporary base directory '{}' is not a directory",
+            dir.display()
+        ));
+    }
+    let canonical = fs::canonicalize(&normalized).map_err(|err| {
+        format!(
+            "Unable to canonicalize temporary base directory '{}': {}",
+            dir.display(),
+            err
+        )
+    })?;
+    if canonical.parent().is_none() {
+        return Err(format!(
+            "Temporary base directory '{}' cannot resolve to filesystem root",
+            dir.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Canonicalizes `root`, verifies it is a directory, and checks that its Unix
@@ -707,13 +867,45 @@ pub(crate) fn stat_jailed_pinned(
     let meta = match last_meta {
         Some(m) => m,
         None => {
-            let m = fs::symlink_metadata(&cur)
+            // Re-verify every ancestor from `canonical_root` down to `cur` when
+            // resolution ended via `.` or `..`, closing concurrent intermediate
+            // symlink-swap races.
+            let rel_tail = cur.strip_prefix(&canonical_root).map_err(|_| {
+                "Access denied: path escapes sandbox root".to_string()
+            })?;
+            let mut walk = canonical_root.clone();
+            let mut ancestor_meta = fs::symlink_metadata(&walk)
                 .map_err(|err| format!("Unable to stat '{}': {}", rel, err))?;
-            if m.file_type().is_symlink() {
-                return Err(format!(
-                    "Access denied: '{}' changed concurrently into a symlink during stat",
-                    rel
-                ));
+            if ancestor_meta.file_type().is_symlink() || !ancestor_meta.file_type().is_dir() {
+                return Err(
+                    "Access denied: sandbox root directory identity changed concurrently"
+                        .to_string(),
+                );
+            }
+            for comp in rel_tail.components() {
+                match comp {
+                    Component::Normal(seg) => {
+                        walk.push(seg);
+                        let m = fs::symlink_metadata(&walk)
+                            .map_err(|err| format!("Unable to stat '{}': {}", rel, err))?;
+                        if m.file_type().is_symlink() {
+                            return Err(format!(
+                                "Access denied: '{}' changed concurrently into a symlink during stat",
+                                rel
+                            ));
+                        }
+                        if walk != cur && !m.file_type().is_dir() {
+                            return Err(format!(
+                                "Access denied: '{}' has non-directory ancestor",
+                                rel
+                            ));
+                        }
+                        ancestor_meta = m;
+                    }
+                    _ => {
+                        return Err("Access denied: path escapes sandbox root".to_string());
+                    }
+                }
             }
             let after_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
             if after_root != canonical_root {
@@ -722,7 +914,7 @@ pub(crate) fn stat_jailed_pinned(
                         .to_string(),
                 );
             }
-            m
+            ancestor_meta
         }
     };
 
@@ -847,20 +1039,48 @@ pub(crate) fn read_jailed_bytes_pinned(
 }
 
 /// Computes the lowercase 64-character hex FIPS 180-4 SHA-256 digest of a
-/// regular file strictly inside `root` by streaming 64 KiB chunks without
-/// loading the entire file into memory.
-pub(crate) fn sha256_hex_jailed_pinned(
+/// regular file strictly inside `root` by streaming 64 KiB chunks bounded by
+/// `max_hash_bytes` without loading the entire file into memory. Records bytes
+/// hashed into `bytes_out` (even on early limit rejection) so callers can debit
+/// proportional VM step budgets.
+pub(crate) fn sha256_hex_jailed_pinned_counted(
     root: &Path,
     pinned_dev_ino: Option<(u64, u64)>,
     rel: &str,
+    max_hash_bytes: usize,
+    bytes_out: Option<&AtomicU64>,
 ) -> Result<String, String> {
-    let (mut file, _) = open_jailed_regular_file_pinned(root, pinned_dev_ino, rel)?;
+    let (file, meta) = open_jailed_regular_file_pinned(root, pinned_dev_ino, rel)?;
+    let max_hash_bytes = clamp_safe_io_bytes(max_hash_bytes);
+    let limit = max_hash_bytes as u64;
+    if meta.len() > limit {
+        return Err(format!(
+            "Access denied: '{}' exceeds maximum hash byte limit ({} > {} bytes)",
+            rel,
+            meta.len(),
+            max_hash_bytes
+        ));
+    }
+    let mut limited = file.take(limit.saturating_add(1));
     let mut hasher = crate::common::sha256::Sha256::new();
     let mut chunk = vec![0u8; 64 * 1024];
+    let mut total_read: u64 = 0;
     loop {
-        match file.read(&mut chunk) {
+        match limited.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&chunk[..n]),
+            Ok(n) => {
+                total_read = total_read.saturating_add(n as u64);
+                if let Some(counter) = bytes_out {
+                    counter.store(total_read, Ordering::Release);
+                }
+                if total_read > limit {
+                    return Err(format!(
+                        "Access denied: '{}' exceeds maximum hash byte limit ({} bytes)",
+                        rel, max_hash_bytes
+                    ));
+                }
+                hasher.update(&chunk[..n]);
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(format!("Unable to read '{}': {}", rel, err)),
         }
@@ -868,10 +1088,23 @@ pub(crate) fn sha256_hex_jailed_pinned(
     Ok(hasher.finalize_hex())
 }
 
+/// Convenience wrapper over [`sha256_hex_jailed_pinned_counted`] without a
+/// separate byte-counter sink.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sha256_hex_jailed_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+    max_hash_bytes: usize,
+) -> Result<String, String> {
+    sha256_hex_jailed_pinned_counted(root, pinned_dev_ino, rel, max_hash_bytes, None)
+}
+
 /// Opens an attenuated [`JailedDirCap`] scoped strictly to an existing real
 /// subdirectory `rel` inside `cap`, inheriting `writable` and byte caps while
-/// rejecting symlinks, non-directories, path escapes, and root swaps.
+/// rejecting symlinks, non-directories, path escapes, revoked caps, and root swaps.
 pub(crate) fn open_sub_jailed(cap: &JailedDirCap, rel: &str) -> Result<JailedDirCap, String> {
+    verify_cap_active(cap)?;
     let (canonical_root, target, is_root) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
     if is_root {
@@ -932,12 +1165,15 @@ pub(crate) fn open_sub_jailed(cap: &JailedDirCap, rel: &str) -> Result<JailedDir
         max_write_bytes: cap.max_write_bytes,
         rng_seed,
         rng_counter: Arc::new(AtomicU64::new(0)),
+        revoked: cap.revoked.clone(),
+        temp_meta: None,
     })
 }
 
 /// Attenuates `cap` into a read-only [`JailedDirCap`] over the same pinned
-/// root directory after verifying the root pin.
+/// root directory after verifying the root pin and revocation state.
 pub(crate) fn downgrade_ro_jailed(cap: &JailedDirCap) -> Result<JailedDirCap, String> {
+    verify_cap_active(cap)?;
     let canonical_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
     Ok(JailedDirCap {
         root: canonical_root,
@@ -947,6 +1183,8 @@ pub(crate) fn downgrade_ro_jailed(cap: &JailedDirCap) -> Result<JailedDirCap, St
         max_write_bytes: 0,
         rng_seed: [0u8; 32],
         rng_counter: Arc::new(AtomicU64::new(0)),
+        revoked: cap.revoked.clone(),
+        temp_meta: None,
     })
 }
 
@@ -1213,6 +1451,7 @@ pub(crate) fn write_jailed_bytes_sync(
     mode: Option<i64>,
     sync: bool,
 ) -> Result<(), String> {
+    verify_cap_active(cap)?;
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
@@ -1227,7 +1466,7 @@ pub(crate) fn write_jailed_bytes_sync(
             cap.max_write_bytes
         ));
     }
-    let (_, target, _) =
+    let (canonical_root, target, _) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
     let parent = target
         .parent()
@@ -1309,6 +1548,37 @@ pub(crate) fn write_jailed_bytes_sync(
         #[cfg(not(unix))]
         let _ = fs::remove_file(path);
     };
+
+    // Re-verify pinned root identity and canonical containment BEFORE writing
+    // any payload bytes so a concurrent parent-directory symlink swap can never
+    // leak payload contents outside the jail.
+    let pre_write_root = match verify_jailed_root_pinned(&cap.root, cap.root_dev_ino) {
+        Ok(r) => r,
+        Err(err) => {
+            drop(tmp);
+            return Err(err);
+        }
+    };
+    if pre_write_root != canonical_root {
+        drop(tmp);
+        return Err(
+            "Access denied: sandbox root directory identity changed concurrently".to_string(),
+        );
+    }
+    let canon_tmp = match fs::canonicalize(&tmp_path) {
+        Ok(p) => p,
+        Err(err) => {
+            drop(tmp);
+            return Err(format!("Unable to verify temp file for '{}': {}", rel, err));
+        }
+    };
+    if !canon_tmp.starts_with(&canonical_root) {
+        drop(tmp);
+        return Err(format!(
+            "Access denied: temp file for '{}' escaped sandbox root before write",
+            rel
+        ));
+    }
 
     if let Err(err) = tmp.write_all(data).and_then(|()| tmp.flush()) {
         drop(tmp);
@@ -1403,6 +1673,34 @@ pub(crate) fn write_jailed_bytes_sync(
         remove_if_owned(&tmp_path);
         return Err(format!("Unable to commit write to '{}': {}", rel, err));
     }
+    if sync {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let parent_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(platform_o_nofollow() | platform_o_nonblock())
+                .open(parent)
+                .map_err(|err| {
+                    format!("Unable to open parent directory to sync '{}': {}", rel, err)
+                })?;
+            let parent_meta = parent_file.metadata().map_err(|err| {
+                format!(
+                    "Unable to inspect parent directory to sync '{}': {}",
+                    rel, err
+                )
+            })?;
+            if !parent_meta.is_dir() {
+                return Err(format!(
+                    "Access denied: parent of '{}' is not a directory when syncing",
+                    rel
+                ));
+            }
+            parent_file.sync_all().map_err(|err| {
+                format!("Unable to sync parent directory for '{}': {}", rel, err)
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -1420,6 +1718,7 @@ pub(crate) fn write_jailed_bytes(
 /// Creates a directory inside a writable jailed directory with an atomic POSIX
 /// creation mode (`0..=0o777`; setuid/setgid/sticky bits are forbidden).
 pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
+    verify_cap_active(cap)?;
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
@@ -1483,6 +1782,7 @@ pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
 /// non-readable modes (`0o000`, `0o100`, `0o200`, `0o300`) with pre- and
 /// post-operation root-pin and `(dev, ino)` verification.
 pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
+    verify_cap_active(cap)?;
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
@@ -1534,6 +1834,13 @@ pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
                     "Access denied: refusing to chmod non-regular/non-directory '{}'",
                     rel
                 ));
+            }
+            let recheck_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+            if recheck_root != canonical_root {
+                return Err(
+                    "Access denied: sandbox root directory identity changed concurrently"
+                        .to_string(),
+                );
             }
             let post_canonical = fs::canonicalize(&target)
                 .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
@@ -1622,6 +1929,7 @@ pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
 /// Removes a single file, symlink, or empty directory inside a writable jailed
 /// directory (never removes the jail root itself and never recurses).
 pub(crate) fn remove_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String> {
+    verify_cap_active(cap)?;
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
@@ -1648,6 +1956,7 @@ const MAX_MKDIR_ALL_DEPTH: usize = MAX_REMOVE_ALL_DEPTH;
 /// explicit POSIX mode in `0..=0o777`, validating every intermediate component
 /// against symlink traversal, excessive depth, and root swaps.
 pub(crate) fn mkdir_all_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
+    verify_cap_active(cap)?;
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
@@ -1717,32 +2026,45 @@ pub(crate) fn mkdir_all_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Resu
 const MAX_REMOVE_ALL_ENTRIES: usize = 65_536;
 /// Maximum directory depth for `remove_all_jailed` (stack safety guard).
 const MAX_REMOVE_ALL_DEPTH: usize = 64;
+/// Maximum cumulative relative path bytes tracked on the removal stack (16 MiB).
+const MAX_REMOVE_ALL_PATH_BYTES: usize = 16 * 1024 * 1024;
 
-/// Recursively removes a non-root file, symlink, or directory tree inside a
-/// writable jailed directory without ever following symlinks, re-verifying
-/// pinned root `(dev, ino)` and non-symlinked ancestry before every filesystem
-/// operation.
-pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String> {
-    if !cap.writable {
-        return Err("Permission denied: directory capability is read-only".to_string());
-    }
-    let (_, _, is_root) =
-        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
-    if is_root {
-        return Err("Access denied: cannot remove directory capability root".to_string());
-    }
-    let mut count = 0usize;
-    let mut stack: Vec<(String, usize, bool)> = vec![(rel.to_string(), 0, false)];
-    while let Some((entry_rel, depth, visited)) = stack.pop() {
-        count += 1;
-        if count > MAX_REMOVE_ALL_ENTRIES {
+/// Bounded iterative non-symlink-following recursive removal of one or more
+/// relative subpaths strictly inside `(root, root_dev_ino)`, checking both
+/// entry count and cumulative path-byte caps BEFORE pushing each child onto the
+/// stack so wide directories cannot cause unbounded heap growth.
+fn remove_subpaths_jailed_with_limits(
+    root: &Path,
+    root_dev_ino: Option<(u64, u64)>,
+    initial_entries: Vec<String>,
+    max_entries: usize,
+    max_depth: usize,
+    max_path_bytes: usize,
+) -> Result<(), String> {
+    let mut discovered: usize = 0;
+    let mut cumulative_path_bytes: usize = 0;
+    let mut stack: Vec<(String, usize, bool)> = Vec::with_capacity(initial_entries.len());
+    for entry_rel in initial_entries {
+        discovered = discovered.saturating_add(1);
+        if discovered > max_entries {
             return Err(format!(
                 "Directory removal exceeded maximum entry limit ({})",
-                MAX_REMOVE_ALL_ENTRIES
+                max_entries
             ));
         }
+        cumulative_path_bytes = cumulative_path_bytes.saturating_add(entry_rel.len());
+        if cumulative_path_bytes > max_path_bytes {
+            return Err(format!(
+                "Directory removal exceeded maximum path byte limit ({})",
+                max_path_bytes
+            ));
+        }
+        stack.push((entry_rel, 0, false));
+    }
+
+    while let Some((entry_rel, depth, visited)) = stack.pop() {
         let (_, path, entry_is_root) =
-            resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, &entry_rel, false)?;
+            resolve_jailed_target_pinned(root, root_dev_ino, &entry_rel, false)?;
         if entry_is_root {
             return Err("Access denied: cannot remove directory capability root".to_string());
         }
@@ -1758,10 +2080,10 @@ pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), Str
                 .map_err(|err| format!("Unable to remove directory '{}': {}", entry_rel, err))?;
             continue;
         }
-        if depth >= MAX_REMOVE_ALL_DEPTH {
+        if depth >= max_depth {
             return Err(format!(
                 "Directory removal exceeded maximum nesting depth ({})",
-                MAX_REMOVE_ALL_DEPTH
+                max_depth
             ));
         }
         stack.push((entry_rel.clone(), depth, true));
@@ -1788,7 +2110,180 @@ pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), Str
                 ));
             }
             let child_rel = format!("{}/{}", entry_rel, name);
+            discovered = discovered.saturating_add(1);
+            if discovered > max_entries {
+                return Err(format!(
+                    "Directory removal exceeded maximum entry limit ({})",
+                    max_entries
+                ));
+            }
+            let next_bytes = cumulative_path_bytes.saturating_add(child_rel.len());
+            if next_bytes > max_path_bytes {
+                return Err(format!(
+                    "Directory removal exceeded maximum path byte limit ({})",
+                    max_path_bytes
+                ));
+            }
+            cumulative_path_bytes = next_bytes;
             stack.push((child_rel, depth + 1, false));
+        }
+    }
+    Ok(())
+}
+
+/// Recursively removes a non-root file, symlink, or directory tree inside a
+/// writable jailed directory without ever following symlinks, re-verifying
+/// pinned root `(dev, ino)` and non-symlinked ancestry before every filesystem
+/// operation.
+pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String> {
+    remove_all_jailed_with_limits(
+        cap,
+        rel,
+        MAX_REMOVE_ALL_ENTRIES,
+        MAX_REMOVE_ALL_DEPTH,
+        MAX_REMOVE_ALL_PATH_BYTES,
+    )
+}
+
+fn remove_all_jailed_with_limits(
+    cap: &JailedDirCap,
+    rel: &str,
+    max_entries: usize,
+    max_depth: usize,
+    max_path_bytes: usize,
+) -> Result<(), String> {
+    verify_cap_active(cap)?;
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    let (_, _, is_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
+    if is_root {
+        return Err("Access denied: cannot remove directory capability root".to_string());
+    }
+    remove_subpaths_jailed_with_limits(
+        &cap.root,
+        cap.root_dev_ino,
+        vec![rel.to_string()],
+        max_entries,
+        max_depth,
+        max_path_bytes,
+    )
+}
+
+/// Recursively removes a host-minted temporary directory created by
+/// `Fs-Mktemp-Dir`, atomically revoking `cap` (and any attenuated sub/ro caps
+/// derived from it), verifying both parent and root `(dev, ino)` against swaps,
+/// and decrementing the host's active temp-directory quota counter once removed.
+pub(crate) fn remove_temp_jailed(cap: &JailedDirCap) -> Result<(), String> {
+    let Some(meta) = cap.temp_meta.as_ref() else {
+        return Err(
+            "Access denied: dir-remove-temp requires a temporary directory capability created by mktemp-dir"
+                .to_string(),
+        );
+    };
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    if meta.revoked.load(Ordering::Acquire) {
+        return Err("Temporary directory capability has already been removed".to_string());
+    }
+
+    let canonical_parent = verify_jailed_root_pinned(&meta.parent, meta.parent_dev_ino)?;
+    let canonical_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+    if canonical_root == canonical_parent
+        || canonical_root.parent() != Some(canonical_parent.as_path())
+    {
+        return Err(
+            "Access denied: temporary directory is no longer confined under its pinned parent"
+                .to_string(),
+        );
+    }
+
+    if meta
+        .revoked
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("Temporary directory capability has already been removed".to_string());
+    }
+
+    // Enumerate immediate children inside `canonical_root` with entry and
+    // path-byte caps checked before pushing, then remove all descendants
+    // without following symlinks.
+    let mut top_children: Vec<String> = Vec::new();
+    let mut top_bytes: usize = 0;
+    let entries = fs::read_dir(&canonical_root)
+        .map_err(|err| format!("Unable to read temporary directory: {}", err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("Unable to read entry: {}", err))?;
+        let name = entry.file_name().into_string().map_err(|_| {
+            "Access denied: non-UTF-8 directory entry encountered while removing temporary directory"
+                .to_string()
+        })?;
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(
+                "Access denied: invalid directory entry name inside temporary directory"
+                    .to_string(),
+            );
+        }
+        if top_children.len().saturating_add(1) > MAX_REMOVE_ALL_ENTRIES {
+            return Err(format!(
+                "Directory removal exceeded maximum entry limit ({})",
+                MAX_REMOVE_ALL_ENTRIES
+            ));
+        }
+        top_bytes = top_bytes.saturating_add(name.len());
+        if top_bytes > MAX_REMOVE_ALL_PATH_BYTES {
+            return Err(format!(
+                "Directory removal exceeded maximum path byte limit ({})",
+                MAX_REMOVE_ALL_PATH_BYTES
+            ));
+        }
+        top_children.push(name);
+    }
+
+    if !top_children.is_empty() {
+        remove_subpaths_jailed_with_limits(
+            &cap.root,
+            cap.root_dev_ino,
+            top_children,
+            MAX_REMOVE_ALL_ENTRIES,
+            MAX_REMOVE_ALL_DEPTH,
+            MAX_REMOVE_ALL_PATH_BYTES,
+        )?;
+    }
+
+    let recheck_parent = verify_jailed_root_pinned(&meta.parent, meta.parent_dev_ino)?;
+    let recheck_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+    if recheck_parent != canonical_parent
+        || recheck_root != canonical_root
+        || recheck_root.parent() != Some(recheck_parent.as_path())
+    {
+        return Err(
+            "Access denied: temporary directory identity changed concurrently".to_string(),
+        );
+    }
+
+    fs::remove_dir(&canonical_root)
+        .map_err(|err| format!("Unable to remove temporary directory: {}", err))?;
+
+    let mut cur = meta.host_counter.load(Ordering::Acquire);
+    while cur > 0 {
+        match meta.host_counter.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
         }
     }
     Ok(())
@@ -1802,6 +2297,7 @@ pub(crate) fn symlink_jailed(
     target: &str,
     link_rel: &str,
 ) -> Result<(), String> {
+    verify_cap_active(cap)?;
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
@@ -1846,9 +2342,10 @@ pub(crate) fn symlink_jailed(
     }
 }
 
-/// Reads the raw target of a symbolic link inside a jailed directory without
-/// following intermediate symlinks.
+/// Reads the raw UTF-8 target of a symbolic link inside a jailed directory
+/// without following intermediate symlinks, rejecting non-UTF-8 targets cleanly.
 pub(crate) fn readlink_jailed(cap: &JailedDirCap, rel: &str) -> Result<String, String> {
+    verify_cap_active(cap)?;
     let (_, link_path, is_root) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
     if is_root {
@@ -1856,7 +2353,9 @@ pub(crate) fn readlink_jailed(cap: &JailedDirCap, rel: &str) -> Result<String, S
     }
     let dest = fs::read_link(&link_path)
         .map_err(|err| format!("Unable to read symlink '{}': {}", rel, err))?;
-    Ok(dest.to_string_lossy().into_owned())
+    dest.into_os_string()
+        .into_string()
+        .map_err(|_| format!("Unable to read symlink '{}': symlink target is not valid UTF-8", rel))
 }
 
 /// Atomically renames `from_rel` to `to_rel` strictly within the same writable
@@ -1866,6 +2365,7 @@ pub(crate) fn rename_jailed(
     from_rel: &str,
     to_rel: &str,
 ) -> Result<(), String> {
+    verify_cap_active(cap)?;
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
@@ -1897,39 +2397,156 @@ pub fn os_which(program: &str) -> Option<String> {
     os_which_in_path(program, &path_var)
 }
 
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn parse_id_groups(text: &str) -> Vec<u32> {
+    let mut groups = Vec::new();
+    for tok in text.split_whitespace() {
+        if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(g) = tok.parse::<u32>() {
+                groups.push(g);
+            }
+        }
+    }
+    groups
+}
+
+#[cfg(unix)]
+fn current_euid_egid_groups() -> Option<(u32, u32, Vec<u32>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let mut euid: Option<u32> = None;
+        let mut egid: Option<u32> = None;
+        let mut groups: Vec<u32> = Vec::new();
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next()?;
+                euid = parts.next()?.parse::<u32>().ok();
+            } else if let Some(rest) = line.strip_prefix("Gid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next()?;
+                egid = parts.next()?.parse::<u32>().ok();
+            } else if let Some(rest) = line.strip_prefix("Groups:") {
+                for tok in rest.split_whitespace() {
+                    if let Ok(g) = tok.parse::<u32>() {
+                        groups.push(g);
+                    }
+                }
+            }
+        }
+        Some((euid?, egid?, groups))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::process::Command;
+        use std::time::Duration;
+        let pid_str = std::process::id().to_string();
+        for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
+            if Path::new(ps_bin).is_file() {
+                let mut cmd = Command::new(ps_bin);
+                cmd.args(["-o", "uid=", "-o", "gid=", "-p", &pid_str])
+                    .env_clear();
+                if let Ok(out) = crate::kernel::run_command_bounded_with_timeout(
+                    &mut cmd,
+                    "ps euid egid",
+                    512,
+                    Some(Duration::from_secs(2)),
+                ) {
+                    if let Some(pair) = parse_ps_ruid_euid(&out) {
+                        if let (Ok(eu), Ok(eg)) = (u32::try_from(pair.uid), u32::try_from(pair.euid))
+                        {
+                            let mut supp_gids = Vec::new();
+                            for id_bin in ["/usr/bin/id", "/bin/id"] {
+                                if Path::new(id_bin).is_file() {
+                                    let mut id_cmd = Command::new(id_bin);
+                                    id_cmd.arg("-G").env_clear();
+                                    if let Ok(g_out) =
+                                        crate::kernel::run_command_bounded_with_timeout(
+                                            &mut id_cmd,
+                                            "id -G",
+                                            4096,
+                                            Some(Duration::from_secs(2)),
+                                        )
+                                    {
+                                        supp_gids = parse_id_groups(&g_out);
+                                        break;
+                                    }
+                                }
+                            }
+                            return Some((eu, eg, supp_gids));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+fn is_path_executable(
+    p: &Path,
+    cached_creds: &mut Option<Option<(u32, u32, Vec<u32>)>>,
+) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mode = meta.permissions().mode();
+    let exec_bits = mode & 0o111;
+    if exec_bits == 0 {
+        return false;
+    }
+    if exec_bits == 0o111 {
+        return true;
+    }
+    let creds = cached_creds.get_or_insert_with(current_euid_egid_groups);
+    match creds {
+        Some((euid, egid, supp_gids)) => {
+            if *euid == 0 {
+                true
+            } else if meta.uid() == *euid {
+                (mode & 0o100) != 0
+            } else if meta.gid() == *egid || supp_gids.contains(&meta.gid()) {
+                (mode & 0o010) != 0
+            } else {
+                (mode & 0o001) != 0
+            }
+        }
+        None => exec_bits != 0,
+    }
+}
+
 fn os_which_in_path(program: &str, path_var: &std::ffi::OsStr) -> Option<String> {
     if program.is_empty()
         || program.contains('\0')
         || program.contains('/')
         || program.contains('\\')
-        || program == "."
-        || program == ".."
+        || program.contains(':')
     {
         return None;
     }
-    let is_executable = |p: &Path| -> bool {
-        let Ok(meta) = fs::metadata(p) else {
-            return false;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            (meta.permissions().mode() & 0o111) != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    };
+    let mut comps = Path::new(program).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(s)), None) if s == program => {}
+        _ => return None,
+    }
+    #[cfg(unix)]
+    let mut cached_creds: Option<Option<(u32, u32, Vec<u32>)>> = None;
     for dir in std::env::split_paths(path_var) {
         if !dir.is_absolute() {
             continue;
         }
         let cand = dir.join(program);
-        if is_executable(&cand) {
+        #[cfg(unix)]
+        let ok = is_path_executable(&cand, &mut cached_creds);
+        #[cfg(not(unix))]
+        let ok = fs::metadata(&cand).is_ok_and(|m| m.is_file());
+        if ok {
             return Some(cand.to_string_lossy().into_owned());
         }
     }
@@ -2160,6 +2777,7 @@ pub(crate) fn create_mktemp_dir_pinned(
     prefix: &str,
     max_read_bytes: usize,
     max_write_bytes: usize,
+    host_counter: Arc<AtomicUsize>,
 ) -> Result<MktempDirResult, String> {
     if prefix.is_empty()
         || prefix.len() > 32
@@ -2235,7 +2853,14 @@ pub(crate) fn create_mktemp_dir_pinned(
                         })?;
                 }
                 let path_str = candidate.to_string_lossy().into_owned();
-                let cap = JailedDirCap::read_write(candidate, max_read_bytes, max_write_bytes);
+                let cap = JailedDirCap::read_write_temp(
+                    candidate,
+                    max_read_bytes,
+                    max_write_bytes,
+                    canonical_base,
+                    pinned_base,
+                    host_counter,
+                );
                 return Ok(MktempDirResult {
                     path: path_str,
                     dir: UserDataHandle::new(cap),
@@ -2262,13 +2887,18 @@ pub fn read_os_csprng_bytes(count: i64) -> Result<Bytes, String> {
     if count < 0 {
         return Err("Csprng-Bytes count must be non-negative".to_string());
     }
-    let n = count as usize;
-    if n > MAX_CSPRNG_BYTES {
+    if count > MAX_CSPRNG_BYTES as i64 {
         return Err(format!(
             "Csprng-Bytes count {} exceeds maximum per-call limit ({})",
-            n, MAX_CSPRNG_BYTES
+            count, MAX_CSPRNG_BYTES
         ));
     }
+    let n = usize::try_from(count).map_err(|_| {
+        format!(
+            "Csprng-Bytes count {} exceeds maximum per-call limit ({})",
+            count, MAX_CSPRNG_BYTES
+        )
+    })?;
     if n == 0 {
         return Ok(Bytes(Vec::new()));
     }
@@ -2350,6 +2980,25 @@ fn parse_procstat_json_uids(text: &str, expected_pid: u32) -> Option<[i64; 4]> {
     let euid = extract_uid("euid")?;
     let svuid = extract_uid("svuid")?;
     Some([ruid, euid, svuid, euid])
+}
+
+/// Parses shell-free `/bin/ps -o ruid= -o uid= -p <pid>` (or two non-negative
+/// numeric columns) into [`OsUidInfo`], rejecting multi-line, malformed,
+/// negative, or extra tokens.
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn parse_ps_ruid_euid(text: &str) -> Option<OsUidInfo> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let uid = parse_nonneg_uid(parts.next()?)?;
+    let euid = parse_nonneg_uid(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(OsUidInfo { uid, euid })
 }
 
 /// Parses shell-free `/bin/ps -o ruid= -o uid= -o svuid= -p <pid>` output into
@@ -2496,8 +3145,30 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
         use std::process::Command;
         use std::time::Duration;
 
-        // Shell-free direct execve on BSD/macOS (never uses `fs::metadata("/proc/self")`,
-        // which only exposes a single UID slot and spoofs `uid == euid` on FreeBSD linprocfs).
+        // Prefer a single shell-free `ps -o ruid= -o uid= -p <pid>` invocation
+        // to avoid double-forking `id`, falling back cleanly to `id -ru` + `id -u`.
+        let pid_str = std::process::id().to_string();
+        for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
+            if Path::new(ps_bin).is_file() {
+                let mut cmd = Command::new(ps_bin);
+                cmd.args(["-o", "ruid=", "-o", "uid=", "-p", &pid_str])
+                    .env_clear();
+                if let Ok(out) = crate::kernel::run_command_bounded_with_timeout(
+                    &mut cmd,
+                    "ps ruid uid",
+                    256,
+                    Some(Duration::from_secs(2)),
+                ) {
+                    if let Some(info) = parse_ps_ruid_euid(&out) {
+                        return Ok(info);
+                    }
+                }
+            }
+        }
+
+        // Shell-free direct execve fallback on BSD/macOS (never uses
+        // `fs::metadata("/proc/self")`, which only exposes a single UID slot
+        // and spoofs `uid == euid` on FreeBSD linprocfs).
         let id_bin = ["/usr/bin/id", "/bin/id"]
             .into_iter()
             .find(|p| Path::new(p).is_file())
@@ -2556,11 +3227,20 @@ pub fn current_os_umask() -> Result<i64, String> {
     }
 }
 
-/// Extracts a [`JailedDirCap`] from a script-supplied [`UserDataHandle`].
-pub(crate) fn downcast_dir_cap(handle: &UserDataHandle) -> Result<&JailedDirCap, String> {
+/// Extracts a [`JailedDirCap`] from a script-supplied [`UserDataHandle`]
+/// without checking revocation status (used by `Dir-Remove-Temp`).
+pub(crate) fn downcast_dir_cap_raw(handle: &UserDataHandle) -> Result<&JailedDirCap, String> {
     handle
         .downcast_ref::<JailedDirCap>()
         .ok_or_else(|| "Invalid directory capability handle (expected Dir-Cap)".to_string())
+}
+
+/// Extracts an active (non-revoked) [`JailedDirCap`] from a script-supplied
+/// [`UserDataHandle`].
+pub(crate) fn downcast_dir_cap(handle: &UserDataHandle) -> Result<&JailedDirCap, String> {
+    let cap = downcast_dir_cap_raw(handle)?;
+    verify_cap_active(cap)?;
+    Ok(cap)
 }
 
 #[cfg(test)]
@@ -3051,12 +3731,30 @@ mod tests {
         fs::write(base.join("big.bin"), &big_payload).unwrap();
         let expected_hex = crate::common::sha256::Sha256::digest_hex(&big_payload);
         assert_eq!(
-            sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "big.bin").unwrap(),
+            sha256_hex_jailed_pinned(
+                &cap.root,
+                cap.root_dev_ino,
+                "big.bin",
+                DEFAULT_MAX_HASH_BYTES
+            )
+            .unwrap(),
             expected_hex
         );
         // Rejects symlinks and directories.
-        assert!(sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "in_link.txt").is_err());
-        assert!(sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "sub").is_err());
+        assert!(sha256_hex_jailed_pinned(
+            &cap.root,
+            cap.root_dev_ino,
+            "in_link.txt",
+            DEFAULT_MAX_HASH_BYTES
+        )
+        .is_err());
+        assert!(sha256_hex_jailed_pinned(
+            &cap.root,
+            cap.root_dev_ino,
+            "sub",
+            DEFAULT_MAX_HASH_BYTES
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
@@ -3098,5 +3796,147 @@ mod tests {
         // Invalid UTF-8 rejected cleanly.
         let mut bad_utf8 = io::Cursor::new([0xffu8, 0xfe, b'\n']);
         assert!(read_password_line_from_reader(&mut bad_utf8, 16).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave12d_validate_temp_base_dir_remove_all_caps_sha256_csprng_readlink_and_which() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!("kk_w12d_host_os_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. `validate_temp_base_dir` rejects empty, root, `..`, NUL, files, and symlinks.
+        assert!(validate_temp_base_dir(Path::new("")).is_err());
+        assert!(validate_temp_base_dir(Path::new("/")).is_err());
+        assert!(validate_temp_base_dir(Path::new("///")).is_err());
+        assert!(validate_temp_base_dir(&base.join("..").join("tmp")).is_err());
+        assert!(validate_temp_base_dir(Path::new(OsStr::from_bytes(b"/tmp/a\0b"))).is_err());
+        let reg = base.join("regular.txt");
+        fs::write(&reg, b"x").unwrap();
+        assert!(validate_temp_base_dir(&reg).is_err());
+        let real_tmp = base.join("real_tmp");
+        fs::create_dir_all(&real_tmp).unwrap();
+        let sym_tmp = base.join("sym_tmp");
+        symlink(&real_tmp, &sym_tmp).unwrap();
+        assert!(validate_temp_base_dir(&sym_tmp).is_err());
+        let sym_slash = PathBuf::from(format!("{}/", sym_tmp.display()));
+        assert!(validate_temp_base_dir(&sym_slash).is_err());
+        assert_eq!(
+            validate_temp_base_dir(&real_tmp).unwrap(),
+            fs::canonicalize(&real_tmp).unwrap()
+        );
+
+        // 2. `remove_all_jailed` enforces entry and path-byte caps BEFORE pushing onto stack.
+        let cap = JailedDirCap::read_write(base.clone(), 65_536, 65_536);
+        mkdir_jailed(&cap, "wide", 0o700).unwrap();
+        for i in 0..5 {
+            write_jailed_bytes(&cap, &format!("wide/file_{}.txt", i), b"x", None).unwrap();
+        }
+        let entry_err = remove_all_jailed_with_limits(&cap, "wide", 3, 64, 16_384)
+            .expect_err("wide directory exceeding entry limit must fail before pushing all children");
+        assert!(
+            entry_err.contains("maximum entry limit"),
+            "unexpected entry cap error: {}",
+            entry_err
+        );
+        let byte_err = remove_all_jailed_with_limits(&cap, "wide", 100, 64, 24)
+            .expect_err("wide directory exceeding path byte cap must fail closed");
+        assert!(
+            byte_err.contains("maximum path byte limit"),
+            "unexpected byte cap error: {}",
+            byte_err
+        );
+        // Full removal still succeeds cleanly.
+        remove_all_jailed(&cap, "wide").unwrap();
+        assert!(!base.join("wide").exists());
+
+        // 3. `sha256_hex_jailed_pinned` enforces `max_hash_bytes`.
+        let payload = vec![b'a'; 1024];
+        write_jailed_bytes_sync(&cap, "hash_exact.bin", &payload, Some(0o600), true).unwrap();
+        let digest = sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "hash_exact.bin", 1024)
+            .expect("exact max_hash_bytes must succeed");
+        assert_eq!(digest, crate::common::sha256::Sha256::digest_hex(&payload));
+        let over = sha256_hex_jailed_pinned(&cap.root, cap.root_dev_ino, "hash_exact.bin", 1023)
+            .expect_err("file exceeding max_hash_bytes must fail closed");
+        assert!(over.contains("maximum hash byte limit"), "got: {}", over);
+
+        // 4. `read_os_csprng_bytes` rejects negative, > limit, and 32-bit-truncating `i64` counts.
+        assert!(read_os_csprng_bytes(-1).is_err());
+        assert!(read_os_csprng_bytes(i64::MIN).is_err());
+        assert!(read_os_csprng_bytes((MAX_CSPRNG_BYTES as i64) + 1).is_err());
+        assert!(read_os_csprng_bytes((1i64 << 32) + 16).is_err());
+        assert!(read_os_csprng_bytes(i64::MAX).is_err());
+        assert_eq!(read_os_csprng_bytes(0).unwrap().0.len(), 0);
+        assert_eq!(read_os_csprng_bytes(16).unwrap().0.len(), 16);
+
+        // 5. `readlink_jailed` rejects non-UTF-8 symlink target bytes cleanly.
+        let bad_link = base.join("non_utf8_link");
+        let bad_target = OsStr::from_bytes(b"target-\xff-\xfe");
+        symlink(bad_target, &bad_link).unwrap();
+        let rl_err = readlink_jailed(&cap, "non_utf8_link")
+            .expect_err("non-UTF-8 symlink target must fail closed");
+        assert!(
+            rl_err.contains("symlink target is not valid UTF-8"),
+            "unexpected readlink error: {}",
+            rl_err
+        );
+
+        // 6. `os_which_in_path` checks effective user execute permissions on Unix.
+        let bin_dir = base.join("perm_bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let owner_exec = bin_dir.join("owner-exec");
+        let group_only_exec = bin_dir.join("group-only-exec");
+        fs::write(&owner_exec, b"#!/bin/sh\n").unwrap();
+        fs::write(&group_only_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&owner_exec, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&group_only_exec, fs::Permissions::from_mode(0o010)).unwrap();
+        let path_env = std::env::join_paths([bin_dir.as_path()]).unwrap();
+        assert_eq!(
+            os_which_in_path("owner-exec", &path_env),
+            Some(owner_exec.to_string_lossy().into_owned())
+        );
+        if let Ok(uid_info) = current_os_uid() {
+            if uid_info.euid != 0 {
+                assert_eq!(
+                    os_which_in_path("group-only-exec", &path_env),
+                    None,
+                    "owned file without owner execute bit (0o010) must not match os_which for non-root owner"
+                );
+            }
+        }
+
+        // 6b. `os_which_in_path` rejects drive-relative (`C:evil.exe`), `.` / `..`, and path specs.
+        for bad_prog in ["", ".", "..", "C:evil.exe", "C:", "/bin/.", "/bin/sh", "a/b", r"a\b"] {
+            assert_eq!(
+                os_which_in_path(bad_prog, &path_env),
+                None,
+                "os_which_in_path must reject {:?}",
+                bad_prog
+            );
+        }
+
+        // 7. `parse_ps_ruid_euid` and `parse_id_groups` parse cleanly and reject malformed input.
+        assert_eq!(parse_id_groups("20 12 100 0\n"), vec![20, 12, 100, 0]);
+        assert_eq!(parse_id_groups("  1000  -5  abc  42 "), vec![1000, 42]);
+        assert!(parse_id_groups("").is_empty());
+        assert_eq!(
+            parse_ps_ruid_euid("1000 1000\n"),
+            Some(OsUidInfo { uid: 1000, euid: 1000 })
+        );
+        assert_eq!(
+            parse_ps_ruid_euid("  1000   0 "),
+            Some(OsUidInfo { uid: 1000, euid: 0 })
+        );
+        assert_eq!(parse_ps_ruid_euid(""), None);
+        assert_eq!(parse_ps_ruid_euid("1000"), None);
+        assert_eq!(parse_ps_ruid_euid("1000 1000 1000"), None);
+        assert_eq!(parse_ps_ruid_euid("-1 1000"), None);
+        assert_eq!(parse_ps_ruid_euid("1000 1000\n0 0\n"), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
