@@ -1896,8 +1896,8 @@ fn wave9b_oracle_4b_kkb_v2_core_isa_takecap_defer_isrecord_tag_regex() {
     assert!(dec.count_opcode(Opcode::ExitDeferScope) >= 1);
     assert!(dec.count_opcode(Opcode::IsRecord) >= 1);
     if let Data::Regex(drx) = &dec.constants[3] {
-        assert_eq!(drx.sym_literal.as_deref(), Some("->"));
-        assert_eq!(drx.params.as_slice(), &["delim".to_string()]);
+        assert_eq!(drx.sym_literal(), Some("->"));
+        assert_eq!(drx.params(), &["delim".to_string()]);
     } else {
         panic!("expected decoded Data::Regex constant at index 3");
     }

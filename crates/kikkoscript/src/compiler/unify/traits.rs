@@ -390,7 +390,12 @@ pub(super) struct DeferredTupleIndex {
 /// Trait, impl, type, and boundary-contract exports collected when inferring a `mod do ... end` or file module.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleTraitExports {
+    /// Publicly exported traits importable by name via `use mod.{ T }`.
     pub traits: HashMap<String, TraitDef>,
+    /// Non-exported backing trait definitions required by exported trait
+    /// methods (`method_to_trait`), constrained value schemes, or exported
+    /// `impl` declarations; never importable by trait name via `use mod.{ T }`.
+    pub backing_traits: HashMap<String, TraitDef>,
     /// Maps exported method name (`"describe"`) -> `(trait_name, method_name)`.
     pub method_to_trait: HashMap<String, (String, String)>,
     pub impls: Vec<ImplDef>,
@@ -1139,7 +1144,7 @@ impl Unifier {
     /// overflowed so the dependent declaration retires cleanly instead of
     /// breaking subsequent prompts.
     pub(super) fn accepts_trait_arity_and_eff(&mut self) -> Option<(usize, bool)> {
-        let (res, unpersisted_only) = if let Some(td) = self.traits.trait_defs.get("Accepts") {
+        let (res, unpersisted_only) = if let Some(td) = self.lookup_trait_def_any("Accepts") {
             if td.param_count == 2 {
                 let unpersisted_only = td.is_unpersisted_session_trait();
                 (Some((2, td.has_effect_param)), unpersisted_only)
@@ -2457,8 +2462,7 @@ impl Unifier {
                     if elems.len() > 1
                         && (self
                             .traits
-                            .trait_defs
-                            .get(trait_name)
+                            .lookup_any(trait_name)
                             .is_some_and(|td| td.param_count == elems.len())
                             || (trait_name == "Accepts"
                                 && self
@@ -3187,9 +3191,7 @@ impl Unifier {
             let mapped = row_subst.get(&ev).copied().unwrap_or(ev);
             Some(EffectRow::Var(mapped))
         } else if self
-            .traits
-            .trait_defs
-            .get(&bound.trait_name)
+            .lookup_trait_def_any(&bound.trait_name)
             .is_some_and(|td| td.has_effect_param)
             || (bound.trait_name == "Accepts"
                 && self
@@ -3489,8 +3491,7 @@ impl Unifier {
     fn format_impl_target_for_trait(&self, trait_name: &str, ty: &Ty) -> String {
         let is_multi = self
             .traits
-            .trait_defs
-            .get(trait_name)
+            .lookup_any(trait_name)
             .is_some_and(|td| td.param_count > 1);
         if is_multi {
             if let Ty::Tuple(elems) = ty {
@@ -4655,9 +4656,16 @@ impl Unifier {
     /// without resolving their target types).
     #[inline]
     fn is_multi_param_trait(&self, trait_name: &str) -> bool {
-        match self.traits.trait_defs.get(trait_name) {
-            Some(td) => td.param_count >= 2,
-            None => true,
+        match (
+            self.traits
+                .trait_defs
+                .get(trait_name)
+                .filter(|td| td.name == trait_name),
+            self.traits.backing_trait_defs.get(trait_name),
+        ) {
+            (Some(td1), Some(td2)) => td1.param_count >= 2 || td2.param_count >= 2,
+            (Some(td), None) | (None, Some(td)) => td.param_count >= 2,
+            (None, None) => true,
         }
     }
 

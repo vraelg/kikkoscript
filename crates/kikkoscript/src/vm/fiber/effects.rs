@@ -1190,7 +1190,11 @@ impl Fiber {
                         self.ip += ip_advance;
                         return Ok(Tick::Continue);
                     }
-                    if builtin == crate::common::Builtin::GrammarReduceFlat {
+                    if matches!(
+                        builtin,
+                        crate::common::Builtin::GrammarReduceFlat
+                            | crate::common::Builtin::GrammarReduceFlatOpts
+                    ) {
                         let mut args = Vec::with_capacity(arity);
                         for _ in 0..arity {
                             args.push(self.stack.pop_data());
@@ -1200,7 +1204,15 @@ impl Fiber {
                         let cur_frame = self.stack.frame_depth() - 1;
                         let extra = (n - arity) as u8;
                         let over_apply = (extra > 0).then_some((extra, static_tail_locals));
-                        match self.start_grammar_reduce_flat(args, cur_frame, over_apply, &span)? {
+                        let with_opts =
+                            builtin == crate::common::Builtin::GrammarReduceFlatOpts;
+                        match self.start_grammar_reduce_flat_dispatch(
+                            with_opts,
+                            args,
+                            cur_frame,
+                            over_apply,
+                            &span,
+                        )? {
                             super::builtins::GrammarReduceStep::Continue(tick) => return Ok(tick),
                             super::builtins::GrammarReduceStep::Finished(res) => {
                                 if extra == 0 {
@@ -1364,13 +1376,25 @@ impl Fiber {
                             static_tail_locals,
                         );
                     }
-                    if builtin == crate::common::Builtin::GrammarReduceFlat {
+                    if matches!(
+                        builtin,
+                        crate::common::Builtin::GrammarReduceFlat
+                            | crate::common::Builtin::GrammarReduceFlatOpts
+                    ) {
                         let span = self.current_span();
                         self.ip += ip_advance;
                         let cur_frame = self.stack.frame_depth() - 1;
                         let extra = (n - need) as u8;
                         let over_apply = (extra > 0).then_some((extra, static_tail_locals));
-                        match self.start_grammar_reduce_flat(args, cur_frame, over_apply, &span)? {
+                        let with_opts =
+                            builtin == crate::common::Builtin::GrammarReduceFlatOpts;
+                        match self.start_grammar_reduce_flat_dispatch(
+                            with_opts,
+                            args,
+                            cur_frame,
+                            over_apply,
+                            &span,
+                        )? {
                             super::builtins::GrammarReduceStep::Continue(tick) => return Ok(tick),
                             super::builtins::GrammarReduceStep::Finished(res) => {
                                 if extra == 0 {

@@ -483,21 +483,20 @@ parse ("#_ :" ~ ident ~ " 1")
         Err(ii::IIError::MemoryLimit(_))
     ));
 
-    // H3: `ii::format` preserves `\r\n` inside raw strings and bare `\r` in heredocs,
-    // and rejects `; comment\r42` identically to `ii::parse`.
-    let raw_crlf = "'a\r\nb'";
-    let fmt_crlf = ii::format(raw_crlf).expect("format raw crlf");
-    assert_eq!(ii::parse(&fmt_crlf).unwrap(), ii::parse(raw_crlf).unwrap());
+    // H3: `ii::parse` and `ii::format` reject raw control bytes in `'...'`, bare `\r`
+    // in `'''...'''`, and bare `\r` in `;` comments identically, while preserving
+    // valid CRLF multi-line raw strings.
+    for rejected in ["'a\r\nb'", "'''\r'''", "; comment\r42"] {
+        assert!(ii::parse(rejected).is_err(), "parse must reject {rejected:?}");
+        assert!(ii::format(rejected).is_err(), "format must reject {rejected:?}");
+    }
 
-    let bare_cr_heredoc = "'''\r'''";
-    let fmt_bare_cr = ii::format(bare_cr_heredoc).expect("format bare cr heredoc");
+    let valid_crlf_heredoc = "'''\r\na\r\nb\r\n'''";
+    let fmt_crlf = ii::format(valid_crlf_heredoc).expect("format valid crlf heredoc");
     assert_eq!(
-        ii::parse(&fmt_bare_cr).unwrap(),
-        ii::parse(bare_cr_heredoc).unwrap()
+        ii::parse(&fmt_crlf).unwrap(),
+        ii::parse(valid_crlf_heredoc).unwrap()
     );
-
-    assert!(ii::parse("; comment\r42").is_err());
-    assert!(ii::format("; comment\r42").is_err());
 
     // H4: Unqualified dotted keywords (`:a.b`) are rejected on parse and stringify.
     assert!(ii::parse(":a.b").is_err());

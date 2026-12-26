@@ -346,44 +346,27 @@ impl Parser {
         exported_res
     }
 
-    /// Advances past zero or more tightly-attached `:flag` grammar adverbs
-    /// immediately following `grammar` at `trees[start]`.
-    pub(super) fn skip_grammar_adverbs(trees: &[Spanned<TokenTree>], start: usize) -> usize {
-        let mut idx = start + 1;
-        while let Some(tok) = trees.get(idx) {
-            if matches!(&tok.item, TokenTree::Lit(Lit::Keyword(_))) {
-                let prev = &trees[idx - 1];
-                if prev.span.same_source(&tok.span) && prev.span.end() == tok.span.start() {
-                    idx += 1;
-                    continue;
-                }
-            }
-            break;
-        }
-        idx
-    }
-
-    /// Recognizes `grammar[:flag]* [Name] <Block>` starting at `start` (where
+    /// Recognizes `grammar [Name] <Block>` starting at `start` (where
     /// `trees[start]` is `TokenTree::Iden("grammar")`) and returns the index of
     /// the body `TokenTree::Block`.
     pub(super) fn grammar_header_block_idx(
         trees: &[Spanned<TokenTree>],
         start: usize,
     ) -> Option<usize> {
-        let after_adverbs = Self::skip_grammar_adverbs(trees, start);
+        let after_kw = start + 1;
         if matches!(
-            trees.get(after_adverbs).map(|t| &t.item),
+            trees.get(after_kw).map(|t| &t.item),
             Some(TokenTree::Block(_))
         ) {
-            Some(after_adverbs)
+            Some(after_kw)
         } else if matches!(
-            trees.get(after_adverbs).map(|t| &t.item),
+            trees.get(after_kw).map(|t| &t.item),
             Some(TokenTree::Label(_) | TokenTree::Iden(_))
         ) && matches!(
-            trees.get(after_adverbs + 1).map(|t| &t.item),
+            trees.get(after_kw + 1).map(|t| &t.item),
             Some(TokenTree::Block(_))
         ) {
-            Some(after_adverbs + 1)
+            Some(after_kw + 1)
         } else {
             None
         }

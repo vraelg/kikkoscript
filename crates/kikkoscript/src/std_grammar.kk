@@ -46,7 +46,8 @@ record Parse-Error = {
     message :: String,
 }
 
-;;; Resource bounds record for `grammar-parse-opts` and `grammar-parse-spans-opts`
+;;; Resource bounds record for `grammar-parse-opts`, `grammar-parse-spans-opts`,
+;;; `grammar-trace-opts`, and `actions` `parse-opts`
 ;;; (override selectively via `Grammar-Opts { ..default-opts, max-depth = 64 }`).
 record Grammar-Opts = {
     max-depth :: Int,
@@ -186,24 +187,147 @@ __grammar-typed-cap-many = key caps-all -> match map-get key caps-all do
     | None -> []
 end
 
-__grammar-typed-parse = g rule-name red input ->
-    match grammar-parse-result g rule-name input do
-        | Err e -> Err e
-        | Ok root -> match red root do
-            | Ok v -> Ok v
-            | Err msg -> Err (Parse-Error {
+__grammar-typed-default-opts :: Grammar-Opts
+__grammar-typed-default-opts = Grammar-Opts {
+    max-depth = 96,
+    max-steps = 5000000,
+    max-bytes = 16777216,
+}
+
+__grammar-typed-clamp-off :: String -> Int -> Int
+__grammar-typed-clamp-off = input offset -> do
+    len = str-byte-len input
+    clamped = min (max 0 offset) len
+    go = pos ->
+        if pos <= 0 do
+            0
+        else
+            match str-byte-slice-opt pos pos input do
+                | Some _ -> pos
+                | None -> go (pos - 1)
+            end
+        end
+    go clamped
+end
+
+__grammar-typed-line-col = input offset -> do
+    safe-off = __grammar-typed-clamp-off input offset
+    if safe-off <= 0 do
+        (1, 1)
+    else
+        do
+            prefix = option-or "" (str-byte-slice-opt 0 safe-off input)
+            lines = str-split "\n" prefix
+            line-no = list-len lines
+            last-line = match list-get (line-no - 1) lines do
+                | Some s -> s
+                | None -> ""
+            end
+            (line-no, str-scalar-len last-line + 1)
+        end
+    end
+end
+
+__grammar-typed-format-found :: String -> Int -> String
+__grammar-typed-format-found = input offset -> do
+    len = str-byte-len input
+    clamped = min (max 0 offset) len
+    if clamped >= len do
+        "end of input"
+    else
+        do
+            safe-off = __grammar-typed-clamp-off input clamped
+            end-off = __grammar-typed-clamp-off input (min len (safe-off + 64))
+            window = option-or "" (str-byte-slice-opt safe-off end-off input)
+            is-control = cp -> cp <= 31 or (cp >= 127 and cp <= 159)
+            is-bidi = cp ->
+                cp == 1564
+                or cp == 8206
+                or cp == 8207
+                or (cp >= 8234 and cp <= 8238)
+                or (cp >= 8294 and cp <= 8297)
+            is-invisible-or-bidi = cp ->
+                is-control cp
+                or cp == 160
+                or cp == 8203
+                or cp == 8232
+                or cp == 8233
+                or cp == 65279
+                or is-bidi cp
+            hex-digit = d -> option-or "0" (str-byte-slice-opt d (d + 1) "0123456789ABCDEF")
+            hex4 = n ->
+                hex-digit ((n / 4096) % 16)
+                ~ hex-digit ((n / 256) % 16)
+                ~ hex-digit ((n / 16) % 16)
+                ~ hex-digit (n % 16)
+            take-visible = (acc, n, rem) ->
+                if n >= 16 do
+                    acc
+                else
+                    match rem do
+                        | [] -> acc
+                        | [cp, ..rest] ->
+                            if is-invisible-or-bidi cp do
+                                acc
+                            else
+                                take-visible ([..acc, cp], n + 1, rest)
+                            end
+                    end
+                end
+            match str-codepoints window do
+                | [] -> "end of input"
+                | [13, .._] -> "'\\r' (U+000D)"
+                | [10, .._] -> "'\\n'"
+                | [0, .._] -> "'\\0' (U+0000)"
+                | [160, .._] -> "NBSP (U+00A0)"
+                | [8203, .._] -> "ZWSP (U+200B)"
+                | [8232, .._] -> "LS (U+2028)"
+                | [8233, .._] -> "PS (U+2029)"
+                | [65279, .._] -> "BOM (U+FEFF)"
+                | [first, .._] if is-bidi first -> "BiDi override (U+" ~ hex4 first ~ ")"
+                | [first, .._] if is-control first -> "control char (U+" ~ hex4 first ~ ")"
+                | cps -> do
+                    snippet = match str-from-codepoints (take-visible ([], 0, cps)) do
+                        | Ok s -> s
+                        | Err _ -> ""
+                    end
+                    "'" ~ snippet ~ "'"
+                end
+            end
+        end
+    end
+end
+
+__grammar-typed-finish-parse = input res red -> match res do
+    | Err e -> Err e
+    | Ok root -> match red root do
+        | Ok v -> Ok v
+        | Err msg -> do
+            (off, rname) = match root do
+                | Parse-Node info -> (info.start, info.rule)
+            end
+            safe-off = min (max 0 off) (str-byte-len input)
+            (ln, col) = __grammar-typed-line-col input safe-off
+            Err (Parse-Error {
                 kind = "cst-mismatch",
-                offset = 0,
-                line = 1,
-                col = 1,
-                rule = rule-name,
+                offset = safe-off,
+                line = ln,
+                col = col,
+                rule = rname,
                 expected = [],
-                found = "",
+                found = __grammar-typed-format-found input safe-off,
                 committed = false,
                 message = msg,
             })
         end
     end
+end
+
+__grammar-typed-parse = g rule-name red input ->
+    __grammar-typed-finish-parse input (grammar-parse-result g rule-name input) red
+
+__grammar-typed-parse-opts = opts g rule-name red input ->
+    __grammar-typed-finish-parse input (grammar-parse-opts opts g rule-name input) red
 
 std = mod do
     @pub { grammar }
@@ -215,18 +339,15 @@ std = mod do
             parse-with, parse-with-map,
             parse-with-result, parse-with-result-map,
             parse-with-opts, parse-with-opts-map,
+            trace-opts,
             reduce-spans, reduce-spans-map,
             walk-with, walk-with-map,
         }
 
-        ;;; Default resource bounds for `grammar-parse-opts` and
-        ;;; `grammar-parse-spans-opts`.
+        ;;; Default resource bounds for `grammar-parse-opts`, `grammar-parse-spans-opts`,
+        ;;; `grammar-trace-opts`, and `actions` `parse-opts`.
         default-opts :: Grammar-Opts
-        default-opts = Grammar-Opts {
-            max-depth = 96,
-            max-steps = 5000000,
-            max-bytes = 16777216,
-        }
+        default-opts = __grammar-typed-default-opts
 
         ;;; O(1) UTF-8 byte-slice text extraction for a zero-copy `Span-Node`.
         span-text :: String -> Span-Node -> String
@@ -342,6 +463,12 @@ std = mod do
         parse-with-opts :: Grammar-Opts -> g -> String -> acts -> (Action-Ctx[a] -> a can e) -> String -> Result[a, Parse-Error] can e
         parse-with-opts = opts grammar start-rule actions fallback input ->
             parse-with-opts-map opts grammar start-rule (record-to-map actions) fallback input
+
+        ;;; Bounded tracing grammar parser: parses with explicit `Grammar-Opts`
+        ;;; resource limits and returns `(Option summary, List trace-event)`.
+        trace-opts :: Grammar-Opts -> g -> String -> String -> (Option[{ captures :: Map[String, String], end :: Int, rule :: String, start :: Int, subrules :: Map[String, List[String]], text :: String }], List[{ captures :: Map[String, String], depth :: Int, detail :: String, end :: Int, kind :: String, offset :: Int, rule :: String }]) can (Condition, ..e)
+        trace-opts = opts grammar start-rule input ->
+            grammar-trace-opts opts grammar start-rule input
 
         ;;; Pure zero-copy bottom-up `Actions` reducer over a `Span-Node` CST
         ;;; taking a `Map[String, Span-Action-Ctx[a] -> a]`.

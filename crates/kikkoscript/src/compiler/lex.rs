@@ -42,7 +42,7 @@ pub struct Lexer {
     do_depth: usize,
     curly_depth: usize,
     delim_stack: Vec<LexDelim>,
-    grammar_depths: Vec<(usize, RegexFlags)>,
+    grammar_depths: Vec<usize>,
     actions_depths: Vec<usize>,
 }
 
@@ -157,7 +157,7 @@ impl Lexer {
                 lexer.on_lexed_atom();
             } else {
                 let token = lexer.next_token()?;
-                lexer.track_do_end(&token)?;
+                lexer.track_do_end(&token);
                 lexer.tokens.push(token);
             }
             lexer.strip();
@@ -167,11 +167,7 @@ impl Lexer {
     }
 
     fn in_grammar_body(&self) -> bool {
-        self.do_depth > 0
-            && self
-                .grammar_depths
-                .last()
-                .is_some_and(|(depth, _)| *depth == self.do_depth)
+        self.do_depth > 0 && self.grammar_depths.last() == Some(&self.do_depth)
     }
 
     fn in_actions_body(&self) -> bool {
@@ -357,64 +353,24 @@ impl Lexer {
         }
     }
 
-    /// Inspects tokens immediately preceding `do` to detect a `grammar[:adv]* [Name]`
-    /// header, validating every tightly-attached grammar-level adverb via
-    /// [`RegexFlags::parse_adverbs`] and returning the merged default flags.
-    fn detect_grammar_header(&self) -> Result<Option<RegexFlags>, Syntax> {
+    /// Inspects tokens immediately preceding `do` to detect a `grammar [Name]`
+    /// header (excluding field accesses such as `obj.grammar`).
+    fn is_grammar_header(&self) -> bool {
         let toks = self.tokens.as_slice();
         if toks.is_empty() {
-            return Ok(None);
+            return false;
         }
-        let try_at = |end_idx: usize| -> Result<Option<RegexFlags>, Syntax> {
-            if end_idx == 0 {
-                return Ok(None);
-            }
-            let mut i = end_idx;
-            while i > 0 {
-                if matches!(&toks[i - 1].item, Token::Lit(Lit::Keyword(_))) {
-                    if i >= 2
-                        && toks[i - 2].span.same_source(&toks[i - 1].span)
-                        && toks[i - 2].span.end() == toks[i - 1].span.start()
-                    {
-                        i -= 1;
-                        continue;
-                    }
-                    return Ok(None);
-                }
-                break;
-            }
-            if i == 0 {
-                return Ok(None);
-            }
-            let kw_idx = i - 1;
-            if !matches!(&toks[kw_idx].item, Token::Iden(k) if k == "grammar") {
-                return Ok(None);
-            }
-            if kw_idx > 0 && matches!(&toks[kw_idx - 1].item, Token::Op(op, _) if op == ".") {
-                return Ok(None);
-            }
-            let mut flags = RegexFlags::default();
-            for adv_tok in &toks[i..end_idx] {
-                if let Token::Lit(Lit::Keyword(adv)) = &adv_tok.item {
-                    let parsed = RegexFlags::parse_adverbs(&format!(":{}", adv))
-                        .map_err(|err| Syntax::error(err.message(), &adv_tok.span))?;
-                    flags.ignore_case |= parsed.ignore_case;
-                    flags.ratchet |= parsed.ratchet;
-                    flags.sigspace |= parsed.sigspace;
-                    flags.ascii |= parsed.ascii;
-                }
-            }
-            Ok(Some(flags))
+        let is_grammar_kw_at = |kw_idx: usize| -> bool {
+            matches!(&toks[kw_idx].item, Token::Iden(k) if k == "grammar")
+                && !(kw_idx > 0
+                    && matches!(&toks[kw_idx - 1].item, Token::Op(op, _) if op == "."))
         };
-
-        if let Some(flags) = try_at(toks.len())? {
-            return Ok(Some(flags));
+        if is_grammar_kw_at(toks.len() - 1) {
+            return true;
         }
-        if toks.len() >= 2 && matches!(toks[toks.len() - 1].item, Token::Label(_) | Token::Iden(_))
-        {
-            return try_at(toks.len() - 1);
-        }
-        Ok(None)
+        toks.len() >= 2
+            && matches!(toks[toks.len() - 1].item, Token::Label(_) | Token::Iden(_))
+            && is_grammar_kw_at(toks.len() - 2)
     }
 
     /// Inspects tokens immediately preceding `do` to detect an
@@ -463,16 +419,16 @@ impl Lexer {
     }
 
     /// Tracks `do ... end` nesting in the lexer strictly to know when we are
-    /// inside a `grammar[:adverbs] [Name] do ... end` or
+    /// inside a `grammar [Name] do ... end` or
     /// `actions Name for Grammar do ... end` body.
-    fn track_do_end(&mut self, tok: &Spanned<Token>) -> Result<(), Syntax> {
+    fn track_do_end(&mut self, tok: &Spanned<Token>) {
         match &tok.item {
             Token::Open(delim) => {
                 if matches!(delim, Delim::Curly | Delim::NsCurly(_)) {
                     self.curly_depth += 1;
                 }
                 self.delim_stack.push(LexDelim::Other);
-                return Ok(());
+                return;
             }
             Token::Close(delim) => {
                 if matches!(delim, Delim::Curly) {
@@ -484,13 +440,13 @@ impl Lexer {
                         tracker.on_nested_group_complete();
                     }
                 }
-                return Ok(());
+                return;
             }
             Token::Sep => {
                 if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
                     tracker.on_sep();
                 }
-                return Ok(());
+                return;
             }
             _ => {}
         }
@@ -512,26 +468,22 @@ impl Lexer {
                         _ => false,
                     };
                     if is_chain_do {
-                        return Ok(());
+                        return;
                     }
-                    let grammar_flags = self.detect_grammar_header()?;
+                    let is_grammar = self.is_grammar_header();
                     let is_actions = self.is_actions_header();
                     self.do_depth += 1;
                     self.delim_stack.push(LexDelim::DoEnd(DoEndElseTracker::default()));
-                    if let Some(default_flags) = grammar_flags {
-                        self.grammar_depths.push((self.do_depth, default_flags));
+                    if is_grammar {
+                        self.grammar_depths.push(self.do_depth);
                     }
                     if is_actions {
                         self.actions_depths.push(self.do_depth);
                     }
-                    return Ok(());
+                    return;
                 }
                 Token::Iden(s) if s == "end" && self.do_depth > 0 => {
-                    if self
-                        .grammar_depths
-                        .last()
-                        .is_some_and(|(d, _)| *d == self.do_depth)
-                    {
+                    if self.grammar_depths.last() == Some(&self.do_depth) {
                         self.grammar_depths.pop();
                     }
                     if self.actions_depths.last() == Some(&self.do_depth) {
@@ -547,7 +499,7 @@ impl Lexer {
                             tracker.on_nested_do_end_complete(started_with_bar);
                         }
                     }
-                    return Ok(());
+                    return;
                 }
                 _ => {}
             }
@@ -555,7 +507,6 @@ impl Lexer {
         if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
             tracker.on_token(&tok.item, prev_is_dot, followed_by_field_op);
         }
-        Ok(())
     }
 
     /// Ruby-style whitespace disambiguation for ad-hoc `/regex/` literals:
@@ -1247,18 +1198,11 @@ impl Lexer {
             .map_err(|err| {
                 Syntax::error(err.message(), &Span::new(&self.source, start, pos - start))
             })?;
-        let grammar_flags = self
-            .grammar_depths
-            .last()
-            .map(|(_, f)| *f)
-            .unwrap_or_default();
         let flags = RegexFlags {
-            ignore_case: grammar_flags.ignore_case
-                || base_flags.ignore_case
-                || extra_flags.ignore_case,
-            ratchet: grammar_flags.ratchet || base_flags.ratchet || extra_flags.ratchet,
-            sigspace: grammar_flags.sigspace || base_flags.sigspace || extra_flags.sigspace,
-            ascii: grammar_flags.ascii || base_flags.ascii || extra_flags.ascii,
+            ignore_case: base_flags.ignore_case || extra_flags.ignore_case,
+            ratchet: base_flags.ratchet || extra_flags.ratchet,
+            sigspace: base_flags.sigspace || extra_flags.sigspace,
+            ascii: base_flags.ascii || extra_flags.ascii,
         };
 
         let kw_span = Span::new(&self.source, start, pos - start);
@@ -3203,44 +3147,54 @@ mod test {
     }
 
     #[test]
-    fn grammar_level_adverbs_lex_and_validate() {
-        // Valid `grammar:a` and chained `grammar:a:i` propagate flags into rules.
-        let ok_a = Lexer::lex(Source::source(
-            "grammar:a G do\n    token num { \\d+ }\nend",
+    fn grammar_rule_adverbs_lex_and_header_adverbs_do_not_enter_grammar_mode() {
+        // Per-rule adverbs (`token:a`, `rule:a:i`, `regex:a`, `proto token:a`,
+        // `multi token:a`) inside `grammar [Name] do ... end` lex cleanly.
+        let ok = Lexer::lex(Source::source(
+            "grammar G do\n    token:a num { \\d+ }\n    rule:a:i kw { 'hi' }\n    regex:a sp { \\s+ }\n    proto token:a lit { <*> }\n    multi token:a lit:sym<d> { \\d+ }\nend",
         ))
-        .expect("grammar:a must lex cleanly")
+        .expect("per-rule grammar adverbs must lex cleanly")
         .item;
-        let rx_a = ok_a.iter().find_map(|t| match &t.item {
-            Token::Lit(Lit::Regex(rx)) => Some(rx),
-            _ => None,
-        });
-        assert!(rx_a.is_some(), "expected compiled regex rule in grammar:a");
+        let rx_count = ok
+            .iter()
+            .filter(|t| matches!(&t.item, Token::Lit(Lit::Regex(_))))
+            .count();
+        assert_eq!(rx_count, 5, "expected five compiled regex rules");
 
-        let ok_ai = Lexer::lex(Source::source(
-            "grammar:a:i do\n    token word { 'hi' }\nend",
+        let anon_ok = Lexer::lex(Source::source(
+            "grammar do\n    token:a:i word { 'hi' }\nend",
         ))
-        .expect("anonymous grammar:a:i must lex cleanly")
+        .expect("anonymous grammar with per-rule adverbs must lex cleanly")
         .item;
-        assert!(ok_ai
+        assert!(anon_ok
             .iter()
             .any(|t| matches!(&t.item, Token::Lit(Lit::Regex(_)))));
 
-        // Invalid grammar adverb errors at the adverb span.
+        // Unknown per-rule adverb still fails lexing cleanly.
         let err = Lexer::lex(Source::source(
-            "grammar:bogus G do\n    token num { \\d+ }\nend",
+            "grammar G do\n    token:bogus num { \\d+ }\nend",
         ))
-        .expect_err("unknown grammar adverb must fail lexing");
+        .expect_err("unknown rule adverb must fail lexing");
         let msg = format!("{}", err);
         assert!(msg.contains("bogus"), "got: {}", msg);
 
-        // Whitespace between `grammar` and `:a` does NOT enter grammar mode.
-        let spaced = Lexer::lex(Source::source(
+        // Grammar-header adverbs (`grammar:a`, `grammar:a:i`, `grammar:bogus`,
+        // and spaced `grammar :a`) must NOT enter grammar mode.
+        for header in [
+            "grammar:a G do\n    token num { 1 }\nend",
+            "grammar:a:i do\n    token num { 1 }\nend",
+            "grammar:bogus G do\n    token num { 1 }\nend",
             "grammar :a G do\n    token num { 1 }\nend",
-        ))
-        .expect("spaced tokens still lex as plain tokens")
-        .item;
-        assert!(!spaced
-            .iter()
-            .any(|t| matches!(&t.item, Token::Lit(Lit::Regex(_)))));
+        ] {
+            let toks = Lexer::lex(Source::source(header))
+                .expect("non-grammar header still lexes as plain tokens")
+                .item;
+            assert!(
+                !toks
+                    .iter()
+                    .any(|t| matches!(&t.item, Token::Lit(Lit::Regex(_)))),
+                "header must not enter grammar mode: {header}"
+            );
+        }
     }
 }

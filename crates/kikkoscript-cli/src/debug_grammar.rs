@@ -39,7 +39,7 @@ use kikkoscript::{
     common::regex::{
         flatten_non_overlapping, CompiledGrammar, DfaBranchInspection, DfaFallbackReason,
         DfaSiteInspection, DfaTelemetry, FirstSet, FlatScanResult, GrammarOptions, ParseError,
-        RegexProgram, RuleId, SliceContext, SpanNode,
+        RegexProgram, RuleId, SliceContext, SpanNode, DEFAULT_MAX_RULE_DEPTH,
     },
     extract_referenced_modules,
     json::escape_string as json_escape,
@@ -822,18 +822,63 @@ pub struct DebuggerConfig {
     pub profile_sort: ProfileSort,
 }
 
-fn unquote_bp_arg(raw: &str) -> String {
+fn unquote_bp_arg(raw: &str) -> &str {
     let t = raw.trim();
     if t.len() >= 2
         && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
     {
-        t[1..t.len() - 1].to_string()
+        &t[1..t.len() - 1]
     } else {
-        t.to_string()
+        t
     }
 }
 
-fn parse_cmp_usize(rest: &str, field: &str) -> Result<(BreakCmp, usize), String> {
+/// Lightweight, allocation-free error kind returned while probing breakpoint
+/// suffix boundaries; formatted into a `String` at most once after all
+/// candidate boundaries fail.
+enum BpSuffixErr<'a> {
+    InvalidSpec,
+    UnknownCond(&'a str),
+    MissingCmpOp(&'a str),
+    InvalidInt(&'a str, &'a str),
+    EmptyPrefix,
+    CaptureMissingEq,
+    CaptureMissingName,
+    InvalidOffset(&'a str, &'static str),
+}
+
+impl BpSuffixErr<'_> {
+    fn format(self, trimmed: &str) -> String {
+        match self {
+            Self::InvalidSpec => format!(
+                "Invalid breakpoint spec `{}` (use `<rule>`, `<rule> @ <off>`, or `<rule> if <cond>`)",
+                trimmed
+            ),
+            Self::UnknownCond(cond_str) => format!(
+                "Unknown breakpoint condition `{}` (expected `fail`, `match`, `offset`, `depth`, `line`, `prefix`, or `capture`)",
+                cond_str
+            ),
+            Self::MissingCmpOp(field) => format!(
+                "Expected comparison operator (`==`, `>=`, `<=`, `>`, `<`) after `{}`",
+                field
+            ),
+            Self::InvalidInt(raw, field) => {
+                format!("Invalid integer `{}` in `{}` condition", raw, field)
+            }
+            Self::EmptyPrefix => "`prefix` condition requires a non-empty string".to_string(),
+            Self::CaptureMissingEq => "`capture` condition expects `name=value`".to_string(),
+            Self::CaptureMissingName => {
+                "`capture` condition requires a capture name before `=`".to_string()
+            }
+            Self::InvalidOffset(raw, op) => format!("Invalid byte offset `{}` after `{}`", raw, op),
+        }
+    }
+}
+
+fn parse_cmp_usize_inner<'a>(
+    rest: &'a str,
+    field: &'a str,
+) -> Result<(BreakCmp, usize), BpSuffixErr<'a>> {
     let s = rest.trim();
     let (cmp, num_str) = if let Some(r) = s.strip_prefix(">=") {
         (BreakCmp::Ge, r)
@@ -848,21 +893,170 @@ fn parse_cmp_usize(rest: &str, field: &str) -> Result<(BreakCmp, usize), String>
     } else if let Some(r) = s.strip_prefix('=') {
         (BreakCmp::Eq, r)
     } else {
-        return Err(format!(
-            "Expected comparison operator (`==`, `>=`, `<=`, `>`, `<`) after `{}`",
-            field
-        ));
+        return Err(BpSuffixErr::MissingCmpOp(field));
     };
-    let val = num_str
-        .trim()
+    let num_trim = num_str.trim();
+    let val = num_trim
         .parse::<usize>()
-        .map_err(|_| format!("Invalid integer `{}` in `{}` condition", num_str.trim(), field))?;
+        .map_err(|_| BpSuffixErr::InvalidInt(num_trim, field))?;
     Ok((cmp, val))
+}
+
+fn parse_cmp_usize(rest: &str, field: &str) -> Result<(BreakCmp, usize), String> {
+    parse_cmp_usize_inner(rest, field).map_err(|e| e.format(""))
+}
+
+/// Parses the optional condition/offset suffix following a breakpoint rule name
+/// without allocating on the error path.
+fn parse_bp_suffix_inner(rest: &str) -> Result<BreakCond, BpSuffixErr<'_>> {
+    if rest.is_empty() {
+        return Ok(BreakCond::Always);
+    }
+    let rest_trim = rest.trim_start();
+    if rest.starts_with(char::is_whitespace) {
+        if let Some(rhs) = rest_trim.strip_prefix("if ") {
+            let cond_str = rhs.trim();
+            let cond = if cond_str == "fail" {
+                BreakCond::OnFail
+            } else if cond_str == "match" {
+                BreakCond::OnMatch
+            } else if let Some(after) = cond_str.strip_prefix("offset") {
+                let (cmp, n) = parse_cmp_usize_inner(after, "offset")?;
+                BreakCond::Offset(cmp, n)
+            } else if let Some(after) = cond_str.strip_prefix("depth") {
+                let (cmp, n) = parse_cmp_usize_inner(after, "depth")?;
+                BreakCond::Depth(cmp, n)
+            } else if let Some(after) = cond_str.strip_prefix("line") {
+                let (cmp, n) = parse_cmp_usize_inner(after, "line")?;
+                BreakCond::Line(cmp, n)
+            } else if let Some(after) = cond_str.strip_prefix("prefix ") {
+                let pfx = unquote_bp_arg(after);
+                if pfx.is_empty() {
+                    return Err(BpSuffixErr::EmptyPrefix);
+                }
+                BreakCond::Prefix(pfx.to_string())
+            } else if let Some(after) = cond_str.strip_prefix("capture ") {
+                let Some((k, v)) = after.split_once('=') else {
+                    return Err(BpSuffixErr::CaptureMissingEq);
+                };
+                let name = k.trim();
+                if name.is_empty() {
+                    return Err(BpSuffixErr::CaptureMissingName);
+                }
+                BreakCond::Capture {
+                    name: name.to_string(),
+                    value: unquote_bp_arg(v).to_string(),
+                }
+            } else {
+                return Err(BpSuffixErr::UnknownCond(cond_str));
+            };
+            return Ok(cond);
+        }
+    }
+    if let Some(rhs) = rest_trim.strip_prefix("@=") {
+        let raw = rhs.trim();
+        let off = raw
+            .parse::<usize>()
+            .map_err(|_| BpSuffixErr::InvalidOffset(raw, "@="))?;
+        return Ok(BreakCond::Offset(BreakCmp::Eq, off));
+    }
+    if let Some(rhs) = rest_trim.strip_prefix('@') {
+        let raw = rhs.trim();
+        let off = raw
+            .parse::<usize>()
+            .map_err(|_| BpSuffixErr::InvalidOffset(raw, "@"))?;
+        return Ok(BreakCond::Offset(BreakCmp::Ge, off));
+    }
+    Err(BpSuffixErr::InvalidSpec)
+}
+
+/// Upper bound on candidate closing `>` positions tested inside a single
+/// `:sym<...>` breakpoint rule name to guarantee linear-time rejection on
+/// adversarial inputs with many `>` delimiters.
+const MAX_SYM_GT_CANDIDATES: usize = 64;
+
+/// Scans a leading grammar rule name (supporting Raku `rule:sym<...>` multi-rule
+/// names whose `<...>` payload may contain `@`, `@=`, spaces, `>`, or ` if `) and
+/// returns `(rule_name, parsed_cond)`.
+fn scan_breakpoint_rule_name(trimmed: &str) -> Result<(&str, BreakCond), String> {
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if trimmed[pos..].starts_with(":sym<") {
+            if pos == 0 {
+                return Err(format!(
+                    "Invalid breakpoint spec `{}` (expected rule name before `:sym<...>`)",
+                    trimmed
+                ));
+            }
+            let payload_start = pos + ":sym<".len();
+            let mut search = payload_start;
+            let mut seen_non_empty_gt = false;
+            let mut seen_empty_sym = false;
+            let mut checked_candidates = 0usize;
+            let mut last_err: Option<BpSuffixErr<'_>> = None;
+            while let Some(rel) = trimmed[search..].find('>') {
+                let candidate_end = search + rel + 1;
+                search = candidate_end;
+                if candidate_end == payload_start + 1 {
+                    seen_empty_sym = true;
+                    continue;
+                }
+                seen_non_empty_gt = true;
+                let tail = &trimmed[candidate_end..];
+                if !(tail.is_empty()
+                    || tail.starts_with(char::is_whitespace)
+                    || tail.starts_with('@'))
+                {
+                    continue;
+                }
+                if checked_candidates >= MAX_SYM_GT_CANDIDATES {
+                    break;
+                }
+                checked_candidates += 1;
+                match parse_bp_suffix_inner(tail) {
+                    Ok(cond) => return Ok((&trimmed[..candidate_end], cond)),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if seen_non_empty_gt {
+                return Err(last_err
+                    .unwrap_or(BpSuffixErr::InvalidSpec)
+                    .format(trimmed));
+            }
+            if seen_empty_sym {
+                return Err(format!(
+                    "Empty `:sym<>` in breakpoint rule name `{}`",
+                    trimmed
+                ));
+            }
+            return Err(format!(
+                "Unclosed `:sym<...>` in breakpoint rule name `{}`",
+                trimmed
+            ));
+        }
+        let ch = trimmed[pos..].chars().next().unwrap();
+        if ch.is_whitespace() || ch == '@' {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    let rule = &trimmed[..pos];
+    let rest = &trimmed[pos..];
+    if rule.is_empty() {
+        return Err(format!(
+            "Invalid breakpoint spec `{}` (expected rule name before condition)",
+            trimmed
+        ));
+    }
+    let cond = parse_bp_suffix_inner(rest).map_err(|e| e.format(trimmed))?;
+    Ok((rule, cond))
 }
 
 /// Parses a breakpoint specification such as:
 /// - `expr`
-/// - `expr @ 12` / `expr @= 12`
+/// - `tok:sym<@>` / `tok:sym<@=>` / `tok:sym< if >` / `tok:sym<a b>`
+/// - `expr @ 12` / `expr @= 12` / `tok:sym<@> @ 10`
 /// - `expr if fail` / `expr if match`
 /// - `expr if offset >= 12` / `depth == 2` / `line >= 3`
 /// - `expr if prefix "("` / `expr if capture k=port`
@@ -871,91 +1065,10 @@ pub fn parse_breakpoint_spec(spec: &str) -> Result<Breakpoint, String> {
     if trimmed.is_empty() {
         return Err("Breakpoint specification cannot be empty".to_string());
     }
-    if let Some((lhs, rhs)) = trimmed.split_once(" if ") {
-        let rule = lhs.trim();
-        if rule.is_empty() || rule.contains(char::is_whitespace) {
-            return Err(format!("Invalid rule name `{}` before `if`", rule));
-        }
-        let cond_str = rhs.trim();
-        let cond = if cond_str == "fail" {
-            BreakCond::OnFail
-        } else if cond_str == "match" {
-            BreakCond::OnMatch
-        } else if let Some(rest) = cond_str.strip_prefix("offset") {
-            let (cmp, n) = parse_cmp_usize(rest, "offset")?;
-            BreakCond::Offset(cmp, n)
-        } else if let Some(rest) = cond_str.strip_prefix("depth") {
-            let (cmp, n) = parse_cmp_usize(rest, "depth")?;
-            BreakCond::Depth(cmp, n)
-        } else if let Some(rest) = cond_str.strip_prefix("line") {
-            let (cmp, n) = parse_cmp_usize(rest, "line")?;
-            BreakCond::Line(cmp, n)
-        } else if let Some(rest) = cond_str.strip_prefix("prefix ") {
-            let pfx = unquote_bp_arg(rest);
-            if pfx.is_empty() {
-                return Err("`prefix` condition requires a non-empty string".to_string());
-            }
-            BreakCond::Prefix(pfx)
-        } else if let Some(rest) = cond_str.strip_prefix("capture ") {
-            let Some((k, v)) = rest.split_once('=') else {
-                return Err("`capture` condition expects `name=value`".to_string());
-            };
-            let name = k.trim();
-            if name.is_empty() {
-                return Err("`capture` condition requires a capture name before `=`".to_string());
-            }
-            BreakCond::Capture {
-                name: name.to_string(),
-                value: unquote_bp_arg(v),
-            }
-        } else {
-            return Err(format!(
-                "Unknown breakpoint condition `{}` (expected `fail`, `match`, `offset`, `depth`, `line`, `prefix`, or `capture`)",
-                cond_str
-            ));
-        };
-        return Ok(Breakpoint {
-            rule: rule.to_string(),
-            cond,
-        });
-    }
-    if let Some((lhs, rhs)) = trimmed.split_once("@=") {
-        let rule = lhs.trim();
-        if rule.is_empty() || rule.contains(char::is_whitespace) {
-            return Err(format!("Invalid rule name `{}` before `@=`", rule));
-        }
-        let off = rhs
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid byte offset `{}` after `@=`", rhs.trim()))?;
-        return Ok(Breakpoint {
-            rule: rule.to_string(),
-            cond: BreakCond::Offset(BreakCmp::Eq, off),
-        });
-    }
-    if let Some((lhs, rhs)) = trimmed.split_once('@') {
-        let rule = lhs.trim();
-        if rule.is_empty() || rule.contains(char::is_whitespace) {
-            return Err(format!("Invalid rule name `{}` before `@`", rule));
-        }
-        let off = rhs
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid byte offset `{}` after `@`", rhs.trim()))?;
-        return Ok(Breakpoint {
-            rule: rule.to_string(),
-            cond: BreakCond::Offset(BreakCmp::Ge, off),
-        });
-    }
-    if trimmed.contains(char::is_whitespace) {
-        return Err(format!(
-            "Invalid breakpoint spec `{}` (use `<rule>`, `<rule> @ <off>`, or `<rule> if <cond>`)",
-            trimmed
-        ));
-    }
+    let (rule, cond) = scan_breakpoint_rule_name(trimmed)?;
     Ok(Breakpoint {
-        rule: trimmed.to_string(),
-        cond: BreakCond::Always,
+        rule: rule.to_string(),
+        cond,
     })
 }
 
@@ -1408,6 +1521,40 @@ pub fn render_failure_diagnosis_with_error(
     render_failure_diagnosis_with_line_starts(input, &line_starts, events, parse_err)
 }
 
+const MAX_DIAG_LINE_LEFT: usize = 60;
+const MAX_DIAG_LINE_RIGHT: usize = 60;
+const MAX_CONTEXT_LINE_CHARS: usize = 120;
+
+/// Slices and sanitizes a single source line around `cursor_rel_bytes` in O(1)
+/// time/memory so multi-megabyte minified single-line files remain responsive
+/// with accurate `...` truncation indicators and adjusted caret column.
+fn windowed_line_with_caret(raw_line: &str, cursor_rel_bytes: usize) -> (String, usize) {
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let cursor = clamp_char_boundary(line, cursor_rel_bytes);
+
+    let left_cap_bytes = (MAX_DIAG_LINE_LEFT + 1) * 4;
+    let (left_slice, clipped_left) = if cursor > left_cap_bytes {
+        let win_start = clamp_char_boundary(line, cursor - left_cap_bytes);
+        (&line[win_start..cursor], true)
+    } else {
+        (&line[..cursor], false)
+    };
+    let raw_left = sanitize_terminal_text(left_slice);
+    let left_chars: Vec<char> = raw_left.chars().collect();
+    let (left_part, caret_col) = if clipped_left || left_chars.len() > MAX_DIAG_LINE_LEFT {
+        let keep_start = left_chars.len().saturating_sub(MAX_DIAG_LINE_LEFT);
+        let tail: String = left_chars[keep_start..].iter().collect();
+        let caret = 3 + (left_chars.len() - keep_start);
+        (format!("...{}", tail), caret)
+    } else {
+        let caret = left_chars.len();
+        (raw_left, caret)
+    };
+
+    let right_part = sanitize_truncated_prefix(&line[cursor..], MAX_DIAG_LINE_RIGHT);
+    (format!("{}{}", left_part, right_part), caret_col)
+}
+
 fn render_failure_diagnosis_with_line_starts(
     input: &str,
     line_starts: &[usize],
@@ -1434,10 +1581,8 @@ fn render_failure_diagnosis_with_line_starts(
             .min(input.len()),
     )
     .max(line_start);
-    let line_text = sanitize_terminal_text(&input[line_start..line_end]);
-    let caret_col = sanitize_terminal_text(&input[line_start..safe_pos])
-        .chars()
-        .count();
+    let (line_text, caret_col) =
+        windowed_line_with_caret(&input[line_start..line_end], safe_pos - line_start);
 
     let committed_tag = if parse_err.is_some_and(|e| e.committed) {
         " [committed]"
@@ -1491,17 +1636,6 @@ fn render_multiline_context_with_line_starts(
     let safe_off = clamp_char_boundary(input, cursor_off);
     let (line_no, col_no) = offset_to_line_col(input, line_starts, safe_off);
     let cur_line_idx = line_no - 1;
-    let line_start = clamp_char_boundary(
-        input,
-        line_starts
-            .get(cur_line_idx)
-            .copied()
-            .unwrap_or(0)
-            .min(safe_off),
-    );
-    let caret_col = sanitize_terminal_text(&input[line_start..safe_off])
-        .chars()
-        .count();
 
     let total_lines = line_starts.len().max(1);
     let first_line = cur_line_idx.saturating_sub(2);
@@ -1524,17 +1658,28 @@ fn render_multiline_context_with_line_starts(
         let s = clamp_char_boundary(input, raw_start);
         let e = clamp_char_boundary(input, raw_end).max(s);
         let raw_line = &input[s..e];
-        let clean = sanitize_terminal_text(raw_line.strip_suffix('\r').unwrap_or(raw_line));
-        out.push_str(&format!(
-            "  {} {:>width$} | {}\n",
-            marker,
-            idx + 1,
-            clean,
-            width = num_width
-        ));
         if idx == cur_line_idx {
+            let (clean, caret_col) =
+                windowed_line_with_caret(raw_line, safe_off.saturating_sub(s));
+            out.push_str(&format!(
+                "  {} {:>width$} | {}\n",
+                marker,
+                idx + 1,
+                clean,
+                width = num_width
+            ));
             let pad = " ".repeat(num_width + 3 + caret_col);
             out.push_str(&format!("    {}^\n", pad));
+        } else {
+            let trimmed_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let clean = sanitize_truncated_prefix(trimmed_cr, MAX_CONTEXT_LINE_CHARS);
+            out.push_str(&format!(
+                "  {} {:>width$} | {}\n",
+                marker,
+                idx + 1,
+                clean,
+                width = num_width
+            ));
         }
     }
     out
@@ -2541,9 +2686,11 @@ pub fn run_explain_dfa(
     start_rule: &str,
     input: &str,
     max_steps: usize,
+    max_depth: usize,
 ) -> Result<ExplainDfaReport, String> {
     let mut step_budget = max_steps;
     let opts = GrammarOptions {
+        max_depth,
         max_steps,
         ..GrammarOptions::default()
     };
@@ -2711,6 +2858,7 @@ pub fn render_explain_dfa_json_value(report: &ExplainDfaReport) -> String {
 #[derive(Debug, Clone)]
 pub struct VerifyDfaReport {
     pub parity: bool,
+    pub max_depth: usize,
     pub dfa_matched: bool,
     pub vm_matched: bool,
     pub dfa_steps: usize,
@@ -2759,9 +2907,11 @@ pub fn verify_dfa_parity(
     start_rule: &str,
     input: &str,
     max_steps: usize,
+    max_depth: usize,
 ) -> VerifyDfaReport {
     let no_dfa = compiled.without_ltm_dfa();
     let opts = GrammarOptions {
+        max_depth,
         max_steps,
         ..GrammarOptions::default()
     };
@@ -2825,6 +2975,7 @@ pub fn verify_dfa_parity(
 
     VerifyDfaReport {
         parity,
+        max_depth,
         dfa_matched: dfa_res.is_ok(),
         vm_matched: vm_res.is_ok(),
         dfa_steps,
@@ -2852,6 +3003,7 @@ pub fn render_verify_dfa(report: &VerifyDfaReport) -> String {
             status::red_bold("MISMATCH")
         }
     );
+    let _ = writeln!(out, "  max_depth:      {}", report.max_depth);
     let _ = writeln!(
         out,
         "  dfa_matched:    {}, vm_matched: {}",
@@ -2879,8 +3031,9 @@ pub fn render_verify_dfa_json_value(report: &VerifyDfaReport) -> String {
         .map(json_escape)
         .unwrap_or_else(|| "null".to_string());
     format!(
-        "{{\n    \"parity\": {},\n    \"dfaMatched\": {},\n    \"vmMatched\": {},\n    \"dfaSteps\": {},\n    \"vmSteps\": {},\n    \"stepDelta\": {},\n    \"stepReductionPct\": {:.2},\n    \"speedup\": {:.4},\n    \"mismatch\": {}\n  }}",
+        "{{\n    \"parity\": {},\n    \"maxDepth\": {},\n    \"dfaMatched\": {},\n    \"vmMatched\": {},\n    \"dfaSteps\": {},\n    \"vmSteps\": {},\n    \"stepDelta\": {},\n    \"stepReductionPct\": {:.2},\n    \"speedup\": {:.4},\n    \"mismatch\": {}\n  }}",
         report.parity,
+        report.max_depth,
         report.dfa_matched,
         report.vm_matched,
         report.dfa_steps,
@@ -2936,12 +3089,14 @@ pub fn run_dfa_benchmark(
     start_rule: &str,
     input: &str,
     max_steps: usize,
+    max_depth: usize,
     requested_iters: usize,
 ) -> BenchReport {
     let capped_notice = requested_iters > MAX_BENCH_ITERS;
     let iters = requested_iters.clamp(1, MAX_BENCH_ITERS);
     let no_dfa = compiled.without_ltm_dfa();
     let opts = GrammarOptions {
+        max_depth,
         max_steps,
         ..GrammarOptions::default()
     };
@@ -3084,6 +3239,7 @@ pub fn run_highlight_scan(
     token_rule: &str,
     input: &str,
     max_steps: usize,
+    max_depth: usize,
 ) -> Result<HighlightReport, String> {
     let Some(tok_id) = compiled.rule_id(token_rule) else {
         return Err(format!(
@@ -3093,6 +3249,7 @@ pub fn run_highlight_scan(
     };
     let mut step_budget = max_steps;
     let opts = GrammarOptions {
+        max_depth,
         max_steps,
         ..GrammarOptions::default()
     };
@@ -3635,6 +3792,7 @@ pub fn run_debugger_loop_with_options<R: BufRead, W: Write>(
         None,
         "",
         10_000_000,
+        DEFAULT_MAX_RULE_DEPTH,
         input,
         events,
         matched,
@@ -3653,6 +3811,7 @@ pub fn run_debugger_loop_with_grammar<R: BufRead, W: Write>(
     compiled: Option<&CompiledGrammar>,
     start_rule: &str,
     max_steps: usize,
+    max_depth: usize,
     input: &str,
     events: &[TraceEvent],
     matched: bool,
@@ -3904,7 +4063,7 @@ pub fn run_debugger_loop_with_grammar<R: BufRead, W: Write>(
                 }
             } else if cmd == "why-fallback" {
                 if let Some(g) = compiled {
-                    match run_explain_dfa(g, start_rule, input, max_steps) {
+                    match run_explain_dfa(g, start_rule, input, max_steps, max_depth) {
                         Ok(rep) => write!(writer, "{}", render_explain_dfa(&rep, input))?,
                         Err(msg) => writeln!(writer, "  {}", sanitize_terminal_text(&msg))?,
                     }
@@ -3913,7 +4072,7 @@ pub fn run_debugger_loop_with_grammar<R: BufRead, W: Write>(
                 }
             } else if cmd == "diff-dfa" {
                 if let Some(g) = compiled {
-                    let rep = verify_dfa_parity(g, start_rule, input, max_steps);
+                    let rep = verify_dfa_parity(g, start_rule, input, max_steps, max_depth);
                     write!(writer, "{}", render_verify_dfa(&rep))?;
                 } else {
                     writeln!(writer, "  compiled grammar unavailable in trace-only mode")?;
@@ -3934,7 +4093,8 @@ pub fn run_debugger_loop_with_grammar<R: BufRead, W: Write>(
                     };
                     match iters_res {
                         Ok(n) => {
-                            let rep = run_dfa_benchmark(g, start_rule, input, max_steps, n);
+                            let rep =
+                                run_dfa_benchmark(g, start_rule, input, max_steps, max_depth, n);
                             write!(writer, "{}", render_bench_report(&rep))?;
                         }
                         Err(msg) => writeln!(writer, "  {}", sanitize_terminal_text(&msg))?,
@@ -4752,9 +4912,11 @@ fn trace_compiled_grammar(
     start_rule: &str,
     input: &str,
     max_steps: usize,
+    max_depth: usize,
 ) -> (bool, Option<ParseError>, Vec<TraceEvent>) {
     let mut step_budget = max_steps;
     let opts = GrammarOptions {
+        max_depth,
         max_steps,
         ..GrammarOptions::default()
     };
@@ -4821,7 +4983,9 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
         load_input_text(&opts).map_err(|e| sanitize_terminal_text(&e))?
     };
 
-    let mut host = Host::sandbox(10_000_000)
+    let max_steps = opts.max_steps.unwrap_or(10_000_000);
+    let max_depth = opts.max_depth.unwrap_or(DEFAULT_MAX_RULE_DEPTH);
+    let mut host = Host::sandbox(max_steps.max(10_000_000))
         .with_memory_budget(64 * 1024 * 1024)
         .with_max_frames(1024);
     let bytecode = host
@@ -4830,7 +4994,6 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
     let grammar_val = host
         .run_bytecode(bytecode)
         .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
-    let max_steps = opts.max_steps.unwrap_or(10_000_000);
     let compiled = compile_grammar_data(&grammar_val, max_steps)?;
 
     if opts.json {
@@ -4842,6 +5005,7 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
                 &opts.start_rule,
                 &input,
                 max_steps,
+                max_depth,
             ))
         } else {
             None
@@ -4869,7 +5033,8 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
             ));
         }
         if opts.explain_dfa {
-            let explain = run_explain_dfa(&compiled, &opts.start_rule, &input, max_steps)?;
+            let explain =
+                run_explain_dfa(&compiled, &opts.start_rule, &input, max_steps, max_depth)?;
             sections.push(format!(
                 "  \"explainDfa\": {}",
                 render_explain_dfa_json_value(&explain)
@@ -4877,7 +5042,8 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
         }
         let mut verify_err: Option<String> = None;
         if opts.verify_dfa {
-            let verify = verify_dfa_parity(&compiled, &opts.start_rule, &input, max_steps);
+            let verify =
+                verify_dfa_parity(&compiled, &opts.start_rule, &input, max_steps, max_depth);
             if !verify.parity {
                 verify_err = Some(format!(
                     "LTM-DFA parity verification failed: {}",
@@ -4914,7 +5080,7 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
             }
         }
         if let Some(ref tok_rule) = opts.highlight {
-            let hl = run_highlight_scan(&compiled, tok_rule, &input, max_steps)?;
+            let hl = run_highlight_scan(&compiled, tok_rule, &input, max_steps, max_depth)?;
             sections.push(format!(
                 "  \"highlight\": {}",
                 render_highlight_report_json_value(&hl, &input)
@@ -4935,6 +5101,7 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
                 &opts.start_rule,
                 &input,
                 max_steps,
+                max_depth,
             ))
         } else {
             None
@@ -4945,11 +5112,13 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
             print!("{}", render_dfa_report(&compiled, None));
         }
         if opts.explain_dfa {
-            let explain = run_explain_dfa(&compiled, &opts.start_rule, &input, max_steps)?;
+            let explain =
+                run_explain_dfa(&compiled, &opts.start_rule, &input, max_steps, max_depth)?;
             print!("{}", render_explain_dfa(&explain, &input));
         }
         if opts.verify_dfa {
-            let verify = verify_dfa_parity(&compiled, &opts.start_rule, &input, max_steps);
+            let verify =
+                verify_dfa_parity(&compiled, &opts.start_rule, &input, max_steps, max_depth);
             print!("{}", render_verify_dfa(&verify));
             if !verify.parity {
                 verify_err = Some(format!(
@@ -4964,7 +5133,7 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
             }
         }
         if let Some(ref tok_rule) = opts.highlight {
-            let hl = run_highlight_scan(&compiled, tok_rule, &input, max_steps)?;
+            let hl = run_highlight_scan(&compiled, tok_rule, &input, max_steps, max_depth)?;
             print!("{}", render_highlight_report(&hl, &input));
         }
         if let Some((_, ref parse_err, ref events)) = trace_res {
@@ -5007,7 +5176,7 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
     }
 
     let (matched, parse_err, events) =
-        trace_compiled_grammar(&compiled, &opts.start_rule, &input, max_steps);
+        trace_compiled_grammar(&compiled, &opts.start_rule, &input, max_steps, max_depth);
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::stdout();
@@ -5015,6 +5184,7 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
         Some(&compiled),
         &opts.start_rule,
         max_steps,
+        max_depth,
         &input,
         &events,
         matched,
@@ -5051,7 +5221,7 @@ mod tests {
         input: &str,
     ) -> (bool, Option<ParseError>, Vec<TraceEvent>) {
         let compiled = compile_test_grammar(grammar_src);
-        trace_compiled_grammar(&compiled, start_rule, input, 10_000_000)
+        trace_compiled_grammar(&compiled, start_rule, input, 10_000_000, DEFAULT_MAX_RULE_DEPTH)
     }
 
     #[test]
@@ -5836,7 +6006,8 @@ Lang
         let input = "let foo 123 #99 let bar 456";
 
         // 1. Telemetry (`why-fallback` / `--explain-dfa`).
-        let explain = run_explain_dfa(&compiled, "top", input, 10_000_000).unwrap();
+        let explain =
+            run_explain_dfa(&compiled, "top", input, 10_000_000, DEFAULT_MAX_RULE_DEPTH).unwrap();
         assert!(explain.matched);
         assert!(explain.telemetry.dfa_attempts >= 1);
         let explain_text = render_explain_dfa(&explain, input);
@@ -5857,7 +6028,7 @@ Lang
             .expect("explainDfa JSON must be valid strict JSON");
 
         // 2. Parity verification (`diff-dfa` / `--verify-dfa`).
-        let verify = verify_dfa_parity(&compiled, "top", input, 10_000_000);
+        let verify = verify_dfa_parity(&compiled, "top", input, 10_000_000, DEFAULT_MAX_RULE_DEPTH);
         assert!(verify.parity, "DFA vs VM mismatch: {:?}", verify.mismatch);
         assert!(verify.dfa_matched && verify.vm_matched);
         let verify_text = render_verify_dfa(&verify);
@@ -5871,7 +6042,8 @@ Lang
             .expect("verifyDfa JSON must be valid strict JSON");
 
         // 3. Benchmark (`bench [N]`) with iteration cap check.
-        let bench = run_dfa_benchmark(&compiled, "top", input, 10_000_000, 10);
+        let bench =
+            run_dfa_benchmark(&compiled, "top", input, 10_000_000, DEFAULT_MAX_RULE_DEPTH, 10);
         assert_eq!(bench.dfa_iters, 10);
         assert_eq!(bench.vm_iters, 10);
         assert!(!bench.capped_notice);
@@ -6032,7 +6204,8 @@ Lang
 "#;
         let compiled = compile_test_grammar(src);
         let input = "let x = 1\n( foo bar";
-        let (matched, parse_err, events) = trace_compiled_grammar(&compiled, "top", input, 10_000_000);
+        let (matched, parse_err, events) =
+            trace_compiled_grammar(&compiled, "top", input, 10_000_000, DEFAULT_MAX_RULE_DEPTH);
         assert!(!matched);
 
         let stacks = compute_event_stacks(&events);
@@ -6114,6 +6287,7 @@ Lang
             Some(&compiled),
             "top",
             10_000_000,
+            DEFAULT_MAX_RULE_DEPTH,
             input,
             &events,
             matched,
@@ -6287,7 +6461,9 @@ Lexer
 "#;
         let compiled = compile_test_grammar(src);
         let input = "let x 42 @@@ end";
-        let hl = run_highlight_scan(&compiled, "tok", input, 10_000_000).unwrap();
+        let hl =
+            run_highlight_scan(&compiled, "tok", input, 10_000_000, DEFAULT_MAX_RULE_DEPTH)
+                .unwrap();
         assert!(!hl.flat_spans.is_empty());
         assert!(
             !hl.skipped.is_empty(),
@@ -6889,13 +7065,15 @@ end
 ExprSym
 "#;
         let repl_cg = compile_test_grammar(repl_src);
-        let (matched, perr, events) = trace_compiled_grammar(&repl_cg, "expr", "a", 10_000_000);
+        let (matched, perr, events) =
+            trace_compiled_grammar(&repl_cg, "expr", "a", 10_000_000, DEFAULT_MAX_RULE_DEPTH);
         let mut reader = io::Cursor::new("watch backtracks expr:sym<add> >= 3\nwatch list\nq\n");
         let mut out = Vec::new();
         run_debugger_loop_with_grammar(
             Some(&repl_cg),
             "expr",
             10_000_000,
+            DEFAULT_MAX_RULE_DEPTH,
             "a",
             &events,
             matched,
@@ -6943,14 +7121,25 @@ ExprSym
             .unwrap_err();
         assert!(!err_compile_dirty.contains('\x1b') && !err_compile_dirty.contains('\u{202E}'));
 
-        let err_explain_dirty =
-            run_explain_dfa(&repl_cg, "missing\x1b[31m\u{202E}rule", "a", 10_000_000).unwrap_err();
+        let err_explain_dirty = run_explain_dfa(
+            &repl_cg,
+            "missing\x1b[31m\u{202E}rule",
+            "a",
+            10_000_000,
+            DEFAULT_MAX_RULE_DEPTH,
+        )
+        .unwrap_err();
         assert!(!err_explain_dirty.contains('\x1b') && !err_explain_dirty.contains('\u{202E}'));
         assert!(err_explain_dirty.contains("\\x1B") && err_explain_dirty.contains("\\u{202E}"));
 
-        let err_hl_dirty =
-            run_highlight_scan(&repl_cg, "missing\x1b[31m\u{202E}tok", "a", 10_000_000)
-                .unwrap_err();
+        let err_hl_dirty = run_highlight_scan(
+            &repl_cg,
+            "missing\x1b[31m\u{202E}tok",
+            "a",
+            10_000_000,
+            DEFAULT_MAX_RULE_DEPTH,
+        )
+        .unwrap_err();
         assert!(!err_hl_dirty.contains('\x1b') && !err_hl_dirty.contains('\u{202E}'));
         assert!(err_hl_dirty.contains("\\x1B") && err_hl_dirty.contains("\\u{202E}"));
 
@@ -6992,8 +7181,14 @@ end
 RatchetNonPure
 "#;
         let ratchet_cg = compile_test_grammar(ratchet_src);
-        let ratchet_rep =
-            run_explain_dfa(&ratchet_cg, "top", "SaaccbbccaabbZ", 10_000_000).unwrap();
+        let ratchet_rep = run_explain_dfa(
+            &ratchet_cg,
+            "top",
+            "SaaccbbccaabbZ",
+            10_000_000,
+            DEFAULT_MAX_RULE_DEPTH,
+        )
+        .unwrap();
         assert!(ratchet_rep.matched);
         assert!(ratchet_rep.telemetry.dfa_fast_pure > 0);
         assert!(ratchet_rep.telemetry.dfa_fast_single > 0);
@@ -7006,7 +7201,14 @@ end
 GuardDemo
 "#;
         let guard_cg = compile_test_grammar(guard_src);
-        let guard_rep = run_explain_dfa(&guard_cg, "top", "ifdef", 10_000_000).unwrap();
+        let guard_rep = run_explain_dfa(
+            &guard_cg,
+            "top",
+            "ifdef",
+            10_000_000,
+            DEFAULT_MAX_RULE_DEPTH,
+        )
+        .unwrap();
         assert!(!guard_rep.matched);
         assert_eq!(
             guard_rep
@@ -7019,5 +7221,279 @@ GuardDemo
         );
         assert_eq!(guard_rep.telemetry.dfa_no_match, 0);
         assert_summary_conserved(&guard_rep.telemetry, "cli guard mismatch");
+    }
+
+    #[test]
+    fn wave12d_p2_sym_breakpoints_bounded_1mb_line_window_and_max_depth_plumbing() {
+        // 1. `:sym<...>`-aware breakpoint parsing handles `@`, `@=`, spaces, ` if `, and `>`.
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym<@>").unwrap(),
+            Breakpoint {
+                rule: "tok:sym<@>".to_string(),
+                cond: BreakCond::Always,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym<@=>").unwrap(),
+            Breakpoint {
+                rule: "tok:sym<@=>".to_string(),
+                cond: BreakCond::Always,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym<@> @ 10").unwrap(),
+            Breakpoint {
+                rule: "tok:sym<@>".to_string(),
+                cond: BreakCond::Offset(BreakCmp::Ge, 10),
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym<@=> @= 12").unwrap(),
+            Breakpoint {
+                rule: "tok:sym<@=>".to_string(),
+                cond: BreakCond::Offset(BreakCmp::Eq, 12),
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym< if >").unwrap(),
+            Breakpoint {
+                rule: "tok:sym< if >".to_string(),
+                cond: BreakCond::Always,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym< if > if fail").unwrap(),
+            Breakpoint {
+                rule: "tok:sym< if >".to_string(),
+                cond: BreakCond::OnFail,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym<a b>").unwrap(),
+            Breakpoint {
+                rule: "tok:sym<a b>".to_string(),
+                cond: BreakCond::Always,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym<a b> if offset >= 4").unwrap(),
+            Breakpoint {
+                rule: "tok:sym<a b>".to_string(),
+                cond: BreakCond::Offset(BreakCmp::Ge, 4),
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("op:sym<->> @ 7").unwrap(),
+            Breakpoint {
+                rule: "op:sym<->>".to_string(),
+                cond: BreakCond::Offset(BreakCmp::Ge, 7),
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("op:sym<->@>").unwrap(),
+            Breakpoint {
+                rule: "op:sym<->@>".to_string(),
+                cond: BreakCond::Always,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("op:sym<-> if x>").unwrap(),
+            Breakpoint {
+                rule: "op:sym<-> if x>".to_string(),
+                cond: BreakCond::Always,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("op:sym<->@> @= 12").unwrap(),
+            Breakpoint {
+                rule: "op:sym<->@>".to_string(),
+                cond: BreakCond::Offset(BreakCmp::Eq, 12),
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("op:sym<-> if x> if fail").unwrap(),
+            Breakpoint {
+                rule: "op:sym<-> if x>".to_string(),
+                cond: BreakCond::OnFail,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("tok:sym<@> if prefix \">\"").unwrap(),
+            Breakpoint {
+                rule: "tok:sym<@>".to_string(),
+                cond: BreakCond::Prefix(">".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("op:sym<>>").unwrap(),
+            Breakpoint {
+                rule: "op:sym<>>".to_string(),
+                cond: BreakCond::Always,
+            }
+        );
+        assert_eq!(
+            parse_breakpoint_spec("op:sym<>> @ 7").unwrap(),
+            Breakpoint {
+                rule: "op:sym<>>".to_string(),
+                cond: BreakCond::Offset(BreakCmp::Ge, 7),
+            }
+        );
+        assert!(parse_breakpoint_spec("tok:sym<unclosed").is_err());
+        assert!(parse_breakpoint_spec("tok:sym<a b> bogus").is_err());
+        assert!(parse_breakpoint_spec("foo bar").is_err());
+        // Nameless `:sym<...>` and empty `:sym<>` are rejected cleanly.
+        let err_nameless_at = parse_breakpoint_spec(":sym<@>")
+            .expect_err("nameless :sym<@> must be rejected");
+        assert!(
+            err_nameless_at.contains("rule name"),
+            "unexpected error for :sym<@>: {err_nameless_at}"
+        );
+        let err_nameless_word = parse_breakpoint_spec(":sym<foo>")
+            .expect_err("nameless :sym<foo> must be rejected");
+        assert!(
+            err_nameless_word.contains("rule name"),
+            "unexpected error for :sym<foo>: {err_nameless_word}"
+        );
+        let err_empty_sym = parse_breakpoint_spec("tok:sym<>")
+            .expect_err("empty tok:sym<> must be rejected");
+        assert!(
+            err_empty_sym.contains("Empty `:sym<>`"),
+            "unexpected error for tok:sym<>: {err_empty_sym}"
+        );
+        let err_empty_sym_off = parse_breakpoint_spec("tok:sym<> @ 10")
+            .expect_err("empty tok:sym<> @ 10 must be rejected");
+        assert!(
+            err_empty_sym_off.contains("Empty `:sym<>`"),
+            "unexpected error for tok:sym<> @ 10: {err_empty_sym_off}"
+        );
+        // Adversarial inputs with tens of thousands of `>` or `> ` delimiters
+        // reject cleanly in linear time without quadratic allocation.
+        let many_gt = format!("tok:sym<{} bogus", ">".repeat(60_000));
+        assert!(parse_breakpoint_spec(&many_gt).is_err());
+        let many_gt_space = format!("tok:sym<{}bogus", "> ".repeat(30_000));
+        assert!(parse_breakpoint_spec(&many_gt_space).is_err());
+
+        // 2. Bounded O(1) line-windowing on a 1 MiB single-line minified file.
+        let mut huge_line = "a".repeat(524_288);
+        huge_line.push('X');
+        huge_line.push_str(&"b".repeat(524_287));
+        let fail_off = 524_288usize;
+        let line_starts = compute_line_starts(&huge_line);
+        let ev = TraceEvent {
+            kind: TraceEventKind::Fail,
+            rule: "tok".to_string(),
+            depth: 1,
+            offset: fail_off,
+            end: fail_off,
+            detail: "expected 'a'".to_string(),
+            captures: BTreeMap::new(),
+            steps_used: 100,
+            alloc_bytes: 1024,
+        };
+        let diag = render_failure_diagnosis_with_line_starts(
+            &huge_line,
+            &line_starts,
+            std::slice::from_ref(&ev),
+            None,
+        );
+        assert!(
+            diag.len() < 1024,
+            "1 MiB failure diagnosis must stay bounded, got {} bytes",
+            diag.len()
+        );
+        assert!(diag.contains("..."), "expected left/right ellipsis:\n{}", diag);
+        // Verify the caret aligns directly underneath `'X'`.
+        let diag_lines: Vec<&str> = diag.lines().collect();
+        let src_line = diag_lines[1];
+        let caret_line = diag_lines[2];
+        let x_col = src_line.find('X').expect("window must include failing char X");
+        let caret_col = caret_line.find('^').expect("caret line must contain ^");
+        assert_eq!(
+            x_col, caret_col,
+            "caret column mismatch:\n{}\n{}",
+            src_line, caret_line
+        );
+
+        let ctx = render_multiline_context_with_line_starts(&huge_line, &line_starts, &ev);
+        assert!(
+            ctx.len() < 1024,
+            "1 MiB multiline context must stay bounded, got {} bytes",
+            ctx.len()
+        );
+        let ctx_lines: Vec<&str> = ctx.lines().collect();
+        let ctx_src = ctx_lines[1];
+        let ctx_caret = ctx_lines[2];
+        assert_eq!(
+            ctx_src.find('X'),
+            ctx_caret.find('^'),
+            "multiline context caret mismatch:\n{}\n{}",
+            ctx_src,
+            ctx_caret
+        );
+
+        // 3. `--max-depth` plumbing across all 5 runners and interactive debugger.
+        let deep_src = r#"
+grammar Deep do
+    rule top { '(' <top> ')' | 'x' }
+end
+Deep
+"#;
+        let deep_cg = compile_test_grammar(deep_src);
+        let deep_in = format!("{}x{}", "(".repeat(200), ")".repeat(200));
+
+        // Fails under default depth (96), succeeds under max_depth = 512.
+        let (matched_def, err_def, _) =
+            trace_compiled_grammar(&deep_cg, "top", &deep_in, 10_000_000, DEFAULT_MAX_RULE_DEPTH);
+        assert!(!matched_def);
+        assert!(err_def.is_some());
+
+        let (matched_deep, err_deep, events_deep) =
+            trace_compiled_grammar(&deep_cg, "top", &deep_in, 10_000_000, 512);
+        assert!(matched_deep && err_deep.is_none());
+
+        let explain_deep = run_explain_dfa(&deep_cg, "top", &deep_in, 10_000_000, 512).unwrap();
+        assert!(explain_deep.matched);
+
+        let verify_deep = verify_dfa_parity(&deep_cg, "top", &deep_in, 10_000_000, 512);
+        assert!(verify_deep.parity && verify_deep.dfa_matched && verify_deep.vm_matched);
+        assert_eq!(verify_deep.max_depth, 512);
+        let vtext = render_verify_dfa(&verify_deep);
+        assert!(
+            vtext.contains("max_depth:      512"),
+            "text verify-dfa must print max_depth, got:\n{}",
+            vtext
+        );
+        let vjson = format!(
+            "{{\"verifyDfa\": {}}}",
+            render_verify_dfa_json_value(&verify_deep)
+        );
+        assert!(vjson.contains("\"maxDepth\": 512"), "got:\n{}", vjson);
+        kikkoscript::json::parse_strict(&vjson).expect("verifyDfa JSON must parse cleanly");
+
+        let bench_deep = run_dfa_benchmark(&deep_cg, "top", &deep_in, 10_000_000, 512, 2);
+        assert_eq!(bench_deep.dfa_iters, 2);
+
+        let hl_deep = run_highlight_scan(&deep_cg, "top", &deep_in, 10_000_000, 512).unwrap();
+        assert!(hl_deep.truncated_by.is_none());
+        assert!(!hl_deep.flat_spans.is_empty());
+
+        let mut reader = io::Cursor::new("why-fallback\ndiff-dfa\nbench 1\nq\n");
+        let mut out = Vec::new();
+        run_debugger_loop_with_grammar(
+            Some(&deep_cg),
+            "top",
+            10_000_000,
+            512,
+            &deep_in,
+            &events_deep,
+            matched_deep,
+            None,
+            DebuggerConfig::default(),
+            &mut reader,
+            &mut out,
+        )
+        .unwrap();
+        let dbg_out = String::from_utf8(out).unwrap();
+        assert!(dbg_out.contains("dfa_matched:    true, vm_matched: true"), "got:\n{}", dbg_out);
     }
 }

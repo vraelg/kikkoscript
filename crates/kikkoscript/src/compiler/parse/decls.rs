@@ -500,7 +500,7 @@ impl Parser {
         ))
     }
 
-    /// Parses a Raku-inspired `grammar[:flag]* [Name] do [..Base] [token|rule|regex name { ... }]+ end`
+    /// Parses a Raku-inspired `grammar [Name] do [..Base] [token|rule|regex name { ... }]+ end`
     /// declaration, lowering directly onto KK's Raku S05 grammar record representation
     /// (binding `Name` in scope when named so `Name.rule` exports every rule directly).
     pub(super) fn parse_grammar(
@@ -508,16 +508,7 @@ impl Parser {
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
         let kw_span = cur.trees[cur.idx].span.clone();
-        let after_adverbs = Self::skip_grammar_adverbs(cur.trees, cur.idx);
-        for tok in &cur.trees[cur.idx + 1..after_adverbs] {
-            if let TokenTree::Lit(crate::common::Lit::Keyword(adv)) = &tok.item {
-                let adv_str = format!(":{}", adv);
-                if let Err(err) = crate::common::regex::RegexFlags::parse_adverbs(&adv_str) {
-                    return Err(Syntax::error(err.message(), &tok.span));
-                }
-            }
-        }
-        cur.idx = after_adverbs;
+        cur.idx += 1;
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 "Expected a grammar name and `do ... end` block after `grammar`",
@@ -728,11 +719,11 @@ impl Parser {
                 // Pre-charge a conservative structural bound BEFORE calling
                 // `extract_rule_schema`, then reconcile against exact cost so a
                 // pathological rule cannot allocate unbounded schema maps first.
-                let angle_markers = rx.source.as_bytes().iter().filter(|&&b| b == b'<').count();
+                let angle_markers = rx.source().as_bytes().iter().filter(|&&b| b == b'<').count();
                 let pre_cost = grammar_str_cost(rk)
                     .saturating_add(1)
                     .saturating_add(angle_markers.saturating_mul(2))
-                    .saturating_add(rx.source.len() / 64);
+                    .saturating_add(rx.source().len() / 64);
                 self.debit_schema_budget(pre_cost, &full_span)?;
                 let rs = rx.extract_rule_schema(&all_rule_names);
                 let actual_cost = grammar_str_cost(rk).saturating_add(rule_schema_cost_capped(
@@ -1417,31 +1408,42 @@ impl Parser {
 
         const INLINE_PLAN_ENTRY_BUDGET: usize = 4096;
         let inline_per_rule_plan = total_plan_refs <= INLINE_PLAN_ENTRY_BUDGET;
+        let sym_default_opts =
+            inline_per_rule_plan.then(|| self.intern_symbol("__grammar-typed-default-opts"));
         let sym_parse = (!inline_per_rule_plan).then(|| self.intern_symbol("__grammar-typed-parse"));
+        let sym_parse_opts =
+            (!inline_per_rule_plan).then(|| self.intern_symbol("__grammar-typed-parse-opts"));
 
-        // 4. Export typed `{ parse = { ... }, reduce = { ... } }` record for all
-        //    valid-ident rules, lowering `Name.parse.<rule>` directly to
-        //    `Builtin::GrammarReduceFlat` over compact `FlatCst` when the per-rule
-        //    inline plan fits within `INLINE_PLAN_ENTRY_BUDGET`, and falling back
-        //    cleanly to `__grammar-typed-parse` over the already-typed `Parse-Node`
-        //    reducers otherwise so static schema plan typing never degrades.
+        // 4. Export typed `{ parse = { ... }, parse-opts = { ... }, reduce = { ... } }`
+        //    record for all valid-ident rules, lowering `Name.parse-opts.<rule>` and
+        //    `Name.parse.<rule>` through a shared `Builtin::GrammarReduceFlatOpts`
+        //    helper over compact `FlatCst` when the per-rule inline plan fits within
+        //    `INLINE_PLAN_ENTRY_BUDGET`, and falling back cleanly to
+        //    `__grammar-typed-parse` / `__grammar-typed-parse-opts` over the
+        //    already-typed `Parse-Node` reducers otherwise so static typing stays exact.
         let mut reduce_fields: Vec<(String, Spanned<AST>)> = Vec::new();
         let mut parse_fields: Vec<(String, Spanned<AST>)> = Vec::new();
-        for (r_idx, rname, reachable_actions, reachable_plan_rules) in per_rule_reach {
-            let rsym = red_syms[rname];
-            reduce_fields.push((rname.clone(), ast_sym(rsym, &sp)));
-
-            let in_sym = self.intern_symbol(&format!("__kikko_in_{}_{}", gen_id, r_idx));
+        let mut parse_opts_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+        let build_grammar_ref = || {
             let mut grammar_ref = ast_sym(sym_grammar_root, &grammar_path[0].1);
             for (seg, seg_sp) in &grammar_path[1..] {
                 let combined = Span::combine(&grammar_ref.span, seg_sp);
                 grammar_ref = ast_field(grammar_ref, seg, &combined);
             }
-            let parse_body = if let Some(parse_fn_sym) = sym_parse {
-                ast_call(
+            grammar_ref
+        };
+        for (r_idx, rname, reachable_actions, reachable_plan_rules) in per_rule_reach {
+            let rsym = red_syms[rname];
+            reduce_fields.push((rname.clone(), ast_sym(rsym, &sp)));
+
+            let in_sym = self.intern_symbol(&format!("__kikko_in_{}_{}", gen_id, r_idx));
+            let opts_sym = self.intern_symbol(&format!("__kikko_opts_{}_{}", gen_id, r_idx));
+            let in_po_sym = self.intern_symbol(&format!("__kikko_in_po_{}_{}", gen_id, r_idx));
+            if let (Some(parse_fn_sym), Some(parse_opts_fn_sym)) = (sym_parse, sym_parse_opts) {
+                let parse_body = ast_call(
                     ast_call(
                         ast_call(
-                            ast_call(ast_sym(parse_fn_sym, &sp), grammar_ref, &sp),
+                            ast_call(ast_sym(parse_fn_sym, &sp), build_grammar_ref(), &sp),
                             ast_str(rname, &sp),
                             &sp,
                         ),
@@ -1450,7 +1452,34 @@ impl Parser {
                     ),
                     ast_sym(in_sym, &sp),
                     &sp,
-                )
+                );
+                parse_fields.push((rname.clone(), ast_lam(in_sym, parse_body, &sp)));
+
+                let parse_opts_body = ast_call(
+                    ast_call(
+                        ast_call(
+                            ast_call(
+                                ast_call(
+                                    ast_sym(parse_opts_fn_sym, &sp),
+                                    ast_sym(opts_sym, &sp),
+                                    &sp,
+                                ),
+                                build_grammar_ref(),
+                                &sp,
+                            ),
+                            ast_str(rname, &sp),
+                            &sp,
+                        ),
+                        ast_sym(rsym, &sp),
+                        &sp,
+                    ),
+                    ast_sym(in_po_sym, &sp),
+                    &sp,
+                );
+                parse_opts_fields.push((
+                    rname.clone(),
+                    ast_lam(opts_sym, ast_lam(in_po_sym, parse_opts_body, &sp), &sp),
+                ));
             } else {
                 let reducers_expr = if reachable_actions.is_empty() {
                     Spanned::new(AST::Base(Base::Record(Vec::new())), sp.clone())
@@ -1472,15 +1501,23 @@ impl Parser {
                     Spanned::new(AST::Base(Base::List(subset)), sp.clone())
                 };
 
-                let reduce_flat_fn = Spanned::new(
-                    AST::Base(Base::Builtin(crate::common::Builtin::GrammarReduceFlat)),
+                let po_sym =
+                    self.intern_symbol(&format!("__kikko_act_po_{}_{}", gen_id, r_idx));
+                let reduce_flat_opts_fn = Spanned::new(
+                    AST::Base(Base::Builtin(
+                        crate::common::Builtin::GrammarReduceFlatOpts,
+                    )),
                     sp.clone(),
                 );
-                ast_call(
+                let po_body = ast_call(
                     ast_call(
                         ast_call(
                             ast_call(
-                                ast_call(reduce_flat_fn, grammar_ref, &sp),
+                                ast_call(
+                                    ast_call(reduce_flat_opts_fn, ast_sym(opts_sym, &sp), &sp),
+                                    build_grammar_ref(),
+                                    &sp,
+                                ),
                                 ast_str(rname, &sp),
                                 &sp,
                             ),
@@ -1490,11 +1527,29 @@ impl Parser {
                         plan_expr,
                         &sp,
                     ),
+                    ast_sym(in_po_sym, &sp),
+                    &sp,
+                );
+                stmts.push(Spanned::new(
+                    AST::Base(Base::assign(
+                        Spanned::new(Pattern::Symbol(po_sym), sp.clone()),
+                        ast_lam(opts_sym, ast_lam(in_po_sym, po_body, &sp), &sp),
+                    )),
+                    sp.clone(),
+                ));
+                parse_opts_fields.push((rname.clone(), ast_sym(po_sym, &sp)));
+
+                let parse_body = ast_call(
+                    ast_call(
+                        ast_sym(po_sym, &sp),
+                        ast_sym(sym_default_opts.unwrap(), &sp),
+                        &sp,
+                    ),
                     ast_sym(in_sym, &sp),
                     &sp,
-                )
-            };
-            parse_fields.push((rname.clone(), ast_lam(in_sym, parse_body, &sp)));
+                );
+                parse_fields.push((rname.clone(), ast_lam(in_sym, parse_body, &sp)));
+            }
         }
 
         let exported_record = Spanned::new(
@@ -1506,6 +1561,10 @@ impl Parser {
                 (
                     "parse".to_string(),
                     Spanned::new(AST::Base(Base::Record(parse_fields)), sp.clone()),
+                ),
+                (
+                    "parse-opts".to_string(),
+                    Spanned::new(AST::Base(Base::Record(parse_opts_fields)), sp.clone()),
                 ),
             ])),
             sp.clone(),

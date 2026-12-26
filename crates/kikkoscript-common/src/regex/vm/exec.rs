@@ -19,9 +19,9 @@ use super::{
         RepeatScanResult,
     },
     ir::{
-        BytecodeModule, GoalDescSpec, GoalFail, GoalSeqItem, LtmScore, MatchSignal, Op, Pc,
-        PosEntry, QuantSpec, RepeatAtom, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT,
-        CALL_FLAG_ZERO_WIDTH,
+        cap_name_id, is_implicit_builtin_cap, BytecodeModule, GoalDescSpec, GoalFail, GoalSeqItem,
+        LtmScore, MatchSignal, Op, Pc, PosEntry, QuantSpec, RepeatAtom, VmRuleArg,
+        CALL_FLAG_NEGATED, CALL_FLAG_SILENT, CALL_FLAG_ZERO_WIDTH,
     },
     ltm::LtmScratch,
     ltm_dfa::{
@@ -760,25 +760,26 @@ impl<'a> Vm<'a> {
             .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
         let root_child_count = u32::try_from(self.s.child_stage.len())
             .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
-        let root_cap_count = u32::try_from(self.s.cap_trail.len())
+        let mut visible_root_caps = 0usize;
+        for &(name_id, cs, ce) in &self.s.cap_trail {
+            if is_implicit_builtin_cap(name_id) {
+                continue;
+            }
+            if cs > u32::MAX as usize || ce > u32::MAX as usize {
+                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+            }
+            visible_root_caps += 1;
+        }
+        let root_cap_count = u32::try_from(visible_root_caps)
             .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
         let total_nodes = 1usize
             .checked_add(self.s.cst_nodes.len())
             .filter(|&n| n <= u32::MAX as usize)
             .ok_or(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
-        let total_caps = self
-            .s
-            .cap_trail
-            .len()
+        let total_caps = visible_root_caps
             .checked_add(self.s.cst_caps.len())
             .filter(|&n| n <= u32::MAX as usize)
             .ok_or(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
-
-        for &(_, cs, ce) in &self.s.cap_trail {
-            if cs > u32::MAX as usize || ce > u32::MAX as usize {
-                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
-            }
-        }
 
         let node_bytes = total_nodes
             .checked_mul(core::mem::size_of::<FlatCstNode>())
@@ -800,6 +801,9 @@ impl<'a> Vm<'a> {
             compacted_items = compacted_items.saturating_add(1);
             if (compacted_items & 63) == 0 {
                 self.tick()?;
+            }
+            if is_implicit_builtin_cap(name_id) {
+                continue;
             }
             out_caps.push(FlatCap {
                 name_id,
@@ -879,9 +883,9 @@ impl<'a> Vm<'a> {
     }
 
     fn push_trace_from_trail(&mut self, kind: TraceEventKind, rule: &str, depth: usize, offset: usize, end: usize, detail: String) -> Result<(), RegexRuntimeError> {
-        let cap_bytes = self.s.cap_trail.iter().fold(0usize, |acc, &(k_id, s, e)| acc.saturating_add(self.module.str_at(k_id).len()).saturating_add(e.saturating_sub(s)).saturating_add(48));
+        let cap_bytes = self.s.cap_trail.iter().filter(|&&(k_id, _, _)| !is_implicit_builtin_cap(k_id)).fold(0usize, |acc, &(k_id, s, e)| acc.saturating_add(self.module.str_at(k_id).len()).saturating_add(e.saturating_sub(s)).saturating_add(48));
         self.charge_alloc(rule.len().saturating_add(detail.len()).saturating_add(cap_bytes).saturating_add(96))?;
-        let captures = self.s.cap_trail.iter().map(|&(k_id, s, e)| (self.module.str_at(k_id).to_string(), self.input[s..e].to_string())).collect();
+        let captures = self.s.cap_trail.iter().filter(|&&(k_id, _, _)| !is_implicit_builtin_cap(k_id)).map(|&(k_id, s, e)| (self.module.str_at(k_id).to_string(), self.input[s..e].to_string())).collect();
         let steps_used = self.steps_used();
         let alloc_bytes = self.alloc_used;
         self.trace.push(TraceEvent { kind, rule: rule.to_string(), depth, offset, end, detail, captures, steps_used, alloc_bytes });
@@ -898,11 +902,14 @@ impl<'a> Vm<'a> {
         cap_start: usize,
     ) -> Result<(), RegexRuntimeError> {
         let slice = &self.s.cap_trail[cap_start..];
-        let cap_bytes = slice.iter().fold(0usize, |acc, &(k_id, s, e)| {
-            acc.saturating_add(self.module.str_at(k_id).len())
-                .saturating_add(e.saturating_sub(s))
-                .saturating_add(48)
-        });
+        let cap_bytes = slice
+            .iter()
+            .filter(|&&(k_id, _, _)| !is_implicit_builtin_cap(k_id))
+            .fold(0usize, |acc, &(k_id, s, e)| {
+                acc.saturating_add(self.module.str_at(k_id).len())
+                    .saturating_add(e.saturating_sub(s))
+                    .saturating_add(48)
+            });
         self.charge_alloc(
             rule.len()
                 .saturating_add(end.saturating_sub(offset))
@@ -911,6 +918,9 @@ impl<'a> Vm<'a> {
         )?;
         let mut captures = BTreeMap::new();
         for &(k_id, s, e) in &self.s.cap_trail[cap_start..] {
+            if is_implicit_builtin_cap(k_id) {
+                continue;
+            }
             captures.insert(
                 self.module.str_at(k_id).to_string(),
                 self.input[s..e].to_string(),
@@ -964,7 +974,7 @@ impl<'a> Vm<'a> {
                 self.tick()?;
             }
             let (k_id, s, e) = self.s.cap_trail[idx];
-            if k_id == name_id {
+            if cap_name_id(k_id) == name_id {
                 return Ok(Some((s, e)));
             }
         }
@@ -1773,10 +1783,11 @@ impl<'a> Vm<'a> {
                 scanned += 1;
                 if (scanned & 63) == 0 { self.tick()?; }
                 let (k_id, s, e) = self.s.cap_trail[idx];
-                if !seen_names.contains(&k_id) {
+                let base_id = cap_name_id(k_id);
+                if !seen_names.contains(&base_id) {
                     let btree_cost = core::mem::size_of::<u32>().saturating_add(24);
                     self.charge_alloc(vec_push_delta_bytes(&lb_caps).saturating_add(btree_cost))?;
-                    seen_names.insert(k_id);
+                    seen_names.insert(base_id);
                     lb_caps.push((k_id, s, e));
                 }
             }
@@ -1965,7 +1976,16 @@ impl<'a> Vm<'a> {
             .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
         let ne_u32 = u32::try_from(node_end)
             .map_err(|_| RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize))?;
-        let cap_count = self.s.cap_trail.len().saturating_sub(cap_start);
+        let mut cap_count = 0usize;
+        for &(k_id, cs, ce) in &self.s.cap_trail[cap_start..] {
+            if is_implicit_builtin_cap(k_id) {
+                continue;
+            }
+            if cs > u32::MAX as usize || ce > u32::MAX as usize {
+                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
+            }
+            cap_count += 1;
+        }
         let child_count = self.s.child_stage.len().saturating_sub(child_start);
         let first_cap = check_u32_idx(self.s.cst_caps.len())?;
         let first_child = check_u32_idx(self.s.cst_child_refs.len())?;
@@ -1978,11 +1998,6 @@ impl<'a> Vm<'a> {
             || first_child.checked_add(child_count_u32).is_none()
         {
             return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
-        }
-        for &(_, cs, ce) in &self.s.cap_trail[cap_start..] {
-            if cs > u32::MAX as usize || ce > u32::MAX as usize {
-                return Err(RegexRuntimeError::OutputLimitExceeded(u32::MAX as usize));
-            }
         }
         let rule_name_id = self.module.rule(s.rid).name_id;
         if trace && self.trace_enabled {
@@ -2006,6 +2021,9 @@ impl<'a> Vm<'a> {
         if cap_count > 0 {
             self.s.cst_caps.reserve(cap_count);
             for &(k_id, cs, ce) in &self.s.cap_trail[cap_start..] {
+                if is_implicit_builtin_cap(k_id) {
+                    continue;
+                }
                 self.s.cst_caps.push(FlatCap {
                     name_id: k_id,
                     start: cs as u32,
@@ -2226,16 +2244,18 @@ impl<'a> Vm<'a> {
     fn exec_named_cap_end(&mut self, pos: usize) -> Result<(), RegexRuntimeError> {
         let entry = self.s.named_open.pop().unwrap();
         let (cap_mark, alias_undo_len) = (self.mark(), self.s.alias_undo.len());
-        for idx in entry.begin_child_len..self.s.child_stage.len() {
-            let nid = self.s.child_stage[idx];
-            if self.s.cst_nodes[nid as usize].alias_id == FLAT_ALIAS_NONE {
-                check_u32_idx(self.s.alias_undo.len())?;
-                let delta = vec_push_delta_bytes(&self.s.alias_undo);
-                if delta > 0 {
-                    self.charge_alloc(delta)?;
+        if !is_implicit_builtin_cap(entry.name_id) {
+            for idx in entry.begin_child_len..self.s.child_stage.len() {
+                let nid = self.s.child_stage[idx];
+                if self.s.cst_nodes[nid as usize].alias_id == FLAT_ALIAS_NONE {
+                    check_u32_idx(self.s.alias_undo.len())?;
+                    let delta = vec_push_delta_bytes(&self.s.alias_undo);
+                    if delta > 0 {
+                        self.charge_alloc(delta)?;
+                    }
+                    self.s.cst_nodes[nid as usize].alias_id = entry.name_id;
+                    self.s.alias_undo.push(nid);
                 }
-                self.s.cst_nodes[nid as usize].alias_id = entry.name_id;
-                self.s.alias_undo.push(nid);
             }
         }
         self.push_cap(entry.name_id, entry.start_pos, pos)?;

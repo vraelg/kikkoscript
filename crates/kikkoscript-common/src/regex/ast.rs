@@ -633,15 +633,15 @@ pub(super) struct StandaloneCompiled {
 /// Immutable compiled Raku-style regular expression (`Data::Regex`).
 #[derive(Clone)]
 pub struct RegexProgram {
-    pub source: String,
-    pub flags: RegexFlags,
+    pub(super) source: String,
+    pub(super) flags: RegexFlags,
     /// Optional `:sym<...>` / `:sym('...')` literal bound for `<sym>` inside `multi` grammar rules.
-    pub sym_literal: Option<String>,
+    pub(super) sym_literal: Option<String>,
     /// Declared named rule parameter list (without leading `$`, e.g., `["delim"]` for `token hclose($delim)`).
-    pub params: Vec<String>,
+    pub(super) params: Vec<String>,
     /// Precomputed flag: `true` if `root` contains any `$0`, `$1`, ... capture backreference
     /// (enables positional capture recording even during `flat_spans` highlight scanning).
-    pub has_backrefs: bool,
+    pub(super) has_backrefs: bool,
     /// Precomputed flag: `true` if `root` contains any `$<name>` named capture backreference
     /// (enables named capture recording even during `flat_spans` highlight scanning).
     pub(super) has_named_backrefs: bool,
@@ -660,7 +660,7 @@ pub struct RegexProgram {
     pub(crate) has_lookbehind: bool,
     /// Precomputed flag: `true` if `root` contains any `RxNode::Lookahead`.
     pub(crate) has_lookahead: bool,
-    pub root: RxNode,
+    pub(super) root: RxNode,
     /// Optional eagerly compiled standalone bytecode cache (when unparameterized and subrule-free).
     pub(super) standalone_bc: Option<Arc<StandaloneCompiled>>,
     /// Conservative lead-byte prefilter for standalone matching and searching.
@@ -705,6 +705,42 @@ impl fmt::Debug for RegexProgram {
 }
 
 impl RegexProgram {
+    /// Returns the original regex pattern source string.
+    #[inline]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Returns the compiled regex flags.
+    #[inline]
+    pub fn flags(&self) -> RegexFlags {
+        self.flags
+    }
+
+    /// Returns the optional `:sym<...>` / `:sym('...')` literal bound for `<sym>`.
+    #[inline]
+    pub fn sym_literal(&self) -> Option<&str> {
+        self.sym_literal.as_deref()
+    }
+
+    /// Returns the declared named rule parameter list (without leading `$`).
+    #[inline]
+    pub fn params(&self) -> &[String] {
+        &self.params
+    }
+
+    /// Returns `true` if this pattern contains any positional capture backreference (`$0`, `$1`, ...).
+    #[inline]
+    pub fn has_backrefs(&self) -> bool {
+        self.has_backrefs
+    }
+
+    /// Returns the compiled regex AST root node.
+    #[inline]
+    pub fn root(&self) -> &RxNode {
+        &self.root
+    }
+
     /// Returns `true` if this pattern contains a `<*>` proto dispatch placeholder.
     pub fn contains_proto_dispatch(&self) -> bool {
         self.has_proto_dispatch
@@ -1414,6 +1450,9 @@ pub struct RuleSchema {
 struct SchemaAcc {
     /// field_name -> (Option<target_rule> where None means conflicting heterogeneous targets, card)
     subrules: alloc::collections::BTreeMap<String, (Option<String>, RuleCard)>,
+    /// target_rule -> card for subrules not yet claimed by an inner `$<alias>=...`
+    /// (mirrors runtime innermost-wins `FlatCstNode.alias_id` assignment).
+    unaliased_subrules: alloc::collections::BTreeMap<String, RuleCard>,
     captures: alloc::collections::BTreeMap<String, RuleCard>,
     has_proto_dispatch: bool,
 }
@@ -1431,6 +1470,14 @@ impl SchemaAcc {
                 }
                 None => {
                     self.subrules.insert(k, (target, card));
+                }
+            }
+        }
+        for (k, card) in other.unaliased_subrules {
+            match self.unaliased_subrules.get_mut(&k) {
+                Some(existing) => *existing = RuleCard::Many,
+                None => {
+                    self.unaliased_subrules.insert(k, card);
                 }
             }
         }
@@ -1454,10 +1501,14 @@ impl SchemaAcc {
             return out;
         }
         let mut sub_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut unaliased_keys: BTreeSet<&str> = BTreeSet::new();
         let mut cap_keys: BTreeSet<&str> = BTreeSet::new();
         for b in branches {
             for k in b.subrules.keys() {
                 sub_keys.insert(k.as_str());
+            }
+            for k in b.unaliased_subrules.keys() {
+                unaliased_keys.insert(k.as_str());
             }
             for k in b.captures.keys() {
                 cap_keys.insert(k.as_str());
@@ -1491,6 +1542,15 @@ impl SchemaAcc {
                 out.subrules.insert(k.to_string(), (final_target, merged_card));
             }
         }
+        for k in unaliased_keys {
+            let cards: Vec<Option<RuleCard>> = branches
+                .iter()
+                .map(|b| b.unaliased_subrules.get(k).copied())
+                .collect();
+            if let Some(merged_card) = RuleCard::alt_all(&cards) {
+                out.unaliased_subrules.insert(k.to_string(), merged_card);
+            }
+        }
         for k in cap_keys {
             let cards: Vec<Option<RuleCard>> =
                 branches.iter().map(|b| b.captures.get(k).copied()).collect();
@@ -1509,6 +1569,11 @@ impl SchemaAcc {
         for (k, (t, c)) in &self.subrules {
             if let Some(sc) = c.scale_quant(min, max) {
                 out.subrules.insert(k.clone(), (t.clone(), sc));
+            }
+        }
+        for (k, c) in &self.unaliased_subrules {
+            if let Some(sc) = c.scale_quant(min, max) {
+                out.unaliased_subrules.insert(k.clone(), sc);
             }
         }
         for (k, c) in &self.captures {
@@ -1556,6 +1621,8 @@ fn extract_node_schema(
             if *cls != BuiltinClass::Ws && grammar_rules.contains(bname) {
                 acc.subrules
                     .insert(bname.to_string(), (Some(bname.to_string()), RuleCard::One));
+                acc.unaliased_subrules
+                    .insert(bname.to_string(), RuleCard::One);
             }
             acc
         }
@@ -1570,6 +1637,7 @@ fn extract_node_schema(
             if !*silent && !*zero_width && !*negated && grammar_rules.contains(name) {
                 acc.subrules
                     .insert(name.clone(), (Some(name.clone()), RuleCard::One));
+                acc.unaliased_subrules.insert(name.clone(), RuleCard::One);
             }
             acc
         }
@@ -1583,26 +1651,23 @@ fn extract_node_schema(
                 .unwrap_or(RuleCard::One);
             inner_acc.captures.insert(alias.clone(), cap_card);
 
-            // If all subrules matched inside `$<alias>=...` target the same rule `R`,
+            // Mirror runtime innermost-wins `FlatCstNode.alias_id` assignment:
+            // inspect only subrules not already claimed by an inner `$<...>=...`.
+            // If all unclaimed subrules inside `$<alias>=...` target the same rule `R`,
             // expose `ctx.<alias>` as a typed field of `R`'s reducer output.
             let mut unique_target: Option<&str> = None;
             let mut homogeneous = true;
             let mut alias_card: Option<RuleCard> = None;
-            for (k, (t, c)) in &inner_acc.subrules {
-                // Only inspect primary unaliased subrule calls inside `inner`.
-                if let Some(target_rule) = t.as_deref() {
-                    if k == target_rule {
-                        match unique_target {
-                            None => unique_target = Some(target_rule),
-                            Some(prev) if prev == target_rule => {}
-                            Some(_) => {
-                                homogeneous = false;
-                                break;
-                            }
-                        }
-                        alias_card = RuleCard::seq(alias_card, Some(*c));
+            for (target_rule, c) in &inner_acc.unaliased_subrules {
+                match unique_target {
+                    None => unique_target = Some(target_rule.as_str()),
+                    Some(prev) if prev == target_rule.as_str() => {}
+                    Some(_) => {
+                        homogeneous = false;
+                        break;
                     }
                 }
+                alias_card = RuleCard::seq(alias_card, Some(*c));
             }
             if homogeneous {
                 if let (Some(target_rule), Some(card)) = (unique_target, alias_card) {
@@ -1623,7 +1688,14 @@ fn extract_node_schema(
                         }
                     }
                 }
+            } else if let Some((existing_target, _)) = inner_acc.subrules.get_mut(alias) {
+                if existing_target.as_deref() != Some(alias.as_str()) {
+                    *existing_target = None;
+                }
             }
+            // All unaliased subrule children matched inside `inner` receive
+            // `alias_id = alias` at runtime and cannot be re-aliased by an outer capture.
+            inner_acc.unaliased_subrules.clear();
             inner_acc
         }
         RxNode::Seq(xs)

@@ -99,7 +99,7 @@ std = mod do
         as-int :: Json -> Option[Int]
         as-int = val -> match val do
             | Json-Int n -> Some n
-            | Json-Num f -> if not (f <= f) do
+            | Json-Num f -> if not (is-finite f) do
                 None
             else
                 match float-to-int-opt f do

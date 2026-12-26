@@ -25,7 +25,7 @@ use super::semantic::{
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
-/// Canonical KK-in-KK highlight grammar source (`grammar:a KK-Highlight do ... end`).
+/// Canonical KK-in-KK highlight grammar source (`grammar KK-Highlight do ... end`).
 pub const KK_HIGHLIGHT_GRAMMAR_SOURCE: &str = include_str!("../kk_highlight.kk");
 
 /// Default step budget per highlighting call (bounds worst-case CPU on broken or
@@ -932,17 +932,17 @@ end ; trailing note
                 .get(name)
                 .expect("evaluated grammar missing rule");
             assert_eq!(
-                direct_prog.flags, eval_prog.flags,
+                direct_prog.flags(), eval_prog.flags(),
                 "flags mismatch for rule `{}`",
                 name
             );
             assert_eq!(
-                direct_prog.sym_literal, eval_prog.sym_literal,
+                direct_prog.sym_literal(), eval_prog.sym_literal(),
                 "sym_literal mismatch for rule `{}`",
                 name
             );
             assert_eq!(
-                direct_prog.params, eval_prog.params,
+                direct_prog.params(), eval_prog.params(),
                 "params mismatch for rule `{}`",
                 name
             );

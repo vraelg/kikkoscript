@@ -48,7 +48,8 @@ impl Fiber {
             | Builtin::GrammarParseSpans
             | Builtin::GrammarParseOpts
             | Builtin::GrammarParseSpansOpts
-            | Builtin::GrammarTrace => self.call_builtin_regex_grammar(builtin, arg, &span),
+            | Builtin::GrammarTrace
+            | Builtin::GrammarTraceOpts => self.call_builtin_regex_grammar(builtin, arg, &span),
 
             Builtin::BytesEmpty
             | Builtin::BytesFromList

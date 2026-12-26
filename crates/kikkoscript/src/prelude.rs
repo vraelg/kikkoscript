@@ -683,10 +683,13 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                     | "ii-format" => {
                         needs.ii = true;
                     }
-                    "grammar" | "actions" | "grammar-trace" | "__grammar-group-made" => {
+                    "grammar" | "actions" | "__grammar-group-made" => {
                         needs.grammar = true;
                     }
-                    s if s.starts_with("grammar-parse") || s.starts_with("__grammar-typed-") => {
+                    s if s.starts_with("grammar-parse")
+                        || s.starts_with("grammar-trace")
+                        || s.starts_with("__grammar-typed-") =>
+                    {
                         needs.grammar = true;
                     }
                     _ => {}

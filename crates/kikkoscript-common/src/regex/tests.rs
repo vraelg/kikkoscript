@@ -5940,12 +5940,13 @@ fn wave12c_r1_b_m1_builtin_assertion_named_backreferences() {
     let toka = RegexFlags { ratchet: true, ascii: true, ..RegexFlags::default() };
     let opts = GrammarOptions::default();
 
-    // Standalone built-in assertion backreferences without custom grammar overrides.
+    // Standalone built-in assertion backreferences without custom grammar overrides
+    // match accurately while keeping user-facing `captures` clean of implicit builtin tags.
     let rx_ident = RegexProgram::compile("<ident> '=' $<ident>", a).unwrap();
     let mut b = 100_000usize;
     let m_id = rx_ident.find_first("foo=foo", &mut b).unwrap().expect("ident backref match");
     assert_eq!(m_id.text, "foo=foo");
-    assert_eq!(m_id.captures.get("ident").map(String::as_str), Some("foo"));
+    assert!(m_id.captures.is_empty());
     let mut b2 = 100_000usize;
     assert!(rx_ident.find_first("foo=bar", &mut b2).unwrap().is_none());
 
@@ -5953,7 +5954,7 @@ fn wave12c_r1_b_m1_builtin_assertion_named_backreferences() {
     let mut b3 = 100_000usize;
     let m_dig = rx_digit.find_first("5-5", &mut b3).unwrap().expect("digit backref match");
     assert_eq!(m_dig.text, "5-5");
-    assert_eq!(m_dig.captures.get("digit").map(String::as_str), Some("5"));
+    assert!(m_dig.captures.is_empty());
     let mut b4 = 100_000usize;
     assert!(rx_digit.find_first("5-6", &mut b4).unwrap().is_none());
 
@@ -6029,4 +6030,127 @@ fn wave12c_r1_b_m1_builtin_assertion_named_backreferences() {
         assert_eq!(s1, s2, "FLAT DFA vs no-DFA mismatch on `{hay}`");
         assert_eq!(s1, s3, "FLAT DFA vs uncompiled mismatch on `{hay}`");
     }
+}
+
+#[test]
+fn wave12d_p2_encapsulation_nested_alias_schema_conj_pos_backref_and_implicit_cap() {
+    use alloc::collections::BTreeSet;
+
+    let a = RegexFlags { ascii: true, ..RegexFlags::default() };
+
+    // 1. KK2-P2-01: RegexProgram `&self` accessors expose metadata cleanly.
+    let prog = RegexProgram::compile_full("(<alpha>+) $0", a, Some("kw"), &[String::from("delim")])
+        .expect("compile_full");
+    assert_eq!(prog.source(), "(<alpha>+) $0");
+    assert_eq!(prog.flags(), a);
+    assert_eq!(prog.sym_literal(), Some("kw"));
+    assert_eq!(prog.params(), &[String::from("delim")]);
+    assert!(prog.has_backrefs());
+    assert!(matches!(prog.root(), RxNode::Seq(_)));
+
+    // 2. KK2-P1-06: Nested named captures mirror runtime innermost-wins aliasing.
+    let rules: BTreeSet<String> = ["expr", "a", "b"].into_iter().map(String::from).collect();
+    let nested_only = RegexProgram::compile("$<outer>=[ $<inner>=<expr> ]", a).unwrap();
+    let s1 = nested_only.extract_rule_schema(&rules);
+    assert_eq!(s1.subrules.get("inner"), Some(&(String::from("expr"), RuleCard::One)));
+    assert_eq!(s1.subrules.get("expr"), Some(&(String::from("expr"), RuleCard::One)));
+    assert!(!s1.subrules.contains_key("outer"));
+    assert_eq!(s1.captures.get("outer"), Some(&RuleCard::One));
+    assert_eq!(s1.captures.get("inner"), Some(&RuleCard::One));
+
+    let nested_plus_unaliased = RegexProgram::compile("$<outer>=[ $<inner>=<a> <b> ]", a).unwrap();
+    let s2 = nested_plus_unaliased.extract_rule_schema(&rules);
+    assert_eq!(s2.subrules.get("inner"), Some(&(String::from("a"), RuleCard::One)));
+    assert_eq!(s2.subrules.get("outer"), Some(&(String::from("b"), RuleCard::One)));
+    assert_eq!(s2.subrules.get("a"), Some(&(String::from("a"), RuleCard::One)));
+    assert_eq!(s2.subrules.get("b"), Some(&(String::from("b"), RuleCard::One)));
+
+    let nested_alt_partial = RegexProgram::compile("$<outer>=[ $<inner>=<a> | <a> ]", a).unwrap();
+    let s3 = nested_alt_partial.extract_rule_schema(&rules);
+    assert_eq!(s3.subrules.get("inner"), Some(&(String::from("a"), RuleCard::ZeroOrOne)));
+    assert_eq!(s3.subrules.get("outer"), Some(&(String::from("a"), RuleCard::ZeroOrOne)));
+    assert_eq!(s3.subrules.get("a"), Some(&(String::from("a"), RuleCard::One)));
+
+    // 3. KK2-P2-02: Positional backrefs are isolated across unordered `&` branches
+    //    while distinct branches allocate disjoint slots visible after the conjunction.
+    assert!(
+        RegexProgram::compile("('a'+?) & $0", a).is_err(),
+        "`('a'+?) & $0` must be rejected at parse time"
+    );
+    assert!(
+        RegexProgram::compile("('a') & [ ('b') $0 ]", a).is_err(),
+        "sibling `&` branch must not see `$0` bound in another branch"
+    );
+    assert!(
+        RegexProgram::compile("'(' ~ (')') $0", a).is_err(),
+        "goal body must not see positional capture bound inside closing goal"
+    );
+    let rx_conj_distinct = RegexProgram::compile("[ ('a'+) & ('a'+) ] '-' $0 '-' $1", a)
+        .expect("distinct `&` slots after conjunction");
+    let mut b = 100_000usize;
+    let m_conj = rx_conj_distinct
+        .find_first("aa-aa-aa", &mut b)
+        .unwrap()
+        .expect("conj distinct slots match");
+    assert_eq!(m_conj.text, "aa-aa-aa");
+    assert_eq!(
+        m_conj.pos,
+        vec![Some(String::from("aa")), Some(String::from("aa"))]
+    );
+    let rx_conj_self = RegexProgram::compile("('a' 'a') & [ ('a') $1 ]", a)
+        .expect("branch-local positional backref in second `&` branch");
+    let mut b_self = 100_000usize;
+    assert_eq!(
+        rx_conj_self.find_first("aa", &mut b_self).unwrap().map(|m| m.text),
+        Some(String::from("aa"))
+    );
+    let rx_seq_conj = RegexProgram::compile("('a'+?) && $0", a)
+        .expect("sequential `&&` may still reference earlier `$0`");
+    let mut b_seq = 100_000usize;
+    assert_eq!(
+        rx_seq_conj.find_first("aa", &mut b_seq).unwrap().map(|m| m.text),
+        Some(String::from("a"))
+    );
+
+    // 4. KK2-P2-04: Explicit `$<digit>='x'` stays intact in user-facing captures while
+    //    bare `<digit>` satisfies `$<digit>` without leaking into `RegexMatch`, `SpanNode`,
+    //    `FlatCst`, or `TraceEvent` captures, and `disasm` formats cleanly.
+    let rx_mixed = RegexProgram::compile("$<digit>='x' <digit> '-' $<digit>", a).unwrap();
+    let mut b_mix = 100_000usize;
+    let m_mix = rx_mixed
+        .find_first("x5-5", &mut b_mix)
+        .unwrap()
+        .expect("mixed explicit + implicit builtin backref");
+    assert_eq!(m_mix.text, "x5-5");
+    assert_eq!(m_mix.captures.get("digit").map(String::as_str), Some("x"));
+    assert_eq!(m_mix.captures.len(), 1);
+    let mut b_mix2 = 100_000usize;
+    assert!(rx_mixed.find_first("x5-6", &mut b_mix2).unwrap().is_none());
+
+    let mut g = BTreeMap::new();
+    g.insert("top".to_string(), Arc::new(rx_mixed.clone()));
+    g.insert(
+        "bare".to_string(),
+        Arc::new(RegexProgram::compile("<digit> '-' $<digit>", a).unwrap()),
+    );
+    let cg = CompiledGrammar::compile(g).unwrap();
+    let disasm = cg.disassemble_rule("bare").expect("disasm bare");
+    assert!(disasm.contains("implicit"));
+    let mut tb = 100_000usize;
+    let (res_bare, trace_bare) =
+        cg.parse_spans_traced("bare", "7-7", GrammarOptions::default(), &mut tb, true);
+    let bare_node = res_bare.expect("bare grammar match");
+    assert!(bare_node.captures.is_empty());
+    assert!(bare_node.captures_all.is_empty());
+    assert!(trace_bare.iter().all(|ev| ev.captures.is_empty()));
+
+    let mut tb2 = 100_000usize;
+    let (res_top, trace_top) =
+        cg.parse_spans_traced("top", "x7-7", GrammarOptions::default(), &mut tb2, true);
+    let top_node = res_top.expect("top grammar match");
+    assert_eq!(top_node.captures.get("digit"), Some(&(0, 1)));
+    assert_eq!(top_node.captures_all.get("digit"), Some(&vec![(0, 1)]));
+    assert!(trace_top.iter().any(|ev| {
+        ev.kind == TraceEventKind::Match && ev.captures.get("digit").map(String::as_str) == Some("x")
+    }));
 }

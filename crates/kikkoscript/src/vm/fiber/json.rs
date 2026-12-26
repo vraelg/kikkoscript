@@ -1216,10 +1216,12 @@ fn stringify_value_inner(val: &JsonValue, pretty: bool) -> String {
                     let _ = write!(out, "{}", n);
                 }
                 JsonValue::Float(f) => {
-                    if f.is_finite() {
-                        let _ = write!(out, "{}", f);
-                    } else {
+                    if !f.is_finite() {
                         out.push_str("null");
+                    } else if *f == 0.0 {
+                        out.push('0');
+                    } else {
+                        let _ = write!(out, "{}", f);
                     }
                 }
                 JsonValue::Str(s) => {

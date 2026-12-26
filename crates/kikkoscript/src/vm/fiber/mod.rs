@@ -639,7 +639,7 @@ pub(crate) fn estimate_data_heap_bytes(
                 charge_or_fail!(v.len().saturating_mul(core::mem::size_of::<f64>()));
             }
             Data::Regex(rx) => {
-                charge_or_fail!(rx.source.len().saturating_add(core::mem::size_of::<Data>()));
+                charge_or_fail!(rx.source().len().saturating_add(core::mem::size_of::<Data>()));
             }
             Data::Rat(_) => {
                 charge_or_fail!(core::mem::size_of::<crate::common::Rat>());

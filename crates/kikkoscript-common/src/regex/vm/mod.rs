@@ -29,7 +29,7 @@ pub(super) use ir::BytecodeModule;
 
 use atoms::{next_unit_end_budgeted, tick_budget, tick_budget_n};
 use exec::{is_rule_transparent, Vm, VmLimits, VmMode};
-use ir::MatchSignal;
+use ir::{is_implicit_builtin_cap, MatchSignal};
 use ltm_dfa::DirectProtoExec;
 use crate::regex::{
     compiled::FirstSet,
@@ -191,7 +191,13 @@ fn extract_standalone_spans<'m>(
 ) -> Result<StandaloneSpanMatch<'m>, RegexRuntimeError> {
     let (m_start, m_end) = vm.effective_match_bounds(start, end);
     let pos_slots = vm.materialize_top_pos_slots()?;
-    let cap_trail = vm.s.cap_trail.drain(..).map(|(k_id, s, e)| (module.str_at(k_id), s, e)).collect();
+    let cap_trail = vm
+        .s
+        .cap_trail
+        .drain(..)
+        .filter(|&(k_id, _, _)| !is_implicit_builtin_cap(k_id))
+        .map(|(k_id, s, e)| (module.str_at(k_id), s, e))
+        .collect();
     Ok(StandaloneSpanMatch { raw_end: end, m_start, m_end, pos_slots, cap_trail })
 }
 

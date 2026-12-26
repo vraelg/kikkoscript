@@ -1895,7 +1895,7 @@ mod tests {
     fn interface_summary_records_schema_v3_and_exported_grammars() {
         let calc = Module::from_parts(
             Source::named(
-                "@pub { Calc }\ngrammar:a Calc do\n    token num { \\d+ }\nend\n",
+                "@pub { Calc }\ngrammar Calc do\n    token:a num { \\d+ }\nend\n",
                 "src/calc.kk",
             ),
             vec![],

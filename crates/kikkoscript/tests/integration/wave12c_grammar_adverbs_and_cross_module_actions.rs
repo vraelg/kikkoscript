@@ -1,5 +1,6 @@
 //! Wave 12C Phase 1B (`KK-P2-02`) integration tests:
-//! - Grammar-level adverbs (`grammar:a`, `grammar:a:i`, anonymous `grammar:a do`)
+//! - Per-rule adverbs (`token:a`, `rule:a`, `regex:a`, `token:a:i`, `proto token:a`, `multi token:a`)
+//!   and rejection of retired grammar-header adverbs (`grammar:a`, `grammar:a:i`, `grammar:a do`)
 //! - Cross-module `actions Name for Grammar` & dotted `actions Name for a.b.Grammar`
 //!   across separate compilation, `ModuleCache` hits, monolithic compilation,
 //!   `@pub` privacy/renaming/re-exports, nested inline `mod`, `..mod.Base` spread,
@@ -32,16 +33,16 @@ fn mk_mod(name: &str, code: &str) -> Module {
 }
 
 #[test]
-fn grammar_level_ascii_adverb_applies_to_all_rules_and_rejects_non_ascii() {
+fn per_rule_ascii_adverb_applies_to_rules_and_rejects_non_ascii() {
     let code = r#"
-;; ASCII-only grammar via header `:a` without per-rule `:a`
-grammar:a Ascii-Tokens do
-    token num { \d+ }
-    token word { \w+ }
-    rule pair { <num> <word> }
-    regex spaced { \s+ }
-    proto token lit { <*> }
-    multi token lit:sym<digits> { \d+ }
+;; ASCII-only grammar rules via per-rule `:a`
+grammar Ascii-Tokens do
+    token:a num { \d+ }
+    token:a word { \w+ }
+    rule:a pair { <num> <word> }
+    regex:a spaced { \s+ }
+    proto token:a lit { <*> }
+    multi token:a lit:sym<digits> { \d+ }
 end
 
 ;; Default Unicode grammar for contrast
@@ -90,11 +91,11 @@ end
 }
 
 #[test]
-fn grammar_level_adverbs_anonymous_chained_and_error_cases() {
-    // 1. Anonymous `grammar:a do ... end` works both directly and with `actions`.
+fn per_rule_adverbs_work_and_grammar_header_adverbs_are_rejected() {
+    // 1. Anonymous `grammar do ... end` with per-rule `token:a` works directly and with `actions`.
     let anon_code = r#"
-g = grammar:a do
-    token num { \d+ }
+g = grammar do
+    token:a num { \d+ }
 end
 
 actions Eval for g do
@@ -120,11 +121,11 @@ end
         )
     );
 
-    // 2. Chained `grammar:a:i` combines ASCII mode with case-insensitivity.
+    // 2. Chained per-rule `token:a:i` combines ASCII mode with case-insensitivity.
     let chained_code = r#"
-grammar:a:i Header do
-    token kw { 'hello' }
-    token num { \d+ }
+grammar Header do
+    token:a:i kw { 'hello' }
+    token:a num { \d+ }
 end
 
 ok-of = r -> match r do
@@ -152,49 +153,62 @@ end
         )
     );
 
-    // 3. Unknown grammar adverb fails at lex/parse with clear error.
-    let err_bogus = typecheck_with_prelude(Source::source(
+    // 3. Grammar-header adverbs (`grammar:a`, `grammar:a:i`, `grammar:a do`,
+    //    `grammar:bogus`, `grammar :a`) fail cleanly with zero migration hints.
+    for bad_src in [
+        "grammar:a Calc do\n    token num { \\d+ }\nend\n1\n",
+        "grammar:a Calc do\n    token x { 'a' }\nend\n1\n",
+        "grammar:a:i Header do\n    token kw { 'hello' }\nend\n1\n",
+        "g = grammar:a do\n    token num { \\d+ }\nend\n1\n",
         "grammar:bogus Bad do\n    token x { 'a' }\nend\n1\n",
+        "grammar :a Bad do\n    token x { 'a' }\nend\n1\n",
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err("grammar-header adverb must be rejected");
+        let msg = err.to_string();
+        assert!(!msg.is_empty(), "expected diagnostic for rejected header");
+        let lower = msg.to_lowercase();
+        for forbidden in ["deprecated", "removed", "migrated", "instead", "token:a"] {
+            assert!(
+                !lower.contains(forbidden),
+                "unexpected migration hint `{forbidden}` in diagnostic: {msg}"
+            );
+        }
+    }
+
+    // 4. Unknown per-rule adverb still fails at lex with a clear adverb error.
+    let err_rule_bogus = typecheck_with_prelude(Source::source(
+        "grammar Bad do\n    token:bogus x { 'a' }\nend\n1\n",
     ))
-    .expect_err("unknown grammar adverb must be rejected");
-    let msg = err_bogus.to_string();
+    .expect_err("unknown per-rule adverb must be rejected");
+    let msg = err_rule_bogus.to_string();
     assert!(
         msg.contains("bogus") || msg.contains("adverb") || msg.contains("flag"),
         "expected unknown adverb diagnostic, got: {msg}"
     );
 
-    // 4. Whitespace-separated `grammar :a Name do ... end` must NOT parse as grammar adverb.
-    let err_spaced = typecheck_with_prelude(Source::source(
-        "grammar :a Bad do\n    token x { 'a' }\nend\n1\n",
-    ))
-    .expect_err("whitespace-separated grammar adverb must be rejected");
-    assert!(
-        !err_spaced.to_string().is_empty(),
-        "expected error message for spaced grammar adverb"
-    );
-
-    // 5. Formatter idempotency for grammar:a, grammar:a:i, and dotted actions.
+    // 5. Formatter idempotency for per-rule adverbs and dotted actions.
     let fmt_src = "\
-grammar:a Calc do
-    token num { \\d+ }
-    rule sum { <num> '+' <num> }
+grammar Calc do
+    token:a num { \\d+ }
+    rule:a sum { <num> '+' <num> }
 end
 
-grammar:a:i Kw do
-    token kw { 'ok' }
+grammar Kw do
+    token:a:i kw { 'ok' }
 end
 
-anon = grammar:a do
-    token x { \\w+ }
+anon = grammar do
+    token:a x { \\w+ }
 end
 
 actions Eval for calc.Calc do
     num = ctx -> ctx.text
 end
 ";
-    let once = format_source(fmt_src).expect("format grammar adverbs");
-    let twice = format_source(&once).expect("reformat grammar adverbs");
-    assert_eq!(once, fmt_src, "canonical grammar:a source must format verbatim");
+    let once = format_source(fmt_src).expect("format per-rule adverbs");
+    let twice = format_source(&once).expect("reformat per-rule adverbs");
+    assert_eq!(once, fmt_src, "canonical per-rule adverb source must format verbatim");
     assert_eq!(once, twice, "formatting must be idempotent");
 }
 
@@ -205,9 +219,9 @@ fn cross_module_actions_import_forms_and_cache_hits() {
         r#"
 @pub { Calc }
 
-grammar:a Calc do
-    token num { \d+ }
-    rule expr { <num> '+' <num> }
+grammar Calc do
+    token:a num { \d+ }
+    rule:a expr { <num> '+' <num> }
 end
 "#,
     );
@@ -498,8 +512,8 @@ Bad.parse.num "1"
         r#"
 @pub { Num-G }
 
-grammar:a Num-G do
-    token num { \d+ }
+grammar Num-G do
+    token:a num { \d+ }
 end
 "#,
     );
@@ -556,8 +570,8 @@ inner = mod do
         token h { 'h' }
     end
 
-    grammar:a Calc do
-        token num { \d+ }
+    grammar Calc do
+        token:a num { \d+ }
     end
 end
 "#,
@@ -578,9 +592,9 @@ actions Sub for inner.Calc do
 end
 
 ;; Cross-module grammar spread inheriting `num` from `pkg.inner.Calc`
-grammar:a Extended do
+grammar Extended do
     ..pkg.inner.Calc
-    rule pair { <num> ':' <num> }
+    rule:a pair { <num> ':' <num> }
 end
 
 actions Ext-Eval for Extended do
@@ -776,9 +790,9 @@ fn session_persists_grammars_and_modules_across_prompts_with_rollback_and_evicti
     // Prompt 1: define ASCII grammar.
     sess.eval_str(
         r#"
-grammar:a Calc do
-    token num { \d+ }
-    rule add { <num> '+' <num> }
+grammar Calc do
+    token:a num { \d+ }
+    rule:a add { <num> '+' <num> }
 end
 "#,
     )
@@ -931,19 +945,19 @@ end
 }
 
 #[test]
-fn cross_module_proto_multi_actions_and_macro_export_with_grammar_adverb() {
+fn cross_module_proto_multi_actions_and_macro_export_with_rule_adverbs() {
     // 1. Cross-module `proto`/`multi` `:sym<...>` grammar auto-dispatches in consumer `actions`,
-    //    and a macro in the same module auto-qualifies `grammar:a Expr` via
+    //    and a macro in the same module auto-qualifies `grammar Expr` via
     //    `collect_module_runtime_exports` even when the consumer does not import `Expr`.
     let expr_mod = mk_mod(
         "expr",
         r#"
 @pub { Expr, parse-num }
 
-grammar:a Expr do
-    proto token lit { <*> }
-    multi token lit:sym<int> { \d+ }
-    multi token lit:sym<word> { <[a..z]>+ }
+grammar Expr do
+    proto token:a lit { <*> }
+    multi token:a lit:sym<int> { \d+ }
+    multi token:a lit:sym<word> { <[a..z]>+ }
 end
 
 macro parse-num = [s] -> quote do
@@ -1040,19 +1054,19 @@ fn chained_assignment_preserves_grammar_and_module_schemas() {
     // prior schema.
     let code = r#"
 ;; 1. Unparenthesized, parenthesized, and double-parenthesized chained grammar assignments
-a = b = grammar:a do
-    token num { \d+ }
+a = b = grammar do
+    token:a num { \d+ }
 end
-c = (d = grammar:a do
-    token num { \d+ }
+c = (d = grammar do
+    token:a num { \d+ }
 end)
-e = ((f = grammar:a do
-    token num { \d+ }
+e = ((f = grammar do
+    token:a num { \d+ }
 end))
 
 ;; 2. Direct parenthesized anonymous grammar and named grammar in assignment RHS
-g-paren = ((grammar:a do
-    token num { \d+ }
+g-paren = ((grammar do
+    token:a num { \d+ }
 end))
 g-outer = grammar G0 do
     token num { \d+ }
@@ -1061,14 +1075,14 @@ end
 ;; 3. Chained inline module assignments (unparenthesized and parenthesized)
 m1 = m2 = mod do
     @pub { G }
-    grammar:a G do
-        token num { \d+ }
+    grammar G do
+        token:a num { \d+ }
     end
 end
 m3 = (m4 = mod do
     @pub { G }
-    grammar:a G do
-        token num { \d+ }
+    grammar G do
+        token:a num { \d+ }
     end
 end)
 
@@ -1308,8 +1322,8 @@ use-g 1
     //    and match arms shadow `g` locally.
     let restored = eval_script(
         r#"
-grammar:a g do
-    token num { \d+ }
+grammar g do
+    token:a num { \d+ }
 end
 
 f = g -> g + 1
@@ -1352,8 +1366,8 @@ fn session_decl_sources_replay_survives_grammar_shadowing_and_redefinition() {
     // Prompt 1: define grammar `g`.
     sess.eval_str(
         r#"
-grammar:a g do
-    token num { \d+ }
+grammar g do
+    token:a num { \d+ }
 end
 "#,
     )

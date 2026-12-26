@@ -2,9 +2,9 @@ use crate::{
     common::{
         Builtin, Data, RecordData, SharedString, Span, KKSTR_INLINE_CAP,
         regex::{
-            CompiledGrammar, FlatCap, FlatCst, FlatCstNode, GrammarOptions,
-            ParseError, ParseErrorKind, RegexMatch, RegexRuntimeError, RuleCard, RuleId, SpanNode,
-            TraceEvent, DEFAULT_MAX_RULE_DEPTH, FLAT_ALIAS_NONE,
+            format_found_at, line_col_at, CompiledGrammar, FlatCap, FlatCst, FlatCstNode,
+            GrammarOptions, ParseError, ParseErrorKind, RegexMatch, RegexRuntimeError, RuleCard,
+            RuleId, SpanNode, TraceEvent, DEFAULT_MAX_RULE_DEPTH, FLAT_ALIAS_NONE,
         },
         sync::lock_unpoisoned,
     },
@@ -305,24 +305,33 @@ fn parse_error_to_data_with_bytes(err: ParseError) -> (Data, usize) {
     (Data::record(fields), est)
 }
 
-fn make_cst_mismatch_data(start_rule: &str, message: &str) -> (Data, usize) {
+fn make_cst_mismatch_data(
+    rule_name: &str,
+    offset: usize,
+    input: &str,
+    message: &str,
+) -> (Data, usize) {
     const PARSE_ERROR_KEY_BYTES: usize = 50;
+    let safe_off = offset.min(input.len());
+    let (line, col) = line_col_at(input, safe_off);
+    let found = format_found_at(input, safe_off);
     let est = 9usize
         .saturating_mul(core::mem::size_of::<Data>() + 24)
         .saturating_add(PARSE_ERROR_KEY_BYTES)
         .saturating_add(str_heap_cost("cst-mismatch"))
-        .saturating_add(str_heap_cost(start_rule))
+        .saturating_add(str_heap_cost(rule_name))
+        .saturating_add(str_heap_cost(&found))
         .saturating_add(str_heap_cost(message));
     let mut fields = BTreeMap::new();
-    fields.insert(String::from("col"), Data::Integer(1));
+    fields.insert(String::from("col"), Data::Integer(col as i64));
     fields.insert(String::from("committed"), Data::Boolean(false));
     fields.insert(String::from("expected"), Data::empty_list_shared());
-    fields.insert(String::from("found"), Data::string(""));
+    fields.insert(String::from("found"), Data::string(found));
     fields.insert(String::from("kind"), Data::string("cst-mismatch"));
-    fields.insert(String::from("line"), Data::Integer(1));
+    fields.insert(String::from("line"), Data::Integer(line as i64));
     fields.insert(String::from("message"), Data::string(message));
-    fields.insert(String::from("offset"), Data::Integer(0));
-    fields.insert(String::from("rule"), Data::string(start_rule));
+    fields.insert(String::from("offset"), Data::Integer(safe_off as i64));
+    fields.insert(String::from("rule"), Data::string(rule_name));
     (Data::record(fields), est)
 }
 
@@ -432,6 +441,7 @@ pub(in super::super) fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, s
 /// for ordinary parse misses (`"No-Match"`).
 fn grammar_fatal_err_to_outcome(
     err: ParseError,
+    max_bytes: usize,
     max_out: usize,
     op: &str,
     span: &Span,
@@ -450,6 +460,11 @@ fn grammar_fatal_err_to_outcome(
         )),
         ParseErrorKind::MaxDepth => Some(regex_err_to_outcome(
             RegexRuntimeError::MaxDepthExceeded,
+            op,
+            span,
+        )),
+        ParseErrorKind::InputTooLarge => Some(regex_err_to_outcome(
+            RegexRuntimeError::InputTooLarge(max_bytes),
             op,
             span,
         )),
@@ -633,6 +648,7 @@ struct ReduceFrame {
 /// `restart`, and `mut` captures.
 #[derive(Debug)]
 pub(in super::super) struct GrammarReduceState {
+    op: &'static str,
     cg: Arc<CompiledGrammar>,
     cst: Arc<FlatCst>,
     input: SharedString,
@@ -1351,10 +1367,30 @@ impl Fiber {
         Ok((res.map_err(|b| *b), trace))
     }
 
+    /// Unified dispatch entry point for `Builtin::GrammarReduceFlat` (`with_opts = false`)
+    /// and `Builtin::GrammarReduceFlatOpts` (`with_opts = true`) so `exec_call_n`
+    /// avoids duplicating stack slots across both branches in debug builds.
+    #[inline(never)]
+    pub(in super::super) fn start_grammar_reduce_flat_dispatch(
+        &mut self,
+        with_opts: bool,
+        args: Vec<Data>,
+        base_frame: usize,
+        over_apply: Option<(u8, Option<usize>)>,
+        span: &Span,
+    ) -> Result<GrammarReduceStep, Trace> {
+        if with_opts {
+            self.start_grammar_reduce_flat_opts(args, base_frame, over_apply, span)
+        } else {
+            self.start_grammar_reduce_flat(args, base_frame, over_apply, span)
+        }
+    }
+
     /// Entry point for compiler-internal `Builtin::GrammarReduceFlat`: validates
     /// all 5 arguments fail-closed, parses directly into `Arc<FlatCst>`, compiles
     /// the dense per-rule action plan, and drives iterative post-order reduction.
-    pub(in super::super) fn start_grammar_reduce_flat(
+    #[inline(never)]
+    fn start_grammar_reduce_flat(
         &mut self,
         args: Vec<Data>,
         base_frame: usize,
@@ -1370,6 +1406,73 @@ impl Fiber {
                 &format!("`{}` expects exactly 5 arguments", op),
             ));
         };
+        self.start_grammar_reduce_flat_inner(
+            op,
+            GrammarOptions::default(),
+            false,
+            g_data,
+            start_data,
+            reducers_data,
+            plan_data,
+            input_data,
+            base_frame,
+            over_apply,
+            span,
+        )
+    }
+
+    /// Entry point for compiler-internal `Builtin::GrammarReduceFlatOpts`: validates
+    /// `Grammar-Opts` plus all 5 reduction arguments fail-closed, parses directly into
+    /// `Arc<FlatCst>` under caller-specified `max-depth` / `max-steps` / `max-bytes`,
+    /// and drives iterative post-order reduction.
+    #[inline(never)]
+    fn start_grammar_reduce_flat_opts(
+        &mut self,
+        args: Vec<Data>,
+        base_frame: usize,
+        over_apply: Option<(u8, Option<usize>)>,
+        span: &Span,
+    ) -> Result<GrammarReduceStep, Trace> {
+        let op = Builtin::GrammarReduceFlatOpts.name();
+        let Ok([opts_data, g_data, start_data, reducers_data, plan_data, input_data]) =
+            <[Data; 6]>::try_from(args)
+        else {
+            return Err(type_err(
+                span,
+                &format!("`{}` expects exactly 6 arguments", op),
+            ));
+        };
+        let opts = extract_grammar_opts(opts_data, op, &|msg| type_err(span, msg))?;
+        self.start_grammar_reduce_flat_inner(
+            op,
+            opts,
+            true,
+            g_data,
+            start_data,
+            reducers_data,
+            plan_data,
+            input_data,
+            base_frame,
+            over_apply,
+            span,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_grammar_reduce_flat_inner(
+        &mut self,
+        op: &'static str,
+        mut opts: GrammarOptions,
+        has_opts: bool,
+        g_data: Data,
+        start_data: Data,
+        reducers_data: Data,
+        plan_data: Data,
+        input_data: Data,
+        base_frame: usize,
+        over_apply: Option<(u8, Option<usize>)>,
+        span: &Span,
+    ) -> Result<GrammarReduceStep, Trace> {
         let start_rule_ref = expect_str_ref(span, &start_data, op)?;
         self.charge_bytes(start_rule_ref.len())?;
         let start_rule = start_rule_ref.to_string();
@@ -1655,16 +1758,16 @@ impl Fiber {
         drop(seen_rules);
 
         // Parse directly into compact `FlatCst` via the shared weak-keyed Host cache.
-        let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
+        let step_cap = if has_opts {
+            opts.max_steps = opts.max_steps.min(MAX_GRAMMAR_OPT_STEPS);
+            opts.max_steps
+        } else {
+            5_000_000
+        };
+        let (outer_cap, init_budget) = self.take_op_step_budget(step_cap);
         let mut budget = init_budget;
         let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-        let opts = GrammarOptions {
-            max_depth: DEFAULT_MAX_RULE_DEPTH,
-            max_steps: budget,
-            max_bytes: usize::MAX,
-            max_alloc_bytes: max_out,
-            ..GrammarOptions::default()
-        };
+        opts.max_alloc_bytes = max_out;
         let parse_res = self.parse_grammar_flat_cached(
             g_data,
             &start_rule,
@@ -1903,6 +2006,7 @@ impl Fiber {
 
         let root_idx = flat_cst.root as usize;
         let state = Box::new(GrammarReduceState {
+            op,
             cg,
             cst: Arc::new(flat_cst),
             input: input_ss,
@@ -1914,6 +2018,20 @@ impl Fiber {
             span: span.clone(),
         });
         self.drive_grammar_reduce(base_frame, state, None, over_apply)
+    }
+
+    fn finish_cst_mismatch(
+        &mut self,
+        rule_name: &str,
+        offset: usize,
+        input: &str,
+        message: &str,
+    ) -> Result<GrammarReduceStep, Trace> {
+        let safe_off = offset.min(input.len());
+        self.charge_work_steps(safe_off / 64)?;
+        let (err_data, err_bytes) = make_cst_mismatch_data(rule_name, safe_off, input, message);
+        self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
+        Ok(GrammarReduceStep::Finished(Data::label("Err", err_data)))
     }
 
     /// Resumes the top `PromptKind::GrammarReduce` prompt anchored at the current
@@ -1961,12 +2079,12 @@ impl Fiber {
                 let mut proto_hops = 0usize;
                 loop {
                     let Some(node) = state.cst.nodes.get(node_idx).copied() else {
-                        let (err_data, err_bytes) = make_cst_mismatch_data(
+                        return self.finish_cst_mismatch(
                             &state.start_rule,
+                            0,
+                            state.input.as_str(),
                             "Invalid CST node index during flat reduction",
                         );
-                        self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
-                        return Ok(GrammarReduceStep::Finished(Data::label("Err", err_data)));
                     };
                     let rid = node.rule_id as usize;
                     let plan = state
@@ -1990,53 +2108,57 @@ impl Fiber {
                         CompiledRulePlan::ProtoAuto { allowed_variants } => {
                             proto_hops += 1;
                             if proto_hops > state.cst.nodes.len().max(1) {
-                                let rname = state.cg.rule_name(RuleId(node.rule_id)).unwrap_or("");
-                                let (err_data, err_bytes) = make_cst_mismatch_data(
-                                    &state.start_rule,
+                                let rname = state
+                                    .cg
+                                    .rule_name(RuleId(node.rule_id))
+                                    .unwrap_or(&state.start_rule);
+                                return self.finish_cst_mismatch(
+                                    rname,
+                                    node.start as usize,
+                                    state.input.as_str(),
                                     &format!("Proto rule `{}` cyclic dispatch", rname),
                                 );
-                                self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
-                                return Ok(GrammarReduceStep::Finished(Data::label(
-                                    "Err", err_data,
-                                )));
                             }
                             if node.child_count == 0 {
-                                let rname = state.cg.rule_name(RuleId(node.rule_id)).unwrap_or("");
-                                let (err_data, err_bytes) = make_cst_mismatch_data(
-                                    &state.start_rule,
+                                let rname = state
+                                    .cg
+                                    .rule_name(RuleId(node.rule_id))
+                                    .unwrap_or(&state.start_rule);
+                                return self.finish_cst_mismatch(
+                                    rname,
+                                    node.start as usize,
+                                    state.input.as_str(),
                                     &format!("Proto rule `{}` matched without variant child", rname),
                                 );
-                                self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
-                                return Ok(GrammarReduceStep::Finished(Data::label(
-                                    "Err", err_data,
-                                )));
                             }
                             let child_idx = node.first_child as usize;
                             let Some(child_node) = state.cst.nodes.get(child_idx) else {
-                                let rname = state.cg.rule_name(RuleId(node.rule_id)).unwrap_or("");
-                                let (err_data, err_bytes) = make_cst_mismatch_data(
-                                    &state.start_rule,
+                                let rname = state
+                                    .cg
+                                    .rule_name(RuleId(node.rule_id))
+                                    .unwrap_or(&state.start_rule);
+                                return self.finish_cst_mismatch(
+                                    rname,
+                                    node.start as usize,
+                                    state.input.as_str(),
                                     &format!("Proto rule `{}` matched without variant child", rname),
                                 );
-                                self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
-                                return Ok(GrammarReduceStep::Finished(Data::label(
-                                    "Err", err_data,
-                                )));
                             };
                             self.charge_work_steps(allowed_variants.len())?;
                             if !allowed_variants.contains(&RuleId(child_node.rule_id)) {
-                                let rname = state.cg.rule_name(RuleId(node.rule_id)).unwrap_or("");
-                                let (err_data, err_bytes) = make_cst_mismatch_data(
-                                    &state.start_rule,
+                                let rname = state
+                                    .cg
+                                    .rule_name(RuleId(node.rule_id))
+                                    .unwrap_or(&state.start_rule);
+                                return self.finish_cst_mismatch(
+                                    rname,
+                                    node.start as usize,
+                                    state.input.as_str(),
                                     &format!(
                                         "No matching `:sym` variant for proto rule `{}`",
                                         rname
                                     ),
                                 );
-                                self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
-                                return Ok(GrammarReduceStep::Finished(Data::label(
-                                    "Err", err_data,
-                                )));
                             }
                             self.charge_single_step()?;
                             node_idx = child_idx;
@@ -2046,8 +2168,8 @@ impl Fiber {
                             return Err(type_err(
                                 &state.span,
                                 &format!(
-                                    "`__grammar-reduce-flat` missing reducer closure for rule `{}`",
-                                    rname
+                                    "`{}` missing reducer closure for rule `{}`",
+                                    state.op, rname
                                 ),
                             ));
                         }
@@ -2078,19 +2200,19 @@ impl Fiber {
                                         }
                                     }
                                     if !found {
-                                        let (err_data, err_bytes) = make_cst_mismatch_data(
-                                            &state.start_rule,
+                                        let rname = state
+                                            .cg
+                                            .rule_name(RuleId(node.rule_id))
+                                            .unwrap_or(&state.start_rule);
+                                        return self.finish_cst_mismatch(
+                                            rname,
+                                            node.start as usize,
+                                            state.input.as_str(),
                                             &format!(
                                                 "Missing expected capture `{}` in CST",
                                                 cap_spec.name
                                             ),
                                         );
-                                        self.charge_bytes(
-                                            err_bytes.saturating_add(LABEL_WRAPPER_BYTES),
-                                        )?;
-                                        return Ok(GrammarReduceStep::Finished(Data::label(
-                                            "Err", err_data,
-                                        )));
                                     }
                                 }
                             }
@@ -2132,19 +2254,19 @@ impl Fiber {
                                             }
                                         }
                                         let Some(cidx) = found else {
-                                            let (err_data, err_bytes) = make_cst_mismatch_data(
-                                                &state.start_rule,
+                                            let rname = state
+                                                .cg
+                                                .rule_name(RuleId(node.rule_id))
+                                                .unwrap_or(&state.start_rule);
+                                            return self.finish_cst_mismatch(
+                                                rname,
+                                                node.start as usize,
+                                                state.input.as_str(),
                                                 &format!(
                                                     "Missing expected child `{}` in CST",
                                                     sub_spec.target_rule_name
                                                 ),
                                             );
-                                            self.charge_bytes(
-                                                err_bytes.saturating_add(LABEL_WRAPPER_BYTES),
-                                            )?;
-                                            return Ok(GrammarReduceStep::Finished(Data::label(
-                                                "Err", err_data,
-                                            )));
                                         };
                                         self.charge_bytes(core::mem::size_of::<(usize, usize)>())?;
                                         queued_children.push((sub_idx, cidx));
@@ -2341,6 +2463,7 @@ impl Fiber {
         }
     }
 
+    #[inline(never)]
     pub(super) fn call_builtin_regex_grammar(
         &mut self,
         builtin: Builtin,
@@ -2484,7 +2607,6 @@ impl Fiber {
                 let opts = GrammarOptions {
                     max_depth: DEFAULT_MAX_RULE_DEPTH,
                     max_steps: budget,
-                    max_bytes: usize::MAX,
                     max_alloc_bytes: max_out,
                     ..GrammarOptions::default()
                 };
@@ -2515,7 +2637,9 @@ impl Fiber {
                         Ok(BuiltinOutcome::Value(Data::label("Some", inner)))
                     }
                     Err(err) => {
-                        if let Some(res) = grammar_fatal_err_to_outcome(err, max_out, op, span) {
+                        if let Some(res) =
+                            grammar_fatal_err_to_outcome(err, opts.max_bytes, max_out, op, span)
+                        {
                             res
                         } else {
                             Ok(BuiltinOutcome::Value(Data::none_shared()))
@@ -2604,27 +2728,40 @@ impl Fiber {
                     }
                 }
             }
-            Builtin::GrammarTrace => {
-                let (g_data, start_data, txt_data) = expect_tuple3(span, arg, "grammar-trace")?;
-                let start_rule = expect_str_ref(span, &start_data, "grammar-trace")?;
-                let text_ss = expect_kk_str_ref(span, &txt_data, "grammar-trace")?;
-                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+            Builtin::GrammarTrace | Builtin::GrammarTraceOpts => {
+                let op = builtin.name();
+                let has_opts = builtin == Builtin::GrammarTraceOpts;
+                let (mut opts, g_data, start_data, txt_data) = if has_opts {
+                    let (opts_data, g, s, t) = expect_tuple4(span, arg, op)?;
+                    (
+                        extract_grammar_opts(opts_data, op, &|msg| type_err(span, msg))?,
+                        g,
+                        s,
+                        t,
+                    )
+                } else {
+                    let (g, s, t) = expect_tuple3(span, arg, op)?;
+                    (GrammarOptions::default(), g, s, t)
+                };
+                let start_rule = expect_str_ref(span, &start_data, op)?;
+                let text_ss = expect_kk_str_ref(span, &txt_data, op)?;
+                let step_cap = if has_opts {
+                    opts.max_steps = opts.max_steps.min(MAX_GRAMMAR_OPT_STEPS);
+                    opts.max_steps
+                } else {
+                    5_000_000
+                };
+                let (outer_cap, init_budget) = self.take_op_step_budget(step_cap);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                let opts = GrammarOptions {
-                    max_depth: DEFAULT_MAX_RULE_DEPTH,
-                    max_steps: budget,
-                    max_bytes: usize::MAX,
-                    max_alloc_bytes: max_out,
-                    ..GrammarOptions::default()
-                };
+                opts.max_alloc_bytes = max_out;
                 let (res, events) = self.parse_grammar_traced_cached(
                     g_data,
                     start_rule,
                     text_ss.as_str(),
                     opts,
                     &mut budget,
-                    "grammar-trace",
+                    op,
                     &|msg| type_err(span, msg),
                 )?;
                 self.commit_op_step_budget(init_budget, budget);
@@ -2635,13 +2772,13 @@ impl Fiber {
                             &n,
                             text_ss,
                             max_out.saturating_sub(wrap_bytes),
-                            "grammar-trace",
+                            op,
                             span,
                         )?;
                         let (ev_list, ev_bytes) = trace_events_to_data(
                             events,
                             max_out.saturating_sub(sum_bytes.saturating_add(wrap_bytes)),
-                            "grammar-trace",
+                            op,
                             span,
                         )?;
                         self.charge_bytes(
@@ -2653,15 +2790,37 @@ impl Fiber {
                         Ok(BuiltinOutcome::Value(Data::tuple(vec![node_val, ev_list])))
                     }
                     Err(err) => {
+                        if err.kind == ParseErrorKind::StepBudget {
+                            if outer_cap && budget == 0 {
+                                return Err(Trace::error(
+                                    "Budget",
+                                    &format!(
+                                        "`{}` exceeded Fiber step budget (possible pathological backtracking)",
+                                        op
+                                    ),
+                                    vec![span.clone()],
+                                ));
+                            }
+                            if has_opts {
+                                return Ok(BuiltinOutcome::Condition(simple_condition(
+                                    "std/grammar-error",
+                                    op,
+                                    format!(
+                                        "Grammar execution exceeded max_steps limit ({} steps)",
+                                        opts.max_steps
+                                    ),
+                                )));
+                            }
+                        }
                         if let Some(res) =
-                            grammar_fatal_err_to_outcome(err, max_out, "grammar-trace", span)
+                            grammar_fatal_err_to_outcome(err, opts.max_bytes, max_out, op, span)
                         {
                             res
                         } else {
                             let (ev_list, ev_bytes) = trace_events_to_data(
                                 events,
                                 max_out.saturating_sub(TUPLE2_WRAPPER_BYTES),
-                                "grammar-trace",
+                                op,
                                 span,
                             )?;
                             self.charge_bytes(ev_bytes.saturating_add(TUPLE2_WRAPPER_BYTES))?;

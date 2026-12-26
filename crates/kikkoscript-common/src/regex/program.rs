@@ -15,7 +15,7 @@ use super::{
         RegexProgram, StandaloneCompiled,
     },
     compiled::compute_standalone_first_set,
-    parser::RxParser,
+    parser::{PosSlotMask, RxParser},
     types::{RegexMatch, RegexRuntimeError},
     vm::{
         advance_to_first_set_candidate,
@@ -160,6 +160,7 @@ impl RegexProgram {
             in_capture_markers: 0,
             in_bracket_group: 0,
             next_pos_slot: 0,
+            bound_pos_slots: PosSlotMask::default(),
             bound_named_caps: BTreeSet::new(),
             bound_named_trail: Vec::new(),
         };

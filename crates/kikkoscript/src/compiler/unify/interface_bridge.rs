@@ -719,6 +719,11 @@ impl Unifier {
                 .traits
                 .insert(tname.clone(), TraitDef::from_portable(ptdef));
         }
+        for (tname, ptdef) in &iface.trait_exports.backing_traits {
+            traits
+                .backing_traits
+                .insert(tname.clone(), TraitDef::from_portable(ptdef));
+        }
         for (mname, pair) in &iface.trait_exports.method_to_trait {
             traits.method_to_trait.insert(mname.clone(), pair.clone());
         }
@@ -896,6 +901,18 @@ impl Unifier {
         }
         for (tname, tdef) in &exports.traits.traits {
             self.traits.trait_defs.insert(tname.clone(), tdef.clone());
+        }
+        for (tname, tdef) in &exports.traits.backing_traits {
+            let cost = Self::trait_def_clone_cost_capped(
+                tdef,
+                self.limits.resolve_type_budget.saturating_add(1),
+            );
+            Self::debit_resolve_type_budget(
+                &mut self.limits.resolve_type_budget,
+                cost,
+                span,
+            )?;
+            self.insert_scoped_backing_trait_def(tname.clone(), tdef.clone());
         }
         if root_sym.is_none() && !exports.traits.impls.is_empty() {
             return Err(Syntax::error(
@@ -1150,6 +1167,14 @@ impl Unifier {
                 .traits
                 .insert(tname.clone(), tdef.to_portable());
         }
+        for (tname, tdef) in &exports.traits.backing_traits {
+            let cost = super::cost::trait_def_cost_capped(tdef, (*budget).saturating_add(1))
+                .saturating_add(Self::ty_str_cost(tname));
+            Self::debit_export_budget(budget, cost, span)?;
+            trait_exports
+                .backing_traits
+                .insert(tname.clone(), tdef.to_portable());
+        }
         for (mname, pair) in &exports.traits.method_to_trait {
             let cost = Self::ty_str_cost(mname)
                 .saturating_add(Self::ty_str_cost(&pair.0))
@@ -1343,7 +1368,11 @@ impl Unifier {
                     span,
                 )?;
             }
-            for tdef in trait_exports.traits.values() {
+            for tdef in trait_exports
+                .traits
+                .values()
+                .chain(trait_exports.backing_traits.values())
+            {
                 for (_, mte) in &tdef.methods {
                     Self::enqueue_named_in_pte(mte, &mut worklist, &mut seen_qnames, budget, span)?;
                 }

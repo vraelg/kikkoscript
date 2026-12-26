@@ -114,6 +114,8 @@ mod wave12b_pass2a_primitives_ii_crypto;
 mod wave12c_flat_cst_direct_actions_and_host_cache;
 mod wave12c_grammar_adverbs_and_cross_module_actions;
 mod wave12c_soundness_and_startup;
+mod wave12d_p2_regex_grammar_actions;
+mod wave12d_p2b_grammar_types_ii_json;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;
 mod wave_g_security_reaudit;

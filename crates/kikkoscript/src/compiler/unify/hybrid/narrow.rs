@@ -3079,11 +3079,12 @@ impl Unifier {
         if let Some(def) = self.scopes.type_defs.get(pn) {
             self.named_types_match(def.qualified_name(), ty_name)
         } else if let Some(adt_name) = self.scopes.ctor_to_adt.get(pn) {
-            if let Some(def) = self.scopes.type_defs.get(adt_name) {
-                self.named_types_match(def.qualified_name(), ty_name)
-            } else {
-                self.named_types_match(adt_name, ty_name)
+            if let Some(def @ TypeDef::Adt(adt)) = self.scopes.type_defs.get(adt_name) {
+                if adt.constructors.contains_key(pn) {
+                    return self.named_types_match(def.qualified_name(), ty_name);
+                }
             }
+            self.named_types_match(pn, ty_name)
         } else {
             self.named_types_match(pn, ty_name)
         }

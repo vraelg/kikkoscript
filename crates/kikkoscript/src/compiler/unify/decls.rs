@@ -5560,7 +5560,7 @@ impl Unifier {
                 def.clone()
             }
             _ => {
-                if self.scopes.ctor_to_adt.contains_key(name) {
+                if self.is_struct_variant_ctor(name) {
                     return Err(Syntax::error(
                         &format!(
                             "Cannot use record update syntax `{{ ..base, ... }}` on ADT variant `{}`; match the variant and construct a new `{} {{ ... }}`",
@@ -5667,8 +5667,15 @@ impl Unifier {
     /// Returns `true` when `name` refers to an ADT variant constructor (not a
     /// `record` declaration) in the active lexical scope.
     pub(super) fn is_struct_variant_ctor(&self, name: &str) -> bool {
-        !matches!(self.scopes.type_defs.get(name), Some(TypeDef::Record(_)))
-            && self.scopes.ctor_to_adt.contains_key(name)
+        if matches!(self.scopes.type_defs.get(name), Some(TypeDef::Record(_))) {
+            return false;
+        }
+        self.scopes.ctor_to_adt.get(name).is_some_and(|adt_name| {
+            matches!(
+                self.scopes.type_defs.get(adt_name),
+                Some(TypeDef::Adt(def)) if def.constructors.contains_key(name)
+            )
+        })
     }
 
     /// Builds a zero-allocation [`crate::compiler::exhaust::ExhaustLookup`]
@@ -5700,6 +5707,9 @@ impl Unifier {
             let Some(tdef @ TypeDef::Adt(def)) = self.scopes.type_defs.get(adt_name) else {
                 return Ok(None);
             };
+            let Some(payload_slot) = def.constructors.get(tag) else {
+                return Ok(None);
+            };
             if def.sealed {
                 let kind = if def.is_opaque { "opaque" } else { "private" };
                 return Err(Syntax::error(
@@ -5722,7 +5732,7 @@ impl Unifier {
             );
             let budget = self.limits.resolve_type_budget;
             let cap = budget.saturating_add(1);
-            let payload_ref = def.constructors.get(tag).and_then(|opt| opt.as_ref());
+            let payload_ref = payload_slot.as_ref();
             let header_cost = super::cost::str_cost(&def.qualified_name)
                 .saturating_sub(1)
                 .saturating_add(def.param_count)

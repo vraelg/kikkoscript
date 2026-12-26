@@ -284,24 +284,66 @@ impl<'a> IIParser<'a> {
         self.src.get(self.pos..)?.chars().next()
     }
 
+    fn scan_comment_end(&mut self, start_after_semi: usize) -> Result<usize, IIError> {
+        let mut scan = start_after_semi;
+        while scan < self.bytes.len() && self.bytes[scan] != b'\n' {
+            let b = self.bytes[scan];
+            if b == b'\r' {
+                if scan + 1 < self.bytes.len() && self.bytes[scan + 1] == b'\n' {
+                    scan += 1;
+                    if (scan - start_after_semi) % 64 == 0 {
+                        self.charge_steps(64)?;
+                    }
+                    continue;
+                }
+                return Err(self.syntax_at(
+                    scan,
+                    "Unescaped control character 0x0d in ii comment",
+                ));
+            }
+            if b == 0x7F || (b < 0x20 && b != b'\t') {
+                return Err(self.syntax_at(
+                    scan,
+                    format!("Unescaped control character 0x{:02x} in ii comment", b),
+                ));
+            }
+            scan += 1;
+            if (scan - start_after_semi) % 64 == 0 {
+                self.charge_steps(64)?;
+            }
+        }
+        let rem = (scan - start_after_semi) % 64;
+        if rem > 0 {
+            self.charge_steps(rem)?;
+        }
+        Ok(scan)
+    }
+
     fn skip_ws_and_comments(&mut self) -> Result<(), IIError> {
-        let start = self.pos;
+        let mut ws_acc = 0usize;
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {
                 b' ' | b'\t' | b'\n' | b'\r' => {
                     self.pos += 1;
+                    ws_acc += 1;
+                    if ws_acc == 64 {
+                        self.charge_steps(64)?;
+                        ws_acc = 0;
+                    }
                 }
                 b';' => {
-                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
-                        self.pos += 1;
+                    ws_acc += 1;
+                    if ws_acc == 64 {
+                        self.charge_steps(64)?;
+                        ws_acc = 0;
                     }
+                    self.pos = self.scan_comment_end(self.pos + 1)?;
                 }
                 _ => break,
             }
         }
-        let skipped = self.pos - start;
-        if skipped > 0 {
-            self.charge_steps(skipped)?;
+        if ws_acc > 0 {
+            self.charge_steps(ws_acc)?;
         }
         Ok(())
     }
@@ -358,18 +400,13 @@ impl<'a> IIParser<'a> {
             }
             // In record field-entry position, `#_ field = value` discards the
             // entire field entry cleanly; otherwise discard a normal `.ii` value.
-            if in_record_entry && self.looks_like_record_field_entry() {
-                let _ = self.parse_record_field_name()?;
-                self.skip_ws_and_comments()?;
-                if self.peek() != Some(b'=') {
-                    return Err(self.syntax_at(self.pos, "Expected `=` after discarded record field"));
+            if in_record_entry {
+                if let Some(pos_after_eq) = self.looks_like_record_field_entry()? {
+                    self.pos = pos_after_eq;
+                    self.skip_ws_and_discards(depth + 1, false)?;
                 }
-                self.pos += 1;
-                self.skip_ws_and_discards(depth + 1, false)?;
-                let _ = self.parse_value_no_discard(depth + 1, true)?;
-            } else {
-                let _ = self.parse_value_no_discard(depth + 1, true)?;
             }
+            let _ = self.parse_value_no_discard(depth + 1, true)?;
             pending -= 1;
             if pending == 0 {
                 return Ok(());
@@ -377,34 +414,58 @@ impl<'a> IIParser<'a> {
         }
     }
 
-    fn looks_like_record_field_entry(&self) -> bool {
+    fn looks_like_record_field_entry(&mut self) -> Result<Option<usize>, IIError> {
         let Some(ch) = self.peek_char() else {
-            return false;
+            return Ok(None);
         };
         if !((ch.is_alphabetic() && ch.is_lowercase()) || ch == '_') {
-            return false;
+            return Ok(None);
         }
         let end = scan_ident_tail(self.src, self.pos + ch.len_utf8());
         let word = &self.src[self.pos..end];
         if matches!(word, "true" | "false") {
-            // Still check for `=` in case a record actually has a field named `true`?
-            // No, `true`/`false` are boolean literals, not field names.
-            return false;
+            // `true`/`false` are boolean literals, not record field names.
+            return Ok(None);
         }
+        self.charge_steps(end - self.pos)?;
         let mut scan = end;
+        let mut ws_acc = 0usize;
         while scan < self.bytes.len() {
             match self.bytes[scan] {
-                b' ' | b'\t' | b'\n' | b'\r' => scan += 1,
-                b';' => {
-                    while scan < self.bytes.len() && self.bytes[scan] != b'\n' {
-                        scan += 1;
+                b' ' | b'\t' | b'\n' | b'\r' => {
+                    scan += 1;
+                    ws_acc += 1;
+                    if ws_acc == 64 {
+                        self.charge_steps(64)?;
+                        ws_acc = 0;
                     }
                 }
-                b'=' => return true,
-                _ => return false,
+                b';' => {
+                    ws_acc += 1;
+                    if ws_acc == 64 {
+                        self.charge_steps(64)?;
+                        ws_acc = 0;
+                    }
+                    scan = self.scan_comment_end(scan + 1)?;
+                }
+                b'=' => {
+                    if ws_acc > 0 {
+                        self.charge_steps(ws_acc)?;
+                    }
+                    return Ok(Some(scan + 1));
+                }
+                _ => {
+                    if ws_acc > 0 {
+                        self.charge_steps(ws_acc)?;
+                    }
+                    return Ok(None);
+                }
             }
         }
-        false
+        if ws_acc > 0 {
+            self.charge_steps(ws_acc)?;
+        }
+        Ok(None)
     }
 
     fn parse_document(&mut self) -> Result<IIValue, IIError> {
@@ -1322,6 +1383,15 @@ impl<'a> IIParser<'a> {
                     self.pos += 1;
                     return Ok(out);
                 }
+                b if b < 0x20 || b == 0x7F => {
+                    return Err(self.syntax_at(
+                        self.pos,
+                        format!(
+                            "Unescaped control character 0x{:02x} in raw string literal (use `'''...'''` for multi-line raw strings)",
+                            b
+                        ),
+                    ));
+                }
                 _ => {
                     let ch = self.src[self.pos..].chars().next().unwrap();
                     let clen = ch.len_utf8();
@@ -1350,46 +1420,58 @@ impl<'a> IIParser<'a> {
             return Err(self.syntax_at(start, "Unterminated multi-quote verbatim string literal"));
         };
         self.charge_steps(close_end - start)?;
-        self.pos = close_end;
-        if discarded {
-            return Ok(String::new());
-        }
         let src = self.src;
         let (content_start, content_end, indent) =
             compute_multiquote_dedent(src, open_end, body_end);
-        let raw_body = &src[content_start..content_end];
-        if raw_body.is_empty() {
-            return Ok(String::new());
-        }
+
         let mut out = String::new();
-        let mut pos = 0usize;
-        let mut first_line = true;
-        while pos <= raw_body.len() {
-            let (line_end, next_pos) = match raw_body[pos..].find('\n') {
-                Some(off) => (pos + off, pos + off + 1),
-                None => (raw_body.len(), raw_body.len() + 1),
-            };
-            let raw_line = raw_body[pos..line_end]
-                .strip_suffix('\r')
-                .unwrap_or(&raw_body[pos..line_end]);
-            let stripped = if let Some(s) = raw_line.strip_prefix(indent) {
-                s
-            } else {
-                let m = matched_indent_len(raw_line, indent);
-                &raw_line[m..]
-            };
-            if !first_line {
-                self.charge_bytes(1)?;
-                out.push('\n');
+        self.pos = content_start;
+        let mut at_line_start = true;
+        while self.pos < content_end {
+            if at_line_start {
+                at_line_start = false;
+                self.pos += matched_indent_len(&src[self.pos..content_end], indent);
+                if self.pos >= content_end {
+                    break;
+                }
             }
-            first_line = false;
-            self.charge_bytes(stripped.len())?;
-            out.push_str(stripped);
-            if next_pos > raw_body.len() {
-                break;
+            let b = self.bytes[self.pos];
+            if b == b'\r' && self.pos + 1 < content_end && self.bytes[self.pos + 1] == b'\n' {
+                if !discarded {
+                    self.charge_bytes(1)?;
+                    out.push('\n');
+                }
+                self.pos += 2;
+                at_line_start = true;
+                continue;
             }
-            pos = next_pos;
+            if b == b'\n' {
+                if !discarded {
+                    self.charge_bytes(1)?;
+                    out.push('\n');
+                }
+                self.pos += 1;
+                at_line_start = true;
+                continue;
+            }
+            if b == 0x7F || (b < 0x20 && b != b'\t') {
+                return Err(self.syntax_at(
+                    self.pos,
+                    format!(
+                        "Unescaped control character 0x{:02x} in multi-line raw string literal",
+                        b
+                    ),
+                ));
+            }
+            let ch = self.src[self.pos..content_end].chars().next().unwrap();
+            let clen = ch.len_utf8();
+            if !discarded {
+                self.charge_bytes(clen)?;
+                out.push(ch);
+            }
+            self.pos += clen;
         }
+        self.pos = close_end;
         Ok(out)
     }
 
@@ -1414,7 +1496,7 @@ impl<'a> IIParser<'a> {
                 self.pos += 1;
                 return Ok(out);
             }
-            if b < 0x20 {
+            if b < 0x20 || b == 0x7F {
                 return Err(self.syntax_at(
                     self.pos,
                     format!(
@@ -1491,7 +1573,7 @@ impl<'a> IIParser<'a> {
                 at_line_start = true;
                 continue;
             }
-            if b < 0x20 && b != b'\t' {
+            if b == 0x7F || (b < 0x20 && b != b'\t') {
                 return Err(self.syntax_at(
                     self.pos,
                     format!(

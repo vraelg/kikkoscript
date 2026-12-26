@@ -3136,18 +3136,7 @@ fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<Stri
                 continue;
             }
             TokenTree::Iden(kw) if kw == "grammar" => {
-                let mut idx = 1;
-                while let Some(tok) = toks.get(idx) {
-                    if matches!(&tok.item, TokenTree::Lit(crate::common::Lit::Keyword(_))) {
-                        let prev = &toks[idx - 1];
-                        if prev.span.same_source(&tok.span) && prev.span.end() == tok.span.start() {
-                            idx += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                if let Some(tok) = toks.get(idx) {
+                if let Some(tok) = toks.get(1) {
                     match &tok.item {
                         TokenTree::Label(gname) | TokenTree::Iden(gname) if gname != "do" => {
                             exports.insert(gname.clone());

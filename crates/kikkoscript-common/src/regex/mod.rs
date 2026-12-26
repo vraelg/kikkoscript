@@ -51,12 +51,12 @@ pub use grammar::{
     parse_grammar, parse_grammar_spans, parse_grammar_spans_prechecked,
     scan_grammar_highlights_prechecked, scan_grammar_spans, scan_grammar_spans_prechecked,
 };
-pub use types::DEFAULT_MAX_RULE_DEPTH;
+pub use types::{DEFAULT_MAX_GRAMMAR_BYTES, DEFAULT_MAX_RULE_DEPTH};
 pub use program::{split_inline_regex_adverbs, MAX_REGEX_PATTERN_BYTES};
 pub use types::{
-    flatten_non_overlapping, DfaBranchInspection, DfaFallbackReason, DfaFallbackSample,
-    DfaRejectReason, DfaSiteInspectKind, DfaSiteInspection, DfaTableInspection, DfaTelemetry,
-    FlatCap, FlatCst, FlatCstNode, FlatScanResult, GrammarInspection, GrammarOptions,
+    flatten_non_overlapping, format_found_at, line_col_at, DfaBranchInspection, DfaFallbackReason,
+    DfaFallbackSample, DfaRejectReason, DfaSiteInspectKind, DfaSiteInspection, DfaTableInspection,
+    DfaTelemetry, FlatCap, FlatCst, FlatCstNode, FlatScanResult, GrammarInspection, GrammarOptions,
     HighlightSpan, ParseError, ParseErrorKind, ParseNode, PartialScanResult, RegexMatch,
     RegexRuntimeError, RuleId, RuleInspection, SliceContext, SpanNode, TraceEvent, TraceEventKind,
     FLAT_ALIAS_NONE, MAX_DFA_TELEMETRY_SAMPLES,

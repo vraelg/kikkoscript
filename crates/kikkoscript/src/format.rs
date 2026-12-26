@@ -528,7 +528,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         let is_grammar_adverb = prev_on_line.is_some_and(|prev| {
             (matches!(
                 &prev.token,
-                Token::Iden(s) if matches!(s.as_str(), "grammar" | "token" | "rule" | "regex")
+                Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex")
             ) || prev_was_grammar_adverb)
                 && matches!(&tok.token, Token::Lit(crate::common::Lit::Keyword(_)))
                 && prev.end == tok.start
@@ -2119,11 +2119,11 @@ fn needs_space_between(
         return false;
     }
 
-    // Grammar and rule adverbs attach tightly when originally attached
-    // (`grammar:a`, `grammar:a:i`, `token:a`, `rule:i`).
+    // Grammar rule adverbs attach tightly when originally attached
+    // (`token:a`, `rule:i`, `token:a:i`).
     if (matches!(
         &prev.token,
-        Token::Iden(s) if matches!(s.as_str(), "grammar" | "token" | "rule" | "regex")
+        Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex")
     ) || prev_was_grammar_adverb)
         && matches!(&curr.token, Token::Lit(crate::common::Lit::Keyword(_)))
         && prev.end == curr.start
@@ -3088,17 +3088,17 @@ ops = [
     #[test]
     fn wave12c_grammar_adverbs_and_dotted_actions_format_idempotently() {
         let src = "\
-grammar:a Calc do
-    token num { \\d+ }
-    rule pair { <num> ',' <num> }
+grammar Calc do
+    token:a num { \\d+ }
+    rule:a pair { <num> ',' <num> }
 end
 
-grammar:a:i Kw do
-    token kw { 'hello' }
+grammar Kw do
+    token:a:i kw { 'hello' }
 end
 
-anon = grammar:a do
-    token x { \\w+ }
+anon = grammar do
+    token:a x { \\w+ }
 end
 
 actions Eval for calc.Calc do
@@ -3111,9 +3111,9 @@ end
 
 f :a :b
 ";
-        let once = format_source(src).expect("format grammar adverbs and dotted actions");
-        assert_eq!(once, src, "canonical grammar:a and dotted actions must preserve layout");
-        let twice = format_source(&once).expect("reformat grammar adverbs and dotted actions");
+        let once = format_source(src).expect("format rule adverbs and dotted actions");
+        assert_eq!(once, src, "canonical per-rule adverbs and dotted actions must preserve layout");
+        let twice = format_source(&once).expect("reformat rule adverbs and dotted actions");
         assert_eq!(once, twice, "formatting must be idempotent");
     }
 }

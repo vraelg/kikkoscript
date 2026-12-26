@@ -464,7 +464,8 @@ fn collect_candidate_bindings(
                 SST::Base(base) => match base {
                     Base::Block(stmts) => {
                         let is_use_block = stmts.len() == 2
-                            && matches!(stmts[1].item, SST::Base(Base::TypeUse(_)));
+                            && matches!(stmts[0].item, SST::Base(Base::TypeUse(_)))
+                            && matches!(stmts[1].item, SST::Base(Base::Assign(_, _)));
                         let child_scope = if is_root_block || is_use_block {
                             scope_mode
                         } else {

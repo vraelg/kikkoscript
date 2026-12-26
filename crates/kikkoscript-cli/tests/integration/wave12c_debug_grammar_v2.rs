@@ -374,3 +374,110 @@ fn cli_debug_grammar_v2_interactive_commands_and_watchpoints() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_debug_grammar_wave12d_p2_max_depth_and_scaled_max_steps() {
+    let dir = temp_dir("w12d_p2");
+    let grammar_path = dir.join("deep.kk");
+    fs::write(
+        &grammar_path,
+        r#"
+grammar DeepParen do
+    rule:a top { '(' <top> ')' | 'x' }
+end
+"#,
+    )
+    .unwrap();
+    let gpath = grammar_path.to_str().unwrap();
+    let deep_input = format!("{}x{}", "(".repeat(200), ")".repeat(200));
+
+    // 1. `--max-depth 512 --verify-dfa --json` emits valid JSON containing `"maxDepth": 512`
+    //    and succeeds on 200-deep nesting (which exceeds the default 96 depth).
+    let out_verify = Command::new(kk_bin())
+        .env("NO_COLOR", "1")
+        .args([
+            "debug-grammar",
+            "--max-depth",
+            "512",
+            "--max-steps",
+            "15000000",
+            "--verify-dfa",
+            "--json",
+            gpath,
+            "DeepParen",
+            "top",
+            &deep_input,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_verify.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_verify.stderr)
+    );
+    let verify_json = String::from_utf8(out_verify.stdout).unwrap();
+    kikkoscript::json::parse_strict(&verify_json)
+        .unwrap_or_else(|e| panic!("invalid JSON ({}):\n{}", e, verify_json));
+    assert!(
+        verify_json.contains("\"maxDepth\": 512") || verify_json.contains("\"maxDepth\":512"),
+        "expected maxDepth 512 in JSON:\n{}",
+        verify_json
+    );
+    assert!(
+        verify_json.contains("\"parity\": true") || verify_json.contains("\"parity\":true"),
+        "expected parity true in JSON:\n{}",
+        verify_json
+    );
+
+    // 2. `--max-depth 512 --max-steps 15000000 --trace` parses 200-deep input cleanly.
+    let out_trace = Command::new(kk_bin())
+        .env("NO_COLOR", "1")
+        .args([
+            "debug-grammar",
+            "--max-depth",
+            "512",
+            "--max-steps",
+            "15000000",
+            "--trace",
+            gpath,
+            "DeepParen",
+            "top",
+            &deep_input,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_trace.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_trace.stderr)
+    );
+    let trace_text = String::from_utf8(out_trace.stdout).unwrap();
+    assert!(
+        trace_text.contains("OK top [0..401]"),
+        "expected full-span OK top [0..401] in trace output, got:\n{}",
+        trace_text
+    );
+
+    // 3. Invalid `--max-depth 0` and `--max-depth 9999` fail cleanly with non-zero exit.
+    for bad_depth in ["0", "9999"] {
+        let out_bad = Command::new(kk_bin())
+            .args([
+                "debug-grammar",
+                "--max-depth",
+                bad_depth,
+                gpath,
+                "DeepParen",
+                "top",
+                "x",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_bad.status.success(),
+            "expected failure for --max-depth {}",
+            bad_depth
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

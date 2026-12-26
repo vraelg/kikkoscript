@@ -364,6 +364,10 @@ define_builtins! {
     /// Internal curried helper backing `err.try-restart :name payload fallback` on
     /// handler capability records (pre-bound with invoker + restart checker).
     TryRestart => ("try-restart", 5, VmInternal),
+    /// Bounded tracing grammar parser (`opts grammar start-rule input`).
+    GrammarTraceOpts => ("grammar-trace-opts", 4, Public),
+    /// Internal bounded flat-CST grammar reducer (`opts grammar start-rule reducers schema-plan input`).
+    GrammarReduceFlatOpts => ("__grammar-reduce-flat-opts", 6, CompilerInternal),
 }
 
 #[cfg(test)]
@@ -385,6 +389,39 @@ mod tests {
         assert_eq!(
             Builtin::from_bytecode_name("__grammar-reduce-flat"),
             Some(Builtin::GrammarReduceFlat)
+        );
+
+        assert_eq!(
+            Builtin::GrammarReduceFlatOpts.name(),
+            "__grammar-reduce-flat-opts"
+        );
+        assert_eq!(Builtin::GrammarReduceFlatOpts.arity(), 6);
+        assert_eq!(
+            Builtin::GrammarReduceFlatOpts.visibility(),
+            BuiltinVisibility::CompilerInternal
+        );
+        assert_eq!(
+            Builtin::from_name("__grammar-reduce-flat-opts"),
+            Some(Builtin::GrammarReduceFlatOpts)
+        );
+        assert_eq!(
+            Builtin::from_bytecode_name("__grammar-reduce-flat-opts"),
+            Some(Builtin::GrammarReduceFlatOpts)
+        );
+
+        assert_eq!(Builtin::GrammarTraceOpts.name(), "grammar-trace-opts");
+        assert_eq!(Builtin::GrammarTraceOpts.arity(), 4);
+        assert_eq!(
+            Builtin::GrammarTraceOpts.visibility(),
+            BuiltinVisibility::Public
+        );
+        assert_eq!(
+            Builtin::from_name("grammar-trace-opts"),
+            Some(Builtin::GrammarTraceOpts)
+        );
+        assert_eq!(
+            Builtin::from_bytecode_name("grammar-trace-opts"),
+            Some(Builtin::GrammarTraceOpts)
         );
     }
 }

@@ -18,6 +18,39 @@ use super::ast::{
 const MAX_RX_PARSE_DEPTH: usize = 64;
 const MAX_POS_SLOTS_PER_SCOPE: u16 = 256;
 
+/// Compact 256-bit mask tracking which positional capture slots (`0..256`) are
+/// visible for `$N` backreferences at the current parse point in the active scope.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PosSlotMask([u64; 4]);
+
+impl PosSlotMask {
+    #[inline]
+    fn contains(self, slot: usize) -> bool {
+        slot < MAX_POS_SLOTS_PER_SCOPE as usize
+            && ((self.0[slot >> 6] >> (slot & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u16) {
+        let s = slot as usize;
+        if s < MAX_POS_SLOTS_PER_SCOPE as usize {
+            self.0[s >> 6] |= 1u64 << (s & 63);
+        }
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: Self) {
+        for i in 0..4 {
+            self.0[i] |= other.0[i];
+        }
+    }
+
+    #[inline]
+    fn count(self) -> u32 {
+        self.0.iter().map(|w| w.count_ones()).sum()
+    }
+}
+
 pub(super) struct RxParser<'a> {
     pub(super) src: &'a str,
     pub(super) pos: usize,
@@ -29,9 +62,13 @@ pub(super) struct RxParser<'a> {
     /// Depth inside `[...]` non-capturing groups (used to give PCRE-aware hints on `[a-z]`).
     pub(super) in_bracket_group: usize,
     /// Next Raku S05 static positional capture slot in the active capture scope.
-    /// Resets to `entry_slot` across `|` / `||` branches (resuming at max branch width)
-    /// and resets to `0` inside nested `(...)` capture groups.
+    /// Resets to `entry_slot` across `|` / `||` branches (resuming at max branch width),
+    /// advances monotonically across `&` branches so distinct branches allocate disjoint
+    /// slots, and resets to `0` inside nested `(...)` capture groups.
     pub(super) next_pos_slot: u16,
+    /// Positional capture slots currently visible to `$N` backreferences in the active
+    /// scope (isolated across unordered `&` branches, `|` / `||` branches, and `~` goals).
+    pub(super) bound_pos_slots: PosSlotMask,
     /// Named captures (`$<name>=...`, non-silent `<name>` subrules, `<sym>`, or
     /// non-silent `<builtin>`) bound earlier in the active rule scope for validating
     /// `$<name>` named capture backreferences.
@@ -116,9 +153,11 @@ impl<'a> RxParser<'a> {
             // Raku S05 `capnames`: every `||` branch starts from the same entry slot,
             // and slots after the alternation resume at `max(branch_end_slots)`.
             let entry_slot = self.next_pos_slot;
+            let entry_bound = self.bound_pos_slots;
             let mark = self.bound_named_trail.len();
             let mut ordered = vec![self.parse_ltm_alt(stop)?];
             let mut max_slot = self.next_pos_slot;
+            let mut union_bound = self.bound_pos_slots;
             let mut union_delta: Vec<&'a str> = Vec::new();
             let mut multi = false;
             loop {
@@ -130,8 +169,10 @@ impl<'a> RxParser<'a> {
                     }
                     self.pos += 2;
                     self.next_pos_slot = entry_slot;
+                    self.bound_pos_slots = entry_bound;
                     ordered.push(self.parse_ltm_alt(stop)?);
                     max_slot = max_slot.max(self.next_pos_slot);
+                    union_bound.union_with(self.bound_pos_slots);
                     self.drain_named_caps_since(mark, &mut union_delta);
                 } else {
                     break;
@@ -143,6 +184,7 @@ impl<'a> RxParser<'a> {
                 }
             }
             self.next_pos_slot = max_slot;
+            self.bound_pos_slots = union_bound;
             if ordered.len() == 1 {
                 Ok(ordered.pop().unwrap())
             } else {
@@ -155,9 +197,11 @@ impl<'a> RxParser<'a> {
 
     fn parse_ltm_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
         let entry_slot = self.next_pos_slot;
+        let entry_bound = self.bound_pos_slots;
         let mark = self.bound_named_trail.len();
         let mut branches = vec![self.parse_seq_conj(stop)?];
         let mut max_slot = self.next_pos_slot;
+        let mut union_bound = self.bound_pos_slots;
         let mut union_delta: Vec<&'a str> = Vec::new();
         let mut multi = false;
         loop {
@@ -169,8 +213,10 @@ impl<'a> RxParser<'a> {
                 }
                 self.pos += 1;
                 self.next_pos_slot = entry_slot;
+                self.bound_pos_slots = entry_bound;
                 branches.push(self.parse_seq_conj(stop)?);
                 max_slot = max_slot.max(self.next_pos_slot);
+                union_bound.union_with(self.bound_pos_slots);
                 self.drain_named_caps_since(mark, &mut union_delta);
             } else {
                 break;
@@ -182,6 +228,7 @@ impl<'a> RxParser<'a> {
             }
         }
         self.next_pos_slot = max_slot;
+        self.bound_pos_slots = union_bound;
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
         } else {
@@ -217,8 +264,10 @@ impl<'a> RxParser<'a> {
     }
 
     fn parse_ltm_conj(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        let entry_bound = self.bound_pos_slots;
         let mark = self.bound_named_trail.len();
         let mut branches = vec![self.parse_seq(stop)?];
+        let mut union_bound = self.bound_pos_slots;
         let mut union_delta: Vec<&'a str> = Vec::new();
         let mut multi = false;
         loop {
@@ -229,7 +278,12 @@ impl<'a> RxParser<'a> {
                     multi = true;
                 }
                 self.pos += 1;
+                // Isolate positional capture visibility across unordered `&` branches
+                // while letting `next_pos_slot` advance monotonically so sibling
+                // branches allocate disjoint slots.
+                self.bound_pos_slots = entry_bound;
                 branches.push(self.parse_seq(stop)?);
+                union_bound.union_with(self.bound_pos_slots);
                 self.drain_named_caps_since(mark, &mut union_delta);
             } else {
                 break;
@@ -240,6 +294,7 @@ impl<'a> RxParser<'a> {
                 self.bind_named_cap(name);
             }
         }
+        self.bound_pos_slots = union_bound;
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
         } else {
@@ -292,8 +347,11 @@ impl<'a> RxParser<'a> {
                     .to_string(),
             );
         }
+        let before_goal_bound = self.bound_pos_slots;
         let mark = self.bound_named_trail.len();
         let goal = self.parse_quantified()?;
+        let goal_bound = self.bound_pos_slots;
+        self.bound_pos_slots = before_goal_bound;
         let mut goal_delta: Vec<&'a str> = Vec::new();
         self.drain_named_caps_since(mark, &mut goal_delta);
         if matches!(goal, RxNode::Commit | RxNode::CommitRule) {
@@ -310,6 +368,7 @@ impl<'a> RxParser<'a> {
         let inner_res = self.parse_goal_or_quantified(stop);
         self.depth -= 1;
         let (inner, ws_after_inner) = inner_res?;
+        self.bound_pos_slots.union_with(goal_bound);
         for name in goal_delta {
             self.bind_named_cap(name);
         }
@@ -537,16 +596,22 @@ impl<'a> RxParser<'a> {
                 {
                     self.bump(); // '$'
                     let idx = self.parse_usize()?;
-                    if idx >= self.next_pos_slot as usize {
-                        return Err(if self.next_pos_slot == 0 {
+                    if !self.bound_pos_slots.contains(idx) {
+                        let bound_count = self.bound_pos_slots.count();
+                        return Err(if bound_count == 0 {
                             format!(
                                 "Capture backreference `${}` refers to positional capture group ${}, but no `(...)` capture group precedes it in the current scope (for rule parameters, declare named parameters like `token name($delim) {{ ... $delim ... }}`)",
                                 idx, idx
                             )
-                        } else {
+                        } else if idx >= self.next_pos_slot as usize {
                             format!(
                                 "Capture backreference `${}` refers to positional capture group ${}, but only {} `(...)` capture group(s) precede it in the current scope",
-                                idx, idx, self.next_pos_slot
+                                idx, idx, bound_count
+                            )
+                        } else {
+                            format!(
+                                "Capture backreference `${}` refers to positional capture group ${}, which is not bound in this branch",
+                                idx, idx
                             )
                         });
                     }
@@ -668,13 +733,17 @@ impl<'a> RxParser<'a> {
                 // Raku S05 hierarchical capture scope: nested `(...)` starts its own
                 // child numbering from 0 and does not shift enclosing slot indices.
                 let resume_slot = my_slot + 1;
+                let saved_bound = self.bound_pos_slots;
                 self.next_pos_slot = 0;
+                self.bound_pos_slots = PosSlotMask::default();
                 let inner_res = self.parse_alt(Some(')'));
                 self.next_pos_slot = resume_slot;
+                self.bound_pos_slots = saved_bound;
                 let inner = inner_res?;
                 if self.bump() != Some(')') {
                     return Err("Unclosed `(` capture group in regex".to_string());
                 }
+                self.bound_pos_slots.insert(my_slot);
                 Ok(RxNode::PosCapture(my_slot, Box::new(inner)))
             }
             ')' if self.in_capture_markers > 0 && self.rest().starts_with(")>") => {
@@ -933,11 +1002,13 @@ impl<'a> RxParser<'a> {
                 self.skip_ws_and_comments();
                 let prev_sigspace = self.flags.sigspace;
                 let saved_slot = self.next_pos_slot;
+                let saved_bound = self.bound_pos_slots;
                 let mark = self.bound_named_trail.len();
                 // Lookahead inherits current flags cleanly; captures created inside are rewound on exit.
                 let body = self.parse_alt(Some('>'))?;
                 self.flags.sigspace = prev_sigspace;
                 self.next_pos_slot = saved_slot;
+                self.bound_pos_slots = saved_bound;
                 self.rollback_named_caps(mark);
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?before ...>` / `<!before ...>`".to_string());
@@ -951,10 +1022,12 @@ impl<'a> RxParser<'a> {
                 self.skip_ws_and_comments();
                 let prev_sigspace = self.flags.sigspace;
                 let saved_slot = self.next_pos_slot;
+                let saved_bound = self.bound_pos_slots;
                 let mark = self.bound_named_trail.len();
                 let body = self.parse_alt(Some('>'))?;
                 self.flags.sigspace = prev_sigspace;
                 self.next_pos_slot = saved_slot;
+                self.bound_pos_slots = saved_bound;
                 self.rollback_named_caps(mark);
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?after ...>` / `<!after ...>`".to_string());

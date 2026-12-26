@@ -10,6 +10,9 @@ use core::fmt;
 /// Default maximum grammar subrule call nesting depth.
 pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
 
+/// Default maximum grammar input length in bytes (16 MiB).
+pub const DEFAULT_MAX_GRAMMAR_BYTES: usize = 16 * 1024 * 1024;
+
 /// Match result for a single regex match (`regex-match` / `regex-find-all`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegexMatch {
@@ -599,7 +602,7 @@ impl Default for GrammarOptions {
         GrammarOptions {
             max_depth: DEFAULT_MAX_RULE_DEPTH,
             max_steps: 5_000_000,
-            max_bytes: 16 * 1024 * 1024,
+            max_bytes: DEFAULT_MAX_GRAMMAR_BYTES,
             max_alloc_bytes: 64 * 1024 * 1024,
             max_lookbehind_bytes: None,
         }
@@ -1273,8 +1276,12 @@ impl fmt::Display for RegexRuntimeError {
 }
 
 
-pub(super) fn line_col_at(input: &str, offset: usize) -> (usize, usize) {
-    let clamped = offset.min(input.len());
+/// Computes 1-based `(line, col)` (counting UTF-8 scalars) at byte `offset` in `input`.
+pub fn line_col_at(input: &str, offset: usize) -> (usize, usize) {
+    let mut clamped = offset.min(input.len());
+    while clamped > 0 && !input.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     let mut line = 1usize;
     let mut col = 1usize;
     for ch in input[..clamped].chars() {
@@ -1306,11 +1313,17 @@ pub(super) fn is_invisible_or_bidi(ch: char) -> bool {
         )
 }
 
-pub(super) fn format_found_at(input: &str, offset: usize) -> String {
+/// Formats a concise preview of what appears at byte `offset` in `input`,
+/// escaping control, invisible, and Unicode BiDi override characters.
+pub fn format_found_at(input: &str, offset: usize) -> String {
     if offset >= input.len() {
         return "end of input".to_string();
     }
-    let rest = &input[offset..];
+    let mut safe_offset = offset;
+    while safe_offset > 0 && !input.is_char_boundary(safe_offset) {
+        safe_offset -= 1;
+    }
+    let rest = &input[safe_offset..];
     let Some(first) = rest.chars().next() else {
         return "end of input".to_string();
     };

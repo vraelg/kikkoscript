@@ -666,6 +666,7 @@ pub struct PortableImplDef {
 #[derive(Debug, Clone, Default)]
 pub struct PortableTraitExports {
     pub traits: BTreeMap<String, PortableTraitDef>,
+    pub backing_traits: BTreeMap<String, PortableTraitDef>,
     pub method_to_trait: BTreeMap<String, (String, String)>,
     pub impls: Vec<PortableImplDef>,
     pub contracts: BTreeMap<String, (String, ContractKind)>,
@@ -848,6 +849,7 @@ impl ModuleInterface {
             }
         }
         summary.has_traits_or_contracts = !self.trait_exports.traits.is_empty()
+            || !self.trait_exports.backing_traits.is_empty()
             || !self.trait_exports.impls.is_empty()
             || !summary.open_names.is_empty()
             || summary.has_contracts;

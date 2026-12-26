@@ -6,7 +6,7 @@ use super::{
         AltTable, BytecodeModule, CompiledCharSet, CompiledCompositeClass, ConjTable, Dispatch64,
         DfaSiteRecord, GoalDescSpec, GoalMeta, GoalSeqItem, LookbehindMeta, Op, Pc, QuantSpec,
         RepeatAtom, RuleMeta, VmRuleArg, CALL_FLAG_NEGATED, CALL_FLAG_SILENT,
-        CALL_FLAG_ZERO_WIDTH,
+        CALL_FLAG_ZERO_WIDTH, IMPLICIT_BUILTIN_CAP_BIT,
     },
     ltm_dfa::{
         compile_dfa_site, DfaCompileCache, DfaSiteKind, LtmDfa, MAX_DFA_BRANCHES, MAX_DFA_BYTES,
@@ -185,6 +185,11 @@ impl<'a> Compiler<'a> {
     fn intern_str(&mut self, s: &str) -> Result<u32, RegexRuntimeError> {
         if let Some(&id) = self.str_dedup.get(s) { return Ok(id); }
         let id = to_u32(self.module.strings.len())?;
+        if (id & IMPLICIT_BUILTIN_CAP_BIT) != 0 {
+            return Err(RegexRuntimeError::OutputLimitExceeded(
+                IMPLICIT_BUILTIN_CAP_BIT as usize,
+            ));
+        }
         self.charge_alloc(
             s.len()
                 .saturating_mul(2)
@@ -366,7 +371,8 @@ impl<'a> Compiler<'a> {
             RxNode::Builtin(cls) => {
                 let override_rid = self.module.name_to_id.get(builtin_class_name(*cls)).copied();
                 if override_rid.is_none() && self.builtin_needs_named_cap(*cls) {
-                    let name_id = self.intern_str(builtin_class_name(*cls))?;
+                    let name_id =
+                        self.intern_str(builtin_class_name(*cls))? | IMPLICIT_BUILTIN_CAP_BIT;
                     let open_pc = self.emit(Op::NamedCapBegin { name_id, end_pc: 0 })?;
                     self.emit(Op::BuiltinOrRule { class: *cls, override_rid: None })?;
                     let end_pc = self.emit(Op::NamedCapEnd(name_id))?;

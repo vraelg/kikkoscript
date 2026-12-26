@@ -374,6 +374,7 @@ pub struct DebugGrammarOpts {
     pub break_fail: bool,
     pub ignores: Vec<String>,
     pub max_steps: Option<usize>,
+    pub max_depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,7 +580,7 @@ SUBCOMMANDS:
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
     debug-grammar [OPTS] FILE GRAMMAR RULE [INPUT]
-                                             Debugs a grammar (--input-file, --why, --profile, --sort, --trace, --flamegraph, --dfa-report, --explain-dfa, --verify-dfa, --highlight, --json, --break, --break-fail, --ignore, --max-steps)
+                                             Debugs a grammar (--input-file, --why, --profile, --sort, --trace, --flamegraph, --dfa-report, --explain-dfa, --verify-dfa, --highlight, --json, --break, --break-fail, --ignore, --max-steps, --max-depth)
 
 TARGET & WORKSPACE OPTIONS (`run`, `build`, `check`, `test`, `tree`, `add`, `update`, `doc`):
     -p, --package PKG                Select a workspace member package
@@ -1036,6 +1037,7 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
     let mut break_fail = false;
     let mut ignores: Vec<String> = Vec::new();
     let mut max_steps: Option<usize> = None;
+    let mut max_depth: Option<usize> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut p = ArgParser::new("debug-grammar", args);
     while let Some(arg) = p.next() {
@@ -1103,6 +1105,17 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
                 }
                 max_steps = Some(parsed);
             }
+            ("--max-depth", v) => {
+                let raw = p.val(v, "`--max-depth` requires a positive integer")?;
+                let label = flag_label("--max-depth", v);
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid `{}` value `{}`", label, raw))?;
+                if parsed == 0 || parsed > 4096 {
+                    return Err(format!("`{}` must be between 1 and 4096", label));
+                }
+                max_depth = Some(parsed);
+            }
             ("--input-file", v) => {
                 let path = p.val(
                     v,
@@ -1123,7 +1136,7 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
 
     if positionals.len() < 3 || positionals.len() > 4 {
         return Err(
-            "Usage: `kk debug-grammar [--input-file PATH|-] [--why] [--profile] [--sort KEY] [--trace] [--flamegraph] [--dfa-report] [--explain-dfa] [--verify-dfa] [--highlight RULE] [--json] [--break SPEC] [--break-fail] [--ignore RULE] [--max-steps N] <file.kk> <grammar-expr> <start-rule> [input]`"
+            "Usage: `kk debug-grammar [--input-file PATH|-] [--why] [--profile] [--sort KEY] [--trace] [--flamegraph] [--dfa-report] [--explain-dfa] [--verify-dfa] [--highlight RULE] [--json] [--break SPEC] [--break-fail] [--ignore RULE] [--max-steps N] [--max-depth N] <file.kk> <grammar-expr> <start-rule> [input]`"
                 .to_string(),
         );
     }
@@ -1166,6 +1179,7 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
         break_fail,
         ignores,
         max_steps,
+        max_depth,
     }))
 }
 
@@ -2707,6 +2721,7 @@ mod tests {
                 break_fail: true,
                 ignores: vec!["ws".to_string()],
                 max_steps: Some(500_000),
+                max_depth: None,
             })
         );
         assert_eq!(
@@ -2720,6 +2735,8 @@ mod tests {
                 "--sort=steps",
                 "--highlight",
                 "tok",
+                "--max-depth",
+                "512",
                 "--json",
                 "g.kk",
                 "Lang",
@@ -2747,6 +2764,7 @@ mod tests {
                 break_fail: false,
                 ignores: Vec::new(),
                 max_steps: None,
+                max_depth: Some(512),
             })
         );
         assert_eq!(
@@ -2772,6 +2790,7 @@ mod tests {
                 break_fail: false,
                 ignores: Vec::new(),
                 max_steps: None,
+                max_depth: None,
             })
         );
         assert!(Cli::parse_args(&s(&["debug-grammar", "--sort", "alloc", "--profile", "g.kk", "G", "top", "x"])).is_ok());
@@ -2780,6 +2799,11 @@ mod tests {
         assert!(Cli::parse_args(&s(&["debug-grammar", "--highlight=", "g.kk", "G", "top", "x"])).is_err());
         assert!(Cli::parse_args(&s(&["debug-grammar", "--explain-dfa", "g.kk", "G", "top"])).is_err());
         assert!(Cli::parse_args(&s(&["debug-grammar", "--max-steps=0", "g.kk", "G", "top", "x"])).is_err());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--max-depth=1", "g.kk", "G", "top", "x"])).is_ok());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--max-depth=4096", "g.kk", "G", "top", "x"])).is_ok());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--max-depth=0", "g.kk", "G", "top", "x"])).is_err());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--max-depth=4097", "g.kk", "G", "top", "x"])).is_err());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--max-depth=abc", "g.kk", "G", "top", "x"])).is_err());
         assert!(Cli::parse_args(&s(&["debug-grammar", "--break", "", "g.kk", "G", "top", "x"])).is_err());
     }
 

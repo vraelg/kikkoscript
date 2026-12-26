@@ -207,7 +207,6 @@ module.exports = grammar({
 
     grammar_declaration: $ => seq(
       'grammar',
-      repeat($.grammar_adverb),
       optional(choice($.label, $._ident)),
       'do',
       repeat(choice(

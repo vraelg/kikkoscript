@@ -134,6 +134,10 @@ impl Unifier {
                     "`__grammar-reduce-flat` must be applied directly to all 5 arguments",
                     span,
                 )),
+                Base::Builtin(Builtin::GrammarReduceFlatOpts) => Err(Syntax::error(
+                    "`__grammar-reduce-flat-opts` must be applied directly to all 6 arguments",
+                    span,
+                )),
                 Base::Builtin(Builtin::MapGetIn) if !span.source().is_builtin_std() => {
                     Err(Self::bare_std_map_path_fn_err(1, span))
                 }
@@ -944,6 +948,9 @@ impl Unifier {
 
     /// Installs `tdef` into `trait_defs[key]` with O(1) duplicate skipping (by
     /// monotonic `origin_id`) and pre-clone `resolve_type_budget` debiting.
+    /// When installing an alias (`tdef.name != key`), pre-charges any displaced
+    /// canonical `TraitDef` preservation and canonical `backing_trait_defs`
+    /// mirroring performed by [`Unifier::insert_scoped_trait_def`].
     fn import_trait_def_budgeted(
         &mut self,
         key: String,
@@ -951,7 +958,64 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let unpersisted = tdef.is_unpersisted_session_trait() || self.is_session_root_decl_scope();
+        let new_is_alias = tdef.name != key;
+        let needs_mirror_canonical =
+            new_is_alias && !self.traits.backing_trait_defs.contains_key(&tdef.name);
         if let Some(cur) = self.traits.trait_defs.get(&key) {
+            if cur.base_origin_id() != 0
+                && cur.base_origin_id() == tdef.base_origin_id()
+                && cur.name == tdef.name
+                && cur.is_unpersisted_session_trait() == unpersisted
+                && !needs_mirror_canonical
+            {
+                return Ok(());
+            }
+        }
+        let budget_cap = self.limits.resolve_type_budget.saturating_add(1);
+        let mut cost = Self::trait_def_clone_cost_capped(tdef, budget_cap);
+        if needs_mirror_canonical {
+            cost = cost.saturating_add(cost);
+        }
+        if new_is_alias {
+            if let Some(old) = self.traits.trait_defs.get(&key) {
+                if old.name == key {
+                    let already_backed =
+                        self.traits
+                            .backing_trait_defs
+                            .get(&key)
+                            .is_some_and(|b| {
+                                b.base_origin_id() != 0
+                                    && b.base_origin_id() == old.base_origin_id()
+                                    && b.name == old.name
+                                    && b.is_unpersisted_session_trait()
+                                        == old.is_unpersisted_session_trait()
+                            });
+                    if !already_backed {
+                        let old_cost = Self::trait_def_clone_cost_capped(old, budget_cap);
+                        cost = cost.saturating_add(old_cost);
+                    }
+                }
+            }
+        }
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, cost, span)?;
+        let mut cloned = tdef.clone();
+        cloned.set_unpersisted_session_trait(unpersisted);
+        self.insert_scoped_trait_def(key, cloned);
+        Ok(())
+    }
+
+    /// Installs `tdef` into `backing_trait_defs[key]` with O(1) duplicate
+    /// skipping (by monotonic `origin_id`) and pre-clone `resolve_type_budget`
+    /// debiting. Backing traits remain strictly invisible to surface `impl`
+    /// declarations and surface trait constraints.
+    fn import_backing_trait_def_budgeted(
+        &mut self,
+        key: String,
+        tdef: &super::TraitDef,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let unpersisted = tdef.is_unpersisted_session_trait() || self.is_session_root_decl_scope();
+        if let Some(cur) = self.traits.backing_trait_defs.get(&key) {
             if cur.base_origin_id() != 0
                 && cur.base_origin_id() == tdef.base_origin_id()
                 && cur.name == tdef.name
@@ -967,7 +1031,7 @@ impl Unifier {
         Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, cost, span)?;
         let mut cloned = tdef.clone();
         cloned.set_unpersisted_session_trait(unpersisted);
-        self.insert_scoped_trait_def(key, cloned);
+        self.insert_scoped_backing_trait_def(key, cloned);
         Ok(())
     }
 
@@ -1875,6 +1939,7 @@ impl Unifier {
                 self.record_session_sym_ref(*root_sym);
             }
             let has_trait_or_constrained = !mt.traits.is_empty()
+                || !mt.backing_traits.is_empty()
                 || !mt.method_to_trait.is_empty()
                 || !mt.impls.is_empty()
                 || field_pats.iter().any(|(field, _)| {
@@ -1888,7 +1953,9 @@ impl Unifier {
                 self.record_outer_user_module_path_use(expr);
             }
         }
+        let mut explicit_imported_trait_names: HashSet<String> = HashSet::new();
         let mut imported_trait_names: HashSet<String> = HashSet::new();
+        let mut imported_backing_trait_names: HashSet<String> = HashSet::new();
         for (field, sub_pat) in field_pats {
             if let Pattern::Symbol(local_sym) = sub_pat.item {
                 let scheme = mod_exports.schemes[field].clone();
@@ -1934,7 +2001,8 @@ impl Unifier {
                         .get(&local_sym)
                         .cloned()
                         .unwrap_or_else(|| field.clone());
-                    if imported_trait_names.insert(local_trait_name.clone()) {
+                    if explicit_imported_trait_names.insert(local_trait_name.clone()) {
+                        imported_trait_names.insert(local_trait_name.clone());
                         self.import_trait_def_budgeted(
                             local_trait_name.clone(),
                             tdef,
@@ -1945,17 +2013,43 @@ impl Unifier {
                         if let Some(frame) = self.scopes.local_imported_traits_stack.last_mut() {
                             frame.insert(local_trait_name.clone());
                         }
+                        if let Some(sym_frame) =
+                            self.scopes.local_imported_trait_syms_stack.last_mut()
+                        {
+                            sym_frame.insert(local_sym, local_trait_name.clone());
+                        }
                     }
                     if tdef.name != local_trait_name
-                        && imported_trait_names.insert(tdef.name.clone())
+                        && imported_backing_trait_names.insert(tdef.name.clone())
                     {
-                        self.import_trait_def_budgeted(tdef.name.clone(), tdef, &pat.span)?;
+                        self.import_backing_trait_def_budgeted(
+                            tdef.name.clone(),
+                            tdef,
+                            &pat.span,
+                        )?;
                     }
                 }
                 if let Some((tname, mname)) = mt.method_to_trait.get(field) {
-                    if imported_trait_names.insert(tname.clone()) {
-                        if let Some(tdef) = mt.traits.get(tname) {
+                    if let Some(tdef) = mt.traits.get(tname).filter(|td| td.name == *tname) {
+                        if imported_backing_trait_names.insert(tname.clone()) {
+                            self.import_backing_trait_def_budgeted(
+                                tdef.name.clone(),
+                                tdef,
+                                &pat.span,
+                            )?;
+                        }
+                        if !self.traits.trait_defs.contains_key(tname)
+                            && imported_trait_names.insert(tname.clone())
+                        {
                             self.import_trait_def_budgeted(tdef.name.clone(), tdef, &pat.span)?;
+                        }
+                    } else if let Some(tdef) = mt.backing_traits.get(tname) {
+                        if imported_backing_trait_names.insert(tname.clone()) {
+                            self.import_backing_trait_def_budgeted(
+                                tdef.name.clone(),
+                                tdef,
+                                &pat.span,
+                            )?;
                         }
                     }
                     self.traits
@@ -1963,14 +2057,28 @@ impl Unifier {
                         .insert(local_sym, (tname.clone(), mname.clone()));
                 }
                 for bname in &bound_trait_names {
-                    if imported_trait_names.insert(bname.clone()) {
-                        if let Some(tdef) = mt.traits.get(bname) {
+                    if let Some(tdef) = mt.traits.get(bname).filter(|td| td.name == *bname) {
+                        if imported_backing_trait_names.insert(bname.clone()) {
+                            self.import_backing_trait_def_budgeted(
+                                tdef.name.clone(),
+                                tdef,
+                                &pat.span,
+                            )?;
+                        }
+                        if !self.traits.trait_defs.contains_key(bname)
+                            && imported_trait_names.insert(bname.clone())
+                        {
                             self.import_trait_def_budgeted(tdef.name.clone(), tdef, &pat.span)?;
                         }
+                    } else if let Some(tdef) = mt.backing_traits.get(bname) {
+                        if imported_backing_trait_names.insert(bname.clone()) {
+                            self.import_backing_trait_def_budgeted(
+                                tdef.name.clone(),
+                                tdef,
+                                &pat.span,
+                            )?;
+                        }
                     }
-                }
-                if mt.impls.iter().any(|i| i.trait_name == "Accepts") {
-                    imported_trait_names.insert("Accepts".to_string());
                 }
                 if let Some(sub_mod) = mod_exports.nested.get(field) {
                     let is_repl_env_root = mod_path.as_ref().is_some_and(|(root_sym, segs)| {
@@ -1998,8 +2106,25 @@ impl Unifier {
         // deduplicating identical `(ModuleId, dict_field)` diamond origins
         // BEFORE cloning while debiting `resolve_type_budget`
         // and rejecting genuinely overlapping impls from distinct modules.
-        let _ = &imported_trait_names;
         for imp in &mt.impls {
+            for tname in core::iter::once(&imp.trait_name)
+                .chain(imp.constraints.iter().map(|(c, _, _)| c))
+            {
+                if let Some(tdef) = mt
+                    .traits
+                    .get(tname)
+                    .filter(|td| td.name == *tname)
+                    .or_else(|| mt.backing_traits.get(tname))
+                {
+                    if imported_backing_trait_names.insert(tname.clone()) {
+                        self.import_backing_trait_def_budgeted(
+                            tdef.name.clone(),
+                            tdef,
+                            &pat.span,
+                        )?;
+                    }
+                }
+            }
             let bound_local_sym = field_pats.iter().find_map(|(fname, fpat)| {
                 if fname == &imp.dict_field_name {
                     match fpat.item {
@@ -2383,9 +2508,7 @@ impl Unifier {
             let given_eff = if let Some(ev) = bound.eff_var {
                 Some(EffectRow::Var(ev))
             } else if self
-                .traits
-                .trait_defs
-                .get(&bound.trait_name)
+                .lookup_trait_def_any(&bound.trait_name)
                 .is_some_and(|td| td.has_effect_param)
             {
                 Some(EffectRow::Empty)
@@ -2778,7 +2901,7 @@ impl Unifier {
             scheme.trait_bounds = abstracted?;
             if !scheme.trait_bounds.is_empty() {
                 let has_unpersisted_bound = scheme.trait_bounds.iter().any(|b| {
-                    if let Some(td) = self.traits.trait_defs.get(&b.trait_name) {
+                    if let Some(td) = self.lookup_trait_def_any(&b.trait_name) {
                         td.is_unpersisted_session_trait()
                     } else if b.trait_name == "Accepts" {
                         let has_given = self
@@ -3386,6 +3509,9 @@ impl Unifier {
         self.scopes.local_declared_types_stack.push(Vec::new());
         self.scopes.local_declared_traits_stack.push(HashSet::new());
         self.scopes.local_imported_traits_stack.push(HashSet::new());
+        self.scopes
+            .local_imported_trait_syms_stack
+            .push(HashMap::new());
         self.traits.reexported_impls_stack.push(Vec::new());
         self.push_wanted_frame();
         let prev_root = core::mem::replace(&mut self.effects.in_root_block, true);
@@ -3440,6 +3566,11 @@ impl Unifier {
         let local_imported_traits = self
             .scopes
             .local_imported_traits_stack
+            .pop()
+            .unwrap_or_default();
+        let local_imported_trait_syms = self
+            .scopes
+            .local_imported_trait_syms_stack
             .pop()
             .unwrap_or_default();
         let reexported_impls = self
@@ -3685,8 +3816,6 @@ impl Unifier {
 
         // Classify module-body mutations strictly from `decl_undo_stack[mod_undo_len..]`
         // in O(mutations) with zero whole-table cloning.
-        let mut new_trait_names: Vec<String> = Vec::new();
-        let mut seen_trait_names: HashSet<String> = HashSet::new();
         let mut new_effect_alias_names: Vec<String> = Vec::new();
         let mut seen_effect_alias_names: HashSet<String> = HashSet::new();
         let mut mod_declared_type_names: HashSet<String> = local_declared_types
@@ -3698,11 +3827,6 @@ impl Unifier {
         let mut canonical_is_new: HashMap<String, bool> = HashMap::new();
         for rec in self.scopes.decl_undo_stack.get(mod_undo_len..).unwrap_or(&[]) {
             match &rec.entry {
-                super::DeclUndoEntry::TraitDef(name, prev) => {
-                    if seen_trait_names.insert(name.clone()) && prev.is_none() {
-                        new_trait_names.push(name.clone());
-                    }
-                }
                 super::DeclUndoEntry::EffectAlias(name, prev) => {
                     if seen_effect_alias_names.insert(name.clone()) && prev.is_none() {
                         new_effect_alias_names.push(name.clone());
@@ -3720,49 +3844,6 @@ impl Unifier {
             }
         }
 
-        let trait_export_budget_res: Result<(), Syntax> = (|| {
-            for tname in &local_declared_traits {
-                if let Some(tdef) = self.traits.trait_defs.get(tname) {
-                    let cost = Self::trait_def_clone_cost_capped(
-                        tdef,
-                        self.limits.resolve_type_budget.saturating_add(1),
-                    );
-                    Self::debit_resolve_type_budget(
-                        &mut self.limits.resolve_type_budget,
-                        cost,
-                        &sm.body.span,
-                    )?;
-                    mod_traits.traits.insert(tname.clone(), tdef.clone());
-                }
-            }
-            for tname in &new_trait_names {
-                if !mod_traits.traits.contains_key(tname) {
-                    if let Some(tdef) = self.traits.trait_defs.get(tname) {
-                        let cost = Self::trait_def_clone_cost_capped(
-                            tdef,
-                            self.limits.resolve_type_budget.saturating_add(1),
-                        );
-                        Self::debit_resolve_type_budget(
-                            &mut self.limits.resolve_type_budget,
-                            cost,
-                            &sm.body.span,
-                        )?;
-                        mod_traits.traits.insert(tname.clone(), tdef.clone());
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if let Err(err) = trait_export_budget_res {
-            self.maybe_clear_effect_mut_logs();
-            self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
-            self.retire_live_mod_syms_from(pre_mod_live_mod_len);
-            self.scopes.module_decl_base_stack.pop();
-            self.truncate_impl_defs(prev_impls_len);
-            self.replay_decl_undo_to(mod_undo_len);
-            return Err(err);
-        }
-        let exported_name_set: HashSet<&str> = sm.exports.iter().map(|(n, _)| n.as_str()).collect();
         let exported_sym_to_name: HashMap<UniqueSymbol, &str> = sm
             .exports
             .iter()
@@ -3874,24 +3955,31 @@ impl Unifier {
             })
             .collect();
 
+        let mut needed_backing_traits: BTreeSet<String> = mod_traits
+            .method_to_trait
+            .values()
+            .map(|(t, _)| t.clone())
+            .collect();
+        for scheme in export_schemes.values() {
+            for b in &scheme.trait_bounds {
+                needed_backing_traits.insert(b.trait_name.clone());
+            }
+        }
+        for imp in &mod_traits.impls {
+            needed_backing_traits.insert(imp.trait_name.clone());
+            for (cname, _, _) in &imp.constraints {
+                needed_backing_traits.insert(cname.clone());
+            }
+        }
+
         let mut builtin_std_exported_aliases: Vec<(String, Vec<super::EffectTag>)> = Vec::new();
         let mut expose_inline_types: Vec<(String, super::TypeDef)> = Vec::new();
         if let Some(ref type_exports) = sm.type_exports {
-            // Filter exported traits to those explicitly exported via `@pub`
-            // (either by trait name or via an exported trait method).
-            let exported_method_traits: HashSet<String> = mod_traits
-                .method_to_trait
-                .values()
-                .map(|(t, _)| t.clone())
-                .collect();
-            mod_traits.traits.retain(|tname, _| {
-                (exported_name_set.contains(tname.as_str())
-                    && mod_declared_trait_names.contains(tname))
-                    || exported_method_traits.contains(tname)
-            });
-
             // Collect `@pub`-exported traits (including shadowed/renamed ones),
             // effect aliases, nominal types, records, opaque types, and contracts.
+            // Private traits backing exported methods or constrained schemes are
+            // stored separately in `mod_traits.backing_traits` so `use mod.{ T }`
+            // can never import an unexported trait by name.
             // Resolve each exported contract's exact disambiguated runtime field
             // name via `UniqueSymbol` lookup in `exported_sym_to_name`.
             mod_traits.contracts.clear();
@@ -4045,29 +4133,55 @@ impl Unifier {
                         }
                     }
                 }
-                if !local_imported_traits.is_empty() {
+                if !local_imported_trait_syms.is_empty() {
                     for (exported_name, unique) in &sm.exports {
-                        let local_name = self
-                            .scopes
-                            .symbol_names
-                            .get(unique)
-                            .map(String::as_str)
-                            .unwrap_or(exported_name.as_str());
-                        if local_imported_traits.contains(local_name)
-                            && !mod_traits.traits.contains_key(exported_name)
-                        {
-                            if let Some(tdef) = self.traits.trait_defs.get(local_name) {
-                                let cost = Self::trait_def_clone_cost_capped(
-                                    tdef,
-                                    self.limits.resolve_type_budget.saturating_add(1),
-                                );
-                                Self::debit_resolve_type_budget(
-                                    &mut self.limits.resolve_type_budget,
-                                    cost,
-                                    &sm.body.span,
-                                )?;
-                                mod_traits.traits.insert(exported_name.clone(), tdef.clone());
+                        if let Some(local_name) = local_imported_trait_syms.get(unique) {
+                            if !mod_traits.traits.contains_key(exported_name) {
+                                if let Some(tdef) = self.traits.trait_defs.get(local_name) {
+                                    let cost = Self::trait_def_clone_cost_capped(
+                                        tdef,
+                                        self.limits.resolve_type_budget.saturating_add(1),
+                                    );
+                                    Self::debit_resolve_type_budget(
+                                        &mut self.limits.resolve_type_budget,
+                                        cost,
+                                        &sm.body.span,
+                                    )?;
+                                    mod_traits.traits.insert(exported_name.clone(), tdef.clone());
+                                }
                             }
+                        }
+                    }
+                }
+                for tname in &needed_backing_traits {
+                    if !mod_traits
+                        .traits
+                        .get(tname)
+                        .is_some_and(|td| td.name == *tname)
+                        && !mod_traits.backing_traits.contains_key(tname)
+                    {
+                        if let Some(tdef) = self.traits.lookup_any(tname) {
+                            let trait_is_local = mod_declared_trait_names.contains(tname);
+                            if !trait_is_local
+                                && !self.scopes.session_dep_capture_stack.is_empty()
+                                && tdef.is_unpersisted_session_trait()
+                            {
+                                for frame in &mut self.scopes.session_dep_capture_stack {
+                                    frame.overflowed = true;
+                                }
+                            }
+                            let cost = Self::trait_def_clone_cost_capped(
+                                tdef,
+                                self.limits.resolve_type_budget.saturating_add(1),
+                            );
+                            Self::debit_resolve_type_budget(
+                                &mut self.limits.resolve_type_budget,
+                                cost,
+                                &sm.body.span,
+                            )?;
+                            mod_traits
+                                .backing_traits
+                                .insert(tname.clone(), tdef.clone());
                         }
                     }
                 }
@@ -4087,6 +4201,25 @@ impl Unifier {
             // types and new effect aliases while restoring outer-scope bindings
             // and never leaking `use`-imported dependency types outward.
             let inline_budget_res: Result<(), Syntax> = (|| {
+                for tname in &local_declared_traits {
+                    if let Some(tdef) = self
+                        .traits
+                        .trait_defs
+                        .get(tname)
+                        .filter(|td| td.name == *tname)
+                    {
+                        let cost = Self::trait_def_clone_cost_capped(
+                            tdef,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            cost,
+                            &sm.body.span,
+                        )?;
+                        mod_traits.traits.insert(tname.clone(), tdef.clone());
+                    }
+                }
                 for tname in &local_imported_traits {
                     if !mod_traits.traits.contains_key(tname) {
                         if let Some(tdef) = self.traits.trait_defs.get(tname) {
@@ -4100,6 +4233,38 @@ impl Unifier {
                                 &sm.body.span,
                             )?;
                             mod_traits.traits.insert(tname.clone(), tdef.clone());
+                        }
+                    }
+                }
+                for tname in &needed_backing_traits {
+                    if !mod_traits
+                        .traits
+                        .get(tname)
+                        .is_some_and(|td| td.name == *tname)
+                        && !mod_traits.backing_traits.contains_key(tname)
+                    {
+                        if let Some(tdef) = self.traits.lookup_any(tname) {
+                            let trait_is_local = mod_declared_trait_names.contains(tname);
+                            if !trait_is_local
+                                && !self.scopes.session_dep_capture_stack.is_empty()
+                                && tdef.is_unpersisted_session_trait()
+                            {
+                                for frame in &mut self.scopes.session_dep_capture_stack {
+                                    frame.overflowed = true;
+                                }
+                            }
+                            let cost = Self::trait_def_clone_cost_capped(
+                                tdef,
+                                self.limits.resolve_type_budget.saturating_add(1),
+                            );
+                            Self::debit_resolve_type_budget(
+                                &mut self.limits.resolve_type_budget,
+                                cost,
+                                &sm.body.span,
+                            )?;
+                            mod_traits
+                                .backing_traits
+                                .insert(tname.clone(), tdef.clone());
                         }
                     }
                 }
@@ -4484,7 +4649,11 @@ impl Unifier {
                 span,
             )?;
         }
-        for tr_def in traits.traits.values() {
+        for tr_def in traits
+            .traits
+            .values()
+            .chain(traits.backing_traits.values())
+        {
             *unify_steps = unify_steps.saturating_add(1);
             if *unify_steps > super::MAX_UNIFY_STEPS {
                 return Err(Syntax::error(
@@ -5760,7 +5929,8 @@ impl Unifier {
     }
 
     /// Static Hybrid-B HM typing rule for compiler-internal
-    /// `__grammar-reduce-flat grammar start_rule reducers_record schema_plan input`.
+    /// `__grammar-reduce-flat grammar start_rule reducers_record schema_plan input`
+    /// and `__grammar-reduce-flat-opts opts grammar start_rule reducers_record schema_plan input`.
     fn try_infer_grammar_reduce_flat_call(
         &mut self,
         fun: &Spanned<SST>,
@@ -5780,11 +5950,30 @@ impl Unifier {
         let SST::Base(Base::Call(f0, grammar_arg)) = &f1.item else {
             return Ok(None);
         };
-        if !matches!(&f0.item, SST::Base(Base::Builtin(Builtin::GrammarReduceFlat))) {
-            return Ok(None);
-        }
+        let (builtin, opts_arg) = match &f0.item {
+            SST::Base(Base::Builtin(Builtin::GrammarReduceFlat)) => {
+                (Builtin::GrammarReduceFlat, None)
+            }
+            SST::Base(Base::Call(f_head, opts_expr))
+                if matches!(
+                    &f_head.item,
+                    SST::Base(Base::Builtin(Builtin::GrammarReduceFlatOpts))
+                ) =>
+            {
+                (Builtin::GrammarReduceFlatOpts, Some(opts_expr))
+            }
+            _ => return Ok(None),
+        };
 
-        self.record_session_builtin_ref(Builtin::GrammarReduceFlat.name());
+        let op_name = builtin.name();
+        self.record_session_builtin_ref(op_name);
+
+        // 0. Optional leading `Grammar-Opts` resource bounds record.
+        if let Some(opts_expr) = opts_arg {
+            let opts_ty = self.infer(opts_expr, eff)?;
+            let expected_opts_ty = self.grammar_opts_ty();
+            self.unify(&opts_ty, &expected_opts_ty, &opts_expr.span)?;
+        }
 
         // 1. Grammar must be a homogeneous record of Regex rules.
         let g_ty = self.infer(grammar_arg, eff)?;
@@ -5799,7 +5988,7 @@ impl Unifier {
         self.unify(&start_ty, &Ty::String, &start_arg.span)?;
         let SST::Base(Base::Lit(Lit::String(start_name))) = &start_arg.item else {
             return Err(Syntax::error(
-                "`__grammar-reduce-flat` requires a string literal start rule name",
+                &format!("`{}` requires a string literal start rule name", op_name),
                 &start_arg.span,
             ));
         };
@@ -5811,7 +6000,10 @@ impl Unifier {
             self.extract_structural_record_fields(&reducers_ty, &reducers_arg.span)?;
         if red_tail.is_some() {
             return Err(Syntax::error(
-                "`__grammar-reduce-flat` requires a closed record of rule reducer functions",
+                &format!(
+                    "`{}` requires a closed record of rule reducer functions",
+                    op_name
+                ),
                 &reducers_arg.span,
             ));
         }
@@ -5851,7 +6043,7 @@ impl Unifier {
 
         let bad_plan = || {
             Syntax::error(
-                "`__grammar-reduce-flat` requires a static literal schema plan",
+                &format!("`{}` requires a static literal schema plan", op_name),
                 &plan_arg.span,
             )
         };
@@ -5873,10 +6065,7 @@ impl Unifier {
                 };
                 if map.contains_key(rname) {
                     return Err(Syntax::error(
-                        &format!(
-                            "`__grammar-reduce-flat` duplicate rule `{}` in schema plan",
-                            rname
-                        ),
+                        &format!("`{}` duplicate rule `{}` in schema plan", op_name, rname),
                         &elems[0].span,
                     ));
                 }
@@ -5923,8 +6112,8 @@ impl Unifier {
                     if !seen_caps.insert(cname.as_str()) {
                         return Err(Syntax::error(
                             &format!(
-                                "`__grammar-reduce-flat` duplicate capture `{}` in rule `{}` schema plan",
-                                cname, rname
+                                "`{}` duplicate capture `{}` in rule `{}` schema plan",
+                                op_name, cname, rname
                             ),
                             &ce[0].span,
                         ));
@@ -5952,8 +6141,8 @@ impl Unifier {
                     if !seen_subs.insert(fname.as_str()) {
                         return Err(Syntax::error(
                             &format!(
-                                "`__grammar-reduce-flat` duplicate subrule field `{}` in rule `{}` schema plan",
-                                fname, rname
+                                "`{}` duplicate subrule field `{}` in rule `{}` schema plan",
+                                op_name, fname, rname
                             ),
                             &se[0].span,
                         ));
@@ -5986,8 +6175,8 @@ impl Unifier {
             if !pmap.get(rname).is_some_and(|spec| spec.kind == 2) {
                 return Err(Syntax::error(
                     &format!(
-                        "`__grammar-reduce-flat` reducer `{}` has no matching UserAction entry in schema plan",
-                        rname
+                        "`{}` reducer `{}` has no matching UserAction entry in schema plan",
+                        op_name, rname
                     ),
                     &reducers_arg.span,
                 ));
@@ -5997,8 +6186,8 @@ impl Unifier {
             if spec.kind == 2 && !red_fields.contains_key(rname) {
                 return Err(Syntax::error(
                     &format!(
-                        "`__grammar-reduce-flat` schema plan rule `{}` is missing its reducer function",
-                        rname
+                        "`{}` schema plan rule `{}` is missing its reducer function",
+                        op_name, rname
                     ),
                     &reducers_arg.span,
                 ));

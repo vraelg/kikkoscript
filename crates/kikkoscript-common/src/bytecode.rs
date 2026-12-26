@@ -570,36 +570,37 @@ fn encode_data(
         }
         Data::Regex(rx) => {
             out.push(TAG_REGEX);
+            let flags = rx.flags();
             let mut flags_bits = 0u8;
-            if rx.flags.ignore_case {
+            if flags.ignore_case {
                 flags_bits |= 1 << 0;
             }
-            if rx.flags.ratchet {
+            if flags.ratchet {
                 flags_bits |= 1 << 1;
             }
-            if rx.flags.sigspace {
+            if flags.sigspace {
                 flags_bits |= 1 << 2;
             }
-            if rx.flags.ascii {
+            if flags.ascii {
                 flags_bits |= 1 << 3;
             }
-            if rx.sym_literal.is_some() {
+            if rx.sym_literal().is_some() {
                 flags_bits |= 1 << 4;
             }
-            if !rx.params.is_empty() {
+            if !rx.params().is_empty() {
                 flags_bits |= 1 << 5;
             }
             out.push(flags_bits);
-            write_str(out, &rx.source)?;
-            if let Some(ref sym) = rx.sym_literal {
+            write_str(out, rx.source())?;
+            if let Some(sym) = rx.sym_literal() {
                 write_str(out, sym)?;
             }
-            if !rx.params.is_empty() {
-                if rx.params.len() > 32 {
+            if !rx.params().is_empty() {
+                if rx.params().len() > 32 {
                     return Err("Regex parameter count exceeds .kkb limit (32)".to_string());
                 }
-                write_u16(out, rx.params.len() as u16);
-                for p in &rx.params {
+                write_u16(out, rx.params().len() as u16);
+                for p in rx.params() {
                     write_str(out, p)?;
                 }
             }
@@ -1260,7 +1261,7 @@ mod tests {
             Some("true"),
         )
         .expect("compile_with_sym");
-        assert_eq!(sym_rx.sym_literal.as_deref(), Some("true"));
+        assert_eq!(sym_rx.sym_literal(), Some("true"));
 
         let mut lam = Lambda::empty();
         lam.constants.push(Data::Regex(Arc::new(sym_rx)));
@@ -1274,7 +1275,7 @@ mod tests {
         let Data::Regex(decoded_rx) = &decoded.constants[0] else {
             panic!("expected Data::Regex constant");
         };
-        assert_eq!(decoded_rx.sym_literal.as_deref(), Some("true"));
+        assert_eq!(decoded_rx.sym_literal(), Some("true"));
         let mut budget = 10_000;
         let hit = decoded_rx
             .find_first("true", &mut budget)
@@ -1297,7 +1298,7 @@ mod tests {
             &["delim"],
         )
         .expect("compile_with_params");
-        assert_eq!(param_rx.params.as_slice(), &["delim".to_string()]);
+        assert_eq!(param_rx.params(), &["delim".to_string()]);
 
         let mut lam = Lambda::empty();
         lam.constants.push(Data::Regex(Arc::new(param_rx)));
@@ -1310,7 +1311,7 @@ mod tests {
         let Data::Regex(decoded_rx) = &decoded.constants[0] else {
             panic!("expected Data::Regex constant");
         };
-        assert_eq!(decoded_rx.params.as_slice(), &["delim".to_string()]);
+        assert_eq!(decoded_rx.params(), &["delim".to_string()]);
     }
 
     #[test]

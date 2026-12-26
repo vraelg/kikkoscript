@@ -720,8 +720,8 @@ impl Unifier {
                 let ro = self.fresh_field_row();
                 curried_fn(self, vec![r1, r2], Ty::Record(ro), None)
             }
-            Builtin::GrammarReduceFlat => {
-                // Unreachable when reached via `infer` (blocked at `Base::Builtin(GrammarReduceFlat)`);
+            Builtin::GrammarReduceFlat | Builtin::GrammarReduceFlatOpts => {
+                // Unreachable when reached via `infer` (blocked at `Base::Builtin`);
                 // handled directly in `infer_call` via `try_infer_grammar_reduce_flat_call`.
                 let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
                 let red_rec = self.fresh_record_var(RecordConstraint::any());
@@ -729,14 +729,14 @@ impl Unifier {
                 let ret_val = self.fresh_ty_var(VarKind::Any);
                 let err_ty = self.parse_error_ty();
                 let res = self.result_ty(ret_val, err_ty);
-                curried_fn(
-                    self,
-                    vec![g_rec, Ty::String, red_rec, plan_ty, Ty::String],
-                    res,
-                    None,
-                )
+                let mut params = Vec::new();
+                if builtin == Builtin::GrammarReduceFlatOpts {
+                    params.push(self.grammar_opts_ty());
+                }
+                params.extend([g_rec, Ty::String, red_rec, plan_ty, Ty::String]);
+                curried_fn(self, params, res, None)
             }
-            Builtin::GrammarTrace => {
+            Builtin::GrammarTrace | Builtin::GrammarTraceOpts => {
                 let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
                 let mut s_fields = BTreeMap::new();
                 s_fields.insert("rule".to_string(), Ty::String);
@@ -772,9 +772,14 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
+                let mut params = Vec::new();
+                if builtin == Builtin::GrammarTraceOpts {
+                    params.push(self.grammar_opts_ty());
+                }
+                params.extend([g_rec, Ty::String, Ty::String]);
                 curried_fn(
                     self,
-                    vec![g_rec, Ty::String, Ty::String],
+                    params,
                     Ty::Tuple(vec![opt, Ty::List(Box::new(ev_rec))]),
                     Some(eff),
                 )
@@ -905,7 +910,7 @@ impl Unifier {
         Ty::Record(FieldRow::from_fields(err_fields, None))
     }
 
-    fn grammar_opts_ty(&mut self) -> Ty {
+    pub(super) fn grammar_opts_ty(&mut self) -> Ty {
         if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Grammar-Opts", 0) {
             return Ty::Named(qname, Vec::new());
         }

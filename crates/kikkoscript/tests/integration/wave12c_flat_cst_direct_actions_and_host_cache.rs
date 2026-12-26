@@ -47,7 +47,7 @@ fn mk_mod(name: &str, code: &str) -> Module {
 #[test]
 fn flat_cst_direct_actions_parity_with_reduce_and_host_parse_builtins() {
     let code = r#"
-grammar:a Calc do
+grammar Calc do
     token ws       { <[\ \t]>* }
     token num      { <digit>+ }
     token op       { '+' | '-' }
@@ -229,7 +229,7 @@ fn cross_module_actions_run_via_flat_cst_reduce_and_module_cache() {
         r#"
 @pub { Calc }
 
-grammar:a Calc do
+grammar Calc do
     token ws  { <[\ \t]>* }
     token num { <digit>+ }
     proto token lit { <*> }
@@ -283,7 +283,7 @@ fn effects_defer_restart_and_mut_inside_flat_cst_actions() {
     //    `defer` LIFO on normal return, aborting effect unwinding `PromptKind::GrammarReduce`,
     //    and `restart` recovery inside and across `PromptKind::GrammarReduce`.
     let code = r#"
-grammar:a Tree do
+grammar Tree do
     token ws   { <[\ \t]>* }
     token atom { <alpha>+ }
     rule  pair { $<left>=<atom> '+' $<right>=<atom> }
@@ -472,7 +472,7 @@ record Lookup-Req = {
     key :: String,
 }
 
-grammar:a Sum-Keys do
+grammar Sum-Keys do
     token ws  { <[\ \t]>* }
     token key { <alpha>+ }
     rule  sum { <key>+ % '+' }
@@ -510,7 +510,7 @@ end
 fn budget_enforcement_flat_cst_grammar_reduce_and_regex_compile() {
     // 1. Tight memory budget fails closed on `grammar-parse-tree` (`flat_cst_to_adt`).
     let tree_src = r#"
-grammar:a Items do
+grammar Items do
     token item { <alpha>+ }
     rule  all  { <item>+ % ',' }
 end
@@ -531,7 +531,7 @@ grammar-parse-tree Items "all" payload
 
     // 2. Tight memory budget fails closed on `Name.parse.<rule>` (`GrammarReduceFlat`).
     let actions_mem_src = r#"
-grammar:a Items do
+grammar Items do
     token item { <alpha>+ }
     rule  all  { <item>+ % ',' }
 end
@@ -556,7 +556,7 @@ A.parse.all payload
 
     // 3. Tight step budget fails closed on `Name.parse.<rule>` (`GrammarReduceFlat`).
     let actions_step_src = r#"
-grammar:a Items do
+grammar Items do
     token item { <digit>+ }
     rule  all  { <item>+ % ',' }
 end
@@ -603,7 +603,7 @@ fn host_weak_keyed_grammar_cache_hits_eviction_sandbox_and_par_call() {
     assert_eq!(host.grammar_cache_bytes(), 0);
 
     let bundle_src = r#"
-grammar:a Calc do
+grammar Calc do
     token ws  { <[\ \t]>* }
     token num { <digit>+ }
     rule  sum { <num>+ % '+' }
@@ -657,7 +657,7 @@ Parser-Bundle {
     let par_fn = par_host
         .eval_str(
             r#"
-grammar:a Pair do
+grammar Pair do
     token ws  { <[\ \t]>* }
     token num { <digit>+ }
     rule  add { $<a>=<num> '+' $<b>=<num> }
@@ -704,7 +704,7 @@ s -> match Eval.parse.add s do | Ok n -> n | Err _ -> -1 end
     let shared_grammar = Host::new()
         .eval_str(
             r#"
-grammar:a Shared-G do
+grammar Shared-G do
     token num { <digit>+ }
 end
 Shared-G
@@ -740,10 +740,10 @@ end
     //    Build a moderately sized grammar (40 distinct rules) so `compiled_bytes` is
     //    well above half of the remaining memory budget after boot, while still fitting
     //    inside the fiber budget.
-    let mut many_rules_src = String::from("grammar:a Big-G do\n");
+    let mut many_rules_src = String::from("grammar Big-G do\n");
     for i in 0..48 {
         many_rules_src.push_str(&format!(
-            "    token r{} {{ 'tok_{}_' <digit>+ | 'alt_{}_' <alpha>+ }}\n",
+            "    token:a r{} {{ 'tok_{}_' <digit>+ | 'alt_{}_' <alpha>+ }}\n",
             i, i, i
         ));
     }
@@ -803,7 +803,7 @@ fn untrusted_grammar_reduce_flat_source_rejection_and_kkb_v2_roundtrip() {
 
     let err_call = typecheck_with_prelude(Source::source(
         r#"
-grammar:a G do
+grammar G do
     token n { <digit>+ }
 end
 __grammar-reduce-flat G "n" {} [] "123"
@@ -814,7 +814,7 @@ __grammar-reduce-flat G "n" {} [] "123"
 
     // 2. Valid `.kkb` v2 round-trip for an `actions` block lowered to `Builtin::GrammarReduceFlat`.
     let src = r#"
-grammar:a Mini do
+grammar Mini do
     token ws  { <[\ \t]>* }
     token num { <digit>+ }
     rule  add { $<lhs>=<num> '+' $<rhs>=<num> }
@@ -1092,7 +1092,7 @@ fn must_fix_1_oversized_actions_type_soundness_and_proto_order_independence() {
     //    A 95-rule chain `r0 -> r1 -> ... -> r94` has 95*96/2 = 4560 plan refs (> 4096),
     //    triggering the safe `__grammar-typed-parse` fallback so static typing stays
     //    100% sound (never forging polymorphic `Result[a, Parse-Error]`).
-    let mut big_prefix = String::from("grammar:a Big-Chain do\n");
+    let mut big_prefix = String::from("grammar Big-Chain do\n");
     for i in 0..94 {
         big_prefix.push_str(&format!("    rule r{} {{ <r{}> }}\n", i, i + 1));
     }
@@ -1126,7 +1126,7 @@ fn must_fix_1_oversized_actions_type_soundness_and_proto_order_independence() {
     // 2. Proto variants mixing `Int` and `Int | String` in either declaration order
     //    must typecheck identically (zero order sensitivity).
     let proto_union_ab = r#"
-grammar:a Proto-G do
+grammar Proto-G do
     proto token lit { <*> }
     multi token lit:sym<a> { <digit>+ }
     multi token lit:sym<b> { <alpha>+ }
@@ -1143,7 +1143,7 @@ end
 A-AB.parse.lit "42"
 "#;
     let proto_union_ba = r#"
-grammar:a Proto-G do
+grammar Proto-G do
     proto token lit { <*> }
     multi token lit:sym<a> { <digit>+ }
     multi token lit:sym<b> { <alpha>+ }
@@ -1172,7 +1172,7 @@ A-BA.parse.lit "42"
     let proto_eff_ab = r#"
 effect Log
 
-grammar:a Eff-Proto do
+grammar Eff-Proto do
     proto token fn-lit { <*> }
     multi token fn-lit:sym<a> { 'a' }
     multi token fn-lit:sym<b> { 'b' }
@@ -1197,7 +1197,7 @@ end
     let proto_eff_ba = r#"
 effect Log
 
-grammar:a Eff-Proto do
+grammar Eff-Proto do
     proto token fn-lit { <*> }
     multi token fn-lit:sym<a> { 'a' }
     multi token fn-lit:sym<b> { 'b' }
@@ -1244,7 +1244,7 @@ effect Inner-Eff
 record Num-Red[a] = { num :: a }
 record Top-Red[a, b] = { num :: a, top :: b }
 
-grammar:a Mini do
+grammar Mini do
     token num { <digit>+ }
     rule  top { <num> }
 end
@@ -1357,7 +1357,7 @@ effect Host-Unit-Eff
 
 record Num-Red[a] = { num :: a }
 
-grammar:a Mini do
+grammar Mini do
     token num { <digit>+ }
 end
 
@@ -1385,7 +1385,7 @@ effect Pause
 
 record Num-Red[a] = { num :: a }
 
-grammar:a Mini do
+grammar Mini do
     token num { <digit>+ }
 end
 
@@ -1510,7 +1510,7 @@ fn must_fix_3_plan_data_shared_string_bomb_and_deep_needs_children_step_budget()
     //    `memory_budget` configured) must halt cleanly with `Budget` rather than
     //    performing unmetered O(D^2) `Parse-Node` materialization.
     let deep_children_src = r#"
-grammar:a Deep-Paren do
+grammar Deep-Paren do
     rule expr { '(' <expr> ')' | 'x' }
 end
 
@@ -1533,7 +1533,7 @@ Inspect.parse.expr payload
     // Under a tight step budget (no memory budget set), `flat_cst_subtree_to_adt`
     // meters every materialized node and halts cleanly via `Budget`.
     let deep_bomb_src = r#"
-grammar:a Deep-Paren do
+grammar Deep-Paren do
     rule expr { '(' <expr> ')' | 'x' }
 end
 

@@ -20,6 +20,26 @@ pub const CALL_FLAG_SILENT: u8 = 1 << 0;
 pub const CALL_FLAG_ZERO_WIDTH: u8 = 1 << 1;
 pub const CALL_FLAG_NEGATED: u8 = 1 << 2;
 
+/// High-bit marker set on `name_id` in `Op::NamedCapBegin`, `Op::NamedCapEnd`,
+/// and `VmScratch::cap_trail` when a bare built-in class (`<digit>`, `<ident>`,
+/// ...) is bracketed solely to satisfy a `$<builtin>` named backreference.
+/// Entries bearing this bit satisfy `Op::NamedBackref` lookups while remaining
+/// invisible in user-facing `RegexMatch.captures`, `FlatCst.caps`, `SpanNode`,
+/// `TraceEvent.captures`, and `FlatCstNode.alias_id`.
+pub const IMPLICIT_BUILTIN_CAP_BIT: u32 = 1u32 << 31;
+
+/// Returns `true` if `name_id` tags an implicit bare-builtin backreference capture.
+#[inline]
+pub const fn is_implicit_builtin_cap(name_id: u32) -> bool {
+    (name_id & IMPLICIT_BUILTIN_CAP_BIT) != 0
+}
+
+/// Strips [`IMPLICIT_BUILTIN_CAP_BIT`] to recover the interned string pool ID.
+#[inline]
+pub const fn cap_name_id(name_id: u32) -> u32 {
+    name_id & !IMPLICIT_BUILTIN_CAP_BIT
+}
+
 /// Returns a 128-bit mask with bits `lo..=hi` set (requires `lo <= hi <= 127`).
 #[inline]
 pub const fn bit_range_u128(lo: u8, hi: u8) -> u128 {
@@ -577,10 +597,31 @@ impl BytecodeModule {
                 Op::PosCapBegin { slot, end_pc } => { let _ = writeln!(out, "POS_CAP_BEGIN ${} end=@{}", slot, end_pc); }
                 Op::PosCapEnd(slot) => { let _ = writeln!(out, "POS_CAP_END ${}", slot); }
                 Op::NamedCapBegin { name_id, end_pc } => {
-                    let _ = writeln!(out, "NAMED_CAP_BEGIN $<{}> end=@{}", self.str_at(name_id), end_pc);
+                    let suffix = if is_implicit_builtin_cap(name_id) {
+                        " (implicit)"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "NAMED_CAP_BEGIN $<{}>{} end=@{}",
+                        self.str_at(cap_name_id(name_id)),
+                        suffix,
+                        end_pc
+                    );
                 }
                 Op::NamedCapEnd(name_id) => {
-                    let _ = writeln!(out, "NAMED_CAP_END $<{}>", self.str_at(name_id));
+                    let suffix = if is_implicit_builtin_cap(name_id) {
+                        " (implicit)"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "NAMED_CAP_END $<{}>{}",
+                        self.str_at(cap_name_id(name_id)),
+                        suffix
+                    );
                 }
                 Op::LtmGroupBegin { end_pc } => { let _ = writeln!(out, "LTM_GROUP_BEGIN end=@{}", end_pc); }
                 Op::LtmGroupEnd => { let _ = writeln!(out, "LTM_GROUP_END"); }

@@ -1243,38 +1243,61 @@ impl Unifier {
         let SST::Base(Base::Label(_, tag)) = &fun.item else {
             unreachable!()
         };
-        if let Some(payload_exp) = self.adt_ctor_payload_ty(adt_name, args, tag, &expr.span)? {
-            if let Some(local_adt_name) = self.scopes.ctor_to_adt.get(tag) {
-                if let Some(def @ TypeDef::Adt(adt)) = self.scopes.type_defs.get(local_adt_name) {
-                    if adt.constructors.contains_key(tag) && adt.qualified_name == adt_name {
-                        Self::record_session_dep_lookup_on(
-                            &mut self.scopes.session_dep_capture_stack,
-                            local_adt_name,
-                            def,
-                        );
-                        Self::record_session_ctor_dep_lookup_on(
-                            &mut self.scopes.session_dep_capture_stack,
-                            tag,
-                            def,
-                        );
+        let (has_live_local_ctor, lexically_matches) = match self.scopes.ctor_to_adt.get(tag) {
+            Some(local_adt_name) => match self.scopes.type_defs.get(local_adt_name) {
+                Some(TypeDef::Adt(adt)) if adt.constructors.contains_key(tag) => {
+                    (true, self.named_types_match(&adt.qualified_name, adt_name))
+                }
+                _ => (false, false),
+            },
+            None => (false, false),
+        };
+        // Preserve the targeted sealed-ADT diagnostic when `tag` is an unbound
+        // constructor belonging to a sealed private/opaque `adt_name`, while
+        // requiring lexical scope ownership for all unsealed public ADTs so
+        // unimported constructors fail consistently and shadowed constructors
+        // never misattach or drop contracts.
+        let is_unbound_sealed_ctor = !has_live_local_ctor
+            && matches!(
+                self.lookup_canonical_type_def(adt_name),
+                Some(TypeDef::Adt(def)) if def.sealed && def.constructors.contains_key(tag)
+            );
+        if lexically_matches || is_unbound_sealed_ctor {
+            if let Some(payload_exp) = self.adt_ctor_payload_ty(adt_name, args, tag, &expr.span)? {
+                if let Some(local_adt_name) = self.scopes.ctor_to_adt.get(tag) {
+                    if let Some(def @ TypeDef::Adt(adt)) = self.scopes.type_defs.get(local_adt_name)
+                    {
+                        if adt.constructors.contains_key(tag)
+                            && self.named_types_match(&adt.qualified_name, adt_name)
+                        {
+                            Self::record_session_dep_lookup_on(
+                                &mut self.scopes.session_dep_capture_stack,
+                                local_adt_name,
+                                def,
+                            );
+                            Self::record_session_ctor_dep_lookup_on(
+                                &mut self.scopes.session_dep_capture_stack,
+                                tag,
+                                def,
+                            );
+                        }
                     }
                 }
-            }
-            if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
-                let checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
-                if !checks.is_empty() {
-                    self.add_effect_tag(eff, crate::common::EffectTag::condition(), &arg.span)?;
-                    self.traits
-                        .trait_plan
-                        .contract_ctor_arg_sites
-                        .insert(expr.span.key(), checks);
+                if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
+                    let checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
+                    if !checks.is_empty() {
+                        self.add_effect_tag(eff, crate::common::EffectTag::condition(), &arg.span)?;
+                        self.traits
+                            .trait_plan
+                            .contract_ctor_arg_sites
+                            .insert(expr.span.key(), checks);
+                    }
                 }
+                return self.check_expr(arg, &payload_exp, eff);
             }
-            self.check_expr(arg, &payload_exp, eff)
-        } else {
-            let actual = self.infer(expr, eff)?;
-            self.check_subtype(&actual, exp, &expr.span)
         }
+        let actual = self.infer(expr, eff)?;
+        self.check_subtype(&actual, exp, &expr.span)
     }
 
     #[inline(never)]

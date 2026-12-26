@@ -35,7 +35,7 @@ Source (.kk)
 1. Lexer           (compiler/lex.rs)          -> Spanned<Tokens>
 2. Reader          (compiler/read.rs)         -> Spanned<TokenTree> (zero-copy token iterator, `end`/`do` punning)
 3. Expander        (compiler/expand.rs)       -> Spanned<TokenTree> (hygienic macros, `<name>#mh` private helpers, quote/unquote)
-4. Parser          (compiler/parse/*.rs)      -> Spanned<AST> (Pratt parser, `record`, `grammar[:a]`, `actions Name for [mod.]Grammar` -> `GrammarReduceFlat`, `impl` equations)
+4. Parser          (compiler/parse/*.rs)      -> Spanned<AST> (Pratt parser, `record`, `grammar`, `actions Name for [mod.]Grammar` -> `GrammarReduceFlat`, `impl` equations)
 5. Desugarer       (compiler/desugar.rs)      -> Spanned<CST> (lower sugar, pipes, groups, `HasFields`)
 6. Hoister         (compiler/hoist.rs)        -> Spanned<SST> + Scope + HoistMeta (lexical capture resolution, private-by-default `mod`)
 7. Unifier         (compiler/unify/*.rs)      -> InferredType + TraitPlan + TypedSideTable
@@ -63,7 +63,7 @@ Separate compilation (`compiler/interface.rs` and `compiler/separate.rs`) caches
 ## Code Map
 
 ### `crates/kikkoscript-common/src/regex/` (Raku S05 Bytecode VM, Hybrid LTM-DFA & Flat CST Engine)
-- `ast.rs`, `parser.rs`, `program.rs`, `unicode.rs`: Raku S05 pattern parser (`|`, `||`, `&`, `&&`, `~`, `::`, `:::`, `%`/`%%`, `<*>`, `:sym<...>`, named parameters `$param`, named capture backreferences `$<name>`, lookaround, `<(` `)>`, grammar-level `:a` (`grammar:a Name`), inline adverbs `:i`/`:a`/`:r`/`:s`/`:token`/`:rule`) with Unicode 17.0 UAX #15 NFC canonical equivalence, `CaseFolding.txt` C+F folding, and UAX #29 grapheme atomicity. Self-contained standalone `RegexProgram`s eagerly compile a bounded `standalone_bc: Option<Arc<BytecodeModule>>` paired with a `FirstSet` lead-byte prefilter.
+- `ast.rs`, `parser.rs`, `program.rs`, `unicode.rs`: Raku S05 pattern parser (`|`, `||`, `&`, `&&`, `~`, `::`, `:::`, `%`/`%%`, `<*>`, `:sym<...>`, named parameters `$param`, named capture backreferences `$<name>`, lookaround, `<(` `)>`, per-rule adverbs `token:a`/`rule:a`/`regex:a`, inline adverbs `:i`/`:a`/`:r`/`:s`/`:token`/`:rule`) with Unicode 17.0 UAX #15 NFC canonical equivalence, `CaseFolding.txt` C+F folding, and UAX #29 grapheme atomicity. Self-contained standalone `RegexProgram`s eagerly compile a bounded `standalone_bc: Option<Arc<BytecodeModule>>` paired with a `FirstSet` lead-byte prefilter.
 - `compiled.rs` + `grammar.rs`: Iterative budgeted left-recursion checker (`check_grammar_left_recursion_budgeted`), fixed-point conservative 128-bit ASCII `FirstSet` analysis, `CompiledGrammar` pre-indexing into dense `RuleId` tables backed by a flat `BytecodeModule`, read-only `CompiledGrammar::inspect()` (`GrammarInspection` / `DfaRejectReason`), and `CompiledGrammar::without_ltm_dfa()` for differential inspection.
 - `vm/` (`ir.rs`, `compile.rs`, `exec.rs`, `ltm.rs`, `ltm_dfa.rs`, `atoms.rs`, `mod.rs`):
   - **Flat `BytecodeModule` Arena IR**: Compiles standalone regexes and multi-rule grammars into compact contiguous arenas (`Op <= 16B`, 32-bit `Pc`, interned string/literal/class pools, 128-bit ASCII character-class masks, fused atomic repeat opcodes, and 64-way `Dispatch64` `FirstSet` bitmask pruning for `ProtoDispatch` (`<*>`) and cut-free `AltOrdered` (`||`)).

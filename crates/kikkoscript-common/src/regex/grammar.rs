@@ -10,7 +10,7 @@ use super::{
     types::{
         runtime_err_to_parse_error, FlatScanResult, GrammarOptions, ParseError, ParseErrorKind,
         ParseNode, PartialScanResult, RegexRuntimeError, RuleId, SliceContext, SpanNode,
-        TraceEvent, DEFAULT_MAX_RULE_DEPTH,
+        TraceEvent,
     },
     vm::{atoms::eq_param_strings_budgeted, compile_grammar_map_bounded},
 };
@@ -798,10 +798,7 @@ pub fn parse_grammar(
     record_trace: bool,
 ) -> Result<(Option<ParseNode>, Vec<TraceEvent>), RegexRuntimeError> {
     let opts = GrammarOptions {
-        max_depth: DEFAULT_MAX_RULE_DEPTH,
         max_steps: *step_budget,
-        max_bytes: usize::MAX,
-        max_alloc_bytes: 64 * 1024 * 1024,
         ..GrammarOptions::default()
     };
     let (res, trace) = parse_grammar_spans(grammar, start_rule, input, opts, step_budget, record_trace);

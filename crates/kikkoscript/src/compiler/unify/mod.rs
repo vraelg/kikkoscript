@@ -1399,12 +1399,14 @@ impl Default for EffectCtx {
     }
 }
 
-/// Undo entry restoring lexical declaration tables (`trait_defs`, `type_defs`,
-/// `canonical_type_defs`, `ctor_to_adt`, `effect_aliases`, `effect_tags_by_name`)
-/// when leaving a nested scope or rolling back a speculative trail.
+/// Undo entry restoring lexical declaration tables (`trait_defs`,
+/// `backing_trait_defs`, `type_defs`, `canonical_type_defs`, `ctor_to_adt`,
+/// `effect_aliases`, `effect_tags_by_name`) when leaving a nested scope or
+/// rolling back a speculative trail.
 #[derive(Debug, Clone)]
 enum DeclUndoEntry {
     TraitDef(String, Option<TraitDef>),
+    BackingTraitDef(String, Option<TraitDef>),
     TypeDef(String, Option<TypeDef>),
     TypeDefRebind(String, Option<TypeDef>),
     CanonicalTypeDef(String, Option<TypeDef>),
@@ -1559,6 +1561,12 @@ struct TypeEnv {
     /// `mod do ... end` body so `@pub` trait re-exports succeed even when
     /// duplicate-origin trait imports take the O(1) fast path.
     local_imported_traits_stack: Vec<HashSet<String>>,
+    /// Stack of exact `(local_sym -> local_trait_name)` bindings imported via
+    /// runtime module `use` destructuring at top level of each active
+    /// `mod do ... end` body so the dynamic-functor `sm.exports` fallback
+    /// exports a trait only when its own symbol is exported (never when an
+    /// unrelated runtime value or grammar shares the trait name).
+    local_imported_trait_syms_stack: Vec<HashMap<UniqueSymbol, String>>,
     /// Reverse index from ADT constructor name (`"Leaf"`) to owning ADT (`"Tree"`).
     ctor_to_adt: HashMap<String, String>,
     /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
@@ -1605,6 +1613,11 @@ struct TypeEnv {
 struct TraitCtx {
     /// Declared static single-parameter traits keyed by trait name.
     trait_defs: HashMap<String, TraitDef>,
+    /// Non-exported backing trait definitions imported solely for internal
+    /// solver, generalizer, instantiator, and transitive re-export metadata.
+    /// Surface `impl` declarations and surface trait constraints consult only
+    /// `trait_defs` and never this table.
+    backing_trait_defs: HashMap<String, TraitDef>,
     /// Maps a trait method's `UniqueSymbol` to `(trait_name, method_name)`.
     trait_method_syms: HashMap<UniqueSymbol, (String, String)>,
     /// In-scope static `impl` declarations (ordered lexically).
@@ -1651,6 +1664,20 @@ struct TraitCtx {
     next_trait_origin_id: u64,
     /// Output compile-time dictionary elaboration plan consumed by `elaborate.rs`.
     trait_plan: TraitPlan,
+}
+
+impl TraitCtx {
+    /// Looks up a canonical trait definition across surface `trait_defs` and
+    /// private `backing_trait_defs` without borrowing sibling `Unifier`
+    /// sub-contexts. Surface alias entries (`td.name != name`) are skipped so
+    /// an imported alias never shadows the canonical backing `TraitDef`.
+    #[inline]
+    pub(in crate::compiler::unify) fn lookup_any(&self, name: &str) -> Option<&TraitDef> {
+        self.trait_defs
+            .get(name)
+            .filter(|td| td.name == name)
+            .or_else(|| self.backing_trait_defs.get(name))
+    }
 }
 
 /// Post-check lowering trackers (decimal defaulting, field-slot hints,
@@ -1804,6 +1831,7 @@ impl Unifier {
                 local_declared_types_stack: Vec::new(),
                 local_declared_traits_stack: Vec::new(),
                 local_imported_traits_stack: Vec::new(),
+                local_imported_trait_syms_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
                 mut_sym_contracts: TrailMap::new(),
                 contract_sym_to_qname: TrailMap::new(),
@@ -1818,6 +1846,7 @@ impl Unifier {
             },
             traits: TraitCtx {
                 trait_defs: HashMap::new(),
+                backing_trait_defs: HashMap::new(),
                 trait_method_syms: HashMap::new(),
                 impl_defs: Vec::new(),
                 session_use_impl_indices: HashSet::new(),
@@ -2750,14 +2779,64 @@ impl Unifier {
     }
 
     /// Records a `trait_defs` insertion with automatic undo when inside a
-    /// nested lexical declaration scope or speculative trail.
+    /// nested lexical declaration scope or speculative trail. When an alias
+    /// entry (`def.name != name`) displaces a canonical `TraitDef` whose own
+    /// name equals `name`, preserves the displaced canonical definition in
+    /// `backing_trait_defs[name]` and mirrors the aliased canonical definition
+    /// under `backing_trait_defs[def.name]` when absent so internal solver,
+    /// generalizer, instantiator, and export lookups retain canonical metadata.
     pub(in crate::compiler::unify) fn insert_scoped_trait_def(
         &mut self,
         name: String,
         def: TraitDef,
     ) {
+        let new_is_alias = def.name != name;
+        let mirror_def = (new_is_alias && !self.traits.backing_trait_defs.contains_key(&def.name))
+            .then(|| (def.name.clone(), def.clone()));
         let prev = self.traits.trait_defs.insert(name.clone(), def);
+        if new_is_alias {
+            if let Some(ref old) = prev {
+                if old.name == name {
+                    let already_backed =
+                        self.traits
+                            .backing_trait_defs
+                            .get(&name)
+                            .is_some_and(|b| {
+                                b.base_origin_id() != 0
+                                    && b.base_origin_id() == old.base_origin_id()
+                                    && b.name == old.name
+                                    && b.is_unpersisted_session_trait()
+                                        == old.is_unpersisted_session_trait()
+                            });
+                    if !already_backed {
+                        self.insert_scoped_backing_trait_def(name.clone(), old.clone());
+                    }
+                }
+            }
+            if let Some((canon_name, canon_def)) = mirror_def {
+                self.insert_scoped_backing_trait_def(canon_name, canon_def);
+            }
+        }
         self.record_decl_undo(DeclUndoEntry::TraitDef(name, prev));
+    }
+
+    /// Records a `backing_trait_defs` insertion with automatic undo when inside
+    /// a nested lexical declaration scope, module body, or speculative trail.
+    pub(in crate::compiler::unify) fn insert_scoped_backing_trait_def(
+        &mut self,
+        name: String,
+        def: TraitDef,
+    ) {
+        let prev = self.traits.backing_trait_defs.insert(name.clone(), def);
+        self.record_decl_undo(DeclUndoEntry::BackingTraitDef(name, prev));
+    }
+
+    /// Looks up a trait definition across surface `trait_defs` and private
+    /// `backing_trait_defs` for internal solver, generalizer, instantiator,
+    /// and transitive re-export queries.
+    #[inline]
+    pub(in crate::compiler::unify) fn lookup_trait_def_any(&self, name: &str) -> Option<&TraitDef> {
+        self.traits.lookup_any(name)
     }
 
     #[inline]
@@ -2875,6 +2954,14 @@ impl Unifier {
                 }
                 None => {
                     self.traits.trait_defs.remove(&k);
+                }
+            },
+            DeclUndoEntry::BackingTraitDef(k, prev) => match prev {
+                Some(v) => {
+                    self.traits.backing_trait_defs.insert(k, v);
+                }
+                None => {
+                    self.traits.backing_trait_defs.remove(&k);
                 }
             },
             DeclUndoEntry::TypeDef(k, prev) => {
@@ -3154,9 +3241,11 @@ impl Unifier {
                 .unwrap_or(&[])
                 .iter()
                 .filter_map(|rec| match (&rec.entry, rec.owner_scope_depth) {
-                    (DeclUndoEntry::TraitDef(name, _), Some(d)) if d >= popped_depth => {
-                        Some(name.clone())
-                    }
+                    (
+                        DeclUndoEntry::TraitDef(name, _)
+                        | DeclUndoEntry::BackingTraitDef(name, _),
+                        Some(d),
+                    ) if d >= popped_depth => Some(name.clone()),
                     _ => None,
                 })
                 .collect();
@@ -7149,6 +7238,7 @@ impl Unifier {
             });
         }
         if !exports.traits.traits.is_empty()
+            || !exports.traits.backing_traits.is_empty()
             || !exports.traits.method_to_trait.is_empty()
             || !exports.traits.impls.is_empty()
             || !exports.traits.types.is_empty()
