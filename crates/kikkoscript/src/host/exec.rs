@@ -125,7 +125,10 @@ pub fn classify_exec_env_key(key: &str) -> Result<ExecEnvKeyTier, String> {
             && (upper.ends_with("_RUNNER")
                 || upper.ends_with("_LINKER")
                 || upper.ends_with("_RUSTFLAGS")))
-        || (upper.starts_with("CARGO_REGISTRIES_") && upper.ends_with("_CREDENTIAL_PROCESS"))
+        || (upper.starts_with("CARGO_")
+            && (upper.ends_with("_CREDENTIAL_PROCESS")
+                || upper.ends_with("_CREDENTIAL_PROVIDER")
+                || upper.ends_with("_CREDENTIAL_PROVIDERS")))
         || upper.starts_with("CARGO_CREDENTIAL_ALIAS_")
         || upper.starts_with("CARGO_ALIAS_")
         || matches!(
@@ -150,6 +153,8 @@ pub fn classify_exec_env_key(key: &str) -> Result<ExecEnvKeyTier, String> {
                 | "RESOLV_HOST_CONF"
                 | "RES_OPTIONS"
                 | "OPENSSL_CONF"
+                | "OPENSSL_ENGINES"
+                | "OPENSSL_MODULES"
                 | "RUSTC_WRAPPER"
                 | "RUSTC_WORKSPACE_WRAPPER"
                 | "RUSTDOC"
@@ -163,8 +168,13 @@ pub fn classify_exec_env_key(key: &str) -> Result<ExecEnvKeyTier, String> {
                 | "CARGO_BUILD_RUSTDOCFLAGS"
                 | "CARGO_ENCODED_RUSTDOCFLAGS"
                 | "CARGO_REGISTRY_CREDENTIAL_PROCESS"
+                | "CARGO_REGISTRY_CREDENTIAL_PROVIDER"
+                | "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS"
+                | "CARGO_DOC_BROWSER"
                 | "NIX_USER_CONF_FILES"
                 | "NIX_CONF_DIR"
+                | "NIX_BUILD_HOOK"
+                | "NIX_PAGER"
                 | "GIT_CONFIG"
                 | "GIT_PAGER"
                 | "GIT_PROXY_COMMAND"
@@ -205,6 +215,7 @@ pub fn classify_exec_env_key(key: &str) -> Result<ExecEnvKeyTier, String> {
             "PATH"
                 | "HOME"
                 | "TMPDIR"
+                | "CARGO"
                 | "RUSTC"
                 | "RUSTFLAGS"
                 | "HTTP_PROXY"
@@ -351,10 +362,12 @@ pub(crate) fn resolve_exec_program(prog: &str) -> Result<PathBuf, ProcError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_exec_command(
     op: &str,
     argv: &[String],
     cwd: Option<&str>,
+    cwd_dir: Option<&(crate::common::UserDataHandle, String)>,
     env: Option<&BTreeMap<String, String>>,
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
@@ -381,26 +394,39 @@ fn build_exec_command(
     let resolved = resolve_exec_program(prog)?;
     let mut c = Command::new(resolved);
     c.args(args);
-    match (&policy.cwd, cwd) {
-        (ExecCwdPolicy::Unrestricted, Some(cwd_str)) => {
-            let canon_cwd = crate::kernel::validate_exec_cwd(cwd_str, op, None)?;
-            c.current_dir(&canon_cwd);
-        }
-        (ExecCwdPolicy::Unrestricted, None) => {}
-        (ExecCwdPolicy::AmbientOnly, Some(_)) => {
-            return Err(ProcError::Denied(format!(
-                "{} explicit cwd overrides are forbidden by host policy",
-                op
-            )));
-        }
-        (ExecCwdPolicy::AmbientOnly, None) => {}
-        (ExecCwdPolicy::Roots(roots), Some(cwd_str)) => {
-            let canon_cwd = crate::kernel::validate_exec_cwd(cwd_str, op, Some(roots.as_slice()))?;
-            c.current_dir(&canon_cwd);
-        }
-        (ExecCwdPolicy::Roots(roots), None) => {
-            let canon_ambient = crate::kernel::validate_ambient_exec_cwd(op, roots.as_slice())?;
-            c.current_dir(&canon_ambient);
+    if cwd.is_some() && cwd_dir.is_some() {
+        return Err(ProcError::Denied(
+            "cannot set both cwd and cwd-dir on Proc-Req".to_string(),
+        ));
+    }
+    if let Some((handle, rel)) = cwd_dir {
+        let canon_cwd =
+            crate::host_os::resolve_dir_cap_cwd(handle, rel).map_err(ProcError::Denied)?;
+        c.current_dir(&canon_cwd);
+    } else {
+        match (&policy.cwd, cwd) {
+            (ExecCwdPolicy::Unrestricted, Some(cwd_str)) => {
+                let canon_cwd = crate::kernel::validate_exec_cwd(cwd_str, op, None)?;
+                c.current_dir(&canon_cwd);
+            }
+            (ExecCwdPolicy::Unrestricted, None) => {}
+            (ExecCwdPolicy::AmbientOnly, Some(_)) => {
+                return Err(ProcError::Denied(format!(
+                    "{} explicit cwd overrides are forbidden by host policy",
+                    op
+                )));
+            }
+            (ExecCwdPolicy::AmbientOnly, None) => {}
+            (ExecCwdPolicy::Roots(roots), Some(cwd_str)) => {
+                let canon_cwd =
+                    crate::kernel::validate_exec_cwd(cwd_str, op, Some(roots.as_slice()))?;
+                c.current_dir(&canon_cwd);
+            }
+            (ExecCwdPolicy::Roots(roots), None) => {
+                let canon_ambient =
+                    crate::kernel::validate_ambient_exec_cwd(op, roots.as_slice())?;
+                c.current_dir(&canon_ambient);
+            }
         }
     }
     if let Some(explicit_env) = env {
@@ -468,6 +494,7 @@ fn exec_proc_with_policy_and_limit(
         "Exec-Proc",
         &req.argv,
         req.cwd.as_deref(),
+        req.cwd_dir.as_ref(),
         req.env.as_ref(),
         allowlist,
         policy,
@@ -670,6 +697,7 @@ fn exec_interactive_with_policy(
         "Exec-Interactive",
         &req.argv,
         req.cwd.as_deref(),
+        None,
         req.env.as_ref(),
         allowlist,
         policy,
@@ -868,7 +896,8 @@ impl<'a> Host<'a> {
     /// Confines `Exec-Proc`, `Exec-Interactive`, and `Exec` working directories
     /// (both explicit `req.cwd = Some(...)` and ambient `req.cwd = None`) to
     /// directories strictly within `allowed_roots`. Passing an empty iterator
-    /// fails closed for all executions.
+    /// fails closed for path-based and ambient `cwd`; capability-bearing
+    /// `Proc-Req.cwd-dir` is authorized directly by its active `Dir-Cap`.
     pub fn with_exec_cwd_roots<I, P>(self, allowed_roots: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -884,6 +913,8 @@ impl<'a> Host<'a> {
     /// Rejects explicit `req.cwd = Some(...)` overrides in `Exec-Proc` and
     /// `Exec-Interactive` while permitting ambient `req.cwd = None` execution
     /// (useful for CLI runners granting `--allow-exec` without `--ro-dir`/`--rw-dir`).
+    /// Capability-bearing `Proc-Req.cwd-dir` is authorized directly by its
+    /// active `Dir-Cap`.
     pub fn forbid_exec_explicit_cwd(self) -> Self {
         let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
         guard.cwd = ExecCwdPolicy::AmbientOnly;
@@ -1012,10 +1043,11 @@ impl<'a> Host<'a> {
 
         // Revoke any unrestricted `Exec-Interactive` handler installed by a
         // prior `with_shell()` so interactive execution always requires
-        // explicit opt-in via `with_exec_interactive_allowlist`.
+        // explicit opt-in via `with_exec_interactive_allowlist`. Removing the
+        // named handler already suppresses terminal suspend when unhandled.
         self.handlers.named.remove("Exec-Interactive");
         self.effect_sigs.remove("Exec-Interactive");
-        self.caps.forbid_exec_interactive = true;
+        self.caps.forbid_exec_interactive = false;
         let allow_proc = allow.clone();
         let allow_batch = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
@@ -1196,6 +1228,8 @@ mod tests {
             "RESOLV_HOST_CONF",
             "RES_OPTIONS",
             "OPENSSL_CONF",
+            "OPENSSL_ENGINES",
+            "OPENSSL_MODULES",
             "RUSTC_WRAPPER",
             "RUSTC_WORKSPACE_WRAPPER",
             "RUSTDOC",
@@ -1212,6 +1246,9 @@ mod tests {
             "CARGO_BUILD_RUSTDOCFLAGS",
             "CARGO_ENCODED_RUSTDOCFLAGS",
             "CARGO_REGISTRY_CREDENTIAL_PROCESS",
+            "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+            "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS",
+            "CARGO_DOC_BROWSER",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
             "cargo_target_x86_64_unknown_linux_gnu_runner",
             "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER",
@@ -1219,11 +1256,14 @@ mod tests {
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
             "cargo_target_x86_64_unknown_linux_gnu_rustflags",
             "CARGO_REGISTRIES_CRATES_IO_CREDENTIAL_PROCESS",
+            "CARGO_REGISTRIES_CRATES_IO_CREDENTIAL_PROVIDER",
             "CARGO_CREDENTIAL_ALIAS_DEFAULT",
             "CARGO_ALIAS_B",
             "NIX_USER_CONF_FILES",
             "nix_user_conf_files",
             "NIX_CONF_DIR",
+            "NIX_BUILD_HOOK",
+            "NIX_PAGER",
             "GIT_CONFIG",
             "git_config",
             "GIT_PAGER",
@@ -1273,6 +1313,8 @@ mod tests {
 
         // Tier 2 (Operational): permitted in allowlists, denied in guest env unless explicitly allowlisted.
         for tier2 in [
+            "CARGO",
+            "cargo",
             "CARGO_TARGET_DIR",
             "CARGO_HOME",
             "RUSTC",
@@ -1385,6 +1427,7 @@ mod tests {
                     emit_20k.to_string(),
                 ],
                 cwd: None,
+                cwd_dir: None,
                 stdin: crate::common::Bytes(Vec::new()),
                 env: None,
                 timeout_ms: Some(10_000),
@@ -1450,6 +1493,7 @@ mod tests {
                     emit_4k.to_string(),
                 ],
                 cwd: None,
+                cwd_dir: None,
                 stdin: crate::common::Bytes(Vec::new()),
                 env: None,
                 timeout_ms: Some(10_000),

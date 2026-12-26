@@ -11,6 +11,7 @@
 record Proc-Req = {
     argv :: List[String],
     cwd :: Option[String],
+    cwd-dir :: Option[(Dir-Cap, String)],
     stdin :: Bytes,
     env :: Option[Map[String, String]],
     timeout-ms :: Option[Int],
@@ -63,10 +64,12 @@ record Fs-Stat = {
     mtime-ms :: Int,
 }
 
-;;; Real and effective POSIX user IDs returned by `uid`.
+;;; Real, effective, saved-set, and filesystem POSIX user IDs returned by `uid`.
 record Os-Uid-Info = {
     uid :: Int,
     euid :: Int,
+    svuid :: Option[Int],
+    fsuid :: Option[Int],
 }
 
 ;;; Opaque jailed directory capability handle (`Dir-Cap`).
@@ -113,12 +116,20 @@ record Dir-Rename-Req = {
     to :: String,
 }
 
+;;; Single entry returned by `dir-walk-entries`, pairing a relative POSIX path
+;;; with its symlink-safe `Fs-Stat` metadata captured during traversal.
+record Dir-Walk-Entry = {
+    path :: String,
+    stat :: Fs-Stat,
+}
+
 effect Exec-Proc
 effect Exec-Proc-Batch
 effect Exec-Shell
 effect Exec
 effect Exec-Interactive
 effect Read-Env
+effect Read-Environ
 effect Clock-Now
 effect Clock-Monotonic
 effect Clock-Sleep
@@ -154,6 +165,7 @@ effect Dir-Open-Sub
 effect Dir-Downgrade-Ro
 effect Dir-Stat
 effect Dir-Walk
+effect Dir-Walk-Entries
 effect Dir-Sha256-Hex
 effect Dir-Remove-Temp
 
@@ -164,13 +176,16 @@ std = mod do
             cmd, cmd-in,
             default-proc, default-interactive-proc,
             exec-proc, exec-proc-batch, exec-shell, exec, exec-interactive,
-            env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
+            env, environ, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
             args, pid, cwd, which,
             read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir,
             dir-cap, dir-caps, dir-open-sub, dir-downgrade-ro,
-            dir-path, dir-read-file, dir-read-bytes, dir-sha256-hex,
-            dir-write-bytes, dir-write-bytes-sync, dir-write-bytes-mode, dir-write-file,
-            dir-lstat, dir-stat, dir-list, dir-walk, dir-mkdir, dir-mkdir-all,
+            dir-path, dir-read-file, dir-read-bytes,
+            sha256-sri, dir-sha256-hex, dir-sha256-sri,
+            dir-write-bytes, dir-write-bytes-sync, dir-write-bytes-mode,
+            dir-write-file, dir-write-file-mode, dir-write-file-mode-sync,
+            dir-lstat, dir-stat, dir-list, dir-walk, dir-walk-entries,
+            dir-mkdir, dir-mkdir-all,
             dir-chmod, dir-remove, dir-remove-all, dir-remove-temp,
             dir-symlink, dir-readlink, dir-rename,
         }
@@ -188,6 +203,7 @@ std = mod do
         __cmd-run = argv -> Exec-Proc (Proc-Req {
             argv = argv,
             cwd = None,
+            cwd-dir = None,
             stdin = bytes-empty (),
             env = None,
             timeout-ms = None,
@@ -198,6 +214,7 @@ std = mod do
         __cmd-run-in = dir argv -> Exec-Proc (Proc-Req {
             argv = argv,
             cwd = Some (to-string dir),
+            cwd-dir = None,
             stdin = bytes-empty (),
             env = None,
             timeout-ms = None,
@@ -340,6 +357,7 @@ std = mod do
         default-proc = Proc-Req {
             argv = [],
             cwd = None,
+            cwd-dir = None,
             stdin = bytes-empty (),
             env = None,
             timeout-ms = None,
@@ -384,6 +402,10 @@ std = mod do
         ;;; Reads an allowlisted environment variable via `Read-Env`.
         env :: String -> Option[String] can Read-Env
         env = key -> Read-Env key
+
+        ;;; Returns the host's allowlisted environment variable map via `Read-Environ`.
+        environ :: () -> Map[String, String] can Read-Environ
+        environ = () -> Read-Environ ()
 
         ;;; Queries Unix epoch wall-clock time in milliseconds via `Clock-Now`.
         clock-now :: () -> Int can Clock-Now
@@ -521,6 +543,20 @@ std = mod do
         dir-write-file = dir path text ->
             Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = None })
 
+        ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
+        ;;; handle with an explicit POSIX mode in `0..=0o777` (setuid/setgid/sticky
+        ;;; bits forbidden).
+        dir-write-file-mode :: Int -> Dir-Cap -> String -> String -> Result[(), String] can Dir-Write-Bytes
+        dir-write-file-mode = mode dir path text ->
+            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = Some mode })
+
+        ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
+        ;;; handle with an explicit POSIX mode in `0..=0o777`, calling `fsync`
+        ;;; (`File::sync_all`) on the temporary file and parent directory before returning.
+        dir-write-file-mode-sync :: Int -> Dir-Cap -> String -> String -> Result[(), String] can Dir-Write-Bytes-Sync
+        dir-write-file-mode-sync = mode dir path text ->
+            Dir-Write-Bytes-Sync (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = Some mode })
+
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
         ;;; handle with an explicit POSIX mode in `0..=0o777` (e.g. `420` for
         ;;; `0o644` or `493` for `0o755`; setuid/setgid/sticky bits forbidden).
@@ -607,11 +643,35 @@ std = mod do
         dir-walk :: Dir-Cap -> String -> Result[List[String], String] can Dir-Walk
         dir-walk = dir path -> Dir-Walk (Dir-Path { dir = dir, path = path })
 
+        ;;; Recursively walks a real directory `path` inside a jailed `Dir-Cap`
+        ;;; without following symlinks (bounded to depth 64 and 16,384 entries),
+        ;;; returning deterministically sorted `Dir-Walk-Entry` records pairing
+        ;;; each relative POSIX path with its symlink-safe `Fs-Stat` metadata
+        ;;; captured during traversal (zero extra stat syscalls).
+        dir-walk-entries :: Dir-Cap -> String -> Result[List[Dir-Walk-Entry], String] can Dir-Walk-Entries
+        dir-walk-entries = dir path -> Dir-Walk-Entries (Dir-Path { dir = dir, path = path })
+
+        ;;; Computes a W3C Subresource Integrity (`"sha256-<base64>"`) digest
+        ;;; over raw `Bytes`.
+        sha256-sri :: Bytes -> String
+        sha256-sri = data -> "sha256-" ~ base64-encode (sha256-bytes data)
+
         ;;; Computes the lowercase 64-character hexadecimal FIPS 180-4 SHA-256
         ;;; digest of a regular file inside a jailed `Dir-Cap` by streaming
         ;;; 64 KiB chunks without loading the file into VM heap memory
         ;;; (rejecting symlinks, FIFOs, devices, and path escapes).
         dir-sha256-hex :: Dir-Cap -> String -> Result[String, String] can Dir-Sha256-Hex
         dir-sha256-hex = dir path -> Dir-Sha256-Hex (Dir-Path { dir = dir, path = path })
+
+        ;;; Computes a W3C Subresource Integrity (`"sha256-<base64>"`) digest of
+        ;;; a regular file inside a jailed `Dir-Cap` via streaming `Dir-Sha256-Hex`.
+        dir-sha256-sri :: Dir-Cap -> String -> Result[String, String] can Dir-Sha256-Hex
+        dir-sha256-sri = dir path -> match Dir-Sha256-Hex (Dir-Path { dir = dir, path = path }) do
+            | Ok hex -> match bytes-from-hex-strict hex do
+                | Ok raw -> Ok ("sha256-" ~ base64-encode raw)
+                | Err msg -> Err msg
+            end
+            | Err msg -> Err msg
+        end
     end
 end

@@ -1137,6 +1137,24 @@ pub fn grapheme_index_of_budgeted(
     grapheme_index_of_inner(hay, needle, Some(step_budget))
 }
 
+/// Finds the last occurrence of `needle` inside `hay` aligned on UAX #29
+/// Extended Grapheme Cluster boundaries, returning its 0-based grapheme index
+/// (or `Some(grapheme_len(hay))` when `needle` is empty).
+pub fn grapheme_last_index_of(hay: &str, needle: &str) -> Option<usize> {
+    grapheme_last_index_of_inner(hay, needle, None)
+        .expect("unbounded search cannot hit step budget")
+}
+
+/// Same as [`grapheme_last_index_of`], charging `step_budget` (1 step per 64
+/// bytes scanned) so adversarial inputs cannot bypass VM step budgets.
+pub fn grapheme_last_index_of_budgeted(
+    hay: &str,
+    needle: &str,
+    step_budget: &mut usize,
+) -> Result<Option<usize>, GraphemeBudgetExceeded> {
+    grapheme_last_index_of_inner(hay, needle, Some(step_budget))
+}
+
 /// Computes `(ms, p)` where `ms` is the start index of the lexicographically
 /// maximal suffix of `needle` (under `>` when `reverse == false`, or `<` when
 /// `reverse == true`) and `p` is the minimal period of `needle[ms..]`.
@@ -1393,6 +1411,128 @@ fn grapheme_index_of_inner(
         searcher.advance_to(min_start);
     }
     Ok(None)
+}
+
+fn grapheme_last_index_of_inner(
+    hay: &str,
+    needle: &str,
+    mut step_budget: Option<&mut usize>,
+) -> Result<Option<usize>, GraphemeBudgetExceeded> {
+    let mut scanned_bytes = 0usize;
+    if needle.is_empty() {
+        if is_flat_ascii_budgeted(hay, &mut scanned_bytes, &mut step_budget)? {
+            return Ok(Some(hay.len()));
+        }
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        while pos < hay.len() {
+            match next_grapheme_end_up_to_opt_budgeted(
+                hay,
+                pos,
+                None,
+                &mut scanned_bytes,
+                &mut step_budget,
+            )? {
+                GraphemeStep::End(next) => {
+                    pos = next;
+                    count += 1;
+                }
+                GraphemeStep::CrossedLimit | GraphemeStep::Eof => break,
+            }
+        }
+        return Ok(Some(count));
+    }
+    if needle.len() > hay.len() {
+        return Ok(None);
+    }
+    if is_flat_ascii_budgeted(hay, &mut scanned_bytes, &mut step_budget)?
+        && is_flat_ascii_budgeted(needle, &mut scanned_bytes, &mut step_budget)?
+    {
+        return Ok(hay.rfind(needle));
+    }
+
+    debit_grapheme_bytes(
+        &mut scanned_bytes,
+        needle.len().saturating_mul(2),
+        &mut step_budget,
+    )?;
+    let mut searcher = TwoWaySearcher::new(needle.as_bytes());
+
+    let mut start_pos = 0usize;
+    let mut start_gi = 0usize;
+    let mut end_pos = 0usize;
+    let mut min_start = 0usize;
+    let mut last_match: Option<usize> = None;
+
+    while let Some(match_start) =
+        searcher.next_match_budgeted(hay.as_bytes(), &mut scanned_bytes, &mut step_budget)?
+    {
+        if match_start < min_start {
+            continue;
+        }
+        let match_end = match_start + needle.len();
+
+        while start_pos < match_start {
+            match next_grapheme_end_up_to_opt_budgeted(
+                hay,
+                start_pos,
+                None,
+                &mut scanned_bytes,
+                &mut step_budget,
+            )? {
+                GraphemeStep::End(next) => {
+                    start_pos = next;
+                    start_gi += 1;
+                }
+                GraphemeStep::CrossedLimit | GraphemeStep::Eof => return Ok(last_match),
+            }
+        }
+        if start_pos == match_start {
+            let end_aligned = if match_end == hay.len() {
+                true
+            } else {
+                if end_pos < start_pos {
+                    end_pos = start_pos;
+                }
+                while end_pos < match_end {
+                    match next_grapheme_end_up_to_opt_budgeted(
+                        hay,
+                        end_pos,
+                        None,
+                        &mut scanned_bytes,
+                        &mut step_budget,
+                    )? {
+                        GraphemeStep::End(next) => end_pos = next,
+                        GraphemeStep::CrossedLimit | GraphemeStep::Eof => break,
+                    }
+                }
+                end_pos == match_end
+            };
+            if end_aligned {
+                last_match = Some(start_gi);
+            }
+            match next_grapheme_end_up_to_opt_budgeted(
+                hay,
+                start_pos,
+                None,
+                &mut scanned_bytes,
+                &mut step_budget,
+            )? {
+                GraphemeStep::End(next) => {
+                    start_pos = next;
+                    start_gi += 1;
+                }
+                GraphemeStep::CrossedLimit | GraphemeStep::Eof => return Ok(last_match),
+            }
+        }
+
+        if start_pos >= hay.len() {
+            return Ok(last_match);
+        }
+        min_start = start_pos;
+        searcher.advance_to(min_start);
+    }
+    Ok(last_match)
 }
 
 /// Returns the `idx`-th UAX #29 Extended Grapheme Cluster in `s`.
@@ -1850,5 +1990,109 @@ mod tests {
             Err(GraphemeBudgetExceeded)
         );
         assert_eq!(tiny_budget, 0);
+    }
+
+    #[test]
+    fn wave12d_p3_grapheme_last_index_of_oracle_and_budgeting() {
+        use alloc::vec::Vec;
+        use super::{
+            grapheme_last_index_of, grapheme_last_index_of_budgeted, grapheme_len,
+            GraphemeBudgetExceeded, GraphemeIndices,
+        };
+
+        let naive_last = |hay: &str, needle: &str| -> Option<usize> {
+            if needle.is_empty() {
+                return Some(grapheme_len(hay));
+            }
+            let clusters: Vec<(usize, &str)> = GraphemeIndices::new(hay).collect();
+            let ends: Vec<usize> = clusters.iter().map(|(s, g)| s + g.len()).collect();
+            let mut found = None;
+            for (gi, &(start, _)) in clusters.iter().enumerate() {
+                if hay[start..].starts_with(needle) {
+                    let end = start + needle.len();
+                    if end == hay.len() || ends.binary_search(&end).is_ok() {
+                        found = Some(gi);
+                    }
+                }
+            }
+            found
+        };
+
+        let hays = [
+            "",
+            "abcabc",
+            "aaaa",
+            "e\u{0301}e\u{0301}",
+            "ee\u{0301}",
+            "e\u{0301}e",
+            "a\u{0301}a\u{0301}a",
+            "\r\n\r\n\r",
+            "\u{1F1FA}\u{1F1F8}\u{1F1FA}\u{1F1F8}\u{1F1FA}",
+            "👨\u{200D}👩\u{200D}👧x👨\u{200D}👩",
+            "가\u{11A8}가a\u{0301}\u{0302}a\u{0301}",
+        ];
+        let needles = [
+            "",
+            "a",
+            "aa",
+            "abc",
+            "e",
+            "e\u{0301}",
+            "a\u{0301}",
+            "a\u{0301}a",
+            "\u{0301}",
+            "\r",
+            "\n",
+            "\r\n",
+            "\r\n\r",
+            "\u{1F1FA}",
+            "\u{1F1FA}\u{1F1F8}",
+            "\u{1F1F8}\u{1F1FA}",
+            "👨",
+            "👨\u{200D}👩",
+            "가",
+            "가\u{11A8}",
+            "x",
+            "missing",
+        ];
+        for hay in hays {
+            for needle in needles {
+                assert_eq!(
+                    grapheme_last_index_of(hay, needle),
+                    naive_last(hay, needle),
+                    "grapheme_last_index_of mismatch for hay={:?} needle={:?}",
+                    hay,
+                    needle
+                );
+            }
+        }
+
+        // Budget enforcement for empty needle, flat ASCII, and non-ASCII pre-charge.
+        let huge_ascii = "a".repeat(200_000);
+        let mut b1 = 1usize;
+        assert_eq!(
+            grapheme_last_index_of_budgeted(&huge_ascii, "", &mut b1),
+            Err(GraphemeBudgetExceeded)
+        );
+        let mut b2 = 1usize;
+        assert_eq!(
+            grapheme_last_index_of_budgeted(&huge_ascii, "b", &mut b2),
+            Err(GraphemeBudgetExceeded)
+        );
+        let mut huge_uni = String::with_capacity(200_004);
+        huge_uni.push('\u{00E9}');
+        for _ in 0..200_000 {
+            huge_uni.push('a');
+        }
+        let mut b3 = 1usize;
+        assert_eq!(
+            grapheme_last_index_of_budgeted(&huge_uni, &huge_uni, &mut b3),
+            Err(GraphemeBudgetExceeded)
+        );
+        let mut b4 = 1usize;
+        assert_eq!(
+            grapheme_last_index_of_budgeted(&huge_uni, "", &mut b4),
+            Err(GraphemeBudgetExceeded)
+        );
     }
 }

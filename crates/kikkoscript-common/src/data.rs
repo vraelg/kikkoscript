@@ -1093,6 +1093,45 @@ impl KkStr {
         }
     }
 
+    /// Exact heap allocation cost in bytes that [`KkStr::slice_bytes_with_alloc`]
+    /// would incur for byte range `[lo..hi)`, or `None` if `lo`/`hi` are out of
+    /// bounds or not valid UTF-8 char boundaries.
+    ///
+    /// Callers with strict memory budgets can pre-charge this cost before
+    /// slicing so retention-compaction copies never allocate past the budget.
+    #[inline]
+    pub fn slice_bytes_alloc_cost(&self, lo: usize, hi: usize) -> Option<usize> {
+        let s = self.as_str();
+        if lo > hi || hi > s.len() || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
+            return None;
+        }
+        let new_len = hi - lo;
+        if new_len <= KKSTR_INLINE_CAP {
+            return Some(0);
+        }
+        let (backing_len, base_start) = match &self.0 {
+            KkStrRepr::Inline { .. } => {
+                unreachable!("inline KkStr length cannot exceed KKSTR_INLINE_CAP")
+            }
+            KkStrRepr::Owned { backing, .. } => (backing.len(), 0usize),
+            KkStrRepr::SliceSmall { start, backing, .. } => (backing.len(), *start as usize),
+            KkStrRepr::SliceLarge(sl) => (sl.backing.len(), sl.start),
+        };
+        if backing_len >= KKSTR_RETENTION_BACKING_THRESHOLD
+            && new_len.saturating_mul(KKSTR_RETENTION_RATIO) <= backing_len
+        {
+            return Some(new_len);
+        }
+        let abs_start = base_start + lo;
+        if (abs_start == 0 && new_len == backing_len)
+            || (abs_start <= u32::MAX as usize && new_len <= KKSTR_SMALL_SLICE_MAX_LEN)
+        {
+            Some(0)
+        } else {
+            Some(core::mem::size_of::<LargeStrSlice>())
+        }
+    }
+
     /// Zero-allocation O(1) UTF-8-boundary-checked byte slice `[lo..hi)` with
     /// retention-bomb protection:
     /// - Slices of `<= 14` bytes materialize into `Inline` immediately (0 heap
@@ -4564,6 +4603,7 @@ mod tests {
 
         // Short slice (<= 14B) from a large string drops the parent Arc via Inline SSO.
         let huge = KkStr::new("a".repeat(128 * 1024));
+        assert_eq!(huge.slice_bytes_alloc_cost(100, 110), Some(0));
         let (tiny, tiny_alloc) = huge.slice_bytes_with_alloc(100, 110).unwrap();
         assert_eq!(tiny_alloc, 0);
         assert!(tiny.is_inline());
@@ -4571,6 +4611,7 @@ mod tests {
         assert_eq!(huge.strong_count(), 1);
 
         // Medium small slice (<= 256B, <= 1/16 of >= 64 KiB backing) materializes to prevent retention bombs.
+        assert_eq!(huge.slice_bytes_alloc_cost(100, 164), Some(64));
         let (small_win, win_alloc) = huge.slice_bytes_with_alloc(100, 164).unwrap();
         assert_eq!(win_alloc, 64);
         assert_eq!(small_win.len(), 64);
@@ -4578,6 +4619,7 @@ mod tests {
         assert_eq!(huge.strong_count(), 1);
 
         // Large slice into >= 64 KiB backing stays zero-copy O(1).
+        assert_eq!(huge.slice_bytes_alloc_cost(0, 64 * 1024), Some(0));
         let (half, half_alloc) = huge.slice_bytes_with_alloc(0, 64 * 1024).unwrap();
         assert_eq!(half_alloc, 0);
         assert_eq!(half.heap_identity(), huge.heap_identity());
@@ -4585,6 +4627,7 @@ mod tests {
 
         // Invalid UTF-8 char boundary returns None.
         let utf8 = KkStr::from("🦀hello_world_0123456789");
+        assert!(utf8.slice_bytes_alloc_cost(1, 10).is_none());
         assert!(utf8.slice_bytes(1, 10).is_none());
         assert_eq!(utf8.slice_bytes(0, 4).unwrap().as_str(), "🦀");
         assert!(!utf8.is_flat_ascii());

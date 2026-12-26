@@ -195,6 +195,27 @@ impl Fiber {
                     },
                 )
             }
+            Builtin::JsonStringifyStrict => {
+                let op = builtin.name();
+                self.run_codec_op(
+                    op,
+                    span,
+                    CodecResultMode::ResultOnType,
+                    |_, max_bytes, max_steps, steps_spent| {
+                        super::super::json::stringify_json_strict(
+                            &arg,
+                            false,
+                            max_bytes,
+                            max_steps,
+                            steps_spent,
+                        )
+                        .map(|(rendered, steps)| {
+                            let len = rendered.len();
+                            (Data::string(rendered), steps, len)
+                        })
+                    },
+                )
+            }
             Builtin::IIParse => {
                 let op = builtin.name();
                 let s = expect_str_ref(span, &arg, op)?;

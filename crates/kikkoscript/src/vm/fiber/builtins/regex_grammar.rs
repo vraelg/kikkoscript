@@ -4,7 +4,8 @@ use crate::{
         regex::{
             format_found_at, line_col_at, CompiledGrammar, FlatCap, FlatCst, FlatCstNode,
             GrammarOptions, ParseError, ParseErrorKind, RegexMatch, RegexRuntimeError, RuleCard,
-            RuleId, SpanNode, TraceEvent, DEFAULT_MAX_RULE_DEPTH, FLAT_ALIAS_NONE,
+            RuleId, SliceContext, SpanNode, TraceEvent, DEFAULT_MAX_GRAMMAR_BYTES,
+            DEFAULT_MAX_RULE_DEPTH, FLAT_ALIAS_NONE,
         },
         sync::lock_unpoisoned,
     },
@@ -2830,6 +2831,164 @@ impl Fiber {
                             ])))
                         }
                     }
+                }
+            }
+            Builtin::GrammarScanSpans => {
+                let op = builtin.name();
+                let (g_data, token_data, txt_data) = expect_tuple3(span, arg, op)?;
+                let token_rule = expect_str_ref(span, &token_data, op)?;
+                let text_ss = expect_kk_str_ref(span, &txt_data, op)?;
+                let text = text_ss.as_str();
+                let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let opts = GrammarOptions {
+                    max_depth: DEFAULT_MAX_RULE_DEPTH,
+                    max_steps: budget,
+                    max_bytes: DEFAULT_MAX_GRAMMAR_BYTES,
+                    max_alloc_bytes: max_out,
+                    ..GrammarOptions::default()
+                };
+                let (cg, rem_opts) = match self.compile_or_lookup_grammar(
+                    g_data,
+                    token_rule,
+                    text.len(),
+                    opts,
+                    &mut budget,
+                    op,
+                    &|msg| type_err(span, msg),
+                )? {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.commit_op_step_budget(init_budget, budget);
+                        if err.kind == ParseErrorKind::StepBudget && outer_cap && budget == 0 {
+                            return Err(Trace::error(
+                                "Budget",
+                                &format!(
+                                    "`{}` exceeded Fiber step budget (possible pathological backtracking)",
+                                    op
+                                ),
+                                vec![span.clone()],
+                            ));
+                        }
+                        if err.kind == ParseErrorKind::OutputLimit {
+                            return Err(resource_limit_err(op, max_out, span));
+                        }
+                        let (err_data, err_bytes) = parse_error_to_data_with_bytes(err);
+                        self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
+                        return Ok(BuiltinOutcome::Value(Data::label("Err", err_data)));
+                    }
+                };
+                let Some(rid) = cg.rule_id(token_rule) else {
+                    self.commit_op_step_budget(init_budget, budget);
+                    let err = compile_err_to_parse_error(
+                        &RegexRuntimeError::MissingRule(token_rule.to_string()),
+                        token_rule,
+                    );
+                    let (err_data, err_bytes) = parse_error_to_data_with_bytes(err);
+                    self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
+                    return Ok(BuiltinOutcome::Value(Data::label("Err", err_data)));
+                };
+                let scan_res = cg.scan_highlights(
+                    rid,
+                    text,
+                    0,
+                    text.len(),
+                    SliceContext::full_document(),
+                    rem_opts,
+                    &mut budget,
+                );
+                self.commit_op_step_budget(init_budget, budget);
+                match scan_res {
+                    Ok(flat) => {
+                        if let Some(trunc) = flat.truncated_by {
+                            match trunc {
+                                RegexRuntimeError::StepBudgetExceeded
+                                    if outer_cap && budget == 0 =>
+                                {
+                                    return Err(Trace::error(
+                                        "Budget",
+                                        &format!(
+                                            "`{}` exceeded Fiber step budget (possible pathological backtracking)",
+                                            op
+                                        ),
+                                        vec![span.clone()],
+                                    ));
+                                }
+                                RegexRuntimeError::OutputLimitExceeded(_) => {
+                                    return Err(resource_limit_err(op, max_out, span));
+                                }
+                                other => {
+                                    let err =
+                                        runtime_err_to_parse_error(&other, token_rule, text.len());
+                                    let (err_data, err_bytes) =
+                                        parse_error_to_data_with_bytes(err);
+                                    self.charge_bytes(
+                                        err_bytes.saturating_add(LABEL_WRAPPER_BYTES),
+                                    )?;
+                                    return Ok(BuiltinOutcome::Value(Data::label(
+                                        "Err", err_data,
+                                    )));
+                                }
+                            }
+                        }
+                        // Static key bytes for the 4 `Scan-Span` fields:
+                        // "depth"(5) + "end"(3) + "rule"(4) + "start"(5) = 17 bytes.
+                        const SCAN_SPAN_KEY_BYTES: usize = 17;
+                        let per_span_base = 4usize
+                            .saturating_mul(core::mem::size_of::<Data>() + 24)
+                            .saturating_add(SCAN_SPAN_KEY_BYTES)
+                            .saturating_add(core::mem::size_of::<Data>());
+                        let inner_max = max_out.saturating_sub(LABEL_WRAPPER_BYTES);
+                        let mut used = 0usize;
+                        for sp in &flat.spans {
+                            let rname = cg.rule_name(sp.rule_id).unwrap_or("");
+                            let est = per_span_base.saturating_add(str_heap_cost(rname));
+                            used = used.saturating_add(est);
+                            if used > inner_max {
+                                return Err(resource_limit_err(op, max_out, span));
+                            }
+                        }
+                        self.charge_work_steps(flat.spans.len().saturating_mul(4))?;
+                        self.charge_bytes(used.saturating_add(LABEL_WRAPPER_BYTES))?;
+                        let list_val = if flat.spans.is_empty() {
+                            Data::empty_list_shared()
+                        } else {
+                            let mut items = Vec::with_capacity(flat.spans.len());
+                            for sp in flat.spans {
+                                let rname = cg.rule_name(sp.rule_id).unwrap_or("");
+                                items.push(Data::record_from_sorted_small(vec![
+                                    (String::from("depth"), Data::Integer(sp.depth as i64)),
+                                    (String::from("end"), Data::Integer(sp.end as i64)),
+                                    (String::from("rule"), Data::string(rname)),
+                                    (String::from("start"), Data::Integer(sp.start as i64)),
+                                ]));
+                            }
+                            Data::list(items)
+                        };
+                        Ok(BuiltinOutcome::Value(Data::label("Ok", list_val)))
+                    }
+                    Err(rt_err) => match rt_err {
+                        RegexRuntimeError::StepBudgetExceeded if outer_cap && budget == 0 => {
+                            Err(Trace::error(
+                                "Budget",
+                                &format!(
+                                    "`{}` exceeded Fiber step budget (possible pathological backtracking)",
+                                    op
+                                ),
+                                vec![span.clone()],
+                            ))
+                        }
+                        RegexRuntimeError::OutputLimitExceeded(_) => {
+                            Err(resource_limit_err(op, max_out, span))
+                        }
+                        other => {
+                            let err = runtime_err_to_parse_error(&other, token_rule, text.len());
+                            let (err_data, err_bytes) = parse_error_to_data_with_bytes(err);
+                            self.charge_bytes(err_bytes.saturating_add(LABEL_WRAPPER_BYTES))?;
+                            Ok(BuiltinOutcome::Value(Data::label("Err", err_data)))
+                        }
+                    },
                 }
             }
 

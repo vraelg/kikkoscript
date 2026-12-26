@@ -202,8 +202,20 @@ impl Unifier {
             Builtin::StrCompare | Builtin::StrCanonCmp => {
                 curried_fn(self, vec![Ty::String, Ty::String], Ty::Int, None)
             }
-            Builtin::StrIndexOf => {
+            Builtin::StrIndexOf | Builtin::StrByteIndexOf | Builtin::StrLastIndexOf => {
                 let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::String, Ty::String], opt, None)
+            }
+            Builtin::StrByteIndexOfFrom => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::String, Ty::Int, Ty::String], opt, None)
+            }
+            Builtin::StrStripPrefix | Builtin::StrStripSuffix => {
+                let opt = self.option_ty(Ty::String);
+                curried_fn(self, vec![Ty::String, Ty::String], opt, None)
+            }
+            Builtin::StrSplitOnce | Builtin::StrRsplitOnce => {
+                let opt = self.option_ty(Ty::Tuple(vec![Ty::String, Ty::String]));
                 curried_fn(self, vec![Ty::String, Ty::String], opt, None)
             }
             Builtin::StrGraphemeAt => {
@@ -408,7 +420,7 @@ impl Unifier {
                 curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bool, None)
             }
             Builtin::BytesToHex => pure_fn(self, Ty::Bytes, Ty::String),
-            Builtin::BytesFromHex => {
+            Builtin::BytesFromHex | Builtin::BytesFromHexStrict => {
                 let res = self.result_ty(Ty::Bytes, Ty::String);
                 pure_fn(self, Ty::String, res)
             }
@@ -541,6 +553,11 @@ impl Unifier {
             Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
                 let json_ty = self.named_or_fresh("Json");
                 pure_fn(self, json_ty, Ty::String)
+            }
+            Builtin::JsonStringifyStrict => {
+                let json_ty = self.named_or_fresh("Json");
+                let res = self.result_ty(Ty::String, Ty::String);
+                pure_fn(self, json_ty, res)
             }
             Builtin::IIParse => {
                 let ii_ty = self.named_or_fresh("II");
@@ -711,6 +728,13 @@ impl Unifier {
                     res,
                     None,
                 )
+            }
+            Builtin::GrammarScanSpans => {
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let span_ty = self.scan_span_ty();
+                let err_ty = self.parse_error_ty();
+                let res = self.result_ty(Ty::List(Box::new(span_ty)), err_ty);
+                curried_fn(self, vec![g_rec, Ty::String, Ty::String], res, None)
             }
             Builtin::RecordMerge => {
                 // Unreachable when reached via `infer` (blocked at `Base::Builtin(RecordMerge)`);
@@ -919,5 +943,17 @@ impl Unifier {
         opt_fields.insert("max-steps".to_string(), Ty::Int);
         opt_fields.insert("max-bytes".to_string(), Ty::Int);
         Ty::Record(FieldRow::from_fields(opt_fields, None))
+    }
+
+    pub(super) fn scan_span_ty(&mut self) -> Ty {
+        if let Some(qname) = self.lookup_session_tracked_builtin_type_qname("Scan-Span", 0) {
+            return Ty::Named(qname, Vec::new());
+        }
+        let mut span_fields = BTreeMap::new();
+        span_fields.insert("rule".to_string(), Ty::String);
+        span_fields.insert("depth".to_string(), Ty::Int);
+        span_fields.insert("start".to_string(), Ty::Int);
+        span_fields.insert("end".to_string(), Ty::Int);
+        Ty::Record(FieldRow::from_fields(span_fields, None))
     }
 }

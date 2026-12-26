@@ -85,6 +85,8 @@ pub const READ_PASSWORD_EFFECT_ID: EffectId = EffectId(64);
 pub const DIR_SHA256_HEX_EFFECT_ID: EffectId = EffectId(65);
 pub const EXEC_PROC_BATCH_EFFECT_ID: EffectId = EffectId(66);
 pub const DIR_REMOVE_TEMP_EFFECT_ID: EffectId = EffectId(67);
+pub const DIR_WALK_ENTRIES_EFFECT_ID: EffectId = EffectId(68);
+pub const READ_ENVIRON_EFFECT_ID: EffectId = EffectId(69);
 
 /// Maps a built-in `std.*` effect declaration name to its reserved [`EffectId`].
 /// Callers must only apply this to declarations originating from an authenticated
@@ -156,6 +158,8 @@ pub fn builtin_std_effect_id(name: &str) -> Option<EffectId> {
         "Dir-Sha256-Hex" => DIR_SHA256_HEX_EFFECT_ID,
         "Exec-Proc-Batch" => EXEC_PROC_BATCH_EFFECT_ID,
         "Dir-Remove-Temp" => DIR_REMOVE_TEMP_EFFECT_ID,
+        "Dir-Walk-Entries" => DIR_WALK_ENTRIES_EFFECT_ID,
+        "Read-Environ" => READ_ENVIRON_EFFECT_ID,
         _ => return None,
     })
 }

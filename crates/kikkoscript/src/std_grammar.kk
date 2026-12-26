@@ -55,6 +55,29 @@ record Grammar-Opts = {
     max-bytes :: Int,
 }
 
+;;; Precomputed UTF-8 line-start byte offset index for O(log L) source location
+;;; lookup (`make-line-index`, `offset-to-line-col`, `span-to-loc`).
+record Line-Index = {
+    source :: String,
+    line-starts :: List[Int],
+}
+
+;;; 1-based line and Unicode scalar column location paired with a clamped
+;;; 0-based UTF-8 byte offset (`offset-to-line-col`, `span-to-loc`).
+record Source-Loc = {
+    line :: Int,
+    col :: Int,
+    offset :: Int,
+}
+
+;;; Flat grammar scan span emitted by `scan-spans` and `find-all`.
+record Scan-Span = {
+    rule :: String,
+    depth :: Int,
+    start :: Int,
+    end :: Int,
+}
+
 ;;; Bottom-up action context passed to each rule reducer over `Parse-Node` trees.
 record Action-Ctx[a] = {
     rule :: String,
@@ -334,6 +357,8 @@ std = mod do
     grammar = mod do
         @pub {
             default-opts, span-text, span-capture,
+            make-line-index, offset-to-line-col, span-to-loc, format-span-diagnostic,
+            scan-spans, find-all,
             action-one, action-all, action-cap,
             reduce-tree, reduce-tree-map,
             parse-with, parse-with-map,
@@ -361,6 +386,183 @@ std = mod do
             | Span-Node info -> match map-get key info.captures do
                 | Some (s, e) -> str-byte-slice-opt s e input
                 | None -> None
+            end
+        end
+
+        ;;; Builds a `Line-Index` recording the 0-based UTF-8 byte start of
+        ;;; every line in `source` in a single O(N) scan (handles both `\n` and
+        ;;; `\r\n`).
+        make-line-index :: String -> Line-Index
+        make-line-index = source -> do
+            go = (pos, acc) -> match str-byte-index-of-from "\n" pos source do
+                | Some nl -> go (nl + 1, [..acc, nl + 1])
+                | None -> acc
+            end
+            Line-Index {
+                source = source,
+                line-starts = go (0, [0]),
+            }
+        end
+
+        ;;; Maps a 0-based UTF-8 byte `offset` to its 1-based `(line, col)` and
+        ;;; clamped scalar-boundary `offset` in O(log L) via binary search over
+        ;;; `idx.line-starts`.
+        offset-to-line-col :: Line-Index -> Int -> Source-Loc
+        offset-to-line-col = idx offset -> do
+            src = idx.source
+            safe-off = __grammar-typed-clamp-off src offset
+            starts = idx.line-starts
+            n = list-len starts
+            if n <= 0 do
+                Source-Loc { line = 1, col = 1, offset = safe-off }
+            else
+                do
+                    bsearch = (lo, hi) ->
+                        if lo >= hi do
+                            lo
+                        else
+                            do
+                                mid = lo + ((hi - lo + 1) / 2)
+                                mid-start = option-or 0 (list-get mid starts)
+                                if mid-start <= safe-off do
+                                    bsearch (mid, hi)
+                                else
+                                    bsearch (lo, mid - 1)
+                                end
+                            end
+                        end
+                    line-idx = bsearch (0, n - 1)
+                    line-start = option-or 0 (list-get line-idx starts)
+                    prefix = option-or "" (str-byte-slice-opt line-start safe-off src)
+                    Source-Loc {
+                        line = line-idx + 1,
+                        col = str-scalar-len prefix + 1,
+                        offset = safe-off,
+                    }
+                end
+            end
+        end
+
+        ;;; Converts a UTF-8 byte range `[start..end-off)` into a
+        ;;; `(start-loc, end-loc)` pair using a precomputed `Line-Index`.
+        span-to-loc :: Line-Index -> Int -> Int -> (Source-Loc, Source-Loc)
+        span-to-loc = idx start end-off ->
+            (offset-to-line-col idx start, offset-to-line-col idx end-off)
+
+        ;;; Formats a source-span diagnostic message with a sanitized
+        ;;; `<file>:<line>:<col>: <message>` header, sanitized source line
+        ;;; (expanding tabs, neutralizing control and BiDi characters, and
+        ;;; bounding huge single lines around the span), and aligned caret
+        ;;; underline.
+        format-span-diagnostic :: String -> Line-Index -> Int -> Int -> String -> String
+        format-span-diagnostic = file idx start end-off message -> do
+            src = idx.source
+            src-len = str-byte-len src
+            starts = idx.line-starts
+            start-loc = offset-to-line-col idx start
+            end-loc = offset-to-line-col idx (max start end-off)
+            line-idx = start-loc.line - 1
+            line-start = option-or 0 (list-get line-idx starts)
+            raw-line-end = match list-get (line-idx + 1) starts do
+                | Some next-start -> max line-start (next-start - 1)
+                | None -> src-len
+            end
+            ends-with-cr = raw-line-end > line-start and str-byte-slice-opt (raw-line-end - 1) raw-line-end src == Some "\r"
+            line-end-off = if ends-with-cr do
+                raw-line-end - 1
+            else
+                raw-line-end
+            end
+            hl-start = min (max line-start start-loc.offset) line-end-off
+            hl-end = min (max hl-start end-loc.offset) line-end-off
+            win-pre-start = max line-start (__grammar-typed-clamp-off src (max line-start (hl-start - 256)))
+            win-post-end = max hl-start (__grammar-typed-clamp-off src (min line-end-off (hl-start + 512)))
+            pre-slice = option-or "" (str-byte-slice-opt win-pre-start hl-start src)
+            mid-end = min hl-end win-post-end
+            mid-slice = option-or "" (str-byte-slice-opt hl-start mid-end src)
+            post-slice = option-or "" (str-byte-slice-opt mid-end win-post-end src)
+            pre-sc = str-scalar-len pre-slice
+            (pre-bounded, clip-l) = if pre-sc > 60 do
+                (str-scalar-slice (pre-sc - 60) pre-sc pre-slice, true)
+            else
+                (pre-slice, win-pre-start > line-start)
+            end
+            mid-sc = str-scalar-len mid-slice
+            (mid-bounded, clip-mid) = if mid-sc > 80 do
+                (str-scalar-slice 0 80 mid-slice, true)
+            else
+                (mid-slice, hl-end > win-post-end)
+            end
+            rem-post = max 0 (160 - str-scalar-len pre-bounded - str-scalar-len mid-bounded)
+            post-sc = str-scalar-len post-slice
+            (post-bounded, clip-r) = if clip-mid do
+                ("", true)
+            else if post-sc > rem-post do
+                (str-scalar-slice 0 rem-post post-slice, true)
+            else
+                (post-slice, win-post-end < line-end-off)
+            end
+            sanitize = s -> do
+                clean-cp = cp -> do
+                    is-ctrl = cp < 32 or cp == 127 or (cp >= 128 and cp <= 159)
+                    is-bidi = cp == 1564 or cp == 8206 or cp == 8207 or (cp >= 8234 and cp <= 8238) or (cp >= 8294 and cp <= 8297)
+                    if cp == 9 or cp == 8232 or cp == 8233 do
+                        32
+                    else if is-ctrl or is-bidi do
+                        63
+                    else
+                        cp
+                    end
+                end
+                match str-from-codepoints (map clean-cp (str-codepoints s)) do
+                    | Ok out -> out
+                    | Err _ -> ""
+                end
+            end
+            file-clean = sanitize file
+            msg-clean = sanitize message
+            pre-clean = sanitize pre-bounded
+            mid-clean = sanitize mid-bounded
+            post-clean = sanitize post-bounded
+            left-ell = if clip-l do "..." else "" end
+            right-ell = if clip-r do "..." else "" end
+            rendered-line = str-concat [left-ell, pre-clean, mid-clean, post-clean, right-ell]
+            caret-pad = str-display-width left-ell + str-display-width pre-clean
+            caret-w = max 1 (str-display-width mid-clean)
+            line-str = to-string start-loc.line
+            num-pad = str-repeat (str-byte-len line-str) " "
+            carets = str-repeat caret-pad " " ~ str-repeat caret-w "^"
+            str-concat [
+                file-clean, ":", line-str, ":", to-string start-loc.col, ": ", msg-clean,
+                "\n  ", line-str, " | ", rendered-line,
+                "\n  ", num-pad, " | ", carets,
+            ]
+        end
+
+        ;;; Scans `input` using resynchronizing flat-span matching starting at
+        ;;; `token-rule`, returning all matched `Scan-Span` records (including
+        ;;; nested subrule spans with `depth >= 1`) or `Err Parse-Error`.
+        scan-spans :: g -> String -> String -> Result[List[Scan-Span], Parse-Error]
+        scan-spans = grammar token-rule input -> grammar-scan-spans grammar token-rule input
+
+        ;;; Scans `input` for all top-level (`depth == 0`) matches of
+        ;;; `token-rule`, pairing each `Scan-Span` with its exact matched UTF-8
+        ;;; substring.
+        find-all :: g -> String -> String -> Result[List[(Scan-Span, String)], Parse-Error]
+        find-all = grammar token-rule input -> match grammar-scan-spans grammar token-rule input do
+            | Err err -> Err err
+            | Ok spans -> do
+                go = (rem, acc) -> match rem do
+                    | [] -> Ok acc
+                    | [sp, ..more] ->
+                        if sp.depth == 0 do
+                            text = option-or "" (str-byte-slice-opt sp.start sp.end input)
+                            go (more, [..acc, (sp, text)])
+                        else
+                            go (more, acc)
+                        end
+                end
+                go (spans, [])
             end
         end
 

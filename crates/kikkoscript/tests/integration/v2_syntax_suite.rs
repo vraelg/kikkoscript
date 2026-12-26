@@ -1126,20 +1126,20 @@ use mylib.{ web, timeout-ms }
 fn v2_1_phase4_prelude_reorg_and_std_map_paths() {
     let mut host = Host::new();
 
-    // 1. `std.map`: `select-map`, `select-all-map`, `map-get-in`, `map-assoc-in`, `map-update-in`
+    // 1. `std.map`: `select-map`, `select-all-map`, `get-in`, `assoc-in`, `update-in`
     let map_src = r#"
-use std.map.{ select-map, select-all-map, map-get-in, map-assoc-in, map-update-in }
+use std.map.{ select-map, select-all-map, get-in, assoc-in, update-in }
 
 ; Homogeneous nested maps (2-level and 3-level)
 counts = { :us { :east 10, :west 20 } }
-east-v = counts |> map-get-in [:us, :east] |> option-or 0
-missing-v = counts |> map-get-in [:eu, :north] |> option-or (-1)
-counts2 = counts |> map-assoc-in [:eu, :north] 5
-counts3 = counts2 |> map-update-in [:us, :east] 0 (n -> n + 7)
-counts4 = counts3 |> map-update-in [:ap, :south] 100 (n -> n + 1)
+east-v = counts |> get-in [:us, :east] |> option-or 0
+missing-v = counts |> get-in [:eu, :north] |> option-or (-1)
+counts2 = counts |> assoc-in [:eu, :north] 5
+counts3 = counts2 |> update-in [:us, :east] 0 (n -> n + 7)
+counts4 = counts3 |> update-in [:ap, :south] 100 (n -> n + 1)
 
 deep = { :a { :b { :c 42 } } }
-deep-v = map-get-in [:a, :b, :c] deep |> option-or 0
+deep-v = get-in [:a, :b, :c] deep |> option-or 0
 
 ; Open heterogeneous nested maps with `:ns/name` qualified keywords (explicit Hybrid B union)
 cfg :: Map[Keyword, Map[Keyword, String | Int] | Keyword]
@@ -1147,11 +1147,11 @@ cfg = {
     :db { :db/host "db.local", :db/port 5432 },
     :app/env :prod,
 }
-db-host = cfg |> map-get-in [:db, :db/host]
-cfg2 = cfg |> map-assoc-in [:db, :db/port] 6432
-new-port = cfg2 |> map-get-in [:db, :db/port]
-cfg3 = cfg2 |> map-assoc-in [:cache, :cache/ttl] 60
-cache-ttl = cfg3 |> map-get-in [:cache, :cache/ttl]
+db-host = cfg |> get-in [:db, :db/host]
+cfg2 = cfg |> assoc-in [:db, :db/port] 6432
+new-port = cfg2 |> get-in [:db, :db/port]
+cfg3 = cfg2 |> assoc-in [:cache, :cache/ttl] 60
+cache-ttl = cfg3 |> get-in [:cache, :cache/ttl]
 
 ; `select-map` and `select-all-map`
 schema = Map-Select-Spec { required = [:db/host], defaults = { :db/port "5432" } }
@@ -1165,8 +1165,8 @@ assert-eq deep-v 42
 (
     east-v,
     missing-v,
-    counts3 |> map-get-in [:us, :east] |> option-or 0,
-    counts4 |> map-get-in [:ap, :south] |> option-or 0,
+    counts3 |> get-in [:us, :east] |> option-or 0,
+    counts4 |> get-in [:ap, :south] |> option-or 0,
     db-host,
     new-port,
     cache-ttl,
@@ -1192,14 +1192,14 @@ assert-eq deep-v 42
         ])
     );
 
-    // Soundness: `map-get-in` must NOT silently unify `String` with `Int`.
+    // Soundness: `get-in` must NOT silently unify `String` with `Int`.
     let bad_map = r#"
-use std.map.{ map-get-in }
-1 + option-or 0 (map-get-in [:db, :host] { :db { :host "hi" } })
+use std.map.{ get-in }
+1 + option-or 0 (get-in [:db, :host] { :db { :host "hi" } })
 "#;
     assert!(
         kikkoscript::compile_with_prelude_checked(Source::source(bad_map)).is_err(),
-        "nested map-get-in must preserve static leaf type soundness"
+        "nested get-in must preserve static leaf type soundness"
     );
 
     // 2. `std.net`, `std.os`, and `std.grammar` lazy modules work cleanly together.
@@ -1390,7 +1390,7 @@ fn-dead 41 0
     // 3. `@pub` file catches dead private bindings while leaving `@pub` exports and `_`-prefixed names clean.
     let pub_src = r#"
 @pub { api, alias-out as renamed }
-@pub use std.map.{ map-get-in }
+@pub use std.map.{ get-in }
 
 live-helper = x -> x + 1
 dead-private = 99
@@ -1461,7 +1461,7 @@ m.fn-with-dead 32 0
 fn v2_1_phase6_match_guard_narrowing_and_map_update_in_unions() {
     let mut host = Host::new();
     let src = r#"
-use std.map.{ map-get-in, map-assoc-in, map-update-in }
+use std.map.{ get-in, assoc-in, update-in }
 
 type Leaf = Int | String | Keyword
 type Cfg = Map[Keyword, Map[Keyword, Leaf]]
@@ -1485,18 +1485,18 @@ pure-double = match do
 end
 
 updated = cfg
-    |> map-assoc-in [:db, :db/env] :env/prod
-    |> map-update-in [:db, :db/pool] 4 (match do
+    |> assoc-in [:db, :db/env] :env/prod
+    |> update-in [:db, :db/pool] 4 (match do
         | n if is-int n -> n + 4
         | _             -> 4
     end)
-    |> map-update-in [:db, :db/pool] 4 pure-double
+    |> update-in [:db, :db/pool] 4 pure-double
 
-(map-get-in [:db, :db/pool] updated, map-get-in [:db, :db/env] updated)
+(get-in [:db, :db/pool] updated, get-in [:db, :db/env] updated)
 "#;
     let val = host
         .eval_str(src)
-        .expect("nested match guard narrowing + map-update-in union callbacks must succeed");
+        .expect("nested match guard narrowing + update-in union callbacks must succeed");
     assert_eq!(
         val,
         Data::tuple(vec![

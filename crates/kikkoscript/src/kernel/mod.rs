@@ -143,6 +143,13 @@ impl_record_effect!(Log, "Log", {
 pub struct ReadEnv(pub String);
 impl_newtype_effect!(ReadEnv, "Read-Env", String);
 
+/// Sandboxed full environment map capability (`effect Read-Environ`).
+/// Returns the host's explicit allowlisted environment map; never reads
+/// ambient process environment variables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadEnviron(pub ());
+impl_newtype_effect!(ReadEnviron, "Read-Environ", ());
+
 /// Sandboxed file read host capability (`effect Read-File`).
 /// Hosts explicitly enforce path allowlists / root jails; the VM itself has
 /// zero direct filesystem access.
@@ -228,12 +235,13 @@ pub struct Exec(pub Vec<String>);
 impl_newtype_effect!(Exec, "Exec", Vec<String>);
 
 /// Structured shell-free subprocess invocation (`effect Exec-Proc`; bypasses
-/// `/bin/sh -c` completely with explicit `argv`, optional `cwd`, raw `Bytes`
-/// `stdin`, and explicit clean `env`).
+/// `/bin/sh -c` completely with explicit `argv`, optional `cwd` or jailed
+/// `cwd-dir`, raw `Bytes` `stdin`, and explicit clean `env`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecProc {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
+    pub cwd_dir: Option<(UserDataHandle, String)>,
     pub stdin: Bytes,
     pub env: Option<BTreeMap<String, String>>,
     pub timeout_ms: Option<i64>,
@@ -241,6 +249,7 @@ pub struct ExecProc {
 impl_record_effect!(ExecProc, "Exec-Proc", {
     argv: Vec<String> => "argv",
     cwd: Option<String> => "cwd",
+    cwd_dir: Option<(UserDataHandle, String)> => "cwd-dir",
     stdin: Bytes => "stdin",
     env: Option<BTreeMap<String, String>> => "env",
     timeout_ms: Option<i64> => "timeout-ms",
@@ -452,15 +461,19 @@ impl_newtype_effect!(FsLstat, "Fs-Lstat", String);
 pub struct CsprngBytes(pub i64);
 impl_newtype_effect!(CsprngBytes, "Csprng-Bytes", i64);
 
-/// Real and effective POSIX user IDs returned by `Os-Uid`.
+/// Real, effective, and optional saved-set / filesystem POSIX user IDs returned by `Os-Uid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsUidInfo {
     pub uid: i64,
     pub euid: i64,
+    pub svuid: Option<i64>,
+    pub fsuid: Option<i64>,
 }
 impl_record_inject!(OsUidInfo, {
     uid: i64 => "uid",
     euid: i64 => "euid",
+    svuid: Option<i64> => "svuid",
+    fsuid: Option<i64> => "fsuid",
 });
 
 /// Fork-free process user ID inspection capability (`effect Os-Uid`).
@@ -715,6 +728,30 @@ pub struct DirWalk {
     pub path: String,
 }
 impl_record_effect!(DirWalk, "Dir-Walk", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
+
+/// Single directory walk entry returned by `Dir-Walk-Entries`, pairing the
+/// relative POSIX path with its symlink-safe `Fs-Stat` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirWalkEntry {
+    pub path: String,
+    pub stat: FsStat,
+}
+impl_record_inject!(DirWalkEntry, {
+    path: String => "path",
+    stat: FsStat => "stat",
+});
+
+/// Jailed directory capability (`Dir-Cap`): bounded recursive listing inside
+/// `dir` without following symlinks, returning `(path, stat)` entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirWalkEntries {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+impl_record_effect!(DirWalkEntries, "Dir-Walk-Entries", {
     dir: UserDataHandle => "dir",
     path: String => "path",
 });

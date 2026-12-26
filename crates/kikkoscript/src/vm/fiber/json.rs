@@ -675,6 +675,31 @@ pub(super) fn stringify_json(
     max_bytes: usize,
     max_steps: usize,
 ) -> Result<(String, usize), JsonError> {
+    let mut steps_spent = 0usize;
+    stringify_json_inner(root, pretty, false, max_bytes, max_steps, &mut steps_spent)
+}
+
+/// Like [`stringify_json`], strictly rejecting non-finite `Float` payloads
+/// (`NaN`, `+Inf`, `-Inf`) with `JsonError::Type` and recording `steps_spent`
+/// even on early error returns so callers can bill VM step budgets accurately.
+pub(super) fn stringify_json_strict(
+    root: &Data,
+    pretty: bool,
+    max_bytes: usize,
+    max_steps: usize,
+    steps_spent: &mut usize,
+) -> Result<(String, usize), JsonError> {
+    stringify_json_inner(root, pretty, true, max_bytes, max_steps, steps_spent)
+}
+
+fn stringify_json_inner(
+    root: &Data,
+    pretty: bool,
+    strict: bool,
+    max_bytes: usize,
+    max_steps: usize,
+    steps_spent: &mut usize,
+) -> Result<(String, usize), JsonError> {
     enum Task<'a> {
         Val(&'a Data, usize),
         ArrItems {
@@ -693,11 +718,11 @@ pub(super) fn stringify_json(
     let max_stack_frames = max_bytes.saturating_div(task_size).saturating_add(128);
     let mut out = String::new();
     let mut stack: Vec<Task<'_>> = vec![Task::Val(root, 0)];
-    let mut steps: usize = 0;
+    *steps_spent = 0;
 
     while let Some(task) = stack.pop() {
-        steps = steps.saturating_add(1);
-        if steps > max_steps {
+        *steps_spent = steps_spent.saturating_add(1);
+        if *steps_spent > max_steps {
             return Err(JsonError::StepBudget);
         }
         match task {
@@ -705,7 +730,7 @@ pub(super) fn stringify_json(
                 if idx == items.len() {
                     if pretty {
                         push_checked(&mut out, "\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes, &mut steps, max_steps)?;
+                        push_indent(&mut out, level, max_bytes, steps_spent, max_steps)?;
                     }
                     push_checked(&mut out, "]", max_bytes)?;
                 } else {
@@ -713,7 +738,7 @@ pub(super) fn stringify_json(
                         push_checked(&mut out, if pretty { ",\n" } else { "," }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes, &mut steps, max_steps)?;
+                        push_indent(&mut out, level + 1, max_bytes, steps_spent, max_steps)?;
                     }
                     let item = &items[idx];
                     if stack.len().saturating_add(2) > max_stack_frames {
@@ -743,10 +768,10 @@ pub(super) fn stringify_json(
                         push_checked(&mut out, if pretty { ",\n" } else { "," }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes, &mut steps, max_steps)?;
+                        push_indent(&mut out, level + 1, max_bytes, steps_spent, max_steps)?;
                     }
-                    steps = steps.saturating_add(ks.len());
-                    if steps > max_steps {
+                    *steps_spent = steps_spent.saturating_add(ks.len());
+                    if *steps_spent > max_steps {
                         return Err(JsonError::StepBudget);
                     }
                     push_escaped_json_str(&mut out, ks.as_str(), max_bytes)?;
@@ -763,7 +788,7 @@ pub(super) fn stringify_json(
                 } else {
                     if pretty {
                         push_checked(&mut out, "\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes, &mut steps, max_steps)?;
+                        push_indent(&mut out, level, max_bytes, steps_spent, max_steps)?;
                     }
                     push_checked(&mut out, "}", max_bytes)?;
                 }
@@ -803,6 +828,12 @@ pub(super) fn stringify_json(
                     "Json-Num" => match lbl.1 {
                         Data::Float(f) => {
                             if !f.is_finite() {
+                                if strict {
+                                    return Err(JsonError::type_error(
+                                        "cannot serialize non-finite Float (NaN or Inf) in strict JSON"
+                                            .to_string(),
+                                    ));
+                                }
                                 push_checked(&mut out, "null", max_bytes)?;
                             } else if f == 0.0 {
                                 push_checked(&mut out, "0", max_bytes)?;
@@ -826,8 +857,8 @@ pub(super) fn stringify_json(
                     },
                     "Json-Str" => match &lbl.1 {
                         Data::String(s) => {
-                            steps = steps.saturating_add(s.len());
-                            if steps > max_steps {
+                            *steps_spent = steps_spent.saturating_add(s.len());
+                            if *steps_spent > max_steps {
                                 return Err(JsonError::StepBudget);
                             }
                             push_escaped_json_str(&mut out, s.as_str(), max_bytes)?;
@@ -903,7 +934,8 @@ pub(super) fn stringify_json(
             }
         }
     }
-    let total_steps = steps.max(out.len());
+    let total_steps = (*steps_spent).max(out.len());
+    *steps_spent = total_steps;
     Ok((out, total_steps))
 }
 

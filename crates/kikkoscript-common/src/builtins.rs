@@ -368,6 +368,26 @@ define_builtins! {
     GrammarTraceOpts => ("grammar-trace-opts", 4, Public),
     /// Internal bounded flat-CST grammar reducer (`opts grammar start-rule reducers schema-plan input`).
     GrammarReduceFlatOpts => ("__grammar-reduce-flat-opts", 6, CompilerInternal),
+    /// Strict hexadecimal decoder (`String -> Result[Bytes, String]`) rejecting any whitespace.
+    BytesFromHexStrict => ("bytes-from-hex-strict", 1, Public),
+    /// Strict RFC 8259 JSON serializer (`Json -> Result[String, String]`) rejecting non-finite floats.
+    JsonStringifyStrict => ("json-stringify-strict", 1, Public),
+    /// Flat resynchronizing grammar token scanner (`grammar token-rule input -> Result[List[Scan-Span], Parse-Error]`).
+    GrammarScanSpans => ("grammar-scan-spans", 3, Public),
+    /// First UTF-8 byte offset of `needle` inside `hay` (`String -> String -> Option[Int]`).
+    StrByteIndexOf => ("str-byte-index-of", 2, Public),
+    /// First UTF-8 byte offset of `needle` inside `hay` starting at byte `offset` (`String -> Int -> String -> Option[Int]`).
+    StrByteIndexOfFrom => ("str-byte-index-of-from", 3, Public),
+    /// Last UAX #29 grapheme-aligned index of `needle` inside `hay` (`String -> String -> Option[Int]`).
+    StrLastIndexOf => ("str-last-index-of", 2, Public),
+    /// Strips leading `prefix` from a string if present (`String -> String -> Option[String]`).
+    StrStripPrefix => ("str-strip-prefix", 2, Public),
+    /// Strips trailing `suffix` from a string if present (`String -> String -> Option[String]`).
+    StrStripSuffix => ("str-strip-suffix", 2, Public),
+    /// Splits a string on the first occurrence of `delim` (`String -> String -> Option[(String, String)]`).
+    StrSplitOnce => ("str-split-once", 2, Public),
+    /// Splits a string on the last occurrence of `delim` (`String -> String -> Option[(String, String)]`).
+    StrRsplitOnce => ("str-rsplit-once", 2, Public),
 }
 
 #[cfg(test)]

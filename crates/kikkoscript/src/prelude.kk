@@ -569,13 +569,8 @@ is-empty = coll -> match coll do
     | _ -> false
 end
 
-;; TODO: Duplicated alias (`count` / `list-len`) subject to removal pending real-world testing.
 ;;; Returns the length of list `coll` in O(1) time.
 count = coll -> list-len coll
-
-;; TODO: Duplicated alias (`reverse` / `list-reverse`) subject to removal pending real-world testing.
-;;; Reverses list `coll` in O(N) time.
-reverse = coll -> list-reverse coll
 
 ;;; Tail-recursive left fold over `coll` starting from `init`.
 reduce = step init coll -> do
@@ -588,6 +583,30 @@ end
 
 ;;; Tail-recursive right fold over `coll` starting from `init` (zero stack growth).
 reduce-right = step init coll -> reduce (acc item -> step item acc) init (list-reverse coll)
+
+;;; Short-circuiting tail-recursive left fold over `coll` returning `Result[acc, e]`.
+try-reduce = step init coll -> do
+    go = (acc, remaining) -> match remaining do
+        | [] -> Ok acc
+        | [item, ..tail-items] -> match step acc item do
+            | Ok next-acc -> go (next-acc, tail-items)
+            | Err err -> Err err
+        end
+    end
+    go (init, coll)
+end
+
+;;; Invokes `action` on every element of `coll` in order for its effects, returning `()`.
+for-each = action coll -> do
+    go = remaining -> match remaining do
+        | [] -> ()
+        | [item, ..tail-items] -> do
+            _ = action item
+            go tail-items
+        end
+    end
+    go coll
+end
 
 ;;; Maps `transform` over every element of `coll` in O(N) time.
 map = transform coll -> do
@@ -677,6 +696,15 @@ find = pred coll -> do
     go coll
 end
 
+;;; Returns the 0-based index of the first element matching `pred`, or `None`.
+find-index = pred coll -> do
+    go = (idx, remaining) -> match remaining do
+        | [] -> None
+        | [item, ..tail-items] -> if pred item do Some idx else go (idx + 1, tail-items) end
+    end
+    go (0, coll)
+end
+
 ;;; Returns the first `limit` elements of `coll`.
 take = limit coll -> do
     go = (rem, acc, remaining) -> if rem <= 0 do
@@ -690,6 +718,15 @@ take = limit coll -> do
     go (limit, [], coll)
 end
 
+;;; Returns the longest prefix of `coll` whose elements satisfy `pred`.
+take-while = pred coll -> do
+    go = (acc, remaining) -> match remaining do
+        | [] -> acc
+        | [item, ..tail-items] -> if pred item do go ([..acc, item], tail-items) else acc end
+    end
+    go ([], coll)
+end
+
 ;;; Drops the first `limit` elements of `coll`.
 drop = limit coll -> do
     go = (rem, remaining) -> if rem <= 0 do
@@ -701,6 +738,28 @@ drop = limit coll -> do
         end
     end
     go (limit, coll)
+end
+
+;;; Drops the longest prefix of `coll` whose elements satisfy `pred`, returning the remaining tail.
+drop-while = pred coll -> do
+    go = remaining -> match remaining do
+        | [] -> []
+        | [item, ..tail-items] -> if pred item do go tail-items else remaining end
+    end
+    go coll
+end
+
+;;; Partitions `coll` in a single pass into `(matching, non-matching)` preserving order.
+split-by = pred coll -> do
+    go = (yes, no, remaining) -> match remaining do
+        | [] -> (yes, no)
+        | [item, ..tail-items] -> if pred item do
+            go ([..yes, item], no, tail-items)
+        else
+            go (yes, [..no, item], tail-items)
+        end
+    end
+    go ([], [], coll)
 end
 
 ;;; Generates the half-open integer list `[start, start + 1, ..., stop - 1]`.
@@ -1083,6 +1142,9 @@ end
 ;;; Stable ascending sort over numeric lists (`Num[a] => List[a] -> List[a]`).
 list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
+;;; Stable ascending lexicographic sort over string lists (`List[String] -> List[String]`).
+list-sort-str = coll -> list-sort-by (a b -> str-compare a b <= 0) coll
+
 ;; --- Condition & Warning Combinators -----------------------------------------
 
 ;;; Runs `thunk ()`; if any condition is signaled, invokes its `:use-value`
@@ -1207,10 +1269,6 @@ select-keys = keys coll -> reduce (
     end
 ) {} keys
 
-;; TODO: Duplicated alias (`dissoc` / `map-dissoc`) subject to removal pending real-world testing.
-;;; Returns a new map with `key` removed (`cfg |> dissoc :debug`).
-dissoc = key coll -> map-dissoc key coll
-
 ;;; Returns a new map with every key in `keys` removed (`cfg |> dissoc-keys [:a, :b]`).
 dissoc-keys = keys coll -> reduce (acc key -> map-dissoc key acc) coll keys
 
@@ -1260,10 +1318,6 @@ update-in = path fallback transform coll -> do
     cur = option-or fallback (__map-get-in path coll)
     __map-assoc-in path (transform cur) coll
 end
-
-;; TODO: Duplicated alias (`set-inter` / `set-intersect`) subject to removal pending real-world testing.
-;;; Returns the intersection of two persistent sets (`a |> set-inter b`).
-set-inter = left right -> set-intersect left right
 
 ;;; Returns `true` when every element of `candidate` is in `superset`
 ;;; (`candidate |> set-is-subset superset`).
@@ -1328,11 +1382,9 @@ str-byte-slice = start stop text -> do
     end
 end
 
-;; TODO: Duplicated alias (`str-at` / `str-grapheme-at`) subject to removal pending real-world testing.
 ;;; Returns the `idx`-th UAX #29 Extended Grapheme Cluster of `text` (`Option[String]`).
 str-at = str-grapheme-at
 
-;; TODO: Duplicated alias (`str-to-bytes` / `bytes-from-str`) subject to removal pending real-world testing.
 ;;; Zero-blowup UTF-8 byte-buffer view of `text` (`String -> Bytes`).
 str-to-bytes = bytes-from-str
 
@@ -1340,7 +1392,7 @@ str-to-bytes = bytes-from-str
 str-bytes = text -> bytes-to-list (bytes-from-str text)
 
 ;;; Reverses `text` by UAX #29 Extended Grapheme Clusters so combining marks stay attached.
-str-reverse = text -> str-concat (reverse (str-graphemes text))
+str-reverse = text -> str-concat (list-reverse (str-graphemes text))
 
 ;;; Splits `text` into Unicode whitespace-delimited non-empty words.
 str-words = text -> map .text (regex-find-all /\S+/ text)

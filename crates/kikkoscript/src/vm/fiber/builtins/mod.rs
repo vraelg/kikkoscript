@@ -49,7 +49,8 @@ impl Fiber {
             | Builtin::GrammarParseOpts
             | Builtin::GrammarParseSpansOpts
             | Builtin::GrammarTrace
-            | Builtin::GrammarTraceOpts => self.call_builtin_regex_grammar(builtin, arg, &span),
+            | Builtin::GrammarTraceOpts
+            | Builtin::GrammarScanSpans => self.call_builtin_regex_grammar(builtin, arg, &span),
 
             Builtin::BytesEmpty
             | Builtin::BytesFromList
@@ -68,6 +69,7 @@ impl Fiber {
             | Builtin::Sha256Hex
             | Builtin::HmacSha256
             | Builtin::BytesFromHex
+            | Builtin::BytesFromHexStrict
             | Builtin::Base64Encode
             | Builtin::Base64Decode
             | Builtin::BytesReadU32Be
@@ -161,6 +163,13 @@ impl Fiber {
             | Builtin::StrGraphemeAt
             | Builtin::StrDisplayWidth
             | Builtin::StrIndexOf
+            | Builtin::StrByteIndexOf
+            | Builtin::StrByteIndexOfFrom
+            | Builtin::StrLastIndexOf
+            | Builtin::StrStripPrefix
+            | Builtin::StrStripSuffix
+            | Builtin::StrSplitOnce
+            | Builtin::StrRsplitOnce
             | Builtin::StrTrimStart
             | Builtin::StrTrimEnd
             | Builtin::StrCodepoints
@@ -222,6 +231,7 @@ impl Fiber {
             | Builtin::JsonParseExactStrict
             | Builtin::JsonStringify
             | Builtin::JsonStringifyPretty
+            | Builtin::JsonStringifyStrict
             | Builtin::IIParse
             | Builtin::IIStringify
             | Builtin::IIStringifyPretty

@@ -536,7 +536,7 @@ end
     );
 
     let trailing_wp = typecheck_with_prelude(Source::source(
-        "when-pipe [1] do | true -> reverse | end",
+        "when-pipe [1] do | true -> list-reverse | end",
     ))
     .unwrap_err();
     assert!(

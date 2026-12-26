@@ -1703,14 +1703,14 @@ z-slice = f64-slice 1 3 z
 
 #[test]
 fn o1_list_slice_on_linear_traversals_rat_rem_pow_and_dag_format_budget() {
-    // 1. O(1) ListSlice + O(N) reverse/count/map/filter on a 2,000-element list
+    // 1. O(1) ListSlice + O(N) list-reverse/count/map/filter on a 2,000-element list
     //    fits effortlessly inside a tight 256 KB memory budget (the previous
     //    O(N^2) `to_vec()` tail copy would have needed ~64 MB).
     let linear_src = r#"
 build = (n, acc) -> if n == 0 do acc else build (n - 1, [..acc, n]) end
 xs = build (2000, [])
 len = count xs
-rev = reverse xs
+rev = list-reverse xs
 evens = filter (x -> x % 2 == 0) rev
 mapped = map (x -> x + 1) evens
 (len, count rev, count mapped, first mapped)
@@ -4803,7 +4803,7 @@ r-no-else = when-match Ok _ = Err "skip" do () end
 #[test]
 fn std_map_nested_path_direct_calls_and_annotated_selectors() {
     let src = r#"
-use std.map.{ select-map, select-all-map, map-get-in, get-in, map-assoc-in, assoc-in, map-update-in, update-in, deep-merge }
+use std.map.{ select-map, select-all-map, get-in, assoc-in, update-in, deep-merge }
 
 nested = { :db { :port 5432, :replicas 3 } }
 cfgs = [
@@ -4811,18 +4811,18 @@ cfgs = [
     { :db { :port 6432 } },
 ]
 
-p1 = Some nested |?> (c -> map-get-in [:db, :port] c) |> option-or 0
+p1 = Some nested |?> (c -> std.map.get-in [:db, :port] c) |> option-or 0
 p2 = Some nested |?> (c -> get-in [:db, :port] c) |> option-or 0
-p3 = Some nested |?> (c -> map-get-in [:db, :missing] c) |> option-or 99
+p3 = Some nested |?> (c -> std.map.get-in [:db, :missing] c) |> option-or 99
 
-updated-1 = cfgs |> map (c -> map-update-in [:db, :port] 0 inc c)
+updated-1 = cfgs |> map (c -> std.map.update-in [:db, :port] 0 inc c)
 updated-2 = cfgs |> map (c -> update-in [:db, :port] 0 (n -> n + 10) c)
-assoced-1 = cfgs |> map (c -> map-assoc-in [:db, :port] 9000 c)
+assoced-1 = cfgs |> map (c -> std.map.assoc-in [:db, :port] 9000 c)
 assoced-2 = cfgs |> map (c -> assoc-in [:db, :replicas] 5 c)
 
-ports-u1 = updated-1 |> map (c -> map-get-in [:db, :port] c |> option-or 0)
+ports-u1 = updated-1 |> map (c -> std.map.get-in [:db, :port] c |> option-or 0)
 ports-u2 = updated-2 |> map (c -> get-in [:db, :port] c |> option-or 0)
-ports-a1 = assoced-1 |> map (c -> map-get-in [:db, :port] c |> option-or 0)
+ports-a1 = assoced-1 |> map (c -> std.map.get-in [:db, :port] c |> option-or 0)
 reps-a2 = assoced-2 |> map (c -> get-in [:db, :replicas] c |> option-or 0)
 
 spec = Map-Select-Spec { required = [:a], defaults = { :b 2 } }
@@ -4861,12 +4861,12 @@ merged-port = get-in [:db, :port] merged |> option-or 0
         ])
     );
 
-    // Effect-polymorphic `std.map.map-update-in` / `update-in` in direct calls.
+    // Effect-polymorphic `std.map.update-in` / `update-in` in direct calls.
     let eff_src = r#"
-use std.map.{ map-update-in, update-in }
+use std.map.{ update-in }
 effect Step
 cfgs = [{ :db { :port 10 } }]
-u1 = cfgs |> map (c -> map-update-in [:db, :port] 0 (n -> n + Step ()) c)
+u1 = cfgs |> map (c -> std.map.update-in [:db, :port] 0 (n -> n + Step ()) c)
 u2 = u1 |> map (c -> update-in [:db, :port] 0 (n -> n + Step ()) c)
 u2 |> map (c -> get-in [:db, :port] c |> option-or 0)
 "#;

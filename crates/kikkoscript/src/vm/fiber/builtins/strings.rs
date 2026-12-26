@@ -14,6 +14,58 @@ use super::{
 use crate::vm::fiber::Fiber;
 
 impl Fiber {
+    /// Budget-metered UTF-8 substring search from `offset` (caller guarantees
+    /// `offset <= hay.len() && hay.is_char_boundary(offset)`). Caps scanned
+    /// bytes to the active step budget before scanning so a tiny budget fails
+    /// fast, while billing only the bytes actually scanned on hit so repeated
+    /// sequential scans (e.g. `make-line-index`) stay strictly O(N).
+    fn find_str_from_budgeted(
+        &mut self,
+        needle: &str,
+        offset: usize,
+        hay: &str,
+        op: &str,
+        span: &Span,
+    ) -> Result<Option<usize>, Trace> {
+        let rem_slice = &hay[offset..];
+        if needle.is_empty() {
+            return Ok(Some(offset));
+        }
+        if needle.len() > rem_slice.len() {
+            return Ok(None);
+        }
+        if self.remaining_step_budget().is_some() {
+            let (_, init_budget) = self.take_op_step_budget(usize::MAX);
+            let max_scan_bytes = init_budget.saturating_mul(64).saturating_add(63);
+            if rem_slice.len() <= max_scan_bytes {
+                let found = rem_slice.find(needle);
+                let scanned = match found {
+                    Some(rel) => rel.saturating_add(needle.len()),
+                    None => rem_slice.len(),
+                };
+                let spent = scanned / 64;
+                self.commit_op_step_budget(init_budget, init_budget.saturating_sub(spent));
+                return Ok(found.map(|rel| offset + rel));
+            }
+            let mut end = max_scan_bytes;
+            while end > 0 && !rem_slice.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(rel) = rem_slice[..end].find(needle) {
+                let spent = rel.saturating_add(needle.len()) / 64;
+                self.commit_op_step_budget(init_budget, init_budget.saturating_sub(spent));
+                return Ok(Some(offset + rel));
+            }
+            self.commit_op_step_budget(init_budget, 0);
+            return Err(Trace::error(
+                "Budget",
+                &format!("`{}` exceeded VM step budget", op),
+                vec![span.clone()],
+            ));
+        }
+        Ok(rem_slice.find(needle).map(|rel| offset + rel))
+    }
+
     /// Legacy bytecode compatibility handler for `Builtin::StrByteSlice` (`.kkb`
     /// artifacts compiled before `str-byte-slice` moved to a prelude wrapper over
     /// `str-byte-slice-opt`). Raises `:std/invalid-utf8-boundary` on invalid bounds
@@ -477,6 +529,204 @@ impl Fiber {
                         Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
                         None => Ok(Data::label("None", Data::Unit)),
                     }
+                }
+            }
+            Builtin::StrByteIndexOf => {
+                let (needle_data, hay_data) = expect_tuple2(span, arg, "str-byte-index-of")?;
+                let needle = expect_str_ref(span, &needle_data, "str-byte-index-of")?;
+                let hay = expect_str_ref(span, &hay_data, "str-byte-index-of")?;
+                match self.find_str_from_budgeted(needle, 0, hay, "str-byte-index-of", span)? {
+                    Some(pos) => Ok(Data::label("Some", Data::Integer(pos as i64))),
+                    None => Ok(Data::none_shared()),
+                }
+            }
+            Builtin::StrByteIndexOfFrom => {
+                let (needle_data, off_data, hay_data) =
+                    expect_tuple3(span, arg, "str-byte-index-of-from")?;
+                let needle = expect_str_ref(span, &needle_data, "str-byte-index-of-from")?;
+                let off = expect_int(span, off_data, "str-byte-index-of-from")?;
+                let hay = expect_str_ref(span, &hay_data, "str-byte-index-of-from")?;
+                let Ok(offset) = usize::try_from(off) else {
+                    return Ok(Data::none_shared());
+                };
+                if offset > hay.len() || !hay.is_char_boundary(offset) {
+                    return Ok(Data::none_shared());
+                }
+                match self.find_str_from_budgeted(
+                    needle,
+                    offset,
+                    hay,
+                    "str-byte-index-of-from",
+                    span,
+                )? {
+                    Some(pos) => Ok(Data::label("Some", Data::Integer(pos as i64))),
+                    None => Ok(Data::none_shared()),
+                }
+            }
+            Builtin::StrLastIndexOf => {
+                let (needle_data, hay_data) = expect_tuple2(span, arg, "str-last-index-of")?;
+                let needle = expect_str_ref(span, &needle_data, "str-last-index-of")?;
+                let hay_kk = expect_kk_str_ref(span, &hay_data, "str-last-index-of")?;
+                let hay = hay_kk.as_str();
+                if hay_kk.is_flat_ascii() {
+                    self.charge_work_steps(hay.len())?;
+                    match hay.rfind(needle) {
+                        Some(b_idx) => Ok(Data::label("Some", Data::Integer(b_idx as i64))),
+                        None => Ok(Data::none_shared()),
+                    }
+                } else if self.remaining_step_budget().is_some() {
+                    let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                    let mut budget = init_budget;
+                    let res = crate::common::unicode::grapheme::grapheme_last_index_of_budgeted(
+                        hay,
+                        needle,
+                        &mut budget,
+                    );
+                    self.commit_op_step_budget(init_budget, budget);
+                    match res {
+                        Ok(Some(g_idx)) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        Ok(None) => Ok(Data::none_shared()),
+                        Err(_) => Err(Trace::error(
+                            "Budget",
+                            "`str-last-index-of` exceeded VM step budget",
+                            vec![span.clone()],
+                        )),
+                    }
+                } else {
+                    match crate::common::unicode::grapheme::grapheme_last_index_of(hay, needle) {
+                        Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        None => Ok(Data::none_shared()),
+                    }
+                }
+            }
+            Builtin::StrStripPrefix => {
+                let (pre_data, s_data) = expect_tuple2(span, arg, "str-strip-prefix")?;
+                let pre = expect_str_ref(span, &pre_data, "str-strip-prefix")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-strip-prefix")?;
+                let s = kk.as_str();
+                self.charge_work_steps(pre.len().min(s.len()))?;
+                if s.starts_with(pre) {
+                    let alloc_b = kk
+                        .slice_bytes_alloc_cost(pre.len(), s.len())
+                        .expect("valid strip-prefix UTF-8 slice");
+                    if alloc_b > 0 {
+                        self.charge_bytes(alloc_b)?;
+                    }
+                    let (sliced, actual_b) = kk
+                        .slice_bytes_with_alloc(pre.len(), s.len())
+                        .expect("valid strip-prefix UTF-8 slice");
+                    debug_assert_eq!(actual_b, alloc_b);
+                    Ok(Data::label("Some", Data::String(sliced)))
+                } else {
+                    Ok(Data::none_shared())
+                }
+            }
+            Builtin::StrStripSuffix => {
+                let (suf_data, s_data) = expect_tuple2(span, arg, "str-strip-suffix")?;
+                let suf = expect_str_ref(span, &suf_data, "str-strip-suffix")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-strip-suffix")?;
+                let s = kk.as_str();
+                self.charge_work_steps(suf.len().min(s.len()))?;
+                if s.ends_with(suf) {
+                    let end = s.len() - suf.len();
+                    let alloc_b = kk
+                        .slice_bytes_alloc_cost(0, end)
+                        .expect("valid strip-suffix UTF-8 slice");
+                    if alloc_b > 0 {
+                        self.charge_bytes(alloc_b)?;
+                    }
+                    let (sliced, actual_b) = kk
+                        .slice_bytes_with_alloc(0, end)
+                        .expect("valid strip-suffix UTF-8 slice");
+                    debug_assert_eq!(actual_b, alloc_b);
+                    Ok(Data::label("Some", Data::String(sliced)))
+                } else {
+                    Ok(Data::none_shared())
+                }
+            }
+            Builtin::StrSplitOnce => {
+                let (delim_data, s_data) = expect_tuple2(span, arg, "str-split-once")?;
+                let delim = expect_str_ref(span, &delim_data, "str-split-once")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-split-once")?;
+                let s = kk.as_str();
+                if delim.is_empty() {
+                    self.charge_bytes(core::mem::size_of::<Data>().saturating_mul(2))?;
+                    return Ok(Data::label(
+                        "Some",
+                        Data::tuple(vec![Data::string(""), Data::String(kk.clone())]),
+                    ));
+                }
+                match self.find_str_from_budgeted(delim, 0, s, "str-split-once", span)? {
+                    Some(pos) => {
+                        let rhs_start = pos + delim.len();
+                        let alloc_l = kk
+                            .slice_bytes_alloc_cost(0, pos)
+                            .expect("valid split-once lhs UTF-8 slice");
+                        let alloc_r = kk
+                            .slice_bytes_alloc_cost(rhs_start, s.len())
+                            .expect("valid split-once rhs UTF-8 slice");
+                        self.charge_bytes(
+                            alloc_l
+                                .saturating_add(alloc_r)
+                                .saturating_add(core::mem::size_of::<Data>().saturating_mul(2)),
+                        )?;
+                        let (lhs, actual_l) = kk
+                            .slice_bytes_with_alloc(0, pos)
+                            .expect("valid split-once lhs UTF-8 slice");
+                        let (rhs, actual_r) = kk
+                            .slice_bytes_with_alloc(rhs_start, s.len())
+                            .expect("valid split-once rhs UTF-8 slice");
+                        debug_assert_eq!(actual_l, alloc_l);
+                        debug_assert_eq!(actual_r, alloc_r);
+                        Ok(Data::label(
+                            "Some",
+                            Data::tuple(vec![Data::String(lhs), Data::String(rhs)]),
+                        ))
+                    }
+                    None => Ok(Data::none_shared()),
+                }
+            }
+            Builtin::StrRsplitOnce => {
+                let (delim_data, s_data) = expect_tuple2(span, arg, "str-rsplit-once")?;
+                let delim = expect_str_ref(span, &delim_data, "str-rsplit-once")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-rsplit-once")?;
+                let s = kk.as_str();
+                if delim.is_empty() {
+                    self.charge_bytes(core::mem::size_of::<Data>().saturating_mul(2))?;
+                    return Ok(Data::label(
+                        "Some",
+                        Data::tuple(vec![Data::String(kk.clone()), Data::string("")]),
+                    ));
+                }
+                self.charge_work_steps(s.len())?;
+                match s.rfind(delim) {
+                    Some(pos) => {
+                        let rhs_start = pos + delim.len();
+                        let alloc_l = kk
+                            .slice_bytes_alloc_cost(0, pos)
+                            .expect("valid rsplit-once lhs UTF-8 slice");
+                        let alloc_r = kk
+                            .slice_bytes_alloc_cost(rhs_start, s.len())
+                            .expect("valid rsplit-once rhs UTF-8 slice");
+                        self.charge_bytes(
+                            alloc_l
+                                .saturating_add(alloc_r)
+                                .saturating_add(core::mem::size_of::<Data>().saturating_mul(2)),
+                        )?;
+                        let (lhs, actual_l) = kk
+                            .slice_bytes_with_alloc(0, pos)
+                            .expect("valid rsplit-once lhs UTF-8 slice");
+                        let (rhs, actual_r) = kk
+                            .slice_bytes_with_alloc(rhs_start, s.len())
+                            .expect("valid rsplit-once rhs UTF-8 slice");
+                        debug_assert_eq!(actual_l, alloc_l);
+                        debug_assert_eq!(actual_r, alloc_r);
+                        Ok(Data::label(
+                            "Some",
+                            Data::tuple(vec![Data::String(lhs), Data::String(rhs)]),
+                        ))
+                    }
+                    None => Ok(Data::none_shared()),
                 }
             }
             Builtin::StrTrimStart => {

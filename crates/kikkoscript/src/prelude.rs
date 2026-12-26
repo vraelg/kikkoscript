@@ -672,7 +672,8 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                     | "json-parse-strict"
                     | "json-parse-exact-strict"
                     | "json-stringify"
-                    | "json-stringify-pretty" => {
+                    | "json-stringify-pretty"
+                    | "json-stringify-strict" => {
                         needs.json = true;
                     }
                     "ii-parse"
@@ -683,7 +684,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                     | "ii-format" => {
                         needs.ii = true;
                     }
-                    "grammar" | "actions" | "__grammar-group-made" => {
+                    "grammar" | "actions" | "grammar-scan-spans" | "__grammar-group-made" => {
                         needs.grammar = true;
                     }
                     s if s.starts_with("grammar-parse")
@@ -757,6 +758,9 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Dir-Downgrade-Ro"
                 | "Dir-Stat"
                 | "Dir-Walk"
+                | "Dir-Walk-Entry"
+                | "Dir-Walk-Entries"
+                | "Read-Environ"
                 | "Dir-Readlink"
                 | "Dir-Sha256-Hex"
                 | "Dir-Remove-Temp"
@@ -783,6 +787,9 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Span-Node"
                 | "Parse-Error"
                 | "Grammar-Opts"
+                | "Line-Index"
+                | "Source-Loc"
+                | "Scan-Span"
                 | "Action-Ctx"
                 | "Span-Action-Ctx"
                 | "Action-Env-Ctx" => {
@@ -829,6 +836,15 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 }
                 "Term-Key"
                 | "Term-Event"
+                | "Dirty-Step"
+                | "No-Redraw"
+                | "Redraw"
+                | "Quit"
+                | "Text-Input"
+                | "Multi-Select-Item"
+                | "Multi-Select"
+                | "Viewport"
+                | "Confirm"
                 | "Key-Char"
                 | "Key-Enter"
                 | "Key-Esc"

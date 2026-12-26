@@ -43,7 +43,7 @@ use crate::{
     compiler::syntax::Syntax,
     kernel::{
         ClockMonotonic, ClockNow, IsTty, OsArgs, OsUid, OsUidInfo, OsUmask, Random, ReadEnv,
-        ReadPassword,
+        ReadEnviron, ReadPassword,
     },
     vm::fiber::{ResumeSignal, DEFAULT_MAX_FRAMES},
 };
@@ -732,13 +732,18 @@ impl<'a> Host<'a> {
         )
     }
 
-    /// Grants sandboxed, read-only `Read-Env` lookups backed strictly by the
-    /// explicit `env` allowlist map (returns `Some value` or `None` to scripts;
-    /// never reads ambient process environment variables).
+    /// Grants sandboxed, read-only `Read-Env` lookups and `Read-Environ` full
+    /// map inspection backed strictly by the explicit `env` allowlist map
+    /// (never reads ambient process environment variables).
     pub fn with_env_map(self, env: BTreeMap<String, String>) -> Self {
+        let env_all = env.clone();
         self.on_builtin_effect::<ReadEnv, Option<String>, _>(
             crate::common::effect::READ_ENV_EFFECT_ID,
             move |ReadEnv(key)| Ok(env.get(&key).cloned()),
+        )
+        .on_builtin_effect::<ReadEnviron, BTreeMap<String, String>, _>(
+            crate::common::effect::READ_ENVIRON_EFFECT_ID,
+            move |ReadEnviron(())| Ok(env_all.clone()),
         )
     }
 
@@ -748,7 +753,14 @@ impl<'a> Host<'a> {
     pub fn with_fixed_uid(self, uid: i64, euid: i64, umask: i64) -> Self {
         self.on_builtin_effect::<OsUid, Result<OsUidInfo, String>, _>(
             crate::common::effect::OS_UID_EFFECT_ID,
-            move |OsUid(())| Ok(Ok(OsUidInfo { uid, euid })),
+            move |OsUid(())| {
+                Ok(Ok(OsUidInfo {
+                    uid,
+                    euid,
+                    svuid: None,
+                    fsuid: None,
+                }))
+            },
         )
         .on_builtin_effect::<OsUmask, Result<i64, String>, _>(
             crate::common::effect::OS_UMASK_EFFECT_ID,
@@ -793,6 +805,10 @@ impl<'a> Host<'a> {
         R: Inject,
         F: FnMut(E) -> Result<R, String> + 'a,
     {
+        #[cfg(feature = "std")]
+        if E::NAME == crate::kernel::ExecInteractive::NAME {
+            self.caps.forbid_exec_interactive = false;
+        }
         self.effect_sigs
             .insert(String::from(E::NAME), (E::ty(), R::ty()));
         self.handlers.named.insert(
@@ -861,6 +877,10 @@ impl<'a> Host<'a> {
         E: EffectType,
         F: FnMut(E, &[String]) -> Result<ResumeSignal, String> + 'a,
     {
+        #[cfg(feature = "std")]
+        if E::NAME == crate::kernel::ExecInteractive::NAME {
+            self.caps.forbid_exec_interactive = false;
+        }
         self.effect_sigs
             .insert(String::from(E::NAME), (E::ty(), Ty::Var(TyVarId(0))));
         self.handlers.named.insert(

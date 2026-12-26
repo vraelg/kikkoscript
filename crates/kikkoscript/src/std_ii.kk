@@ -33,7 +33,7 @@ std = mod do
         @pub {
             parse, parse-with, parse-strict, resolve-tags, resolve-tags-strict,
             stringify, stringify-pretty, try-stringify, try-stringify-pretty, format,
-            from-json, to-json,
+            from-json, from-json-str-strict, to-json, to-json-projected,
             get-key, get-kw, get-field, get-index, get-in,
             as-bool, as-int, as-rat, as-float, as-string, as-keyword,
             as-list, as-map, as-set, as-record, as-option, as-tag,
@@ -93,6 +93,15 @@ std = mod do
             end
         end
 
+        ;;; Strictly parses an RFC 8259 JSON string (preserving exact 64-bit
+        ;;; integers and rejecting duplicate keys at arbitrary nesting depth)
+        ;;; and converts the parsed `Json` tree into an `II` value.
+        from-json-str-strict :: String -> Result[II, String]
+        from-json-str-strict = input -> match json-parse-exact-strict input do
+            | Ok j -> Ok (from-json j)
+            | Err e -> Err e
+        end
+
         ;;; Converts a JSON-compatible `II` value into a `Json` value, returning
         ;;; `Err` for non-finite `II-Float`, non-string `II-Map` keys, or
         ;;; `.ii`-only variants (`II-Unit`, `II-Rat`, `II-Keyword`, `II-Set`,
@@ -142,6 +151,108 @@ std = mod do
                 | II-Record (name, _) -> Err ("Cannot convert II-Record `" ~ name ~ "` to JSON")
                 | II-Some _ -> Err "Cannot convert II-Some to JSON"
                 | II-Tag (tag, _) -> Err ("Cannot convert II-Tag `#" ~ tag ~ "` to JSON")
+            end
+        end
+
+        ;;; Lossy-but-explicit projection from an arbitrary `II` value into a
+        ;;; `Json` value:
+        ;;; - `II-None` and `II-Unit` become `Json-Null`; `II-Some v` unwraps to `v`.
+        ;;; - `II-Float` and `II-Rat` project to finite `Json-Num` (rejecting non-finite values).
+        ;;; - `II-Keyword` projects to `Json-Str` (`"ns/name"` if namespaced, else `"name"`).
+        ;;; - `II-Set` projects to `Json-Arr` in deterministic `set-to-list` order.
+        ;;; - `II-Map` projects `II-Str` and `II-Keyword` keys to `Json-Obj`,
+        ;;;   failing closed on key collisions and rejecting other key variants.
+        ;;; - `II-Record (name, fields)` projects its field map directly to `Json-Obj`.
+        ;;; - `II-Tag ("inst" | "uuid", II-Str s)` projects to `Json-Str s`; other
+        ;;;   tags project to `Json-Obj { "$tag" (Json-Str tag), "$value" projected }`.
+        to-json-projected :: II -> Result[Json, String]
+        to-json-projected = val -> do
+            project-kw = kw -> match keyword-ns kw do
+                | Some ns -> ns ~ "/" ~ keyword-name kw
+                | None -> keyword-name kw
+            end
+            convert-list = (rem, acc) -> match rem do
+                | [] -> Ok acc
+                | [x, ..more] -> match to-json-projected x do
+                    | Ok jx -> convert-list (more, [..acc, jx])
+                    | Err e -> Err e
+                end
+            end
+            convert-map = (rem, acc) -> match rem do
+                | [] -> Ok acc
+                | [(k, v), ..more] -> do
+                    key-res = match k do
+                        | II-Str ks -> Ok ks
+                        | II-Keyword kw -> Ok (project-kw kw)
+                        | _ -> Err "Cannot project non-string/non-keyword II-Map key to JSON object"
+                    end
+                    match key-res do
+                        | Err e -> Err e
+                        | Ok ks ->
+                            if map-has ks acc do
+                                Err ("Duplicate projected JSON key: `" ~ ks ~ "`")
+                            else
+                                match to-json-projected v do
+                                    | Ok jv -> convert-map (more, map-assoc ks jv acc)
+                                    | Err e -> Err e
+                                end
+                            end
+                    end
+                end
+            end
+            convert-fields = (rem, acc) -> match rem do
+                | [] -> Ok acc
+                | [(k, v), ..more] -> match to-json-projected v do
+                    | Ok jv -> convert-fields (more, map-assoc k jv acc)
+                    | Err e -> Err e
+                end
+            end
+            match val do
+                | II-None -> Ok Json-Null
+                | II-Unit -> Ok Json-Null
+                | II-Bool b -> Ok (Json-Bool b)
+                | II-Int n -> Ok (Json-Int n)
+                | II-Float f ->
+                    if is-finite f do
+                        Ok (Json-Num f)
+                    else
+                        Err "Cannot project non-finite Float to JSON"
+                    end
+                | II-Rat r -> do
+                    f = rat-to-float r
+                    if is-finite f do
+                        Ok (Json-Num f)
+                    else
+                        Err "Cannot project non-finite Rat to JSON"
+                    end
+                end
+                | II-Str s -> Ok (Json-Str s)
+                | II-Keyword kw -> Ok (Json-Str (project-kw kw))
+                | II-Some inner -> to-json-projected inner
+                | II-List xs -> match convert-list (xs, []) do
+                    | Ok jxs -> Ok (Json-Arr jxs)
+                    | Err e -> Err e
+                end
+                | II-Set s -> match convert-list (set-to-list s, []) do
+                    | Ok jxs -> Ok (Json-Arr jxs)
+                    | Err e -> Err e
+                end
+                | II-Map m -> match convert-map (map-entries m, {}) do
+                    | Ok jm -> Ok (Json-Obj jm)
+                    | Err e -> Err e
+                end
+                | II-Record (_, fields) -> match convert-fields (map-entries fields, {}) do
+                    | Ok jf -> Ok (Json-Obj jf)
+                    | Err e -> Err e
+                end
+                | II-Tag (tag, inner) -> match (tag, inner) do
+                    | ("inst", II-Str s) -> Ok (Json-Str s)
+                    | ("uuid", II-Str s) -> Ok (Json-Str s)
+                    | _ -> match to-json-projected inner do
+                        | Ok jv -> Ok (Json-Obj { "$tag" (Json-Str tag), "$value" jv })
+                        | Err e -> Err e
+                    end
+                end
             end
         end
 

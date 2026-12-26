@@ -543,7 +543,7 @@ use std.stream.{ collect, to-sum, mapping }
 use std.ord.{ str-ops }
 use std.net.{ tcp-open }
 use std.grammar.{ default-opts }
-use std.map.{ map-get-in }
+use std.map.{ get-in }
 use std.supervisor.{ default-supervisor-opts }
 use std.io.{ with-io-buffer, println }
 use std.cli.{ default-cmd, format-help }
@@ -558,7 +558,7 @@ j-ok = stringify (Json-Int 7) == "7"
 o-ok = format-utc-iso8601 0 == "1970-01-01T00:00:00.000Z"
 s-ok = collect to-sum (mapping (n -> n * 2)) [1, 2, 3] == 12
 ord-ok = str-ops.sort ["b", "a"] == ["a", "b"]
-m-ok = map-get-in [:a] { :a 1 } == Some 1
+m-ok = get-in [:a] { :a 1 } == Some 1
 (_, out, _) = with-io-buffer [] (-> println "ok")
 io-ok = out == "ok\n"
 cli-ok = str-contains "demo" (format-help (default-cmd "demo" "help"))

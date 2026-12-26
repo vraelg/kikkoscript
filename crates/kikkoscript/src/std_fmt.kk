@@ -3,7 +3,9 @@
 ;;;; Re-exports the prelude's `To-String` trait and `to-string` method alongside
 ;;;; composable formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`,
 ;;;; `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`,
-;;;; `transfer-case`). Lazily loaded when a script references `std.fmt`.
+;;;; `str-pad-left-with`, `str-pad-right-with`, `int-to-hex-padded`,
+;;;; `str-escape-sh`, `transfer-case`). Lazily loaded when a script references
+;;;; `std.fmt`.
 
 std = mod do
     @pub { fmt }
@@ -12,7 +14,10 @@ std = mod do
             To-String, fmt-to-string as to-string,
             fmt-concat, fmt-join, fmt-lines,
             fmt-bracket, fmt-kv, fmt-indent,
-            fmt-pad-left, fmt-pad-right, transfer-case,
+            fmt-pad-left, fmt-pad-right,
+            str-pad-left-with, str-pad-right-with,
+            int-to-hex-padded, str-escape-sh,
+            transfer-case,
         }
 
         ;;; Re-exported `To-String` conversion function (`To-String[a] => a -> String`).
@@ -59,6 +64,50 @@ std = mod do
             w = str-display-width text
             if w >= width do text else text ~ str-repeat (width - w) " " end
         end
+
+        ;;; Left-pads `text` with repeated `fill` up to `width` display columns without exceeding `width`
+        ;;; (returning `text` unchanged when `fill` has zero display width or `text`
+        ;;; already fits).
+        str-pad-left-with :: Int -> String -> String -> String
+        str-pad-left-with = width fill text -> do
+            w = str-display-width text
+            fill-w = str-display-width fill
+            if fill-w <= 0 or w >= width do
+                text
+            else
+                str-repeat ((width - w) / fill-w) fill ~ text
+            end
+        end
+
+        ;;; Right-pads `text` with repeated `fill` up to `width` display columns without exceeding `width`
+        ;;; (returning `text` unchanged when `fill` has zero display width or `text`
+        ;;; already fits).
+        str-pad-right-with :: Int -> String -> String -> String
+        str-pad-right-with = width fill text -> do
+            w = str-display-width text
+            fill-w = str-display-width fill
+            if fill-w <= 0 or w >= width do
+                text
+            else
+                text ~ str-repeat ((width - w) / fill-w) fill
+            end
+        end
+
+        ;;; Formats signed integer `n` as lowercase hexadecimal with hex digits
+        ;;; zero-padded on the left to at least `width` characters, preserving a
+        ;;; leading `"-"` before the padded digits for negative numbers.
+        int-to-hex-padded :: Int -> Int -> String
+        int-to-hex-padded = width n -> do
+            raw = int-to-hex n
+            match str-strip-prefix "-" raw do
+                | Some digits -> "-" ~ str-pad-left-with width "0" digits
+                | None -> str-pad-left-with width "0" raw
+            end
+        end
+
+        ;;; Escapes `text` as a POSIX single-quoted shell argument token.
+        str-escape-sh :: String -> String
+        str-escape-sh = text -> "'" ~ str-replace "'" "'\\''" text ~ "'"
 
         ;;; Transfers the casing style of `template` onto `target` (approximating
         ;;; Raku `:samecase` / `:ii` cleanly with `regex-replace-with`):

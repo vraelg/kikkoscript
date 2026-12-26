@@ -3,7 +3,7 @@
 ;;;; Lazily loaded only when referenced (`std.json` or `use std.json.{..}`).
 ;;;; Backed by `#![no_std]` native RFC 8259 JSON builtins (`json-parse`,
 ;;;; `json-parse-exact`, `json-parse-strict`, `json-parse-exact-strict`,
-;;;; `json-stringify`, `json-stringify-pretty`) with full
+;;;; `json-stringify`, `json-stringify-pretty`, `json-stringify-strict`) with full
 ;;;; `\uXXXX` and UTF-16 surrogate pair decoding, control-character escaping,
 ;;;; lossless 64-bit integer support (`Json-Int`), zero `mut`, and a strict
 ;;;; nesting depth cap (64) plus fiber step and memory budget enforcement.
@@ -22,7 +22,7 @@ std = mod do
     json = mod do
         @pub {
             parse, parse-exact, parse-strict, parse-exact-strict,
-            stringify, stringify-pretty,
+            stringify, stringify-pretty, stringify-strict,
             get-field, get-index, get-in,
             as-string, as-int, as-num, as-bool, as-array, as-object,
         }
@@ -54,6 +54,11 @@ std = mod do
         ;;; Serializes a `Json` value into 2-space indented RFC 8259 JSON text.
         stringify-pretty :: Json -> String
         stringify-pretty = val -> json-stringify-pretty val
+
+        ;;; Serializes a `Json` value into compact RFC 8259 JSON text, returning
+        ;;; `Err` if any `Json-Num` holds a non-finite `Float` (`NaN` or `Inf`).
+        stringify-strict :: Json -> Result[String, String]
+        stringify-strict = val -> json-stringify-strict val
 
         ;;; Looks up a single field `key` in a `Json-Obj`, returning `None` for non-objects.
         get-field :: String -> Json -> Option[Json]

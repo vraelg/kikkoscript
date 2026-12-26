@@ -2351,7 +2351,7 @@ doc = '''
     fn formats_v2_1_modules_keywords_sets_patterns_and_conditions_idempotently() {
         let src = "\
 @pub { fetch-user, User as Public-User }
-@pub use std.map.{ map-get-in, map-assoc-in }
+@pub use std.map.{ get-in, assoc-in }
 
 envs = #{:env/dev, :env/prod}
 is-allowed = match do

@@ -1840,12 +1840,12 @@ f "boom"
             r#"
 std = mod do
     map = mod do
-        map-get-in = p m -> 123
-        map-assoc-in = p v m -> m
-        map-update-in = p fb f m -> m
+        get-in = p m -> 123
+        assoc-in = p v m -> m
+        update-in = p fb f m -> m
     end
 end
-x :: Option[Int] = std.map.map-get-in [:a] %{ :a => 1 }
+x :: Option[Int] = std.map.get-in [:a] { :a 1 }
 x
 "#,
         )

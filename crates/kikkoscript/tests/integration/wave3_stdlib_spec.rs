@@ -251,8 +251,8 @@ collect-warnings (-> [1, 2, 3] |> map inc |> tap |> filter is-even |> tap |> sum
 fn wave3_clojure_collection_helpers_and_into() {
     // 1. Sequence & map helpers: zip, zip-with, transpose, map-zip, frequencies,
     //    group-by, index-by, merge-with, update-keys, update-vals, partition,
-    //    partition-all, dedupe, distinct, keep, some, select-keys, dissoc,
-    //    dissoc-keys, rename-keys, set-union, set-inter, set-diff, set-is-subset.
+    //    partition-all, dedupe, distinct, keep, some, select-keys, map-dissoc,
+    //    dissoc-keys, rename-keys, set-union, set-intersect, set-diff, set-is-subset.
     let script = r#"
 record User = { id :: Int, name :: String }
 
@@ -282,13 +282,13 @@ sm1 = [{ :a 1 }, { :b 2 }, { :b 9 }] |> some :b
 sm2 = [{ :a 1 }] |> some :z
 
 sk = { :a 1, :b 2, :c 3 } |> select-keys [:a, :c, :missing]
-di = { :a 1, :b 2, :c 3 } |> dissoc :b
+di = { :a 1, :b 2, :c 3 } |> map-dissoc :b
 dk = { :a 1, :b 2, :c 3 } |> dissoc-keys [:a, :c]
 ; Swap test for `rename-keys`: `:a` and `:b` swap cleanly without clobbering.
 rk = { :a 1, :b 2, :c 3 } |> rename-keys { :a :b, :b :a, :missing :z }
 
 su = #{1, 2} |> set-union #{2, 3}
-si = #{1, 2, 3} |> set-inter #{2, 3, 4}
+si = #{1, 2, 3} |> set-intersect #{2, 3, 4}
 sd = #{1, 2, 3} |> set-diff #{2}
 ss1 = #{1, 2} |> set-is-subset #{1, 2, 3}
 ss2 = #{1, 4} |> set-is-subset #{1, 2, 3}

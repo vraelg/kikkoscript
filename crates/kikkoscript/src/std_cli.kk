@@ -1,6 +1,6 @@
 ;;;; Pure zero-`mut` declarative CLI argument parser and help generator (`std.cli`).
 ;;;;
-;;;; Import with `use std.cli.{..}` or `use std.cli.{ parse-args, parse-env-args, format-help, has-flag, get-opt, get-opt-or, get-opts, get-arg }`.
+;;;; Import with `use std.cli.{..}` or `use std.cli.{ parse-args, parse-env-args, format-help, has-flag, get-opt, get-opt-or, get-opts, get-arg, get-int-opt, get-enum-opt, get-key-val-opts }`.
 ;;;; Lazily loaded (together with `std.os` for `Os-Args`) when a script references `std.cli`.
 
 ;;; Specification of a boolean command-line flag (`--verbose`, `-v`).
@@ -69,6 +69,7 @@ std = mod do
             flag-spec, opt-spec, arg-spec, default-cmd,
             format-help, parse-args, parse-env-args,
             has-flag, get-opt, get-opt-or, get-opts, get-arg,
+            get-int-opt, get-enum-opt, get-key-val-opts,
         }
 
         ;;; Constructs a `Flag-Spec` (`--name`, optional `-short`, description).
@@ -483,5 +484,41 @@ std = mod do
         ;;; Returns the 0-based positional argument at `idx`, or `None`.
         get-arg :: Int -> Parsed-Cli -> Option[String]
         get-arg = idx parsed -> list-get idx parsed.args
+
+        ;;; Extracts option `name` and parses it as a base-10 integer, returning
+        ;;; `Ok None` when absent, `Ok (Some n)` when valid, or `Err msg` on parse failure.
+        get-int-opt :: String -> Parsed-Cli -> Result[Option[Int], String]
+        get-int-opt = name parsed -> match get-opt name parsed do
+            | None -> Ok None
+            | Some raw -> match parse-int raw do
+                | Ok n -> Ok (Some n)
+                | Err _ -> Err ("Option `--" ~ name ~ "` expects an integer (got `" ~ raw ~ "`)")
+            end
+        end
+
+        ;;; Extracts option `name` and verifies its value appears in `allowed`,
+        ;;; returning `Ok None` when absent, `Ok (Some val)` when permitted, or
+        ;;; `Err msg` listing the accepted values.
+        get-enum-opt :: String -> List[String] -> Parsed-Cli -> Result[Option[String], String]
+        get-enum-opt = name allowed parsed -> match get-opt name parsed do
+            | None -> Ok None
+            | Some raw -> if any (v -> v == raw) allowed do
+                Ok (Some raw)
+            else
+                Err ("Option `--" ~ name ~ "` must be one of [" ~ str-join ", " allowed ~ "] (got `" ~ raw ~ "`)")
+            end
+        end
+
+        ;;; Extracts all values of repeatable option `name` as `KEY=VALUE` pairs,
+        ;;; splitting on the first `"="` and rejecting missing `"="` or empty keys.
+        get-key-val-opts :: String -> Parsed-Cli -> Result[List[(String, String)], String]
+        get-key-val-opts = name parsed -> do
+            parse-entry = acc raw -> match str-split-once "=" raw do
+                | Some (k, v) if not (str-is-empty k) -> Ok [..acc, (k, v)]
+                | Some (_, _) -> Err ("Option `--" ~ name ~ "` entry `" ~ raw ~ "` must have a non-empty key before `=`")
+                | None -> Err ("Option `--" ~ name ~ "` entry `" ~ raw ~ "` must have the form `KEY=VALUE`")
+            end
+            try-reduce parse-entry [] (get-opts name parsed)
+        end
     end
 end

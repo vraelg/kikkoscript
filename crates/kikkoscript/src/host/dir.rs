@@ -7,8 +7,9 @@ use crate::{
     kernel::{
         DirCaps, DirChmod, DirDowngradeRo, DirList, DirLookup, DirLstat, DirMkdir, DirMkdirAll,
         DirOpenSub, DirPathQuery, DirReadBytes, DirReadFile, DirReadlink, DirRemove, DirRemoveAll,
-        DirRemoveTemp, DirRename, DirSha256Hex, DirStat, DirSymlink, DirWalk, DirWriteBytes,
-        DirWriteBytesSync, FsLstat, FsMktempDir, FsStat, MktempDirResult, ReadBytes, ReadFile,
+        DirRemoveTemp, DirRename, DirSha256Hex, DirStat, DirSymlink, DirWalk, DirWalkEntries,
+        DirWalkEntry, DirWriteBytes, DirWriteBytesSync, FsLstat, FsMktempDir, FsStat,
+        MktempDirResult, ReadBytes, ReadFile,
     },
 };
 
@@ -83,7 +84,7 @@ impl<'a> Host<'a> {
     /// Registers the jailed `Dir-Cap` effect handlers (`Dir-Lookup`, `Dir-Caps`,
     /// `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Write-Bytes`,
     /// `Dir-Write-Bytes-Sync`, `Dir-Lstat`, `Dir-Stat`, `Dir-List`, `Dir-Walk`,
-    /// `Dir-Mkdir`, `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`,
+    /// `Dir-Walk-Entries`, `Dir-Mkdir`, `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`,
     /// `Dir-Remove-All`, `Dir-Remove-Temp`, `Dir-Path-Query`, `Dir-Symlink`,
     /// `Dir-Readlink`, `Dir-Rename`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`,
     /// `Dir-Sha256-Hex`).
@@ -361,6 +362,20 @@ impl<'a> Host<'a> {
                     Err(e) => return Ok(Err(e)),
                 };
                 Ok(host_os::walk_jailed_dir_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                ))
+            },
+        )
+        .on_builtin_effect::<DirWalkEntries, Result<Vec<DirWalkEntry>, String>, _>(
+            eff_ids::DIR_WALK_ENTRIES_EFFECT_ID,
+            |DirWalkEntries { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::walk_jailed_dir_entries_pinned(
                     &cap.root,
                     cap.root_dev_ino,
                     &path,

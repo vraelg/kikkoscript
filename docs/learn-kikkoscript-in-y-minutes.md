@@ -571,11 +571,11 @@ intermediate list allocations across six orthogonal pieces:
 2. **Namespaced `:ns/name` keywords** (`:svc/name`, `:net.tls/mode`, `:http/port`, `:audit/owner`): Multiple subsystems can share a flat open map without key collisions, inspect namespaces via `keyword-ns` / `keyword-name`, and call any keyword directly as a map lookup (`:svc/env svc -> Option[v]`).
 3. **Open persistent `{ :ns/key val }` maps + Hybrid B unions**: `Map[Keyword, String | Int | Keyword]` holds heterogeneous domain facts without wrapper-enum boilerplate while still checking every branch statically via occurrence typing (`is-keyword`, `is-int`, `is-string`).
 4. **Nominal-to-open bridge (`record-keys`, `record-has`, `record-to-map`)**: Keep closed nominal `record`s where invariants are fixed, and lift them into open persistent maps at serialization, audit, or schema-checking boundaries.
-5. **Data-driven boundary schemas & nested paths (`std.map`)**: Selection specs (`Map-Select-Spec`) are plain first-class values passed to `select-map` (strict allowlist + defaults + `missing` + `excess`) or `select-all-map` (open-world accretion: keeps unknown downstream keys while filling defaults and listing `missing` required keys), alongside `map-get-in`, `map-assoc-in`, and `map-update-in`.
+5. **Data-driven boundary schemas & nested paths (`std.map`)**: Selection specs (`Map-Select-Spec`) are plain first-class values passed to `select-map` (strict allowlist + defaults + `missing` + `excess`) or `select-all-map` (open-world accretion: keeps unknown downstream keys while filling defaults and listing `missing` required keys), alongside `get-in`, `assoc-in`, and `update-in`.
 6. **Callable `#{...}` sets (`Set[a] <: a -> Bool`) & single-pass `std.stream` transducers**: Sets plug directly into `filter` and `std.stream.filtering` as predicates; `std.stream` composes `filtering`, `keeping`, `mapping`, `dedupe`, and `taking` into one zero-allocation push-fold pass — and `sink-both` + `sink-map` compute multiple aggregates in that same pass, reusable over both lists and `std.concurrency` queues (`collect-queue`).
 
 ```kk
-use std.map.{ select-map, select-all-map, map-get-in, map-assoc-in, map-update-in }
+use std.map.{ select-map, select-all-map, get-in, assoc-in, update-in }
 use std.stream.{
     collect, collect-raw, then-flow, filtering, mapping, dedupe, taking,
     sink-both, sink-map, to-list, to-sum, to-product, to-count
@@ -652,16 +652,16 @@ cluster :: Map[Keyword, Map[Keyword, Leaf]] = {
     :db/primary  { :db/host 'pg.internal', :db/pool 16 }
 }
 bumped = cluster
-    |> map-assoc-in [:net/ingress, :net.tls/mode] 'mutual-tls'
-    |> map-update-in [:db/primary, :db/pool] 8 (match do
+    |> assoc-in [:net/ingress, :net.tls/mode] 'mutual-tls'
+    |> update-in [:db/primary, :db/pool] 8 (match do
         | n if is-int n -> n * 2
         | _             -> 8
     end)
 
 ;; Original `cluster` snapshot is unaffected while `bumped` carries both updates
-assert-eq (map-get-in [:net/ingress, :net.tls/mode] cluster) (Some 'strict')
-assert-eq (map-get-in [:net/ingress, :net.tls/mode] bumped) (Some 'mutual-tls')
-assert-eq (map-get-in [:db/primary, :db/pool] bumped) (Some 32)
+assert-eq (get-in [:net/ingress, :net.tls/mode] cluster) (Some 'strict')
+assert-eq (get-in [:net/ingress, :net.tls/mode] bumped) (Some 'mutual-tls')
+assert-eq (get-in [:db/primary, :db/pool] bumped) (Some 32)
 assert-eq (keyword-ns :net.tls/mode, keyword-name :net.tls/mode) (Some 'net.tls', 'mode')
 
 ;; 5. Data-driven boundary schemas: strict (`select-map`) vs. open-world (`select-all-map`)

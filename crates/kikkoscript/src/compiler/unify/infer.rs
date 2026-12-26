@@ -1977,13 +1977,13 @@ impl Unifier {
                 self.scopes.env.insert(local_sym, scheme);
                 if self.is_std_map_module_expr(expr) {
                     match field.as_str() {
-                        "map-get-in" | "get-in" => {
+                        "get-in" => {
                             self.scopes.std_map_path_fns.insert(local_sym, 1);
                         }
-                        "map-assoc-in" | "assoc-in" => {
+                        "assoc-in" => {
                             self.scopes.std_map_path_fns.insert(local_sym, 2);
                         }
-                        "map-update-in" | "update-in" => {
+                        "update-in" => {
                             self.scopes.std_map_path_fns.insert(local_sym, 3);
                         }
                         "deep-merge" => {
@@ -3690,7 +3690,7 @@ impl Unifier {
         let mut std_map_path_exports = HashMap::new();
         let is_std_map_mod = is_builtin_std
             && matches!(sm.body.span.source().path_str(), "<std.map>" | "<std>")
-            && sm.exports.iter().any(|(n, _)| n == "map-get-in");
+            && sm.exports.iter().any(|(n, _)| n == "assoc-in");
         let has_path_exports = sm.exports.iter().any(|(name, unique)| {
             let kind = self
                 .scopes
@@ -4720,13 +4720,13 @@ impl Unifier {
         match name {
             "not" => self.scopes.prelude_not_sym = Some(sym),
             "std" => self.scopes.std_root_sym = Some(sym),
-            "get-in" | "map-get-in" if source_path == "<prelude>" => {
+            "get-in" if source_path == "<prelude>" => {
                 self.scopes.std_map_path_fns.insert(sym, 1);
             }
-            "assoc-in" | "map-assoc-in" if source_path == "<prelude>" => {
+            "assoc-in" if source_path == "<prelude>" => {
                 self.scopes.std_map_path_fns.insert(sym, 2);
             }
-            "update-in" | "map-update-in" if source_path == "<prelude>" => {
+            "update-in" if source_path == "<prelude>" => {
                 self.scopes.std_map_path_fns.insert(sym, 3);
             }
             "deep-merge" if source_path == "<prelude>" => {
@@ -4769,9 +4769,9 @@ impl Unifier {
 
     pub(super) fn std_map_path_fn_kind(name: &str) -> Option<u8> {
         match name {
-            "map-get-in" | "get-in" => Some(1),
-            "map-assoc-in" | "assoc-in" => Some(2),
-            "map-update-in" | "update-in" => Some(3),
+            "get-in" => Some(1),
+            "assoc-in" => Some(2),
+            "update-in" => Some(3),
             "deep-merge" => Some(4),
             _ => None,
         }

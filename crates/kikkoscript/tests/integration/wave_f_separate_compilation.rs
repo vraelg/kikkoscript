@@ -427,7 +427,7 @@ fn cross_module_std_combinations_and_authentic_std_spans() {
 use std.fmt.{ to-string }
 use std.pred.{ accepts }
 use std.json.{ parse-exact, stringify, get-in, as-int }
-use std.map.{ map-get-in }
+use std.map.{ get-in as map-get-in }
 use std.cli.{ parse-args, has-flag, get-arg }
 use std.supervisor.{ supervise, default-supervisor-opts, child-spec }
 

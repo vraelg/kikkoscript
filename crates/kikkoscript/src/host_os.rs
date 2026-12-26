@@ -31,7 +31,7 @@ use std::{
 
 use crate::{
     common::{Bytes, UserDataHandle},
-    kernel::{FsEntryKind, FsStat, MktempDirResult, OsUidInfo},
+    kernel::{DirWalkEntry, FsEntryKind, FsStat, MktempDirResult, OsUidInfo},
 };
 
 /// Maximum bytes readable in a single `Csprng-Bytes` invocation (64 KiB).
@@ -1215,6 +1215,45 @@ fn walk_jailed_dir_with_limits(
     max_entries: usize,
     max_bytes: usize,
 ) -> Result<Vec<String>, String> {
+    walk_jailed_dir_entries_with_limits(
+        root,
+        pinned_dev_ino,
+        rel,
+        max_depth,
+        max_entries,
+        max_bytes,
+    )
+    .map(|entries| entries.into_iter().map(|e| e.path).collect())
+}
+
+/// Recursively walks a real directory inside `root` without following symlinks,
+/// bounded by [`MAX_DIR_WALK_DEPTH`], [`MAX_DIR_WALK_ENTRIES`], and
+/// [`MAX_DIR_WALK_BYTES`], returning deterministically sorted [`DirWalkEntry`]
+/// items pairing each relative POSIX path with its `symlink_metadata` captured
+/// during traversal (zero extra stat syscalls, zero walk-to-stat TOCTOU).
+pub(crate) fn walk_jailed_dir_entries_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+) -> Result<Vec<DirWalkEntry>, String> {
+    walk_jailed_dir_entries_with_limits(
+        root,
+        pinned_dev_ino,
+        rel,
+        MAX_DIR_WALK_DEPTH,
+        MAX_DIR_WALK_ENTRIES,
+        MAX_DIR_WALK_BYTES,
+    )
+}
+
+fn walk_jailed_dir_entries_with_limits(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+    max_depth: usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<Vec<DirWalkEntry>, String> {
     let (canonical_root, start_target, _) =
         resolve_jailed_target_pinned(root, pinned_dev_ino, rel, true)?;
     let start_meta = fs::symlink_metadata(&start_target)
@@ -1240,7 +1279,7 @@ fn walk_jailed_dir_with_limits(
         ));
     }
 
-    let mut results: Vec<String> = Vec::new();
+    let mut results: Vec<DirWalkEntry> = Vec::new();
     // Store paths relative to `root` on `stack` so every popped directory is
     // re-resolved from the pinned root through `resolve_jailed_target_pinned`
     // (closing concurrent ancestor-symlink swap TOCTOU windows).
@@ -1348,11 +1387,14 @@ fn walk_jailed_dir_with_limits(
             if let Some(next_dir_rel) = child_full_rel {
                 stack.push((next_dir_rel, depth + 1));
             }
-            results.push(entry_rel);
+            results.push(DirWalkEntry {
+                path: entry_rel,
+                stat: metadata_to_fs_stat(&child_meta),
+            });
         }
     }
 
-    results.sort();
+    results.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(results)
 }
 
@@ -2955,12 +2997,13 @@ fn parse_nonneg_uid(token: &str) -> Option<i64> {
     token.parse::<i64>().ok().filter(|&v| v >= 0)
 }
 
-/// Parses FreeBSD `/usr/bin/procstat --libxo=json -s <pid>` output using our
-/// strict RFC 8259 JSON parser (immune to `COMM` whitespace/digit injection and
-/// duplicate-key smuggling) into `[ruid, euid, svuid, euid]`.
+/// Extracts the verified per-PID JSON object from FreeBSD
+/// `/usr/bin/procstat --libxo=json -s <pid>` output.
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-fn parse_procstat_json_uids(text: &str, expected_pid: u32) -> Option<[i64; 4]> {
-    let root = crate::json::parse_strict(text).ok()?;
+fn extract_procstat_json_entry(
+    root: &crate::json::JsonValue,
+    expected_pid: u32,
+) -> Option<&crate::json::JsonValue> {
     let procstat = root.get("procstat")?;
     let container = procstat.get("cred").or_else(|| procstat.get("security"))?;
     let pid_key = expected_pid.to_string();
@@ -2970,6 +3013,16 @@ fn parse_procstat_json_uids(text: &str, expected_pid: u32) -> Option<[i64; 4]> {
             return None;
         }
     }
+    Some(entry)
+}
+
+/// Parses FreeBSD `/usr/bin/procstat --libxo=json -s <pid>` output using our
+/// strict RFC 8259 JSON parser (immune to `COMM` whitespace/digit injection and
+/// duplicate-key smuggling) into `[ruid, euid, svuid, euid]`.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn parse_procstat_json_uids(text: &str, expected_pid: u32) -> Option<[i64; 4]> {
+    let root = crate::json::parse_strict(text).ok()?;
+    let entry = extract_procstat_json_entry(&root, expected_pid)?;
     let extract_uid = |field: &str| -> Option<i64> {
         match entry.get(field)? {
             crate::json::JsonValue::Int(v) if *v >= 0 => Some(*v),
@@ -2980,6 +3033,29 @@ fn parse_procstat_json_uids(text: &str, expected_pid: u32) -> Option<[i64; 4]> {
     let euid = extract_uid("euid")?;
     let svuid = extract_uid("svuid")?;
     Some([ruid, euid, svuid, euid])
+}
+
+/// Parses FreeBSD `/usr/bin/procstat --libxo=json -s <pid>` output using our
+/// strict RFC 8259 JSON parser, extracting `"umask"` as strictly `1..=4` ASCII
+/// octal digits in `0..=0o777` (rejecting `"-"`, empty, non-octal, or
+/// out-of-range values).
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn parse_procstat_json_umask(text: &str, expected_pid: u32) -> Option<i64> {
+    let root = crate::json::parse_strict(text).ok()?;
+    let entry = extract_procstat_json_entry(&root, expected_pid)?;
+    let raw = entry.get("umask")?.as_str()?;
+    if raw.is_empty()
+        || raw.len() > 4
+        || !raw.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return None;
+    }
+    let val = i64::from_str_radix(raw, 8).ok()?;
+    if (0..=0o777).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
 }
 
 /// Parses shell-free `/bin/ps -o ruid= -o uid= -p <pid>` (or two non-negative
@@ -2998,7 +3074,12 @@ fn parse_ps_ruid_euid(text: &str) -> Option<OsUidInfo> {
     if parts.next().is_some() {
         return None;
     }
-    Some(OsUidInfo { uid, euid })
+    Some(OsUidInfo {
+        uid,
+        euid,
+        svuid: None,
+        fsuid: None,
+    })
 }
 
 /// Parses shell-free `/bin/ps -o ruid= -o uid= -o svuid= -p <pid>` output into
@@ -3111,10 +3192,10 @@ pub fn current_os_all_uids() -> Result<[i64; 4], String> {
     }
 }
 
-/// Queries the current process real and effective user IDs (`uid`, `euid`),
-/// reading `/proc/self/status` fork-free on Linux and invoking shell-free
-/// `/usr/bin/id -ru` + `/usr/bin/id -u` on non-Linux Unix without ever
-/// spoofing `uid == euid`.
+/// Queries the current process real, effective, and optional saved-set /
+/// filesystem user IDs (`uid`, `euid`, `svuid`, `fsuid`), reading
+/// `/proc/self/status` fork-free on Linux and invoking shell-free `ps` / `id`
+/// on non-Linux Unix without ever spoofing `uid == euid`.
 pub fn current_os_uid() -> Result<OsUidInfo, String> {
     #[cfg(target_os = "linux")]
     {
@@ -3131,9 +3212,13 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
                     .next()
                     .and_then(|s| s.parse::<i64>().ok())
                     .ok_or_else(|| "Malformed effective Uid in /proc/self/status".to_string())?;
+                let saved = parts.next().and_then(|s| s.parse::<i64>().ok());
+                let fs_uid = parts.next().and_then(|s| s.parse::<i64>().ok());
                 return Ok(OsUidInfo {
                     uid: real,
                     euid: eff,
+                    svuid: saved,
+                    fsuid: fs_uid,
                 });
             }
         }
@@ -3144,6 +3229,15 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
     {
         use std::process::Command;
         use std::time::Duration;
+
+        if let Ok([uid, euid, svuid, _]) = current_os_all_uids() {
+            return Ok(OsUidInfo {
+                uid,
+                euid,
+                svuid: Some(svuid),
+                fsuid: None,
+            });
+        }
 
         // Prefer a single shell-free `ps -o ruid= -o uid= -p <pid>` invocation
         // to avoid double-forking `id`, falling back cleanly to `id -ru` + `id -u`.
@@ -3190,6 +3284,8 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
         Ok(OsUidInfo {
             uid: real,
             euid: eff,
+            svuid: None,
+            fsuid: None,
         })
     }
 
@@ -3202,9 +3298,10 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
 /// Queries the current process `umask` value (octal bits, e.g. `0o022`) without
 /// mutating global process state or invoking `unsafe`.
 ///
-/// On Linux this reads `/proc/self/status` fork-free. On non-Linux hosts where
-/// `umask(2)` is `unsafe` and mutates process-wide state, embedders can install
-/// a custom handler via [`crate::Host::with_os_umask`].
+/// On Linux this reads `/proc/self/status` fork-free. On FreeBSD this queries
+/// `/usr/bin/procstat --libxo=json -s <pid>` via strict JSON decoding. On other
+/// hosts where `umask(2)` is `unsafe` and mutates process-wide state, embedders
+/// can install a custom handler via [`crate::Host::with_os_umask`].
 pub fn current_os_umask() -> Result<i64, String> {
     #[cfg(target_os = "linux")]
     {
@@ -3221,9 +3318,36 @@ pub fn current_os_umask() -> Result<i64, String> {
         Err("Missing Umask entry in /proc/self/status".to_string())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
     {
-        Err("Os-Umask requires Linux /proc/self/status or a host-provided handler via Host::with_os_umask on this OS".to_string())
+        use std::process::Command;
+        use std::time::Duration;
+
+        if Path::new("/usr/bin/procstat").is_file() {
+            let pid = std::process::id();
+            let pid_str = pid.to_string();
+            let mut cmd = Command::new("/usr/bin/procstat");
+            cmd.args(["--libxo=json", "-s", &pid_str]).env_clear();
+            if let Ok(out) = crate::kernel::run_command_bounded_with_timeout(
+                &mut cmd,
+                "procstat --libxo=json -s",
+                16_384,
+                Some(Duration::from_secs(2)),
+            ) {
+                if let Some(val) = parse_procstat_json_umask(&out, pid) {
+                    return Ok(val);
+                }
+            }
+        }
+        Err(
+            "Unable to inspect process umask via /usr/bin/procstat on FreeBSD; install Host::with_os_umask if unavailable"
+                .to_string(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        Err("Os-Umask requires Linux /proc/self/status, FreeBSD procstat, or a host-provided handler via Host::with_os_umask on this OS".to_string())
     }
 }
 
@@ -3241,6 +3365,57 @@ pub(crate) fn downcast_dir_cap(handle: &UserDataHandle) -> Result<&JailedDirCap,
     let cap = downcast_dir_cap_raw(handle)?;
     verify_cap_active(cap)?;
     Ok(cap)
+}
+
+/// Resolves a capability-bearing `(Dir-Cap, rel)` working directory strictly
+/// inside an active (non-revoked), root-pinned [`JailedDirCap`], verifying
+/// that the target is a non-symlink directory and returning its canonical path.
+pub(crate) fn resolve_dir_cap_cwd(
+    handle: &UserDataHandle,
+    rel: &str,
+) -> Result<PathBuf, String> {
+    let cap = downcast_dir_cap(handle)?;
+    let (canonical_root, target, _) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, true)?;
+    let meta = fs::symlink_metadata(&target)
+        .map_err(|err| format!("Unable to inspect cwd-dir '{}': {}", rel, err))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Access denied: cwd-dir '{}' is a symlink", rel));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!("Access denied: cwd-dir '{}' is not a directory", rel));
+    }
+    let canonical_target = fs::canonicalize(&target)
+        .map_err(|err| format!("Unable to canonicalize cwd-dir '{}': {}", rel, err))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(format!(
+            "Access denied: cwd-dir '{}' escapes directory capability root",
+            rel
+        ));
+    }
+    let recheck_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+    if recheck_root != canonical_root {
+        return Err(
+            "Access denied: directory capability root changed concurrently".to_string(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let post_meta = fs::symlink_metadata(&canonical_target)
+            .map_err(|err| format!("Unable to verify cwd-dir '{}': {}", rel, err))?;
+        if post_meta.file_type().is_symlink()
+            || !post_meta.file_type().is_dir()
+            || post_meta.dev() != meta.dev()
+            || post_meta.ino() != meta.ino()
+        {
+            return Err(format!(
+                "Access denied: cwd-dir '{}' changed concurrently",
+                rel
+            ));
+        }
+    }
+    Ok(canonical_target)
 }
 
 #[cfg(test)]
@@ -3282,6 +3457,8 @@ mod tests {
     fn current_uid_umask_and_csprng_work_without_forks() {
         let u = current_os_uid().unwrap();
         assert!(u.uid >= 0 && u.euid >= 0);
+        assert!(u.svuid.is_some_and(|v| v >= 0));
+        assert!(u.fsuid.is_some_and(|v| v >= 0));
         let um = current_os_umask().unwrap();
         assert!((0..=0o777).contains(&um));
         let b1 = read_os_csprng_bytes(16).unwrap();
@@ -3925,11 +4102,21 @@ mod tests {
         assert!(parse_id_groups("").is_empty());
         assert_eq!(
             parse_ps_ruid_euid("1000 1000\n"),
-            Some(OsUidInfo { uid: 1000, euid: 1000 })
+            Some(OsUidInfo {
+                uid: 1000,
+                euid: 1000,
+                svuid: None,
+                fsuid: None,
+            })
         );
         assert_eq!(
             parse_ps_ruid_euid("  1000   0 "),
-            Some(OsUidInfo { uid: 1000, euid: 0 })
+            Some(OsUidInfo {
+                uid: 1000,
+                euid: 0,
+                svuid: None,
+                fsuid: None,
+            })
         );
         assert_eq!(parse_ps_ruid_euid(""), None);
         assert_eq!(parse_ps_ruid_euid("1000"), None);
@@ -3938,5 +4125,61 @@ mod tests {
         assert_eq!(parse_ps_ruid_euid("1000 1000\n0 0\n"), None);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave12d_p3_parse_procstat_json_umask_cross_platform() {
+        // Valid 1..=4 digit octal umask strings under both `cred` and `security` containers.
+        assert_eq!(
+            parse_procstat_json_umask(
+                r#"{"procstat":{"cred":{"42":{"process_id":42,"command":"kk","umask":"0022"}}}}"#,
+                42
+            ),
+            Some(0o022)
+        );
+        assert_eq!(
+            parse_procstat_json_umask(
+                r#"{"procstat":{"security":{"7":{"process_id":7,"umask":"077"}}}}"#,
+                7
+            ),
+            Some(0o077)
+        );
+        assert_eq!(
+            parse_procstat_json_umask(
+                r#"{"procstat":{"cred":{"9":{"process_id":9,"umask":"0"}}}}"#,
+                9
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_procstat_json_umask(
+                r#"{"procstat":{"cred":{"9":{"process_id":9,"umask":"0777"}}}}"#,
+                9
+            ),
+            Some(0o777)
+        );
+
+        // Rejects "-", empty, >4 digits, non-octal, out-of-range (>0o777), non-string,
+        // mismatched PID, and duplicate keys.
+        for bad in [
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":"-"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":""}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":"00022"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":"0088"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":"1000"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":"0o22"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":" 022"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":22}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":99,"umask":"0022"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42,"umask":"0077","umask":"0022"}}}}"#,
+            r#"{"procstat":{"cred":{"42":{"process_id":42}}}}"#,
+        ] {
+            assert_eq!(
+                parse_procstat_json_umask(bad, 42),
+                None,
+                "expected None for malformed procstat umask JSON: {}",
+                bad
+            );
+        }
     }
 }
