@@ -14,70 +14,70 @@ kikkoscript-common = { path = "../crates/kikkoscript-common" }
 kikkoscript-cli = { path = "../crates/kikkoscript-cli" }
 
 [[bin]]
-name = "fuzz_lex_read"
+name = "fuzz-lex-read"
 path = "fuzz_targets/fuzz_lex_read.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_parse_expand"
+name = "fuzz-parse-expand"
 path = "fuzz_targets/fuzz_parse_expand.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_typecheck"
+name = "fuzz-typecheck"
 path = "fuzz_targets/fuzz_typecheck.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_bytecode_verify_vm"
+name = "fuzz-bytecode-verify-vm"
 path = "fuzz_targets/fuzz_bytecode_verify_vm.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_regex_grammar"
+name = "fuzz-regex-grammar"
 path = "fuzz_targets/fuzz_regex_grammar.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_format_idempotent"
+name = "fuzz-format-idempotent"
 path = "fuzz_targets/fuzz_format_idempotent.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_diff_format_eval"
+name = "fuzz-diff-format-eval"
 path = "fuzz_targets/fuzz_diff_format_eval.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_diff_separate_compile"
+name = "fuzz-diff-separate-compile"
 path = "fuzz_targets/fuzz_diff_separate_compile.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_diff_ii_roundtrip"
+name = "fuzz-diff-ii-roundtrip"
 path = "fuzz_targets/fuzz_diff_ii_roundtrip.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_lsp_and_kkb"
+name = "fuzz-lsp-and-kkb"
 path = "fuzz_targets/fuzz_lsp_and_kkb.rs"
 test = false
 doc = false

@@ -806,16 +806,16 @@ fn wave9b_lsp_replays_all_curated_fuzz_lsp_and_kkb_seeds() {
     use std::path::PathBuf;
 
     let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fuzz/corpus/fuzz_lsp_and_kkb");
+        .join("../../fuzz/corpus/fuzz-lsp-and-kkb");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus_dir)
-        .expect("read fuzz_lsp_and_kkb corpus")
+        .expect("read fuzz-lsp-and-kkb corpus")
         .map(|e| e.expect("entry").path())
         .filter(|p| p.is_file())
         .collect();
     files.sort();
     assert!(
         files.len() >= 16,
-        "expected >= 16 curated fuzz_lsp_and_kkb seeds, found {}",
+        "expected >= 16 curated fuzz-lsp-and-kkb seeds, found {}",
         files.len()
     );
 
@@ -852,7 +852,7 @@ fn wave9b_lsp_replays_all_curated_fuzz_lsp_and_kkb_seeds() {
             signed.extend_from_slice(&Sha256::digest_bytes(&signed));
 
             let fname = path.file_name().unwrap().to_string_lossy();
-            if fname.contains("forged_") {
+            if fname.contains("forged-") {
                 assert!(
                     decode_host_bytecode_untrusted(&signed).is_err(),
                     "forged seed {:?} must be rejected by untrusted decoder",

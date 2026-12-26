@@ -457,7 +457,7 @@ proptest! {
                         }
                     }
 
-                    // Non-full partial-window SliceContext parity check mirroring fuzz_regex_grammar.
+                    // Non-full partial-window SliceContext parity check mirroring fuzz-regex-grammar.
                     let bounds: Vec<usize> = text
                         .char_indices()
                         .map(|(i, _)| i)
@@ -758,7 +758,7 @@ fn corpus_files(target: &str) -> Vec<PathBuf> {
 #[test]
 fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     // 1. Lex/read corpus (20 seeds)
-    for path in corpus_files("fuzz_lex_read") {
+    for path in corpus_files("fuzz-lex-read") {
         let src = std::fs::read_to_string(&path).expect("utf8 seed");
         let source = Source::source(&src);
         let lex_ok = check_lex(source.clone()).is_ok();
@@ -774,7 +774,7 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     }
 
     // 2. Parse/expand/compile + portable Core .kkb round-trip corpus (20 seeds)
-    for path in corpus_files("fuzz_parse_expand") {
+    for path in corpus_files("fuzz-parse-expand") {
         let src = std::fs::read_to_string(&path).expect("utf8 seed");
         let source = Source::source(&src);
         if parse_syntax(source.clone()).is_ok() {
@@ -790,7 +790,7 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     }
 
     // 3. Typecheck + sandboxed eval corpus (20 seeds)
-    for path in corpus_files("fuzz_typecheck") {
+    for path in corpus_files("fuzz-typecheck") {
         let src = std::fs::read_to_string(&path).expect("utf8 seed");
         let source = Source::source(&src);
         if kikkoscript::typecheck_with_prelude(source.clone()).is_ok() {
@@ -805,7 +805,7 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     }
 
     // 4. Bytecode verifier + VM + portable Core ISA + TakeCap/DeferScope/IsRecord corpus (12 seeds)
-    for path in corpus_files("fuzz_bytecode_verify_vm") {
+    for path in corpus_files("fuzz-bytecode-verify-vm") {
         let data = std::fs::read(&path).expect("read bytecode seed");
         if data.len() < 2 {
             continue;
@@ -906,10 +906,10 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     }
 
     // 5. Regex, CompiledGrammar, SliceContext, IncrementalHighlighter & Unicode 17.0 corpus (30 seeds)
-    let regex_seeds = corpus_files("fuzz_regex_grammar");
+    let regex_seeds = corpus_files("fuzz-regex-grammar");
     assert!(
         regex_seeds.len() >= 30,
-        "expected at least 30 curated fuzz_regex_grammar seeds, found {}",
+        "expected at least 30 curated fuzz-regex-grammar seeds, found {}",
         regex_seeds.len()
     );
     for path in regex_seeds {
@@ -1339,7 +1339,7 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     }
 
     // 6 & 7. Formatter idempotency & semantic equivalence corpus (20 seeds)
-    for path in corpus_files("fuzz_diff_format_eval") {
+    for path in corpus_files("fuzz-diff-format-eval") {
         let src = std::fs::read_to_string(&path).expect("utf8 seed");
         let fmt1 = format_source(&src).unwrap_or_else(|e| panic!("format failed on {:?}: {}", path, e));
         let fmt2 = format_source(&fmt1).expect("reformat");
@@ -1355,7 +1355,7 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     }
 
     // 8. Separate-compilation vs whole-program corpus (12 seeds)
-    for path in corpus_files("fuzz_diff_separate_compile") {
+    for path in corpus_files("fuzz-diff-separate-compile") {
         let s = std::fs::read_to_string(&path).expect("utf8 sep seed");
         let parts: Vec<&str> = s.split('\x1f').collect();
         let child_names = ["a", "b", "c"];
@@ -1402,7 +1402,7 @@ fn fuzz_smoke_replays_all_curated_fuzz_corpus_seeds() {
     }
 
     // 9. `.ii` round-trip & canonicalization corpus (10 seeds)
-    for path in corpus_files("fuzz_diff_ii_roundtrip") {
+    for path in corpus_files("fuzz-diff-ii-roundtrip") {
         let s = std::fs::read_to_string(&path).expect("utf8 ii seed");
         let val = ii::parse(&s).unwrap_or_else(|e| panic!("ii::parse failed on {:?}: {}", path, e));
         let compact = ii::stringify(&val);

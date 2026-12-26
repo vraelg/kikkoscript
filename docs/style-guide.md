@@ -4,7 +4,7 @@ KikkoScript marries **Isaac Clayton’s minimal, extensible ML core** with **Ric
 
 ---
 
-## 1. Universal `kebab-case` for Values, Functions, Fields, Keywords, Macros, and Files
+## 1. Universal `kebab-case` for Values, Functions, Fields, Keywords, Macros, Files, and Directories
 
 Use lowercase `kebab-case` everywhere an identifier or keyword begins with a lowercase letter:
 
@@ -16,9 +16,9 @@ Use lowercase `kebab-case` everywhere an identifier or keyword begins with a low
 | Keywords (`:kebab-case`, `:ns/name`) | `:first-name`, `:db/host`, `:net.tls/verify`, `:prod`, `:dev` | `:first_name`, `:firstName` |
 | Macros | `macro do-twice = ...`, `macro if-not = ...` | `macro do_twice` |
 | Test functions (`kk test`) | `test-record-update = -> ...` | `test_record_update` |
-| Source files & modules | `src/lib.kk`, `src/my-math.kk`, `tests/odd-even.kk` | `src/my_math.kk` |
+| Source files, modules & directories | `src/lib.kk`, `src/my-math.kk`, `tests/odd-even.kk`, `fuzz/corpus/fuzz-lex-read/` | `src/my_math.kk`, `fuzz/corpus/fuzz_lex_read/` |
 
-- **Repository filename invariant**: Every `*.kk` file basename must be strictly lowercase ASCII `kebab-case` (`[a-z0-9-]+.kk`, with no underscores, uppercase letters, leading/trailing hyphens, or consecutive hyphens). Every non-Rust file basename across the repository must use `kebab-case` with zero underscores unless a language, ecosystem, or tooling convention requires otherwise (such as `*.rs`, `*.clj`, `*.java`, `Cargo.toml`, `README.md`, `*.tmLanguage.json`, and `fuzz/corpus/<rust_target>/` directories matching `fuzz/fuzz_targets/<rust_target>.rs`). Enforced in CI by `repo_kebab_case_filename_invariant`.
+- **Repository filename and directory invariant**: Every `*.kk` file basename must be strictly lowercase ASCII `kebab-case` (`[a-z0-9-]+.kk`, with no underscores, uppercase letters, leading/trailing hyphens, or consecutive hyphens). Every non-Rust file basename and every directory name across the repository must use lowercase ASCII `kebab-case` (`[a-z0-9-]+`, with zero underscores, uppercase letters, leading/trailing hyphens, or consecutive hyphens) unless a language, ecosystem, or tooling convention or technical requirement necessitates otherwise (such as `*.rs`, `*.clj`, `*.java`, `Cargo.toml`, `README.md`, `*.tmLanguage.json`, hidden dot-directories like `.github/`, and `cargo-fuzz`'s hardcoded `fuzz/fuzz_targets/` directory). Enforced in CI by `repo_kebab_case_filename_invariant`.
 - **Underscore `_` for wildcards and intentionally unused bindings**: Use `_` in discard patterns (`_ -> ...`, `[_, ..rest] -> ...`, `Secret-Cfg { secret = _, host }`) and a leading `_` prefix (`_unused`) to silence unused-variable warnings in `kk check` and `kk lsp`. Do not use underscores inside multi-word identifiers.
 - **Whitespace-sensitive operator spacing & strict operator roles**:
   - Put symmetric spacing around binary operators: spaces on both sides (`x - y`, `a + b`, `s1 ~ s2`, `xs ++ ys`, `a == b`, `a *\n    b`) or tight on both sides (`1+2`, `1-2`, `a~b`, `xs++ys`; internal hyphens between identifier characters still form a single kebab-case identifier `my-var`). Asymmetric binary spacing (`a ~b`, `a~ b`, `a* b`, `a- b`) is a compile-time syntax error.
