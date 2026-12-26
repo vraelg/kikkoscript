@@ -1,6 +1,6 @@
 //! Canonical KikkoScript-in-KikkoScript syntax highlighting engine.
 //!
-//! Embeds the self-hosted Raku S05 grammar from `src/kk_highlight.kk` and builds
+//! Embeds the self-hosted Raku S05 grammar from `src/kk-highlight.kk` and builds
 //! a pre-indexed, Hybrid LTM-DFA [`CompiledGrammar`] directly from its rules so
 //! `kk lsp`, `kk repl`, and `kk doc` start instantly without booting `prelude.kk`
 //! or the bytecode VM. Unit tests verify exact rule-for-rule and span-for-span
@@ -26,7 +26,7 @@ use super::semantic::{
 use std::sync::OnceLock;
 
 /// Canonical KK-in-KK highlight grammar source (`grammar KK-Highlight do ... end`).
-pub const KK_HIGHLIGHT_GRAMMAR_SOURCE: &str = include_str!("../kk_highlight.kk");
+pub const KK_HIGHLIGHT_GRAMMAR_SOURCE: &str = include_str!("../kk-highlight.kk");
 
 /// Default step budget per highlighting call (bounds worst-case CPU on broken or
 /// adversarial inputs).
@@ -923,7 +923,7 @@ end ; trailing note
         let eval_keys: Vec<&String> = evaluated.rules_map().keys().collect();
         assert_eq!(
             direct_keys, eval_keys,
-            "kk_highlight.kk and kk_highlight.rs rule sets must match exactly"
+            "kk-highlight.kk and kk_highlight.rs rule sets must match exactly"
         );
 
         for (name, direct_prog) in direct.rules_map() {
@@ -1013,16 +1013,16 @@ end ; trailing note
     #[test]
     fn kk_highlight_source_formats_idempotently() {
         let formatted = crate::format::format_source(KK_HIGHLIGHT_GRAMMAR_SOURCE)
-            .expect("kk_highlight.kk must format cleanly");
+            .expect("kk-highlight.kk must format cleanly");
         assert_eq!(
             formatted, KK_HIGHLIGHT_GRAMMAR_SOURCE,
-            "crates/kikkoscript/src/kk_highlight.kk must stay kk fmt --check clean"
+            "crates/kikkoscript/src/kk-highlight.kk must stay kk fmt --check clean"
         );
         let _ = crate::typecheck(Source::named(
             KK_HIGHLIGHT_GRAMMAR_SOURCE,
-            "kk_highlight.kk",
+            "kk-highlight.kk",
         ))
-        .expect("kk_highlight.kk must typecheck cleanly");
+        .expect("kk-highlight.kk must typecheck cleanly");
     }
 
     #[test]

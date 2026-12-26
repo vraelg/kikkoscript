@@ -653,7 +653,7 @@ pub fn analyze_document_with_options(
     source: Arc<Source>,
     eager_lex_fallback_tokens: bool,
 ) -> DocumentAnalysis {
-    // Authenticate exact built-in stdlib sources (`prelude.kk`, `std_*.kk`) so
+    // Authenticate exact built-in stdlib sources (`prelude.kk`, `std-*.kk`) so
     // `kk doc` and `kk lsp` analyze them with their real internal dependencies
     // without ever granting privileges to modified/untrusted user files.
     let (source, builtin_std_match) = match match_builtin_std_source(&source) {

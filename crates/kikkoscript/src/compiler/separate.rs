@@ -1,7 +1,7 @@
 //! Separate module compilation, content-addressed [`ModuleCache`] execution,
 //! and verified O(modules) bytecode linking.
 //!
-//! Each compiled module (including `prelude.kk`, all 16 `std_*.kk` modules,
+//! Each compiled module (including `prelude.kk`, all 18 `std-*.kk` modules,
 //! and sibling `.kk` files in a multi-file [`Module`] tree) compiles
 //! independently against its dependencies' [`ModuleInterface`]s into a
 //! [`CompiledModule`] (`interface` + parameterized `init_lambda: Arc<Lambda>`).
@@ -56,7 +56,7 @@ pub(crate) enum DepBindingKind<'a> {
     },
     /// Bind a specific nested submodule field directly as a local name
     /// (e.g. `concurrency = __kikko_dep_concurrency.std.concurrency` for
-    /// `std_supervisor.kk`).
+    /// `std-supervisor.kk`).
     BindNestedAs {
         local_name: String,
         field_path: Vec<String>,
@@ -973,7 +973,7 @@ pub(crate) fn finish_compiled_module_codegen(
 }
 
 /// Compiles a standalone KikkoScript module (such as `prelude.kk`, an individual
-/// `std_*.kk`, or a sibling `.kk` file in a multi-file package) against its
+/// `std-*.kk`, or a sibling `.kk` file in a multi-file package) against its
 /// dependencies' [`ModuleInterface`]s into a self-contained [`CompiledModule`].
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]

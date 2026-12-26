@@ -3,8 +3,8 @@
 //!   (Regex, Set, Map, pure & effectful predicates, `Int-Range`, `Spec`, custom `Accepts`,
 //!   `handle` effect discharge, `==` fallback, separate compilation, and soundness rejections)
 //! - Tightened compiler diagnostics from the 35-case buggy-script audit pass
-//! - `kk doc` / `docgen` stdlib extraction for `prelude.kk` (`trait Arith`), `std_ii.kk`,
-//!   `std_spec.kk`, and `std_stream.kk` (`to-sum`, `to-product`)
+//! - `kk doc` / `docgen` stdlib extraction for `prelude.kk` (`trait Arith`), `std-ii.kk`,
+//!   `std-spec.kk`, and `std-stream.kk` (`to-sum`, `to-product`)
 
 use std::sync::Arc;
 
@@ -417,18 +417,18 @@ fn docgen_cleanly_renders_prelude_arith_std_ii_std_spec_and_std_stream() {
             &["### `Arith`", "| `zero` |", "| `one` |", "| `add` |", "| `sub` |", "| `mul` |"],
         ),
         (
-            "crates/kikkoscript/src/std_ii.kk",
-            include_str!("../../src/std_ii.kk"),
+            "crates/kikkoscript/src/std-ii.kk",
+            include_str!("../../src/std-ii.kk"),
             &["### `II`", "mod { ii }", "std.ii.parse", "std.ii.stringify"],
         ),
         (
-            "crates/kikkoscript/src/std_spec.kk",
-            include_str!("../../src/std_spec.kk"),
+            "crates/kikkoscript/src/std-spec.kk",
+            include_str!("../../src/std-spec.kk"),
             &["### `Spec`", "mod { spec }", "std.spec.validate", "std.spec.explain-data"],
         ),
         (
-            "crates/kikkoscript/src/std_stream.kk",
-            include_str!("../../src/std_stream.kk"),
+            "crates/kikkoscript/src/std-stream.kk",
+            include_str!("../../src/std-stream.kk"),
             &[
                 "### `Stream-Step`",
                 "mod { stream }",

@@ -555,13 +555,13 @@ and get-in [:a, :c] m == Some 2
         .expect("keepers and canonical replacements must pass");
     assert!(ok);
 
-    // 3. Zero stale `;; TODO:` alias markers remain in `prelude.kk` or `std_map.kk`.
+    // 3. Zero stale `;; TODO:` alias markers remain in `prelude.kk` or `std-map.kk`.
     assert!(
         !kikkoscript::PRELUDE_SOURCE.contains("TODO:"),
         "prelude.kk must not contain stale TODO comments"
     );
     assert!(
         !kikkoscript::STD_MAP_SOURCE.contains("TODO:"),
-        "std_map.kk must not contain stale TODO comments"
+        "std-map.kk must not contain stale TODO comments"
     );
 }

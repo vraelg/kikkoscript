@@ -52,7 +52,7 @@ tag = :ok
 "#;
     let rendered = format_token_stream(Source::named(src, "lex_sample.kk"))
         .expect("sample source should lex");
-    expect_snapshot(&rendered, "lex_token_stream.snap");
+    expect_snapshot(&rendered, "lex-token-stream.snap");
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn snapshot_multibyte_utf8_caret_diagnostic() {
     let src = "αβγ = \"héllo\"\nδ = αβγ + 42\n";
     let err = typecheck_source(Source::named(src, "utf8_sample.kk"))
         .expect_err("String + Int must produce a caret diagnostic");
-    expect_snapshot(&err.to_string(), "utf8_caret_diagnostic.snap");
+    expect_snapshot(&err.to_string(), "utf8-caret-diagnostic.snap");
 }
 
 #[test]
@@ -76,7 +76,7 @@ outer-wrap 42
 "#;
     let err = typecheck_source(Source::named(src, "macro_trace.kk"))
         .expect_err("nested macro type mismatch must render provenance frames");
-    expect_snapshot(&err.to_string(), "macro_provenance_diagnostic.snap");
+    expect_snapshot(&err.to_string(), "macro-provenance-diagnostic.snap");
 }
 
 #[test]
@@ -87,5 +87,5 @@ sum-to 10 0
 "#;
     let (lambda, _) = compile_source_checked(Source::named(src, "sum_to.kk"))
         .expect("sum-to must compile");
-    expect_snapshot(&format!("{}", lambda), "bytecode_disassembly.snap");
+    expect_snapshot(&format!("{}", lambda), "bytecode-disassembly.snap");
 }

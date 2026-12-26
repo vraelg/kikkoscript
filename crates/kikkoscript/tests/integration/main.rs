@@ -91,6 +91,7 @@ mod host_embedding;
 mod hybrid_type_system;
 mod kikko_security_capabilities;
 mod opaque_and_contracts;
+mod repo_hygiene;
 mod security_audit_regressions;
 mod snapshots;
 mod soundness_fuzzer;

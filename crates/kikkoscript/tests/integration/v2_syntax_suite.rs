@@ -1297,15 +1297,15 @@ end
     // 4. Zero `mut` in prelude and all pure stdlib modules.
     for (name, src) in [
         ("prelude.kk", kikkoscript::PRELUDE_SOURCE),
-        ("std_net.kk", kikkoscript::STD_NET_SOURCE),
-        ("std_os.kk", kikkoscript::STD_OS_SOURCE),
-        ("std_grammar.kk", kikkoscript::STD_GRAMMAR_SOURCE),
-        ("std_map.kk", kikkoscript::STD_MAP_SOURCE),
-        ("std_stream.kk", kikkoscript::STD_STREAM_SOURCE),
-        ("std_ord.kk", kikkoscript::STD_ORD_SOURCE),
-        ("std_par.kk", kikkoscript::STD_PAR_SOURCE),
-        ("std_pred.kk", kikkoscript::STD_PRED_SOURCE),
-        ("std_spec.kk", kikkoscript::STD_SPEC_SOURCE),
+        ("std-net.kk", kikkoscript::STD_NET_SOURCE),
+        ("std-os.kk", kikkoscript::STD_OS_SOURCE),
+        ("std-grammar.kk", kikkoscript::STD_GRAMMAR_SOURCE),
+        ("std-map.kk", kikkoscript::STD_MAP_SOURCE),
+        ("std-stream.kk", kikkoscript::STD_STREAM_SOURCE),
+        ("std-ord.kk", kikkoscript::STD_ORD_SOURCE),
+        ("std-par.kk", kikkoscript::STD_PAR_SOURCE),
+        ("std-pred.kk", kikkoscript::STD_PRED_SOURCE),
+        ("std-spec.kk", kikkoscript::STD_SPEC_SOURCE),
     ] {
         let has_mut_stmt = src.lines().any(|line| {
             let trimmed = line.trim();

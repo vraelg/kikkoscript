@@ -972,9 +972,9 @@ r7 = relative "a/b" "../c" == "../../../c"
 #[test]
 fn wave12d_modified_kk_files_format_cleanly_and_idempotently() {
     for (name, src) in [
-        ("std_term.kk", include_str!("../../src/std_term.kk")),
-        ("std_cli.kk", include_str!("../../src/std_cli.kk")),
-        ("std_path.kk", include_str!("../../src/std_path.kk")),
+        ("std-term.kk", include_str!("../../src/std-term.kk")),
+        ("std-cli.kk", include_str!("../../src/std-cli.kk")),
+        ("std-path.kk", include_str!("../../src/std-path.kk")),
         (
             "kikko-fleet-tui.kk",
             include_str!("../../../../examples/kikko-fleet-tui.kk"),

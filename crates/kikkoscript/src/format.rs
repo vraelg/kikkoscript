@@ -3048,9 +3048,9 @@ ops = [
     fn wave11a1_std_concurrency_supervisor_and_spec_format_cleanly_and_idempotently() {
         use crate::prelude::{STD_CONCURRENCY_SOURCE, STD_SPEC_SOURCE, STD_SUPERVISOR_SOURCE};
 
-        let conc1 = format_source(STD_CONCURRENCY_SOURCE).expect("format std_concurrency.kk");
-        let conc2 = format_source(&conc1).expect("reformat std_concurrency.kk");
-        assert_eq!(conc1, conc2, "std_concurrency.kk formatting must be idempotent");
+        let conc1 = format_source(STD_CONCURRENCY_SOURCE).expect("format std-concurrency.kk");
+        let conc2 = format_source(&conc1).expect("reformat std-concurrency.kk");
+        assert_eq!(conc1, conc2, "std-concurrency.kk formatting must be idempotent");
         assert!(
             conc1.contains(
                 "        opaque type Coop-Sig =\n            | Coop-Continue\n            | Coop-Abort\n            | Coop-Foreign\n"
@@ -3064,9 +3064,9 @@ ops = [
             "Coop-Step variants inside scope-core must align cleanly"
         );
 
-        let sup1 = format_source(STD_SUPERVISOR_SOURCE).expect("format std_supervisor.kk");
-        let sup2 = format_source(&sup1).expect("reformat std_supervisor.kk");
-        assert_eq!(sup1, sup2, "std_supervisor.kk formatting must be idempotent");
+        let sup1 = format_source(STD_SUPERVISOR_SOURCE).expect("format std-supervisor.kk");
+        let sup2 = format_source(&sup1).expect("reformat std-supervisor.kk");
+        assert_eq!(sup1, sup2, "std-supervisor.kk formatting must be idempotent");
         assert!(
             sup1.contains(
                 "        type Child-Slot[h, a] =\n            | Slot-Running (Int, h)\n            | Slot-Finished Child-Outcome[a]\n"
@@ -3074,9 +3074,9 @@ ops = [
             "Child-Slot variants must align cleanly"
         );
 
-        let spec1 = format_source(STD_SPEC_SOURCE).expect("format std_spec.kk");
-        let spec2 = format_source(&spec1).expect("reformat std_spec.kk");
-        assert_eq!(spec1, spec2, "std_spec.kk formatting must be idempotent");
+        let spec1 = format_source(STD_SPEC_SOURCE).expect("format std-spec.kk");
+        let spec2 = format_source(&spec1).expect("reformat std-spec.kk");
+        assert_eq!(spec1, spec2, "std-spec.kk formatting must be idempotent");
         assert!(
             spec1.contains(
                 "            | Some report ->\n                \"Spec \" ~ to-string report.spec ~ \" failed for \" ~ report.value ~ \":\\n\"\n                ~ str-join \"\\n\" (map fmt-problem report.problems)\n"

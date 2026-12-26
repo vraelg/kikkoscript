@@ -37,84 +37,84 @@ pub const PRELUDE_SOURCE: &str = include_str!("prelude.kk");
 
 /// Source code of KikkoScript's built-in structured concurrency module
 /// (`std.concurrency`), lazily loaded when a script references `std.concurrency`.
-pub const STD_CONCURRENCY_SOURCE: &str = include_str!("std_concurrency.kk");
+pub const STD_CONCURRENCY_SOURCE: &str = include_str!("std-concurrency.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript JSON module
 /// (`std.json`), lazily loaded when a script references `std.json`.
-pub const STD_JSON_SOURCE: &str = include_str!("std_json.kk");
+pub const STD_JSON_SOURCE: &str = include_str!("std-json.kk");
 
 /// Source code of KikkoScript's built-in optional host-backed data-parallelism
 /// module (`std.par`), lazily loaded when a script references `std.par`.
-pub const STD_PAR_SOURCE: &str = include_str!("std_par.kk");
+pub const STD_PAR_SOURCE: &str = include_str!("std-par.kk");
 
 /// Source code of KikkoScript's built-in optional host-backed OS, filesystem,
 /// CSPRNG, jailed `Dir-Cap`, and shell-free subprocess module (`std.os`),
 /// lazily loaded when a script explicitly references `std.os`.
-pub const STD_OS_SOURCE: &str = include_str!("std_os.kk");
+pub const STD_OS_SOURCE: &str = include_str!("std-os.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript zero-allocation
 /// push-fold streaming and composable `Sink` module (`std.stream`),
 /// lazily loaded when a script references `std.stream`.
-pub const STD_STREAM_SOURCE: &str = include_str!("std_stream.kk");
+pub const STD_STREAM_SOURCE: &str = include_str!("std-stream.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript comparator
 /// combinator and value-level functor module (`std.ord`), lazily loaded when
 /// a script references `std.ord`.
-pub const STD_ORD_SOURCE: &str = include_str!("std_ord.kk");
+pub const STD_ORD_SOURCE: &str = include_str!("std-ord.kk");
 
 /// Source code of KikkoScript's built-in optional host-backed TCP networking
 /// module (`std.net`), lazily loaded when a script references `std.net` or TCP types.
-pub const STD_NET_SOURCE: &str = include_str!("std_net.kk");
+pub const STD_NET_SOURCE: &str = include_str!("std-net.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript grammar CST and
 /// `Actions` reducer module (`std.grammar`), lazily loaded when a script uses
 /// `std.grammar` or grammar declarations/builtins.
-pub const STD_GRAMMAR_SOURCE: &str = include_str!("std_grammar.kk");
+pub const STD_GRAMMAR_SOURCE: &str = include_str!("std-grammar.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript open-map selector
 /// and nested-path module (`std.map`), lazily loaded when a script references
 /// `std.map` or map selector types.
-pub const STD_MAP_SOURCE: &str = include_str!("std_map.kk");
+pub const STD_MAP_SOURCE: &str = include_str!("std-map.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript OTP-inspired
 /// supervision tree module (`std.supervisor`), lazily loaded (together with
 /// `std.concurrency`) when a script references `std.supervisor`.
-pub const STD_SUPERVISOR_SOURCE: &str = include_str!("std_supervisor.kk");
+pub const STD_SUPERVISOR_SOURCE: &str = include_str!("std-supervisor.kk");
 
 /// Source code of KikkoScript's built-in standard I/O, TTY, and `defer`-unwinding
 /// exit module (`std.io`), lazily loaded when a script references `std.io`.
-pub const STD_IO_SOURCE: &str = include_str!("std_io.kk");
+pub const STD_IO_SOURCE: &str = include_str!("std-io.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript declarative CLI parser
 /// and help generator (`std.cli`), lazily loaded (together with `std.os`) when a
 /// script references `std.cli`.
-pub const STD_CLI_SOURCE: &str = include_str!("std_cli.kk");
+pub const STD_CLI_SOURCE: &str = include_str!("std-cli.kk");
 
 /// Source code of KikkoScript's built-in capability-gated terminal and TUI
 /// toolkit (`std.term`), lazily loaded when a script references `std.term`.
-pub const STD_TERM_SOURCE: &str = include_str!("std_term.kk");
+pub const STD_TERM_SOURCE: &str = include_str!("std-term.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript POSIX path manipulation
 /// module (`std.path`), lazily loaded when a script references `std.path`.
-pub const STD_PATH_SOURCE: &str = include_str!("std_path.kk");
+pub const STD_PATH_SOURCE: &str = include_str!("std-path.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript formatting and
 /// `To-String` re-export module (`std.fmt`), lazily loaded when a script references `std.fmt`.
-pub const STD_FMT_SOURCE: &str = include_str!("std_fmt.kk");
+pub const STD_FMT_SOURCE: &str = include_str!("std-fmt.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript trait-extensible
 /// smartmatch and predicate combinator module (`std.pred`), lazily loaded when
 /// a script references `std.pred` or `Int-Range`.
-pub const STD_PRED_SOURCE: &str = include_str!("std_pred.kk");
+pub const STD_PRED_SOURCE: &str = include_str!("std-pred.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript data-driven
 /// specification and validation module (`std.spec`), lazily loaded (together
 /// with `std.pred`) when a script references `std.spec` or spec types.
-pub const STD_SPEC_SOURCE: &str = include_str!("std_spec.kk");
+pub const STD_SPEC_SOURCE: &str = include_str!("std-spec.kk");
 
 /// Source code of KikkoScript's built-in inert `.ii` data format module
 /// (`std.ii`), lazily loaded when a script references `std.ii` or `II` types.
-pub const STD_II_SOURCE: &str = include_str!("std_ii.kk");
+pub const STD_II_SOURCE: &str = include_str!("std-ii.kk");
 
 #[cfg(feature = "std")]
 macro_rules! cached_builtin_source {
@@ -898,7 +898,7 @@ fn module_std_needs(module: &Module) -> StdNeeds {
     needs
 }
 
-/// Splits a `std_*.kk` source into `(top_level_prefix, inner_std_mod_body)` so
+/// Splits a `std-*.kk` source into `(top_level_prefix, inner_std_mod_body)` so
 /// multiple lazily requested `std.*` submodules combine cleanly inside a single
 /// `std = mod do ... end` record with full `nested_module_schemes` support.
 fn split_std_mod_source(src: &str) -> (&str, &str) {
@@ -1784,7 +1784,7 @@ pub(crate) struct InspectPipelineOutput {
 }
 
 /// Inspects a [`Source`] that matches the exact compiled-in `prelude.kk` or
-/// one of the 18 built-in `std_*.kk` files with its true internal compilation
+/// one of the 18 built-in `std-*.kk` files with its true internal compilation
 /// dependencies (so `kk doc` and `kk lsp` analyze stdlib sources accurately
 /// without duplicating `prelude` or colliding with self-imported `std.*` types).
 ///
@@ -1806,7 +1806,7 @@ pub(crate) fn match_builtin_std_source(source: &Arc<Source>) -> Option<(Arc<Sour
 
 /// Runs macro expansion, parsing, desugaring, hoisting, and type-checking for
 /// an authenticated built-in stdlib source (`None` = `prelude.kk`, `Some(w)` =
-/// `std_<w>.kk`).
+/// `std-<w>.kk`).
 pub(crate) fn inspect_builtin_std_tree(
     user_tree: Spanned<crate::construct::token::TokenTree>,
     which: Option<StdMod>,

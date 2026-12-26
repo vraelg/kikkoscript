@@ -406,8 +406,8 @@ preds = (
 fn std_stream_and_ord_session_incremental_loading_and_formatter_idempotency() {
     // 1. Both std modules must format cleanly and idempotently.
     for (name, src) in [
-        ("std_stream.kk", STD_STREAM_SOURCE),
-        ("std_ord.kk", STD_ORD_SOURCE),
+        ("std-stream.kk", STD_STREAM_SOURCE),
+        ("std-ord.kk", STD_ORD_SOURCE),
     ] {
         let once = format_source(src).unwrap_or_else(|e| panic!("format {} failed: {}", name, e));
         let twice = format_source(&once)
