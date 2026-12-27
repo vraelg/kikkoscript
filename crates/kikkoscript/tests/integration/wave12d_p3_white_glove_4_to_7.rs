@@ -1,7 +1,8 @@
-//! Wave 12D Pass 3 & Wave 12E Pass 1 integration tests covering:
+//! Wave 12D Pass 3 & Wave 12E Pass 1-2 integration tests covering:
 //! - White-Glove #4: unified `Proc-Cwd` (`Cwd-Path` / `Cwd-Dir`) on `Proc-Req`
-//!   and `Interactive-Proc-Req`, `dir-walk-entries`, `Write-Opts` +
-//!   `dir-write-{bytes,file}-opts`, `sha256-sri` / `dir-sha256-sri`,
+//!   and `Interactive-Proc-Req`, `dir-walk-entries`, `dir-walk` over
+//!   `Dir-Walk-Entries` (plus `.kkb` v2 legacy `Dir-Walk` compatibility),
+//!   `Write-Opts` + `dir-write-{bytes,file}-opts`, `dir-sha256-hex`,
 //!   strict-by-default `bytes-from-hex`, `svuid`/`fsuid` in `Os-Uid-Info`,
 //!   `std.os.environ` (`Read-Environ`), and Pass 1 R2 `forbid_exec_interactive`
 //!   reset semantics.
@@ -10,7 +11,8 @@
 //!   `format-span-diagnostic`, `scan-spans`, `scan-spans-opts`, `find-all`,
 //!   `find-all-opts` (`grammar-scan-spans`, `grammar-scan-spans-opts`).
 //! - White-Glove #6: `std.json.stringify-strict` (`json-stringify-strict`),
-//!   `std.ii.from-json-str-strict`, and `std.ii.to-json-projected`.
+//!   `std.json.stringify-pretty-strict` (`json-stringify-pretty-strict`), and
+//!   final Pass 2 stdlib pruning checks.
 //! - White-Glove #7: `str-byte-index-of`, `str-byte-index-of-from`,
 //!   `str-last-index-of`, `str-strip-prefix`, `str-strip-suffix`,
 //!   `str-split-once`, and `str-rsplit-once`.
@@ -250,16 +252,16 @@ fn wave12d_p3_wg4_walk_entries_write_mode_sri_hex_uid_and_environ() {
         .with_env_map(env_map)
         .with_fixed_uid(1000, 1000, 0o022);
 
-    let ((walk_paths, walk_kinds, walk_file_size), (mode_644, mode_755, sri_empty, sri_abc), flags): (
+    let ((walk_paths, walk_kinds, walk_file_size), (mode_644, mode_755, dir_hex_abc), flags): (
         (Vec<String>, Vec<String>, i64),
-        (i64, i64, String, String),
+        (i64, i64, String),
         Vec<bool>,
     ) = host
         .eval_str_as(
             r##"
 use std.os.{
     dir-cap, dir-mkdir, default-write-opts, dir-write-file-opts, dir-write-bytes-opts,
-    dir-lstat, dir-walk-entries, dir-symlink, sha256-sri, dir-sha256-sri,
+    dir-lstat, dir-walk-entries, dir-symlink, dir-sha256-hex,
     uid, env, environ,
 }
 
@@ -322,13 +324,9 @@ walk-file-size = match find (e -> e.path == "hello.txt") entries do
     | None -> -1
 end
 
-sri-empty = sha256-sri (bytes-from-str "")
-sri-abc = sha256-sri (bytes-from-str "abc")
-dir-sri-match = match dir-sha256-sri work "hello.txt" do
-    | Ok s -> s == sri-abc
-    | Err _ -> false
-end
-dir-sri-sym-err = is-err (dir-sha256-sri work "link.txt")
+dir-hex-abc = unwrap (dir-sha256-hex work "hello.txt")
+dir-hex-match = dir-hex-abc == sha256-hex (bytes-from-str "abc")
+dir-hex-sym-err = is-err (dir-sha256-hex work "link.txt")
 
 hex-strict-ok = match bytes-from-hex "0aFF" do
     | Ok bs -> bytes-to-list bs == [10, 255]
@@ -355,10 +353,10 @@ env-all-ok =
 
 (
     (walk-paths, walk-kinds, walk-file-size),
-    (st-hello.mode, st-run.mode, sri-empty, sri-abc),
+    (st-hello.mode, st-run.mode, dir-hex-abc),
     [
         default-modes-ok, dispatch-ok,
-        bad-mode-err, ro-write-err, dir-sri-match, dir-sri-sym-err,
+        bad-mode-err, ro-write-err, dir-hex-match, dir-hex-sym-err,
         hex-strict-ok, hex-strict-rejects-ws, uid-sv-none, env-all-ok,
     ],
 )
@@ -385,22 +383,23 @@ env-all-ok =
     assert_eq!(mode_644, 0o644);
     assert_eq!(mode_755, 0o755);
     assert_eq!(
-        sri_empty,
-        "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
-    );
-    assert_eq!(
-        sri_abc,
-        "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+        dir_hex_abc,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(flags, vec![true; 10]);
 
-    // Retired `dir-write-*` suffix helpers and `bytes-from-hex-strict` must fail to resolve.
+    // Retired `dir-write-*` suffix helpers, `bytes-from-hex-strict`, and Pass 2
+    // pruned `std.os` helpers must fail to resolve.
     for retired in [
         "bytes-from-hex-strict \"0a\"",
         "use std.os.{ dir-write-bytes-sync }\ndir-write-bytes-sync",
         "use std.os.{ dir-write-bytes-mode }\ndir-write-bytes-mode",
         "use std.os.{ dir-write-file-mode }\ndir-write-file-mode",
         "use std.os.{ dir-write-file-mode-sync }\ndir-write-file-mode-sync",
+        "use std.os.{ sha256-sri }\nsha256-sri (bytes-from-str \"abc\")",
+        "std.os.sha256-sri (bytes-from-str \"abc\")",
+        "use std.os.{ dir-sha256-sri }\ndir-sha256-sri",
+        "std.os.dir-sha256-sri",
     ] {
         assert!(
             compile_with_prelude_checked(Source::source(retired)).is_err(),
@@ -861,15 +860,17 @@ grammar-scan-spans G "t" (str-repeat 500 "a")
 
 #[test]
 fn wave12d_p3_wg6_json_stringify_strict_and_ii_interop() {
+    use kikkoscript::host::HostBytecode;
+
     let mut host = Host::sandbox(2_000_000)
         .with_value("nan-val", f64::NAN)
         .with_value("inf-val", f64::INFINITY)
         .with_value("ninf-val", f64::NEG_INFINITY);
-    let flags: Vec<bool> = host
+    let (pretty_rendered, flags): (String, Vec<bool>) = host
         .eval_str_as(
             r#"
-use std.json.{ stringify-strict }
-use std.ii.{ from-json-str-strict, to-json-projected, parse }
+use std.json.{ stringify-strict, stringify-pretty-strict }
+use std.ii.{ from-json, to-json, try-stringify, try-stringify-pretty }
 
 strict-ok =
     stringify-strict (Json-Obj { "a" (Json-Int 42), "b" (Json-Num 1.5), "z" (Json-Num -0.0) })
@@ -879,82 +880,186 @@ strict-nan-err = is-err (stringify-strict (Json-Num nan-val))
 strict-inf-err = is-err (stringify-strict (Json-Num inf-val)) and is-err (stringify-strict (Json-Num ninf-val))
 strict-nested-err = is-err (stringify-strict (Json-Obj { "items" (Json-Arr [Json-Int 1, Json-Num nan-val]) }))
 
-;; `from-json-str-strict` preserves exact > 2^53 Int and rejects duplicate keys
-from-json-strict-ok = match from-json-str-strict "{\"big\":9007199254740993,\"ok\":true}" do
-    | Ok (II-Map m) ->
-        map-get (II-Str "big") m == Some (II-Int 9007199254740993)
-        and map-get (II-Str "ok") m == Some (II-Bool true)
-    | _ -> false
+;; `stringify-pretty-strict`: 2-space indented multi-line output on finite nested JSON
+;; with sorted keys, `-0.0 -> 0`, and compact empty containers.
+nested = Json-Obj {
+    "z" (Json-Num -0.0),
+    "a" (Json-Int 42),
+    "empty" (Json-Obj {}),
+    "nested" (Json-Obj {
+        "b" (Json-Num 1.5),
+        "arr" (Json-Arr [Json-Bool true, Json-Null, Json-Arr []]),
+    }),
+}
+pretty-rendered = unwrap (stringify-pretty-strict nested)
+
+;; `stringify-pretty-strict` strictly rejects `NaN`, `+Inf`, `-Inf`, and deeply nested non-finite floats.
+pretty-nan-err = is-err (stringify-pretty-strict (Json-Num nan-val))
+pretty-inf-err =
+    is-err (stringify-pretty-strict (Json-Num inf-val))
+    and is-err (stringify-pretty-strict (Json-Num ninf-val))
+pretty-deep-err =
+    is-err (stringify-pretty-strict (Json-Obj {
+        "lvl1" (Json-Arr [Json-Obj { "lvl2" (Json-Arr [Json-Int 1, Json-Num nan-val]) }]),
+    }))
+    and is-err (stringify-pretty-strict (Json-Obj {
+        "lvl1" (Json-Arr [Json-Obj { "lvl2" (Json-Num inf-val) }]),
+    }))
+    and is-err (stringify-pretty-strict (Json-Obj {
+        "lvl1" (Json-Arr [Json-Obj { "lvl2" (Json-Num ninf-val) }]),
+    }))
+
+;; Keepers in `std.ii`: `from-json`, `to-json`, `try-stringify`, `try-stringify-pretty` stay intact.
+ii-roundtrip-ok = match to-json (from-json nested) do
+    | Ok j2 ->
+        j2 == nested
+        and is-ok (try-stringify (from-json j2))
+        and is-ok (try-stringify-pretty (from-json j2))
+    | Err _ -> false
 end
-from-json-strict-dup-err = is-err (from-json-str-strict "{\"a\":1,\"a\":2}")
 
-;; `to-json-projected` covers every `II` variant deterministically
-doc = unwrap (parse "{ :host \"localhost\", :db/port 5432, :ratio 0.5, :flt 1.5e0, :kw :db/ok, :tags #{\"b\", \"a\"}, :opt Some 7, :none None, :unit (), :ts #inst \"2026-01-01T00:00:00Z\", :id #uuid \"550e8400-e29b-41d4-a716-446655440000\", :pt #point [1, 2], :rec User { name = \"ada\" } }")
-projected-ok = match to-json-projected doc do
-    | Ok (Json-Obj m) ->
-        map-get "host" m == Some (Json-Str "localhost")
-        and map-get "db/port" m == Some (Json-Int 5432)
-        and map-get "ratio" m == Some (Json-Num 0.5)
-        and map-get "flt" m == Some (Json-Num 1.5)
-        and map-get "kw" m == Some (Json-Str "db/ok")
-        and map-get "tags" m == Some (Json-Arr [Json-Str "a", Json-Str "b"])
-        and map-get "opt" m == Some (Json-Int 7)
-        and map-get "none" m == Some Json-Null
-        and map-get "unit" m == Some Json-Null
-        and map-get "ts" m == Some (Json-Str "2026-01-01T00:00:00Z")
-        and map-get "id" m == Some (Json-Str "550e8400-e29b-41d4-a716-446655440000")
-        and map-get "pt" m == Some (Json-Obj { "$tag" (Json-Str "point"), "$value" (Json-Arr [Json-Int 1, Json-Int 2]) })
-        and map-get "rec" m == Some (Json-Obj { "name" (Json-Str "ada") })
-    | _ -> false
-end
-
-;; Key collision between `"host"` and `:host` fails closed
-colliding = II-Map { (II-Str "host") (II-Int 1), (II-Keyword :host) (II-Int 2) }
-projected-collision-err = match to-json-projected colliding do
-    | Err msg -> str-contains "Duplicate projected JSON key" msg
-    | Ok _ -> false
-end
-
-;; Non-string/non-keyword map key fails closed
-bad-key = II-Map { (II-Int 1) (II-Str "x") }
-projected-bad-key-err = is-err (to-json-projected bad-key)
-
-;; Non-finite Float fails closed
-projected-nonfinite-err = is-err (to-json-projected (II-Float nan-val))
-
-[
-    strict-ok, strict-nan-err, strict-inf-err, strict-nested-err,
-    from-json-strict-ok, from-json-strict-dup-err,
-    projected-ok, projected-collision-err, projected-bad-key-err, projected-nonfinite-err,
-]
+(
+    pretty-rendered,
+    [
+        strict-ok, strict-nan-err, strict-inf-err, strict-nested-err,
+        pretty-nan-err, pretty-inf-err, pretty-deep-err,
+        ii-roundtrip-ok,
+    ],
+)
 "#,
         )
         .expect("WG6 JSON/II script must succeed");
 
-    assert_eq!(flags, vec![true; 10]);
+    let expected_pretty = concat!(
+        "{\n",
+        "  \"a\": 42,\n",
+        "  \"empty\": {},\n",
+        "  \"nested\": {\n",
+        "    \"arr\": [\n",
+        "      true,\n",
+        "      null,\n",
+        "      []\n",
+        "    ],\n",
+        "    \"b\": 1.5\n",
+        "  },\n",
+        "  \"z\": 0\n",
+        "}"
+    );
+    assert_eq!(pretty_rendered, expected_pretty);
+    assert_eq!(flags, vec![true; 8]);
 
-    // Lazy loading of `std.json` when bare `json-stringify-strict` is referenced.
+    // Lazy loading of `std.json` when bare `json-stringify-strict` or
+    // `json-stringify-pretty-strict` is referenced.
     let mut lazy = Host::sandbox(500_000);
     let lazy_res: bool = lazy
         .eval_str_as("json-stringify-strict (Json-Int 9) == Ok \"9\"")
         .expect("bare json-stringify-strict must lazily load std.json");
     assert!(lazy_res);
 
-    // Budget enforcement on `json-stringify-strict` under tight step & memory limits.
-    let mut mem_tight = Host::new().with_memory_budget(4 * 1024);
-    let mem_err = mem_tight
-        .eval_str(
+    let mut lazy_pretty = Host::sandbox(500_000);
+    let lazy_pretty_res: Result<String, String> = lazy_pretty
+        .eval_str_as(r#"json-stringify-pretty-strict (Json-Obj { "k" (Json-Int 9) })"#)
+        .expect("bare json-stringify-pretty-strict must lazily load std.json");
+    assert_eq!(lazy_pretty_res, Ok("{\n  \"k\": 9\n}".to_string()));
+
+    // Tight step and memory budget enforcement on both `stringify-strict` and
+    // `stringify-pretty-strict` (fails cleanly without OOM).
+    for fn_name in ["stringify-strict", "stringify-pretty-strict"] {
+        let mut mem_tight = Host::new().with_memory_budget(4 * 1024);
+        let mem_err = mem_tight
+            .eval_str(&format!(
+                "use std.json.{{ {fn_name} }}\n{fn_name} (Json-Str (str-repeat 8000 \"a\"))"
+            ))
+            .expect_err(&format!("tight memory budget must fail fatally on {}", fn_name));
+        assert!(
+            mem_err.to_string().contains("Resource") || mem_err.to_string().contains("memory"),
+            "{}: expected Resource/memory error, got: {}",
+            fn_name,
+            mem_err
+        );
+
+        let mut step_tight = Host::sandbox(200)
+            .with_value("big", "a".repeat(20_000));
+        let step_err = step_tight
+            .eval_str(&format!(
+                "use std.json.{{ {fn_name} }}\n{fn_name} (Json-Str big)"
+            ))
+            .expect_err(&format!("tight step budget must fail fatally on {}", fn_name));
+        assert!(
+            step_err.to_string().contains("Budget") || step_err.to_string().contains("step budget"),
+            "{}: expected Budget error, got: {}",
+            fn_name,
+            step_err
+        );
+    }
+
+    // `.kkb` v2 encode/decode/execute round-trip for `json-stringify-pretty-strict`.
+    let bc_host = Host::sandbox(500_000)
+        .with_value("nan-val", f64::NAN)
+        .with_value("inf-val", f64::INFINITY);
+    let compiled = bc_host
+        .compile_bytecode(Source::source(
             r#"
-use std.json.{ stringify-strict }
-stringify-strict (Json-Str (str-repeat 8000 "a"))
+use std.json.{ stringify-pretty-strict }
+(
+    stringify-pretty-strict (Json-Obj { "b" (Json-Num -0.0), "a" (Json-Arr [Json-Int 1, Json-Int 2]) }),
+    is-err (stringify-pretty-strict (Json-Obj { "bad" (Json-Num nan-val) })),
+    is-err (stringify-pretty-strict (Json-Arr [Json-Num inf-val])),
+)
 "#,
-        )
-        .expect_err("tight memory budget must fail fatally on json-stringify-strict");
-    assert!(
-        mem_err.to_string().contains("Resource") || mem_err.to_string().contains("memory"),
-        "expected Resource/memory error, got: {}",
-        mem_err
+        ))
+        .expect("stringify-pretty-strict script must compile to .kkb v2");
+    let raw_bytes = compiled.to_bytes().expect("to_bytes must succeed");
+    let decoded = HostBytecode::from_bytes(&raw_bytes).expect("from_bytes must succeed");
+    let mut runner = Host::sandbox(500_000)
+        .with_value("nan-val", f64::NAN)
+        .with_value("inf-val", f64::INFINITY);
+    let rt_out = runner
+        .run_bytecode(decoded)
+        .expect("decoded stringify-pretty-strict .kkb must run cleanly");
+    assert_eq!(
+        rt_out,
+        Data::tuple(vec![
+            Data::label(
+                "Ok",
+                Data::string("{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": 0\n}")
+            ),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
     );
+
+    // Explicit Pass 2 stdlib pruning checks: all 5 pruned functions fail cleanly
+    // with an unbound/unexported error across both `use` and qualified access.
+    for pruned in [
+        "use std.os.{ sha256-sri }\nsha256-sri (bytes-from-str \"abc\")",
+        "std.os.sha256-sri (bytes-from-str \"abc\")",
+        "use std.os.{ dir-sha256-sri }\ndir-sha256-sri",
+        "std.os.dir-sha256-sri",
+        "use std.ii.{ from-json-str-strict }\nfrom-json-str-strict \"{}\"",
+        "std.ii.from-json-str-strict \"{}\"",
+        "use std.ii.{ to-json-projected }\nto-json-projected II-Unit",
+        "std.ii.to-json-projected II-Unit",
+        "use std.fmt.{ str-escape-sh }\nstr-escape-sh \"hello\"",
+        "std.fmt.str-escape-sh \"hello\"",
+    ] {
+        let err = compile_with_prelude_checked(Source::source(pruned))
+            .expect_err(&format!("pruned Pass 2 function must fail to resolve: `{}`", pruned));
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("Undefined")
+                || rendered.contains("Unknown")
+                || rendered.contains("Unbound")
+                || rendered.contains("not exported")
+                || rendered.contains("does not export")
+                || rendered.contains("Missing")
+                || rendered.contains("field")
+                || rendered.contains("Name"),
+            "expected unbound/unexported diagnostic for `{}`, got: {}",
+            pruned,
+            rendered
+        );
+    }
 }
 
 #[test]
@@ -1237,4 +1342,217 @@ end
         .run_bytecode(round_tripped)
         .expect("round-tripped .kkb must preserve strict semantics");
     assert_eq!(out2, out);
+}
+
+#[test]
+fn wave12e_p2_dir_walk_over_dir_walk_entries_and_kkb_v2_compat() {
+    use kikkoscript::{
+        common::{
+            bytecode::{decode_host_bytecode, decode_host_bytecode_untrusted},
+            effect::{EffectId, DIR_WALK_EFFECT_ID, DIR_WALK_ENTRIES_EFFECT_ID},
+            lambda::Lambda,
+            sha256::Sha256,
+        },
+        host::HostBytecode,
+    };
+
+    let root = unique_temp_dir("w12e_p2_dir_walk_compat");
+    fs::create_dir_all(root.join("sub/nested")).unwrap();
+    fs::write(root.join("sub/a.txt"), b"alpha").unwrap();
+    fs::write(root.join("sub/nested/b.txt"), b"beta").unwrap();
+
+    // 1. `std.os.dir-walk` returns the exact sorted path list via `Dir-Walk-Entries`,
+    //    can be mocked via `on-effect k do | Dir-Walk-Entries _ -> ... end` (no `Dir-Walk`
+    //    handler needed), and satisfies the static effect-row annotation
+    //    `walk-only :: Dir-Cap -> Result[List[String], String] can Dir-Walk-Entries`.
+    let src = r#"
+use std.os.{ dir-cap, dir-walk }
+
+walk-only :: Dir-Cap -> Result[List[String], String] can Dir-Walk-Entries
+walk-only = cap -> dir-walk cap "sub"
+
+cap = unwrap (dir-cap "work")
+real-paths = unwrap (walk-only cap)
+
+;; Mock `Dir-Walk-Entries` directly (without any `Dir-Walk` handler).
+mock-stat = Fs-Stat {
+    kind = Fs-File,
+    mode = 0o644,
+    size = 1,
+    uid = 0,
+    gid = 0,
+    nlink = 1,
+    dev = 1,
+    ino = 1,
+    mtime-ms = 0,
+}
+mocked-paths = do
+    on-effect k do
+        | Dir-Walk-Entries req -> k.resume (Ok [
+            Dir-Walk-Entry { path = req.path ~ "/x.txt", stat = mock-stat },
+            Dir-Walk-Entry { path = req.path ~ "/y.txt", stat = mock-stat },
+        ])
+    end
+    unwrap (walk-only cap)
+end
+
+;; Error propagation through `map-ok`.
+mocked-err = do
+    on-effect k do
+        | Dir-Walk-Entries _ -> k.resume (Err "mock-denied")
+    end
+    walk-only cap
+end
+
+(real-paths, mocked-paths, mocked-err)
+"#;
+
+    let (real_paths, mocked_paths, mocked_err): (
+        Vec<String>,
+        Vec<String>,
+        Result<Vec<String>, String>,
+    ) = Host::sandbox(1_000_000)
+        .with_strict_effects(true)
+        .with_rw_dir("work", &root)
+        .eval_str_as(src)
+        .expect("dir-walk over Dir-Walk-Entries must typecheck and run under strict effects");
+
+    assert_eq!(real_paths, vec!["a.txt", "nested", "nested/b.txt"]);
+    assert_eq!(mocked_paths, vec!["sub/x.txt", "sub/y.txt"]);
+    assert_eq!(mocked_err, Err("mock-denied".to_string()));
+
+    // 2. Inspect compiled bytecode of a module calling `std.os.dir-walk` and confirm
+    //    NO `EffectId(63)` / `"Dir-Walk"` constant is emitted — only `EffectId(68)`
+    //    (`"Dir-Walk-Entries"`).
+    fn collect_effect_constants(lam: &Lambda, out: &mut Vec<(EffectId, String)>) {
+        for c in &lam.constants {
+            match c {
+                Data::Effect(eff) => out.push((eff.0, eff.1.clone())),
+                Data::Lambda(inner) => collect_effect_constants(inner, out),
+                _ => {}
+            }
+        }
+    }
+
+    let walk_host = Host::sandbox(1_000_000).with_rw_dir("work", &root);
+    let walk_bc = walk_host
+        .compile_bytecode(Source::source(src))
+        .expect("dir-walk script must compile to bytecode");
+    let mut emitted_effects = Vec::new();
+    collect_effect_constants(walk_bc.lambda(), &mut emitted_effects);
+    assert!(
+        !emitted_effects
+            .iter()
+            .any(|(id, name)| *id == DIR_WALK_EFFECT_ID || name == "Dir-Walk"),
+        "compiled std.os.dir-walk must never emit EffectId(63) / Dir-Walk: {:?}",
+        emitted_effects
+    );
+    assert!(
+        emitted_effects
+            .iter()
+            .any(|(id, name)| *id == DIR_WALK_ENTRIES_EFFECT_ID && name == "Dir-Walk-Entries"),
+        "compiled std.os.dir-walk must emit EffectId(68) / Dir-Walk-Entries: {:?}",
+        emitted_effects
+    );
+
+    // 3. Construct a `.kkb` v2 payload containing `TAG_EFFECT(63, "Dir-Walk")`
+    //    by compiling a module invoking `Dir-Walk-Entries` with `Dir-Path` and
+    //    rewriting its `TAG_EFFECT(68, "Dir-Walk-Entries")` wire constant to
+    //    `TAG_EFFECT(63, "Dir-Walk")` with a valid SHA-256 trailer.
+    let entries_src = r#"
+use std.os.{ dir-cap, dir-walk-entries }
+cap = unwrap (dir-cap "work")
+dir-walk-entries cap "sub"
+"#;
+    let entries_bc = walk_host
+        .compile_bytecode(Source::source(entries_src))
+        .expect("dir-walk-entries script must compile to .kkb v2");
+    let canonical_bytes = entries_bc.to_bytes().expect("to_bytes must succeed");
+
+    let old_pat = {
+        let mut v = vec![13u8]; // TAG_EFFECT
+        v.extend_from_slice(&DIR_WALK_ENTRIES_EFFECT_ID.raw().to_be_bytes());
+        v.extend_from_slice(&(b"Dir-Walk-Entries".len() as u32).to_be_bytes());
+        v.extend_from_slice(b"Dir-Walk-Entries");
+        v
+    };
+    let new_pat = {
+        let mut v = vec![13u8]; // TAG_EFFECT
+        v.extend_from_slice(&DIR_WALK_EFFECT_ID.raw().to_be_bytes());
+        v.extend_from_slice(&(b"Dir-Walk".len() as u32).to_be_bytes());
+        v.extend_from_slice(b"Dir-Walk");
+        v
+    };
+
+    let payload = &canonical_bytes[16..canonical_bytes.len() - 32];
+    let mut legacy_payload = Vec::with_capacity(payload.len());
+    let mut idx = 0usize;
+    let mut replaced = 0usize;
+    while idx < payload.len() {
+        if payload[idx..].starts_with(&old_pat) {
+            legacy_payload.extend_from_slice(&new_pat);
+            idx += old_pat.len();
+            replaced += 1;
+        } else {
+            legacy_payload.push(payload[idx]);
+            idx += 1;
+        }
+    }
+    assert!(
+        replaced > 0,
+        "expected at least one TAG_EFFECT(68, Dir-Walk-Entries) in compiled .kkb payload"
+    );
+
+    let mut legacy_kkb = Vec::with_capacity(16 + legacy_payload.len() + 32);
+    legacy_kkb.extend_from_slice(&canonical_bytes[..12]);
+    legacy_kkb.extend_from_slice(&(legacy_payload.len() as u32).to_be_bytes());
+    legacy_kkb.extend_from_slice(&legacy_payload);
+    legacy_kkb.extend_from_slice(&Sha256::digest_bytes(&legacy_kkb));
+
+    // Decodes cleanly under `allow_builtin_std_effects = true`.
+    let (decoded_lam, _) = decode_host_bytecode(&legacy_kkb)
+        .expect("legacy TAG_EFFECT(63, Dir-Walk) .kkb must decode when builtin std effects are allowed");
+    let mut decoded_effects = Vec::new();
+    collect_effect_constants(&decoded_lam, &mut decoded_effects);
+    assert!(
+        decoded_effects
+            .iter()
+            .any(|(id, name)| *id == DIR_WALK_EFFECT_ID && name == "Dir-Walk"),
+        "decoded legacy .kkb must preserve EffectId(63) / Dir-Walk: {:?}",
+        decoded_effects
+    );
+
+    // Rejected cleanly under `allow_builtin_std_effects = false`.
+    let untrusted_err = decode_host_bytecode_untrusted(&legacy_kkb)
+        .expect_err("legacy TAG_EFFECT(63, Dir-Walk) .kkb must be rejected when builtin std effects are disallowed");
+    assert!(
+        untrusted_err.message().contains("Invalid reserved EffectId"),
+        "expected reserved EffectId error, got: {}",
+        untrusted_err
+    );
+    assert!(
+        HostBytecode::from_bytes_untrusted(&legacy_kkb).is_err(),
+        "HostBytecode::from_bytes_untrusted must reject TAG_EFFECT(63, Dir-Walk)"
+    );
+
+    // Executes cleanly on a `Host` with `with_rw_dir` via the legacy `DirWalk` handler.
+    let legacy_bc =
+        HostBytecode::from_bytes(&legacy_kkb).expect("HostBytecode::from_bytes must succeed");
+    let mut runner = Host::sandbox(1_000_000).with_rw_dir("work", &root);
+    let legacy_out = runner
+        .run_bytecode(legacy_bc)
+        .expect("legacy TAG_EFFECT(63, Dir-Walk) .kkb must execute cleanly on Host::with_rw_dir");
+    assert_eq!(
+        legacy_out,
+        Data::label(
+            "Ok",
+            Data::list(vec![
+                Data::string("a.txt"),
+                Data::string("nested"),
+                Data::string("nested/b.txt"),
+            ])
+        )
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

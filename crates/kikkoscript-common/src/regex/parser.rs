@@ -120,26 +120,32 @@ impl<'a> RxParser<'a> {
     }
 
     pub(super) fn skip_ws_and_comments(&mut self) -> bool {
-        let start = self.pos;
+        let next = skip_ws_and_comments_from(self.src, self.pos);
+        let moved = next > self.pos;
+        self.pos = next;
+        moved
+    }
+
+    /// Parses zero or more consecutive inline regex adverbs (`:a`, `:!a`,
+    /// `:a:i`, `:a :!i`, etc., separated by optional whitespace and `;` comments)
+    /// into `flags`. Returns `Ok(true)` if at least one adverb was consumed.
+    fn parse_inline_adverbs(&mut self, flags: &mut RegexFlags) -> Result<bool, String> {
+        let mut had_any = false;
         loop {
-            while let Some(c) = self.peek() {
-                if c.is_whitespace() {
-                    self.bump();
-                } else {
+            let save_pos = self.pos;
+            self.skip_ws_and_comments();
+            match try_parse_one_adverb(self.src, self.pos, flags)? {
+                Some(next_pos) => {
+                    self.pos = next_pos;
+                    had_any = true;
+                }
+                None => {
+                    self.pos = save_pos;
                     break;
                 }
             }
-            if self.peek() == Some(';') {
-                while let Some(c) = self.bump() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            break;
         }
-        self.pos > start
+        Ok(had_any)
     }
 
     pub(super) fn parse_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
@@ -392,8 +398,20 @@ impl<'a> RxParser<'a> {
     }
 
     fn parse_seq(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        self.parse_seq_inner(stop, false)
+    }
+
+    fn parse_seq_inner(
+        &mut self,
+        stop: Option<char>,
+        leading_ws_already_skipped: bool,
+    ) -> Result<RxNode, String> {
         let mut items: Vec<RxNode> = Vec::new();
-        let mut had_leading_ws = self.skip_ws_and_comments();
+        let mut had_leading_ws = if leading_ws_already_skipped {
+            false
+        } else {
+            self.skip_ws_and_comments()
+        };
 
         while !self.is_seq_boundary(stop) {
             if self.peek() == Some('~') {
@@ -401,6 +419,76 @@ impl<'a> RxParser<'a> {
                     "Goal operator `~` requires a preceding opener atom (e.g. `'(' ~ ')' <expr>`)"
                         .to_string(),
                 );
+            }
+            // Mid-sequence / per-branch inline modifiers (`:i`, `:!i`, `:a`, `:!a`,
+            // `:r`, `:!r`, `:s`, `:!s`, `:token`, `:!token`, `:rule`, `:!rule`).
+            if self.peek() == Some(':') && !self.rest().starts_with("::") {
+                let old_flags = self.flags;
+                let mut new_flags = old_flags;
+                if self.parse_inline_adverbs(&mut new_flags)? {
+                    let ws_after_mod = self.skip_ws_and_comments();
+                    let emitted_pre_mod_ws =
+                        !items.is_empty() && had_leading_ws && old_flags.sigspace;
+                    if emitted_pre_mod_ws {
+                        items.push(RxNode::SigSpace);
+                    }
+                    if self.is_seq_boundary(stop) {
+                        if !items.is_empty()
+                            && !emitted_pre_mod_ws
+                            && ws_after_mod
+                            && new_flags.sigspace
+                        {
+                            if new_flags.ascii != old_flags.ascii {
+                                items.push(RxNode::WithFlags {
+                                    flags: new_flags,
+                                    body: Box::new(RxNode::SigSpace),
+                                });
+                            } else {
+                                items.push(RxNode::SigSpace);
+                            }
+                        }
+                        had_leading_ws = false;
+                        break;
+                    }
+                    if self.depth >= MAX_RX_PARSE_DEPTH {
+                        return Err("Regex nesting exceeded maximum parser depth".to_string());
+                    }
+                    self.depth += 1;
+                    self.flags = new_flags;
+                    let tail_res = self.parse_seq_inner(stop, true);
+                    self.flags = old_flags;
+                    self.depth -= 1;
+                    let tail = tail_res?;
+
+                    let need_post_mod_ws = !items.is_empty()
+                        && !emitted_pre_mod_ws
+                        && ws_after_mod
+                        && new_flags.sigspace;
+                    let tail_node = if need_post_mod_ws {
+                        match tail {
+                            RxNode::Empty => RxNode::SigSpace,
+                            RxNode::Seq(mut xs) => {
+                                xs.insert(0, RxNode::SigSpace);
+                                RxNode::Seq(xs)
+                            }
+                            other => RxNode::Seq(vec![RxNode::SigSpace, other]),
+                        }
+                    } else {
+                        tail
+                    };
+                    if !matches!(tail_node, RxNode::Empty) {
+                        if new_flags != old_flags {
+                            items.push(RxNode::WithFlags {
+                                flags: new_flags,
+                                body: Box::new(tail_node),
+                            });
+                        } else {
+                            items.push(tail_node);
+                        }
+                    }
+                    had_leading_ws = false;
+                    break;
+                }
             }
             // In `:s` / `:rule` mode, whitespace between items inserts `SigSpace`.
             if self.flags.sigspace && had_leading_ws && !items.is_empty() {
@@ -461,8 +549,16 @@ impl<'a> RxParser<'a> {
                 self.bump();
                 QuantMode::Lazy
             }
-            // Distinguish postfix ratchet modifier `:` from cut operator `::`.
-            Some(':') if !self.rest().starts_with("::") => {
+            // Distinguish postfix ratchet modifier `:` from cut operator `::`
+            // and immediately attached inline adverbs (`:a`, `:!i`, ...).
+            Some(':')
+                if !self.rest().starts_with("::")
+                    && !self
+                        .rest()
+                        .as_bytes()
+                        .get(1)
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'!') =>
+            {
                 self.bump();
                 QuantMode::Ratchet
             }
@@ -516,6 +612,7 @@ impl<'a> RxParser<'a> {
 
     fn parse_range_quant(&mut self) -> Result<(usize, Option<usize>), String> {
         let min = self.parse_usize()?;
+        let saved = self.pos;
         self.skip_ws_and_comments();
         if self.rest().starts_with("..") {
             self.pos += 2;
@@ -531,6 +628,7 @@ impl<'a> RxParser<'a> {
                 Ok((min, Some(max)))
             }
         } else {
+            self.pos = saved;
             Ok((min, Some(min)))
         }
     }
@@ -640,50 +738,7 @@ impl<'a> RxParser<'a> {
                 self.bump();
                 let saved_flags = self.flags;
                 let mut group_flags = saved_flags;
-                let mut had_inline_adverb = false;
-                loop {
-                    let save_pos = self.pos;
-                    self.skip_ws_and_comments();
-                    if self.peek() == Some(':') && !self.rest().starts_with("::") {
-                        self.bump(); // ':'
-                        let negated = if self.peek() == Some('!') {
-                            self.bump();
-                            true
-                        } else {
-                            false
-                        };
-                        let name_start = self.pos;
-                        while let Some(c) = self.peek() {
-                            if c.is_ascii_alphabetic() {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                        let adv = &self.src[name_start..self.pos];
-                        match adv {
-                            "i" | "ignorecase" => group_flags.ignore_case = !negated,
-                            "r" | "ratchet" | "token" => group_flags.ratchet = !negated,
-                            "s" | "sigspace" => group_flags.sigspace = !negated,
-                            "a" | "ascii" => group_flags.ascii = !negated,
-                            "rule" => {
-                                group_flags.ratchet = !negated;
-                                group_flags.sigspace = !negated;
-                            }
-                            other => {
-                                return Err(format!(
-                                    "Unknown inline regex adverb `:{}{}` inside `[...]` group",
-                                    if negated { "!" } else { "" },
-                                    other
-                                ));
-                            }
-                        }
-                        had_inline_adverb = true;
-                    } else {
-                        self.pos = save_pos;
-                        break;
-                    }
-                }
+                let had_inline_adverb = self.parse_inline_adverbs(&mut group_flags)?;
                 self.flags = group_flags;
                 self.in_bracket_group += 1;
                 let inner_res = self.parse_alt(Some(']'));
@@ -730,13 +785,18 @@ impl<'a> RxParser<'a> {
                         MAX_POS_SLOTS_PER_SCOPE
                     ));
                 }
+                let saved_flags = self.flags;
+                let mut group_flags = saved_flags;
+                let had_inline_adverb = self.parse_inline_adverbs(&mut group_flags)?;
                 // Raku S05 hierarchical capture scope: nested `(...)` starts its own
                 // child numbering from 0 and does not shift enclosing slot indices.
                 let resume_slot = my_slot + 1;
                 let saved_bound = self.bound_pos_slots;
                 self.next_pos_slot = 0;
                 self.bound_pos_slots = PosSlotMask::default();
+                self.flags = group_flags;
                 let inner_res = self.parse_alt(Some(')'));
+                self.flags = saved_flags;
                 self.next_pos_slot = resume_slot;
                 self.bound_pos_slots = saved_bound;
                 let inner = inner_res?;
@@ -744,7 +804,15 @@ impl<'a> RxParser<'a> {
                     return Err("Unclosed `(` capture group in regex".to_string());
                 }
                 self.bound_pos_slots.insert(my_slot);
-                Ok(RxNode::PosCapture(my_slot, Box::new(inner)))
+                let body = if had_inline_adverb && group_flags != saved_flags {
+                    RxNode::WithFlags {
+                        flags: group_flags,
+                        body: Box::new(inner),
+                    }
+                } else {
+                    inner
+                };
+                Ok(RxNode::PosCapture(my_slot, Box::new(body)))
             }
             ')' if self.in_capture_markers > 0 && self.rest().starts_with(")>") => {
                 self.pos += 2;
@@ -1000,19 +1068,31 @@ impl<'a> RxParser<'a> {
             }
             if kw == "before" {
                 self.skip_ws_and_comments();
-                let prev_sigspace = self.flags.sigspace;
+                let saved_flags = self.flags;
+                let mut group_flags = saved_flags;
+                let had_inline_adverb = self.parse_inline_adverbs(&mut group_flags)?;
                 let saved_slot = self.next_pos_slot;
                 let saved_bound = self.bound_pos_slots;
                 let mark = self.bound_named_trail.len();
                 // Lookahead inherits current flags cleanly; captures created inside are rewound on exit.
-                let body = self.parse_alt(Some('>'))?;
-                self.flags.sigspace = prev_sigspace;
+                self.flags = group_flags;
+                let body_res = self.parse_alt(Some('>'));
+                self.flags = saved_flags;
                 self.next_pos_slot = saved_slot;
                 self.bound_pos_slots = saved_bound;
                 self.rollback_named_caps(mark);
+                let inner = body_res?;
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?before ...>` / `<!before ...>`".to_string());
                 }
+                let body = if had_inline_adverb && group_flags != saved_flags {
+                    RxNode::WithFlags {
+                        flags: group_flags,
+                        body: Box::new(inner),
+                    }
+                } else {
+                    inner
+                };
                 return Ok(RxNode::Lookahead {
                     positive,
                     body: Box::new(body),
@@ -1020,18 +1100,30 @@ impl<'a> RxParser<'a> {
             }
             if kw == "after" {
                 self.skip_ws_and_comments();
-                let prev_sigspace = self.flags.sigspace;
+                let saved_flags = self.flags;
+                let mut group_flags = saved_flags;
+                let had_inline_adverb = self.parse_inline_adverbs(&mut group_flags)?;
                 let saved_slot = self.next_pos_slot;
                 let saved_bound = self.bound_pos_slots;
                 let mark = self.bound_named_trail.len();
-                let body = self.parse_alt(Some('>'))?;
-                self.flags.sigspace = prev_sigspace;
+                self.flags = group_flags;
+                let body_res = self.parse_alt(Some('>'));
+                self.flags = saved_flags;
                 self.next_pos_slot = saved_slot;
                 self.bound_pos_slots = saved_bound;
                 self.rollback_named_caps(mark);
+                let inner = body_res?;
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?after ...>` / `<!after ...>`".to_string());
                 }
+                let body = if had_inline_adverb && group_flags != saved_flags {
+                    RxNode::WithFlags {
+                        flags: group_flags,
+                        body: Box::new(inner),
+                    }
+                } else {
+                    inner
+                };
                 return Ok(RxNode::Lookbehind {
                     positive,
                     body: Box::new(body),
@@ -1525,4 +1617,108 @@ impl<'a> RxParser<'a> {
         }
     }
 }
+
+pub(super) fn skip_ws_and_comments_from(src: &str, mut pos: usize) -> usize {
+    let bytes = src.as_bytes();
+    loop {
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else if b >= 0x80 {
+                let ch = src[pos..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if pos < bytes.len() && bytes[pos] == b';' {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+/// Attempts to parse one inline regex adverb (`:a`, `:!a`, `:ignorecase`, ...)
+/// starting strictly at `pos` (where `src[pos..]` starts with `:` and not `::`).
+pub(super) fn try_parse_one_adverb(
+    src: &str,
+    pos: usize,
+    flags: &mut RegexFlags,
+) -> Result<Option<usize>, String> {
+    let rest = &src[pos..];
+    if !rest.starts_with(':') || rest.starts_with("::") {
+        return Ok(None);
+    }
+    let bytes = src.as_bytes();
+    let mut cur = pos + 1;
+    let negated = if cur < bytes.len() && bytes[cur] == b'!' {
+        cur += 1;
+        true
+    } else {
+        false
+    };
+    let name_start = cur;
+    if cur < bytes.len() && bytes[cur].is_ascii_alphabetic() {
+        while cur < bytes.len() && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_') {
+            cur += 1;
+        }
+    }
+    if cur == name_start {
+        if negated {
+            return Err("Expected regex adverb name after `:!`".to_string());
+        }
+        return Ok(None);
+    }
+    let name = &src[name_start..cur];
+    flags.apply_adverb(name, negated).map_err(|e| e.to_string())?;
+    Ok(Some(cur))
+}
+
+/// Folds zero or more leading inline regex adverbs (`:a`, `:!a`, `:a:i`,
+/// `:a :!i`, etc., skipping leading whitespace and `;` comments) into `base_flags`.
+///
+/// When at least one leading adverb is folded, the returned pattern slice starts
+/// after the folded adverbs and any immediately following whitespace/comments;
+/// otherwise `src` is returned verbatim.
+pub(super) fn parse_leading_regex_adverbs(
+    src: &str,
+    base_flags: RegexFlags,
+) -> Result<(RegexFlags, &str), String> {
+    let mut flags = base_flags;
+    let mut pos = skip_ws_and_comments_from(src, 0);
+    let mut had_any = false;
+    loop {
+        let next_pos = if had_any {
+            skip_ws_and_comments_from(src, pos)
+        } else {
+            pos
+        };
+        match try_parse_one_adverb(src, next_pos, &mut flags)? {
+            Some(after) => {
+                pos = after;
+                had_any = true;
+            }
+            None => {
+                if had_any {
+                    return Ok((flags, &src[next_pos..]));
+                }
+                return Ok((base_flags, src));
+            }
+        }
+    }
+}
+
 

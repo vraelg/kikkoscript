@@ -447,8 +447,9 @@ fn wave8_grammar_composite_char_class_subtraction_with_quote() {
     let out = eval(
         r#"
 grammar Nix-Str do
-    token:a str { '"' <[\x20..\x7E] - ["\\$]>* '"' }
-    rule:a  top { ^ <str> $ }
+    flags #{:a}
+    token str { '"' <[\x20..\x7E] - ["\\$]>* '"' }
+    rule  top { ^ <str> $ }
 end
 
 match grammar-parse-spans Nix-Str "top" "\"hello world\"" do
@@ -591,21 +592,23 @@ fn typed_heterogeneous_grammar_actions_and_static_checks() {
     //    and unquoted `proto`/`multi` `:sym<...>` / `:sym('...')` auto-dispatch.
     let src = r#"
 grammar Lex-Base do
-    token:a ws  { <[\ \t]>* }
-    token:a num { <digit>+ }
-    token:a op  { '+' | '-' }
+    flags #{:a}
+    token ws  { <[\ \t]>* }
+    token num { <digit>+ }
+    token op  { '+' | '-' }
 end
 
 grammar Calc do
+    flags #{:a}
     ..Lex-Base
-    rule:a pair     { $<lhs>=<num> <op> $<rhs>=<num> }
-    rule:a opt-pair { $<first>=<num> [ ',' $<second>=<num> ]? }
-    rule:a nums     { <num>+ % ',' }
-    proto token:a lit { <*> }
-    multi token:a lit:sym<int> { <digit>+ }
-    multi token:a lit:sym<kw>  { 'true' | 'false' }
-    multi token:a lit:sym('->') { <sym> }
-    rule:a top-lit  { <lit> }
+    rule pair     { $<lhs>=<num> <op> $<rhs>=<num> }
+    rule opt-pair { $<first>=<num> [ ',' $<second>=<num> ]? }
+    rule nums     { <num>+ % ',' }
+    proto token lit { <*> }
+    multi token lit:sym<int> { <digit>+ }
+    multi token lit:sym<kw>  { 'true' | 'false' }
+    multi token lit:sym('->') { <sym> }
+    rule top-lit  { <lit> }
 end
 
 type Lit-Val =
@@ -650,10 +653,11 @@ assert-eq (Fmt.parse.pair "3 + 4") (Ok "(3 + 4)")
 
 ;; Mutually recursive heterogeneous grammar (`expr` <-> `factor`).
 grammar Arith do
-    token:a ws     { <[\ \t]>* }
-    token:a num    { <digit>+ }
-    rule:a  factor { <num> | '(' ~ ')' <expr> }
-    rule:a  expr   { <factor>+ % '+' }
+    flags #{:a}
+    token ws     { <[\ \t]>* }
+    token num    { <digit>+ }
+    rule  factor { <num> | '(' ~ ')' <expr> }
+    rule  expr   { <factor>+ % '+' }
 end
 
 actions Arith-Eval for Arith do
@@ -698,8 +702,9 @@ assert-eq dyn-res (Ok "5|5,6|6")
             .eval_str(
                 r#"
 grammar G do
-    proto token:a lit { <*> }
-    multi token:a lit:sym<int> { <digit>+ }
+    flags #{:a}
+    proto token lit { <*> }
+    multi token lit:sym<int> { <digit>+ }
 end
 actions A for G do
     'lit:sym<int>' = ctx -> ctx.text
@@ -716,8 +721,9 @@ A
         .eval_str(
             r#"
 grammar G do
-    token:a num { <digit>+ }
-    rule:a pair { $<lhs>=<num> '+' $<rhs>=<num> }
+    flags #{:a}
+    token num { <digit>+ }
+    rule pair { $<lhs>=<num> '+' $<rhs>=<num> }
 end
 actions A for G do
     num  = ctx -> unwrap-or 0 (parse-int ctx.text)
@@ -739,7 +745,8 @@ A.parse.pair "1 + 2"
         .eval_str(
             r#"
 grammar G do
-    token:a num { <digit>+ }
+    flags #{:a}
+    token num { <digit>+ }
 end
 actions A for G do
     numm = ctx -> ctx.text
@@ -760,8 +767,9 @@ A
         .eval_str(
             r#"
 grammar G do
-    token:a num { <digit>+ }
-    rule:a pair { $<lhs>=<num> '+' $<rhs>=<num> }
+    flags #{:a}
+    token num { <digit>+ }
+    rule pair { $<lhs>=<num> '+' $<rhs>=<num> }
 end
 actions A for G do
     num  = ctx -> unwrap-or 0 (parse-int ctx.text)
@@ -788,16 +796,17 @@ fn actions_sym_lexer_isolation_and_edge_cases() {
     //    as an ordinary variable/parameter/call argument outside `actions` blocks.
     let src = r#"
 grammar Op-Lang do
-    token:a ws { <[\ \t]>* }
-    proto token:a op { <*> }
-    multi token:a op:sym<+>      { <sym> }
-    multi token:a op:sym<==>     { <sym> }
-    multi token:a op:sym('->')   { <sym> }
-    multi token:a op:sym('>=')   { <sym> }
-    multi token:a op:sym('>')    { <sym> }
-    multi token:a op:sym('a\'b') { <sym> }
-    token:a end { 'END' }
-    rule:a top { <op> $<tail>=<end> }
+    flags #{:a}
+    token ws { <[\ \t]>* }
+    proto token op { <*> }
+    multi token op:sym<+>      { <sym> }
+    multi token op:sym<==>     { <sym> }
+    multi token op:sym('->')   { <sym> }
+    multi token op:sym('>=')   { <sym> }
+    multi token op:sym('>')    { <sym> }
+    multi token op:sym('a\'b') { <sym> }
+    token end { 'END' }
+    rule top { <op> $<tail>=<end> }
 end
 
 ;; `actions` as ordinary local binding, parameter, and call argument (`f actions a for b do ... end`).
@@ -861,7 +870,8 @@ assert-eq (Op-Eval.parse.top "a'b END") (Ok "quoted:a'b|END")
     //    must NOT be mislexed as an action `:sym` LHS token (it lexes as normal tokens).
     let cont_src = r#"
 grammar G do
-    token:a a { 'a' }
+    flags #{:a}
+    token a { 'a' }
 end
 check-tag = k -> k == :sym
 actions A for G do
@@ -884,32 +894,32 @@ assert-eq (A.parse.a "a") (Ok true)
     let malformed_cases = [
         (
             "empty angle :sym<>",
-            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym<> = ctx -> ctx.text\nend\nA",
+            "grammar G do\n    flags #{:a}\n    proto token lit { <*> }\n    multi token lit:sym<int> { '1' }\nend\nactions A for G do\n    lit:sym<> = ctx -> ctx.text\nend\nA",
             "Empty `:sym<>`",
         ),
         (
             "empty single-quoted :sym('')",
-            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym('') = ctx -> ctx.text\nend\nA",
+            "grammar G do\n    flags #{:a}\n    proto token lit { <*> }\n    multi token lit:sym<int> { '1' }\nend\nactions A for G do\n    lit:sym('') = ctx -> ctx.text\nend\nA",
             "Empty `:sym('')`",
         ),
         (
             "double-quoted :sym(\"int\")",
-            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym(\"int\") = ctx -> ctx.text\nend\nA",
+            "grammar G do\n    flags #{:a}\n    proto token lit { <*> }\n    multi token lit:sym<int> { '1' }\nend\nactions A for G do\n    lit:sym(\"int\") = ctx -> ctx.text\nend\nA",
             "single-quoted raw string literal",
         ),
         (
             "unterminated angle :sym<int",
-            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym<int = ctx -> ctx.text\nend\nA",
+            "grammar G do\n    flags #{:a}\n    proto token lit { <*> }\n    multi token lit:sym<int> { '1' }\nend\nactions A for G do\n    lit:sym<int = ctx -> ctx.text\nend\nA",
             "Unterminated `:sym<...>`",
         ),
         (
             "unterminated quoted :sym('int",
-            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym('int = ctx -> ctx.text\nend\nA",
+            "grammar G do\n    flags #{:a}\n    proto token lit { <*> }\n    multi token lit:sym<int> { '1' }\nend\nactions A for G do\n    lit:sym('int = ctx -> ctx.text\nend\nA",
             "Unterminated `:sym('...')`",
         ),
         (
             "newline inside :sym('a\\nb')",
-            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym('a\nb') = ctx -> ctx.text\nend\nA",
+            "grammar G do\n    flags #{:a}\n    proto token lit { <*> }\n    multi token lit:sym<int> { '1' }\nend\nactions A for G do\n    lit:sym('a\nb') = ctx -> ctx.text\nend\nA",
             "newlines are not allowed",
         ),
     ];

@@ -40,14 +40,14 @@ pub const MAX_CSPRNG_BYTES: usize = 64 * 1024;
 /// Maximum directory entries returned by a single `Dir-List` invocation.
 pub const MAX_DIR_LIST_ENTRIES: usize = 16_384;
 
-/// Maximum directory nesting depth traversed by a single `Dir-Walk` invocation.
+/// Maximum directory nesting depth traversed by a single `Dir-Walk-Entries` / `dir-walk` invocation.
 pub const MAX_DIR_WALK_DEPTH: usize = 64;
 
-/// Maximum relative entries returned by a single `Dir-Walk` invocation.
+/// Maximum relative entries returned by a single `Dir-Walk-Entries` / `dir-walk` invocation.
 pub const MAX_DIR_WALK_ENTRIES: usize = 16_384;
 
 /// Maximum cumulative path bytes accumulated across results and queued
-/// directories in a single `Dir-Walk` invocation (4 MiB).
+/// directories in a single `Dir-Walk-Entries` / `dir-walk` invocation (4 MiB).
 pub const MAX_DIR_WALK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum password length in bytes accepted by default in `Read-Password`.
@@ -3192,10 +3192,27 @@ pub fn current_os_all_uids() -> Result<[i64; 4], String> {
     }
 }
 
+/// Converts a non-Linux 4-slot `[uid, euid, svuid, _]` tuple returned by
+/// [`current_os_all_uids`] into an [`OsUidInfo`], dropping the 4th slot and
+/// always setting `fsuid: None` because filesystem UID (`fsuid`) is a
+/// Linux-only kernel concept (never fabricated as `Some(euid)` on BSD/macOS).
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn non_linux_uid_info_from_all_uids([uid, euid, svuid, _]: [i64; 4]) -> OsUidInfo {
+    OsUidInfo {
+        uid,
+        euid,
+        svuid: Some(svuid),
+        fsuid: None,
+    }
+}
+
 /// Queries the current process real, effective, and optional saved-set /
-/// filesystem user IDs (`uid`, `euid`, `svuid`, `fsuid`), reading
+/// Linux-only filesystem user IDs (`uid`, `euid`, `svuid`, `fsuid`), reading
 /// `/proc/self/status` fork-free on Linux and invoking shell-free `ps` / `id`
 /// on non-Linux Unix without ever spoofing `uid == euid`.
+///
+/// `fsuid` is Linux-only: `Some` on Linux (from `/proc/self/status`) and
+/// always `None` on non-Linux Unix such as BSD and macOS.
 pub fn current_os_uid() -> Result<OsUidInfo, String> {
     #[cfg(target_os = "linux")]
     {
@@ -3230,13 +3247,8 @@ pub fn current_os_uid() -> Result<OsUidInfo, String> {
         use std::process::Command;
         use std::time::Duration;
 
-        if let Ok([uid, euid, svuid, _]) = current_os_all_uids() {
-            return Ok(OsUidInfo {
-                uid,
-                euid,
-                svuid: Some(svuid),
-                fsuid: None,
-            });
+        if let Ok(uids) = current_os_all_uids() {
+            return Ok(non_linux_uid_info_from_all_uids(uids));
         }
 
         // Prefer a single shell-free `ps -o ruid= -o uid= -p <pid>` invocation
@@ -4181,5 +4193,51 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn wave12e_p2_non_linux_uid_info_drops_fourth_slot_and_sets_fsuid_none() {
+        // Distinct non-zero UID slots including non-zero 4th slot: `fsuid` must stay `None`.
+        assert_eq!(
+            non_linux_uid_info_from_all_uids([1000, 2000, 3000, 4000]),
+            OsUidInfo {
+                uid: 1000,
+                euid: 2000,
+                svuid: Some(3000),
+                fsuid: None,
+            }
+        );
+        // Matching UID slots (including duplicated `euid` in slot 3): `fsuid` must stay `None`.
+        assert_eq!(
+            non_linux_uid_info_from_all_uids([1001, 1001, 1001, 1001]),
+            OsUidInfo {
+                uid: 1001,
+                euid: 1001,
+                svuid: Some(1001),
+                fsuid: None,
+            }
+        );
+        // Mixed root/non-root slots: `svuid` preserved, `fsuid` stays `None`.
+        assert_eq!(
+            non_linux_uid_info_from_all_uids([0, 500, 501, 500]),
+            OsUidInfo {
+                uid: 0,
+                euid: 500,
+                svuid: Some(501),
+                fsuid: None,
+            }
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn wave12e_p2_non_linux_current_os_uid_has_fsuid_none() {
+        let info = current_os_uid().expect("current_os_uid must succeed on non-Linux Unix");
+        assert!(info.uid >= 0 && info.euid >= 0);
+        assert!(
+            info.fsuid.is_none(),
+            "non-Linux Unix current_os_uid must return fsuid == None, got {:?}",
+            info.fsuid
+        );
     }
 }

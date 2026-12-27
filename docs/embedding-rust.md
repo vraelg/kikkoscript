@@ -113,8 +113,8 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_env_map(BTreeMap)` | `Read-Env` | Explicit synthetic environment map (never reads process env) |
 | `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File`, `Read-Bytes`, `Fs-Lstat` | Jailed root rejecting `..`, absolute paths, ancestor/final symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and oversized reads |
 | `with_dir_cap_handle(name, handle)` / `with_dir_cap_handlers()` | `Dir-Lookup`, `Dir-Caps`, and `Dir-*` | Registers an existing `UserDataHandle` (`JailedDirCap`) under `name` for typed `std.os.dir-cap` / `std.os.dir-caps` lookup without ambient lexical globals (or installs empty-registry `Dir-*` handlers via `with_dir_cap_handlers()`) |
-| `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Path-Query`, `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Sha256-Hex`, `Dir-Lstat`, `Dir-Stat`, `Dir-List`, `Dir-Walk`, `Dir-Readlink` | Registers a read-only jailed `Dir-Cap` under `name` for typed acquisition via `std.os.dir-cap` (no ambient lexical globals), supporting subdirectory attenuation (`dir-open-sub`), idempotent `dir-downgrade-ro`, streaming 64 KiB `dir-sha256-hex`, jailed symlink-following `dir-stat`, extended `Fs-Stat` (`nlink`, `dev`, `ino`, `mtime-ms`), and bounded non-following `dir-walk`; all mutating `Dir-*` effects fail closed |
-| `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects (including `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Stat`, `Dir-Walk`, `Dir-Sha256-Hex`, `Dir-Write-Bytes-Sync`) | Registers a read-write jailed `Dir-Cap` under `name` with fail-closed pinned root `(dev, ino)` verification, attenuation (`dir-open-sub`, `dir-downgrade-ro`), streaming `dir-sha256-hex`, sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` / `Dir-Write-Bytes-Sync` driven by `Write-Opts` (`0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden, optional file + parent-directory `fsync`), `Dir-Mkdir`, `Dir-Mkdir-All`, symlink-safe `Dir-Chmod` (supporting `0o000`..`0o300`), `Dir-Remove`, `Dir-Remove-All`, `Dir-Symlink`, `Dir-Readlink`, `Dir-Stat`, `Dir-Walk`, and `Dir-Rename` |
+| `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Path-Query`, `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Sha256-Hex`, `Dir-Lstat`, `Dir-Stat`, `Dir-List`, `Dir-Walk-Entries`, `Dir-Readlink` | Registers a read-only jailed `Dir-Cap` under `name` for typed acquisition via `std.os.dir-cap` (no ambient lexical globals), supporting subdirectory attenuation (`dir-open-sub`), idempotent `dir-downgrade-ro`, streaming 64 KiB `dir-sha256-hex`, jailed symlink-following `dir-stat`, extended `Fs-Stat` (`nlink`, `dev`, `ino`, `mtime-ms`), and bounded non-following `dir-walk` / `dir-walk-entries` (both via `Dir-Walk-Entries`); all mutating `Dir-*` effects fail closed |
+| `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects (including `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Stat`, `Dir-Walk-Entries`, `Dir-Sha256-Hex`, `Dir-Write-Bytes-Sync`, `Dir-Remove-Temp`) | Registers a read-write jailed `Dir-Cap` under `name` with fail-closed pinned root `(dev, ino)` verification, attenuation (`dir-open-sub`, `dir-downgrade-ro`), streaming `dir-sha256-hex`, sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` / `Dir-Write-Bytes-Sync` driven by `Write-Opts` (`0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden, optional file + parent-directory `fsync`), `Dir-Mkdir`, `Dir-Mkdir-All`, symlink-safe `Dir-Chmod` (supporting `0o000`..`0o300`), `Dir-Remove`, `Dir-Remove-All`, `Dir-Remove-Temp`, `Dir-Symlink`, `Dir-Readlink`, `Dir-Stat`, `Dir-Walk-Entries` (backing both `dir-walk` and `dir-walk-entries`), and `Dir-Rename` |
 | `with_mktemp_dir(base_dir)` / `with_mktemp_dir_max_bytes(base_dir, cap)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `Mktemp-Dir { path, dir }` |
 | `with_tcp_allowlist(["host"])` / `with_tcp_host_port_allowlist(["host:port"])` | `std.net` `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts or `(host, port)` endpoints with DNS-rebinding SSRF checks and non-blocking cooperative polling (`std.net`: `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`, `Tcp-Read`) |
 | `forbid_net()` | Denies `Tcp-*` | Explicit fail-closed override blocking all TCP effects |
@@ -194,13 +194,14 @@ let grammar = Arc::new(
     host.eval_grammar_str(
         r#"
 grammar Mini-Lang do
-    token:a kw { [ 'let' | 'in' ] <!before <alnum>> }
-    token:a num { <digit>+ }
-    token:a ident { <alpha> <alnum>* }
-    token:a bopen { '/*' }
-    token:a bclose { '*/' }
-    token:a tok { <bopen> | <kw> | <num> | <ident> | \N }
-    token:a in-comment { <bopen> | <bclose> | \N }
+    flags #{:a}
+    token kw { [ 'let' | 'in' ] <!before <alnum>> }
+    token num { <digit>+ }
+    token ident { <alpha> <alnum>* }
+    token bopen { '/*' }
+    token bclose { '*/' }
+    token tok { <bopen> | <kw> | <num> | <ident> | \N }
+    token in-comment { <bopen> | <bclose> | \N }
 end
 Mini-Lang
 "#,

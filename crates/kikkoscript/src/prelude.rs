@@ -673,7 +673,8 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                     | "json-parse-exact-strict"
                     | "json-stringify"
                     | "json-stringify-pretty"
-                    | "json-stringify-strict" => {
+                    | "json-stringify-strict"
+                    | "json-stringify-pretty-strict" => {
                         needs.json = true;
                     }
                     "ii-parse"
@@ -761,7 +762,6 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Dir-Open-Sub"
                 | "Dir-Downgrade-Ro"
                 | "Dir-Stat"
-                | "Dir-Walk"
                 | "Dir-Walk-Entry"
                 | "Dir-Walk-Entries"
                 | "Read-Environ"

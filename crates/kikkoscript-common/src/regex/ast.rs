@@ -17,7 +17,7 @@ use super::{
 };
 use crate::error::RegexCompileError;
 
-/// Adverbs controlling matching behavior (`rx:i:r:s:a{...}`, `rx:token:a{...}`, `rx:rule:a{...}`).
+/// Adverbs controlling matching behavior (`:i`, `:r`, `:s`, `:a`, `:token`, `:rule`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct RegexFlags {
     /// `:i` — case-insensitive matching (ASCII-only when `ascii` is also set).
@@ -33,25 +33,67 @@ pub struct RegexFlags {
 }
 
 impl RegexFlags {
+    /// Applies a single Raku regex adverb (`:i`, `:!i`, `:r`, `:!r`, `:s`, `:!s`,
+    /// `:a`, `:!a`, `:ascii`, `:!ascii`, `:ignorecase`, `:!ignorecase`, `:ratchet`,
+    /// `:!ratchet`, `:sigspace`, `:!sigspace`, `:token`, `:!token`, `:rule`,
+    /// `:!rule`) to `self`.
+    pub fn apply_adverb(&mut self, name: &str, negated: bool) -> Result<(), RegexCompileError> {
+        match name {
+            "i" | "ignorecase" => self.ignore_case = !negated,
+            "r" | "ratchet" | "token" => self.ratchet = !negated,
+            "s" | "sigspace" => self.sigspace = !negated,
+            "a" | "ascii" => self.ascii = !negated,
+            "rule" => {
+                self.ratchet = !negated;
+                self.sigspace = !negated;
+            }
+            other => {
+                return Err(RegexCompileError::new(format!(
+                    "Unknown regex adverb `:{}{}` (expected `:i`, `:!i`, `:r`, `:!r`, `:s`, `:!s`, `:a`, `:!a`, `:ascii`, `:!ascii`, `:ignorecase`, `:!ignorecase`, `:ratchet`, `:!ratchet`, `:sigspace`, `:!sigspace`, `:token`, `:!token`, `:rule`, or `:!rule`)",
+                    if negated { "!" } else { "" },
+                    other
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn parse_adverbs(adverbs: &str) -> Result<Self, RegexCompileError> {
         let mut flags = RegexFlags::default();
-        for part in adverbs.split(':').filter(|s| !s.is_empty()) {
-            match part {
-                "i" | "ignorecase" => flags.ignore_case = true,
-                "r" | "ratchet" | "token" => flags.ratchet = true,
-                "s" | "sigspace" => flags.sigspace = true,
-                "rule" => {
-                    flags.ratchet = true;
-                    flags.sigspace = true;
-                }
-                "a" | "ascii" => flags.ascii = true,
-                other => {
-                    return Err(RegexCompileError::new(format!(
-                        "Unknown regex adverb `:{}` (expected `:i`, `:r`, `:s`, `:a`, `:ascii`, `:token`, or `:rule`)",
-                        other
-                    )))
-                }
+        let bytes = adverbs.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            pos = super::parser::skip_ws_and_comments_from(adverbs, pos);
+            if pos >= bytes.len() {
+                break;
             }
+            if bytes[pos] != b':' {
+                return Err(RegexCompileError::new(format!(
+                    "Expected `:` before regex adverb in `{}`",
+                    adverbs
+                )));
+            }
+            pos += 1;
+            let negated = if pos < bytes.len() && bytes[pos] == b'!' {
+                pos += 1;
+                true
+            } else {
+                false
+            };
+            let start = pos;
+            while pos < bytes.len()
+                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
+            {
+                pos += 1;
+            }
+            if pos == start {
+                return Err(RegexCompileError::new(if negated {
+                    "Expected regex adverb name after `:!`".to_string()
+                } else {
+                    "Expected regex adverb name after `:`".to_string()
+                }));
+            }
+            flags.apply_adverb(&adverbs[start..pos], negated)?;
         }
         Ok(flags)
     }
@@ -630,11 +672,38 @@ pub(super) struct StandaloneCompiled {
     pub(super) compiled_bytes: usize,
 }
 
+/// Compiler-internal declaration kind for a regex compiled from a `grammar`
+/// rule body (`token`, `rule`, or `regex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GrammarRuleKind {
+    Token,
+    Rule,
+    Regex,
+}
+
+impl GrammarRuleKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::Rule => "rule",
+            Self::Regex => "regex",
+        }
+    }
+}
+
 /// Immutable compiled Raku-style regular expression (`Data::Regex`).
 #[derive(Clone)]
 pub struct RegexProgram {
     pub(super) source: String,
     pub(super) flags: RegexFlags,
+    /// Compiler-internal provenance recorded ONLY when compiled from a `grammar`
+    /// rule body (`token|rule|regex name { ... }`): stores `(rule_kind, grammar_flags)`
+    /// where `grammar_flags` is the enclosing grammar's `flags #{...}` (`ascii`,
+    /// `ignore_case`) active before in-body modifiers. `None` for ad-hoc `/.../`
+    /// regexes and `.kkb`-decoded bytecode regexes. Not part of runtime equality,
+    /// hashing, debug/display formatting, or `.kkb` v2 wire format.
+    pub(super) grammar_origin: Option<(GrammarRuleKind, RegexFlags)>,
     /// Optional `:sym<...>` / `:sym('...')` literal bound for `<sym>` inside `multi` grammar rules.
     pub(super) sym_literal: Option<String>,
     /// Declared named rule parameter list (without leading `$`, e.g., `["delim"]` for `token hclose($delim)`).
@@ -715,6 +784,29 @@ impl RegexProgram {
     #[inline]
     pub fn flags(&self) -> RegexFlags {
         self.flags
+    }
+
+    /// Stamps compiler-internal grammar-rule provenance (`rule_kind`, enclosing
+    /// grammar-level `flags #{...}`) on a regex compiled by the lexer from a
+    /// `grammar` rule body.
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_grammar_origin(
+        mut self,
+        kind: GrammarRuleKind,
+        grammar_flags: RegexFlags,
+    ) -> Self {
+        self.grammar_origin = Some((kind, grammar_flags));
+        self
+    }
+
+    /// Returns `Some((kind, grammar_flags))` if this regex was compiled from a
+    /// `grammar` rule body (`token|rule|regex name { ... }`), or `None` for
+    /// ad-hoc `/.../` literals and `.kkb`-decoded regexes.
+    #[doc(hidden)]
+    #[inline]
+    pub fn grammar_origin(&self) -> Option<(GrammarRuleKind, RegexFlags)> {
+        self.grammar_origin
     }
 
     /// Returns the optional `:sym<...>` / `:sym('...')` literal bound for `<sym>`.

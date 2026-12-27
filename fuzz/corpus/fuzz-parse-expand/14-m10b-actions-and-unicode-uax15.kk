@@ -1,16 +1,18 @@
 use std.ord.{ compare-str-nfc }
 
 grammar Lex-Base do
-    token:a ws { <[\ \t]>* }
-    token:a num { <digit>+ }
+    flags #{:a}
+    token ws { <[\ \t]>* }
+    token num { <digit>+ }
 end
 
 grammar Calc-G do
+    flags #{:a}
     ..Lex-Base
-    proto token:a term { <*> }
-    multi token:a term:sym<int> { <digit>+ }
-    multi token:a term:sym('->') { '->' }
-    rule:a TOP { <term> }
+    proto token term { <*> }
+    multi token term:sym<int> { <digit>+ }
+    multi token term:sym('->') { '->' }
+    rule TOP { <term> }
 end
 
 actions Calc-Eval for Calc-G do

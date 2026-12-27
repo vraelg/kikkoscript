@@ -399,7 +399,7 @@ impl<'a> Compiler<'a> {
             RxNode::CaptureEnd => { self.emit(Op::CaptureEnd)?; }
             RxNode::WithFlags { flags, body } => {
                 let open_pc = self.emit(Op::PushFlags { flags: *flags, end_pc: 0 })?;
-                has_cut = self.compile_node(owner_rid, body, *flags, false, true)?;
+                has_cut = self.compile_node(owner_rid, body, *flags, in_seq, true)?;
                 let end_pc = self.emit(Op::PopFlags)?;
                 self.module.ops[open_pc as usize] = Op::PushFlags { flags: *flags, end_pc };
             }

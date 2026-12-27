@@ -109,8 +109,6 @@ fn build_kk_highlight_grammar() -> Arc<CompiledGrammar> {
         ("sheredoc-open", r"'\'\'\'' '\''*"),
         ("str", r#"'"' [ <esc> | <-["\\\n]> ]* [ '"' | '\\' ]?"#),
         ("raw-str", r"'\'' [ '\\' <['\\]> | <-['\n]> ]* '\''?"),
-        ("rx-brace", r"'rx' [ ':' <alpha>+ ]* '{' [ '\\' \N | <-[}\\\n]> ]* '}'?"),
-        ("rx-slash", r"'rx' [ ':' <alpha>+ ]* '/' [ '\\' \N | <-[/\\\n]> ]* '/'?"),
         ("rx-adhoc", RX_ADHOC_PATTERN),
         ("bool", "[ 'true' | 'false' ] >> <!before '-' <alnum>>"),
         ("keyword", KEYWORD_PATTERN),
@@ -259,7 +257,7 @@ pub fn kk_rule_to_semantic_token(rule: &str) -> Option<u32> {
         | "sheredoc-body"
         | "sheredoc-close"
         | "esc" => Some(TOK_STRING),
-        "tok:sym<rx-brace>" | "tok:sym<rx-slash>" | "tok:sym<rx-adhoc>" => Some(TOK_REGEXP),
+        "tok:sym<rx-adhoc>" => Some(TOK_REGEXP),
         "tok:sym<keyword>" | "tok:sym<bool>" => Some(TOK_KEYWORD),
         "tok:sym<kw-sym>" => Some(TOK_ENUM_MEMBER),
         "tok:sym<ns-map>" => Some(TOK_NAMESPACE),
@@ -490,7 +488,7 @@ fn kk_rule_to_ansi_scope(rule: &str) -> Option<u32> {
         | "sheredoc-body"
         | "sheredoc-close" => Some(ANSI_SCOPE_STRING),
         "esc" => Some(ANSI_SCOPE_ESCAPE),
-        "tok:sym<rx-brace>" | "tok:sym<rx-slash>" | "tok:sym<rx-adhoc>" => Some(ANSI_SCOPE_REGEXP),
+        "tok:sym<rx-adhoc>" => Some(ANSI_SCOPE_REGEXP),
         "tok:sym<label>" => Some(ANSI_SCOPE_TYPE),
         "tok:sym<num-hex>"
         | "tok:sym<num-bin>"
@@ -713,7 +711,7 @@ fn kk_rule_to_html_scope(rule: &str) -> Option<u32> {
         | "sheredoc-body"
         | "sheredoc-close" => Some(HTML_SCOPE_STRING),
         "esc" => Some(HTML_SCOPE_ESCAPE),
-        "tok:sym<rx-brace>" | "tok:sym<rx-slash>" | "tok:sym<rx-adhoc>" => Some(HTML_SCOPE_REGEXP),
+        "tok:sym<rx-adhoc>" => Some(HTML_SCOPE_REGEXP),
         "tok:sym<kw-sym>" => Some(HTML_SCOPE_SYMBOL),
         "tok:sym<ns-map>" => Some(HTML_SCOPE_NAMESPACE),
         "tok:sym<label>" => Some(HTML_SCOPE_TYPE),
@@ -889,9 +887,8 @@ double = n -> do
         a = 0xFF_00 + 0b1010_0101 + 0o755 + 3.14 + 1.5e-2
         b = 1..5
         c = 10/2 + n / 2
-        re1 = rx:i:a{hello \w+}
-        re2 = rx:a/^\d+$/
-        re3 = /:i '/nix/store/' \w+/
+        re1 = /:a ^ <[0..9a..f]> ** 64 $ /
+        re2 = /:i '/nix/store/' \w+/
         s1 = "hi\n\"world\""
         s2 = 'raw\'str'
         h1 = """
@@ -993,8 +990,7 @@ end ; trailing note
         assert!(pairs.contains(&("1.5e-2", TOK_NUMBER, 0)));
         assert!(pairs.contains(&("..", TOK_OPERATOR, 0)));
         assert!(pairs.contains(&("/", TOK_OPERATOR, 0)));
-        assert!(pairs.contains(&("rx:i:a{hello \\w+}", TOK_REGEXP, 0)));
-        assert!(pairs.contains(&("rx:a/^\\d+$/", TOK_REGEXP, 0)));
+        assert!(pairs.contains(&("/:a ^ <[0..9a..f]> ** 64 $ /", TOK_REGEXP, 0)));
         assert!(pairs.contains(&("/:i '/nix/store/' \\w+/", TOK_REGEXP, 0)));
         assert!(pairs.contains(&(":std/empty-list", TOK_ENUM_MEMBER, MOD_READONLY)));
         assert!(pairs.contains(&("#:db", TOK_NAMESPACE, 0)));
@@ -1084,7 +1080,7 @@ end ; trailing note
             "heredoc = \"\"\"\n  still typing\n  no closer yet",
             "verb = '''\n  still verbatim",
             "pat = /unclosed regex\nx = 1",
-            "pat2 = rx:i{unclosed brace\ny = 2",
+            "pat2 = /:a unclosed\ny = 2",
         ] {
             let line_count = broken.split('\n').count();
             let toks = highlight_kk_range_semantic_tokens(broken, 0, line_count, None);

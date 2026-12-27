@@ -6154,3 +6154,339 @@ fn wave12d_p2_encapsulation_nested_alias_schema_conj_pos_backref_and_implicit_ca
         ev.kind == TraceEventKind::Match && ev.captures.get("digit").map(String::as_str) == Some("x")
     }));
 }
+
+#[test]
+fn wave12e_in_body_leading_mid_sequence_branch_and_group_adverbs() {
+    use super::ast::{RegexFlags, RxNode};
+    use super::compiled::CompiledGrammar;
+
+    let tok_a = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..RegexFlags::default()
+    };
+    let rule_a = RegexFlags {
+        ratchet: true,
+        sigspace: true,
+        ascii: true,
+        ..RegexFlags::default()
+    };
+
+    // 1. Leading modifiers (chained and whitespace-separated, with leading whitespace/comments)
+    //    fold cleanly into `effective_flags` and strip the folded prefix from `source`
+    //    so `Display` never duplicates adverbs.
+    let rx_lead = RegexProgram::compile("  ; header comment\n  :!a:i ; mid comment\n  :!r 'café' ", tok_a)
+        .expect("leading adverbs must compile");
+    assert!(!rx_lead.flags().ascii);
+    assert!(rx_lead.flags().ignore_case);
+    assert!(!rx_lead.flags().ratchet);
+    assert_eq!(rx_lead.source(), "'café' ");
+    assert_eq!(alloc::format!("{}", rx_lead), "/:i 'café' /");
+
+    let rx_spaced = RegexProgram::compile(" :a :i 'abc' ", RegexFlags::default())
+        .expect("whitespace-separated leading adverbs must compile");
+    assert!(rx_spaced.flags().ascii && rx_spaced.flags().ignore_case);
+    assert_eq!(rx_spaced.source(), "'abc' ");
+    assert_eq!(alloc::format!("{}", rx_spaced), "/:i:a 'abc' /");
+
+    // 2. Mid-sequence modifiers (`{ 'foo' :i 'bar' 'baz' }`, `rule` + `:!s`) do not emit
+    //    double `SigSpace` around modifier pragmas.
+    let rx_mid = RegexProgram::compile(" 'foo' :i 'bar' 'baz' ", rule_a)
+        .expect("mid-sequence :i inside rule must compile");
+    if let RxNode::Seq(items) = rx_mid.root() {
+        assert_eq!(items.len(), 3, "expected [Literal, SigSpace, WithFlags], got {:?}", items);
+        assert!(matches!(items[0], RxNode::Literal(_)));
+        assert!(matches!(items[1], RxNode::SigSpace));
+        if let RxNode::WithFlags { flags, body } = &items[2] {
+            assert!(flags.ignore_case && flags.sigspace && flags.ascii);
+            if let RxNode::Seq(inner) = body.as_ref() {
+                // Must start with `'bar'`, NOT a second `SigSpace`.
+                assert!(matches!(inner[0], RxNode::Literal(_)), "got {:?}", inner);
+                assert!(matches!(inner[1], RxNode::SigSpace), "got {:?}", inner);
+                assert!(matches!(inner[2], RxNode::Literal(_)), "got {:?}", inner);
+            } else {
+                panic!("expected Seq inside WithFlags, got {:?}", body);
+            }
+        } else {
+            panic!("expected WithFlags tail, got {:?}", items[2]);
+        }
+    } else {
+        panic!("expected Seq root, got {:?}", rx_mid.root());
+    }
+    let mut b = 100_000;
+    assert!(rx_mid.find_first("foo BAR BAZ", &mut b).unwrap().is_some());
+    assert!(rx_mid.find_first("FOO BAR BAZ", &mut b).unwrap().is_none());
+
+    // `rule` with leading `:!s` disables sigspace cleanly.
+    let rx_nosig = RegexProgram::compile(" :!s 'a' 'b' ", rule_a).expect(":!s must compile");
+    assert!(!rx_nosig.flags().sigspace);
+    assert!(rx_nosig.find_first("ab", &mut b).unwrap().is_some());
+    assert!(rx_nosig.find_first("a b", &mut b).unwrap().is_none());
+
+    // 3. Per-branch inline modifiers (`{ :a \d+ | :!a \d+ }`, `{ \d+ | :a \w+ }`, `(:i 'a' | 'b')`).
+    let rx_branch = RegexProgram::compile(" :a 'x' \\d+ | :!a 'y' \\d+ ", RegexFlags::default())
+        .expect("per-branch :a / :!a must compile");
+    assert!(rx_branch.flags().ascii);
+    assert!(rx_branch.find_first("x42", &mut b).unwrap().is_some());
+    assert!(rx_branch.find_first("x\u{0664}\u{0662}", &mut b).unwrap().is_none());
+    assert!(rx_branch.find_first("y\u{0664}\u{0662}", &mut b).unwrap().is_some());
+
+    let rx_branch2 = RegexProgram::compile(" 'x' \\d+ | :a 'y' \\d+ ", RegexFlags::default())
+        .expect("second-branch :a must compile");
+    assert!(!rx_branch2.flags().ascii);
+    assert!(rx_branch2.find_first("x\u{0664}", &mut b).unwrap().is_some());
+    assert!(rx_branch2.find_first("y4", &mut b).unwrap().is_some());
+    assert!(rx_branch2.find_first("y\u{0664}", &mut b).unwrap().is_none());
+
+    let rx_cap_group = RegexProgram::compile("(:i 'a' | 'b')", RegexFlags::default())
+        .expect("capturing group leading :i must compile");
+    let m_a = rx_cap_group.find_first("A", &mut b).unwrap().expect("match A");
+    let m_b = rx_cap_group.find_first("B", &mut b).unwrap().expect("match B");
+    assert_eq!(m_a.pos[0].as_deref(), Some("A"));
+    assert_eq!(m_b.pos[0].as_deref(), Some("B"));
+
+    // 4. Postfix ratchet quantifiers remain intact (`+:` / `*:` / `?:` / `** 2:`).
+    for pat in ["'a'+: 'b'", "'a'*: 'b'", "'a'?: 'b'", "'a' ** 2: 'b'", "'a'+: :i 'b'"] {
+        let rx = RegexProgram::compile(pat, RegexFlags::default())
+            .unwrap_or_else(|e| panic!("postfix ratchet pattern `{pat}` failed: {e}"));
+        assert!(rx.find_first("aab", &mut b).unwrap().is_some());
+    }
+
+    // 5. Unknown inline adverbs are rejected cleanly across leading, mid-seq, `[...]`, and `(...)`.
+    for bad in [
+        ":bogus 'a'",
+        ":!bogus 'a'",
+        ":! 'a'",
+        "'a' :bogus 'b'",
+        "[:bogus 'a']",
+        "(:bogus 'a')",
+        "[:! 'a']",
+    ] {
+        assert!(
+            RegexProgram::compile(bad, RegexFlags::default()).is_err(),
+            "malformed/unknown inline adverb must be rejected: {bad}"
+        );
+    }
+
+    // 6. `vm/ltm_dfa.rs::node_all_ascii_budgeted` computes `all_ascii_mode` accurately
+    //    when `[:a ...]` wraps a non-`:a` rule and when `[:!a ...]` appears inside a `:a` rule.
+    let uni = RegexFlags {
+        ratchet: true,
+        ..RegexFlags::default()
+    };
+    let mut g_uni_ascii_wrap = BTreeMap::new();
+    g_uni_ascii_wrap.insert(
+        "leaf".to_string(),
+        Arc::new(RegexProgram::compile("[:a <digit>+]", uni).unwrap()),
+    );
+    g_uni_ascii_wrap.insert(
+        "d1".to_string(),
+        Arc::new(RegexProgram::compile("<leaf>", tok_a).unwrap()),
+    );
+    g_uni_ascii_wrap.insert(
+        "d2".to_string(),
+        Arc::new(RegexProgram::compile("<d1>", tok_a).unwrap()),
+    );
+    g_uni_ascii_wrap.insert(
+        "d3".to_string(),
+        Arc::new(RegexProgram::compile("<d2>", tok_a).unwrap()),
+    );
+    g_uni_ascii_wrap.insert(
+        "d4".to_string(),
+        Arc::new(RegexProgram::compile("<d3>", tok_a).unwrap()),
+    );
+    g_uni_ascii_wrap.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("<d4> | 'x'", tok_a).unwrap()),
+    );
+    let cg_wrap = CompiledGrammar::compile(g_uni_ascii_wrap).expect("compile wrapped ascii grammar");
+    assert!(
+        cg_wrap
+            .bytecode
+            .ltm_dfas
+            .first()
+            .expect("expected compiled LTM-DFA")
+            .all_ascii_mode,
+        "[:a <digit>+] inside non-:a rule must compute all_ascii_mode == true"
+    );
+
+    // 7. Standalone `/:a ^ <[0..9a..f]> ** 64 $ /` compiles via `compile_with_inline_adverbs`.
+    let sha_rx = RegexProgram::compile_with_inline_adverbs(":a ^ <[0..9a..f]> ** 64 $ ")
+        .expect("sha256 regex must compile");
+    assert!(sha_rx.flags().ascii);
+    let good_hex = "0123456789abcdef".repeat(4);
+    let short_hex = "0123456789abcdef".repeat(3);
+    let bad_uni_hex = format!("{}\u{0660}", "0".repeat(63));
+    assert!(sha_rx.find_first(&good_hex, &mut b).unwrap().is_some());
+    assert!(sha_rx.find_first(&short_hex, &mut b).unwrap().is_none());
+    assert!(sha_rx.find_first(&bad_uni_hex, &mut b).unwrap().is_none());
+}
+
+#[test]
+fn wave12e_pass2_regex_adverb_dos_empty_sigspace_ratchet_lookaround_and_comments() {
+    use super::ast::RegexFlags;
+    use super::program::{split_inline_regex_adverbs, MAX_REGEX_PATTERN_BYTES};
+
+    let mut b = 100_000usize;
+
+    // 1. `RegexFlags::parse_adverbs` skips `;` line comments and Unicode whitespace
+    //    identically to `split_inline_regex_adverbs`.
+    let raw_commented = "; leading note\n :a ; mid comment\n :i\u{00A0}:s 'ok'";
+    let (adv_slice, rest_slice) = split_inline_regex_adverbs(raw_commented);
+    assert_eq!(rest_slice, "'ok'");
+    let parsed_adv = RegexFlags::parse_adverbs(adv_slice)
+        .expect("parse_adverbs must handle comments and Unicode whitespace");
+    assert!(parsed_adv.ascii && parsed_adv.ignore_case && parsed_adv.sigspace && !parsed_adv.ratchet);
+    let trail_comment = RegexFlags::parse_adverbs("; header\n :a ; trailing")
+        .expect("parse_adverbs must handle leading and trailing comments");
+    assert!(trail_comment.ascii && !trail_comment.ignore_case);
+
+    // 2. DoS bounds: patterns exceeding `MAX_REGEX_PATTERN_BYTES` fail cleanly, and
+    //    > 64 alternating mid-sequence modifiers hit `MAX_RX_PARSE_DEPTH` without stack overflow.
+    let over_pat = format!(":a :i {}", "'a'".repeat(MAX_REGEX_PATTERN_BYTES / 3 + 10));
+    assert!(over_pat.len() > MAX_REGEX_PATTERN_BYTES);
+    assert!(RegexProgram::compile_with_inline_adverbs(&over_pat).is_err());
+    assert!(RegexProgram::compile(&over_pat, RegexFlags::default()).is_err());
+
+    let deep_mods = ":i 'a' :!i 'a' ".repeat(40);
+    let depth_err = RegexProgram::compile(&deep_mods, RegexFlags::default())
+        .expect_err("deeply alternating mid-sequence modifiers must hit MAX_RX_PARSE_DEPTH");
+    assert!(
+        depth_err.to_string().contains("maximum parser depth"),
+        "unexpected error: {depth_err}"
+    );
+
+    // 3. Empty-body modifiers (`:a` and `[:a]`) compile cleanly and match empty string.
+    let empty_top = RegexProgram::compile(" :a ", RegexFlags::default())
+        .expect("empty body after leading :a must compile");
+    assert!(empty_top.flags().ascii);
+    assert_eq!(empty_top.find_first("abc", &mut b).unwrap().unwrap().text, "");
+
+    let empty_grp = RegexProgram::compile("[:a]", RegexFlags::default())
+        .expect("empty bracket group with :a must compile");
+    assert_eq!(empty_grp.find_first("abc", &mut b).unwrap().unwrap().text, "");
+
+    // 4. Sigspace transitions (`token { 'a' :s 'b' 'c' }` and `rule { 'a' :i 'b' :!i 'c' }`).
+    let tok_flags = RegexFlags {
+        ratchet: true,
+        ..RegexFlags::default()
+    };
+    let sig_on = RegexProgram::compile(" 'a' :s 'b' 'c' ", tok_flags)
+        .expect("token enabling :s mid-sequence must compile");
+    assert!(sig_on.find_first("a b c", &mut b).unwrap().is_some());
+    assert!(sig_on.find_first("a   b\tc", &mut b).unwrap().is_some());
+    assert!(sig_on.find_first("ab c", &mut b).unwrap().is_none());
+    assert!(sig_on.find_first("a bc", &mut b).unwrap().is_none());
+
+    let rule_flags = RegexFlags {
+        ratchet: true,
+        sigspace: true,
+        ..RegexFlags::default()
+    };
+    let rule_toggle = RegexProgram::compile(" 'a' :i 'b' :!i 'c' ", rule_flags)
+        .expect("rule toggling :i and :!i mid-sequence must compile");
+    assert!(rule_toggle.find_first("a B c", &mut b).unwrap().is_some());
+    assert!(rule_toggle.find_first("A B c", &mut b).unwrap().is_none());
+    assert!(rule_toggle.find_first("a B C", &mut b).unwrap().is_none());
+
+    // 5. Quantifiers followed by space + inline modifier (`'a'+ :a 'b'`, `'a' ** 2 :a 'b'`)
+    //    preserve `:a` as an inline modifier rather than misparsing `:` as postfix ratchet.
+    let q_plus_mod = RegexProgram::compile("'a'+ :a \\d+", RegexFlags::default())
+        .expect("'a'+ :a \\d+ must compile");
+    assert!(q_plus_mod.find_first("aa42", &mut b).unwrap().is_some());
+    assert!(q_plus_mod.find_first("aa\u{0664}\u{0662}", &mut b).unwrap().is_none());
+
+    let q_range_mod = RegexProgram::compile("'a' ** 2 :a \\d+", RegexFlags::default())
+        .expect("'a' ** 2 :a \\d+ must compile");
+    assert!(q_range_mod.find_first("aa42", &mut b).unwrap().is_some());
+    assert!(q_range_mod.find_first("aa\u{0664}\u{0662}", &mut b).unwrap().is_none());
+
+    let q_plus_lit = RegexProgram::compile("'a'+ :a 'b'", RegexFlags::default())
+        .expect("'a'+ :a 'b' must compile");
+    assert!(q_plus_lit.find_first("aab", &mut b).unwrap().is_some());
+
+    let q_range_lit = RegexProgram::compile("'a' ** 2 :a 'b'", RegexFlags::default())
+        .expect("'a' ** 2 :a 'b' must compile");
+    assert!(q_range_lit.find_first("aab", &mut b).unwrap().is_some());
+
+    // And attached postfix ratchet `+:`, `** 2:` still works cleanly.
+    let q_ratchet = RegexProgram::compile("'a' ** 2: :a \\d+", RegexFlags::default())
+        .expect("'a' ** 2: :a \\d+ must compile");
+    assert!(q_ratchet.find_first("aa9", &mut b).unwrap().is_some());
+    assert!(q_ratchet.find_first("aa\u{0669}", &mut b).unwrap().is_none());
+
+    // 6. Lookaround leading modifiers apply across the entire `|` alternation inside
+    //    `<?before ...>`, `<!before ...>`, `<?after ...>`, and `<!after ...>` without
+    //    leaking flags outside the lookaround.
+    let la_pos = RegexProgram::compile("^ <?before :a \\d+ | \\w+> .+", RegexFlags::default())
+        .expect("positive lookahead leading :a must compile");
+    assert!(la_pos.find_first("123", &mut b).unwrap().is_some());
+    assert!(la_pos.find_first("abc", &mut b).unwrap().is_some());
+    assert!(la_pos.find_first("\u{0661}\u{0662}", &mut b).unwrap().is_none());
+    assert!(la_pos.find_first("привет", &mut b).unwrap().is_none());
+
+    let la_neg = RegexProgram::compile("^ <!before :a \\d+ | \\w+> .+", RegexFlags::default())
+        .expect("negative lookahead leading :a must compile");
+    assert!(la_neg.find_first("123", &mut b).unwrap().is_none());
+    assert!(la_neg.find_first("abc", &mut b).unwrap().is_none());
+    assert!(la_neg.find_first("\u{0661}\u{0662}", &mut b).unwrap().is_some());
+    assert!(la_neg.find_first("привет", &mut b).unwrap().is_some());
+
+    let lb_pos = RegexProgram::compile("<?after :a \\d | \\w> '!'", RegexFlags::default())
+        .expect("positive lookbehind leading :a must compile");
+    assert!(lb_pos.find_first("7!", &mut b).unwrap().is_some());
+    assert!(lb_pos.find_first("z!", &mut b).unwrap().is_some());
+    assert!(lb_pos.find_first("\u{0667}!", &mut b).unwrap().is_none());
+    assert!(lb_pos.find_first("я!", &mut b).unwrap().is_none());
+
+    let lb_neg = RegexProgram::compile("<!after :a \\d | \\w> '!'", RegexFlags::default())
+        .expect("negative lookbehind leading :a must compile");
+    assert!(lb_neg.find_first("7!", &mut b).unwrap().is_none());
+    assert!(lb_neg.find_first("z!", &mut b).unwrap().is_none());
+    assert!(lb_neg.find_first("\u{0667}!", &mut b).unwrap().is_some());
+    assert!(lb_neg.find_first("я!", &mut b).unwrap().is_some());
+
+    // Lookaround leading `:i` applies to both branches without leaking outside.
+    let la_ci = RegexProgram::compile("^ <?before :i 'ab' | 'cd'> .. 'x'", RegexFlags::default())
+        .expect("lookahead leading :i must compile");
+    assert!(la_ci.find_first("ABx", &mut b).unwrap().is_some());
+    assert!(la_ci.find_first("CDx", &mut b).unwrap().is_some());
+    assert!(la_ci.find_first("CDX", &mut b).unwrap().is_none());
+
+    // 7. Mid-sequence `:s` followed by trailing whitespace at sequence boundary (`/'a' :s /`)
+    //    emits trailing `SigSpace` identically to `/:s 'a' /`, and respects `:a` when toggled.
+    let rx_lead_s = RegexProgram::compile(":s 'a' ", RegexFlags::default())
+        .expect("leading :s with trailing ws must compile");
+    let rx_trail_s = RegexProgram::compile("'a' :s ", RegexFlags::default())
+        .expect("mid-seq :s at boundary with trailing ws must compile");
+    assert_eq!(rx_trail_s.root(), rx_lead_s.root());
+    let m_lead = rx_lead_s.find_first("a ", &mut b).unwrap().expect("lead :s matches 'a '");
+    let m_trail = rx_trail_s.find_first("a ", &mut b).unwrap().expect("trail :s matches 'a '");
+    assert_eq!(m_trail.text, m_lead.text);
+    assert_eq!(m_trail.text, "a ");
+
+    let rx_trail_sa = RegexProgram::compile("'a' :s :a ", RegexFlags::default())
+        .expect("mid-seq :s :a at boundary with trailing ws must compile");
+    let m_sa_ascii = rx_trail_sa
+        .find_first("a ", &mut b)
+        .unwrap()
+        .expect("trail :s :a matches 'a '");
+    assert_eq!(m_sa_ascii.text, "a ");
+    let m_sa_nbsp = rx_trail_sa
+        .find_first("a\u{00A0}", &mut b)
+        .unwrap()
+        .expect("trail :s :a matches 'a' without consuming NBSP");
+    assert_eq!(m_sa_nbsp.text, "a");
+
+    // 8. Mid-sequence modifiers before `::` and `:::` propagate `in_seq` so commits cut
+    //    alternations and rules instead of degrading into no-op BareCommit instructions.
+    let rx_cut_alt = RegexProgram::compile("[ 'a' :i :: || 'a' 'y' ] $", RegexFlags::default())
+        .expect("mid-seq :i :: must compile");
+    let rx_cut_rule = RegexProgram::compile("[ 'a' :i ::: || 'a' 'y' ] $", RegexFlags::default())
+        .expect("mid-seq :i ::: must compile");
+    assert!(rx_cut_alt.find_first("ay", &mut b).unwrap().is_none());
+    assert!(rx_cut_rule.find_first("ay", &mut b).unwrap().is_none());
+    assert!(rx_cut_alt.find_first("a", &mut b).unwrap().is_some());
+    assert!(rx_cut_rule.find_first("a", &mut b).unwrap().is_some());
+    assert!(rx_cut_alt.find_first("A", &mut b).unwrap().is_none());
+}

@@ -740,10 +740,10 @@ end
     //    Build a moderately sized grammar (40 distinct rules) so `compiled_bytes` is
     //    well above half of the remaining memory budget after boot, while still fitting
     //    inside the fiber budget.
-    let mut many_rules_src = String::from("grammar Big-G do\n");
+    let mut many_rules_src = String::from("grammar Big-G do\n    flags #{:a}\n");
     for i in 0..48 {
         many_rules_src.push_str(&format!(
-            "    token:a r{} {{ 'tok_{}_' <digit>+ | 'alt_{}_' <alpha>+ }}\n",
+            "    token r{} {{ 'tok_{}_' <digit>+ | 'alt_{}_' <alpha>+ }}\n",
             i, i, i
         ));
     }

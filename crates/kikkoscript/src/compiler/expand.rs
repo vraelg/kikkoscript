@@ -60,6 +60,91 @@ fn fresh_module_id() -> usize {
     NEXT_MACRO_MODULE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Returns `true` when `prev_slice` ends at `=` belonging to an enclosing
+/// `if-let <pat> = <expr> do` or `when-match <pat> = <expr> do` header.
+fn eq_belongs_to_conditional_bind_tt(prev_slice: &[Spanned<TokenTree>]) -> bool {
+    let mut i = prev_slice.len().saturating_sub(1);
+    while i > 0 {
+        i -= 1;
+        match &prev_slice[i].item {
+            TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "->" | "=>" | ",") => {
+                return false;
+            }
+            TokenTree::Iden(kw) => {
+                let prev_is_dot = i > 0
+                    && matches!(&prev_slice[i - 1].item, TokenTree::Op(op, _) if op == ".");
+                if !prev_is_dot {
+                    if matches!(kw.as_str(), "if-let" | "when-match") {
+                        return true;
+                    }
+                    if matches!(kw.as_str(), "do" | "else") {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Mirrors `Lexer::is_grammar_header`: returns `true` only when `prev_slice`
+/// places `grammar [Name] do ... end` in a valid expression-start position
+/// (never after `.`, `if`, `match`, `while`, `for`, `in`, `if-let`/`when-match`
+/// `=`, or an arbitrary call-head identifier like `f grammar do`).
+fn prev_allows_grammar_header(prev_slice: &[Spanned<TokenTree>], in_brace: bool) -> bool {
+    let Some(prev) = prev_slice.last() else {
+        return true;
+    };
+    match &prev.item {
+        TokenTree::Op(op, _) => match op.as_str() {
+            "=" => !eq_belongs_to_conditional_bind_tt(prev_slice),
+            ":=" | "->" | "=>" | "," | ".." => true,
+            _ => false,
+        },
+        TokenTree::Iden(kw) => {
+            let prev_prev_is_dot = prev_slice.len() >= 2
+                && matches!(
+                    &prev_slice[prev_slice.len() - 2].item,
+                    TokenTree::Op(op, _) if op == "."
+                );
+            !prev_prev_is_dot && matches!(kw.as_str(), "do" | "else" | "defer")
+        }
+        TokenTree::Lit(_) if in_brace => {
+            prev_slice.len() == 1
+                || matches!(
+                    &prev_slice[prev_slice.len() - 2].item,
+                    TokenTree::Op(op, _) if op == ","
+                )
+        }
+        _ => false,
+    }
+}
+
+fn grammar_block_offset(
+    prev_tokens: &[Spanned<TokenTree>],
+    cur: Option<&TokenTree>,
+    next1: Option<&TokenTree>,
+    next2: Option<&TokenTree>,
+    in_brace: bool,
+) -> Option<usize> {
+    if !matches!(cur, Some(TokenTree::Iden(kw)) if kw == "grammar") {
+        return None;
+    }
+    if !prev_allows_grammar_header(prev_tokens, in_brace) {
+        return None;
+    }
+    match next1 {
+        Some(TokenTree::Block(_)) => Some(1),
+        Some(TokenTree::Label(_) | TokenTree::Iden(_))
+            if matches!(next2, Some(TokenTree::Block(_))) =>
+        {
+            Some(2)
+        }
+        _ => None,
+    }
+}
+
 /// Maximum nested macro expansion depth before failing with a compile error.
 const MAX_EXPANSION_DEPTH: usize = 64;
 /// Maximum total macro definitions and invocations per compilation unit.
@@ -717,7 +802,7 @@ impl<'a> ExpanderState<'a> {
             if tokens.is_empty() {
                 continue;
             }
-            let walked = self.expand_inline_macros(tokens, &line_span, depth)?;
+            let walked = self.expand_inline_macros_in(tokens, &line_span, depth, true)?;
             out_lines.push(Spanned::new(walked, line_span));
         }
         Ok(out_lines)
@@ -1561,6 +1646,79 @@ impl<'a> ExpanderState<'a> {
         Ok(out)
     }
 
+    /// Expands a `grammar [Name] do ... end` body block without allowing local
+    /// macros (such as `macro flags = ...` or `macro token = ...`) to hijack
+    /// `flags #{...}` or `token`/`rule`/`regex` declarations, while still
+    /// expanding expressions inside `..Base` spreads normally.
+    #[inline(never)]
+    fn expand_grammar_block(
+        &mut self,
+        lines: Vec<Spanned<TokenTrees>>,
+        block_span: Span,
+        depth: usize,
+    ) -> Result<Spanned<TokenTree>, Syntax> {
+        if self.tree_depth >= MAX_TREE_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Maximum structural nesting depth ({}) exceeded during macro expansion",
+                    MAX_TREE_DEPTH
+                ),
+                &block_span,
+            ));
+        }
+        self.tree_depth += 1;
+        let res = (|| {
+            let mut out_lines = Vec::with_capacity(lines.len());
+            for line in lines {
+                let Spanned {
+                    item: tokens,
+                    span: line_span,
+                } = line;
+                if tokens.is_empty() {
+                    continue;
+                }
+                match &tokens[0].item {
+                    TokenTree::Iden(kw)
+                        if matches!(
+                            kw.as_str(),
+                            "flags" | "proto" | "multi" | "token" | "rule" | "regex"
+                        ) =>
+                    {
+                        out_lines.push(Spanned::new(tokens, line_span));
+                    }
+                    TokenTree::Op(op, _) if op == ".." => {
+                        if tokens.len() <= 1 {
+                            out_lines.push(Spanned::new(tokens, line_span));
+                        } else {
+                            let mut iter = tokens.into_iter();
+                            let spread_tok = iter.next().unwrap();
+                            let rest: TokenTrees = iter.collect();
+                            let rest_span =
+                                Spanned::build(&rest).unwrap_or_else(|| line_span.clone());
+                            let expanded_rest = if let Some(mac_line) =
+                                self.expand_block_try_head_macro(&rest, &rest_span, depth)?
+                            {
+                                mac_line.item
+                            } else {
+                                self.expand_inline_macros(rest, &rest_span, depth)?
+                            };
+                            let mut rebuilt = Vec::with_capacity(1 + expanded_rest.len());
+                            rebuilt.push(spread_tok);
+                            rebuilt.extend(expanded_rest);
+                            out_lines.push(Spanned::new(rebuilt, line_span));
+                        }
+                    }
+                    _ => {
+                        out_lines.push(Spanned::new(tokens, line_span));
+                    }
+                }
+            }
+            Ok(Spanned::new(TokenTree::Block(out_lines), block_span))
+        })();
+        self.tree_depth -= 1;
+        res
+    }
+
     /// Lowers `quote do ... end` / `quote { ... }` templates and expands
     /// unambiguous inline macros within a token sequence:
     /// - `if <macro> <args...> do ... end` and match guards `| pat if <macro> <args...> -> ...`
@@ -1574,6 +1732,16 @@ impl<'a> ExpanderState<'a> {
         tokens: TokenTrees,
         line_span: &Span,
         depth: usize,
+    ) -> Result<TokenTrees, Syntax> {
+        self.expand_inline_macros_in(tokens, line_span, depth, false)
+    }
+
+    fn expand_inline_macros_in(
+        &mut self,
+        tokens: TokenTrees,
+        line_span: &Span,
+        depth: usize,
+        in_brace: bool,
     ) -> Result<TokenTrees, Syntax> {
         let lowered = self.lower_quotes_in_tokens(tokens)?;
         // Fast path: when no token in this sequence can trigger an inline
@@ -1593,9 +1761,45 @@ impl<'a> ExpanderState<'a> {
             {
                 return Ok(lowered);
             }
+            let has_grammar_kw = lowered
+                .iter()
+                .any(|tok| matches!(&tok.item, TokenTree::Iden(s) if s == "grammar"));
+            if !has_grammar_kw {
+                let mut out = Vec::with_capacity(lowered.len());
+                for tok in lowered {
+                    out.push(self.walk(tok, depth)?);
+                }
+                return Ok(out);
+            }
             let mut out = Vec::with_capacity(lowered.len());
-            for tok in lowered {
+            let mut slots: Vec<Option<Spanned<TokenTree>>> =
+                lowered.into_iter().map(Some).collect();
+            let mut i = 0;
+            while i < slots.len() {
+                if let Some(b_off) = grammar_block_offset(
+                    &out,
+                    slots[i].as_ref().map(|t| &t.item),
+                    slots.get(i + 1).and_then(|o| o.as_ref()).map(|t| &t.item),
+                    slots.get(i + 2).and_then(|o| o.as_ref()).map(|t| &t.item),
+                    in_brace,
+                ) {
+                    let b_idx = i + b_off;
+                    out.push(slots[i].take().unwrap());
+                    if b_off == 2 {
+                        out.push(slots[i + 1].take().unwrap());
+                    }
+                    let block_tok = slots[b_idx].take().unwrap();
+                    let block_lines = match block_tok.item.into_parts() {
+                        crate::construct::token::TokenTreeParts::Block(ls) => ls,
+                        _ => unreachable!(),
+                    };
+                    out.push(self.expand_grammar_block(block_lines, block_tok.span, depth)?);
+                    i = b_idx + 1;
+                    continue;
+                }
+                let tok = slots[i].take().unwrap();
                 out.push(self.walk(tok, depth)?);
+                i += 1;
             }
             return Ok(out);
         }
@@ -1604,6 +1808,7 @@ impl<'a> ExpanderState<'a> {
             lowered,
             line_span,
             depth,
+            in_brace,
             &mut pushed_lambda_scopes,
         );
         for _ in 0..pushed_lambda_scopes {
@@ -1839,6 +2044,7 @@ impl<'a> ExpanderState<'a> {
         lowered: TokenTrees,
         line_span: &Span,
         depth: usize,
+        in_brace: bool,
         pushed_lambda_scopes: &mut usize,
     ) -> Result<TokenTrees, Syntax> {
         let mut out = Vec::with_capacity(lowered.len());
@@ -1968,6 +2174,28 @@ impl<'a> ExpanderState<'a> {
                 if let Some(prev_op) = prev_infix_op {
                     self.check_inline_infix_macro_err(&lowered, i, prev_op)?;
                 }
+            }
+
+            if let Some(b_off) = grammar_block_offset(
+                &out,
+                lowered.get(i).map(|t| &t.item),
+                lowered.get(i + 1).map(|t| &t.item),
+                lowered.get(i + 2).map(|t| &t.item),
+                in_brace,
+            ) {
+                let b_idx = i + b_off;
+                out.push(lowered[i].clone());
+                if b_off == 2 {
+                    out.push(lowered[i + 1].clone());
+                }
+                let block_tok = lowered[b_idx].clone();
+                let block_lines = match block_tok.item.into_parts() {
+                    crate::construct::token::TokenTreeParts::Block(ls) => ls,
+                    _ => unreachable!(),
+                };
+                out.push(self.expand_grammar_block(block_lines, block_tok.span, depth)?);
+                i = b_idx + 1;
+                continue;
             }
 
             out.push(self.walk(lowered[i].clone(), depth)?);
@@ -4703,7 +4931,13 @@ fn find_block_terminated_end(
                     expr_start = k + 1;
                 }
             }
-            TokenTree::Iden(s) if !prev_is_dot => {
+            TokenTree::Iden(s)
+                if !prev_is_dot
+                    && !matches!(
+                        tokens.get(k + 1).map(|t| &t.item),
+                        Some(TokenTree::Op(op, _)) if op == "=" || op == "::"
+                    ) =>
+            {
                 let in_bind_before_eq =
                     matches!(inner.last(), Some(MacroInnerOwner::BindBeforeEq))
                         || (inner.is_empty() && waiting_eq);

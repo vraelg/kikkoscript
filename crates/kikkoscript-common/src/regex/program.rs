@@ -1,4 +1,5 @@
 use alloc::{
+    borrow::Cow,
     boxed::Box,
     collections::BTreeSet,
     format,
@@ -15,7 +16,7 @@ use super::{
         RegexProgram, StandaloneCompiled,
     },
     compiled::compute_standalone_first_set,
-    parser::{PosSlotMask, RxParser},
+    parser::{parse_leading_regex_adverbs, skip_ws_and_comments_from, PosSlotMask, RxParser},
     types::{RegexMatch, RegexRuntimeError},
     vm::{
         advance_to_first_set_candidate,
@@ -45,33 +46,47 @@ impl<'a> StandaloneModule<'a> {
 
 // -----------------------------------------------------------------------------
 
-/// Splits optional leading inline regex adverbs (`:i`, `:a`, `:r`, `:s`,
-/// `:token`, `:rule`, `:ascii`, `:ignorecase`) from a regex pattern body
-/// (e.g., `":i:a cat"` -> `(":i:a", "cat")`). Only treats a leading `:word`
-/// token as an adverb if followed by `:`, whitespace, or end-of-string.
+/// Splits optional leading inline regex adverbs (`:i`, `:!i`, `:a`, `:!a`, `:r`,
+/// `:!r`, `:s`, `:!s`, `:token`, `:!token`, `:rule`, `:!rule`, `:ascii`, `:!ascii`,
+/// `:ignorecase`, `:!ignorecase`, chained `:a:i` or whitespace-separated `:a :i`)
+/// from a regex pattern body (e.g., `":i:a cat"` -> `(":i:a", "cat")`).
 pub fn split_inline_regex_adverbs(body: &str) -> (&str, &str) {
-    let trimmed = body.trim_start_matches([' ', '\t']);
-    let bytes = trimmed.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() && bytes[pos] == b':' {
-        let mut j = pos + 1;
-        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+    let bytes = body.as_bytes();
+    let adv_start = skip_ws_and_comments_from(body, 0);
+    let mut pos = adv_start;
+    let mut adv_end = adv_start;
+    let mut found_any = false;
+    loop {
+        let p = if found_any {
+            skip_ws_and_comments_from(body, pos)
+        } else {
+            pos
+        };
+        if p >= bytes.len() || bytes[p] != b':' || body[p..].starts_with("::") {
+            break;
+        }
+        let mut j = p + 1;
+        if j < bytes.len() && bytes[j] == b'!' {
             j += 1;
         }
-        if j == pos + 1 {
+        let name_start = j;
+        if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+        }
+        if j == name_start {
             break;
         }
-        if j < bytes.len() && bytes[j] != b':' && !bytes[j].is_ascii_whitespace() {
-            break;
-        }
+        found_any = true;
         pos = j;
+        adv_end = j;
     }
-    if pos == 0 {
+    if !found_any {
         ("", body)
     } else {
-        let adv = &trimmed[..pos];
-        let rest = trimmed[pos..].trim_start_matches([' ', '\t']);
-        (adv, rest)
+        let rest_start = skip_ws_and_comments_from(body, adv_end);
+        (&body[adv_start..adv_end], &body[rest_start..])
     }
 }
 
@@ -96,10 +111,12 @@ impl RegexProgram {
                 MAX_REGEX_PATTERN_BYTES
             )));
         }
-        let normalized = raw.replace("\r\n", "\n");
-        let (adverbs_str, pattern_slice) = split_inline_regex_adverbs(&normalized);
-        let flags = RegexFlags::parse_adverbs(adverbs_str)?;
-        Self::compile(pattern_slice, flags)
+        let normalized: Cow<'_, str> = if raw.contains("\r\n") {
+            Cow::Owned(raw.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        Self::compile(&normalized, RegexFlags::default())
     }
 
     /// Parses and compiles a Raku-style regex pattern with optional `:sym<...>`
@@ -131,6 +148,13 @@ impl RegexProgram {
         sym_literal: Option<&str>,
         params: &[String],
     ) -> Result<Self, RegexCompileError> {
+        if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+            return Err(RegexCompileError::new(format!(
+                "Regex pattern length ({} bytes) exceeds maximum limit ({} bytes)",
+                pattern.len(),
+                MAX_REGEX_PATTERN_BYTES
+            )));
+        }
         if params.len() > 32 {
             return Err(RegexCompileError::new(
                 "Grammar rule declares more than 32 parameters".to_string(),
@@ -150,10 +174,12 @@ impl RegexProgram {
                 )));
             }
         }
+        let (effective_flags, effective_source) =
+            parse_leading_regex_adverbs(pattern, flags).map_err(RegexCompileError::new)?;
         let mut parser = RxParser {
-            src: pattern,
+            src: effective_source,
             pos: 0,
-            flags,
+            flags: effective_flags,
             depth: 0,
             sym_literal,
             params,
@@ -188,8 +214,9 @@ impl RegexProgram {
         let has_lookahead = node_has_lookahead(&root);
         let can_cache_standalone = params.is_empty() && !has_proto_dispatch && !has_subrules;
         let mut prog = RegexProgram {
-            source: pattern.to_string(),
-            flags,
+            source: effective_source.to_string(),
+            flags: effective_flags,
+            grammar_origin: None,
             sym_literal: sym_literal.map(str::to_string),
             params: params.to_vec(),
             has_backrefs,

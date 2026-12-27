@@ -554,7 +554,7 @@ impl Unifier {
                 let json_ty = self.named_or_fresh("Json");
                 pure_fn(self, json_ty, Ty::String)
             }
-            Builtin::JsonStringifyStrict => {
+            Builtin::JsonStringifyStrict | Builtin::JsonStringifyPrettyStrict => {
                 let json_ty = self.named_or_fresh("Json");
                 let res = self.result_ty(Ty::String, Ty::String);
                 pure_fn(self, json_ty, res)

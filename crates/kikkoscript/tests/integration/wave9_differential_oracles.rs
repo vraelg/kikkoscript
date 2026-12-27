@@ -225,14 +225,16 @@ fn valid_kk_program_strategy() -> impl Strategy<Value = String> {
                 // Milestones 10a-10b: grammar spread, actions, Unicode 17.0 UAX #15, struct-variant ADTs
                 Just(format!(
                     "{ind}grammar Base-G do{cmt}\n\
-                     {ind}  token:a num {{ <digit>+ }}\n\
+                     {ind}  flags #{{:a}}\n\
+                     {ind}  token num {{ <digit>+ }}\n\
                      {ind}end\n\
                      {ind}grammar Eval-G do\n\
+                     {ind}  flags #{{:a}}\n\
                      {ind}  ..Base-G\n\
-                     {ind}  proto token:a lit {{ <*> }}\n\
-                     {ind}  multi token:a lit:sym<int> {{ <digit>+ }}\n\
-                     {ind}  multi token:a lit:sym('->') {{ '->' }}\n\
-                     {ind}  rule:a TOP {{ <lit> }}\n\
+                     {ind}  proto token lit {{ <*> }}\n\
+                     {ind}  multi token lit:sym<int> {{ <digit>+ }}\n\
+                     {ind}  multi token lit:sym('->') {{ '->' }}\n\
+                     {ind}  rule TOP {{ <lit> }}\n\
                      {ind}end\n\
                      {ind}actions Eval-A for Eval-G do\n\
                      {ind}  lit:sym<int> = ctx -> result-or 0 (parse-int ctx.text)\n\
@@ -452,7 +454,8 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
                     "a",
                     "@pub { Base-G }\n\
                      grammar Base-G do\n\
-                         token:a num { <digit>+ }\n\
+                         flags #{:a}\n\
+                         token num { <digit>+ }\n\
                      end\n",
                 ),
                 (
@@ -460,11 +463,12 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
                     "@pub { Calc-A }\n\
                      use a.{ Base-G }\n\
                      grammar Calc-G do\n\
+                         flags #{:a}\n\
                          ..Base-G\n\
-                         proto token:a lit { <*> }\n\
-                         multi token:a lit:sym<int> { <digit>+ }\n\
-                         multi token:a lit:sym('->') { '->' }\n\
-                         rule:a TOP { <lit> }\n\
+                         proto token lit { <*> }\n\
+                         multi token lit:sym<int> { <digit>+ }\n\
+                         multi token lit:sym('->') { '->' }\n\
+                         rule TOP { <lit> }\n\
                      end\n\
                      actions Calc-A for Calc-G do\n\
                          lit:sym<int> = ctx -> result-or 0 (parse-int ctx.text)\n\
@@ -4363,8 +4367,8 @@ end
     ));
 
     // --- R3-L1: `:i` `eq_param_strings_budgeted` single budgeted ASCII loop ---
-    let big_lhs = "a".repeat(65_536);
-    let big_rhs = "A".repeat(65_536);
+    let big_lhs = "a".repeat(65_500);
+    let big_rhs = "A".repeat(65_500);
     let mut g_l1 = BTreeMap::new();
     let ci_flags = RegexFlags {
         ignore_case: true,

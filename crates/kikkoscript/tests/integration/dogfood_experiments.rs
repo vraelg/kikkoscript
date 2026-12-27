@@ -963,18 +963,19 @@ is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 
 ;; 2. Composable grammars + `..base` spread composition + pure `Actions`
 grammar base-grammar do
-    regex:s pair {
+    regex pair {
+        :s
         ; Comments and insignificant whitespace work just like Raku
         $<k>=<ident> '=' $<v>=<-[\n]>+
     }
-    regex:s top { ^ <pair>+ $ }
+    regex top { :s ^ <pair>+ $ }
 end
 ;; Compose & extend via `..base-grammar`
 grammar ini-grammar do
     ..base-grammar
-    regex:s header { '[' $<name>=<ident> ']' }
-    regex:s section { <header> <pair>+ }
-    regex:s top { ^ <section>+ $ }
+    regex header { :s '[' $<name>=<ident> ']' }
+    regex section { :s <header> <pair>+ }
+    regex top { :s ^ <section>+ $ }
 end
 
 type Ini-Ast =
@@ -1487,34 +1488,37 @@ fn kikko_wave_kk1_nix_security_grammars_policy_and_brick_dogfood() {
     // resource bounds) plus `kikko-brick.janet`'s `# --- config.h ---` sections
     // sharing one audited `nix-tokens` base grammar via `..nix-tokens` spread.
     let code = r###"
-;; 1. Shared audited lexical & scalar mixins (`token:a` strict ASCII, custom `<ws>`)
+;; 1. Shared audited lexical & scalar mixins (`flags #{:a}` strict ASCII, custom `<ws>`)
 grammar nix-tokens do
-    token:a ws      { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
-    token:a keyword { [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> }
-    token:a ident   { <!keyword> <alpha + [_]> <alnum + [_ -]>* }
+    flags #{:a}
+    token ws      { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
+    token keyword { [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> }
+    token ident   { <!keyword> <alpha + [_]> <alnum + [_ -]>* }
 end
 
 grammar nix-scalars do
-    token:a str    { '"' <[ \x20 .. \x7E ] - [\"\\$]>* '"' }
-    token:a int    { '-'? <digit>+ }
-    token:a bool   { [ 'true' | 'false' ] <!before <alnum + [_ -]>> }
-    token:a scalar { <str> | <bool> | <int> }
+    flags #{:a}
+    token str    { '"' <[ \x20 .. \x7E ] - [\"\\$]>* '"' }
+    token int    { '-'? <digit>+ }
+    token bool   { [ 'true' | 'false' ] <!before <alnum + [_ -]>> }
+    token scalar { <str> | <bool> | <int> }
 end
 
 ;; 2. Composed `kikko-options.nix` security grammar (`..nix-tokens`, `..nix-scalars`)
 grammar kikko-opts-grammar do
+    flags #{:a}
     ..nix-tokens
     ..nix-scalars
-    rule:a has-brick-def { 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' }
-    rule:a let-binding   { $<name>=<ident> '=' :: $<val>=<scalar> ';' }
-    rule:a let-entry     { <has-brick-def> | <let-binding> }
-    rule:a let-block     { 'let' :: <let-entry>+ 'in' }
-    token:a pkg-item     { $<param>=<ident> '.' $<pkg>=<ident> }
-    rule:a pkg-lambda    { $<param>=<ident> ':' :: '[' [ <pkg-item> ]* ']' }
-    rule:a mk-default    { 'lib.mkDefault' :: <scalar> }
-    rule:a opt-attrs     { 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> }
-    token:a var-ref      { <ident> }
-    rule:a val($mode) {
+    rule has-brick-def { 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' }
+    rule let-binding   { $<name>=<ident> '=' :: $<val>=<scalar> ';' }
+    rule let-entry     { <has-brick-def> | <let-binding> }
+    rule let-block     { 'let' :: <let-entry>+ 'in' }
+    token pkg-item     { $<param>=<ident> '.' $<pkg>=<ident> }
+    rule pkg-lambda    { $<param>=<ident> ':' :: '[' [ <pkg-item> ]* ']' }
+    rule mk-default    { 'lib.mkDefault' :: <scalar> }
+    rule opt-attrs     { 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> }
+    token var-ref      { <ident> }
+    rule val($mode) {
         <?eq($mode, 'lambda')> <pkg-lambda>
         | <mk-default>
         | <opt-attrs>
@@ -1522,19 +1526,19 @@ grammar kikko-opts-grammar do
         | <scalar>
         | <var-ref>
     }
-    rule:a inherit-stmt { 'inherit' :: [ <var-ref> ]+ ';' }
-    rule:a attr-assign($ctx) {
+    rule inherit-stmt { 'inherit' :: [ <var-ref> ]+ ';' }
+    rule attr-assign($ctx) {
         $<key>=<ident> '=' :: [
             <?eq($ctx, 'pkgs')> <val('lambda')>
             | <val('scalar')>
         ] ';'
     }
-    rule:a pkg-assign {
+    rule pkg-assign {
         $<key>='packages' '=' :: <val('lambda')> ';'
     }
-    rule:a attr-entry { <inherit-stmt> | <pkg-assign> | <attr-assign('scalar')> }
-    rule:a attrset    { '{' :: <attr-entry>* '}' }
-    rule:a top        { ^ <let-block>? <attrset> $ }
+    rule attr-entry { <inherit-stmt> | <pkg-assign> | <attr-assign('scalar')> }
+    rule attrset    { '{' :: <attr-entry>* '}' }
+    rule top        { ^ <let-block>? <attrset> $ }
 end
 
 ; 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
@@ -1706,8 +1710,9 @@ end
 
 ; 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
 grammar deep-g do
+    flags #{:a}
     ..nix-tokens
-    token:a list { '[' <list>? ']' }
+    token list { '[' <list>? ']' }
 end
 mk-deep = (n, pre, post) ->
     if n <= 0 do pre ~ post else mk-deep (n - 1, pre ~ "[", post ~ "]") end
@@ -1738,12 +1743,13 @@ end
 
 ; 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
 grammar brick-grammar do
+    flags #{:a}
     ..nix-tokens
-    token:a sec-name { <alnum + [_ . -]>+ }
-    token:a header   { '# --- ' $<name>=<sec-name> ' ---' '\n' }
-    token:a body-ln  { <!before '# --- '> <-[\n\r]>* '\n' }
-    token:a section  { <header> $<body-text>=<body-ln>* }
-    token:a top      { ^ <section>+ $ }
+    token sec-name { <alnum + [_ . -]>+ }
+    token header   { '# --- ' $<name>=<sec-name> ' ---' '\n' }
+    token body-ln  { <!before '# --- '> <-[\n\r]>* '\n' }
+    token section  { <header> $<body-text>=<body-ln>* }
+    token top      { ^ <section>+ $ }
 end
 brick-src = "# --- config.h ---\n#define KIKKO 1\n# --- kikko-bricks.nix ---\n{ enable = true; }\n"
 brick-names = match grammar-parse-spans brick-grammar "top" brick-src do

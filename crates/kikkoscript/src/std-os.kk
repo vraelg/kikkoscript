@@ -69,6 +69,7 @@ record Fs-Stat = {
 }
 
 ;;; Real, effective, saved-set, and filesystem POSIX user IDs returned by `uid`.
+;;; `fsuid` is Linux-only (`Some` on Linux, `None` on non-Linux Unix such as BSD/macOS).
 record Os-Uid-Info = {
     uid :: Int,
     euid :: Int,
@@ -178,7 +179,6 @@ effect Dir-Rename
 effect Dir-Open-Sub
 effect Dir-Downgrade-Ro
 effect Dir-Stat
-effect Dir-Walk
 effect Dir-Walk-Entries
 effect Dir-Sha256-Hex
 effect Dir-Remove-Temp
@@ -195,7 +195,7 @@ std = mod do
             read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir,
             dir-cap, dir-caps, dir-open-sub, dir-downgrade-ro,
             dir-path, dir-read-file, dir-read-bytes,
-            sha256-sri, dir-sha256-hex, dir-sha256-sri,
+            dir-sha256-hex,
             default-write-opts, dir-write-bytes, dir-write-bytes-opts,
             dir-write-file, dir-write-file-opts,
             dir-lstat, dir-stat, dir-list, dir-walk, dir-walk-entries,
@@ -498,7 +498,9 @@ std = mod do
         csprng-bytes :: Int -> Result[Bytes, String] can Csprng-Bytes
         csprng-bytes = count -> Csprng-Bytes count
 
-        ;;; Queries real and effective process user IDs (`uid`, `euid`).
+        ;;; Queries real, effective, optional saved-set, and Linux-only filesystem
+        ;;; process user IDs (`uid`, `euid`, `svuid`, `fsuid`; `fsuid` is `Some` on
+        ;;; Linux and `None` on non-Linux Unix such as BSD/macOS).
         uid :: () -> Result[Os-Uid-Info, String] can Os-Uid
         uid = () -> Os-Uid ()
 
@@ -649,26 +651,22 @@ std = mod do
 
         ;;; Recursively walks a real directory `path` inside a jailed `Dir-Cap`
         ;;; without following symlinks (bounded to depth 64 and 16,384 entries),
-        ;;; returning deterministically sorted POSIX (`/`-separated) paths
-        ;;; relative to the walked start directory (`""` or `"."` walks the
-        ;;; capability root; e.g. `dir-walk cap "sub"` yields `"a.txt"`,
-        ;;; `"nested/b.txt"`, while `dir-walk cap ""` yields `"sub/a.txt"`,
-        ;;; `"sub/nested/b.txt"`).
-        dir-walk :: Dir-Cap -> String -> Result[List[String], String] can Dir-Walk
-        dir-walk = dir path -> Dir-Walk (Dir-Path { dir = dir, path = path })
-
-        ;;; Recursively walks a real directory `path` inside a jailed `Dir-Cap`
-        ;;; without following symlinks (bounded to depth 64 and 16,384 entries),
         ;;; returning deterministically sorted `Dir-Walk-Entry` records pairing
         ;;; each relative POSIX path with its symlink-safe `Fs-Stat` metadata
         ;;; captured during traversal (zero extra stat syscalls).
         dir-walk-entries :: Dir-Cap -> String -> Result[List[Dir-Walk-Entry], String] can Dir-Walk-Entries
         dir-walk-entries = dir path -> Dir-Walk-Entries (Dir-Path { dir = dir, path = path })
 
-        ;;; Computes a W3C Subresource Integrity (`"sha256-<base64>"`) digest
-        ;;; over raw `Bytes`.
-        sha256-sri :: Bytes -> String
-        sha256-sri = data -> "sha256-" ~ base64-encode (sha256-bytes data)
+        ;;; Recursively walks a real directory `path` inside a jailed `Dir-Cap`
+        ;;; without following symlinks (bounded to depth 64 and 16,384 entries),
+        ;;; returning deterministically sorted POSIX (`/`-separated) paths
+        ;;; relative to the walked start directory (`""` or `"."` walks the
+        ;;; capability root; e.g. `dir-walk cap "sub"` yields `"a.txt"`,
+        ;;; `"nested/b.txt"`, while `dir-walk cap ""` yields `"sub/a.txt"`,
+        ;;; `"sub/nested/b.txt"`). Delegates to `dir-walk-entries`
+        ;;; (`can Dir-Walk-Entries`).
+        dir-walk :: Dir-Cap -> String -> Result[List[String], String] can Dir-Walk-Entries
+        dir-walk = dir path -> dir-walk-entries dir path |> map-ok (map .path)
 
         ;;; Computes the lowercase 64-character hexadecimal FIPS 180-4 SHA-256
         ;;; digest of a regular file inside a jailed `Dir-Cap` by streaming
@@ -676,16 +674,5 @@ std = mod do
         ;;; (rejecting symlinks, FIFOs, devices, and path escapes).
         dir-sha256-hex :: Dir-Cap -> String -> Result[String, String] can Dir-Sha256-Hex
         dir-sha256-hex = dir path -> Dir-Sha256-Hex (Dir-Path { dir = dir, path = path })
-
-        ;;; Computes a W3C Subresource Integrity (`"sha256-<base64>"`) digest of
-        ;;; a regular file inside a jailed `Dir-Cap` via streaming `Dir-Sha256-Hex`.
-        dir-sha256-sri :: Dir-Cap -> String -> Result[String, String] can Dir-Sha256-Hex
-        dir-sha256-sri = dir path -> match Dir-Sha256-Hex (Dir-Path { dir = dir, path = path }) do
-            | Ok hex -> match bytes-from-hex hex do
-                | Ok raw -> Ok ("sha256-" ~ base64-encode raw)
-                | Err msg -> Err msg
-            end
-            | Err msg -> Err msg
-        end
     end
 end

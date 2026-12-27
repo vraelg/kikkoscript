@@ -1,6 +1,7 @@
-//! Wave 12C Phase 1B (`KK-P2-02`) integration tests:
-//! - Per-rule adverbs (`token:a`, `rule:a`, `regex:a`, `token:a:i`, `proto token:a`, `multi token:a`)
-//!   and rejection of retired grammar-header adverbs (`grammar:a`, `grammar:a:i`, `grammar:a do`)
+//! Wave 12C / 12E (`KK-P2-02`) integration tests:
+//! - Declarative grammar-level `flags #{:a}` / `flags #{:a, :i}`, in-body `:a`/`:!a`/`:i`/`:!i`/`:!s`
+//!   modifiers, standalone `/:a .../` literals, and clean rejection of retired
+//!   `grammar:a`, `token:a`, `rule:a`, `regex:a`, `proto token:a`, `rx:a{...}` syntax
 //! - Cross-module `actions Name for Grammar` & dotted `actions Name for a.b.Grammar`
 //!   across separate compilation, `ModuleCache` hits, monolithic compilation,
 //!   `@pub` privacy/renaming/re-exports, nested inline `mod`, `..mod.Base` spread,
@@ -35,14 +36,16 @@ fn mk_mod(name: &str, code: &str) -> Module {
 #[test]
 fn per_rule_ascii_adverb_applies_to_rules_and_rejects_non_ascii() {
     let code = r#"
-;; ASCII-only grammar rules via per-rule `:a`
+;; ASCII-only grammar rules via declarative `flags #{:a}` (including custom `token ws`)
 grammar Ascii-Tokens do
-    token:a num { \d+ }
-    token:a word { \w+ }
-    rule:a pair { <num> <word> }
-    regex:a spaced { \s+ }
-    proto token:a lit { <*> }
-    multi token:a lit:sym<digits> { \d+ }
+    flags #{:a}
+    token ws { \s* }
+    token num { \d+ }
+    token word { \w+ }
+    rule pair { <num> <word> }
+    regex spaced { \s+ }
+    proto token lit { <*> }
+    multi token lit:sym<digits> { \d+ }
 end
 
 ;; Default Unicode grammar for contrast
@@ -92,10 +95,11 @@ end
 
 #[test]
 fn per_rule_adverbs_work_and_grammar_header_adverbs_are_rejected() {
-    // 1. Anonymous `grammar do ... end` with per-rule `token:a` works directly and with `actions`.
+    // 1. Anonymous `grammar do ... end` with `flags #{:a}` works directly and with `actions`.
     let anon_code = r#"
 g = grammar do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end
 
 actions Eval for g do
@@ -121,11 +125,12 @@ end
         )
     );
 
-    // 2. Chained per-rule `token:a:i` combines ASCII mode with case-insensitivity.
+    // 2. Combined `flags #{:a, :i}` enables ASCII mode and case-insensitivity across rules.
     let chained_code = r#"
 grammar Header do
-    token:a:i kw { 'hello' }
-    token:a num { \d+ }
+    flags #{:a, :i}
+    token kw { 'hello' }
+    token num { \d+ }
 end
 
 ok-of = r -> match r do
@@ -153,8 +158,8 @@ end
         )
     );
 
-    // 3. Grammar-header adverbs (`grammar:a`, `grammar:a:i`, `grammar:a do`,
-    //    `grammar:bogus`, `grammar :a`) fail cleanly with zero migration hints.
+    // 3. Retired syntax (`grammar:a`, `token:a`, `rule:a`, `regex:a`, `proto token:a`,
+    //    `rx:a{...}`) fails cleanly with zero migration hints.
     for bad_src in [
         "grammar:a Calc do\n    token num { \\d+ }\nend\n1\n",
         "grammar:a Calc do\n    token x { 'a' }\nend\n1\n",
@@ -162,53 +167,92 @@ end
         "g = grammar:a do\n    token num { \\d+ }\nend\n1\n",
         "grammar:bogus Bad do\n    token x { 'a' }\nend\n1\n",
         "grammar :a Bad do\n    token x { 'a' }\nend\n1\n",
+        "grammar Bad do\n    token:a num { \\d+ }\nend\n1\n",
+        "grammar Bad do\n    token:a num { '1' }\nend\n1\n",
+        "grammar Bad do\n    rule:a top { '1' }\nend\n1\n",
+        "grammar Bad do\n    regex:a sp { '1' }\nend\n1\n",
+        "grammar Bad do\n    proto token:a lit { <*> }\nend\n1\n",
+        "grammar Bad do\n    proto token:a lit { '1' }\nend\n1\n",
+        "grammar Bad do\n    proto token lit { <*> }\n    multi token:a lit:sym<d> { \\d+ }\nend\n1\n",
+        "x = rx:a{ 'hello' }\nx\n",
     ] {
         let err = typecheck_with_prelude(Source::source(bad_src))
-            .expect_err("grammar-header adverb must be rejected");
+            .expect_err("retired grammar/regex adverb syntax must be rejected");
         let msg = err.to_string();
-        assert!(!msg.is_empty(), "expected diagnostic for rejected header");
+        assert!(!msg.is_empty(), "expected diagnostic for rejected syntax: {bad_src}");
         let lower = msg.to_lowercase();
-        for forbidden in ["deprecated", "removed", "migrated", "instead", "token:a"] {
+        for forbidden in ["deprecated", "removed", "migrated", "instead"] {
             assert!(
                 !lower.contains(forbidden),
-                "unexpected migration hint `{forbidden}` in diagnostic: {msg}"
+                "unexpected migration hint `{forbidden}` in diagnostic for `{bad_src}`: {msg}"
+            );
+        }
+        // Check the diagnostic message text (excluding echoed source-snippet lines `N | ...`)
+        // to confirm zero migration hints referencing retired syntax.
+        let diag_only: String = lower
+            .lines()
+            .filter(|line| !line.contains(" | "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["token:a", "rule:a", "regex:a", "rx:a", "grammar:a"] {
+            assert!(
+                !diag_only.contains(forbidden),
+                "unexpected retired-syntax hint `{forbidden}` in diagnostic message for `{bad_src}`: {msg}"
             );
         }
     }
 
-    // 4. Unknown per-rule adverb still fails at lex with a clear adverb error.
-    let err_rule_bogus = typecheck_with_prelude(Source::source(
-        "grammar Bad do\n    token:bogus x { 'a' }\nend\n1\n",
-    ))
-    .expect_err("unknown per-rule adverb must be rejected");
-    let msg = err_rule_bogus.to_string();
-    assert!(
-        msg.contains("bogus") || msg.contains("adverb") || msg.contains("flag"),
-        "expected unknown adverb diagnostic, got: {msg}"
-    );
+    // 4. Invalid `flags #{...}` directives fail at compile time with crisp errors.
+    for (bad_src, expected_sub) in [
+        ("grammar Bad do\n    flags #{:bogus}\n    token x { 'a' }\nend\n1\n", "bogus"),
+        ("grammar Bad do\n    flags #{:a, :a}\n    token x { 'a' }\nend\n1\n", "Duplicate"),
+        ("grammar Bad do\n    flags #{:a, :ascii}\n    token x { 'a' }\nend\n1\n", "Duplicate"),
+        ("grammar Bad do\n    flags #{:i, :ignorecase}\n    token x { 'a' }\nend\n1\n", "Duplicate"),
+        ("grammar Bad do\n    flags #{:s}\n    token x { 'a' }\nend\n1\n", "Rule-kind"),
+        ("grammar Bad do\n    flags #{:r}\n    token x { 'a' }\nend\n1\n", "Rule-kind"),
+        ("grammar Bad do\n    flags #{:ns/a}\n    token x { 'a' }\nend\n1\n", "Namespaced"),
+        ("grammar Bad do\n    flags #{:a}\n    flags #{:i}\n    token x { 'a' }\nend\n1\n", "Duplicate"),
+        ("grammar Bad do\n    token x { 'a' }\n    flags #{:a}\nend\n1\n", "before any rule"),
+        ("grammar Bad do\n    flags :a\n    token x { 'a' }\nend\n1\n", "set literal"),
+        ("grammar Bad do\n    flags #{1}\n    token x { 'a' }\nend\n1\n", "bare flag keyword"),
+        ("grammar Bad do\n    flags #{:a :i}\n    token x { 'a' }\nend\n1\n", "Expected `,`"),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("invalid flags directive must be rejected: {bad_src}"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_sub),
+            "expected `{expected_sub}` in diagnostic for `{bad_src}`, got: {msg}"
+        );
+    }
 
-    // 5. Formatter idempotency for per-rule adverbs and dotted actions.
+    // 5. Formatter idempotency for grammar flags, in-body modifiers, standalone `/:a .../` and dotted actions.
     let fmt_src = "\
 grammar Calc do
-    token:a num { \\d+ }
-    rule:a sum { <num> '+' <num> }
+    flags #{:a}
+    token num { \\d+ }
+    token text { :!a \\w+ }
+    rule sum { <num> '+' <num> }
 end
 
 grammar Kw do
-    token:a:i kw { 'ok' }
+    flags #{:a, :i}
+    token kw { 'ok' }
 end
 
 anon = grammar do
-    token:a x { \\w+ }
+    token x { :a \\w+ }
 end
+
+sha-re = /:a ^ <[0..9a..f]> ** 64 $ /
 
 actions Eval for calc.Calc do
     num = ctx -> ctx.text
 end
 ";
-    let once = format_source(fmt_src).expect("format per-rule adverbs");
-    let twice = format_source(&once).expect("reformat per-rule adverbs");
-    assert_eq!(once, fmt_src, "canonical per-rule adverb source must format verbatim");
+    let once = format_source(fmt_src).expect("format grammar flags");
+    let twice = format_source(&once).expect("reformat grammar flags");
+    assert_eq!(once, fmt_src, "canonical grammar flag source must format verbatim");
     assert_eq!(once, twice, "formatting must be idempotent");
 }
 
@@ -220,8 +264,9 @@ fn cross_module_actions_import_forms_and_cache_hits() {
 @pub { Calc }
 
 grammar Calc do
-    token:a num { \d+ }
-    rule:a expr { <num> '+' <num> }
+    flags #{:a}
+    token num { \d+ }
+    rule expr { <num> '+' <num> }
 end
 "#,
     );
@@ -513,7 +558,8 @@ Bad.parse.num "1"
 @pub { Num-G }
 
 grammar Num-G do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end
 "#,
     );
@@ -571,7 +617,8 @@ inner = mod do
     end
 
     grammar Calc do
-        token:a num { \d+ }
+        flags #{:a}
+        token num { \d+ }
     end
 end
 "#,
@@ -593,8 +640,9 @@ end
 
 ;; Cross-module grammar spread inheriting `num` from `pkg.inner.Calc`
 grammar Extended do
+    flags #{:a}
     ..pkg.inner.Calc
-    rule:a pair { <num> ':' <num> }
+    rule pair { <num> ':' <num> }
 end
 
 actions Ext-Eval for Extended do
@@ -791,8 +839,9 @@ fn session_persists_grammars_and_modules_across_prompts_with_rollback_and_evicti
     sess.eval_str(
         r#"
 grammar Calc do
-    token:a num { \d+ }
-    rule:a add { <num> '+' <num> }
+    flags #{:a}
+    token num { \d+ }
+    rule add { <num> '+' <num> }
 end
 "#,
     )
@@ -955,9 +1004,10 @@ fn cross_module_proto_multi_actions_and_macro_export_with_rule_adverbs() {
 @pub { Expr, parse-num }
 
 grammar Expr do
-    proto token:a lit { <*> }
-    multi token:a lit:sym<int> { \d+ }
-    multi token:a lit:sym<word> { <[a..z]>+ }
+    flags #{:a}
+    proto token lit { <*> }
+    multi token lit:sym<int> { \d+ }
+    multi token lit:sym<word> { <[a..z]>+ }
 end
 
 macro parse-num = [s] -> quote do
@@ -1055,18 +1105,22 @@ fn chained_assignment_preserves_grammar_and_module_schemas() {
     let code = r#"
 ;; 1. Unparenthesized, parenthesized, and double-parenthesized chained grammar assignments
 a = b = grammar do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end
 c = (d = grammar do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end)
 e = ((f = grammar do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end))
 
 ;; 2. Direct parenthesized anonymous grammar and named grammar in assignment RHS
 g-paren = ((grammar do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end))
 g-outer = grammar G0 do
     token num { \d+ }
@@ -1076,13 +1130,15 @@ end
 m1 = m2 = mod do
     @pub { G }
     grammar G do
-        token:a num { \d+ }
+        flags #{:a}
+        token num { \d+ }
     end
 end
 m3 = (m4 = mod do
     @pub { G }
     grammar G do
-        token:a num { \d+ }
+        flags #{:a}
+        token num { \d+ }
     end
 end)
 
@@ -1323,7 +1379,8 @@ use-g 1
     let restored = eval_script(
         r#"
 grammar g do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end
 
 f = g -> g + 1
@@ -1367,7 +1424,8 @@ fn session_decl_sources_replay_survives_grammar_shadowing_and_redefinition() {
     sess.eval_str(
         r#"
 grammar g do
-    token:a num { \d+ }
+    flags #{:a}
+    token num { \d+ }
 end
 "#,
     )
@@ -1559,4 +1617,1630 @@ Af.parse.base "a"
         "expected grammar schema budget error in separate build, got: {err_sep}"
     );
 }
+
+#[test]
+fn wave12e_declarative_grammar_flags_in_body_modifiers_spread_macros_and_kkb_roundtrip() {
+    use kikkoscript::{Host, HostBytecode};
+
+    // 1-5 & 7. Comprehensive end-to-end semantics:
+    //   - `flags #{:a}` applying uniformly to custom `token ws`, `token`, `rule`, `regex`, `proto`, `multi`
+    //   - `flags #{:a, :i}`, empty `flags #{}`, multiline `flags #{ :a\n :i }`, and `#_` inside `flags #{...}`
+    //   - Rule-local `{ :!a ... }` opt-out inside `flags #{:a}` (including UTF-8 NFD combining marks)
+    //   - Rule-local `{ :a ... }` opt-in inside default Unicode grammar
+    //   - Sub-expression `[:a ...]` / `[:!a ...]`, mid-sequence `{ 'a' :i 'b' }`, per-branch
+    //     `{ :a 'x' | :!a 'y' }` and `{ 'x' | :a 'y' }`, `(:i 'a' | 'b')`, and `rule` + `:!s`
+    //   - `..Base` spread preserving each grammar's own compiled lexical flags in both directions
+    //   - Standalone `/:a ^ <[0..9a..f]> ** 64 $ /` and `/:!a .../`
+    //   - Contextual `flags`: `flags = 42` outside a grammar, `token flags { 'ok' }` inside a grammar,
+    //     `#_#_ flags #{:a}` ignored, and local `macro flags` / `macro token` NOT hijacking grammar bodies
+    //     while macros inside `..Base` spreads still expand normally.
+    let code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+;; Ordinary variable `flags` outside a grammar works normally.
+flags = 42
+
+;; Local macros named `flags` and `token` must NOT hijack grammar declarations,
+;; while `pick-base` inside `..` spread expressions MUST still expand normally.
+macro flags = [x] -> quote do 999 end
+macro token = [x] -> quote do 888 end
+macro pick-base = [g] -> g
+
+grammar Ascii-Base do
+    flags #{ #_ :bogus, :a }
+    token ws { \s* }
+    token base-num { \d+ }
+    token flags { 'ok' }
+    token prose { :!a <alpha>+ }
+    token decomposed-e { :!a 'é' }
+    rule pair { <base-num> <prose> }
+    rule tight { :!s 'a' 'b' }
+    token mid-ci { 'foo' :i 'bar' 'baz' }
+    token branch-mix { :a 'x' \d+ | :!a 'y' \d+ }
+    token cap-ci { (:i 'a' | 'b') }
+end
+
+grammar Unicode-Base do
+    flags #{}
+    token uni-num { \d+ }
+    token ascii-optin { :a \d+ }
+    token sub-ascii { [:a \d+] }
+    token sub-branch { 'p' \d+ | :a 'q' \d+ }
+end
+
+;; `..Base` before `flags #{:a}`: child rules are `:a`, inherited `uni-num` stays Unicode.
+grammar Ascii-Child-After do
+    ..(pick-base Unicode-Base)
+    flags #{:a}
+    token child-num { \d+ }
+end
+
+;; `..Base` after `flags #{:a}`: same lexical preservation.
+grammar Ascii-Child-Before do
+    flags #{:a}
+    ..Unicode-Base
+    token child-num { \d+ }
+end
+
+;; Non-`:a` child spreading `flags #{:a}` base: child rules stay Unicode, inherited `base-num` stays `:a`.
+grammar Unicode-Child do
+    ..Ascii-Base
+    token child-num { \d+ }
+end
+
+;; Multiline combined `flags #{ :a, :i }` + `#_#_ flags #{:a}` ignored in Unicode grammar.
+grammar Multi-Flags do
+    flags #{
+        :a
+        :i
+    }
+    token kw { 'hello' }
+    token num { \d+ }
+end
+
+grammar Discarded-Flags do
+    #_#_ flags #{:a}
+    token num { \d+ }
+end
+
+;; Standalone `/:a .../` and `/:!a .../` literals.
+sha256-re = /:a ^ <[0..9a..f]> ** 64 $ /
+uni-re = /:!a ^ \d+ $ /
+good-sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+short-sha = "0123456789abcdef"
+uni-sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\u{0660}"
+
+(
+    flags,
+    is-ok (grammar-parse-result Ascii-Base "flags" "ok"),
+    ;; `flags #{:a}` applied to custom `token ws` (NBSP rejected between tokens)
+    is-ok (grammar-parse-result Ascii-Base "pair" "12 café"),
+    is-ok (grammar-parse-result Ascii-Base "pair" "12\u{00A0}café"),
+    ;; `{ :!a ... }` opt-out matches NFC/NFD combining mark `e\u{0301}`
+    is-ok (grammar-parse-result Ascii-Base "decomposed-e" "e\u{0301}"),
+    ;; `rule` + `:!s` disables sigspace
+    is-ok (grammar-parse-result Ascii-Base "tight" "ab"),
+    is-ok (grammar-parse-result Ascii-Base "tight" "a b"),
+    ;; Mid-sequence `:i`, per-branch `:a`/`:!a`, and `(:i 'a' | 'b')`
+    is-ok (grammar-parse-result Ascii-Base "mid-ci" "fooBARBAZ"),
+    is-ok (grammar-parse-result Ascii-Base "mid-ci" "FOOBARBAZ"),
+    is-ok (grammar-parse-result Ascii-Base "branch-mix" "x\u{0661}"),
+    is-ok (grammar-parse-result Ascii-Base "branch-mix" "y\u{0661}"),
+    is-ok (grammar-parse-result Ascii-Base "cap-ci" "B"),
+    ;; `{ :a ... }` opt-in and `[:a ...]` inside Unicode grammar
+    is-ok (grammar-parse-result Unicode-Base "ascii-optin" "\u{0661}"),
+    is-ok (grammar-parse-result Unicode-Base "sub-ascii" "\u{0661}"),
+    is-ok (grammar-parse-result Unicode-Base "sub-branch" "p\u{0661}"),
+    is-ok (grammar-parse-result Unicode-Base "sub-branch" "q\u{0661}"),
+    ;; `..Base` preserves each grammar's own lexical flags in both directions
+    is-ok (grammar-parse-result Ascii-Child-After "uni-num" "\u{0661}"),
+    is-ok (grammar-parse-result Ascii-Child-After "child-num" "\u{0661}"),
+    is-ok (grammar-parse-result Ascii-Child-Before "uni-num" "\u{0661}"),
+    is-ok (grammar-parse-result Ascii-Child-Before "child-num" "\u{0661}"),
+    is-ok (grammar-parse-result Unicode-Child "base-num" "\u{0661}"),
+    is-ok (grammar-parse-result Unicode-Child "child-num" "\u{0661}"),
+    ;; Multiline `flags #{:a\n :i}` and discarded `#_#_ flags #{:a}`
+    is-ok (grammar-parse-result Multi-Flags "kw" "HeLLo"),
+    is-ok (grammar-parse-result Multi-Flags "num" "\u{0661}"),
+    is-ok (grammar-parse-result Discarded-Flags "num" "\u{0661}"),
+    ;; Standalone `/:a .../` and `/:!a .../`
+    is-some (regex-match sha256-re good-sha),
+    is-some (regex-match sha256-re short-sha),
+    is-some (regex-match sha256-re uni-sha),
+    is-some (regex-match uni-re "\u{0661}\u{0662}"),
+)
+"#;
+    let out = eval_script(code);
+    assert_eq!(
+        out,
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+        ])
+    );
+
+    // 6. Empty grammar with only `flags #{:a}` and no rules/spreads is rejected.
+    let empty_flags_err = typecheck_with_prelude(Source::source(
+        "grammar Only-Flags do\n    flags #{:a}\nend\n1\n",
+    ))
+    .expect_err("grammar with only flags and no rules must fail");
+    assert!(
+        empty_flags_err.to_string().contains("at least one rule"),
+        "got: {empty_flags_err}"
+    );
+
+    // 8. `.kkb` v2 untrusted round-trip preserves `flags #{:a}`, `{ :!a ... }` opt-out,
+    //    and standalone `/:a .../` without wire-format changes.
+    let kkb_src = r#"
+grammar Rt-G do
+    flags #{:a}
+    token ascii-num { \d+ }
+    token uni-prose { :!a 'é' }
+    token mix { :a 'x' \d+ | :!a 'y' \d+ }
+end
+sha-re = /:a ^ <[0..9a..f]> ** 64 $ /
+ok-of = r -> match r do | Ok _ -> true | Err _ -> false end
+good-sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+(
+    ok-of (grammar-parse-result Rt-G "ascii-num" "123"),
+    ok-of (grammar-parse-result Rt-G "ascii-num" "\u{0661}\u{0662}"),
+    ok-of (grammar-parse-result Rt-G "uni-prose" "e\u{0301}"),
+    ok-of (grammar-parse-result Rt-G "mix" "x\u{0661}"),
+    ok-of (grammar-parse-result Rt-G "mix" "y\u{0661}"),
+    is-some (regex-match sha-re good-sha),
+    is-some (regex-match sha-re "zzzz"),
+)
+"#;
+    let host = Host::sandbox(2_000_000);
+    let bc = host
+        .compile_bytecode(Source::source(kkb_src))
+        .expect("compile .kkb v2 round-trip script");
+    let bytes = bc.to_bytes().expect("encode .kkb v2 bytes");
+    let reloaded =
+        HostBytecode::from_bytes_untrusted(&bytes).expect("decode untrusted .kkb v2 bytes");
+    let mut run_host = Host::sandbox(2_000_000);
+    let rt_out = run_host
+        .run_bytecode(reloaded)
+        .expect("run reloaded .kkb v2 bytecode");
+    assert_eq!(
+        rt_out,
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+}
+
+#[test]
+fn wave12e_pass2_grammar_flags_edge_cases_isolation_and_diagnostics() {
+    // 1. Valid `flags` spacing, Unicode horizontal whitespace, complex `#_` discards
+    //    delegated to `Reader`, leading `#_ 1 flags #{:a}`, trailing `; comment\n`,
+    //    nested anonymous grammars (both isolation directions), `.. (...)` delimiter-depth
+    //    isolation, and `grammar` inside a map/record with `end = 1` (`curly_depth` balance).
+    let code = format!(
+        r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+;; Zero spaces between `flags` and `#{{...}}`
+grammar No-Space do
+    flags#{{:a}}
+    token num {{ \d+ }}
+end
+
+;; Unicode NBSP (`\u{{00A0}}`) between `flags` and `#{{...}}`
+grammar Nbsp-Space do
+    flags{nbsp}#{{:a}}
+    token num {{ \d+ }}
+end
+
+;; Complex `#_` discarded forms inside `flags #{{...}}` matching `Reader` 100%
+grammar Discard-Complex do
+    flags #{{
+        #_ {{ do = 1 }},
+        #_ {{ end = 1 }},
+        #_ (if true do 1 else if false do 2 else 3 end),
+        #_ (if true do 1 else do 2 end end),
+        #_ Foo {{ a = 1 }},
+        #_ obj.field,
+        #_ @pub {{ x }},
+        :a
+    }}
+    token num {{ \d+ }}
+end
+
+;; Completed leading `#_ 1` before `flags #{{:a}}` and `; comment\n` after `flags #{{:a}}`
+grammar Leading-Discard-And-Comment do
+    #_ 1 flags #{{:a}} ; trailing comment
+    token num {{ \d+ }}
+end
+
+;; `#_ #_\n flags #{{:a}}` discards across newline and does NOT apply `:a`
+grammar Multiline-Discarded-Flags do
+    #_ #_
+    flags #{{:a}}
+    token num {{ \d+ }}
+end
+
+;; Comment containing closing brace inside `flags #{{...}}`
+grammar Comment-Brace do
+    flags #{{ ; }}
+        :a
+    }}
+    token num {{ \d+ }}
+end
+
+;; Nested anonymous grammar: inner `:a` isolated from outer `y`
+outer-uni = grammar do
+    .. (grammar do
+        flags #{{:a}}
+        token x {{ \d+ }}
+    end)
+    token y {{ \d+ }}
+end
+
+;; Reverse direction: outer `:a` isolated from inner `x`
+outer-ascii = grammar do
+    flags #{{:a}}
+    .. (grammar do
+        token x {{ \d+ }}
+    end)
+    token y {{ \d+ }}
+end
+
+;; `flags #{{:a}}` inside a parenthesized `.. (...)` spread expression must NOT trigger
+;; grammar-level flags on the enclosing grammar
+plain-base = grammar do
+    token z {{ \d+ }}
+end
+keep-base = _ -> _ -> plain-base
+flags = _ -> 1
+paren-spread = grammar do
+    .. (keep-base
+        flags #{{:a}})
+    token y {{ \d+ }}
+end
+
+;; `grammar` inside a nominal record with `flags #{{:a}}` and sibling `end = 1` field
+;; verifying `curly_depth` stays balanced across `Delim::Set`
+record Gram-Wrap = {{
+    g :: {{ x :: Regex }},
+    end :: Int,
+}}
+rec-with-grammar = Gram-Wrap {{
+    g = grammar do
+        flags #{{:a}}
+        token x {{ \d+ }}
+    end,
+    end = 1
+}}
+
+;; Lookaround leading modifiers (`<?before :a \d+ | \w+>`) inside default Unicode grammar
+grammar Look-G do
+    token la {{ <?before :a \d+ | \w+> .+ }}
+    token nla {{ <!before :a \d+ | \w+> .+ }}
+    token sig-on {{ 'a' :s 'b' 'c' }}
+    rule sig-toggle {{ 'a' :i 'b' :!i 'c' }}
+end
+
+(
+    is-ok (grammar-parse-result No-Space "num" "12"),
+    is-ok (grammar-parse-result No-Space "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result Nbsp-Space "num" "12"),
+    is-ok (grammar-parse-result Nbsp-Space "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result Discard-Complex "num" "12"),
+    is-ok (grammar-parse-result Discard-Complex "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result Leading-Discard-And-Comment "num" "12"),
+    is-ok (grammar-parse-result Leading-Discard-And-Comment "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result Multiline-Discarded-Flags "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result Comment-Brace "num" "12"),
+    is-ok (grammar-parse-result Comment-Brace "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result outer-uni "x" "\u{{0661}}"),
+    is-ok (grammar-parse-result outer-uni "y" "\u{{0661}}"),
+    is-ok (grammar-parse-result outer-ascii "x" "\u{{0661}}"),
+    is-ok (grammar-parse-result outer-ascii "y" "\u{{0661}}"),
+    is-ok (grammar-parse-result paren-spread "y" "\u{{0661}}"),
+    rec-with-grammar.end,
+    is-ok (grammar-parse-result rec-with-grammar.g "x" "99"),
+    is-ok (grammar-parse-result rec-with-grammar.g "x" "\u{{0669}}"),
+    is-ok (grammar-parse-result Look-G "la" "abc"),
+    is-ok (grammar-parse-result Look-G "la" "привет"),
+    is-ok (grammar-parse-result Look-G "la" "\u{{0661}}"),
+    is-ok (grammar-parse-result Look-G "nla" "привет"),
+    is-ok (grammar-parse-result Look-G "nla" "abc"),
+    is-ok (grammar-parse-result Look-G "sig-on" "a b c"),
+    is-ok (grammar-parse-result Look-G "sig-on" "ab c"),
+    is-ok (grammar-parse-result Look-G "sig-toggle" "a B c"),
+    is-ok (grammar-parse-result Look-G "sig-toggle" "a B C"),
+)
+"#,
+        nbsp = '\u{00A0}'
+    );
+    let out = eval_script(&code);
+    assert_eq!(
+        out,
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Integer(1),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+
+    // 2. `#_ flags #{:a}` (single discard): leaves bare `#{:a}` which fails parsing cleanly,
+    //    and deeply nested `#_` inside `flags #{...}` hits `MAX_NESTING_DEPTH` cleanly.
+    let single_discard_src = "grammar G do\n    #_ flags #{:a}\n    token x { \\d+ }\nend\n1\n";
+    assert!(
+        typecheck_with_prelude(Source::source(single_discard_src)).is_err(),
+        "single `#_ flags #{{:a}}` leaves bare `#{{:a}}` and must fail parsing"
+    );
+    let deep_discard_src = format!(
+        "grammar Deep do\n    flags #{{ #_ {}1{}, :a }}\n    token x {{ \\d+ }}\nend\n1\n",
+        "(".repeat(140),
+        ")".repeat(140)
+    );
+    let deep_err = typecheck_with_prelude(Source::source(&deep_discard_src))
+        .expect_err("deeply nested discard inside `flags #{...}` must hit MAX_NESTING_DEPTH");
+    assert!(
+        deep_err.to_string().contains("nesting depth"),
+        "expected nesting depth error, got: {deep_err}"
+    );
+
+    // 3. Invalid `flags` bypasses, same-line trailing tokens, malformed empty commas,
+    //    unbalanced discards inside `flags #{...}`, and unclosed delimiters fail cleanly.
+    for (label, bad_src) in [
+        (
+            "discard between flags and set",
+            "grammar G do\n    flags #_ 1 #{:a}\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "same-line trailing rule after flags",
+            "grammar G do flags #{:a} token foo { \\d+ } end\n1\n",
+        ),
+        (
+            "leading empty comma in flags",
+            "grammar G do\n    flags #{ , :a }\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "double comma in flags",
+            "grammar G do\n    flags #{ :a, , :i }\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "unbalanced else-do inside discarded paren in flags",
+            "grammar G do\n    flags #{ #_ (if true do 1 else do 2 end), :a }\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "unclosed flags EOF",
+            "grammar G do\n    flags #{ :a",
+        ),
+        (
+            "unclosed flags mismatched paren",
+            "grammar G do\n    flags #{ :a )\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "unclosed flags mismatched end",
+            "grammar G do\n    flags #{ :a\nend\n1\n",
+        ),
+        (
+            "string brace literal in flags",
+            "grammar G do\n    flags #{ \"}\" }\n    token x { \\d+ }\nend\n1\n",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("invalid grammar case `{label}` must be rejected"));
+        let msg = err.to_string();
+        assert!(!msg.is_empty(), "expected non-empty error for `{label}`");
+    }
+
+    // 4. Oversized regex body (`> MAX_REGEX_PATTERN_BYTES`) in a grammar rule is rejected cleanly.
+    let over_body = format!(
+        "grammar Big do\n    token x {{ :a :i {} }}\nend\n1\n",
+        "'a'".repeat(22_000)
+    );
+    let over_err = typecheck_with_prelude(Source::source(&over_body))
+        .expect_err("oversized grammar rule pattern must be rejected");
+    assert!(
+        over_err.to_string().contains("exceeds maximum limit"),
+        "expected size-limit diagnostic, got: {over_err}"
+    );
+}
+
+#[test]
+fn wave12e_pass2_audit_round1_remediation_regressions() {
+    // 1. [HIGH-2 Vector A] Record field punning (`Rec { end }`, `Span { start, end }`,
+    //    `Rec { do }`) inside `..Base` and `flags #{ #_ Rec { end }, :a }` must NEVER
+    //    pop the enclosing grammar frame, drop `:a`, or bleed `:a` into nested grammars.
+    let vector_a_code = format!(
+        r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+record Rec = {{ end :: Int }}
+record Span-Pun = {{ start :: Int, end :: Int }}
+record Do-Pun = {{ do :: Int }}
+
+base-g = grammar do
+    token b {{ 'b' }}
+end
+
+end = 1
+start = 0
+do-val = 2
+
+;; Flag-drop direction: `Rec {{ end }}` inside `.. (...)` must NOT pop `flags #{{:a}}`
+g-no-drop = grammar do
+    flags #{{:a}}
+    .. (do
+        _ = Rec {{ end }}
+        _ = Span-Pun {{ start, end }}
+        base-g
+    end)
+    token num {{ \d+ }}
+end
+
+;; Cross-grammar flag-bleed direction: outer `flags #{{:a}}` + `Rec {{ end }}` + nested Unicode grammar
+g-no-bleed = grammar do
+    flags #{{:a}}
+    .. (do
+        _ = Rec {{ end }}
+        grammar Inner do
+            token uni {{ \d+ }}
+        end
+        Inner
+    end)
+    token asc {{ \d+ }}
+end
+
+;; `Rec {{ end }}` and `Do-Pun {{ do = do-val }}` inside `flags #{{ #_ ..., :a }}`
+g-discard-pun = grammar do
+    flags #{{ #_ Rec {{ end }}, #_ Span-Pun {{ start, end }}, #_ Do-Pun {{ do = do-val }}, :a }}
+    token num {{ \d+ }}
+end
+
+;; Valid NBSP Unicode whitespace between `token` and rule name respects `flags #{{:a}}`
+grammar Nbsp-Rule do
+    flags #{{:a}}
+    token{nbsp}num {{ \d+ }}
+end
+
+;; [B-L1] Nested `grammar` (including its own `flags #{{:i}}`) discarded inside `flags #{{...}}`
+grammar Nested-Discarded-Grammar do
+    flags #{{ #_ (grammar Inner do
+        flags #{{:i}}
+        token a {{ \d+ }}
+    end), :a }}
+    token num {{ \d+ }}
+    token word {{ 'hi' }}
+end
+
+;; [B-L2] Mid-sequence `:s` at sequence boundary with trailing space matches `/:s 'a' /`
+s-lead = "a " ~~ /:s 'a' /
+s-mid  = "a " ~~ /'a' :s /
+
+;; [MEDIUM-2] Mid-sequence `:i` before `::` and `:::` cuts alternation / rule cleanly
+cut-alt  = "ay" ~~ /[ 'a' :i :: || 'a' 'y' ] $/
+cut-rule = "ay" ~~ /[ 'a' :i ::: || 'a' 'y' ] $/
+cut-ok   = "a" ~~ /[ 'a' :i :: || 'a' 'y' ] $/
+
+;; [B-M1] Positive controls: discarding real element before `,` stays valid
+discard-elem-list = [#_ 1, 2]
+grammar Discard-Flag-Elem do
+    flags #{{ #_ :bogus, :a }}
+    token num {{ \d+ }}
+end
+
+(
+    is-ok (grammar-parse-result g-no-drop "num" "12"),
+    is-ok (grammar-parse-result g-no-drop "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result g-no-bleed "uni" "\u{{0661}}"),
+    is-ok (grammar-parse-result g-no-bleed "asc" "\u{{0661}}"),
+    is-ok (grammar-parse-result g-no-bleed "asc" "9"),
+    is-ok (grammar-parse-result g-discard-pun "num" "42"),
+    is-ok (grammar-parse-result g-discard-pun "num" "\u{{0664}}\u{{0662}}"),
+    is-ok (grammar-parse-result Nbsp-Rule "num" "7"),
+    is-ok (grammar-parse-result Nbsp-Rule "num" "\u{{0667}}"),
+    is-ok (grammar-parse-result Nested-Discarded-Grammar "num" "5"),
+    is-ok (grammar-parse-result Nested-Discarded-Grammar "num" "\u{{0665}}"),
+    is-ok (grammar-parse-result Nested-Discarded-Grammar "word" "HI"),
+    s-lead,
+    s-mid,
+    cut-alt,
+    cut-rule,
+    cut-ok,
+    discard-elem-list,
+    is-ok (grammar-parse-result Discard-Flag-Elem "num" "\u{{0661}}"),
+)
+"#,
+        nbsp = '\u{00A0}'
+    );
+    assert_eq!(
+        eval_script(&vector_a_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::list(vec![Data::Integer(2)]),
+            Data::Boolean(false),
+        ])
+    );
+
+    // 2. [MEDIUM-1 & B-H1] Contextual `grammar` in `if grammar do`, `match grammar do`,
+    //    `obj.grammar do`, `obj.grammar arg do`, `if-let x = grammar do`, and `f grammar do`
+    //    must NEVER be misclassified as grammar blocks and must always expand macros normally.
+    let contextual_code = r#"
+macro dbl = [x] -> quote do $x + $x end
+
+flags = s -> s
+grammar = true
+r-if-macro = if grammar do
+    dbl 21
+else
+    0
+end
+r-if-flags = if grammar do
+    flags #{:foo}
+else
+    #{}
+end
+r-match = match grammar do
+    | true -> dbl 21
+    | _ -> 0
+end
+
+record Runner = { grammar :: (Int -> Int) }
+record Runner2 = { grammar :: (Int -> Int -> Int) }
+obj = Runner { grammar = x -> x }
+obj2 = Runner2 { grammar = a -> b -> a + b }
+arg = 10
+
+r-field-do = obj.grammar do
+    mut v = 0
+    unless false do
+        v := 42
+    end
+    v
+end
+r-field-arg-do = obj2.grammar arg do
+    mut v = 0
+    unless false do
+        v := 32
+    end
+    v
+end
+
+r-if-let = (grammar -> if-let x = grammar do
+    mut v = 0
+    unless false do
+        v := x + 1
+    end
+    v
+else
+    0
+end) (Some 41)
+
+pair-add = a -> b -> if a do b else 0 end
+r-call-arg = pair-add grammar do
+    mut v = 0
+    unless false do
+        v := 42
+    end
+    v
+end
+
+(r-if-macro, r-if-flags, r-match, r-field-do, r-field-arg-do, r-if-let, r-call-arg)
+"#;
+    assert_eq!(
+        eval_script(contextual_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::set(std::collections::BTreeSet::from([Data::keyword("foo")])),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+        ])
+    );
+
+    // 3. [HIGH-2 Vector B] Ad-hoc `/.../` regex literals MUST be rejected as grammar rule
+    //    bodies across every bypass vector (`token num /\d+/`, `token#_ skip num /\d+/`,
+    //    `token\u{00A0}num /\d+/`, and `grammar #_ skip G do ... token num /\d+/`).
+    let nbsp_regex = format!(
+        "grammar G do\n    flags #{{:a}}\n    token{nbsp}num /\\d+/\nend\n1\n",
+        nbsp = '\u{00A0}'
+    );
+    for (label, bad_src) in [
+        (
+            "plain ad-hoc regex rule body",
+            "grammar G do\n    flags #{:a}\n    token num /\\d+/\nend\n1\n",
+        ),
+        (
+            "discard between token and name with ad-hoc regex",
+            "grammar G do\n    flags #{:a}\n    token#_ skip num /\\d+/\nend\n1\n",
+        ),
+        ("NBSP whitespace with ad-hoc regex", nbsp_regex.as_str()),
+        (
+            "discard inside grammar header with ad-hoc regex",
+            "grammar #_ skip G do\n    flags #{:a}\n    token num /\\d+/\nend\n1\n",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("Vector B bypass `{label}` must be rejected"));
+        assert!(
+            !err.to_string().is_empty(),
+            "expected diagnostic for `{label}`"
+        );
+    }
+
+    // 4. [HIGH-2 Vector C] Macros splicing dynamic `flags $f` or mismatched rule bodies MUST
+    //    fail closed cleanly (never silently dropping `:a` or `:i`), while static `flags #{:a}`
+    //    inside a macro template continues to compile and enforce `:a`.
+    for (label, bad_macro_src) in [
+        (
+            "dynamic flags $f with :a",
+            r#"
+macro make-g = [f] -> quote do
+    grammar G do
+        flags $f
+        token num { \d+ }
+    end
+end
+make-g #{:a}
+1
+"#,
+        ),
+        (
+            "dynamic flags $f with :i",
+            r#"
+macro make-g = [f] -> quote do
+    grammar G do
+        flags $f
+        token word { 'hi' }
+    end
+end
+make-g #{:i}
+1
+"#,
+        ),
+        (
+            "spliced ascii grammar rule into unicode grammar",
+            r#"
+macro splice-mismatch = [] -> do
+    g = grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+    Block [[Iden "grammar", Label "Dst", Block [[Iden "token", Iden "num", Lit g.num]]]]
+end
+splice-mismatch
+1
+"#,
+        ),
+        (
+            "spliced token regex into rule declaration",
+            r#"
+macro splice-kind = [] -> do
+    g = grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+    Block [[Iden "grammar", Label "Dst", Block [
+        [Iden "flags", Set [Lit :a]],
+        [Iden "rule", Iden "num", Lit g.num]
+    ]]]
+end
+splice-kind
+1
+"#,
+        ),
+        (
+            "spliced ad-hoc regex via macro AST construction",
+            r#"
+macro splice-adhoc = [] ->
+    Block [[Iden "grammar", Label "Dst", Block [[Iden "token", Iden "num", Lit /\d+/]]]]
+splice-adhoc
+1
+"#,
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_macro_src))
+            .expect_err(&format!("Vector C case `{label}` must fail closed"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("grammar flags")
+                || msg.contains("compiled as")
+                || msg.contains("ad-hoc"),
+            "expected crisp provenance diagnostic for `{label}`, got: {msg}"
+        );
+    }
+
+    // Static `flags #{:a}` inside a macro template works cleanly and enforces `:a`.
+    let static_macro_ok = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+macro make-ascii-g = [name] -> quote do
+    grammar $name do
+        flags #{:a}
+        token num { \d+ }
+    end
+end
+make-ascii-g Static-G
+(
+    is-ok (grammar-parse-result Static-G "num" "12"),
+    is-ok (grammar-parse-result Static-G "num" "\u{0661}\u{0662}"),
+)
+"#;
+    assert_eq!(
+        eval_script(static_macro_ok),
+        Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)])
+    );
+
+    // 5. [B-M1] `#_` discarding a bare `,` inside `#{ ... }` or `[ ... ]` must NOT also
+    //    swallow the following `,`.
+    for (label, bad_comma_src) in [
+        (
+            "flags leading discarded comma + bare comma",
+            "grammar G do\n    flags #{ #_ , , :a }\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "flags mid discarded comma + bare comma",
+            "grammar G do\n    flags #{ :a, #_ , , :i }\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "flags stacked discard ending in bare comma + bare comma",
+            "grammar G do\n    flags #{ #_ #_ :x , , :a }\n    token x { \\d+ }\nend\n1\n",
+        ),
+        (
+            "type arg list Map[#_ , , String, Int]",
+            "f :: Map[#_ , , String, Int] -> Int\nf = _ -> 1\n1\n",
+        ),
+    ] {
+        assert!(
+            typecheck_with_prelude(Source::source(bad_comma_src)).is_err(),
+            "B-M1 malformed comma case `{label}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn wave12e_pass2_audit_round2_remediation_regressions() {
+    // 1. [A-H2] Lambda bodies (`_ -> grammar do`, `-> grammar do`, `x -> grammar G do`)
+    //    must parse as grammar expressions/declarations, while `and`, `or`, `|>`, and `if`
+    //    conditions with local `grammar = ...` must NOT misclassify as grammar headers.
+    let ah2_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+make = _ -> grammar do
+    flags #{:a}
+    token num { \d+ }
+end
+
+thunk = -> grammar do
+    token num { \d+ }
+end
+
+named = x -> grammar G do
+    token num { \d+ }
+end
+
+g-make = make ()
+g-thunk = thunk ()
+g-named = named 0
+
+r-bool-and = do
+    grammar = n -> n == 1
+    true and grammar do 1 end
+end
+
+r-bool-or = do
+    grammar = n -> n == 1
+    false or grammar do 1 end
+end
+
+r-pipe = do
+    grammar = n -> x -> x + n
+    41 |> grammar do 1 end
+end
+
+r-if-call = do
+    grammar = n -> n == 1
+    if grammar do 1 end do 42 else 0 end
+end
+
+(
+    is-ok (grammar-parse-result g-make "num" "12"),
+    is-ok (grammar-parse-result g-make "num" "\u{0661}\u{0662}"),
+    is-ok (grammar-parse-result g-thunk "num" "\u{0661}\u{0662}"),
+    g-named == (),
+    r-bool-and,
+    r-bool-or,
+    r-pipe,
+    r-if-call,
+)
+"#;
+    assert_eq!(
+        eval_script(ah2_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(42),
+            Data::Integer(42),
+        ])
+    );
+
+    // 2. [A-M1 & B2-H2] Map-value grammars across `#:ns{ :g ... }`, `{ "g" ... }`,
+    //    `{ 0 ... }` work cleanly, while user-defined `return` is NOT a keyword
+    //    so `return grammar do flags #{:foo} end` runs as a regular call + block.
+    let am1_b2h2_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+macro dbl = [x] -> quote do $x + $x end
+
+ns-map = #:app{ :g grammar do
+    flags #{:a}
+    token num { \d+ }
+end }
+
+str-map = { "g" grammar do
+    flags #{:a}
+    token num { \d+ }
+end }
+
+int-map = { 0 grammar do
+    flags #{:a}
+    token num { \d+ }
+end }
+
+g-ns = match map-get :app/g ns-map do
+    | Some g -> g
+    | None -> grammar do token num { 'x' } end
+end
+g-str = match map-get "g" str-map do
+    | Some g -> g
+    | None -> grammar do token num { 'x' } end
+end
+g-int = match map-get 0 int-map do
+    | Some g -> g
+    | None -> grammar do token num { 'x' } end
+end
+
+r-return-flags = do
+    flags = s -> -> s
+    grammar = 0
+    return = g -> blk -> blk ()
+    return grammar do flags #{:foo} end
+end
+
+r-return-macro = do
+    grammar = 0
+    return = g -> blk -> blk + g
+    return grammar do dbl 21 end
+end
+
+(
+    is-ok (grammar-parse-result g-ns "num" "7"),
+    is-ok (grammar-parse-result g-ns "num" "\u{0667}"),
+    is-ok (grammar-parse-result g-str "num" "8"),
+    is-ok (grammar-parse-result g-str "num" "\u{0668}"),
+    is-ok (grammar-parse-result g-int "num" "9"),
+    is-ok (grammar-parse-result g-int "num" "\u{0669}"),
+    r-return-flags,
+    r-return-macro,
+)
+"#;
+    assert_eq!(
+        eval_script(am1_b2h2_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::set(std::collections::BTreeSet::from([Data::keyword("foo")])),
+            Data::Integer(42),
+        ])
+    );
+
+    // 3. [A-M2, B2-H1, B2-M1] Multiline `Span {\n end\n start\n }` puns inside
+    //    `actions`, `#_` discards, `flags #{...}`, `Span #_ 1 { end }`, `(Span\n { end })`,
+    //    and ascribed `else if flag :: Bool do ... end` / `else if some-pipe :: Bool do ... end`
+    //    inside `grammar` and `actions` blocks.
+    let am2_b2h1_b2m1_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+record Span = { start :: Int, end :: Int }
+record End-Only = { end :: Int }
+
+start = 10
+end = 32
+
+base-g = grammar do
+    token b { 'b' }
+end
+
+mk = _ -> base-g
+
+grammar Calc do
+    flags #{:a}
+    #_ Span {
+        end
+        start
+    }
+    .. (mk (Span #_ 1 { end = 1, start = 0 }))
+    .. (mk (End-Only #_ 1 { end }))
+    .. (mk (End-Only
+        { end }))
+    .. (do
+        flag = true
+        some-pipe = false
+        if false do
+            base-g
+        else if some-pipe :: Bool do
+            base-g
+        else if flag :: Bool do
+            base-g
+        else
+            base-g
+        end
+    end)
+    rule top { <num> <op> <num> }
+    token num { \d+ }
+    proto token op { <*> }
+    multi token op:sym<+> { '+' }
+end
+
+grammar Flags-Multiline-Pun do
+    flags #{ #_ (Span {
+        end
+        start
+    }), :a }
+    token num { \d+ }
+end
+
+actions Eval for Calc do
+    num = ctx -> do
+        sp = Span {
+            end
+            start
+        }
+        flag = true
+        some-pipe = false
+        bonus = if false do
+            0
+        else if some-pipe :: Bool do
+            0
+        else if flag :: Bool do
+            sp.end + sp.start
+        else
+            0
+        end
+        bonus
+    end
+    op:sym<+> = _ -> 1
+    top = ctx -> match ctx.num do
+        | [a, b] -> a + b + ctx.op
+        | _ -> 0
+    end
+end
+
+eval-res = match Eval.parse.top "1 + 2" do
+    | Ok v -> v
+    | Err _ -> -1
+end
+
+(
+    is-ok (grammar-parse-result Calc "num" "12"),
+    is-ok (grammar-parse-result Calc "num" "\u{0661}\u{0662}"),
+    is-ok (grammar-parse-result Flags-Multiline-Pun "num" "12"),
+    is-ok (grammar-parse-result Flags-Multiline-Pun "num" "\u{0661}\u{0662}"),
+    eval-res,
+)
+"#;
+    assert_eq!(
+        eval_script(am2_b2h1_b2m1_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Integer(85),
+        ])
+    );
+
+    // 4. [B2-L1] Stacked discard `[#_ #_ , 1, 2]` evaluates cleanly as `[2]`, while
+    //    `[#_ #_ 1 , , 2]` and `flags #{ #_ , , :a }` still fail cleanly.
+    assert_eq!(
+        eval_script("[#_ #_ , 1, 2]"),
+        Data::list(vec![Data::Integer(2)])
+    );
+    for (label, bad_src) in [
+        ("stacked discard ending in comma", "[#_ #_ 1 , , 2]"),
+        (
+            "flags discard bare comma + bare comma",
+            "grammar Bad do\n    flags #{ #_ , , :a }\n    token num { \\d+ }\nend\n1\n",
+        ),
+    ] {
+        assert!(
+            typecheck_with_prelude(Source::source(bad_src)).is_err(),
+            "B2-L1 case `{label}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn wave12e_pass2_audit_round3_remediation_regressions() {
+    // 1. [B3-H1] Newline-continued non-grammar positions (`(f\n grammar do ...)`,
+    //    `if-let Some v =\n grammar do ...`, `when-match Some v =\n grammar do ...`,
+    //    `x |>\n grammar do ...`, `1 +\n grammar do ...`, `obj.\ngrammar do ...`,
+    //    `if\n grammar do ...`, `x and\n grammar do ...`) must NOT enter grammar
+    //    mode, while `(\n grammar do ...)`, `x =\n grammar do ...`, and
+    //    `..\n grammar do ...` MUST enter grammar mode cleanly.
+    let b3h1_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+record Obj = { grammar :: Int -> Int }
+
+r-paren-call = do
+    token = _ -> m -> match map-get :k m do | Some n -> n | None -> 0 end
+    x = 0
+    grammar = v -> v
+    f = g -> b -> g b
+    (f
+        grammar do
+            token x { :k 42 }
+        end)
+end
+
+r-if-let-nl = do
+    token = _ -> m -> match map-get :k m do | Some n -> n | None -> 0 end
+    x = 0
+    grammar = Some (10, 6)
+    if-let (a, b) =
+        grammar do
+            a + b + token x { :k 1 }
+        else
+            0
+        end
+end
+
+r-when-match-nl = do
+    token = _ -> m -> match map-get :k m do | Some n -> n | None -> 0 end
+    x = 0
+    grammar = Some 18
+    when-match Some v =
+        grammar do
+            v + token x { :k 1 }
+        else
+            0
+        end
+end
+
+r-pipe-nl = do
+    token = _ -> m -> match map-get :k m do | Some n -> n | None -> 0 end
+    x = 0
+    grammar = n -> v -> v + n
+    40 |>
+        grammar do
+            token x { :k 2 }
+        end
+end
+
+r-add-nl = do
+    token = _ -> m -> match map-get :k m do | Some n -> n | None -> 0 end
+    x = 0
+    grammar = v -> v
+    1 +
+        grammar do
+            token x { :k 41 }
+        end
+end
+
+r-if-nl = do
+    token = _ -> m -> (match map-get :k m do | Some n -> n | None -> 0 end) == 1
+    x = 0
+    grammar = b -> b
+    if
+        grammar do
+            token x { :k 1 }
+        end do 99 else 0 end
+end
+
+r-and-nl = do
+    token = _ -> m -> (match map-get :k m do | Some n -> n | None -> 0 end) == 1
+    x = 0
+    grammar = b -> b
+    true and
+        grammar do
+            token x { :k 1 }
+        end
+end
+
+g-paren = (
+    grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+)
+
+g-assign =
+    grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+
+grammar G-Spread do
+    ..
+    grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+end
+
+(
+    r-paren-call,
+    r-if-let-nl,
+    r-when-match-nl,
+    r-pipe-nl,
+    r-add-nl,
+    r-if-nl,
+    r-and-nl,
+    is-ok (grammar-parse-result g-paren "num" "12"),
+    is-ok (grammar-parse-result g-paren "num" "\u{0661}\u{0662}"),
+    is-ok (grammar-parse-result g-assign "num" "12"),
+    is-ok (grammar-parse-result g-assign "num" "\u{0661}\u{0662}"),
+    is-ok (grammar-parse-result G-Spread "num" "12"),
+    is-ok (grammar-parse-result G-Spread "num" "\u{0661}\u{0662}"),
+)
+"#;
+    assert_eq!(
+        eval_script(b3h1_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(17),
+            Data::Integer(19),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(99),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+
+    // `obj.\ngrammar do ... end` must NOT enter grammar mode (fails on dot spacing,
+    // not as a grammar parse/regex error).
+    let dot_nl_err = typecheck_with_prelude(Source::source(
+        "record Obj = { grammar :: Int -> Int }\nobj = Obj { grammar = v -> v }\nobj.\ngrammar do\n    token x { :k 1 }\nend\n",
+    ))
+    .expect_err("`obj.\\ngrammar` must reject spaced `.` rather than entering grammar mode");
+    let dot_nl_msg = format!("{dot_nl_err}");
+    assert!(
+        dot_nl_msg.contains("space after `.`"),
+        "expected dot-spacing error for `obj.\\ngrammar`, got: {dot_nl_msg}"
+    );
+
+    // 2. [A3-M1, A3-M2, B3-H2, B3-M1] Unified map-key literal rule (`Some { :g ... }`,
+    //    multiline/comma map entries, non-entry-start `{ :a f 1 grammar do ... end }`)
+    //    plus the 3 remaining `if`/`where` parser sites (`f x if grammar do ...`,
+    //    `type Pos = Int where grammar do ...`, `record R = { ... } where grammar do ...`).
+    let map_and_where_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+opt-map = Some { :g grammar do
+    flags #{:a}
+    token num { \d+ }
+end }
+
+g-some = match opt-map do
+    | Some m -> match map-get :g m do
+        | Some g -> g
+        | None -> grammar do token num { 'x' } end
+    end
+    | None -> grammar do token num { 'x' } end
+end
+
+dummy-g = grammar do
+    token num { 'x' }
+end
+
+nl-map = {
+    :a dummy-g
+    :g grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+}
+
+comma-map = { :a dummy-g, :g grammar do
+    flags #{:a}
+    token num { \d+ }
+end }
+
+g-nl-map = match map-get :g nl-map do
+    | Some g -> g
+    | None -> dummy-g
+end
+
+g-comma-map = match map-get :g comma-map do
+    | Some g -> g
+    | None -> dummy-g
+end
+
+r-map-non-key-token = do
+    token = _ -> m -> match map-get :k m do | Some n -> n | None -> 0 end
+    x = 0
+    grammar = 10
+    f = a -> g -> blk -> a + g + blk
+    m = { :a f 1 grammar do token x { :k 31 } end }
+    match map-get :a m do | Some v -> v | None -> 0 end
+end
+
+r-map-non-key-macro = do
+    grammar = 0
+    f = a -> g -> blk -> a + g + blk
+    f-union :: Int -> Int -> (Int | ()) -> Int
+    f-union = a -> g -> blk -> a + g + (if is-int blk do blk else 0 end)
+    m1 = { :a f 1 grammar do
+        mut v = 0
+        when true do
+            v := 41
+        end
+        v
+    end }
+    m2 = { :a f-union 1 grammar do when true do 41 end end }
+    v1 = match map-get :a m1 do | Some v -> v | None -> 0 end
+    v2 = match map-get :a m2 do | Some v -> v | None -> 0 end
+    if v1 == v2 do v1 else -1 end
+end
+
+r-fn-if-guard = do
+    grammar = b -> b
+    f x if grammar do true end and x > 0 = x
+    f x = 0
+    f 11
+end
+
+r-fn-where-guard = do
+    grammar = b -> b
+    f x where grammar do true end and x > 0 = x
+    f x = 0
+    f 13
+end
+
+r-type-where = do
+    on-raise do
+        | :std/contract-failed -> -1
+    end
+    grammar = p -> p
+    type Pos = Int where grammar do x -> x > 0 end
+    check :: Pos -> Int can Condition
+    check = p -> p
+    check 23
+end
+
+r-record-where = do
+    on-raise do
+        | :std/contract-failed -> -1
+    end
+    grammar = p -> p
+    record R = { x :: Int } where grammar do r -> r.x > 0 end
+    r = R { x = 29 }
+    r.x
+end
+
+(
+    is-ok (grammar-parse-result g-some "num" "12"),
+    is-ok (grammar-parse-result g-some "num" "\u{0661}\u{0662}"),
+    is-ok (grammar-parse-result g-nl-map "num" "12"),
+    is-ok (grammar-parse-result g-nl-map "num" "\u{0661}\u{0662}"),
+    is-ok (grammar-parse-result g-comma-map "num" "12"),
+    is-ok (grammar-parse-result g-comma-map "num" "\u{0661}\u{0662}"),
+    r-map-non-key-token,
+    r-map-non-key-macro,
+    r-fn-if-guard,
+    r-fn-where-guard,
+    r-type-where,
+    r-record-where,
+)
+"#;
+    assert_eq!(
+        eval_script(map_and_where_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(11),
+            Data::Integer(13),
+            Data::Integer(23),
+            Data::Integer(29),
+        ])
+    );
+
+    // Non-entry-start map/record literal forms (`{ obj.0 grammar do ... end }`,
+    // `Rec { f = h 1 grammar do ... end }`, `Rec { f =\n h 1 grammar do ... end }`)
+    // evaluate cleanly at runtime without entering grammar mode, while keyword-head
+    // forms (`{ :k :f grammar do 1 end }`, `Rec { f = :x grammar do when true do 42 end end }`)
+    // parse and expand cleanly as ordinary call expressions (reaching the typechecker
+    // with `Option[Int]` call errors rather than grammar parse errors).
+    let non_entry_code = r#"
+record Rec = { f :: Int }
+
+r-rec-lit-arg = do
+    grammar = 1
+    h = a -> g -> blk -> a + g + blk
+    rec = Rec { f = h 1 grammar do
+        mut v = 0
+        when true do
+            v := 40
+        end
+        v
+    end }
+    rec.f
+end
+
+r-rec-lit-arg-nl = do
+    grammar = 1
+    h = a -> g -> blk -> a + g + blk
+    rec = Rec { f =
+        h 1 grammar do
+            mut v = 0
+            when true do
+                v := 35
+            end
+            v
+        end
+    }
+    rec.f
+end
+
+r-dotted-key = do
+    obj = (:k, 0)
+    grammar = v -> v
+    m = { obj.0 grammar do
+        mut v = 0
+        when true do
+            v := 55
+        end
+        v
+    end }
+    match map-get :k m do | Some v -> v | None -> 0 end
+end
+
+(r-rec-lit-arg, r-rec-lit-arg-nl, r-dotted-key)
+"#;
+    assert_eq!(
+        eval_script(non_entry_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(37),
+            Data::Integer(55),
+        ])
+    );
+
+    for (label, src) in [
+        (
+            "map keyword value",
+            "grammar = { :f 42 }\n{ :k :f grammar do 1 end }\n",
+        ),
+        (
+            "record field keyword + when macro",
+            "record Rec = { f :: Int }\ngrammar = { :x 42 }\nRec { f = :x grammar do when true do 42 end end }\n",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(src))
+            .expect_err(&format!("expected Option-call type error for {label}"));
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("Type mismatch"),
+            "case `{label}` must parse and expand as ordinary call (reaching typechecker), got: {msg}"
+        );
+    }
+
+    // 3. [A3-L1, A3-L2, B3-L1] Arbitrary-length `#_ (...)` (> 80 tokens) before `{ do }`
+    //    inside `flags #{...}`, `grammar`, and `actions`, plus comma-after-discard across
+    //    newlines and comments (`[#_ 1\n, 2]`, `[1, #_ 2 ; disabled\n, 3]`,
+    //    `flags #{ #_ :i\n, :a }`).
+    let many_ones = std::iter::repeat_n("1", 50).collect::<Vec<_>>().join(", ");
+    let a3l1_a3l2_code = format!(
+        r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+record Span = {{ do :: Int }}
+
+do = 7
+base-g = grammar do
+    token b {{ 'b' }}
+end
+mk = _ -> base-g
+
+grammar Long-And-Flags do
+    flags #{{
+        #_ :i
+        , :a
+        #_ (Span #_ ({many_ones}) {{ do }})
+    }}
+    #_ [#_ 1
+    , 2]
+    #_ (Span #_ ({many_ones}) {{ do }})
+    .. (mk (Span #_ ({many_ones}) {{ do }}))
+    .. (mk (Span #_ 1 {{ do }}))
+    .. (mk (Span #_
+        1 {{ do }}))
+    .. (mk (Span #_ a.b {{ do }}))
+    .. (mk (Span
+        {{ do }}))
+    token num {{ \d+ }}
+    token word {{ 'hi' }}
+end
+
+actions Eval for Long-And-Flags do
+    #_ [#_ 1
+    , 2]
+    num = _ -> (Span #_ ({many_ones}) {{ do }}).do
+    word = _ -> 1
+end
+
+r-list-1 = [#_ 1
+, 2]
+
+r-list-2 = [1, #_ 2 ; disabled
+, 3]
+
+r-act = match Eval.parse.num "12" do
+    | Ok v -> v
+    | Err _ -> -1
+end
+
+(
+    is-ok (grammar-parse-result Long-And-Flags "num" "12"),
+    is-ok (grammar-parse-result Long-And-Flags "num" "\u{{0661}}\u{{0662}}"),
+    is-ok (grammar-parse-result Long-And-Flags "word" "hi"),
+    is-ok (grammar-parse-result Long-And-Flags "word" "HI"),
+    r-act,
+    r-list-1,
+    r-list-2,
+)
+"#
+    );
+    assert_eq!(
+        eval_script(&a3l1_a3l2_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Integer(7),
+            Data::list(vec![Data::Integer(2)]),
+            Data::list(vec![Data::Integer(1), Data::Integer(3)]),
+        ])
+    );
+
+    // Negative A3-L2 / B3-L1 check: discarding a bare comma before `\n,` must still fail.
+    for (label, bad_src) in [
+        ("discard bare comma before newline comma", "[#_ ,\n, 2]"),
+        (
+            "flags discard bare comma before newline comma",
+            "grammar Bad do\n    flags #{ #_ ,\n, :a }\n    token num { \\d+ }\nend\n1\n",
+        ),
+    ] {
+        assert!(
+            typecheck_with_prelude(Source::source(bad_src)).is_err(),
+            "A3-L2 case `{label}` must be rejected"
+        );
+    }
+}
+
+
+
 

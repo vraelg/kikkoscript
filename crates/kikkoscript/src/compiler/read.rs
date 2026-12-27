@@ -5,6 +5,621 @@ use crate::{
     construct::token::{Delim, DoEndElseTracker, OpSpacing, Token, TokenTree, TokenTrees, Tokens},
 };
 
+/// Result of checking whether a token prefix inside a `grammar` or `actions`
+/// body ends at a clean statement boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StmtStartCheck {
+    /// Clean statement start (empty, only completed `#_` discards, or after a
+    /// statement-splitting newline). `clean_advance` is the prefix token count
+    /// safely closed and skippable on future checks.
+    AtStart { clean_advance: usize },
+    /// Prefix ended inside an incomplete `#_` discard awaiting more tokens.
+    PendingDiscard,
+    /// Prefix has surviving tokens on the current logical line (valid and
+    /// recoverable on the next top-level statement-splitting newline).
+    NonEmpty,
+    /// Prefix contains an unclosed or malformed delimiter/discard structure.
+    Malformed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelimKind {
+    Paren,
+    Curly,
+    NsCurly,
+    Set,
+    Square,
+    DoEnd,
+}
+
+impl DelimKind {
+    #[inline]
+    fn from_delim(d: &Delim) -> Self {
+        match d {
+            Delim::Paren => Self::Paren,
+            Delim::Curly => Self::Curly,
+            Delim::NsCurly(_) => Self::NsCurly,
+            Delim::Set => Self::Set,
+            Delim::Square => Self::Square,
+            Delim::DoEnd => Self::DoEnd,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrevKind {
+    None,
+    Dot,
+    Label,
+    RuleKw,
+    Comma,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardOutcome {
+    Completed { discarded_bare_comma: bool },
+    Pending,
+    Malformed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupOutcome {
+    Ok { started_with_bar: bool },
+    PendingEof,
+    Malformed,
+}
+
+/// Zero-allocation, zero-clone borrowed scanner mirroring [`Reader`] for
+/// [`Reader::check_stmt_start`].
+struct SliceStmtChecker<'a> {
+    tokens: &'a [Spanned<Token>],
+    pos: usize,
+    opening: Vec<(DelimKind, bool, bool)>,
+}
+
+impl<'a> SliceStmtChecker<'a> {
+    const MAX_NESTING_DEPTH: usize = 128;
+
+    #[inline]
+    fn next_token(&mut self) -> Option<&'a Token> {
+        let tok = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(&tok.item)
+    }
+
+    #[inline]
+    fn peek_token(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos).map(|t| &t.item)
+    }
+
+    #[inline]
+    fn peek_token_at(&self, offset: usize) -> Option<&'a Token> {
+        self.tokens.get(self.pos + offset).map(|t| &t.item)
+    }
+
+    #[inline]
+    fn peek_non_sep_token(&self) -> Option<&'a Token> {
+        self.tokens[self.pos..]
+            .iter()
+            .find(|t| !matches!(t.item, Token::Sep))
+            .map(|t| &t.item)
+    }
+
+    fn is_do_opener(&self, prev: PrevKind) -> bool {
+        if prev == PrevKind::Dot {
+            return false;
+        }
+        if prev == PrevKind::RuleKw
+            && (matches!(self.peek_token(), Some(Token::Open(Delim::Curly)))
+                || matches!(
+                    self.peek_token(),
+                    Some(Token::Lit(crate::common::Lit::Regex(rx))) if rx.grammar_origin().is_some()
+                ))
+        {
+            return false;
+        }
+        let (in_curly, in_nominal_curly) = match self.opening.last() {
+            Some(&(DelimKind::Curly, is_nom, _)) => (true, is_nom),
+            _ => (false, false),
+        };
+        let after_comma = prev == PrevKind::Comma;
+        let at_entry_start = prev == PrevKind::None || after_comma;
+        let before_comma = matches!(self.peek_token(), Some(Token::Op(op, _)) if op == ",");
+        if matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "=")
+            || (in_curly
+                && (matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "::")
+                    || (at_entry_start && before_comma)
+                    || ((in_nominal_curly || after_comma)
+                        && at_entry_start
+                        && (matches!(self.peek_token(), Some(Token::Close(Delim::Curly)))
+                            || (matches!(self.peek_token(), Some(Token::Sep))
+                                && matches!(
+                                    self.peek_non_sep_token(),
+                                    Some(Token::Close(Delim::Curly))
+                                ))))))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn is_end_closer_at(&self, prev: PrevKind, lookahead_offset: usize) -> bool {
+        if prev == PrevKind::Dot {
+            return false;
+        }
+        let next = self.peek_token_at(lookahead_offset);
+        if prev == PrevKind::RuleKw
+            && (matches!(next, Some(Token::Open(Delim::Curly)))
+                || matches!(
+                    next,
+                    Some(Token::Lit(crate::common::Lit::Regex(rx))) if rx.grammar_origin().is_some()
+                ))
+        {
+            return false;
+        }
+        let (in_curly, in_nominal_curly) = match self.opening.last() {
+            Some(&(DelimKind::Curly, is_nom, _)) => (true, is_nom),
+            _ => (false, false),
+        };
+        let after_comma = prev == PrevKind::Comma;
+        let at_entry_start = prev == PrevKind::None || after_comma;
+        let before_comma = matches!(next, Some(Token::Op(op, _)) if op == ",");
+        if matches!(next, Some(Token::Op(op, _)) if op == "=")
+            || (in_curly
+                && (matches!(next, Some(Token::Op(op, _)) if op == "::")
+                    || (at_entry_start && before_comma)
+                    || ((in_nominal_curly || after_comma)
+                        && at_entry_start
+                        && matches!(next, Some(Token::Close(Delim::Curly)) | Some(Token::Sep)))))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn discard_tight_field_chain(&mut self) -> DiscardOutcome {
+        while matches!(
+            self.peek_token(),
+            Some(Token::Op(o, sp)) if o == "." && sp.is_tight()
+        ) {
+            self.pos += 1;
+            let Some(field_tok) = self.next_token() else {
+                return DiscardOutcome::Pending;
+            };
+            if !matches!(field_tok, Token::Iden(_) | Token::Label(_))
+                && !matches!(field_tok, Token::Lit(crate::common::Lit::Integer(n)) if *n >= 0)
+            {
+                return DiscardOutcome::Malformed;
+            }
+        }
+        DiscardOutcome::Completed {
+            discarded_bare_comma: false,
+        }
+    }
+
+    fn discard_one(&mut self) -> DiscardOutcome {
+        let mut remaining_discards = 1usize;
+        let mut discarded_bare_comma = false;
+        while remaining_discards > 0 {
+            while matches!(self.peek_token(), Some(Token::Sep)) {
+                self.pos += 1;
+            }
+            let Some(tok) = self.next_token() else {
+                return DiscardOutcome::Pending;
+            };
+            match tok {
+                Token::Discard => {
+                    remaining_discards += 1;
+                }
+                Token::Close(_) => return DiscardOutcome::Malformed,
+                Token::Iden(s) if s == "end" => return DiscardOutcome::Malformed,
+                Token::Open(delim) => {
+                    match self.enter_group(DelimKind::from_delim(delim), false, true) {
+                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::PendingEof => return DiscardOutcome::Pending,
+                        GroupOutcome::Malformed => return DiscardOutcome::Malformed,
+                    }
+                    match self.discard_tight_field_chain() {
+                        DiscardOutcome::Completed { .. } => {}
+                        other => return other,
+                    }
+                    discarded_bare_comma = false;
+                    remaining_discards -= 1;
+                }
+                Token::Iden(s) if s == "do" => {
+                    match self.enter_group(DelimKind::DoEnd, false, true) {
+                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::PendingEof => return DiscardOutcome::Pending,
+                        GroupOutcome::Malformed => return DiscardOutcome::Malformed,
+                    }
+                    match self.discard_tight_field_chain() {
+                        DiscardOutcome::Completed { .. } => {}
+                        other => return other,
+                    }
+                    discarded_bare_comma = false;
+                    remaining_discards -= 1;
+                }
+                Token::Op(op, spacing)
+                    if (matches!(op.as_str(), "-" | "+" | "." | "..") && spacing.is_prefix())
+                        || op == "@" =>
+                {
+                    if op == "." {
+                        let Some(field_tok) = self.next_token() else {
+                            return DiscardOutcome::Pending;
+                        };
+                        if !matches!(field_tok, Token::Iden(_) | Token::Label(_))
+                            && !matches!(field_tok, Token::Lit(crate::common::Lit::Integer(n)) if *n >= 0)
+                        {
+                            return DiscardOutcome::Malformed;
+                        }
+                        match self.discard_tight_field_chain() {
+                            DiscardOutcome::Completed { .. } => {}
+                            other => return other,
+                        }
+                        discarded_bare_comma = false;
+                        remaining_discards -= 1;
+                    } else if op == "@"
+                        && matches!(self.peek_token(), Some(Token::Iden(s)) if s == "pub")
+                    {
+                        self.pos += 1;
+                        if matches!(self.peek_token(), Some(Token::Open(Delim::Curly))) {
+                            self.pos += 1;
+                            match self.enter_group(DelimKind::Curly, false, true) {
+                                GroupOutcome::Ok { .. } => {}
+                                GroupOutcome::PendingEof => return DiscardOutcome::Pending,
+                                GroupOutcome::Malformed => return DiscardOutcome::Malformed,
+                            }
+                            discarded_bare_comma = false;
+                            remaining_discards -= 1;
+                        }
+                    }
+                }
+                Token::Label(_) if matches!(self.peek_token(), Some(Token::Open(Delim::Curly))) => {
+                    self.pos += 1;
+                    match self.enter_group(DelimKind::Curly, true, true) {
+                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::PendingEof => return DiscardOutcome::Pending,
+                        GroupOutcome::Malformed => return DiscardOutcome::Malformed,
+                    }
+                    match self.discard_tight_field_chain() {
+                        DiscardOutcome::Completed { .. } => {}
+                        other => return other,
+                    }
+                    discarded_bare_comma = false;
+                    remaining_discards -= 1;
+                }
+                _ => {
+                    discarded_bare_comma = matches!(tok, Token::Op(op, _) if op == ",");
+                    match self.discard_tight_field_chain() {
+                        DiscardOutcome::Completed { .. } => {}
+                        other => return other,
+                    }
+                    remaining_discards -= 1;
+                }
+            }
+        }
+        DiscardOutcome::Completed {
+            discarded_bare_comma,
+        }
+    }
+
+    fn exit_group(&mut self, closing: DelimKind) -> bool {
+        let Some((opening, _, _)) = self.opening.pop() else {
+            return false;
+        };
+        opening == closing
+            || (matches!(opening, DelimKind::Set | DelimKind::NsCurly)
+                && closing == DelimKind::Curly)
+    }
+
+    fn enter_group(
+        &mut self,
+        delim: DelimKind,
+        is_nominal_curly: bool,
+        consumes_end: bool,
+    ) -> GroupOutcome {
+        if self.opening.len() >= Self::MAX_NESTING_DEPTH {
+            return GroupOutcome::Malformed;
+        }
+        self.opening.push((delim, is_nominal_curly, consumes_end));
+        match delim {
+            DelimKind::DoEnd => self.skip_block(false),
+            DelimKind::Curly | DelimKind::NsCurly => self.skip_block(true),
+            DelimKind::Paren => self.skip_form(),
+            DelimKind::Square | DelimKind::Set => self.skip_list(),
+        }
+    }
+
+    fn skip_form(&mut self) -> GroupOutcome {
+        let mut prev = PrevKind::None;
+        loop {
+            let Some(tok) = self.next_token() else {
+                return GroupOutcome::PendingEof;
+            };
+            match tok {
+                Token::Open(delim) => {
+                    let is_nom = *delim == Delim::Curly && prev == PrevKind::Label;
+                    match self.enter_group(DelimKind::from_delim(delim), is_nom, true) {
+                        GroupOutcome::Ok { .. } => prev = PrevKind::Other,
+                        other => return other,
+                    }
+                }
+                Token::Close(delim) => {
+                    return if self.exit_group(DelimKind::from_delim(delim)) {
+                        GroupOutcome::Ok {
+                            started_with_bar: false,
+                        }
+                    } else {
+                        GroupOutcome::Malformed
+                    };
+                }
+                Token::Iden(s) if s == "do" && self.is_do_opener(prev) => {
+                    match self.enter_group(DelimKind::DoEnd, false, true) {
+                        GroupOutcome::Ok { .. } => prev = PrevKind::Other,
+                        other => return other,
+                    }
+                }
+                Token::Iden(s) if s == "end" && self.is_end_closer_at(prev, 0) => {
+                    return if self.exit_group(DelimKind::DoEnd) {
+                        GroupOutcome::Ok {
+                            started_with_bar: false,
+                        }
+                    } else {
+                        GroupOutcome::Malformed
+                    };
+                }
+                Token::Sep => {}
+                Token::Discard => match self.discard_one() {
+                    DiscardOutcome::Completed { .. } => {}
+                    DiscardOutcome::Pending => return GroupOutcome::PendingEof,
+                    DiscardOutcome::Malformed => return GroupOutcome::Malformed,
+                },
+                Token::Label(_) => prev = PrevKind::Label,
+                Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex") => {
+                    prev = PrevKind::RuleKw;
+                }
+                Token::Op(op, _) if op == "." => prev = PrevKind::Dot,
+                Token::Op(op, _) if op == "," => prev = PrevKind::Comma,
+                _ => prev = PrevKind::Other,
+            }
+        }
+    }
+
+    fn skip_list(&mut self) -> GroupOutcome {
+        let mut has_tokens = false;
+        let mut prev = PrevKind::None;
+        let mut after_sep = false;
+        loop {
+            let Some(tok) = self.next_token() else {
+                return GroupOutcome::PendingEof;
+            };
+            match tok {
+                Token::Close(delim) => {
+                    return if self.exit_group(DelimKind::from_delim(delim)) {
+                        GroupOutcome::Ok {
+                            started_with_bar: false,
+                        }
+                    } else {
+                        GroupOutcome::Malformed
+                    };
+                }
+                Token::Iden(s) if s == "end" && self.is_end_closer_at(prev, 0) => {
+                    return if self.exit_group(DelimKind::DoEnd) {
+                        GroupOutcome::Ok {
+                            started_with_bar: false,
+                        }
+                    } else {
+                        GroupOutcome::Malformed
+                    };
+                }
+                Token::Sep => {
+                    after_sep = true;
+                }
+                Token::Discard => {
+                    let at_elem_start = !has_tokens || prev == PrevKind::Comma;
+                    let discarded_bare_comma = match self.discard_one() {
+                        DiscardOutcome::Completed {
+                            discarded_bare_comma,
+                        } => discarded_bare_comma,
+                        DiscardOutcome::Pending => return GroupOutcome::PendingEof,
+                        DiscardOutcome::Malformed => return GroupOutcome::Malformed,
+                    };
+                    if at_elem_start
+                        && !discarded_bare_comma
+                        && matches!(self.peek_non_sep_token(), Some(Token::Op(op, _)) if op == ",")
+                    {
+                        while matches!(self.peek_token(), Some(Token::Sep)) {
+                            self.pos += 1;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                Token::Op(op, _) => {
+                    has_tokens = true;
+                    prev = match op.as_str() {
+                        "." => PrevKind::Dot,
+                        "," => PrevKind::Comma,
+                        _ => PrevKind::Other,
+                    };
+                    after_sep = false;
+                }
+                other => {
+                    let next_prev = match other {
+                        Token::Open(delim) => {
+                            let is_nom = !after_sep
+                                && *delim == Delim::Curly
+                                && prev == PrevKind::Label;
+                            match self.enter_group(DelimKind::from_delim(delim), is_nom, true) {
+                                GroupOutcome::Ok { .. } => PrevKind::Other,
+                                err => return err,
+                            }
+                        }
+                        Token::Iden(s) if s == "do" && self.is_do_opener(prev) => {
+                            match self.enter_group(DelimKind::DoEnd, false, true) {
+                                GroupOutcome::Ok { .. } => PrevKind::Other,
+                                err => return err,
+                            }
+                        }
+                        Token::Label(_) => PrevKind::Label,
+                        Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex") => {
+                            PrevKind::RuleKw
+                        }
+                        _ => PrevKind::Other,
+                    };
+                    after_sep = false;
+                    has_tokens = true;
+                    prev = next_prev;
+                }
+            }
+        }
+    }
+
+    fn skip_block(&mut self, is_brace: bool) -> GroupOutcome {
+        let mut prev = PrevKind::None;
+        let mut after_sep = false;
+        let in_do_end = !is_brace
+            && self
+                .opening
+                .last()
+                .is_some_and(|&(d, _, _)| d == DelimKind::DoEnd);
+        let mut else_tracker = DoEndElseTracker::default();
+        let mut saw_any_surviving = false;
+        let mut started_with_bar = false;
+
+        loop {
+            if in_do_end && self.opening.last().is_some_and(|&(_, _, c)| !c) {
+                if let Some(Token::Iden(s)) = self.peek_token() {
+                    if s == "end" && self.is_end_closer_at(prev, 1) {
+                        return if self.exit_group(DelimKind::DoEnd) {
+                            GroupOutcome::Ok { started_with_bar }
+                        } else {
+                            GroupOutcome::Malformed
+                        };
+                    }
+                }
+            }
+
+            let Some(tok) = self.next_token() else {
+                return GroupOutcome::PendingEof;
+            };
+            match tok {
+                Token::Open(delim) => {
+                    let is_do = *delim == Delim::DoEnd;
+                    let is_nom = !after_sep && *delim == Delim::Curly && prev == PrevKind::Label;
+                    let nested_bar = match self.enter_group(DelimKind::from_delim(delim), is_nom, true) {
+                        GroupOutcome::Ok { started_with_bar } => started_with_bar,
+                        other => return other,
+                    };
+                    if in_do_end {
+                        if is_do {
+                            else_tracker.on_nested_do_end_complete(nested_bar);
+                        } else {
+                            else_tracker.on_nested_group_complete();
+                        }
+                    }
+                    if !saw_any_surviving {
+                        saw_any_surviving = true;
+                    }
+                    after_sep = false;
+                    prev = PrevKind::Other;
+                }
+                Token::Close(delim) => {
+                    return if self.exit_group(DelimKind::from_delim(delim)) {
+                        GroupOutcome::Ok { started_with_bar }
+                    } else {
+                        GroupOutcome::Malformed
+                    };
+                }
+                Token::Iden(s) if s == "do" && self.is_do_opener(prev) => {
+                    let is_chain = in_do_end && else_tracker.on_do();
+                    let nested_bar = match self.enter_group(DelimKind::DoEnd, false, !is_chain) {
+                        GroupOutcome::Ok { started_with_bar } => started_with_bar,
+                        other => return other,
+                    };
+                    if in_do_end && !is_chain {
+                        else_tracker.on_nested_do_end_complete(nested_bar);
+                    }
+                    if !saw_any_surviving {
+                        saw_any_surviving = true;
+                    }
+                    after_sep = false;
+                    prev = PrevKind::Other;
+                }
+                Token::Iden(s) if s == "end" && self.is_end_closer_at(prev, 0) => {
+                    return if self.exit_group(DelimKind::DoEnd) {
+                        GroupOutcome::Ok { started_with_bar }
+                    } else {
+                        GroupOutcome::Malformed
+                    };
+                }
+                Token::Sep => {
+                    after_sep = true;
+                    if in_do_end {
+                        else_tracker.on_sep();
+                    }
+                }
+                Token::Discard => {
+                    let pos_before_discard = self.pos;
+                    match self.discard_one() {
+                        DiscardOutcome::Completed { .. } => {
+                            if in_do_end {
+                                let saw_sep = self.tokens[pos_before_discard..self.pos]
+                                    .iter()
+                                    .any(|t| matches!(t.item, Token::Sep));
+                                if saw_sep {
+                                    else_tracker.on_sep();
+                                }
+                            }
+                        }
+                        DiscardOutcome::Pending => return GroupOutcome::PendingEof,
+                        DiscardOutcome::Malformed => return GroupOutcome::Malformed,
+                    }
+                }
+                Token::Op(op, _spacing) => {
+                    // `Reader::block` splits a new line for prefix/spread operators
+                    // (`@`, `$`, `..$`, `$$`, `..`, `->`, and attached prefix `-`/`+`/`.`),
+                    // leaving the operator itself as the last token on the new line.
+                    if in_do_end {
+                        else_tracker.on_op(op);
+                    }
+                    if !saw_any_surviving {
+                        saw_any_surviving = true;
+                        started_with_bar = op == "|";
+                    }
+                    prev = match op.as_str() {
+                        "." => PrevKind::Dot,
+                        "," => PrevKind::Comma,
+                        _ => PrevKind::Other,
+                    };
+                    after_sep = false;
+                }
+                other => {
+                    if in_do_end {
+                        let prev_is_dot = prev == PrevKind::Dot;
+                        let next_is_field_op = matches!(
+                            self.peek_token(),
+                            Some(Token::Op(op, _)) if op == "=" || op == "::"
+                        );
+                        else_tracker.on_token(other, prev_is_dot, next_is_field_op);
+                    }
+                    if !saw_any_surviving {
+                        saw_any_surviving = true;
+                    }
+                    after_sep = false;
+                    prev = match other {
+                        Token::Label(_) => PrevKind::Label,
+                        Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex") => {
+                            PrevKind::RuleKw
+                        }
+                        _ => PrevKind::Other,
+                    };
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Reader {
     root_span: Span,
@@ -41,6 +656,145 @@ impl Reader {
             ))
         } else {
             Ok(result)
+        }
+    }
+
+    /// Reads a single balanced `#{ ... }` token slice (starting with
+    /// `Token::Open(Delim::Set)` and ending with its matching
+    /// `Token::Close(Delim::Curly)`) into its `TokenTree::Set` items using the
+    /// exact same `#_` discard, `do`/`end`, nominal record, and
+    /// `MAX_NESTING_DEPTH` rules as [`Reader::read`].
+    pub(crate) fn read_set_slice(
+        tokens: &[Spanned<Token>],
+        set_span: Span,
+    ) -> Result<TokenTrees, Syntax> {
+        let tree = Self::read(Spanned::new(tokens.to_vec(), set_span.clone()))?;
+        if let crate::construct::token::TokenTreeParts::Block(mut lines) = tree.item.into_parts() {
+            if lines.len() == 1 && lines[0].item.len() == 1 {
+                if let crate::construct::token::TokenTreeParts::Set(items) =
+                    lines.pop().unwrap().item.pop().unwrap().item.into_parts()
+                {
+                    return Ok(items);
+                }
+            }
+        }
+        Err(Syntax::error(
+            "Malformed `flags #{...}` set literal inside `grammar`",
+            &set_span,
+        ))
+    }
+
+    /// Checks whether a token prefix inside a `grammar` or `actions` body ends
+    /// at a clean statement start (empty, only completed `#_` discards, or
+    /// after a statement-splitting newline), borrowing `tokens` by slice index
+    /// with zero `Vec` or `String` clones.
+    pub(crate) fn check_stmt_start(tokens: &[Spanned<Token>]) -> StmtStartCheck {
+        let total = tokens.len();
+        if total == 0 {
+            return StmtStartCheck::AtStart { clean_advance: 0 };
+        }
+        let mut checker = SliceStmtChecker {
+            tokens,
+            pos: 0,
+            opening: Vec::new(),
+        };
+
+        let mut line_has_tokens = false;
+        let mut prev = PrevKind::None;
+        let mut after_sep = false;
+        let mut after_op = false;
+        let mut after_kw_cont = false;
+
+        while let Some(token) = checker.next_token() {
+            match token {
+                Token::Open(delim) => {
+                    let is_nom = !after_sep && *delim == Delim::Curly && prev == PrevKind::Label;
+                    match checker.enter_group(DelimKind::from_delim(delim), is_nom, true) {
+                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::PendingEof | GroupOutcome::Malformed => {
+                            return StmtStartCheck::Malformed;
+                        }
+                    }
+                    after_sep = false;
+                    after_op = false;
+                    after_kw_cont = false;
+                    line_has_tokens = true;
+                    prev = PrevKind::Other;
+                }
+                Token::Close(_) => return StmtStartCheck::Malformed,
+                Token::Iden(s) if s == "do" && checker.is_do_opener(prev) => {
+                    match checker.enter_group(DelimKind::DoEnd, false, true) {
+                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::PendingEof | GroupOutcome::Malformed => {
+                            return StmtStartCheck::Malformed;
+                        }
+                    }
+                    after_sep = false;
+                    after_op = false;
+                    after_kw_cont = false;
+                    line_has_tokens = true;
+                    prev = PrevKind::Other;
+                }
+                Token::Iden(s) if s == "end" && checker.is_end_closer_at(prev, 0) => {
+                    return StmtStartCheck::Malformed;
+                }
+                Token::Sep => {
+                    after_sep = true;
+                }
+                Token::Discard => match checker.discard_one() {
+                    DiscardOutcome::Completed { .. } => {}
+                    DiscardOutcome::Pending => return StmtStartCheck::PendingDiscard,
+                    DiscardOutcome::Malformed => return StmtStartCheck::Malformed,
+                },
+                Token::Op(op, _spacing) => {
+                    // `Reader::block` splits a new line for prefix/spread operators
+                    // (`@`, `$`, `..$`, `$$`, `..`, `->`, and attached prefix `-`/`+`/`.`),
+                    // leaving `line_has_tokens = true`, `after_op = true`, and `prev` at `op`.
+                    line_has_tokens = true;
+                    prev = match op.as_str() {
+                        "." => PrevKind::Dot,
+                        "," => PrevKind::Comma,
+                        _ => PrevKind::Other,
+                    };
+                    after_sep = false;
+                    after_op = true;
+                    after_kw_cont = false;
+                }
+                other => {
+                    let prev_was_dot = prev == PrevKind::Dot;
+                    let ends_with_cont_kw = !prev_was_dot
+                        && matches!(
+                            other,
+                            Token::Iden(s) if matches!(s.as_str(), "if" | "and" | "or" | "with")
+                        )
+                        && !matches!(
+                            checker.peek_token(),
+                            Some(Token::Op(op, _)) if op == "::" || op == "="
+                        );
+                    after_sep = false;
+                    after_op = false;
+                    after_kw_cont = ends_with_cont_kw;
+                    line_has_tokens = true;
+                    prev = match other {
+                        Token::Label(_) => PrevKind::Label,
+                        Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex") => {
+                            PrevKind::RuleKw
+                        }
+                        _ => PrevKind::Other,
+                    };
+                }
+            }
+        }
+
+        if !checker.opening.is_empty() {
+            return StmtStartCheck::Malformed;
+        }
+        if !line_has_tokens || (after_sep && !after_op && !after_kw_cont) {
+            StmtStartCheck::AtStart {
+                clean_advance: total,
+            }
+        } else {
+            StmtStartCheck::NonEmpty
         }
     }
 
@@ -108,11 +862,12 @@ impl Reader {
     /// `{...}`, `#{...}`, `#:ns{...}`, `do ... end`), attached prefix unary
     /// operators (`-5`, `+3`, `.a.b`, `-a.b`), `..spread`, chained tight field
     /// accesses (`user.name`), `@pub { ... }`, and same-line nominal records
-    /// (`Name { ... }`).
-    fn discard_one(&mut self, discard_span: &Span) -> Result<bool, Syntax> {
+    /// (`Name { ... }`). Returns `(saw_sep, discarded_bare_comma)`.
+    fn discard_one(&mut self, discard_span: &Span) -> Result<(bool, bool), Syntax> {
         let mut remaining_discards = 1usize;
         let mut last_discard_span = discard_span.clone();
         let mut saw_sep = false;
+        let mut discarded_bare_comma = false;
         while remaining_discards > 0 {
             while matches!(self.peek_token(), Some(Token::Sep)) {
                 saw_sep = true;
@@ -148,11 +903,13 @@ impl Reader {
                 Token::Open(delim) => {
                     let _ = self.enter_group(Spanned::new(delim, span))?;
                     self.discard_tight_field_chain()?;
+                    discarded_bare_comma = false;
                     remaining_discards -= 1;
                 }
                 Token::Iden(ref s) if s == "do" => {
                     let _ = self.enter_group(Spanned::new(Delim::DoEnd, span))?;
                     self.discard_tight_field_chain()?;
+                    discarded_bare_comma = false;
                     remaining_discards -= 1;
                 }
                 Token::Op(ref op, spacing)
@@ -175,6 +932,7 @@ impl Reader {
                             ));
                         }
                         self.discard_tight_field_chain()?;
+                        discarded_bare_comma = false;
                         remaining_discards -= 1;
                     } else if op == "@"
                         && matches!(self.peek_token(), Some(Token::Iden(s)) if s == "pub")
@@ -186,6 +944,7 @@ impl Reader {
                                     let _ = self.enter_group(Spanned::new(delim, brace.span))?;
                                 }
                             }
+                            discarded_bare_comma = false;
                             remaining_discards -= 1;
                         }
                     }
@@ -200,15 +959,17 @@ impl Reader {
                         }
                     }
                     self.discard_tight_field_chain()?;
+                    discarded_bare_comma = false;
                     remaining_discards -= 1;
                 }
                 _ => {
+                    discarded_bare_comma = matches!(&tok.item, Token::Op(op, _) if op == ",");
                     self.discard_tight_field_chain()?;
                     remaining_discards -= 1;
                 }
             }
         }
-        Ok(saw_sep)
+        Ok((saw_sep, discarded_bare_comma))
     }
 
     /// Returns `true` when `Token::Iden("do")` opens a `do ... end` code block
@@ -222,11 +983,11 @@ impl Reader {
         }
         if let Some(TokenTree::Iden(s)) = prev {
             if matches!(s.as_str(), "token" | "rule" | "regex")
-                && matches!(
-                    self.peek_token(),
-                    Some(Token::Open(Delim::Curly))
-                        | Some(Token::Lit(crate::common::Lit::Regex(_)))
-                )
+                && (matches!(self.peek_token(), Some(Token::Open(Delim::Curly)))
+                    || matches!(
+                        self.peek_token(),
+                        Some(Token::Lit(crate::common::Lit::Regex(rx))) if rx.grammar_origin().is_some()
+                    ))
             {
                 return false;
             }
@@ -272,11 +1033,11 @@ impl Reader {
         let next = self.peek_token_at(lookahead_offset);
         if let Some(TokenTree::Iden(s)) = prev {
             if matches!(s.as_str(), "token" | "rule" | "regex")
-                && matches!(
-                    next,
-                    Some(Token::Open(Delim::Curly))
-                        | Some(Token::Lit(crate::common::Lit::Regex(_)))
-                )
+                && (matches!(next, Some(Token::Open(Delim::Curly)))
+                    || matches!(
+                        next,
+                        Some(Token::Lit(crate::common::Lit::Regex(rx))) if rx.grammar_origin().is_some()
+                    ))
             {
                 return false;
             }
@@ -385,7 +1146,21 @@ impl Reader {
                     continue;
                 }
                 Token::Discard => {
-                    let _ = self.discard_one(&span)?;
+                    let at_elem_start = tokens.is_empty()
+                        || matches!(
+                            tokens.last().map(|t| &t.item),
+                            Some(TokenTree::Op(op, _)) if op == ","
+                        );
+                    let (_, discarded_bare_comma) = self.discard_one(&span)?;
+                    if at_elem_start
+                        && !discarded_bare_comma
+                        && matches!(self.peek_non_sep_token(), Some(Token::Op(op, _)) if op == ",")
+                    {
+                        while matches!(self.peek_token(), Some(Token::Sep)) {
+                            let _ = self.next_token();
+                        }
+                        let _ = self.next_token();
+                    }
                     continue;
                 }
                 Token::Op(op, spacing) => {
@@ -556,7 +1331,7 @@ impl Reader {
                     continue;
                 }
                 Token::Discard => {
-                    let saw_sep = self.discard_one(&span)?;
+                    let (saw_sep, _) = self.discard_one(&span)?;
                     if in_do_end && saw_sep {
                         else_tracker.on_sep();
                     }
@@ -945,5 +1720,95 @@ mod test {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn stacked_discard_bare_comma_only_tracks_final_form() {
+        // [B2-L1] `#_ #_ , 1, 2` discards `,` then `1`, so the trailing `,` after `1`
+        // IS swallowed and the list reads cleanly as `[2]`.
+        for ok_src in ["[#_ #_ , 1, 2]", "[#_ #_ , (1), 2]", "[#_ #_ , -1, 2]"] {
+            let tokens = Lexer::lex(Source::source(ok_src)).unwrap();
+            let tree = Reader::read(tokens).unwrap();
+            let TokenTree::Block(ref lines) = tree.item else {
+                panic!("expected top-level block for {ok_src}");
+            };
+            let TokenTree::List(items) = &lines[0].item[0].item else {
+                panic!("expected list tree for {ok_src}");
+            };
+            assert_eq!(
+                items.len(),
+                1,
+                "expected single surviving element `[2]` for {ok_src}, got {:?}",
+                items
+            );
+            assert_eq!(items[0].item, TokenTree::Lit(crate::common::Lit::Integer(2)));
+        }
+
+        // `[#_ #_ 1 , , 2]` discards `1` then `,`, so the second `,` MUST NOT be swallowed.
+        let bad_list = Lexer::lex(Source::source("[#_ #_ 1 , , 2]")).unwrap();
+        let bad_tree = Reader::read(bad_list).unwrap();
+        let TokenTree::Block(ref lines) = bad_tree.item else {
+            panic!("expected top-level block");
+        };
+        let TokenTree::List(items) = &lines[0].item[0].item else {
+            panic!("expected list tree");
+        };
+        assert!(
+            matches!(&items[0].item, TokenTree::Op(op, _) if op == ","),
+            "expected surviving leading comma for `[#_ #_ 1 , , 2]`, got {:?}",
+            items
+        );
+    }
+
+    #[test]
+    fn discard_swallows_comma_across_newlines_and_comments() {
+        // [A3-L2 / B3-L1] `[#_ 1\n, 2]` and `[1, #_ 2 ; disabled\n, 3]` swallow the
+        // following `,` across intervening `Token::Sep` tokens in both `Reader::list`
+        // and `SliceStmtChecker::skip_list`.
+        let list_a = Reader::read(Lexer::lex(Source::source("[#_ 1\n, 2]")).unwrap()).unwrap();
+        let TokenTree::Block(ref lines_a) = list_a.item else {
+            panic!("expected top-level block");
+        };
+        let TokenTree::List(ref items_a) = lines_a[0].item[0].item else {
+            panic!("expected list tree");
+        };
+        assert_eq!(items_a.len(), 1);
+        assert_eq!(items_a[0].item, TokenTree::Lit(crate::common::Lit::Integer(2)));
+
+        let list_b =
+            Reader::read(Lexer::lex(Source::source("[1, #_ 2 ; disabled\n, 3]")).unwrap()).unwrap();
+        let TokenTree::Block(ref lines_b) = list_b.item else {
+            panic!("expected top-level block");
+        };
+        let TokenTree::List(ref items_b) = lines_b[0].item[0].item else {
+            panic!("expected list tree");
+        };
+        assert_eq!(items_b.len(), 3);
+        assert_eq!(items_b[0].item, TokenTree::Lit(crate::common::Lit::Integer(1)));
+        assert!(matches!(&items_b[1].item, TokenTree::Op(op, _) if op == ","));
+        assert_eq!(items_b[2].item, TokenTree::Lit(crate::common::Lit::Integer(3)));
+
+        // `SliceStmtChecker::skip_list` matches `Reader::list` inside `check_stmt_start`.
+        let stmt_toks = Lexer::lex(Source::source("#_ [#_ 1\n, 2] ")).unwrap().item;
+        assert_eq!(
+            Reader::check_stmt_start(&stmt_toks),
+            StmtStartCheck::AtStart {
+                clean_advance: stmt_toks.len()
+            }
+        );
+
+        // Discarding a bare comma before `\n,` MUST still preserve the second `,`.
+        let bad_nl = Reader::read(Lexer::lex(Source::source("[#_ ,\n, 2]")).unwrap()).unwrap();
+        let TokenTree::Block(ref bad_lines) = bad_nl.item else {
+            panic!("expected top-level block");
+        };
+        let TokenTree::List(ref bad_items) = bad_lines[0].item[0].item else {
+            panic!("expected list tree");
+        };
+        assert!(
+            matches!(&bad_items[0].item, TokenTree::Op(op, _) if op == ","),
+            "expected surviving leading comma for `[#_ ,\\n, 2]`, got {:?}",
+            bad_items
+        );
     }
 }

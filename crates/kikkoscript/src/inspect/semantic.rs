@@ -1051,11 +1051,16 @@ pub(super) fn build_semantic_tokens(
                     && !prev_is_dot
                     && !occ_by_start.contains_key(&b_start)
                     && matches!(next_tok, Some(Token::Open(Delim::Curly)));
+                let is_contextual_flags = name == "flags"
+                    && !prev_is_dot
+                    && !occ_by_start.contains_key(&b_start)
+                    && matches!(next_tok, Some(Token::Open(Delim::Set)));
                 let is_do_or_end_field_or_var = (name == "do" || name == "end")
                     && !prev_is_dot
                     && (occ_by_start.contains_key(&b_start)
                         || matches!(next_tok, Some(Token::Op(op, _)) if op == "=" || (op == "::" && in_curly)));
                 if is_contextual_has
+                    || is_contextual_flags
                     || (is_keyword_ident(name) && !prev_is_dot && !is_do_or_end_field_or_var)
                 {
                     if name == "do" {

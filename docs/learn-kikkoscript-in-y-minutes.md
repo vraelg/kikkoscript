@@ -1036,25 +1036,33 @@ assert-eq (regex-match /^'/nix/store/' <[a..z0..9]>+/ '/nix/store/abc123' |> map
 assert-eq ('abc12' ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/) true
 
 ;; Zero-dep Raku `grammar Name do ... end` blocks (`token` = ratchet, `rule` = ratchet + sigspace,
-;; `regex` = backtracking, `;` line comments, `:a` strict ASCII, S05 LTM `|` vs. `||`,
-;; conjunction `&` vs. `&&`, goal matching `~`, `::` cuts, custom `<ws>`, parameterized rules),
-;; `..Base` spread composition, `Name.rule` exports, and pure `Actions`.
+;; `regex` = backtracking, `flags #{:a}` grammar-level strict ASCII, in-body `:a`/`:!a`/`:i`/`:!i`
+;; modifiers, `;` line comments, S05 LTM `|` vs. `||`, conjunction `&` vs. `&&`, goal matching `~`,
+;; `::` cuts, custom `<ws>`, parameterized rules), `..Base` spread composition, `Name.rule`
+;; exports, and pure `Actions`.
 grammar Base-Ini do
-    rule:a pair {
+    flags #{:a}
+
+    rule pair {
         ;; Match `key = digits` with cut after `=`
         $<k>=<ident> '=' :: $<v>=<digit>+
     }
-    rule:a top  { ^ <pair>+ $ }
+    token prose { :!a <alpha>+ }
+    rule top  { ^ <pair>+ $ }
 end
 
 grammar Hdr-Mixin do
-    rule:a hdr { '[' ~ ']' $<name>=<ident> }
+    flags #{:a}
+
+    rule hdr { '[' ~ ']' $<name>=<ident> }
 end
 
 grammar Ini do
+    flags #{:a}
+
     ..Base-Ini
     ..Hdr-Mixin
-    rule:a top { ^ <hdr> <pair>+ $ }
+    rule top { ^ <hdr> <pair>+ $ }
 end
 
 assert-eq (regex-match Ini.hdr '[net]' |> map-option .text) (Some '[net]')

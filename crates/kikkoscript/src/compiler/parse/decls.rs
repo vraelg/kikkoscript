@@ -22,6 +22,103 @@ use super::{Cursor, ModuleSchemaFrame, ParsedExprSchema, Parser, Prec};
 
 type PubExportEntries = Vec<(Spanned<String>, Spanned<String>)>;
 
+fn apply_grammar_flag_keyword(
+    kw: &str,
+    span: &Span,
+    flags: &mut crate::common::regex::RegexFlags,
+) -> Result<(), Syntax> {
+    if kw.contains('/') {
+        return Err(Syntax::error(
+            &format!(
+                "Namespaced keyword `:{}` is not a valid grammar flag (expected `:a`, `:ascii`, `:i`, or `:ignorecase`)",
+                kw
+            ),
+            span,
+        ));
+    }
+    match kw {
+        "a" | "ascii" => {
+            if flags.ascii {
+                return Err(Syntax::error(
+                    &format!("Duplicate grammar flag `:{}` in `flags #{{...}}`", kw),
+                    span,
+                ));
+            }
+            flags.ascii = true;
+            Ok(())
+        }
+        "i" | "ignorecase" => {
+            if flags.ignore_case {
+                return Err(Syntax::error(
+                    &format!("Duplicate grammar flag `:{}` in `flags #{{...}}`", kw),
+                    span,
+                ));
+            }
+            flags.ignore_case = true;
+            Ok(())
+        }
+        "r" | "ratchet" | "s" | "sigspace" | "token" | "rule" => Err(Syntax::error(
+            &format!(
+                "Rule-kind flag `:{}` is not allowed in grammar-level `flags #{{...}}` (expected `:a`, `:ascii`, `:i`, or `:ignorecase`; use `token`, `rule`, or `regex` declarations or in-body modifiers)",
+                kw
+            ),
+            span,
+        )),
+        other => Err(Syntax::error(
+            &format!(
+                "Unknown grammar flag `:{}` in `flags #{{...}}` (expected `:a`, `:ascii`, `:i`, or `:ignorecase`)",
+                other
+            ),
+            span,
+        )),
+    }
+}
+
+fn format_grammar_flags_set(flags: crate::common::regex::RegexFlags) -> String {
+    let mut parts = Vec::new();
+    if flags.ascii {
+        parts.push(":a");
+    }
+    if flags.ignore_case {
+        parts.push(":i");
+    }
+    if parts.is_empty() {
+        "#{ }".to_string()
+    } else {
+        format!("#{{{}}}", parts.join(", "))
+    }
+}
+
+/// Validates the parsed `TokenTree::Set` items of a grammar-level `flags #{...}`
+/// directive, shared identically by the lexer (`lex_grammar_flags`) and parser
+/// (`parse_grammar`).
+pub(crate) fn validate_grammar_flag_set(
+    items: &[Spanned<TokenTree>],
+    _set_span: Span,
+) -> Result<crate::common::regex::RegexFlags, Syntax> {
+    let mut parsed_flags = crate::common::regex::RegexFlags::default();
+    for slice in Parser::split_strict_top_level_commas(items)? {
+        if slice.len() != 1 {
+            return Err(Syntax::error(
+                "Expected `,` between flags in `flags #{...}` directive",
+                &slice[1].span,
+            ));
+        }
+        match &slice[0].item {
+            TokenTree::Lit(crate::common::Lit::Keyword(kw_name)) => {
+                apply_grammar_flag_keyword(kw_name, &slice[0].span, &mut parsed_flags)?;
+            }
+            _ => {
+                return Err(Syntax::error(
+                    "Expected a bare flag keyword (`:a`, `:ascii`, `:i`, or `:ignorecase`) inside `flags #{...}`",
+                    &slice[0].span,
+                ));
+            }
+        }
+    }
+    Ok(parsed_flags)
+}
+
 impl Parser {
     /// Parses a non-empty bracketed list of lowercase type parameter names
     /// `[a, b, ...]` for generic `type`, `record`, and `trait` declarations.
@@ -235,12 +332,12 @@ impl Parser {
                 .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
 
             let pred_ast = self.with_lexical_schema_scope(|p| {
-                let mut pred_cur = Cursor::new(pred_slice);
+                let mut pred_cur = Cursor::at(rhs, where_pos + 1);
                 let pred = p.expr(&mut pred_cur, Prec::None)?;
-                if pred_cur.idx < pred_slice.len() {
+                if pred_cur.idx < rhs.len() {
                     return Err(Syntax::error(
                         "Unexpected trailing tokens in `where` contract predicate",
-                        &pred_slice[pred_cur.idx].span,
+                        &rhs[pred_cur.idx].span,
                     ));
                 }
                 Ok(pred)
@@ -456,14 +553,14 @@ impl Parser {
                     &where_span,
                 ));
             }
-            let pred_slice = &cur.trees[cur.idx..];
+            let pred_start = cur.idx;
             let pred_ast = self.with_lexical_schema_scope(|p| {
-                let mut pred_cur = Cursor::new(pred_slice);
+                let mut pred_cur = Cursor::at(cur.trees, pred_start);
                 let pred = p.expr(&mut pred_cur, Prec::None)?;
-                if pred_cur.idx < pred_slice.len() {
+                if pred_cur.idx < cur.trees.len() {
                     return Err(Syntax::error(
                         "Unexpected trailing tokens in `where` record contract predicate",
-                        &pred_slice[pred_cur.idx].span,
+                        &cur.trees[pred_cur.idx].span,
                     ));
                 }
                 Ok(pred)
@@ -563,6 +660,8 @@ impl Parser {
         let mut compiled_rules: BTreeMap<String, Arc<crate::common::regex::RegexProgram>> =
             BTreeMap::new();
         let mut seen_rules: HashSet<String> = HashSet::new();
+        let mut saw_flags = false;
+        let mut declared_flags = crate::common::regex::RegexFlags::default();
 
         for line in lines {
             let toks = &line.item;
@@ -570,6 +669,40 @@ impl Parser {
                 continue;
             }
             match &toks[0].item {
+                TokenTree::Iden(kw) if kw == "flags" => {
+                    if toks.len() != 2 {
+                        return Err(Syntax::error(
+                            "Expected `flags #{...}` directive inside `grammar`",
+                            &line.span,
+                        ));
+                    }
+                    if saw_flags {
+                        return Err(Syntax::error(
+                            "Duplicate `flags` directive in `grammar` block",
+                            &toks[0].span,
+                        ));
+                    }
+                    if !rules.is_empty() {
+                        return Err(Syntax::error(
+                            "`flags #{...}` directive must appear before any rule in a `grammar` block",
+                            &toks[0].span,
+                        ));
+                    }
+                    let items = match &toks[1].item {
+                        TokenTree::Set(items) => items,
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected `flags #{{...}}` set literal inside `grammar`, found {}",
+                                    other
+                                ),
+                                &toks[1].span,
+                            ))
+                        }
+                    };
+                    declared_flags = validate_grammar_flag_set(items, toks[1].span.clone())?;
+                    saw_flags = true;
+                }
                 TokenTree::Op(op, _) if op == ".." => {
                     if toks.len() < 2 {
                         return Err(Syntax::error(
@@ -618,8 +751,46 @@ impl Parser {
                             &toks[1].span,
                         ));
                     }
+                    let expected_kind = match kw.as_str() {
+                        "token" => crate::common::regex::GrammarRuleKind::Token,
+                        "rule" => crate::common::regex::GrammarRuleKind::Rule,
+                        _ => crate::common::regex::GrammarRuleKind::Regex,
+                    };
                     let rx_ast = match &toks[2].item {
                         TokenTree::Lit(lit @ crate::common::Lit::Regex(rx)) => {
+                            let Some((origin_kind, compiled_flags)) = rx.grammar_origin() else {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Expected `{{ ... }}` pattern body for `{} {}` inside `grammar`, found ad-hoc `/.../` regex literal",
+                                        kw, rule_name
+                                    ),
+                                    &toks[2].span,
+                                ));
+                            };
+                            if origin_kind != expected_kind {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Grammar rule `{} {}` body was compiled as `{}` rather than `{}`",
+                                        kw,
+                                        rule_name,
+                                        origin_kind.as_str(),
+                                        kw
+                                    ),
+                                    &toks[2].span,
+                                ));
+                            }
+                            if compiled_flags != declared_flags {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Grammar rule `{} {}` was compiled with grammar flags `{}` that do not match the enclosing `flags` directive (`{}`; `flags #{{...}}` must be statically visible inside the `grammar` block)",
+                                        kw,
+                                        rule_name,
+                                        format_grammar_flags_set(compiled_flags),
+                                        format_grammar_flags_set(declared_flags),
+                                    ),
+                                    &toks[2].span,
+                                ));
+                            }
                             compiled_rules.insert(rule_name.clone(), Arc::clone(rx));
                             Spanned::new(AST::Base(Base::Lit(lit.clone())), toks[2].span.clone())
                         }
@@ -638,7 +809,7 @@ impl Parser {
                 other => {
                     return Err(Syntax::error(
                         &format!(
-                            "Expected `token`, `rule`, `regex`, or `..Base` spread inside `grammar`, found {}",
+                            "Expected `flags #{{...}}`, `token`, `rule`, `regex`, or `..Base` spread inside `grammar`, found {}",
                             other
                         ),
                         &toks[0].span,

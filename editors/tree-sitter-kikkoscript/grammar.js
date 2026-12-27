@@ -70,7 +70,7 @@ module.exports = grammar({
 
     comment: _ => token(seq(';', /.*/)),
 
-    _ident: $ => choice($.identifier, 'actions', 'grammar', 'has'),
+    _ident: $ => choice($.identifier, 'actions', 'grammar', 'has', 'flags'),
 
     discard: $ => choice(
       seq('#_', repeat('\n'), $._discard_form),
@@ -212,11 +212,11 @@ module.exports = grammar({
       repeat(choice(
         '\n',
         $.discard,
+        seq('flags', $.set_literal),
         seq('..', $._expression),
         seq(
           optional(choice('proto', 'multi')),
           choice('token', 'rule', 'regex'),
-          repeat($.grammar_adverb),
           choice($._ident, $.label, 'do', 'end'),
           optional($.grammar_sym),
           optional($.grammar_params),
@@ -243,8 +243,6 @@ module.exports = grammar({
       repeat('\n'),
       $._expression,
     ),
-
-    grammar_adverb: _ => token.immediate(seq(':', /[a-zA-Z]+/)),
 
     grammar_sym: _ => token.immediate(choice(
       seq(':sym<', /[^>\r\n]+/, '>'),

@@ -278,6 +278,20 @@ impl Compiler {
             let idx = self.lambda.constants.len();
             self.lambda.constants.push(data);
             idx
+        } else if let Data::Regex(ref rx) = data {
+            if let Some(idx) = self.lambda.constants.iter().position(|d| {
+                matches!(
+                    d,
+                    Data::Regex(existing)
+                        if existing == rx && existing.grammar_origin() == rx.grammar_origin()
+                )
+            }) {
+                idx
+            } else {
+                let idx = self.lambda.constants.len();
+                self.lambda.constants.push(data);
+                idx
+            }
         } else {
             self.lambda.index_data(data)
         };

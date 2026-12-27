@@ -163,9 +163,10 @@ fn cli_debug_grammar_supports_multifile_sibling_use_and_pub_exports() {
 secret-token = /'private'/
 
 grammar Atom-Tokens do
-    token:a ws { \s* }
-    token:a ident { <alpha + [_]> <alnum + [_ -]>* }
-    token:a num { <digit>+ }
+    flags #{:a}
+    token ws { \s* }
+    token ident { <alpha + [_]> <alnum + [_ -]>* }
+    token num { <digit>+ }
 end
 "#,
     )
@@ -180,8 +181,9 @@ use atoms.{ Atom-Tokens }
 @pub { Base-Tokens }
 
 grammar Base-Tokens do
+    flags #{:a}
     ..Atom-Tokens
-    token:a semi { ';' }
+    token semi { ';' }
 end
 "#,
     )
@@ -197,9 +199,10 @@ use tokens.{ Base-Tokens }
 @pub { Config-Lang }
 
 grammar Config-Lang do
+    flags #{:a}
     ..Base-Tokens
-    rule:a top { ^ <pair>+ $ }
-    rule:a pair { $<k>=<ident> '=' :: $<v>=<num> <semi> }
+    rule top { ^ <pair>+ $ }
+    rule pair { $<k>=<ident> '=' :: $<v>=<num> <semi> }
 end
 "#,
     )

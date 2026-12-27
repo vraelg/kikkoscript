@@ -2016,3 +2016,128 @@ println "${str-join "," (dir-caps ())}|${str-join "," (args ())}"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave12e_p2_check_in_package_external_shadow_file_and_sibling_isolation() {
+    let pkg_dir = temp_dir("in_pkg_shadow_pkg");
+    let shadow_dir = temp_dir("in_pkg_shadow_ext");
+
+    // Create a self-contained Umibudo package in `pkg_dir` with both top-level
+    // `src/helper.kk` and nested `src/lib/policy.kk`.
+    fs::create_dir_all(pkg_dir.join("src/lib")).unwrap();
+    fs::write(
+        pkg_dir.join("Umibudo.toml"),
+        "[package]\nname = \"shadow-pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("src/helper.kk"),
+        "@pub { add-ten }\nadd-ten :: Int -> Int\nadd-ten = x -> x + 10\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("src/lib/policy.kk"),
+        "@pub { scale }\nscale :: Int -> Int\nscale = n -> n * 3\n",
+    )
+    .unwrap();
+
+    // Place an unrelated `.kk` sibling next to the shadow file in the completely
+    // separate `shadow_dir` (outside `pkg_dir`'s tree).
+    fs::write(
+        shadow_dir.join("local-only.kk"),
+        "@pub { local-val }\nlocal-val :: Int\nlocal-val = 999\n",
+    )
+    .unwrap();
+
+    // 1. Happy path: shadow file imports both top-level `helper` and nested
+    //    `lib.policy` from `pkg_dir/src/`.
+    let shadow_ok = shadow_dir.join("shadow_ok.kk");
+    fs::write(
+        &shadow_ok,
+        "use helper.{ add-ten }\nuse lib.policy.{ scale }\n\nscale (add-ten 4)\n",
+    )
+    .unwrap();
+    let ok_out = kk()
+        .args(["check", "--in-package"])
+        .arg(&pkg_dir)
+        .arg(&shadow_ok)
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "happy-path `kk check --in-package` on external shadow file must exit 0:\n{}",
+        combined_output(&ok_out)
+    );
+
+    // 2. Real typecheck failure: edited shadow file passes wrong argument type
+    //    to a sibling function -> exits non-zero with a type error diagnostic.
+    let shadow_bad_type = shadow_dir.join("shadow_bad_type.kk");
+    fs::write(
+        &shadow_bad_type,
+        "use helper.{ add-ten }\nuse lib.policy.{ scale }\n\nscale (add-ten \"wrong-type\")\n",
+    )
+    .unwrap();
+    let bad_type_out = kk()
+        .args(["check", "--in-package"])
+        .arg(&pkg_dir)
+        .arg(&shadow_bad_type)
+        .output()
+        .unwrap();
+    assert!(
+        !bad_type_out.status.success(),
+        "type error in external shadow file must exit non-zero:\n{}",
+        combined_output(&bad_type_out)
+    );
+    let bad_type_stderr = String::from_utf8_lossy(&bad_type_out.stderr);
+    assert!(
+        bad_type_stderr.contains("Type")
+            || bad_type_stderr.contains("Int")
+            || bad_type_stderr.contains("String"),
+        "expected type error diagnostic in stderr:\n{}",
+        bad_type_stderr
+    );
+
+    // 3. Sibling isolation: unrelated `local-only.kk` next to the shadow file
+    //    in `shadow_dir` is NOT loaded as a sibling module under `--in-package`.
+    let shadow_isolation = shadow_dir.join("shadow_isolation.kk");
+    fs::write(
+        &shadow_isolation,
+        "use helper.{ add-ten }\nuse local-only.{ local-val }\n\nadd-ten local-val\n",
+    )
+    .unwrap();
+    let iso_out = kk()
+        .args(["check", "--in-package"])
+        .arg(&pkg_dir)
+        .arg(&shadow_isolation)
+        .output()
+        .unwrap();
+    assert!(
+        !iso_out.status.success(),
+        "external sibling `local-only.kk` must NOT be loaded under `--in-package`:\n{}",
+        combined_output(&iso_out)
+    );
+    let iso_stderr = String::from_utf8_lossy(&iso_out.stderr);
+    assert!(
+        iso_stderr.contains("local-only") || iso_stderr.contains("local-val"),
+        "expected unresolved `local-only` diagnostic in stderr:\n{}",
+        iso_stderr
+    );
+
+    // 4. Without `--in-package`: checking `shadow_ok.kk` alone fails cleanly
+    //    (proving no enclosing `Umibudo.toml` exists for `shadow_dir`).
+    let no_pkg_out = kk().args(["check"]).arg(&shadow_ok).output().unwrap();
+    assert!(
+        !no_pkg_out.status.success(),
+        "`kk check` without `--in-package` on external shadow file must fail cleanly:\n{}",
+        combined_output(&no_pkg_out)
+    );
+    let no_pkg_stderr = String::from_utf8_lossy(&no_pkg_out.stderr);
+    assert!(
+        no_pkg_stderr.contains("helper") || no_pkg_stderr.contains("add-ten"),
+        "expected unresolved package sibling diagnostic without `--in-package`:\n{}",
+        no_pkg_stderr
+    );
+
+    let _ = fs::remove_dir_all(&pkg_dir);
+    let _ = fs::remove_dir_all(&shadow_dir);
+}

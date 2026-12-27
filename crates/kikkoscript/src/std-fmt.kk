@@ -4,7 +4,7 @@
 ;;;; composable formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`,
 ;;;; `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`,
 ;;;; `fmt-pad-left-with`, `fmt-pad-right-with`, `int-to-hex-padded`,
-;;;; `str-escape-sh`, `transfer-case`). Lazily loaded when a script references
+;;;; `transfer-case`). Lazily loaded when a script references
 ;;;; `std.fmt`.
 
 std = mod do
@@ -16,7 +16,7 @@ std = mod do
             fmt-bracket, fmt-kv, fmt-indent,
             fmt-pad-left, fmt-pad-right,
             fmt-pad-left-with, fmt-pad-right-with,
-            int-to-hex-padded, str-escape-sh,
+            int-to-hex-padded,
             transfer-case,
         }
 
@@ -104,10 +104,6 @@ std = mod do
                 | None -> fmt-pad-left-with width "0" raw
             end
         end
-
-        ;;; Escapes `text` as a POSIX single-quoted shell argument token.
-        str-escape-sh :: String -> String
-        str-escape-sh = text -> "'" ~ str-replace "'" "'\\''" text ~ "'"
 
         ;;; Transfers the casing style of `template` onto `target` (approximating
         ;;; Raku `:samecase` / `:ii` cleanly with `regex-replace-with`):

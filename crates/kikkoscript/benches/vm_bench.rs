@@ -417,7 +417,7 @@ run-n (200, 0)
     ));
 
     // 5b. Zero-copy `grammar-parse-spans` over a 250-attribute Nix-subset config
-    //     with custom ASCII `<ws>`, `#` comments, `rule:a`, and `::` cuts.
+    //     with custom ASCII `<ws>`, `#` comments, `flags #{:a}`, and `::` cuts.
     let mut nix_250 = String::from("# Kikko Nix config\n{\n");
     for i in 0..250 {
         nix_250.push_str(&format!("  opt_{} = \"val-{}\"; # comment {}\n", i, i, i));
@@ -426,14 +426,16 @@ run-n (200, 0)
     let nix_spans_src = format!(
         r###"
 grammar Nix-Tokens do
-    token:a ws {{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }}
-    token:a ident {{ <alpha + [_]> <alnum + [_ -]>* }}
+    flags #{{:a}}
+    token ws {{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }}
+    token ident {{ <alpha + [_]> <alnum + [_ -]>* }}
 end
 grammar Nix-G do
+    flags #{{:a}}
     ..Nix-Tokens
-    token:a str {{ '"' <[\x20..\x7E] - ["\\$]>* '"' }}
-    rule:a attr {{ $<k>=<ident> '=' :: $<v>=<str> ';' }}
-    rule:a top {{ ^ '{{' :: <attr>* '}}' $ }}
+    token str {{ '"' <[\x20..\x7E] - ["\\$]>* '"' }}
+    rule attr {{ $<k>=<ident> '=' :: $<v>=<str> ';' }}
+    rule top {{ ^ '{{' :: <attr>* '}}' $ }}
 end
 doc = '''
 {}'''
@@ -449,7 +451,7 @@ end
         "kikko_nix_spans_250_attrs",
         2,
         20,
-        "zero-copy Span-Node parse of 250-attr Nix file (custom ws + rule:a)",
+        "zero-copy Span-Node parse of 250-attr Nix file (custom ws + flags #{:a})",
         || {
             let v = host.run_bytecode(nix_spans_bc.clone()).unwrap();
             assert_eq!(v, Data::Integer(250));
@@ -461,32 +463,33 @@ end
     //     and O(1) incremental single-line edit on a 5,000-line file.
     let hl_grammar_src = r#"
 grammar Bench-Highlight do
-    token:a esc           { '\\' . }
-    token:a ident-inner   { <alpha + [_]> <alnum + [_]>* }
-    token:a interp        { '${' <ident-inner> '}' }
+    flags #{:a}
+    token esc           { '\\' . }
+    token ident-inner   { <alpha + [_]> <alnum + [_]>* }
+    token interp        { '${' <ident-inner> '}' }
 
-    proto token:a tok     { <*> }
-    multi token:a tok:sym<fn>      { <sym> >> }
-    multi token:a tok:sym<let>     { <sym> >> }
-    multi token:a tok:sym<if>      { <sym> >> }
-    multi token:a tok:sym<else>    { <sym> >> }
-    multi token:a tok:sym<match>   { <sym> >> }
-    multi token:a tok:sym<return>  { <sym> >> }
-    multi token:a tok:sym<true>    { <sym> >> }
-    multi token:a tok:sym<false>   { <sym> >> }
-    multi token:a tok:sym<lcomm>   { '//' \N* }
-    multi token:a tok:sym<bopen>   { '/*' }
-    multi token:a tok:sym<str>     { '"' [ <esc> | <interp> | <-["\\\n]> ]*? '"' }
-    multi token:a tok:sym<hex>     { '0x' <xdigit>+ }
-    multi token:a tok:sym<num>     { <digit>+ [ '.' <digit>+ ]? }
-    multi token:a tok:sym<ident>   { <alpha + [_]> <alnum + [_]>* }
-    multi token:a tok:sym<op>      { '->' | '==' | '!=' | '<=' | '>=' | <[=+*/<>-]> }
-    multi token:a tok:sym<punct>   { <[(){}\[\],;:]> }
-    multi token:a tok:sym<ws>      { <space>+ }
+    proto token tok     { <*> }
+    multi token tok:sym<fn>      { <sym> >> }
+    multi token tok:sym<let>     { <sym> >> }
+    multi token tok:sym<if>      { <sym> >> }
+    multi token tok:sym<else>    { <sym> >> }
+    multi token tok:sym<match>   { <sym> >> }
+    multi token tok:sym<return>  { <sym> >> }
+    multi token tok:sym<true>    { <sym> >> }
+    multi token tok:sym<false>   { <sym> >> }
+    multi token tok:sym<lcomm>   { '//' \N* }
+    multi token tok:sym<bopen>   { '/*' }
+    multi token tok:sym<str>     { '"' [ <esc> | <interp> | <-["\\\n]> ]*? '"' }
+    multi token tok:sym<hex>     { '0x' <xdigit>+ }
+    multi token tok:sym<num>     { <digit>+ [ '.' <digit>+ ]? }
+    multi token tok:sym<ident>   { <alpha + [_]> <alnum + [_]>* }
+    multi token tok:sym<op>      { '->' | '==' | '!=' | '<=' | '>=' | <[=+*/<>-]> }
+    multi token tok:sym<punct>   { <[(){}\[\],;:]> }
+    multi token tok:sym<ws>      { <space>+ }
 
-    token:a bclose        { '*/' }
-    token:a bbody         { [ <!before '*/'> \N ]+ }
-    token:a in-comment    { <bclose> | <bbody> }
+    token bclose        { '*/' }
+    token bbody         { [ <!before '*/'> \N ]+ }
+    token in-comment    { <bclose> | <bbody> }
 end
 Bench-Highlight
 "#;
@@ -655,14 +658,16 @@ end)
     let nix_actions_src = format!(
         r###"
 grammar Nix-Tokens do
-    token:a ws {{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }}
-    token:a ident {{ <alpha + [_]> <alnum + [_ -]>* }}
+    flags #{{:a}}
+    token ws {{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }}
+    token ident {{ <alpha + [_]> <alnum + [_ -]>* }}
 end
 grammar Nix-G do
+    flags #{{:a}}
     ..Nix-Tokens
-    token:a str {{ '"' <[\x20..\x7E] - ["\\$]>* '"' }}
-    rule:a attr {{ $<k>=<ident> '=' :: $<v>=<str> ';' }}
-    rule:a top {{ ^ '{{' :: <attr>* '}}' $ }}
+    token str {{ '"' <[\x20..\x7E] - ["\\$]>* '"' }}
+    rule attr {{ $<k>=<ident> '=' :: $<v>=<str> ';' }}
+    rule top {{ ^ '{{' :: <attr>* '}}' $ }}
 end
 actions Nix-Count for Nix-G do
     ident = ctx -> str-len ctx.text
@@ -745,13 +750,14 @@ end
 
     let json_hl_src = r#"
 grammar Bench-Json-Highlight do
-    proto token:a tok { <*> }
-    multi token:a tok:sym<str>   { '"' [ '\\' \N | <-["\\\n]> ]* '"' }
-    multi token:a tok:sym<num>   { '-'? <digit>+ [ '.' <digit>+ ]? [ <[eE]> <[+-]>? <digit>+ ]? }
-    multi token:a tok:sym<bool>  { [ 'true' | 'false' ] >> }
-    multi token:a tok:sym<null>  { 'null' >> }
-    multi token:a tok:sym<punct> { <[{}\[\]:,]> }
-    multi token:a tok:sym<ws>    { <space>+ }
+    flags #{:a}
+    proto token tok { <*> }
+    multi token tok:sym<str>   { '"' [ '\\' \N | <-["\\\n]> ]* '"' }
+    multi token tok:sym<num>   { '-'? <digit>+ [ '.' <digit>+ ]? [ <[eE]> <[+-]>? <digit>+ ]? }
+    multi token tok:sym<bool>  { [ 'true' | 'false' ] >> }
+    multi token tok:sym<null>  { 'null' >> }
+    multi token tok:sym<punct> { <[{}\[\]:,]> }
+    multi token tok:sym<ws>    { <space>+ }
 end
 Bench-Json-Highlight
 "#;

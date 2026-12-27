@@ -38,8 +38,8 @@ mod unicode;
 mod vm;
 
 pub use ast::{
-    Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass, QuantMode, RegexFlags,
-    RegexProgram, RuleArg, RuleCard, RuleSchema, RxNode,
+    Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass, GrammarRuleKind, QuantMode,
+    RegexFlags, RegexProgram, RuleArg, RuleCard, RuleSchema, RxNode,
 };
 pub use compiled::{CompiledGrammar, FirstSet};
 pub use highlight::{

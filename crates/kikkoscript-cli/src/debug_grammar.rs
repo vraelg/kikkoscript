@@ -5943,13 +5943,14 @@ Lines
     fn wave12c_dfa_report_compiled_and_rejected_sites_and_json() {
         let src = r#"
 grammar DfaDemo do
-    rule:a top { <tok>+ }
-    proto token:a tok { <*> }
-    multi token:a tok:sym<let> { <sym> >> }
-    multi token:a tok:sym<loop> { <sym> >> }
-    multi token:a tok:sym<num> { <digit>+ }
-    multi token:a tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
-    rule:a rejected_cut { 'a' :: 'b' | 'c' 'd' }
+    flags #{:a}
+    rule top { <tok>+ }
+    proto token tok { <*> }
+    multi token tok:sym<let> { <sym> >> }
+    multi token tok:sym<loop> { <sym> >> }
+    multi token tok:sym<num> { <digit>+ }
+    multi token tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
+    rule rejected_cut { 'a' :: 'b' | 'c' 'd' }
 end
 DfaDemo
 "#;
@@ -5992,13 +5993,14 @@ DfaDemo
     fn wave12c_explain_dfa_verify_dfa_bench_and_disasm() {
         let src = r#"
 grammar Lang do
-    rule:a top { ^ <item>+ $ }
-    rule:a item { <tok> | <cut_alt> }
-    proto token:a tok { <*> }
-    multi token:a tok:sym<let> { <sym> >> }
-    multi token:a tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
-    multi token:a tok:sym<num> { <digit>+ }
-    rule:a cut_alt { '#' :: <digit>+ | '@' <digit>+ }
+    flags #{:a}
+    rule top { ^ <item>+ $ }
+    rule item { <tok> | <cut_alt> }
+    proto token tok { <*> }
+    multi token tok:sym<let> { <sym> >> }
+    multi token tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
+    multi token tok:sym<num> { <digit>+ }
+    rule cut_alt { '#' :: <digit>+ | '@' <digit>+ }
 end
 Lang
 "#;
@@ -6450,12 +6452,13 @@ Lang
     fn wave12c_highlight_scan_flattens_tokens_with_legend_gaps_and_json() {
         let src = r#"
 grammar Lexer do
-    proto token:a tok { <*> }
-    multi token:a tok:sym<let> { <sym> >> }
-    multi token:a tok:sym<end> { <sym> >> }
-    multi token:a tok:sym<num> { <digit>+ }
-    multi token:a tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
-    multi token:a tok:sym<ws> { <space>+ }
+    flags #{:a}
+    proto token tok { <*> }
+    multi token tok:sym<let> { <sym> >> }
+    multi token tok:sym<end> { <sym> >> }
+    multi token tok:sym<num> { <digit>+ }
+    multi token tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
+    multi token tok:sym<ws> { <space>+ }
 end
 Lexer
 "#;

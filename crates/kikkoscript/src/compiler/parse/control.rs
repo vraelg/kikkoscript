@@ -24,10 +24,10 @@ type PhaserCapBlock<'a> = (
     &'a [Spanned<Vec<Spanned<TokenTree>>>],
     Span,
 );
-type HandleArmHead<'a> = (
+type HandleArmHead = (
     HandleArmKind<Spanned<AST>>,
     Spanned<Pattern<SharedSymbol>>,
-    Option<&'a [Spanned<TokenTree>]>,
+    Option<usize>,
 );
 type TokenSlicePair<'a> = (&'a [Spanned<TokenTree>], &'a [Spanned<TokenTree>]);
 
@@ -363,6 +363,10 @@ fn find_if_body_block(
     for (k, tok) in trees.iter().enumerate().skip(cond_start) {
         let prev_is_dot =
             k > cond_start && matches!(&trees[k - 1].item, TokenTree::Op(op, _) if op == ".");
+        let next_is_field_op = matches!(
+            trees.get(k + 1).map(|t| &t.item),
+            Some(TokenTree::Op(op, _)) if op == "=" || op == "::"
+        );
         match &tok.item {
             TokenTree::Block(_) => {
                 if let Some(&IfInnerOwner::Match { min_expr_start, .. }) = inner.last() {
@@ -407,7 +411,7 @@ fn find_if_body_block(
                     };
                 }
             }
-            TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
+            TokenTree::Iden(s) if !prev_is_dot && !next_is_field_op => match s.as_str() {
                 "handle" | "restart" => {
                     inner.push(IfInnerOwner::HandleBeforeWith);
                     handle_before_with_count += 1;
@@ -690,12 +694,12 @@ impl Parser {
             return Err(Syntax::error("Expected a condition after `if`", &kw_span));
         }
 
-        let mut cond_cur = Cursor::new(&cur.trees[cond_start..block_idx]);
+        let mut cond_cur = Cursor::at(&cur.trees[..block_idx], cond_start);
         let cond = self.expr(&mut cond_cur, Prec::Or)?;
         if !cond_cur.is_eof() {
             return Err(Syntax::error(
                 "Unexpected token in `if` condition before `do`",
-                &cur.trees[cond_start + cond_cur.idx].span,
+                &cur.trees[cond_cur.idx].span,
             ));
         }
 
@@ -791,7 +795,7 @@ impl Parser {
         let pattern = self.ast_to_pattern(pat_ast)?;
         let (guard, body) = self.with_lexical_schema_scope(|p| {
             p.shadow_pattern_symbols(&pattern.item);
-            let guard = p.expr(&mut Cursor::new(&slice[if_idx + 1..arrow_idx]), Prec::None)?;
+            let guard = p.expr(&mut Cursor::at(&slice[..arrow_idx], if_idx + 1), Prec::None)?;
             let body = p.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
             Ok((guard, body))
         })?;
@@ -895,6 +899,10 @@ impl Parser {
         for (k, tok) in trees.iter().enumerate().skip(scrut_start) {
             let prev_is_dot = k > scrut_start
                 && matches!(&trees[k - 1].item, TokenTree::Op(op, _) if op == ".");
+            let next_is_field_op = matches!(
+                trees.get(k + 1).map(|t| &t.item),
+                Some(TokenTree::Op(op, _)) if op == "=" || op == "::"
+            );
             match &tok.item {
                 TokenTree::Block(_) => {
                     if let Some(IfInnerOwner::Match {
@@ -950,7 +958,7 @@ impl Parser {
                         };
                     }
                 }
-                TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
+                TokenTree::Iden(s) if !prev_is_dot && !next_is_field_op => match s.as_str() {
                     "handle" | "restart" => {
                         inner.push(IfInnerOwner::HandleBeforeWith);
                         handle_before_with_count += 1;
@@ -1069,7 +1077,7 @@ impl Parser {
         let scrutinee_opt = if is_point_free {
             None
         } else {
-            Some(self.expr(&mut Cursor::new(&cur.trees[scrut_start..scrut_end]), Prec::None)?)
+            Some(self.expr(&mut Cursor::at(&cur.trees[..scrut_end], scrut_start), Prec::None)?)
         };
         let block_tree = &cur.trees[scrut_end];
         let block_span = block_tree.span.clone();
@@ -1262,11 +1270,11 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn parse_handle_arm_head<'a>(
+    fn parse_handle_arm_head(
         &mut self,
-        lhs: &'a [Spanned<TokenTree>],
-    ) -> Result<Box<HandleArmHead<'a>>, Syntax> {
-        let (head_slice, guard_slice) = if let Some(if_idx) = lhs
+        lhs: &[Spanned<TokenTree>],
+    ) -> Result<Box<HandleArmHead>, Syntax> {
+        let (head_slice, guard_start) = if let Some(if_idx) = lhs
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
         {
@@ -1282,7 +1290,7 @@ impl Parser {
                     &lhs[if_idx].span,
                 ));
             }
-            (&lhs[..if_idx], Some(&lhs[if_idx + 1..]))
+            (&lhs[..if_idx], Some(if_idx + 1))
         } else {
             (lhs, None)
         };
@@ -1354,7 +1362,7 @@ impl Parser {
                 ))
             }
         };
-        Ok(Box::new((kind, pattern, guard_slice)))
+        Ok(Box::new((kind, pattern, guard_start)))
     }
 
     #[inline(never)]
@@ -1407,11 +1415,11 @@ impl Parser {
                     continue;
                 };
                 let head = self.parse_handle_arm_head(lhs)?;
-                let (kind, pattern, guard_slice) = *head;
+                let (kind, pattern, guard_start) = *head;
                 let (guard, arm_body) = self.with_lexical_schema_scope(|p| {
                     p.shadow_pattern_symbols(&pattern.item);
-                    let guard = match guard_slice {
-                        Some(gs) => Some(p.expr(&mut Cursor::new(gs), Prec::None)?),
+                    let guard = match guard_start {
+                        Some(gs) => Some(p.expr(&mut Cursor::at(lhs, gs), Prec::None)?),
                         None => None,
                     };
                     let body = p.expr(&mut Cursor::new(rhs), Prec::None)?;
@@ -1479,7 +1487,7 @@ impl Parser {
             self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
             self.with_lexical_schema_scope(|p| {
-                p.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)
+                p.expr(&mut Cursor::at(&cur.trees[..with_idx], body_start), Prec::None)
             })?
         };
 
@@ -1887,7 +1895,7 @@ impl Parser {
                 }
 
                 // Optional `if <guard>` or `where <guard>` strictly before `->`.
-                let (pat_slice, guard_slice) = if let Some(if_idx) = lhs
+                let (pat_slice, guard_start) = if let Some(if_idx) = lhs
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 {
@@ -1906,7 +1914,7 @@ impl Parser {
                             &lhs[if_idx].span,
                         ));
                     }
-                    (&lhs[..if_idx], Some(&lhs[if_idx + 1..]))
+                    (&lhs[..if_idx], Some(if_idx + 1))
                 } else {
                     (lhs, None)
                 };
@@ -1925,8 +1933,8 @@ impl Parser {
 
                 let (guard, arm_body) = self.with_lexical_schema_scope(|p| {
                     p.shadow_pattern_symbols(&pattern.item);
-                    let guard = match guard_slice {
-                        Some(gs) => Some(p.expr(&mut Cursor::new(gs), Prec::None)?),
+                    let guard = match guard_start {
+                        Some(gs) => Some(p.expr(&mut Cursor::at(lhs, gs), Prec::None)?),
                         None => None,
                     };
                     let body = p.expr(&mut Cursor::new(rhs), Prec::None)?;
@@ -2093,7 +2101,7 @@ impl Parser {
             self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
             self.with_lexical_schema_scope(|p| {
-                p.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)
+                p.expr(&mut Cursor::at(&cur.trees[..with_idx], body_start), Prec::None)
             })?
         };
 

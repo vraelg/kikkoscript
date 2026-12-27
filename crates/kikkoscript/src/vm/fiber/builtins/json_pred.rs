@@ -195,8 +195,9 @@ impl Fiber {
                     },
                 )
             }
-            Builtin::JsonStringifyStrict => {
+            Builtin::JsonStringifyStrict | Builtin::JsonStringifyPrettyStrict => {
                 let op = builtin.name();
+                let pretty = builtin == Builtin::JsonStringifyPrettyStrict;
                 self.run_codec_op(
                     op,
                     span,
@@ -204,7 +205,7 @@ impl Fiber {
                     |_, max_bytes, max_steps, steps_spent| {
                         super::super::json::stringify_json_strict(
                             &arg,
-                            false,
+                            pretty,
                             max_bytes,
                             max_steps,
                             steps_spent,

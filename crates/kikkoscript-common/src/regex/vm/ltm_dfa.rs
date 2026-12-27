@@ -1445,9 +1445,6 @@ fn node_all_ascii_budgeted(
     budget: &mut DfaSiteBudget<'_>,
 ) -> BuildRes<bool> {
     budget.step()?;
-    if !flags.ascii {
-        return Ok(false);
-    }
     match node {
         RxNode::WithFlags { flags: f2, body } => node_all_ascii_budgeted(body, *f2, budget),
         RxNode::PosCapture(_, inner)
@@ -1459,6 +1456,9 @@ fn node_all_ascii_budgeted(
         | RxNode::AltLongest(xs)
         | RxNode::ConjOrdered { branches: xs, .. }
         | RxNode::ConjLongest { branches: xs, .. } => {
+            if xs.is_empty() {
+                return Ok(flags.ascii);
+            }
             for x in xs {
                 if !node_all_ascii_budgeted(x, flags, budget)? {
                     return Ok(false);
@@ -1466,11 +1466,16 @@ fn node_all_ascii_budgeted(
             }
             Ok(true)
         }
-        RxNode::Goal { open, goal, inner, .. } => Ok(
-            node_all_ascii_budgeted(open, flags, budget)?
-                && node_all_ascii_budgeted(goal, flags, budget)?
-                && node_all_ascii_budgeted(inner, flags, budget)?,
-        ),
+        RxNode::Goal { open, goal, inner, sigspace, .. } => {
+            if *sigspace && !flags.ascii {
+                return Ok(false);
+            }
+            Ok(
+                node_all_ascii_budgeted(open, flags, budget)?
+                    && node_all_ascii_budgeted(goal, flags, budget)?
+                    && node_all_ascii_budgeted(inner, flags, budget)?,
+            )
+        }
         RxNode::Quant { body, sep, .. } => Ok(
             node_all_ascii_budgeted(body, flags, budget)?
                 && match sep.as_deref() {
@@ -1478,7 +1483,7 @@ fn node_all_ascii_budgeted(
                     None => true,
                 },
         ),
-        _ => Ok(true),
+        _ => Ok(flags.ascii),
     }
 }
 

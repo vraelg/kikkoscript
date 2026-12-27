@@ -1380,8 +1380,9 @@ Guest-Fail "__KK_BUDGET__:spoofed"
             r#"
 use std.par.{ par-map }
 grammar g do
-    rule:a TOP { <item>+ }
-    token:a item { \w+ ','? }
+    flags #{:a}
+    rule TOP { <item>+ }
+    token item { \w+ ','? }
 end
 big = str-join "," (map to-string (range 0 120))
 res = par-map (txt -> match grammar-parse-result g "TOP" txt do | Ok _ -> true | Err _ -> false end) [big, big]

@@ -33,21 +33,22 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 const SAMPLE_GRAMMAR: &str = r#"
 grammar DemoLang do
-    rule:a top { ^ <stmt>+ $ }
-    rule:a stmt { <kw-stmt> | <paren> | <cut-tag> }
-    rule:a kw-stmt { <tok> '=' <num> }
-    rule:a paren { '(' ~ ')' <ident>+ }
-    rule:a cut-tag { '#' :: <num> | '@' <num> }
+    flags #{:a}
+    rule top { ^ <stmt>+ $ }
+    rule stmt { <kw-stmt> | <paren> | <cut-tag> }
+    rule kw-stmt { <tok> '=' <num> }
+    rule paren { '(' ~ ')' <ident>+ }
+    rule cut-tag { '#' :: <num> | '@' <num> }
 
-    proto token:a tok { <*> }
-    multi token:a tok:sym<let> { <sym> >> }
-    multi token:a tok:sym<var> { <sym> >> }
-    multi token:a tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
-    multi token:a tok:sym<num> { <digit>+ }
-    multi token:a tok:sym<ws> { <space>+ }
+    proto token tok { <*> }
+    multi token tok:sym<let> { <sym> >> }
+    multi token tok:sym<var> { <sym> >> }
+    multi token tok:sym<ident> { <alpha + [_]> <alnum + [_]>* }
+    multi token tok:sym<num> { <digit>+ }
+    multi token tok:sym<ws> { <space>+ }
 
-    token:a ident { <alpha + [_]> <alnum + [_]>* }
-    token:a num { <digit>+ }
+    token ident { <alpha + [_]> <alnum + [_]>* }
+    token num { <digit>+ }
 end
 "#;
 
@@ -383,7 +384,8 @@ fn cli_debug_grammar_wave12d_p2_max_depth_and_scaled_max_steps() {
         &grammar_path,
         r#"
 grammar DeepParen do
-    rule:a top { '(' <top> ')' | 'x' }
+    flags #{:a}
+    rule top { '(' <top> ')' | 'x' }
 end
 "#,
     )

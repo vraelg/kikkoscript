@@ -232,6 +232,7 @@ impl Fiber {
             | Builtin::JsonStringify
             | Builtin::JsonStringifyPretty
             | Builtin::JsonStringifyStrict
+            | Builtin::JsonStringifyPrettyStrict
             | Builtin::IIParse
             | Builtin::IIStringify
             | Builtin::IIStringifyPretty

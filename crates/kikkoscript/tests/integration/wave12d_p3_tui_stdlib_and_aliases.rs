@@ -5,11 +5,14 @@
 //! - White-Glove #7 Stdlib Pack: `prelude.kk` collection helpers (`for-each`,
 //!   `find-index`, `take-while`, `drop-while`, `split-by`, `try-reduce`,
 //!   polymorphic `Ord[a]` `list-sort`), `std.fmt` (`fmt-pad-left-with`,
-//!   `fmt-pad-right-with`, `int-to-hex-padded`, `str-escape-sh`), and `std.cli`
+//!   `fmt-pad-right-with`, `int-to-hex-padded`), and `std.cli`
 //!   (`get-int-opt`, `get-enum-opt`, `get-key-val-opts`).
-//! - Retirement of duplicate aliases (`reverse`, `dissoc`, `set-inter`,
+//! - Retirement of duplicate aliases and Pass 2 pruned stdlib helpers
+//!   (`reverse`, `dissoc`, `set-inter`,
 //!   `std.map.{map-get-in, map-assoc-in, map-update-in}`, `list-sort-str`,
-//!   `str-pad-*-with`) and clearing of the 3 keeper `;; TODO:` comments.
+//!   `str-pad-*-with`, `std.os.{sha256-sri, dir-sha256-sri}`,
+//!   `std.ii.{from-json-str-strict, to-json-projected}`,
+//!   `std.fmt.str-escape-sh`) and clearing of the 3 keeper `;; TODO:` comments.
 
 use kikkoscript::{compile_with_prelude_checked, host::Host, Source};
 
@@ -288,7 +291,7 @@ fn wave12d_p3_wg7_prelude_fmt_and_cli_stdlib_pack() {
     let checks: Vec<bool> = host
         .eval_str_as(
             r#"
-use std.fmt.{ fmt-pad-left-with, fmt-pad-right-with, int-to-hex-padded, str-escape-sh }
+use std.fmt.{ fmt-pad-left-with, fmt-pad-right-with, int-to-hex-padded }
 use std.cli.{ default-cmd, opt-spec, parse-args, get-int-opt, get-enum-opt, get-key-val-opts }
 
 ;; 1. Prelude collection pack (effect-polymorphic, tail-recursive, short-circuiting).
@@ -365,7 +368,7 @@ sort-ord-ok =
     and compare (-0.0e0) 0.0e0 == 0
     and map .name sorted-tasks == ["a", "z", "b"]
 
-;; 2. `std.fmt` additions: padding, signed zero-padded hex, POSIX shell escaping.
+;; 2. `std.fmt` additions: padding and signed zero-padded hex.
 pad-ok =
     fmt-pad-left-with 5 "0" "42" == "00042"
     and fmt-pad-right-with 6 "." "hi" == "hi...."
@@ -381,12 +384,6 @@ hex-ok =
     and int-to-hex-padded 4 (-1) == "-0001"
     and int-to-hex-padded 2 4096 == "1000"
     and int-to-hex-padded 16 (-9223372036854775807 - 1) == "-8000000000000000"
-
-sh-ok =
-    str-escape-sh "" == "''"
-    and str-escape-sh "hello world" == "'hello world'"
-    and str-escape-sh "it's" == "'it'\\''s'"
-    and str-escape-sh "$(rm -rf /)" == "'$(rm -rf /)'"
 
 ;; 3. `std.cli` typed extractors: `get-int-opt`, `get-enum-opt`, `get-key-val-opts`.
 base-cmd = default-cmd "ctl" "Control CLI"
@@ -437,7 +434,6 @@ end
     sort-ord-ok,
     pad-ok,
     hex-ok,
-    sh-ok,
     parsed-ok,
     parsed-errs,
     parsed-empty-key,
@@ -445,12 +441,13 @@ end
 "#,
         )
         .expect("White-Glove #7 prelude/fmt/cli stdlib pack must pass");
-    assert_eq!(checks, vec![true; 12]);
+    assert_eq!(checks, vec![true; 11]);
 }
 
 #[test]
 fn wave12d_p3_retired_aliases_rejected_and_keepers_intact() {
-    // 1. All retired duplicate aliases and renamed helpers must fail to resolve cleanly.
+    // 1. All retired duplicate aliases, renamed helpers, and Wave 12E Pass 2
+    //    pruned stdlib functions must fail cleanly with an unbound/unexported error.
     for retired in [
         "reverse [1, 2, 3]",
         "dissoc :a { :a 1 }",
@@ -460,6 +457,16 @@ fn wave12d_p3_retired_aliases_rejected_and_keepers_intact() {
         "use std.fmt.{ str-pad-right-with }\nstr-pad-right-with 4 \"0\" \"1\"",
         "std.fmt.str-pad-left-with 4 \"0\" \"1\"",
         "std.fmt.str-pad-right-with 4 \"0\" \"1\"",
+        "use std.fmt.{ str-escape-sh }\nstr-escape-sh \"hi\"",
+        "std.fmt.str-escape-sh \"hi\"",
+        "use std.os.{ sha256-sri }\nsha256-sri (bytes-from-str \"abc\")",
+        "std.os.sha256-sri (bytes-from-str \"abc\")",
+        "use std.os.{ dir-sha256-sri }\ndir-sha256-sri",
+        "std.os.dir-sha256-sri",
+        "use std.ii.{ from-json-str-strict }\nfrom-json-str-strict \"1\"",
+        "std.ii.from-json-str-strict \"1\"",
+        "use std.ii.{ to-json-projected }\nto-json-projected II-Unit",
+        "std.ii.to-json-projected II-Unit",
         "use std.map.{ map-get-in }\nmap-get-in [:a] { :a 1 }",
         "use std.map.{ map-assoc-in }\nmap-assoc-in [:a] 2 { :a 1 }",
         "use std.map.{ map-update-in }\nmap-update-in [:a] 0 inc { :a 1 }",
@@ -467,10 +474,22 @@ fn wave12d_p3_retired_aliases_rejected_and_keepers_intact() {
         "std.map.map-assoc-in [:a] 2 { :a 1 }",
         "std.map.map-update-in [:a] 0 inc { :a 1 }",
     ] {
+        let err = compile_with_prelude_checked(Source::source(retired))
+            .expect_err(&format!("retired/pruned symbol must be rejected: `{}`", retired));
+        let rendered = err.to_string();
         assert!(
-            compile_with_prelude_checked(Source::source(retired)).is_err(),
-            "retired duplicate alias must be rejected: `{}`",
-            retired
+            rendered.contains("referenced before assignment")
+                || rendered.contains("Undefined")
+                || rendered.contains("Unknown")
+                || rendered.contains("Unbound")
+                || rendered.contains("not exported")
+                || rendered.contains("does not export")
+                || rendered.contains("Missing")
+                || rendered.contains("field")
+                || rendered.contains("Name"),
+            "expected unbound/unexported diagnostic for `{}`, got: {}",
+            retired,
+            rendered
         );
     }
 

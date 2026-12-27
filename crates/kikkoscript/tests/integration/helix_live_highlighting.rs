@@ -7,38 +7,39 @@ use kikkoscript::{
 
 const REALISTIC_LANG_GRAMMAR_KK: &str = r#"
 grammar Helix-Demo-Lang do
-    token:a esc           { '\\' . }
-    token:a ident-inner   { <alpha + [_]> <alnum + [_]>* }
-    token:a interp        { '${' <ident-inner> '}' }
+    flags #{:a}
+    token esc           { '\\' . }
+    token ident-inner   { <alpha + [_]> <alnum + [_]>* }
+    token interp        { '${' <ident-inner> '}' }
 
-    proto token:a tok     { <*> }
-    multi token:a tok:sym<fn>      { <sym> >> }
-    multi token:a tok:sym<let>     { <sym> >> }
-    multi token:a tok:sym<if>      { <sym> >> }
-    multi token:a tok:sym<else>    { <sym> >> }
-    multi token:a tok:sym<match>   { <sym> >> }
-    multi token:a tok:sym<return>  { <sym> >> }
-    multi token:a tok:sym<true>    { <sym> >> }
-    multi token:a tok:sym<false>   { <sym> >> }
-    multi token:a tok:sym<lcomm>   { '//' \N* }
-    multi token:a tok:sym<bopen>   { '/*' }
-    multi token:a tok:sym<hopen>   { 'q:to/' <alpha + [_]> <alnum + [_]>* '/' }
-    multi token:a tok:sym<str>     { '"' [ <esc> | <interp> | <-["\\\n]> ]*? '"' }
-    multi token:a tok:sym<hex>     { '0x' <xdigit>+ }
-    multi token:a tok:sym<num>     { <digit>+ [ '.' <digit>+ ]? }
-    multi token:a tok:sym<ident>   { <alpha + [_]> <alnum + [_]>* }
-    multi token:a tok:sym<op>      { '->' | '==' | '!=' | '<=' | '>=' | <[=+*/<>-]> }
-    multi token:a tok:sym<punct>   { <[(){}\[\],;:]> }
-    multi token:a tok:sym<ws>      { <space>+ }
+    proto token tok     { <*> }
+    multi token tok:sym<fn>      { <sym> >> }
+    multi token tok:sym<let>     { <sym> >> }
+    multi token tok:sym<if>      { <sym> >> }
+    multi token tok:sym<else>    { <sym> >> }
+    multi token tok:sym<match>   { <sym> >> }
+    multi token tok:sym<return>  { <sym> >> }
+    multi token tok:sym<true>    { <sym> >> }
+    multi token tok:sym<false>   { <sym> >> }
+    multi token tok:sym<lcomm>   { '//' \N* }
+    multi token tok:sym<bopen>   { '/*' }
+    multi token tok:sym<hopen>   { 'q:to/' <alpha + [_]> <alnum + [_]>* '/' }
+    multi token tok:sym<str>     { '"' [ <esc> | <interp> | <-["\\\n]> ]*? '"' }
+    multi token tok:sym<hex>     { '0x' <xdigit>+ }
+    multi token tok:sym<num>     { <digit>+ [ '.' <digit>+ ]? }
+    multi token tok:sym<ident>   { <alpha + [_]> <alnum + [_]>* }
+    multi token tok:sym<op>      { '->' | '==' | '!=' | '<=' | '>=' | <[=+*/<>-]> }
+    multi token tok:sym<punct>   { <[(){}\[\],;:]> }
+    multi token tok:sym<ws>      { <space>+ }
 
-    token:a bclose        { '*/' }
-    token:a bopen-nested  { '/*' }
-    token:a bbody         { [ <!before '/*' | '*/'> \N ]+ }
-    token:a in-comment    { <bopen-nested> | <bclose> | <bbody> }
+    token bclose        { '*/' }
+    token bopen-nested  { '/*' }
+    token bbody         { [ <!before '/*' | '*/'> \N ]+ }
+    token in-comment    { <bopen-nested> | <bclose> | <bbody> }
 
-    token:a hclose($delim)     { ^^ <hspace>* $delim $$ }
-    token:a hbody              { \N+ }
-    token:a in-heredoc($delim) { <hclose($delim)> || <hbody> }
+    token hclose($delim)     { ^^ <hspace>* $delim $$ }
+    token hbody              { \N+ }
+    token in-heredoc($delim) { <hclose($delim)> || <hbody> }
 end
 Helix-Demo-Lang
 "#;
@@ -309,18 +310,19 @@ dot-nl and (not not-nl) and block
 #[test]
 fn single_quoted_sym_variants_handle_operators_kkb_roundtrip_fmt_and_reject_double_quotes() {
     let op_grammar_src = r#"grammar Op-Tokens do
-    proto token:a op { <*> }
-    multi token:a op:sym('->') { <sym> }
-    multi token:a op:sym('=>') { <sym> }
-    multi token:a op:sym('>=') { <sym> }
-    multi token:a op:sym('>>') { <sym> }
-    multi token:a op:sym('>') { <sym> }
-    multi token:a op:sym('|>') { <sym> }
-    multi token:a op:sym('\'') { <sym> }
-    multi token:a op:sym('\\') { <sym> }
-    multi token:a op:sym<-> { <sym> }
-    token:a ws { <space>* }
-    rule:a top { ^ [ <op> ]+ $ }
+    flags #{:a}
+    proto token op { <*> }
+    multi token op:sym('->') { <sym> }
+    multi token op:sym('=>') { <sym> }
+    multi token op:sym('>=') { <sym> }
+    multi token op:sym('>>') { <sym> }
+    multi token op:sym('>') { <sym> }
+    multi token op:sym('|>') { <sym> }
+    multi token op:sym('\'') { <sym> }
+    multi token op:sym('\\') { <sym> }
+    multi token op:sym<-> { <sym> }
+    token ws { <space>* }
+    rule top { ^ [ <op> ]+ $ }
 end
 Op-Tokens
 "#;
@@ -525,9 +527,10 @@ c1 and c2 and c3 and c4 and c5 and c6 and c7 and c8 and c9 and c10 and c11 and c
 #[test]
 fn named_rule_params_reserve_dollar_digits_and_audit_fixes() {
     let param_grammar = r#"grammar Param-Demo do
-    token:a wrap($open, $close) { $open ~ $close <ident> }
-    rule:a  choose($mode) { <?eq($mode, 'hi')> <wrap('<<', '>>')> | <wrap('[', ']')> }
-    rule:a  top { ^ <choose('hi')> <choose('lo')> $ }
+    flags #{:a}
+    token wrap($open, $close) { $open ~ $close <ident> }
+    rule  choose($mode) { <?eq($mode, 'hi')> <wrap('<<', '>>')> | <wrap('[', ']')> }
+    rule  top { ^ <choose('hi')> <choose('lo')> $ }
 end
 Param-Demo
 "#;
@@ -567,47 +570,47 @@ Param-Demo
         ("x = /(<alpha>+) $1/", "only 1 `(...)` capture group(s) precede it"),
         ("x = /<?before (<alpha>+)> $0/", "no `(...)` capture group precedes it"),
         (
-            "grammar G do\n    token:a t { $0 }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token t { $0 }\nend\n",
             "no `(...)` capture group precedes it",
         ),
         (
-            "grammar G do\n    token:a t { <?eq($0, 'a')> 'x' }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token t { <?eq($0, 'a')> 'x' }\nend\n",
             "reserved for capture backreferences",
         ),
         (
-            "grammar G do\n    token:a t($a) { <t($0)> }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token t($a) { <t($0)> }\nend\n",
             "reserved for capture backreferences",
         ),
         (
-            "grammar G do\n    token:a t($a) { $unknown }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token t($a) { $unknown }\nend\n",
             "Unknown rule parameter `$unknown`",
         ),
         (
-            "grammar G do\n    token:a t(a) { 'x' }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token t(a) { 'x' }\nend\n",
             "must start with `$`",
         ),
         (
-            "grammar G do\n    token:a t() { 'x' }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token t() { 'x' }\nend\n",
             "Empty parameter list `()`",
         ),
         (
-            "grammar G do\n    token:a t($a, $a) { $a }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token t($a, $a) { $a }\nend\n",
             "Duplicate grammar rule parameter `$a`",
         ),
         (
-            "grammar G do\n    token:a op:sym<x> { <sym> }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token op:sym<x> { <sym> }\nend\n",
             "requires the `multi` modifier",
         ),
         (
-            "grammar G do\n    proto token:a op:sym<x> { <*> }\nend\n",
+            "grammar G do\n    flags #{:a}\n    proto token op:sym<x> { <*> }\nend\n",
             "cannot declare a `:sym` variant suffix",
         ),
         (
-            "grammar G do\n    proto token:a op { 'abc' }\nend\n",
+            "grammar G do\n    flags #{:a}\n    proto token op { 'abc' }\nend\n",
             "body must contain `<*>`",
         ),
         (
-            "grammar G do\n    token:a op { <*> }\nend\n",
+            "grammar G do\n    flags #{:a}\n    token op { <*> }\nend\n",
             "requires the `proto` modifier",
         ),
         (
@@ -629,8 +632,9 @@ Param-Demo
 
     // 4. Audit companion fix: unbound forwarded `$delim` fails cleanly (no silent `""` coercion / infinite recursion).
     let unbound_src = r#"grammar Unbound-Loop do
-    token:a loop($d) { $d <loop($d)> }
-    token:a top($d)  { <loop($d)> }
+    flags #{:a}
+    token loop($d) { $d <loop($d)> }
+    token top($d)  { <loop($d)> }
 end
 Unbound-Loop
 "#;
@@ -645,9 +649,10 @@ Unbound-Loop
 
     // 5. Audit companion fix: `ProtoDispatch` inside `probe_declarative_prefix` respects `max_depth` (no native stack overflow).
     let deep_proto_src = r#"grammar Deep-Proto do
-    proto token:a p { 'a' <*> | 'z' }
-    multi token:a p:sym<a> { <p> }
-    token:a top { <p> | 'b' }
+    flags #{:a}
+    proto token p { 'a' <*> | 'z' }
+    multi token p:sym<a> { <p> }
+    token top { <p> | 'b' }
 end
 Deep-Proto
 "#;
@@ -706,11 +711,12 @@ fn grammar_polish_proto_sym_parameq_repl_fmt_doctest() {
 
     // 1. `<.sym>`, `<?sym>`, `<!sym>` inside `:sym` variants.
     let sym_src = r#"grammar Sym-Forms do
-    proto token:a op { <*> }
-    multi token:a op:sym<+>  { <.sym> <digit>+ }
-    multi token:a op:sym<->  { <?sym> '-' <digit>+ }
-    multi token:a op:sym<=>  { <!sym> '!' <digit>+ }
-    token:a top { <op> }
+    flags #{:a}
+    proto token op { <*> }
+    multi token op:sym<+>  { <.sym> <digit>+ }
+    multi token op:sym<->  { <?sym> '-' <digit>+ }
+    multi token op:sym<=>  { <!sym> '!' <digit>+ }
+    token top { <op> }
 end
 Sym-Forms
 "#;
@@ -735,11 +741,12 @@ Sym-Forms
 
     // 2. Parameter forwarding through `<*>` `ProtoDispatch` (both compiled single/multi-survivor LTM & uncompiled paths).
     let fwd_src = r#"grammar Proto-Fwd do
-    proto token:a item($mode, $other) { <*> }
-    multi token:a item:sym<strict>($mode, $other) { <?eq($mode, $other)> 'same' }
-    multi token:a item:sym<diff>($mode, $other)   { <!eq($mode, $other)> 'same' }
-    multi token:a item:sym<other>($mode, $other)  { <!eq($mode, $other)> 'diff' }
-    token:a top { <item('x', 'x')> ':' <item('x', 'y')> ':' <item('x', 'z')> }
+    flags #{:a}
+    proto token item($mode, $other) { <*> }
+    multi token item:sym<strict>($mode, $other) { <?eq($mode, $other)> 'same' }
+    multi token item:sym<diff>($mode, $other)   { <!eq($mode, $other)> 'same' }
+    multi token item:sym<other>($mode, $other)  { <!eq($mode, $other)> 'diff' }
+    token top { <item('x', 'x')> ':' <item('x', 'y')> ':' <item('x', 'z')> }
 end
 Proto-Fwd
 "#;
@@ -762,11 +769,12 @@ Proto-Fwd
     );
     assert!(uncompiled_res.is_ok(), "uncompiled ProtoDispatch must forward params too");
 
-    // 3. `<?eq($mode, 'lit')>` and `<?eq($a, $b)>` honor `:i` (both ASCII `:i:a` and Unicode `:i`).
+    // 3. `<?eq($mode, 'lit')>` and `<?eq($a, $b)>` honor `:i` (both ASCII `:a :i` and Unicode `:!a :i`).
     let ci_src = r#"grammar Case-Eq do
-    token:i:a check-ascii($m) { <?eq($m, 'raw')> 'ok' }
-    token:i check-uni($a, $b) { <?eq($a, $b)> 'uni' }
-    token:a top { <check-ascii('RAW')> ',' <check-uni('Straße', 'STRASSE')> }
+    flags #{:a}
+    token check-ascii($m) { :i <?eq($m, 'raw')> 'ok' }
+    token check-uni($a, $b) { :!a :i <?eq($a, $b)> 'uni' }
+    token top { <check-ascii('RAW')> ',' <check-uni('Straße', 'STRASSE')> }
 end
 Case-Eq
 "#;
@@ -776,10 +784,10 @@ Case-Eq
         .expect("<?eq> under :i must honor ASCII and Unicode case folding");
     assert_eq!(parsed_ci.end, "OK,UNI".len());
 
-    // 4. `session::is_balanced_input` handles `:sym<'>`, `:sym<">`, `token:a end { ... }`, `token:a end($p) { ... }`.
+    // 4. `session::is_balanced_input` handles `:sym<'>`, `:sym<">`, `token end { ... }`, `token end($p) { ... }`.
     let balanced_cases = [
-        "grammar G do\n    proto token:a op { <*> }\n    multi token:a op:sym<'> { <sym> }\n    multi token:a op:sym<\"> { <sym> }\n    token:a end { 'end' }\n    token:a end-p($x) { $x }\nend\n",
-        "grammar G do\n    token:a end($x) { $x }\n    multi token:a end:sym<k> { <sym> }\nend\n",
+        "grammar G do\n    flags #{:a}\n    proto token op { <*> }\n    multi token op:sym<'> { <sym> }\n    multi token op:sym<\"> { <sym> }\n    token end { 'end' }\n    token end-p($x) { $x }\nend\n",
+        "grammar G do\n    flags #{:a}\n    token end($x) { $x }\n    multi token end:sym<k> { <sym> }\nend\n",
     ];
     for case in balanced_cases {
         assert!(
@@ -790,16 +798,17 @@ Case-Eq
     }
     assert!(
         !kikkoscript::session::is_balanced_input(
-            "grammar G do\n    token:a end { 'end' }\n"
+            "grammar G do\n    flags #{:a}\n    token end { 'end' }\n"
         ),
-        "missing closing `end` after `token:a end {{ ... }}` must stay unbalanced"
+        "missing closing `end` after `token end {{ ... }}` must stay unbalanced"
     );
 
-    // 5. `doctest::extract_kk_doc_blocks` does not swallow `;;;` docs after `:sym<'>` or `token:a end { ... }`.
+    // 5. `doctest::extract_kk_doc_blocks` does not swallow `;;;` docs after `:sym<'>` or `token end { ... }`.
     let doc_src = r#"grammar G do
-    proto token:a op { <*> }
-    multi token:a op:sym<'> { <sym> }
-    token:a end { 'end' }
+    flags #{:a}
+    proto token op { <*> }
+    multi token op:sym<'> { <sym> }
+    token end { 'end' }
 end
 
 ;;; Follow-up doc comment that must still be extracted cleanly.
@@ -809,12 +818,12 @@ x = 1
     assert_eq!(blocks.len(), 1, "expected 1 doc block, found {:?}", blocks);
     assert!(blocks[0].lines[0].contains("Follow-up doc comment"));
 
-    // 6. `format::format_source` normalizes extra horizontal spaces in `proto   token:a` / `multi\t\ttoken:a`.
-    let messy = "grammar G do\n    proto   token:a op { <*> }\n    multi\t\ttoken:a op:sym<+> { <sym> }\nend\n";
+    // 6. `format::format_source` normalizes extra horizontal spaces in `proto   token` / `multi\t\ttoken`.
+    let messy = "grammar G do\n    flags #{:a}\n    proto   token op { <*> }\n    multi\t\ttoken op:sym<+> { <sym> }\nend\n";
     let formatted = kikkoscript::format::format_source(messy).expect("format_source");
-    assert!(formatted.contains("    proto token:a op { <*> }"), "got:\n{}", formatted);
+    assert!(formatted.contains("    proto token op { <*> }"), "got:\n{}", formatted);
     assert!(
-        formatted.contains("    multi token:a op:sym<+> { <sym> }"),
+        formatted.contains("    multi token op:sym<+> { <sym> }"),
         "got:\n{}",
         formatted
     );
@@ -855,13 +864,14 @@ true
 
     // 2. Grammar backreferences: Rust raw strings + Lua long strings + subrule `pos_base` isolation + `.kkb` round-trip.
     let grammar_src = r#"grammar Raw-Strings do
-    token:a raw-rust { 'r' ('#'*) '"' .*? '"' $0 }
-    token:a raw-lua  { '[' ('='*) '[' .*? ']' $0 ']' }
-    token:a inner    { ('x' | 'y') $0 }
-    token:a nested   { (<alpha>+) '(' <inner> ')' $0 }
-    token:a goal-raw { [ 'r' ('#'*) '"' ] ~ [ '"' $0 ] <-['"']>* }
-    token:a ws       { <[\ \t\n]>+ }
-    token:a tok      { <raw-rust> | <raw-lua> | <nested> | <ws> }
+    flags #{:a}
+    token raw-rust { 'r' ('#'*) '"' .*? '"' $0 }
+    token raw-lua  { '[' ('='*) '[' .*? ']' $0 ']' }
+    token inner    { ('x' | 'y') $0 }
+    token nested   { (<alpha>+) '(' <inner> ')' $0 }
+    token goal-raw { [ 'r' ('#'*) '"' ] ~ [ '"' $0 ] <-['"']>* }
+    token ws       { <[\ \t\n]>+ }
+    token tok      { <raw-rust> | <raw-lua> | <nested> | <ws> }
 end
 Raw-Strings
 "#;

@@ -205,7 +205,13 @@
               mkdir -p "$HOME"
             '';
 
-            postInstall = verifyStaticPie ''"$out/bin/kk"'';
+            # Cargo already strips symbols (`strip = true` in release profile);
+            # skip fixup strip/patchelf and verify static-PIE invariants after
+            # fixupPhase so no post-install hook can mutate `$out/bin/kk`.
+            dontStrip = true;
+            dontPatchELF = true;
+
+            postFixup = verifyStaticPie ''"$out/bin/kk"'';
 
             meta = {
               description = "Static-PIE musl build of the KikkoScript kk CLI";
@@ -223,6 +229,7 @@
             , binName ? name
             , emitRust ? false
             , static ? isLinux
+            , trustManifestCaps ? false
             , buildFlags ? [ ]
             , version ? "0.1.0"
             , meta ? { }
@@ -233,10 +240,16 @@
             assert pkgs.lib.assertMsg
               (binName != "" && binName != "." && binName != ".." && !(pkgs.lib.hasInfix "/" binName))
               "mkKikkoScriptBin: binName must be a single non-empty filename without '/' (got ${builtins.toJSON binName})";
+            assert pkgs.lib.assertMsg
+              (builtins.isBool trustManifestCaps)
+              "mkKikkoScriptBin: trustManifestCaps must be a boolean (got ${builtins.toJSON trustManifestCaps})";
             let
               useStatic = static && isLinux;
               kkPkg = if useStatic then kikkoscript-static else kikkoscript;
-              allBuildFlags = (pkgs.lib.optionals (bin != null) [ "--bin" bin ]) ++ buildFlags;
+              allBuildFlags =
+                (pkgs.lib.optionals (bin != null) [ "--bin" bin ])
+                ++ (pkgs.lib.optionals trustManifestCaps [ "--trust-manifest-caps" ])
+                ++ buildFlags;
               escapedFlags = pkgs.lib.escapeShellArgs allBuildFlags;
               escapedEntry = pkgs.lib.escapeShellArg entry;
               escapedBinName = pkgs.lib.escapeShellArg binName;
@@ -324,7 +337,7 @@
                   runHook postInstall
                 '';
 
-                postInstall = pkgs.lib.optionalString useStatic (
+                postFixup = pkgs.lib.optionalString useStatic (
                   verifyStaticPie ''"$out/bin/"${escapedBinName}''
                 );
 
@@ -332,6 +345,11 @@
                   mainProgram = binName;
                 } // meta;
               } // pkgs.lib.optionalAttrs useStatic {
+                # Cargo already strips symbols (`strip = "symbols"` in release
+                # profile); skip fixup strip/patchelf so static-PIE ELF headers
+                # stay untouched through `postFixup` verification.
+                dontStrip = true;
+                dontPatchELF = true;
                 allowedReferences = [ ];
               })
             else

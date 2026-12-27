@@ -1428,11 +1428,12 @@ fn wave8b_semantic_tokens_end_ascription_cap_actions_and_hash_sym_rules() {
 ascribed = do 1 end :: Int
 
 grammar Hash-G do
-    proto token:a comment { <*> }
-    multi token:a comment:sym('#') { '#' <-[\n]>* }
-    proto token:a Op { <*> }
-    multi token:a Op:sym('->') { '->' }
-    token:a top { <comment> | <Op> }
+    flags #{:a}
+    proto token comment { <*> }
+    multi token comment:sym('#') { '#' <-[\n]>* }
+    proto token Op { <*> }
+    multi token Op:sym('->') { '->' }
+    token top { <comment> | <Op> }
 end
 
 actions Hash-Eval for Hash-G do
@@ -1447,6 +1448,7 @@ span-sample = Span-Rec { start = 0, end = ascribed }
 
     let (end_field_line, end_field_col) = find_pos(src, "end :: Int }");
     let (end_kw_line, end_kw_col) = find_pos(src, "end :: Int\n");
+    let (flags_kw_line, flags_kw_col) = find_pos(src, "flags #{:a}");
     let (cap_act_line, cap_act_col) = find_pos(src, "Op:sym('->') =");
     let (hash_act_line, hash_act_col) = find_pos(src, "comment:sym('#') =");
     let (grammar_line, grammar_col) = find_pos(src, "Hash-G do");
@@ -1489,6 +1491,18 @@ span-sample = Span-Rec { start = 0, end = ascribed }
         .expect("semanticTokens data must be present");
     let sem_tokens = decode_semantic_tokens_with_types(sem_data);
 
+    assert!(
+        sem_tokens
+            .iter()
+            .any(|&(l, c, _, ty, _)| l == flags_kw_line as u32
+                && c == flags_kw_col as u32
+                && ty == "keyword"),
+        "contextual `flags` in `flags #{{:a}}` must be classified as `keyword`; got {:?}",
+        sem_tokens
+            .iter()
+            .filter(|&&(l, _, _, _, _)| l == flags_kw_line as u32)
+            .collect::<Vec<_>>()
+    );
     assert!(
         sem_tokens
             .iter()

@@ -395,16 +395,18 @@ fn v2_raku_grammars_ad_hoc_regexes_and_division_disambiguation() {
 
     let src = r#"
 grammar Base-Tokens do
-    token:a ws { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
-    token:a ident { <alpha + [_]> <alnum + [_ -]>* }
-    token:a num { <digit>+ }
-    token:a end { 'END' }
+    flags #{:a}
+    token ws { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
+    token ident { <alpha + [_]> <alnum + [_ -]>* }
+    token num { <digit>+ }
+    token end { 'END' }
 end
 
 grammar Config-Grammar do
+    flags #{:a}
     ..Base-Tokens
-    rule:a entry { $<k>=<ident> '=' $<v>=<num> ';' }
-    rule:a top { ^ <entry>+ <end> $ }
+    rule entry { $<k>=<ident> '=' $<v>=<num> ';' }
+    rule top { ^ <entry>+ <end> $ }
 end
 
 ; Exported rule works directly as `Config-Grammar.ident`
@@ -1225,8 +1227,9 @@ os-res = do
 end
 
 grammar Pair-G do
-    token:a word { <alpha>+ }
-    token:a top  { ^ <word> ':' <word> $ }
+    flags #{:a}
+    token word { <alpha>+ }
+    token top  { ^ <word> ':' <word> $ }
 end
 
 record Word-Actions = {

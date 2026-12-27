@@ -5008,4 +5008,59 @@ mod tests {
         );
         assert_conserved(&t3, "guard mismatch");
     }
+
+    #[test]
+    fn wave12e_audit_with_flags_commit_propagates_in_seq_dfa_parity() {
+        let d = RegexFlags::default();
+
+        // 1. Ordered alternation (`||`) with `'a' :i ::` and `'a' :i :::`.
+        let g_ord = make_grammar(&[
+            ("cut_alt", r#"[ 'a' :i :: || 'a' 'y' ] $"#, d),
+            ("cut_rule", r#"[ 'a' :i ::: || 'a' 'y' ] $"#, d),
+        ]);
+        let cg_ord_dfa = CompiledGrammar::compile(g_ord).unwrap();
+        let cg_ord_vm = cg_ord_dfa.without_ltm_dfa();
+        for rule in ["cut_alt", "cut_rule"] {
+            for (input, expect_match) in [("ay", false), ("a", true), ("A", false)] {
+                let mut b1 = 100_000;
+                let mut b2 = 100_000;
+                let r_dfa = cg_ord_dfa
+                    .parse_spans(rule, input, GrammarOptions::default(), &mut b1)
+                    .map_err(|e| *e);
+                let r_vm = cg_ord_vm
+                    .parse_spans(rule, input, GrammarOptions::default(), &mut b2)
+                    .map_err(|e| *e);
+                assert_eq!(r_dfa, r_vm, "DFA vs VM mismatch on rule={rule} input={input:?}");
+                assert_eq!(r_dfa.is_ok(), expect_match, "DFA rule={rule} input={input:?}");
+            }
+        }
+
+        // 2. LTM alternation (`|`) with inlined subrules containing `'a' :i ::` and `'a' :i :::`
+        //    must match identically with LTM DFA enabled vs disabled.
+        let g_ltm = make_grammar(&[
+            ("sub_alt", r#"'a' :i ::"#, d),
+            ("sub_rule", r#"'a' :i :::"#, d),
+            ("top_alt", r#"[ <sub_alt> 'z' | 'a' 'y' ] $"#, d),
+            ("top_rule", r#"[ <sub_rule> 'z' | 'a' 'y' ] $"#, d),
+            ("top_inline", r#"[ 'a' :i :: 'z' | 'a' 'y' ] $"#, d),
+        ]);
+        let cg_ltm_dfa = CompiledGrammar::compile(g_ltm).unwrap();
+        let cg_ltm_vm = cg_ltm_dfa.without_ltm_dfa();
+        for rule in ["top_alt", "top_rule", "top_inline"] {
+            for input in ["az", "ay", "a", "b"] {
+                let mut b1 = 100_000;
+                let mut b2 = 100_000;
+                let r_dfa = cg_ltm_dfa
+                    .parse_spans(rule, input, GrammarOptions::default(), &mut b1)
+                    .map_err(|e| *e);
+                let r_vm = cg_ltm_vm
+                    .parse_spans(rule, input, GrammarOptions::default(), &mut b2)
+                    .map_err(|e| *e);
+                assert_eq!(
+                    r_dfa, r_vm,
+                    "DFA vs VM parity mismatch for rule={rule} input={input:?}"
+                );
+            }
+        }
+    }
 }

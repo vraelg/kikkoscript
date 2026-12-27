@@ -941,7 +941,7 @@ fn decode_data(
             };
             let has_sym = (flags_bits & (1 << 4)) != 0;
             let has_params = (flags_bits & (1 << 5)) != 0;
-            let source = cur.read_str(65_536)?;
+            let source = cur.read_str(crate::regex::MAX_REGEX_PATTERN_BYTES)?;
             let sym_literal = if has_sym {
                 Some(cur.read_str(1_024)?)
             } else {

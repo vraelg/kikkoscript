@@ -80,6 +80,8 @@ pub const DIR_WRITE_BYTES_SYNC_EFFECT_ID: EffectId = EffectId(59);
 pub const DIR_OPEN_SUB_EFFECT_ID: EffectId = EffectId(60);
 pub const DIR_DOWNGRADE_RO_EFFECT_ID: EffectId = EffectId(61);
 pub const DIR_STAT_EFFECT_ID: EffectId = EffectId(62);
+/// Historically reserved slot (`63`) kept intact for `.kkb` v2 decode
+/// compatibility; `std.os.dir-walk` now delegates to `Dir-Walk-Entries` (`68`).
 pub const DIR_WALK_EFFECT_ID: EffectId = EffectId(63);
 pub const READ_PASSWORD_EFFECT_ID: EffectId = EffectId(64);
 pub const DIR_SHA256_HEX_EFFECT_ID: EffectId = EffectId(65);
@@ -153,6 +155,8 @@ pub fn builtin_std_effect_id(name: &str) -> Option<EffectId> {
         "Dir-Open-Sub" => DIR_OPEN_SUB_EFFECT_ID,
         "Dir-Downgrade-Ro" => DIR_DOWNGRADE_RO_EFFECT_ID,
         "Dir-Stat" => DIR_STAT_EFFECT_ID,
+        // Historically reserved for `.kkb` v2 decode compatibility (`std.os.dir-walk`
+        // now delegates to `Dir-Walk-Entries`).
         "Dir-Walk" => DIR_WALK_EFFECT_ID,
         "Read-Password" => READ_PASSWORD_EFFECT_ID,
         "Dir-Sha256-Hex" => DIR_SHA256_HEX_EFFECT_ID,

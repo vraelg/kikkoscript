@@ -373,6 +373,8 @@ define_builtins! {
     GrammarReduceFlatOpts => ("__grammar-reduce-flat-opts", 6, CompilerInternal),
     /// Strict RFC 8259 JSON serializer (`Json -> Result[String, String]`) rejecting non-finite floats.
     JsonStringifyStrict => ("json-stringify-strict", 1, Public),
+    /// Strict 2-space indented RFC 8259 JSON serializer (`Json -> Result[String, String]`) rejecting non-finite floats.
+    JsonStringifyPrettyStrict => ("json-stringify-pretty-strict", 1, Public),
     /// Flat resynchronizing grammar token scanner (`grammar token-rule input -> Result[List[Scan-Span], Parse-Error]`).
     GrammarScanSpans => ("grammar-scan-spans", 3, Public),
     /// Bounded flat resynchronizing grammar token scanner (`opts grammar token-rule input -> Result[List[Scan-Span], Parse-Error]`).
@@ -472,6 +474,27 @@ mod tests {
         assert_eq!(
             Builtin::from_bytecode_name("bytes-from-hex-strict"),
             Some(Builtin::BytesFromHex)
+        );
+    }
+
+    #[test]
+    fn json_stringify_pretty_strict_builtin_metadata_and_lookup() {
+        assert_eq!(
+            Builtin::JsonStringifyPrettyStrict.name(),
+            "json-stringify-pretty-strict"
+        );
+        assert_eq!(Builtin::JsonStringifyPrettyStrict.arity(), 1);
+        assert_eq!(
+            Builtin::JsonStringifyPrettyStrict.visibility(),
+            BuiltinVisibility::Public
+        );
+        assert_eq!(
+            Builtin::from_name("json-stringify-pretty-strict"),
+            Some(Builtin::JsonStringifyPrettyStrict)
+        );
+        assert_eq!(
+            Builtin::from_bytecode_name("json-stringify-pretty-strict"),
+            Some(Builtin::JsonStringifyPrettyStrict)
         );
     }
 }
