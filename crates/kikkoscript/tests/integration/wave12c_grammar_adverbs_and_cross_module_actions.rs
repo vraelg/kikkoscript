@@ -5217,6 +5217,160 @@ end
     );
 }
 
+#[test]
+fn wave12e_audit_round10_11_where_contracts_and_barless_arms_e2e() {
+    let e2e_code = r#"
+;; 1. [B10-M1 / A11-M1 / B11-L1] Non-leading and top-level `where` contracts
+;;    (including literal `:k` and non-literal `k` brace map values) must shadow
+;;    colliding macro `m` inside their predicate bodies (if hijacked to `999`,
+;;    `Bool` typecheck fails).
+r-contracts = do
+    macro m = [.._] -> Lit 999
+
+    type Top-Pos = Int where m -> do m > 0 end
+    record Top-Box = { v :: Int } where m -> do m.v > 0 end
+    opaque record Top-Opaque = { v :: Int } where m -> do m.v > 0 end
+    type Top-Fn = Int -> Int where m -> do m 1 > 0 end
+
+    c-match-type = match 1 do
+        | 1 -> type Pos = Int where m -> do m > 0 end
+        | _ -> ()
+    end
+
+    c-else-type = if false do
+        ()
+    else type Pos = Int where m -> do m > 0 end
+    end
+
+    c-match-rec = match 1 do
+        | 1 -> record Pos-Box = { v :: Int } where m -> do m.v > 0 end
+        | _ -> ()
+    end
+
+    c-match-opaque-rec = match 1 do
+        | 1 -> opaque record Pos-Box = { v :: Int } where m -> do m.v > 0 end
+        | _ -> ()
+    end
+
+    c-match-fn-type = match 1 do
+        | 1 -> type Fn-Pos = Int -> Int where m -> do m 1 > 0 end
+        | _ -> ()
+    end
+
+    c-tuple-type = (1, type Pos = Int where m -> do m > 0 end)
+    k = :dyn
+    c-brace-lit = { :k type Pos = Int where m -> do m > 0 end }
+    c-brace-var = { k type Pos = Int where m -> do m > 0 end }
+
+    f-checked = (x -> x + 1) :: Top-Fn
+    (
+        5 :: Top-Pos,
+        (Top-Box { v = 7 }).v,
+        (Top-Opaque { v = 9 }).v,
+        f-checked 1,
+        c-match-type,
+        c-else-type,
+        c-match-rec,
+        c-match-opaque-rec,
+        c-match-fn-type,
+        c-tuple-type.0,
+        match map-get :k c-brace-lit do | Some _ -> true | None -> false end,
+        match map-get :dyn c-brace-var do | Some _ -> true | None -> false end,
+        m 1,
+    )
+end
+
+;; 2. [A11-H1] Polymorphic function-type contracts whose type parameter collides
+;;    with `macro m` must not strip the `where` clause (identifier or lambda
+;;    predicate); both contracts must fire at runtime.
+r-poly-fn-contracts = do
+    macro m = [.._] -> quote do Int end
+    is-ok = _ -> false
+    type Poly-Fn-Id [m] = m -> m where is-ok
+    type Poly-Fn-Lam [m] = m -> m where (f -> false)
+
+    c1 = handle do
+        f :: Poly-Fn-Id[Int] = (n -> n)
+        "stripped"
+    end with k do
+        | raise :std/contract-failed (Contract-Fail { contract, .. }) -> contract
+    end
+
+    c2 = handle do
+        g :: Poly-Fn-Lam[Int] = (n -> n)
+        "stripped"
+    end with k do
+        | raise :std/contract-failed (Contract-Fail { contract, .. }) -> contract
+    end
+
+    (c1, c2)
+end
+
+;; 3. [B10-M1] Bar-less match arms binding `record` or `opaque` with `where`
+;;    guards must shadow same-named macros inside the arm body.
+r-barless-record-shadow = do
+    macro record = [x] -> quote do 42 end
+    match (n -> n + 50) do
+        record where true -> do record 2 end
+        _ -> 0
+    end
+end
+
+r-barless-opaque-shadow = do
+    macro opaque = [x] -> quote do 42 end
+    match (n -> n + 50) do
+        opaque where true -> do opaque 2 end
+        _ -> 0
+    end
+end
+
+;; 4. [A11-M2 / B11-M1] A `record` declaration in a bar-less first arm must not
+;;    interfere with `where`-guarded binder shadowing in a following `|` arm.
+r-record-then-where-arm = do
+    macro m = [x] -> quote do 42 end
+    mut out = 0
+    match Some (n -> n + 50) do None -> record Box = { v :: Int } | Some m where true -> do out := m 2 end | _ -> () end
+    out
+end
+
+(
+    r-contracts,
+    r-poly-fn-contracts,
+    r-barless-record-shadow,
+    r-barless-opaque-shadow,
+    r-record-then-where-arm,
+)
+"#;
+    assert_eq!(
+        eval_script(e2e_code),
+        Data::tuple(vec![
+            Data::tuple(vec![
+                Data::Integer(5),
+                Data::Integer(7),
+                Data::Integer(9),
+                Data::Integer(2),
+                Data::Unit,
+                Data::Unit,
+                Data::Unit,
+                Data::Unit,
+                Data::Unit,
+                Data::Integer(1),
+                Data::Boolean(true),
+                Data::Boolean(true),
+                Data::Integer(999),
+            ]),
+            Data::tuple(vec![
+                Data::string("Poly-Fn-Id"),
+                Data::string("Poly-Fn-Lam"),
+            ]),
+            Data::Integer(52),
+            Data::Integer(52),
+            Data::Integer(52),
+        ])
+    );
+}
+
+
 
 
 

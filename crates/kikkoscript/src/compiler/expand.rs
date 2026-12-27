@@ -2201,10 +2201,6 @@ impl<'a> ExpanderState<'a> {
         pushed_lambda_scopes: &mut usize,
     ) -> Result<(), Syntax> {
         out.reserve(lowered.len());
-        let is_contract_decl = matches!(
-            lowered.first().map(|t| &t.item),
-            Some(TokenTree::Iden(kw)) if matches!(kw.as_str(), "type" | "record" | "opaque")
-        );
         let mut i = 0;
         let mut expr_start = 0usize;
         let mut in_type_ann = false;
@@ -2222,7 +2218,10 @@ impl<'a> ExpanderState<'a> {
             } else if matches!(&lowered[i].item, TokenTree::Op(op, _) if op == "->") {
                 if !in_type_ann && i > expr_start {
                     let pat_slice = &lowered[expr_start..i];
-                    let pat_end = find_guard_keyword(pat_slice).unwrap_or(pat_slice.len());
+                    let pat_end = pat_slice
+                        .iter()
+                        .position(|t| matches!(&t.item, TokenTree::Iden(kw) if kw == "if"))
+                        .unwrap_or(pat_slice.len());
                     let mut lam_shadows = HashSet::new();
                     collect_surface_pat_names(&pat_slice[..pat_end], &mut lam_shadows, &|s| {
                         self.shadows_active_macro_or_module(s)
@@ -2236,13 +2235,9 @@ impl<'a> ExpanderState<'a> {
                 expr_start = i + 1;
             } else if matches!(&lowered[i].item, TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "|>" | "|?>"))
                 || matches!(&lowered[i].item, TokenTree::Iden(kw) if matches!(kw.as_str(), "else" | "if" | "match"))
-                || (is_contract_decl
-                    && !(i > 0
-                        && matches!(&lowered[i - 1].item, TokenTree::Op(op, _) if op == "."))
-                    && matches!(&lowered[i].item, TokenTree::Iden(kw) if kw == "where"))
             {
                 if matches!(&lowered[i].item, TokenTree::Op(op, _) if op == "=")
-                    || matches!(&lowered[i].item, TokenTree::Iden(kw) if matches!(kw.as_str(), "else" | "where"))
+                    || matches!(&lowered[i].item, TokenTree::Iden(kw) if kw == "else")
                 {
                     in_type_ann = false;
                 }
@@ -5995,18 +5990,8 @@ r8 = match (n -> n + 60) do m -> do m 2 end end
             "expected `when` macro to expand cleanly in shadowed if-let where guard, got: {shadowed_dbg}"
         );
 
-        // 3. Bar-less `where`-guarded arm consistency in `expand_inline_macros_loop`:
-        //    guard identifiers must not shadow macros in the arm body, while
-        //    pattern binders before `where` continue to shadow macros.
-        let (barless_expanded, _) =
-            Expander::expand_with_env(read_src("match 1 do 1 where m == 1 -> m 1 end"), &env)
-                .expect("bar-less where guard should expand");
-        let barless_dbg = format!("{:?}", barless_expanded);
-        assert!(
-            barless_dbg.contains("Integer(42)"),
-            "expected `m 1` in bar-less where-guarded body to expand to 42, got: {barless_dbg}"
-        );
-
+        // 3. Bar-less `where`-guarded arm with a colliding pattern binder
+        //    continues to shadow macros in the arm body.
         let (barless_shadow_expanded, _) = Expander::expand_with_env(
             read_src("match (n -> n + 50) do m where true -> do m 2 end end"),
             &env,
@@ -6025,5 +6010,167 @@ r8 = match (n -> n + 60) do m -> do m 2 end end
         assert_eq!(find_guard_keyword(&dotted_if), Some(4));
         let dotted_only = first_line("mod.where x");
         assert_eq!(find_guard_keyword(&dotted_only), None);
+    }
+
+    #[test]
+    fn wave12e_audit_round10_11_where_contracts_and_barless_arms() {
+        let (_, m_env) = Expander::expand_with_env(
+            read_src("macro m = [.._] -> Lit 999\n1\n"),
+            &MacroModule::default(),
+        )
+        .expect("macro m environment should expand");
+        let (_, m_type_env) = Expander::expand_with_env(
+            read_src("macro m = [.._] -> quote do Int end\n1\n"),
+            &MacroModule::default(),
+        )
+        .expect("macro m->Int environment should expand");
+
+        // 1. [B10-M1 / A11-M1 / B11-L1] Non-leading and top-level `where`
+        //    contracts (match arms, else branches, tuples, literal and
+        //    non-literal brace map values, generic headers, and function-type
+        //    bases) must shadow `m` inside the contract predicate body rather
+        //    than hijacking it.
+        for (label, src) in [
+            (
+                "match arm type contract",
+                "match 1 do | 1 -> type Pos = Int where m -> do m > 0 end end",
+            ),
+            (
+                "multiline else type contract",
+                "if false do 0\nelse type Pos = Int where m -> do m > 0 end\nend",
+            ),
+            (
+                "single-line else type contract",
+                "if false do 0 else type Pos = Int where m -> do m > 0 end end",
+            ),
+            (
+                "match arm record contract",
+                "match 1 do | 1 -> record Pos-Box = { v :: Int } where m -> do m.v > 0 end end",
+            ),
+            (
+                "match arm opaque record contract",
+                "match 1 do | 1 -> opaque record Pos-Box = { v :: Int } where m -> do m.v > 0 end end",
+            ),
+            (
+                "tuple element type contract",
+                "(1, type Pos = Int where m -> do m > 0 end)",
+            ),
+            (
+                "match arm generic opaque record contract",
+                "match 1 do | 1 -> opaque record Box [a] = { v :: Int, extra :: a } where m -> do m.v > 0 end end",
+            ),
+            (
+                "match arm function-type contract",
+                "match 1 do | 1 -> type Fn-Pos = Int -> Int where m -> do m 1 > 0 end end",
+            ),
+            (
+                "brace map literal key type contract",
+                "{ :k type Pos = Int where m -> do m > 0 end }",
+            ),
+            (
+                "brace map non-literal key type contract",
+                "{ k type Pos = Int where m -> do m > 0 end }",
+            ),
+            (
+                "top-level type contract",
+                "type Pos = Int where m -> do m > 0 end",
+            ),
+            (
+                "top-level record contract",
+                "record Pos-Box = { v :: Int } where m -> do m.v > 0 end",
+            ),
+            (
+                "top-level opaque record contract",
+                "opaque record Pos-Box = { v :: Int } where m -> do m.v > 0 end",
+            ),
+            (
+                "top-level function-type contract",
+                "type Fn-Pos = Int -> Int where m -> do m 1 > 0 end",
+            ),
+        ] {
+            let (expanded, _) = Expander::expand_with_env(read_src(src), &m_env)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let dbg = format!("{:?}", expanded);
+            assert!(
+                !dbg.contains("Integer(999)") && dbg.contains("Iden(\"m\")"),
+                "expected `m` to remain shadowed inside contract predicate for {label}, got: {dbg}"
+            );
+        }
+
+        // 2. [A11-H1] Polymorphic function-type contracts whose type parameter
+        //    collides with `macro m` must not expand the return type `m` or
+        //    strip the `where` clause.
+        for (label, src, expected_tok) in [
+            (
+                "poly fn where identifier predicate",
+                "type Poly-Fn [m] = m -> m where is-ok",
+                "Iden(\"is-ok\")",
+            ),
+            (
+                "poly fn where parenthesized lambda predicate",
+                "type Poly-Fn [m] = m -> m where (f -> do f 1 > 0 end)",
+                "Iden(\"f\")",
+            ),
+        ] {
+            for (env_label, env) in [("Lit 999", &m_env), ("Int", &m_type_env)] {
+                let (expanded, _) = Expander::expand_with_env(read_src(src), env)
+                    .unwrap_or_else(|e| panic!("expand failed for {label} ({env_label}): {e}"));
+                let dbg = format!("{:?}", expanded);
+                assert!(
+                    !dbg.contains("Integer(999)")
+                        && !dbg.contains("Label(\"Int\")")
+                        && dbg.contains("Iden(\"where\")")
+                        && dbg.contains(expected_tok),
+                    "colliding macro `m` must not strip contract in {label} ({env_label}), got: {dbg}"
+                );
+            }
+        }
+
+        // 3. [B10-M1] Bar-less match arms binding contextual `record` or `opaque`
+        //    with a `where` guard must shadow the pattern binder in the arm body.
+        for (label, src) in [
+            (
+                "bar-less record where block body",
+                "macro record = [x] -> quote do 42 end\nmatch (n -> n + 50) do\n    record where true -> do record 2 end\nend",
+            ),
+            (
+                "bar-less opaque where block body",
+                "macro opaque = [x] -> quote do 42 end\nmatch (n -> n + 50) do\n    opaque where true -> do opaque 2 end\nend",
+            ),
+            (
+                "bar-less record where inline body",
+                "macro record = [x] -> quote do 42 end\nmatch (n -> n + 50) do\n    record where true -> record 2\nend",
+            ),
+            (
+                "bar-less opaque where inline body",
+                "macro opaque = [x] -> quote do 42 end\nmatch (n -> n + 50) do\n    opaque where true -> opaque 2\nend",
+            ),
+        ] {
+            let (expanded, _) =
+                Expander::expand_with_env(read_src(src), &MacroModule::default())
+                    .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            assert_eq!(
+                eval_expanded(expanded),
+                Data::Integer(52),
+                "pattern binder must shadow macro in {label}"
+            );
+        }
+
+        // 4. [A11-M2 / B11-M1] A `record` declaration inside a bar-less first
+        //    arm must not interfere with `where`-guarded shadowing in a
+        //    following `|` arm on the same line.
+        let arm_after_record_src = "type Opt [a] = | None | Some a\n\
+            macro m = [x] -> quote do 42 end\n\
+            mut out = 0\n\
+            match Some (n -> n + 50) do None -> record Box = { v :: Int } | Some m where true -> do out := m 2 end end\n\
+            out";
+        let (arm_after_record_expanded, _) =
+            Expander::expand_with_env(read_src(arm_after_record_src), &MacroModule::default())
+                .expect("record arm followed by where-guarded arm should expand");
+        assert_eq!(
+            eval_expanded(arm_after_record_expanded),
+            Data::Integer(52),
+            "pattern binder `m` must shadow macro after prior arm's `record` declaration"
+        );
     }
 }

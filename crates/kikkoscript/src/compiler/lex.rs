@@ -644,6 +644,21 @@ struct ActionsLexFrame {
     line: LineStartState,
 }
 
+/// Returns `true` only when `slice` could possibly open a `grammar ... do` or
+/// `actions ... do` block. Every grammar/actions header requires a literal
+/// `grammar` or `actions` identifier followed later by a literal `do` keyword,
+/// so slices failing this check can never push a grammar or actions lex frame
+/// and may skip per-token delimiter, discard, and header tracking safely.
+#[inline]
+fn slice_may_contain_grammar_or_actions(slice: &str) -> bool {
+    slice
+        .find("grammar")
+        .is_some_and(|i| slice[i + "grammar".len()..].contains("do"))
+        || slice
+            .find("actions")
+            .is_some_and(|i| slice[i + "actions".len()..].contains("do"))
+}
+
 #[derive(Debug)]
 pub struct Lexer {
     source: Arc<Source>,
@@ -652,6 +667,7 @@ pub struct Lexer {
     end: usize,
     depth: usize,
     flags_depth: usize,
+    track_grammar_context: bool,
     tokens: Tokens,
     do_depth: usize,
     paren_depth: usize,
@@ -681,6 +697,26 @@ impl Lexer {
         depth: usize,
         flags_depth: usize,
     ) -> Result<Tokens, Syntax> {
+        let track_grammar_context = flags_depth > 0
+            || slice_may_contain_grammar_or_actions(&source.contents[start..end]);
+        Self::lex_range_with_tracking(
+            source,
+            start,
+            end,
+            depth,
+            flags_depth,
+            track_grammar_context,
+        )
+    }
+
+    fn lex_range_with_tracking(
+        source: Arc<Source>,
+        start: usize,
+        end: usize,
+        depth: usize,
+        flags_depth: usize,
+        track_grammar_context: bool,
+    ) -> Result<Tokens, Syntax> {
         if depth > MAX_INTERPOLATION_DEPTH {
             return Err(Syntax::error(
                 &format!(
@@ -698,6 +734,7 @@ impl Lexer {
             end,
             depth,
             flags_depth,
+            track_grammar_context,
             tokens: Vec::with_capacity((end.saturating_sub(start) / 4).min(cap_limit)),
             do_depth: 0,
             paren_depth: 0,
@@ -734,42 +771,47 @@ impl Lexer {
     fn lex_one_step(&mut self) -> Result<LexStep, Syntax> {
         let first_byte = self.source.contents.as_bytes()[self.index];
 
-        if self.in_grammar_body() {
-            if self.can_be_stmt_start_fast(true) {
-                if let Some(flags_kind) =
-                    looks_like_grammar_flags(&self.source.contents[self.index..self.end])
-                {
-                    if self.at_grammar_stmt_start() {
-                        match flags_kind {
-                            GrammarFlagsLookahead::Set => {
-                                self.lex_grammar_flags()?;
+        if self.track_grammar_context {
+            if self.in_grammar_body() {
+                if self.can_be_stmt_start_fast(true) {
+                    if let Some(flags_kind) =
+                        looks_like_grammar_flags(&self.source.contents[self.index..self.end])
+                    {
+                        if self.at_grammar_stmt_start() {
+                            match flags_kind {
+                                GrammarFlagsLookahead::Set => {
+                                    self.lex_grammar_flags()?;
+                                }
+                                GrammarFlagsLookahead::DiscardBetween => {
+                                    let after_flags = self.index + 5;
+                                    let discard_pos = skip_non_nl_ws(
+                                        &self.source.contents,
+                                        after_flags,
+                                        self.end,
+                                    );
+                                    return Err(Syntax::error(
+                                        "Unexpected `#_` between `flags` and `#{...}` in `grammar` block",
+                                        &Span::new(&self.source, discard_pos, 2),
+                                    ));
+                                }
                             }
-                            GrammarFlagsLookahead::DiscardBetween => {
-                                let after_flags = self.index + 5;
-                                let discard_pos =
-                                    skip_non_nl_ws(&self.source.contents, after_flags, self.end);
-                                return Err(Syntax::error(
-                                    "Unexpected `#_` between `flags` and `#{...}` in `grammar` block",
-                                    &Span::new(&self.source, discard_pos, 2),
-                                ));
-                            }
+                            return Ok(LexStep::Handled);
                         }
+                    } else if looks_like_grammar_rule(&self.source.contents[self.index..self.end])
+                        && self.at_grammar_stmt_start()
+                    {
+                        self.lex_grammar_rule()?;
                         return Ok(LexStep::Handled);
                     }
-                } else if looks_like_grammar_rule(&self.source.contents[self.index..self.end])
-                    && self.at_grammar_stmt_start()
-                {
-                    self.lex_grammar_rule()?;
-                    return Ok(LexStep::Handled);
                 }
+            } else if self.in_actions_body()
+                && self.can_be_stmt_start_fast(false)
+                && looks_like_actions_sym_name(&self.source.contents[self.index..self.end])
+                && self.at_grammar_stmt_start()
+            {
+                self.lex_actions_sym_name()?;
+                return Ok(LexStep::Handled);
             }
-        } else if self.in_actions_body()
-            && self.can_be_stmt_start_fast(false)
-            && looks_like_actions_sym_name(&self.source.contents[self.index..self.end])
-            && self.at_grammar_stmt_start()
-        {
-            self.lex_actions_sym_name()?;
-            return Ok(LexStep::Handled);
         }
 
         if first_byte == b'"' {
@@ -1105,7 +1147,17 @@ impl Lexer {
                 .is_some_and(|p| matches!(&self.tokens[p].item, Token::Op(op, _) if op == ","))
     }
 
+    #[inline]
     fn push_tracked_token(&mut self, token: Spanned<Token>) -> (usize, usize) {
+        if !self.track_grammar_context {
+            let idx = self.tokens.len();
+            self.tokens.push(token);
+            return (idx, 0);
+        }
+        self.push_tracked_token_slow(token)
+    }
+
+    fn push_tracked_token_slow(&mut self, token: Spanned<Token>) -> (usize, usize) {
         let prev_do_depth = self.do_depth;
         let depth_before = (
             self.do_depth,
@@ -1226,7 +1278,15 @@ impl Lexer {
         }
     }
 
+    #[inline]
     fn on_lexed_atom(&mut self) {
+        if !self.track_grammar_context {
+            return;
+        }
+        self.on_lexed_atom_slow();
+    }
+
+    fn on_lexed_atom_slow(&mut self) {
         let last_idx = self.tokens.len().checked_sub(1);
         let consumed_by_discard = if let Some(idx) = last_idx {
             let is_lit = matches!(self.tokens[idx].item, Token::Lit(_));
@@ -6028,5 +6088,111 @@ mod test {
             overlong_escaped_msg.contains("exceeds maximum length of 1024 bytes"),
             "expected 1024-byte length diagnostic for `:sym('...')`, got: {overlong_escaped_msg}"
         );
+    }
+
+    #[test]
+    fn non_grammar_fast_path_matches_full_tracking_and_covers_prelude() {
+        let sample = r#"
+;; Representative plain module covering do/end, if-let, when-match,
+;; discards, nominal records, maps/sets, interpolations, and ad-hoc regexes.
+record Point = { x :: Int, y :: Int }
+record Holder = { do :: Int, end :: Int }
+
+compute = (p, opt) -> do
+    #_ (ignored-expr + 1)
+    #_ p.x
+    base = Point #_ 99 { x = p.x + 1, y = p.y * 2 }
+    pun = Holder { do = 1, end = 2 }
+    tag = if-let Some v = opt do
+        "val=${v + base.x}"
+    else if base.y > 0 do
+        """
+        multi=${base.y}
+        """
+    else
+        'raw'
+    end
+    picked = when-match Some n = opt do
+        n + pun.do
+    end
+    rx = /:i \d+ 'ok'/
+    cfg = #:db{ :host "localhost", :port 5432 }
+    flags = #{ :a, :b }
+    match picked do
+        | Some z -> (tag, rx, cfg, flags, z)
+        | None -> (tag, rx, cfg, flags, 0)
+    end
+end
+"#;
+
+        assert!(
+            !slice_may_contain_grammar_or_actions(sample),
+            "representative non-grammar sample must hit fast path"
+        );
+        let sample_src = Source::source(sample);
+        let fast_sample = Lexer::lex(Arc::clone(&sample_src))
+            .expect("fast path sample must lex")
+            .item;
+        let tracked_sample = Lexer::lex_range_with_tracking(
+            Arc::clone(&sample_src),
+            0,
+            sample_src.contents.len(),
+            0,
+            0,
+            true,
+        )
+        .expect("tracked path sample must lex");
+        assert_eq!(
+            fast_sample, tracked_sample,
+            "fast path and full tracking must emit identical token streams on non-grammar module"
+        );
+
+        // `prelude.kk` mentions `std.grammar` only in a trailing comment with no
+        // following `do`, so it must take the fast path and emit identical tokens.
+        let prelude = crate::prelude::PRELUDE_SOURCE;
+        assert!(
+            !prelude.contains("actions"),
+            "prelude.kk must not contain `actions`"
+        );
+        assert!(
+            !slice_may_contain_grammar_or_actions(prelude),
+            "prelude.kk must hit the non-grammar lexer fast path"
+        );
+        let prelude_src = Source::builtin_std(prelude, "<prelude>");
+        let fast_prelude = Lexer::lex(Arc::clone(&prelude_src))
+            .expect("fast path prelude must lex")
+            .item;
+        let tracked_prelude = Lexer::lex_range_with_tracking(
+            Arc::clone(&prelude_src),
+            0,
+            prelude_src.contents.len(),
+            0,
+            0,
+            true,
+        )
+        .expect("tracked path prelude must lex");
+        assert_eq!(
+            fast_prelude, tracked_prelude,
+            "fast path and full tracking must emit identical token streams on prelude.kk"
+        );
+
+        // Edge cases where `grammar` appears tightly adjacent to a preceding token
+        // and still opens a grammar block must enable full tracking.
+        for edge in [
+            "{ 0xagrammar do\n    token top { \\d+ }\nend }",
+            "x = #_ +.grammar do\n    token top { \\d+ }\nend",
+        ] {
+            assert!(
+                slice_may_contain_grammar_or_actions(edge),
+                "grammar edge case must enable tracking: {edge}"
+            );
+            let toks = Lexer::lex(Source::source(edge))
+                .unwrap_or_else(|e| panic!("expected grammar lexing for `{edge}`, got: {e}"))
+                .item;
+            assert!(
+                toks.iter().any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
+                "expected compiled grammar rule for `{edge}`"
+            );
+        }
     }
 }
