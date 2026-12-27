@@ -230,6 +230,16 @@ fn grammar_block_offset(
     }
 }
 
+/// Finds the first top-level `if` or `where` guard keyword in `tokens`,
+/// skipping field accesses such as `.if` / `.where`.
+fn find_guard_keyword(tokens: &[Spanned<TokenTree>]) -> Option<usize> {
+    tokens.iter().enumerate().position(|(idx, t)| {
+        let prev_is_dot = idx > 0
+            && matches!(&tokens[idx - 1].item, TokenTree::Op(op, _) if op == ".");
+        !prev_is_dot && matches!(&t.item, TokenTree::Iden(kw) if kw == "if" || kw == "where")
+    })
+}
+
 /// Maximum nested macro expansion depth before failing with a compile error.
 const MAX_EXPANSION_DEPTH: usize = 64;
 /// Maximum total macro definitions and invocations per compilation unit.
@@ -1114,13 +1124,20 @@ impl<'a> ExpanderState<'a> {
                 continue;
             }
 
-            // Find the first top-level `else` on this line (ignoring `.else` field access)
-            // so `then` and `else` branches of `if cond do ... else ... end` isolate local
-            // macro definitions, variable shadows, and module aliases cleanly.
+            // Find the first top-level `else` on this line (ignoring `.else` field access
+            // and `else =` / `else ::` field or binding forms) so `then` and `else`
+            // branches of `if cond do ... else ... end` isolate local macro definitions,
+            // variable shadows, and module aliases cleanly.
             let top_else_idx = tokens.iter().enumerate().position(|(idx, tok)| {
                 let prev_is_dot = idx > 0
                     && matches!(&tokens[idx - 1].item, TokenTree::Op(op, _) if op == ".");
-                !prev_is_dot && matches!(&tok.item, TokenTree::Iden(s) if s == "else")
+                let next_is_field_op = matches!(
+                    tokens.get(idx + 1).map(|t| &t.item),
+                    Some(TokenTree::Op(op, _)) if op == "=" || op == "::"
+                );
+                !prev_is_dot
+                    && !next_is_field_op
+                    && matches!(&tok.item, TokenTree::Iden(s) if s == "else")
             });
 
             match top_else_idx {
@@ -1623,8 +1640,9 @@ impl<'a> ExpanderState<'a> {
     }
 
     /// Expands a `|`-delimited `match` / `handle` / `restart` arm line, pushing
-    /// each arm's pattern bindings onto `shadowed_scopes` across its `if` guard
-    /// and `->` body so pattern variables shadow same-named unsigiled macros.
+    /// each arm's pattern bindings onto `shadowed_scopes` across its `if` /
+    /// `where` guard and `->` body so pattern variables shadow same-named
+    /// unsigiled macros.
     fn expand_match_arm_line(
         &mut self,
         tokens: TokenTrees,
@@ -1647,12 +1665,16 @@ impl<'a> ExpanderState<'a> {
                 .iter()
                 .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
             let Some(arrow_pos) = arrow_rel else {
-                out.extend(self.expand_inline_macros(toks, line_span, depth)?);
+                self.expand_inline_macros_into(
+                    &mut out,
+                    toks,
+                    line_span,
+                    depth,
+                    InlineExpandCtx::AFTER_HEAD,
+                )?;
                 return Ok(out);
             };
-            let guard_pos = toks[..arrow_pos]
-                .iter()
-                .position(|t| matches!(&t.item, TokenTree::Iden(kw) if kw == "if"));
+            let guard_pos = find_guard_keyword(&toks[..arrow_pos]);
             let pat_len = guard_pos.unwrap_or(arrow_pos);
             let after_pat = toks.split_off(pat_len);
             let mut arm_shadows = HashSet::new();
@@ -1666,11 +1688,23 @@ impl<'a> ExpanderState<'a> {
             }
             if !arm_shadows.is_empty() {
                 self.push_shadow_scope(arm_shadows);
-                let expanded_res = self.expand_inline_macros(after_pat, line_span, depth);
+                let expanded_res = self.expand_inline_macros_into(
+                    &mut out,
+                    after_pat,
+                    line_span,
+                    depth,
+                    InlineExpandCtx::BLOCK_LINE,
+                );
                 self.pop_shadow_scope();
-                out.extend(expanded_res?);
+                expanded_res?;
             } else {
-                out.extend(self.expand_inline_macros(after_pat, line_span, depth)?);
+                self.expand_inline_macros_into(
+                    &mut out,
+                    after_pat,
+                    line_span,
+                    depth,
+                    InlineExpandCtx::BLOCK_LINE,
+                )?;
             }
             return Ok(out);
         }
@@ -1699,13 +1733,17 @@ impl<'a> ExpanderState<'a> {
                 .iter()
                 .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
             let Some(arrow_pos) = arrow_rel else {
-                out.extend(self.expand_inline_macros(rest.to_vec(), line_span, depth)?);
+                self.expand_inline_macros_into(
+                    &mut out,
+                    rest.to_vec(),
+                    line_span,
+                    depth,
+                    InlineExpandCtx::AFTER_HEAD,
+                )?;
                 continue;
             };
             let pat_and_guard = &rest[..arrow_pos];
-            let guard_pos = pat_and_guard
-                .iter()
-                .position(|t| matches!(&t.item, TokenTree::Iden(kw) if kw == "if"));
+            let guard_pos = find_guard_keyword(pat_and_guard);
             let pat_slice = match guard_pos {
                 Some(gp) => &pat_and_guard[..gp],
                 None => pat_and_guard,
@@ -1722,11 +1760,23 @@ impl<'a> ExpanderState<'a> {
             let after_pat = rest[pat_slice.len()..].to_vec();
             if !arm_shadows.is_empty() {
                 self.push_shadow_scope(arm_shadows);
-                let expanded_res = self.expand_inline_macros(after_pat, line_span, depth);
+                let expanded_res = self.expand_inline_macros_into(
+                    &mut out,
+                    after_pat,
+                    line_span,
+                    depth,
+                    InlineExpandCtx::BLOCK_LINE,
+                );
                 self.pop_shadow_scope();
-                out.extend(expanded_res?);
+                expanded_res?;
             } else {
-                out.extend(self.expand_inline_macros(after_pat, line_span, depth)?);
+                self.expand_inline_macros_into(
+                    &mut out,
+                    after_pat,
+                    line_span,
+                    depth,
+                    InlineExpandCtx::BLOCK_LINE,
+                )?;
             }
         }
 
@@ -1830,6 +1880,19 @@ impl<'a> ExpanderState<'a> {
         depth: usize,
         ctx: InlineExpandCtx,
     ) -> Result<TokenTrees, Syntax> {
+        let mut out = Vec::with_capacity(tokens.len());
+        self.expand_inline_macros_into(&mut out, tokens, line_span, depth, ctx)?;
+        Ok(out)
+    }
+
+    fn expand_inline_macros_into(
+        &mut self,
+        out: &mut TokenTrees,
+        tokens: TokenTrees,
+        line_span: &Span,
+        depth: usize,
+        ctx: InlineExpandCtx,
+    ) -> Result<(), Syntax> {
         let lowered = self.lower_quotes_in_tokens(tokens)?;
         // Fast path: when no token in this sequence can trigger an inline
         // macro call or lambda parameter shadow, move every token directly into
@@ -1846,25 +1909,26 @@ impl<'a> ExpanderState<'a> {
                     )
                 })
             {
-                return Ok(lowered);
+                out.extend(lowered);
+                return Ok(());
             }
             let has_grammar_kw = lowered
                 .iter()
                 .any(|tok| matches!(&tok.item, TokenTree::Iden(s) if s == "grammar"));
             if !has_grammar_kw {
-                let mut out = Vec::with_capacity(lowered.len());
+                out.reserve(lowered.len());
                 for tok in lowered {
                     out.push(self.walk(tok, depth)?);
                 }
-                return Ok(out);
+                return Ok(());
             }
-            let mut out = Vec::with_capacity(lowered.len());
+            out.reserve(lowered.len());
             let mut slots: Vec<Option<Spanned<TokenTree>>> =
                 lowered.into_iter().map(Some).collect();
             let mut i = 0;
             while i < slots.len() {
                 if let Some(b_off) = grammar_block_offset(
-                    &out,
+                    out,
                     slots[i].as_ref().map(|t| &t.item),
                     slots.get(i + 1).and_then(|o| o.as_ref()).map(|t| &t.item),
                     slots.get(i + 2).and_then(|o| o.as_ref()).map(|t| &t.item),
@@ -1888,10 +1952,11 @@ impl<'a> ExpanderState<'a> {
                 out.push(self.walk(tok, depth)?);
                 i += 1;
             }
-            return Ok(out);
+            return Ok(());
         }
         let mut pushed_lambda_scopes = 0usize;
         let res = self.expand_inline_macros_loop(
+            out,
             lowered,
             line_span,
             depth,
@@ -2128,13 +2193,18 @@ impl<'a> ExpanderState<'a> {
     #[inline(never)]
     fn expand_inline_macros_loop(
         &mut self,
+        out: &mut TokenTrees,
         lowered: TokenTrees,
         line_span: &Span,
         depth: usize,
         ctx: InlineExpandCtx,
         pushed_lambda_scopes: &mut usize,
-    ) -> Result<TokenTrees, Syntax> {
-        let mut out = Vec::with_capacity(lowered.len());
+    ) -> Result<(), Syntax> {
+        out.reserve(lowered.len());
+        let is_contract_decl = matches!(
+            lowered.first().map(|t| &t.item),
+            Some(TokenTree::Iden(kw)) if matches!(kw.as_str(), "type" | "record" | "opaque")
+        );
         let mut i = 0;
         let mut expr_start = 0usize;
         let mut in_type_ann = false;
@@ -2152,10 +2222,7 @@ impl<'a> ExpanderState<'a> {
             } else if matches!(&lowered[i].item, TokenTree::Op(op, _) if op == "->") {
                 if !in_type_ann && i > expr_start {
                     let pat_slice = &lowered[expr_start..i];
-                    let pat_end = pat_slice
-                        .iter()
-                        .position(|t| matches!(&t.item, TokenTree::Iden(kw) if kw == "if"))
-                        .unwrap_or(pat_slice.len());
+                    let pat_end = find_guard_keyword(pat_slice).unwrap_or(pat_slice.len());
                     let mut lam_shadows = HashSet::new();
                     collect_surface_pat_names(&pat_slice[..pat_end], &mut lam_shadows, &|s| {
                         self.shadows_active_macro_or_module(s)
@@ -2169,9 +2236,13 @@ impl<'a> ExpanderState<'a> {
                 expr_start = i + 1;
             } else if matches!(&lowered[i].item, TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "|>" | "|?>"))
                 || matches!(&lowered[i].item, TokenTree::Iden(kw) if matches!(kw.as_str(), "else" | "if" | "match"))
+                || (is_contract_decl
+                    && !(i > 0
+                        && matches!(&lowered[i - 1].item, TokenTree::Op(op, _) if op == "."))
+                    && matches!(&lowered[i].item, TokenTree::Iden(kw) if kw == "where"))
             {
                 if matches!(&lowered[i].item, TokenTree::Op(op, _) if op == "=")
-                    || matches!(&lowered[i].item, TokenTree::Iden(kw) if kw == "else")
+                    || matches!(&lowered[i].item, TokenTree::Iden(kw) if matches!(kw.as_str(), "else" | "where"))
                 {
                     in_type_ann = false;
                 }
@@ -2180,7 +2251,7 @@ impl<'a> ExpanderState<'a> {
 
             if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "if") && i + 1 < lowered.len() {
                 if let Some(next_i) =
-                    self.try_expand_inline_if_macro(&lowered, i, line_span, depth, &mut out)?
+                    self.try_expand_inline_if_macro(&lowered, i, line_span, depth, out)?
                 {
                     i = next_i;
                     continue;
@@ -2191,7 +2262,7 @@ impl<'a> ExpanderState<'a> {
                 && i + 1 < lowered.len()
             {
                 if let Some(next_i) =
-                    self.try_expand_inline_match_macro(&lowered, i, line_span, depth, &mut out)?
+                    self.try_expand_inline_match_macro(&lowered, i, line_span, depth, out)?
                 {
                     i = next_i;
                     continue;
@@ -2202,7 +2273,7 @@ impl<'a> ExpanderState<'a> {
                 && i + 1 < lowered.len()
             {
                 if let Some(next_i) =
-                    self.try_expand_inline_branch_macro(&lowered, i, line_span, depth, &mut out)?
+                    self.try_expand_inline_branch_macro(&lowered, i, line_span, depth, out)?
                 {
                     i = next_i;
                     continue;
@@ -2223,7 +2294,7 @@ impl<'a> ExpanderState<'a> {
                     is_comma_trigger,
                     line_span,
                     depth,
-                    &mut out,
+                    out,
                 )? {
                     i = next_i;
                     continue;
@@ -2264,7 +2335,7 @@ impl<'a> ExpanderState<'a> {
             }
 
             if let Some(b_off) = grammar_block_offset(
-                &out,
+                out,
                 lowered.get(i).map(|t| &t.item),
                 lowered.get(i + 1).map(|t| &t.item),
                 lowered.get(i + 2).map(|t| &t.item),
@@ -2289,7 +2360,7 @@ impl<'a> ExpanderState<'a> {
             i += 1;
         }
 
-        Ok(out)
+        Ok(())
     }
 
     fn expand_seq_elements(
@@ -5765,5 +5836,194 @@ r8 = match (n -> n + 60) do m -> do m 2 end end
             "O(N) arrow scan and expansion took unexpectedly long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn wave12e_audit_round8_else_field_op_and_arrowless_bar_arm() {
+        let (_, env) = Expander::expand_with_env(
+            read_src("macro m = [x] -> quote do 42 end\n1\n"),
+            &MacroModule::default(),
+        )
+        .expect("macro environment should expand");
+
+        // 1. [A8-M1] `else ::` and `else =` must not split `top_else_idx` in
+        //    `expand_block`, so `if-let a else :: Int = grammar do token = m 1 end`
+        //    keeps the enclosing `if-let` visible and expands `m 1` to `42`.
+        for (label, src) in [
+            (
+                "if-let else :: Int = grammar",
+                "if-let = 1\nif-let a else :: Int = grammar do\n    token = m 1\nend",
+            ),
+            (
+                "if-let else = grammar",
+                "if-let = 1\nif-let a else = grammar do\n    token = m 1\nend",
+            ),
+            (
+                "arrowless single bar arm grammar",
+                "| grammar do\n    token = m 1\nend",
+            ),
+            (
+                "arrowless multi bar arm grammar",
+                "| 1 -> 2 | grammar do\n    token = m 1\nend",
+            ),
+            (
+                "bar multi-arm guarded if-let grammar",
+                "match 1 do | 0 -> if-let a | 1 if b = grammar do\n    token = m 1\nend -> 2 end",
+            ),
+        ] {
+            let (expanded, _) = Expander::expand_with_env(read_src(src), &env)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let dbg = format!("{:?}", expanded);
+            assert!(
+                dbg.contains("Integer(42)"),
+                "expected macro `m 1` to expand to `42` for {label}, got: {dbg}"
+            );
+        }
+
+        // Contrast: genuine `if cond do ... else grammar do ... end end` still
+        // splits across `else` and skips macro expansion inside the grammar body.
+        let contrast_src = "if true do\n    x = 1 else grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end\nend";
+        let (contrast_expanded, _) = Expander::expand_with_env(read_src(contrast_src), &env)
+            .expect("genuine `else grammar` should expand cleanly");
+        let contrast_dbg = format!("{:?}", contrast_expanded);
+        assert!(
+            contrast_dbg.contains("Regex(") || contrast_dbg.contains("RegexProgram"),
+            "expected genuine `else grammar` to remain compiled grammar tokens, got: {contrast_dbg}"
+        );
+    }
+
+    #[test]
+    fn wave12e_audit_round9_where_guard_grammar_and_shadowed_if_let() {
+        let (_, env) = Expander::expand_with_env(
+            read_src(
+                "macro token = [.._] -> quote do ..Evil end\n\
+                 macro flags = [.._] -> quote do ..Evil end\n\
+                 macro pick-base = [_] -> quote do Base end\n\
+                 macro when = [c, b] -> quote do if $c do $b else () end end\n\
+                 macro m = [x] -> quote do 42 end\n\
+                 1\n",
+            ),
+            &MacroModule::default(),
+        )
+        .expect("macro environment should expand");
+
+        // 1. [A9-H1 / B9-M1] Single-arm and multi-arm `where`-guarded `match`,
+        //    `handle`, `on-raise`, and `on-warn` arms must route inline
+        //    `grammar do ... end` blocks through `expand_grammar_block`:
+        //    - `macro token` and `macro flags` must not inject `Evil`
+        //    - `..pick-base 1` must expand to `..Base`.
+        let grammar_body = "flags #{:a}\n        ..pick-base 1\n        token top { \\d+ }";
+        for (label, src) in [
+            (
+                "match single-arm where grammar",
+                format!(
+                    "match 1 do\n    | x where handle g := grammar do\n        {grammar_body}\n    end with do | E _ -> () end == () -> g\nend"
+                ),
+            ),
+            (
+                "match multi-arm where grammar",
+                format!(
+                    "match 1 do\n    | 0 -> Base | x where handle g := grammar do\n        {grammar_body}\n    end with do | E _ -> () end == () -> g | _ -> Base\nend"
+                ),
+            ),
+            (
+                "handle single-arm where grammar",
+                format!(
+                    "handle (Ask 1) with k do\n    | Ask x where handle g := grammar do\n        {grammar_body}\n    end with do | E _ -> () end == () -> k.resume g\nend"
+                ),
+            ),
+            (
+                "handle multi-arm where grammar",
+                format!(
+                    "handle (Ask 1) with k do\n    | Ask 0 -> k.resume Base | Ask x where handle g := grammar do\n        {grammar_body}\n    end with do | E _ -> () end == () -> k.resume g | Ask _ -> k.resume Base\nend"
+                ),
+            ),
+            (
+                "on-raise single-arm where grammar",
+                format!(
+                    "do\n    on-raise do\n        | :boom x where handle g := grammar do\n            {grammar_body}\n        end with do | E _ -> () end == () -> g\n    end\n    raise :boom 1\nend"
+                ),
+            ),
+            (
+                "on-raise multi-arm where grammar",
+                format!(
+                    "do\n    on-raise do\n        | :other _ -> Base | :boom x where handle g := grammar do\n            {grammar_body}\n        end with do | E _ -> () end == () -> g | _ -> Base\n    end\n    raise :boom 1\nend"
+                ),
+            ),
+            (
+                "on-warn single-arm where grammar",
+                format!(
+                    "do\n    on-warn w do\n        | :note x where handle g := grammar do\n            {grammar_body}\n        end with do | E _ -> () end == () -> w.resume ()\n    end\n    warn :note 1\nend"
+                ),
+            ),
+            (
+                "on-warn multi-arm where grammar",
+                format!(
+                    "do\n    on-warn w do\n        | :other _ -> w.resume () | :note x where handle g := grammar do\n            {grammar_body}\n        end with do | E _ -> () end == () -> w.resume () | _ -> w.resume ()\n    end\n    warn :note 1\nend"
+                ),
+            ),
+        ] {
+            let (expanded, _) = Expander::expand_with_env(read_src(&src), &env)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let dbg = format!("{:?}", expanded);
+            assert!(
+                !dbg.contains("Evil"),
+                "macro token/flags must not inject Evil for {label}, got: {dbg}"
+            );
+            assert!(
+                !dbg.contains("pick-base"),
+                "spread macro `..pick-base 1` must expand inside grammar for {label}, got: {dbg}"
+            );
+            assert!(
+                dbg.contains("Iden(\"flags\")")
+                    && dbg.contains("Iden(\"token\")")
+                    && dbg.contains("Label(\"Base\")"),
+                "expected preserved flags/token and expanded Base for {label}, got: {dbg}"
+            );
+        }
+
+        // 2. Shadowed `if-let` negative case across multi-arm `where` guard:
+        //    `grammar do when true do 1 end end` must stay in normal mode so
+        //    `when` expands cleanly.
+        let shadowed_src =
+            "match 1 do | 0 -> if-let a | 1 where b = grammar do when true do 1 end end -> 2 end";
+        let (shadowed_expanded, _) = Expander::expand_with_env(read_src(shadowed_src), &env)
+            .expect("shadowed if-let multi-arm where guard should expand cleanly");
+        let shadowed_dbg = format!("{:?}", shadowed_expanded);
+        assert!(
+            !shadowed_dbg.contains("Iden(\"when\")") && shadowed_dbg.contains("Iden(\"if\")"),
+            "expected `when` macro to expand cleanly in shadowed if-let where guard, got: {shadowed_dbg}"
+        );
+
+        // 3. Bar-less `where`-guarded arm consistency in `expand_inline_macros_loop`:
+        //    guard identifiers must not shadow macros in the arm body, while
+        //    pattern binders before `where` continue to shadow macros.
+        let (barless_expanded, _) =
+            Expander::expand_with_env(read_src("match 1 do 1 where m == 1 -> m 1 end"), &env)
+                .expect("bar-less where guard should expand");
+        let barless_dbg = format!("{:?}", barless_expanded);
+        assert!(
+            barless_dbg.contains("Integer(42)"),
+            "expected `m 1` in bar-less where-guarded body to expand to 42, got: {barless_dbg}"
+        );
+
+        let (barless_shadow_expanded, _) = Expander::expand_with_env(
+            read_src("match (n -> n + 50) do m where true -> do m 2 end end"),
+            &env,
+        )
+        .expect("bar-less where guard with colliding pattern binder should expand");
+        assert_eq!(eval_expanded(barless_shadow_expanded), Data::Integer(52));
+
+        // 4. Dotted `.if` and `.where` must not be mistaken for guard keywords.
+        let first_line = |src: &str| match read_src(src).item.into_parts() {
+            crate::construct::token::TokenTreeParts::Block(mut ls) => ls.remove(0).item,
+            _ => panic!("expected top-level block"),
+        };
+        let dotted_where = first_line("mod.where x where true");
+        assert_eq!(find_guard_keyword(&dotted_where), Some(4));
+        let dotted_if = first_line("mod.if x if true");
+        assert_eq!(find_guard_keyword(&dotted_if), Some(4));
+        let dotted_only = first_line("mod.where x");
+        assert_eq!(find_guard_keyword(&dotted_only), None);
     }
 }

@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-use super::{Cursor, ModuleSchemaFrame, ParsedExprSchema, Parser, Prec};
+use super::{Cursor, FnClauseEntry, ModuleSchemaFrame, ParsedExprSchema, Parser, Prec};
 
 type PubExportEntries = Vec<(Spanned<String>, Spanned<String>)>;
 
@@ -252,7 +252,8 @@ impl Parser {
             ));
         }
 
-        let rhs = &cur.trees[cur.idx..];
+        let rhs_start = cur.idx;
+        let rhs = &cur.trees[rhs_start..];
         let end_span = rhs.last().unwrap().span.clone();
         cur.idx = cur.trees.len();
 
@@ -332,12 +333,12 @@ impl Parser {
                 .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
 
             let pred_ast = self.with_lexical_schema_scope(|p| {
-                let mut pred_cur = Cursor::at(rhs, where_pos + 1);
+                let mut pred_cur = cur.subslice(rhs_start + where_pos + 1, cur.trees.len());
                 let pred = p.expr(&mut pred_cur, Prec::None)?;
-                if pred_cur.idx < rhs.len() {
+                if !pred_cur.is_eof() {
                     return Err(Syntax::error(
                         "Unexpected trailing tokens in `where` contract predicate",
-                        &rhs[pred_cur.idx].span,
+                        &cur.trees[pred_cur.idx].span,
                     ));
                 }
                 Ok(pred)
@@ -555,9 +556,9 @@ impl Parser {
             }
             let pred_start = cur.idx;
             let pred_ast = self.with_lexical_schema_scope(|p| {
-                let mut pred_cur = Cursor::at(cur.trees, pred_start);
+                let mut pred_cur = cur.subslice(pred_start, cur.trees.len());
                 let pred = p.expr(&mut pred_cur, Prec::None)?;
-                if pred_cur.idx < cur.trees.len() {
+                if !pred_cur.is_eof() {
                     return Err(Syntax::error(
                         "Unexpected trailing tokens in `where` record contract predicate",
                         &cur.trees[pred_cur.idx].span,
@@ -2227,19 +2228,26 @@ impl Parser {
         let mut methods = Vec::new();
         let mut seen = HashSet::new();
 
-        let mut flat_entries: Vec<Spanned<Vec<Spanned<TokenTree>>>> = Vec::new();
+        let mut flat_entries: Vec<FnClauseEntry<'_>> = Vec::new();
         for line in lines {
-            for slice in Parser::split_top_level_commas(&line.item, false) {
+            for (start, end) in Parser::split_top_level_comma_ranges(&line.item) {
+                let slice = &line.item[start..end];
                 if !slice.is_empty() {
                     let sp = Spanned::build(slice).unwrap_or_else(|| line.span.clone());
-                    flat_entries.push(Spanned::new(slice.to_vec(), sp));
+                    flat_entries.push(FnClauseEntry {
+                        line: &line.item[..end],
+                        entry_start: start,
+                        span: sp,
+                    });
                 }
             }
         }
 
         let mut ei = 0usize;
         while ei < flat_entries.len() {
-            let entry = &flat_entries[ei].item;
+            let line = flat_entries[ei].line;
+            let start = flat_entries[ei].entry_start;
+            let entry = &line[start..];
             let method_name = match &entry[0].item {
                 TokenTree::Iden(s) if ResIden::try_new(s).is_none() => s.clone(),
                 other => {
@@ -2271,16 +2279,19 @@ impl Parser {
                 ));
             }
 
-            if Self::as_fn_clause_line(entry).is_some() {
+            if Self::as_fn_clause_line_at(line, start).is_some() {
                 let mut end = ei + 1;
                 while end < flat_entries.len()
-                    && Self::as_fn_clause_line(&flat_entries[end].item)
-                        .is_some_and(|(next_name, _, _, _)| next_name == method_name)
+                    && Self::as_fn_clause_line_at(
+                        flat_entries[end].line,
+                        flat_entries[end].entry_start,
+                    )
+                    .is_some_and(|(next_name, _, _, _)| next_name == method_name)
                 {
                     end += 1;
                 }
                 let start_span = flat_entries[ei].span.clone();
-                let name_span = flat_entries[ei].item[0].span.clone();
+                let name_span = entry[0].span.clone();
                 let (impl_ast, _) = self.build_fn_clauses_body(
                     &method_name,
                     &start_span,
@@ -2301,17 +2312,16 @@ impl Parser {
                     &entry[0].span,
                 ));
             }
-            let impl_tokens = &entry[2..];
             let impl_ast = self.with_lexical_schema_scope(|p| {
-                let mut impl_cur = Cursor::new(impl_tokens);
+                let mut impl_cur = Cursor::at(line, start + 2);
                 let ast = p.expr(&mut impl_cur, Prec::None)?;
-                if impl_cur.idx < impl_tokens.len() {
+                if !impl_cur.is_eof() {
                     return Err(Syntax::error(
                         &format!(
                             "Unexpected trailing tokens in implementation of `{}` inside `impl {}`",
                             method_name, trait_name
                         ),
-                        &impl_tokens[impl_cur.idx].span,
+                        &line[impl_cur.idx].span,
                     ));
                 }
                 Ok(ast)

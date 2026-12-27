@@ -112,7 +112,7 @@ enum LexDelim {
     Curly { is_nominal: bool },
     NsCurly,
     Paren,
-    Other,
+    List,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +400,15 @@ impl CondBindState {
             Self::InPat => Self::InPat,
             Self::None | Self::JustSawKw | Self::InPatAfterBreakKw => Self::None,
         };
+    }
+
+    #[inline]
+    fn on_splitting_sep(&mut self, in_list: bool) {
+        if in_list {
+            self.on_comma();
+        } else {
+            *self = Self::None;
+        }
     }
 
     #[inline]
@@ -1224,6 +1233,7 @@ impl Lexer {
             let is_label = matches!(self.tokens[idx].item, Token::Label(_));
             let at_brace_entry_start = is_lit && self.is_at_brace_entry_start();
             let prev_is_dot = self.prev_surviving_is_dot();
+            let in_list = matches!(self.current_delim(), Some(LexDelim::List));
             let frame = self.current_frame_mut();
             if frame.discard.on_atom() {
                 true
@@ -1232,7 +1242,7 @@ impl Lexer {
                     frame.last_brace_key_lit_idx = Some(idx);
                 }
                 if frame.after_splitting_sep {
-                    frame.cond_bind = CondBindState::None;
+                    frame.cond_bind.on_splitting_sep(in_list);
                 }
                 frame.cond_bind.on_other();
                 frame.last_non_sep_was_after_dot = prev_is_dot;
@@ -1351,7 +1361,7 @@ impl Lexer {
         prev_is_dot: bool,
         next_is_field_op: bool,
     ) {
-        let in_list = matches!(self.current_delim(), Some(LexDelim::Other));
+        let in_list = matches!(self.current_delim(), Some(LexDelim::List));
         let continues_line = !prev_is_dot
             && matches!(s, "and" | "or" | "with")
             && (in_list || !next_is_field_op);
@@ -1359,7 +1369,7 @@ impl Lexer {
         let prev_allows_cond_bind = self.prev_surviving_allows_cond_bind();
         let frame = self.current_frame_mut();
         if frame.after_splitting_sep && !continues_line {
-            frame.cond_bind = CondBindState::None;
+            frame.cond_bind.on_splitting_sep(in_list);
             frame.grammar_hdr = GrammarHeaderState::None;
             frame.actions_hdr = ActionsHeaderState::None;
         }
@@ -1433,13 +1443,14 @@ impl Lexer {
                 let is_curly = matches!(delim, Delim::Curly);
                 let is_nominal = is_curly && self.is_nominal_curly_opener();
                 let prev_is_dot = self.prev_surviving_is_dot();
+                let in_list = matches!(self.current_delim(), Some(LexDelim::List));
                 let was_discarded = {
                     let frame = self.current_frame_mut();
                     if frame.discard.on_group(is_curly) {
                         true
                     } else {
                         if frame.after_splitting_sep {
-                            frame.cond_bind = CondBindState::None;
+                            frame.cond_bind.on_splitting_sep(in_list);
                         }
                         frame.cond_bind.on_other();
                         frame.last_non_sep_was_after_dot = prev_is_dot;
@@ -1458,7 +1469,7 @@ impl Lexer {
                     }
                     Delim::Square => {
                         self.bracket_depth += 1;
-                        LexDelim::Other
+                        LexDelim::List
                     }
                     Delim::Curly => {
                         self.curly_depth += 1;
@@ -1470,9 +1481,9 @@ impl Lexer {
                     }
                     Delim::Set => {
                         self.curly_depth += 1;
-                        LexDelim::Other
+                        LexDelim::List
                     }
-                    Delim::DoEnd => LexDelim::Other,
+                    Delim::DoEnd => LexDelim::DoEnd(DoEndElseTracker::default()),
                 };
                 self.delim_stack.push(DelimFrame {
                     delim: lex_delim,
@@ -1492,7 +1503,7 @@ impl Lexer {
                 if matches!(
                     self.current_delim(),
                     Some(
-                        LexDelim::Other
+                        LexDelim::List
                             | LexDelim::Paren
                             | LexDelim::Curly { .. }
                             | LexDelim::NsCurly
@@ -1552,7 +1563,7 @@ impl Lexer {
             }
             Token::Op(op, spacing) => {
                 let prev_is_dot = self.prev_surviving_is_dot();
-                let in_list = matches!(self.current_delim(), Some(LexDelim::Other));
+                let in_list = matches!(self.current_delim(), Some(LexDelim::List));
                 let op_starts_new_line = (!in_list && op == "@")
                     || matches!(op.as_str(), "$" | "..$" | "$$" | ".." | "->")
                     || (matches!(op.as_str(), "-" | "+" | ".") && spacing.is_prefix());
@@ -1562,7 +1573,7 @@ impl Lexer {
                         true
                     } else {
                         if frame.after_splitting_sep && op_starts_new_line {
-                            frame.cond_bind = CondBindState::None;
+                            frame.cond_bind.on_splitting_sep(in_list);
                             frame.grammar_hdr = GrammarHeaderState::None;
                             frame.actions_hdr = ActionsHeaderState::None;
                         }
@@ -1613,13 +1624,14 @@ impl Lexer {
             }
             Token::Label(_) => {
                 let prev_is_dot = self.prev_surviving_is_dot();
+                let in_list = matches!(self.current_delim(), Some(LexDelim::List));
                 let consumed = {
                     let frame = self.current_frame_mut();
                     if frame.discard.on_token(&tok.item) {
                         true
                     } else {
                         if frame.after_splitting_sep {
-                            frame.cond_bind = CondBindState::None;
+                            frame.cond_bind.on_splitting_sep(in_list);
                             frame.grammar_hdr = GrammarHeaderState::None;
                             frame.actions_hdr = ActionsHeaderState::None;
                         }
@@ -1654,6 +1666,7 @@ impl Lexer {
             Token::Lit(_) => {
                 let at_brace_entry_start = self.is_at_brace_entry_start();
                 let prev_is_dot = self.prev_surviving_is_dot();
+                let in_list = matches!(self.current_delim(), Some(LexDelim::List));
                 let consumed = {
                     let frame = self.current_frame_mut();
                     if frame.discard.on_token(&tok.item) {
@@ -1663,7 +1676,7 @@ impl Lexer {
                             frame.last_brace_key_lit_idx = Some(tok_idx);
                         }
                         if frame.after_splitting_sep {
-                            frame.cond_bind = CondBindState::None;
+                            frame.cond_bind.on_splitting_sep(in_list);
                         }
                         frame.cond_bind.on_other();
                         frame.last_non_sep_was_after_dot = prev_is_dot;
@@ -1707,7 +1720,7 @@ impl Lexer {
                     && (frame.cond_bind != CondBindState::None
                         || frame.grammar_hdr != GrammarHeaderState::None
                         || frame.actions_hdr != ActionsHeaderState::None)
-                    && !matches!(self.current_delim(), Some(LexDelim::Other | LexDelim::Paren));
+                    && !matches!(self.current_delim(), Some(LexDelim::List | LexDelim::Paren));
                 let needs_lookahead = is_do_or_end
                     || (in_do_end && (s == "else" || tracker_active))
                     || needs_cont_kw_lookahead;
@@ -1794,13 +1807,14 @@ impl Lexer {
                         }
                         let is_grammar = !in_pending_discard && self.is_grammar_header();
                         let is_actions = !in_pending_discard && self.is_actions_header();
+                        let in_list = matches!(self.current_delim(), Some(LexDelim::List));
                         let was_discarded = {
                             let frame = self.current_frame_mut();
                             if frame.discard.on_group(false) {
                                 true
                             } else {
                                 if frame.after_splitting_sep {
-                                    frame.cond_bind = CondBindState::None;
+                                    frame.cond_bind.on_splitting_sep(in_list);
                                 }
                                 frame.cond_bind.on_other();
                                 frame.last_non_sep_was_after_dot = false;
@@ -3739,9 +3753,10 @@ fn looks_like_actions_sym_name(rest: &str) -> bool {
     let tail = &rest[name_len..];
     if let Some(inner) = tail.strip_prefix(":sym<") {
         // `lex_actions_sym_name` enforces a 1,024-byte cap on `:sym<...>`
-        // content, so a valid closing `>` sits within the first 1,025 bytes.
+        // content; scanning up to `1_025 + 64` bytes covers every valid
+        // variant plus bounded diagnostic headroom for slightly overlong ones.
         let bytes = inner.as_bytes();
-        let scan_limit = bytes.len().min(1_025);
+        let scan_limit = bytes.len().min(1_089);
         let mut line_end = 0usize;
         let mut gt_idx = None;
         while line_end < scan_limit {
@@ -3768,8 +3783,12 @@ fn looks_like_actions_sym_name(rest: &str) -> bool {
             None => bytes_contain_eq_spaced(&bytes[..line_end]),
         }
     } else if let Some(inner) = tail.strip_prefix(":sym(") {
+        // A valid 1,024-byte escaped `:sym('...')` uses up to
+        // `1 + 2 * 1024 + 1 + 1 = 2_051` raw bytes; cap at 2,056 bytes so
+        // every valid escaped variant and near-boundary overlong variant is
+        // recognized while remaining O(1)-bounded.
         let bytes = inner.as_bytes();
-        let scan_limit = bytes.len().min(2_048);
+        let scan_limit = bytes.len().min(2_056);
         let mut i = 0usize;
         let mut in_quote: Option<u8> = None;
         let mut close_idx = None;
@@ -5858,5 +5877,156 @@ mod test {
                 "split newline must NOT enter actions mode for: {split_non_actions}"
             );
         }
+    }
+
+    #[test]
+    fn wave12e_audit_round7_synthetic_comma_cond_bind_and_sym_caps() {
+        // 1. [A7-H1 / B7-H1] Multiline bare-tuple `if-let` / `when-match` patterns
+        //    inside `[...]` and `#{...}` synthesize `,` in `Reader::list`, so
+        //    `CondBindState::on_splitting_sep(true)` preserves `InPat` across
+        //    splitting newlines for every second-line token category.
+        for (label, src) in [
+            (
+                "list multiline when-match flags",
+                "[when-match Some a\n b = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "set multiline when-match flags",
+                "#{ when-match Some a\n b = grammar do\n    flags #{:foo}\nend }",
+            ),
+            (
+                "list multiline if-let token",
+                "[if-let a\n b = grammar do\n    token f { :foo 1 }\nend]",
+            ),
+            (
+                "list multiline if-let paren second line",
+                "[if-let a\n (b) = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "list multiline if-let label second line",
+                "[if-let a\n Foo = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "list multiline if-let int lit second line",
+                "[if-let a\n 1 = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "list multiline if-let string atom second line",
+                "[if-let a\n \"x\" = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "list multiline if-let prefix unary second line",
+                "[if-let a\n -1 = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "list multiline if-let kw second line",
+                "[if-let a\n if-let = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "list multiline if-let do-block second line",
+                "[if-let a\n do 1 end\n b = grammar do\n    flags #{:foo}\nend]",
+            ),
+            (
+                "set multiline if-let label second line",
+                "#{ if-let a\n Foo = grammar do\n    flags #{:foo}\nend }",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("expected plain lexing for {label}: {e}"))
+                .item;
+            assert!(
+                !toks.iter().any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
+                "must NOT enter grammar mode for {label}"
+            );
+        }
+
+        let multiline_actions = Lexer::lex(Source::source(
+            "[if-let a\n b = actions A for G do\n    lit:sym<int> = ctx -> 1\nend]",
+        ))
+        .expect("multiline `[if-let a\\n b = actions ...]` must lex cleanly")
+        .item;
+        assert!(
+            !multiline_actions
+                .iter()
+                .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+            "multiline `[if-let a\\n b = actions ...]` must NOT enter actions mode"
+        );
+
+        // Contrast: 0-token `[if-let\n b = ...]`, `[if-let a else\n b = ...]`,
+        // and multiline `{...}` / `Rec {...}` (not `LexDelim::List`) MUST still
+        // clear `cond_bind` so `grammar` enters grammar mode cleanly.
+        for (label, src) in [
+            (
+                "zero-token list multiline if-let",
+                "[if-let\n b = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend]",
+            ),
+            (
+                "else-break list multiline if-let",
+                "[if-let a else\n b = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend]",
+            ),
+            (
+                "curly map multiline if-let",
+                "{ :k if-let a\n :k2 b = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+            (
+                "nominal record multiline if-let",
+                "Rec { k = if-let a\n b = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("expected valid grammar lexing for {label}: {e}"))
+                .item;
+            let rx = toks
+                .iter()
+                .find_map(|t| match &t.item {
+                    Token::Lit(Lit::Regex(rx)) => Some(rx),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected compiled regex rule for {label}"));
+            assert!(rx.flags().ascii, "expected `:a` flag applied for {label}");
+        }
+
+        // 2. [A7-L1 / B7-M1] `looks_like_actions_sym_name` accepts a full 1,024-byte
+        //    escaped `:sym('...')` (2,051 raw bytes) and lets slightly overlong
+        //    1,025-byte `:sym<...>` / `:sym('...')` hit the 1,024-byte diagnostic.
+        let escaped_1024 = "\\\\".repeat(1_024);
+        let decoded_1024 = "\\".repeat(1_024);
+        let escaped_actions_src = format!(
+            "actions A for G do\n    op:sym('{escaped_1024}') = ctx -> 1\nend"
+        );
+        let escaped_toks = Lexer::lex(Source::source(&escaped_actions_src))
+            .expect("1024-byte escaped `:sym('...')` in actions must lex cleanly")
+            .item;
+        let expected_escaped_name = format!("op:sym<{decoded_1024}>");
+        assert!(
+            escaped_toks
+                .iter()
+                .any(|t| matches!(&t.item, Token::Iden(s) if s == &expected_escaped_name)),
+            "1024-byte escaped `:sym('...')` must canonicalize in actions mode"
+        );
+
+        let overlong_angle_src = format!(
+            "actions A for G do\n    lit:sym<{}> = ctx -> 1\nend",
+            "a".repeat(1_025)
+        );
+        let overlong_angle_err = Lexer::lex(Source::source(&overlong_angle_src))
+            .expect_err("1025-byte `:sym<...>` in actions must fail");
+        let overlong_angle_msg = format!("{}", overlong_angle_err);
+        assert!(
+            overlong_angle_msg.contains("exceeds maximum length of 1024 bytes"),
+            "expected 1024-byte length diagnostic for `:sym<...>`, got: {overlong_angle_msg}"
+        );
+
+        let overlong_escaped_src = format!(
+            "actions A for G do\n    op:sym('{}') = ctx -> 1\nend",
+            "\\\\".repeat(1_025)
+        );
+        let overlong_escaped_err = Lexer::lex(Source::source(&overlong_escaped_src))
+            .expect_err("1025-byte escaped `:sym('...')` in actions must fail");
+        let overlong_escaped_msg = format!("{}", overlong_escaped_err);
+        assert!(
+            overlong_escaped_msg.contains("exceeds maximum length of 1024 bytes"),
+            "expected 1024-byte length diagnostic for `:sym('...')`, got: {overlong_escaped_msg}"
+        );
     }
 }

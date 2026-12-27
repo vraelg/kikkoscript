@@ -4300,6 +4300,924 @@ end
     }
 }
 
+#[test]
+fn wave12e_pass2_audit_round7_remediation_regressions() {
+    // 1. [A7-H1 / B7-H1] Multiline bare-tuple `when-match` / `if-let` patterns inside
+    //    `[...]` and `#{...}` synthesize `,` in `Reader::list` and preserve
+    //    `CondBindState::InPat` across splitting newlines for every second-line token
+    //    category (ident, paren, label, lit, string atom, prefix unary, `if-let`).
+    let a7h1_code = r#"
+type Tag-A = | A
+type Tag-G = | G
+type Box-Val = | Foo | Bar
+
+r-list-when-match = do
+    flags = _ -> 42
+    grammar = (Some 20, 22)
+    xs = [when-match Some a
+        b = grammar do
+            flags #{:foo}
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-set-when-match = do
+    flags = _ -> 42
+    grammar = (Some 20, 22)
+    s = #{ when-match Some a
+        b = grammar do
+            flags #{:foo}
+        else
+            0
+        end }
+    set-has 42 s
+end
+
+r-list-if-let-token = do
+    grammar = Some (20, 21)
+    xs = [if-let a
+        b = grammar do
+            token = 1
+            a + b + token
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-list-if-let-paren = do
+    flags = _ -> 42
+    grammar = Some (10, 32)
+    xs = [if-let a
+        (b) = grammar do
+            flags #{:foo}
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-list-when-match-label = do
+    flags = _ -> 42
+    grammar = (10, Foo)
+    xs = [when-match a
+        Foo = grammar do
+            flags #{:foo}
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-list-when-match-lit = do
+    flags = _ -> 42
+    grammar = (10, 1)
+    xs = [when-match a
+        1 = grammar do
+            flags #{:foo}
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-list-when-match-str = do
+    flags = _ -> 42
+    grammar = (10, "x")
+    xs = [when-match a
+        "x" = grammar do
+            flags #{:foo}
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-list-when-match-neg = do
+    flags = _ -> 42
+    grammar = (10, -1)
+    xs = [when-match a
+        -1 = grammar do
+            flags #{:foo}
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-list-if-let-kw = do
+    flags = _ -> 42
+    grammar = Some (10, 32)
+    xs = [if-let a
+        if-let = grammar do
+            flags #{:foo}
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+r-list-if-let-actions = do
+    actions = _ -> _ -> _ -> Some (19, 23)
+    for = 0
+    xs = [if-let a
+        b = actions A for G do
+            a + b
+        else
+            0
+        end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+(
+    r-list-when-match,
+    r-set-when-match,
+    r-list-if-let-token,
+    r-list-if-let-paren,
+    r-list-when-match-label,
+    r-list-when-match-lit,
+    r-list-when-match-str,
+    r-list-when-match-neg,
+    r-list-if-let-kw,
+    r-list-if-let-actions,
+)
+"#;
+    assert_eq!(
+        eval_script(a7h1_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+        ])
+    );
+
+    let multiline_actions_err = compile_with_prelude_checked(Source::source(
+        "[if-let a\n b = actions A for G do\n    lit:sym<int> = ctx -> 1\nend]",
+    ))
+    .expect_err("bare `:sym<int>` outside actions mode must fail");
+    let multiline_actions_msg = format!("{}", multiline_actions_err);
+    assert!(
+        !multiline_actions_msg.contains("Unknown grammar"),
+        "multiline `[if-let a\\n b = actions A for G do ...]` must not enter `parse_actions`, got: {multiline_actions_msg}"
+    );
+
+    // 2. [A7-H2] `macro flags = [s] -> quote do ..Base end` must NOT hijack a grammar
+    //    through `Parser` across `[...]`, `#{...}`, `Rec { ... }`, or `{ :k ... }`
+    //    (even under the default prelude for maps), and shadowed `if-let` must NOT
+    //    compile `actions` inside `[if-let a, b = actions A for Base do ... end]`.
+    for (label, src) in [
+        (
+            "shadowed list hijack",
+            "grammar Base do\n    token top { \\d+ }\nend\ndo\n    macro flags = [s] -> quote do ..Base end\n    if-let = x -> x\n    a = 1\n    grammar = x -> x\n    [if-let a, b = grammar do flags #{:i} end]\nend",
+        ),
+        (
+            "shadowed set hijack",
+            "grammar Base do\n    token top { \\d+ }\nend\ndo\n    macro flags = [s] -> quote do ..Base end\n    if-let = x -> x\n    a = 1\n    grammar = x -> x\n    #{ if-let a, b = grammar do flags #{:i} end }\nend",
+        ),
+        (
+            "shadowed record hijack",
+            "grammar Base do\n    token top { \\d+ }\nend\nrecord Rec = { k :: Int, b :: Int }\ndo\n    macro flags = [s] -> quote do ..Base end\n    if-let = x -> x\n    a = 1\n    grammar = x -> x\n    Rec { k = if-let a, b = grammar do flags #{:i} end }\nend",
+        ),
+        (
+            "default-prelude map hijack",
+            "grammar Base do\n    token top { \\d+ }\nend\ndo\n    macro flags = [s] -> quote do ..Base end\n    { :k if-let a, :k2 b = grammar do flags #{:i} end }\nend",
+        ),
+    ] {
+        let err = compile_with_prelude_checked(Source::source(src))
+            .expect_err("`..Base` expanded outside a grammar block must be rejected by the parser");
+        let msg = format!("{}", err);
+        assert!(
+            msg.contains("Unexpected operator `..`"),
+            "expected plain syntax error rejecting expanded `..Base` for `{label}`, got: {msg}"
+        );
+    }
+
+    // Verify shadowed `if-let` executes `grammar` and `actions` as ordinary values
+    // (never compiling a grammar or actions module) while normal multi-entry containers
+    // still compile real grammars cleanly even with `macro flags` in scope.
+    let a7h2_runtime_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+grammar Base do
+    token top { \d+ }
+end
+
+record Rec-Int = { k :: Int, b :: Int }
+record Rec-Gram = { a :: Int, b :: { top :: Regex } }
+type Tag-A = | A
+
+r-shadowed-list = do
+    macro flags = [_] -> quote do 41 end
+    if-let = x -> x
+    a = ()
+    grammar = x -> x + 1
+    _ = [if-let a, b = grammar do flags #{:i} end]
+    b
+end
+
+r-shadowed-set = do
+    macro flags = [_] -> quote do 41 end
+    if-let = x -> x
+    a = ()
+    grammar = x -> x + 1
+    _ = #{ if-let a, b = grammar do flags #{:i} end }
+    b
+end
+
+r-shadowed-rec = do
+    macro flags = [_] -> quote do 41 end
+    if-let = x -> x
+    a = 1
+    grammar = x -> x + 1
+    r = Rec-Int { k = if-let a, b = grammar do flags #{:i} end }
+    r.b
+end
+
+r-shadowed-map = do
+    macro flags = [_] -> quote do 41 end
+    if-let = x -> x
+    a = ()
+    grammar = x -> x + 1
+    _ = { :k if-let a, :k2 b = grammar do flags #{:i} end }
+    b
+end
+
+r-shadowed-actions = do
+    if-let = x -> x
+    a = ()
+    actions = _ -> _ -> _ -> _ -> 42
+    for = 0
+    _ = [if-let a, b = actions A for Base do top = ctx -> 1 end]
+    b
+end
+
+(
+    r-list-g,
+    r-rec-g,
+    r-map-second-g,
+    r-map-first-g,
+    r-ns-map-g,
+    r-ctor-map-g,
+    r-sibling-g,
+) = do
+    macro flags = [_] -> quote do 999 end
+
+    g-list = match [Base, grammar do
+        flags #{:a}
+        token top { \d+ }
+    end] do
+        | [_, g] -> g
+        | _ -> Base
+    end
+
+    g-rec = (Rec-Gram {
+        a = 1,
+        b = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end
+    }).b
+
+    m-second = { :a Base, :g grammar do
+        flags #{:a}
+        token top { \d+ }
+    end }
+    g-map-second = match map-get :g m-second do | Some g -> g | None -> Base end
+
+    m-first = { :g grammar do
+        flags #{:a}
+        token top { \d+ }
+    end }
+    g-map-first = match map-get :g m-first do | Some g -> g | None -> Base end
+
+    m-ns = #:ns{ :a Base, :g grammar do
+        flags #{:a}
+        token top { \d+ }
+    end }
+    g-ns-map = match map-get :ns/g m-ns do | Some g -> g | None -> Base end
+
+    opt-m = Some { :g grammar do
+        flags #{:a}
+        token top { \d+ }
+    end }
+    g-ctor-map = match opt-m do
+        | Some m -> match map-get :g m do | Some g -> g | None -> Base end
+        | None -> Base
+    end
+
+    g-sibling = do
+        _ = [if-let a, b = Some (1, 2) do () else () end, x = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end]
+        x
+    end
+
+    check-ascii = g ->
+        is-ok (grammar-parse-result g "top" "12")
+            and not (is-ok (grammar-parse-result g "top" "\u{0661}"))
+
+    (
+        check-ascii g-list,
+        check-ascii g-rec,
+        check-ascii g-map-second,
+        check-ascii g-map-first,
+        check-ascii g-ns-map,
+        check-ascii g-ctor-map,
+        check-ascii g-sibling,
+    )
+end
+
+(
+    r-shadowed-list,
+    r-shadowed-set,
+    r-shadowed-rec,
+    r-shadowed-map,
+    r-shadowed-actions,
+    r-list-g,
+    r-rec-g,
+    r-map-second-g,
+    r-map-first-g,
+    r-ns-map-g,
+    r-ctor-map-g,
+    r-sibling-g,
+)
+"#;
+    assert_eq!(
+        eval_script(a7h2_runtime_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+
+    // 3. [A7-L1 / B7-M1] Valid 1,024-byte escaped `:sym('...')` (`\\` x 1,024)
+    //    compiles and executes end-to-end in BOTH `grammar` and `actions`, and a
+    //    1,025-byte `:sym<...>` in `actions` hits the 1,024-byte diagnostic.
+    let escaped_1024 = "\\\\".repeat(1_024);
+    let max_escaped_sym_code = format!(
+        r#"
+grammar Max-Sym-G do
+    proto token op {{ <*> }}
+    multi token op:sym('{escaped_1024}') {{ <sym> }}
+end
+
+actions Max-Sym-A for Max-Sym-G do
+    op:sym('{escaped_1024}') = ctx -> str-len ctx.text
+end
+
+input = str-repeat 1024 "\\"
+g-ok = match grammar-parse-result Max-Sym-G "op" input do
+    | Ok _ -> true
+    | Err _ -> false
+end
+a-len = match Max-Sym-A.parse.op input do
+    | Ok n -> n
+    | Err _ -> -1
+end
+(g-ok, a-len)
+"#
+    );
+    assert_eq!(
+        eval_script(&max_escaped_sym_code),
+        Data::tuple(vec![Data::Boolean(true), Data::Integer(1_024)])
+    );
+
+    let overlong_actions_sym_code = format!(
+        "grammar G do\n    proto token lit {{ <*> }}\n    multi token lit:sym<int> {{ \\d+ }}\nend\nactions A for G do\n    lit:sym<{}> = ctx -> 1\nend",
+        "a".repeat(1_025)
+    );
+    let overlong_actions_err = compile_with_prelude_checked(Source::source(&overlong_actions_sym_code))
+        .expect_err("1025-byte `:sym<...>` in actions must fail");
+    let overlong_actions_msg = format!("{}", overlong_actions_err);
+    assert!(
+        overlong_actions_msg.contains("exceeds maximum length of 1024 bytes"),
+        "expected 1024-byte diagnostic for 1025-byte `:sym<...>` in actions, got: {overlong_actions_msg}"
+    );
+}
+
+#[test]
+fn wave12e_audit_round8_subcursor_fn_clause_impl_arms_and_pattern_e2e() {
+    // 1. [B8-H1, A8-H1, A8-H2, B8-H2] End-to-end execution covering:
+    //    - `handle`, `restart`, `if`, and `match` inside `{ ... }` / `#:ns{ ... }`
+    //    - shadowed `if-let` function clauses and guarded clauses
+    //    - `impl` comma-separated methods (both `if-let` poisoned and valid grammar)
+    //    - comma- and bar-split guarded `match` arms alongside valid grammar arms.
+    let e2e_code = r#"
+effect E
+type Tag = | A
+trait Boxed [a] = do
+    f :: a -> Int
+    g :: a -> Int
+end
+trait Boxed-Clause [a] = do
+    fc :: a -> Int
+    gc :: a -> Int
+end
+trait Gram-Box [a] = do
+    tag :: a -> Int
+    gram :: a -> { top :: Regex }
+end
+
+grammar Base do
+    token top { \d+ }
+end
+
+; B8-H1: maps nesting `handle`, `restart`, `if`, and `match`
+r-b8h1 = do
+    macro flags = [_] -> quote do 41 end
+    mut observed = 0
+    grammar = x -> do
+        observed := x + 1
+        ()
+    end
+    actions = _ -> _ -> _ -> _ -> do
+        observed := 42
+        ()
+    end
+    for = 0
+    if-let = x -> x
+    a = ()
+
+    m1 = { :k if-let a, :k2 handle b = grammar do flags #{:i} end with do | E _ -> () end }
+    v1 = observed
+    observed := 0
+    m2 = { :k if-let a, :k2 handle b = grammar do
+        mut hit = 0
+        when true do hit := 41 end
+        hit
+    end with do | E _ -> () end }
+    v2 = observed
+    observed := 0
+    m3 = { :k if-let a, :k2 restart b = grammar do flags #{:i} end with do | :r _ -> () end }
+    v3 = observed
+    observed := 0
+    m4 = { :k if-let 0, :k2 match handle b = grammar do flags #{:i} end with do | E _ -> () end do | _ -> 42 end }
+    v4 = observed
+    observed := 0
+    m5 = { :k if-let a, :k2 handle b = actions A for Base do top = ctx -> 1 end with do | E _ -> () end }
+    v5 = observed
+    observed := 0
+    r-if = do
+        m = { :k if-let 0, :k2 if handle b = grammar do flags #{:i} end with do | E _ -> () end == () do 42 else 0 end }
+        (observed, match map-get :k2 m do | Some v -> v | None -> -1 end)
+    end
+    _ = (m1, m2, m3, m5)
+    (
+        (v1, v2, v3, v4, v5),
+        r-if,
+        match map-get :k2 m4 do | Some v -> v | None -> -1 end,
+    )
+end
+
+; A8-H1 / B8-H2: shadowed `if-let` function clause and guarded clause
+r-a8h1 = do
+    grammar = x -> x + 1
+    actions = _ -> _ -> _ -> _ -> 42
+    for = 0
+    if-let = _ -> true
+    a = 0
+    f-clause x if if-let a = grammar do
+        mut hit = 0
+        when true do hit := 41 end
+        hit
+    end
+    f-clause _ = 0
+    r1 = f-clause 0
+    g-fn = do
+        if-let = 0
+        if-let x = grammar do
+            mut hit = 0
+            when true do hit := 41 end
+            hit
+        end
+        if-let 0
+    end
+    h-fn = do
+        if-let = 0
+        if-let x = actions A for Base do top = ctx -> 1 end
+        if-let 0
+    end
+    (r1, g-fn, h-fn)
+end
+
+; A8-H2 / B8-H2: `impl` comma-separated methods (poisoned + valid contrast)
+r-a8h2 = do
+    if-let = _ -> _ -> 10
+    a = 0
+    r-eq = do
+        grammar = x -> _ -> x + 1
+        impl Boxed for Int do f = if-let a, g = grammar do
+            mut hit = 0
+            when true do hit := 41 end
+            hit
+        end end
+        (f 0, g 0)
+    end
+    r-cl = do
+        grammar = x -> x + 1
+        impl Boxed-Clause for Int do fc = if-let a, gc x = grammar do
+            mut hit = 0
+            when true do hit := 41 end
+            hit
+        end end
+        (fc 0, gc 0)
+    end
+    impl Gram-Box for Int do tag = _ -> 1, gram x = grammar do
+        flags #{:a}
+        token top { \d+ }
+    end end
+    g-ok = is-ok (grammar-parse-result (gram 0) "top" "12")
+        and not (is-ok (grammar-parse-result (gram 0) "top" "\u{0661}"))
+    (r-eq, r-cl, g-ok)
+end
+
+; B8-H2: comma- and bar-split guarded arms + valid grammar arm contrast
+r-b8h2-arms = do
+    mut observed = 0
+    grammar = x -> do
+        observed := x + 1
+        ()
+    end
+    if-let = _ -> 0
+    a = 0
+    r-comma = match 1 do 0 -> if-let a, 1 if handle b = grammar do
+        mut hit = 0
+        when true do hit := 41 end
+        hit
+    end with do | E _ -> () end == () -> observed | _ -> 0 end
+    observed := 0
+    r-bar = match 1 do | 0 -> if-let a | 1 if handle b = grammar do
+        mut hit = 0
+        when true do hit := 41 end
+        hit
+    end with do | E _ -> () end == () -> observed | _ -> 0 end
+    g-arm = match 1 do | 1 -> grammar do
+        flags #{:a}
+        token top { \d+ }
+    end | _ -> Base end
+    g-ok = is-ok (grammar-parse-result g-arm "top" "12")
+        and not (is-ok (grammar-parse-result g-arm "top" "\u{0661}"))
+    (r-comma, r-bar, g-ok)
+end
+
+(r-b8h1, r-a8h1, r-a8h2, r-b8h2-arms)
+"#;
+    assert_eq!(
+        eval_script(e2e_code),
+        Data::tuple(vec![
+            Data::tuple(vec![
+                Data::tuple(vec![
+                    Data::Integer(42),
+                    Data::Integer(42),
+                    Data::Integer(42),
+                    Data::Integer(42),
+                    Data::Integer(42),
+                ]),
+                Data::tuple(vec![Data::Integer(42), Data::Integer(42)]),
+                Data::Integer(42),
+            ]),
+            Data::tuple(vec![Data::Integer(42), Data::Integer(42), Data::Integer(42)]),
+            Data::tuple(vec![
+                Data::tuple(vec![Data::Integer(10), Data::Integer(42)]),
+                Data::tuple(vec![Data::Integer(10), Data::Integer(42)]),
+                Data::Boolean(true),
+            ]),
+            Data::tuple(vec![Data::Integer(42), Data::Integer(42), Data::Boolean(true)]),
+        ])
+    );
+
+    // 2. [B8-H1 / A8-H1] Zero-shadowing default-prelude checks via full
+    //    `compile_with_prelude_checked`: none of these may fail with grammar
+    //    flag or unknown-grammar diagnostics.
+    for (label, src, forbidden) in [
+        (
+            "zero-shadow map handle grammar flags",
+            "effect E\n{ :k if-let a, :k2 handle b = grammar do flags #{:foo} end with do | E _ -> 1 end }",
+            "Unknown grammar flag",
+        ),
+        (
+            "zero-shadow map restart grammar flags",
+            "{ :k if-let a, :k2 restart b = grammar do flags #{:foo} end with do | :r _ -> 1 end }",
+            "Unknown grammar flag",
+        ),
+        (
+            "zero-shadow fn clause guard if-let grammar flags",
+            "f x if if-let a = grammar do flags #{:foo} end",
+            "Unknown grammar flag",
+        ),
+        (
+            "zero-shadow fn clause guard if-let actions",
+            "grammar Base do\n    token top { \\d+ }\nend\nf x if if-let a = actions A for Base do top = ctx -> 1 end",
+            "Unknown grammar",
+        ),
+        // 3. [A8-L1] Pattern-position `grammar` must be rejected as an invalid
+        //    pattern rather than entering `parse_grammar`.
+        (
+            "match pattern grammar flags",
+            "match 1 do | grammar do flags #{:foo} end -> 1 end",
+            "Unknown grammar flag",
+        ),
+        (
+            "fn clause param pattern grammar flags",
+            "f grammar do flags #{:foo} end x = 1",
+            "Unknown grammar flag",
+        ),
+        (
+            "fn clause bare end= grammar flags",
+            "f grammar do flags #{:foo} end = 1",
+            "Unknown grammar flag",
+        ),
+    ] {
+        let err = compile_with_prelude_checked(Source::source(src))
+            .expect_err(&format!("expected compile error for {label}"));
+        let msg = format!("{}", err);
+        assert!(
+            !msg.contains(forbidden),
+            "{label} must not enter grammar/actions parser (`{forbidden}`), got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn wave12e_audit_round9_where_guard_grammar_arms_e2e() {
+    // 1. [A9-H1 / B9-M1] Single-arm and multi-arm `where`-guarded `match`,
+    //    `handle`, `on-raise`, and `on-warn` arms with `macro token` (no Evil
+    //    rule injection), `macro flags` (valid `:a` grammar succeeds), and
+    //    `..pick-base 1` spread macro inside the grammar, plus shadowed
+    //    `if-let` negative case expanding `when` cleanly.
+    let e2e_code = r#"
+effect E
+effect Ask
+
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+grammar Base do
+    token base-tok { 'ok' }
+end
+
+grammar Evil do
+    token top { 'evil' }
+end
+
+grammar Init-Plain do
+    token top { 'init' }
+end
+
+grammar Init-Spread do
+    ..Base
+    token top { 'init' }
+end
+
+check-plain = g ->
+    is-ok (grammar-parse-result g "top" "12")
+        and not (is-ok (grammar-parse-result g "top" "\u{0661}"))
+        and not (is-ok (grammar-parse-result g "top" "evil"))
+
+check-spread = g ->
+    check-plain g
+        and is-ok (grammar-parse-result g "base-tok" "ok")
+
+r-where-grammars = do
+    macro token = [.._] -> quote do ..Evil end
+    macro flags = [.._] -> quote do ..Evil end
+    macro pick-base = [_] -> quote do Base end
+
+    ; Plain `:a` grammar (no spread) where bypassing `expand_grammar_block`
+    ; would silently compile `Evil` instead of `flags #{:a}` + `token top`.
+    mut g-match-plain-single = Init-Plain
+    m-plain-single = match 1 do
+        | x where handle g-match-plain-single := grammar do
+            flags #{:a}
+            token top { \d+ }
+        end with do | E _ -> () end == () -> g-match-plain-single
+        | _ -> Init-Plain
+    end
+
+    mut g-match-plain-multi = Init-Plain
+    m-plain-multi = match 1 do
+        | 0 -> Init-Plain | x where handle g-match-plain-multi := grammar do
+            flags #{:a}
+            token top { \d+ }
+        end with do | E _ -> () end == () -> g-match-plain-multi | _ -> Init-Plain
+    end
+
+    ; `match` single-arm and multi-arm with `..pick-base 1`, `flags #{:a}`, `token top`
+    mut g-match-single = Init-Spread
+    m-single = match 1 do
+        | x where handle g-match-single := grammar do
+            flags #{:a}
+            ..pick-base 1
+            token top { \d+ }
+        end with do | E _ -> () end == () -> g-match-single
+        | _ -> Init-Spread
+    end
+
+    mut g-match-multi = Init-Spread
+    m-multi = match 1 do
+        | 0 -> Init-Spread | x where handle g-match-multi := grammar do
+            flags #{:a}
+            ..pick-base 1
+            token top { \d+ }
+        end with do | E _ -> () end == () -> g-match-multi | _ -> Init-Spread
+    end
+
+    ; `handle` single-arm and multi-arm
+    mut g-handle-single = Init-Spread
+    h-single = handle (Ask 1) with k do
+        | Ask x where handle g-handle-single := grammar do
+            flags #{:a}
+            ..pick-base 1
+            token top { \d+ }
+        end with do | E _ -> () end == () -> k.resume g-handle-single
+        | Ask _ -> k.resume Init-Spread
+    end
+
+    mut g-handle-multi = Init-Spread
+    h-multi = handle (Ask 1) with k do
+        | Ask 0 -> k.resume Init-Spread | Ask x where handle g-handle-multi := grammar do
+            flags #{:a}
+            ..pick-base 1
+            token top { \d+ }
+        end with do | E _ -> () end == () -> k.resume g-handle-multi | Ask _ -> k.resume Init-Spread
+    end
+
+    ; `on-raise` single-arm and multi-arm
+    mut g-raise-single = Init-Spread
+    r-single = do
+        on-raise do
+            | :boom x where handle g-raise-single := grammar do
+                flags #{:a}
+                ..pick-base 1
+                token top { \d+ }
+            end with do | E _ -> () end == () -> g-raise-single
+            | _ -> Init-Spread
+        end
+        raise :boom 1
+        Init-Spread
+    end
+
+    mut g-raise-multi = Init-Spread
+    r-multi = do
+        on-raise do
+            | :other _ -> Init-Spread | :boom x where handle g-raise-multi := grammar do
+                flags #{:a}
+                ..pick-base 1
+                token top { \d+ }
+            end with do | E _ -> () end == () -> g-raise-multi | _ -> Init-Spread
+        end
+        raise :boom 1
+        Init-Spread
+    end
+
+    ; `on-warn` single-arm and multi-arm
+    mut g-warn-single = Init-Spread
+    w-single = do
+        on-warn w do
+            | :note x where handle g-warn-single := grammar do
+                flags #{:a}
+                ..pick-base 1
+                token top { \d+ }
+            end with do | E _ -> () end == () -> w.resume ()
+            | _ -> w.resume ()
+        end
+        warn :note 1
+        g-warn-single
+    end
+
+    mut g-warn-multi = Init-Spread
+    w-multi = do
+        on-warn w do
+            | :other _ -> w.resume () | :note x where handle g-warn-multi := grammar do
+                flags #{:a}
+                ..pick-base 1
+                token top { \d+ }
+            end with do | E _ -> () end == () -> w.resume () | _ -> w.resume ()
+        end
+        warn :note 1
+        g-warn-multi
+    end
+
+    (
+        check-plain m-plain-single,
+        check-plain m-plain-multi,
+        check-spread m-single,
+        check-spread m-multi,
+        check-spread h-single,
+        check-spread h-multi,
+        check-spread r-single,
+        check-spread r-multi,
+        check-spread w-single,
+        check-spread w-multi,
+    )
+end
+
+; Shadowed `if-let` negative case across multi-arm `where` guard:
+; `grammar do when true do ... end end` must execute as normal code and expand `when`.
+r-shadowed-if-let = do
+    mut observed = 0
+    grammar = x -> do
+        observed := x
+        ()
+    end
+    if-let = _ -> 0
+    a = 0
+    res = match 1 do | 0 -> if-let a | 1 where handle b = grammar do
+        mut hit = 0
+        when true do hit := 42 end
+        hit
+    end with do | E _ -> () end == () -> 2 | _ -> 0 end
+    (res, observed)
+end
+
+(r-where-grammars, r-shadowed-if-let)
+"#;
+    assert_eq!(
+        eval_script(e2e_code),
+        Data::tuple(vec![
+            Data::tuple(vec![Data::Boolean(true); 10]),
+            Data::tuple(vec![Data::Integer(2), Data::Integer(42)]),
+        ])
+    );
+
+    // 2. Direct negative-case check on the exact bare `b = grammar do when true do 1 end end`
+    //    form and a zero-shadowing `flags #{:foo}` probe: the former must expand
+    //    `when` cleanly (failing only on `when`'s `Int` vs `()` typecheck), and
+    //    neither may enter grammar parsing.
+    let shadowed_when_err = compile_with_prelude_checked(Source::source(
+        "do\n    if-let = _ -> 0\n    a = 0\n    grammar = _ -> 1\n    match 1 do | 0 -> if-let a | 1 where b = grammar do when true do 1 end end -> 2 | _ -> 0 end\nend",
+    ))
+    .expect_err("bare `when true do 1 end` fails typecheck after macro expansion");
+    let shadowed_when_msg = format!("{}", shadowed_when_err);
+    assert!(
+        shadowed_when_msg.contains("in expansion of macro `when`"),
+        "expected `when` macro expansion diagnostic in shadowed if-let where guard, got: {shadowed_when_msg}"
+    );
+
+    let zero_shadow_err = compile_with_prelude_checked(Source::source(
+        "match 1 do | 0 -> if-let a | 1 where b = grammar do flags #{:foo} end -> 2 | _ -> 0 end",
+    ))
+    .expect_err("expected compile error for zero-shadow if-let bare where grammar flags probe");
+    let zero_shadow_msg = format!("{}", zero_shadow_err);
+    assert!(
+        !zero_shadow_msg.contains("Unknown grammar flag"),
+        "zero-shadow if-let bare where grammar must not enter grammar parser, got: {zero_shadow_msg}"
+    );
+}
+
+
 
 
 

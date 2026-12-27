@@ -29,11 +29,17 @@ use crate::{
     },
 };
 
+pub(super) struct FnClauseEntry<'a> {
+    pub(super) line: &'a [Spanned<TokenTree>],
+    pub(super) entry_start: usize,
+    pub(super) span: Span,
+}
+
 type FnClauseParts<'a> = (
     &'a str,
     &'a [Spanned<TokenTree>],
     Option<(&'a [Spanned<TokenTree>], usize)>,
-    &'a [Spanned<TokenTree>],
+    (&'a [Spanned<TokenTree>], usize),
 );
 
 /// Zero-cost borrowed token-tree cursor passed through recursive Pratt parsing
@@ -42,17 +48,45 @@ type FnClauseParts<'a> = (
 pub(super) struct Cursor<'a> {
     pub(super) trees: &'a [Spanned<TokenTree>],
     pub(super) idx: usize,
+    pub(super) in_brace: bool,
 }
 
 impl<'a> Cursor<'a> {
     #[inline]
     pub(super) fn new(trees: &'a [Spanned<TokenTree>]) -> Self {
-        Self { trees, idx: 0 }
+        Self {
+            trees,
+            idx: 0,
+            in_brace: false,
+        }
     }
 
     #[inline]
     pub(super) fn at(trees: &'a [Spanned<TokenTree>], idx: usize) -> Self {
-        Self { trees, idx }
+        Self {
+            trees,
+            idx,
+            in_brace: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn at_in_brace(trees: &'a [Spanned<TokenTree>], idx: usize) -> Self {
+        Self {
+            trees,
+            idx,
+            in_brace: true,
+        }
+    }
+
+    #[inline]
+    pub(super) fn subslice(&self, start: usize, end: usize) -> Self {
+        debug_assert!(start <= end);
+        Self {
+            trees: &self.trees[..end],
+            idx: start,
+            in_brace: self.in_brace,
+        }
     }
 
     #[inline]
@@ -351,7 +385,7 @@ impl Parser {
     /// valid conditional-bind start position (mirroring
     /// `Lexer::prev_surviving_allows_cond_bind` and
     /// `Expander::prev_allows_cond_bind_tt`).
-    fn prev_allows_cond_bind_tt(prev_slice: &[Spanned<TokenTree>]) -> bool {
+    fn prev_allows_cond_bind_tt(prev_slice: &[Spanned<TokenTree>], in_brace: bool) -> bool {
         let Some(prev) = prev_slice.last() else {
             return true;
         };
@@ -372,13 +406,23 @@ impl Parser {
                 !prev_prev_is_dot
                     && matches!(kw.as_str(), "do" | "else" | "defer" | "if" | "match")
             }
+            TokenTree::Lit(_) if in_brace => {
+                prev_slice.len() == 1
+                    || matches!(
+                        &prev_slice[prev_slice.len() - 2].item,
+                        TokenTree::Op(op, _) if op == ","
+                    )
+            }
             _ => false,
         }
     }
 
     /// Returns `true` when `prev_slice` ends at `=` belonging to an enclosing
     /// `if-let <pat> = <expr> do` or `when-match <pat> = <expr> do` header.
-    fn eq_belongs_to_conditional_bind_tt(prev_slice: &[Spanned<TokenTree>]) -> bool {
+    fn eq_belongs_to_conditional_bind_tt(
+        prev_slice: &[Spanned<TokenTree>],
+        in_brace: bool,
+    ) -> bool {
         let mut i = prev_slice.len().saturating_sub(1);
         while i > 0 {
             i -= 1;
@@ -398,7 +442,7 @@ impl Parser {
                             Some(TokenTree::Op(op, _)) if matches!(op.as_str(), "=" | "::" | ",")
                         );
                         if !next_is_zero_pat_term
-                            && Self::prev_allows_cond_bind_tt(&prev_slice[..i])
+                            && Self::prev_allows_cond_bind_tt(&prev_slice[..i], in_brace)
                         {
                             return true;
                         }
@@ -422,9 +466,9 @@ impl Parser {
     /// returns `true` only when `cur.trees[..cur.idx]` places `grammar [Name] do ... end`
     /// in a valid expression-start position (excluding `.`, `|>`, `and`, `or`, `if`,
     /// `match`, `if-let`/`when-match` `=`, `while`, `for`, `in`, `return`, and arbitrary
-    /// call-head identifiers). Literal-key map values (`{ :g grammar do ... end }`,
-    /// `{ "g" grammar do ... end }`, `#:ns{ :g grammar do ... end }`) slice the value
-    /// cursor at `idx == 0` in `parse_map_kv_entry`.
+    /// call-head identifiers). When `cur.in_brace` is `true`, an entry-start literal key
+    /// (`{ :g grammar do ... end }`, `{ "g" grammar do ... end }`, `#:ns{ :g grammar do ... end }`)
+    /// also permits a grammar/actions value or conditional-bind header.
     pub(super) fn cur_allows_grammar_header(cur: &Cursor<'_>) -> bool {
         let prev_slice = &cur.trees[..cur.idx];
         let Some(prev) = prev_slice.last() else {
@@ -432,7 +476,7 @@ impl Parser {
         };
         match &prev.item {
             TokenTree::Op(op, _) => match op.as_str() {
-                "=" => !Self::eq_belongs_to_conditional_bind_tt(prev_slice),
+                "=" => !Self::eq_belongs_to_conditional_bind_tt(prev_slice, cur.in_brace),
                 ":=" | "->" | "=>" | "," | ".." => true,
                 _ => false,
             },
@@ -443,6 +487,13 @@ impl Parser {
                         TokenTree::Op(op, _) if op == "."
                     );
                 !prev_prev_is_dot && matches!(kw.as_str(), "do" | "else" | "defer")
+            }
+            TokenTree::Lit(_) if cur.in_brace => {
+                prev_slice.len() == 1
+                    || matches!(
+                        &prev_slice[prev_slice.len() - 2].item,
+                        TokenTree::Op(op, _) if op == ","
+                    )
             }
             _ => false,
         }
@@ -1341,6 +1392,18 @@ impl Parser {
     /// Detects a function equation line of the form:
     /// `name pat1 [pat2 ...] [if guard] = body`
     pub(super) fn as_fn_clause_line(tokens: &[Spanned<TokenTree>]) -> Option<FnClauseParts<'_>> {
+        Self::as_fn_clause_line_at(tokens, 0)
+    }
+
+    /// Detects a function equation starting at `entry_start` inside `line`
+    /// while preserving `&line[..eq_abs]` for guard parsing and `line` with
+    /// `eq_abs + 1` for RHS parsing so pre-`=` and pre-comma prefixes remain
+    /// visible to [`Self::cur_allows_grammar_header`].
+    pub(super) fn as_fn_clause_line_at(
+        line: &[Spanned<TokenTree>],
+        entry_start: usize,
+    ) -> Option<FnClauseParts<'_>> {
+        let tokens = line.get(entry_start..)?;
         if tokens.len() < 4 {
             return None;
         }
@@ -1375,13 +1438,14 @@ impl Parser {
         {
             return None;
         }
-        let eq_idx = tokens
+        let eq_rel = tokens
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="))?;
-        if eq_idx < 2 || eq_idx + 1 >= tokens.len() {
+        if eq_rel < 2 || eq_rel + 1 >= tokens.len() {
             return None;
         }
-        let lhs_tokens = &tokens[1..eq_idx];
+        let eq_abs = entry_start + eq_rel;
+        let lhs_tokens = &tokens[1..eq_rel];
         let if_rel = lhs_tokens
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"));
@@ -1390,7 +1454,8 @@ impl Parser {
                 if rel == 0 || rel + 1 >= lhs_tokens.len() {
                     return None;
                 }
-                (&lhs_tokens[..rel], Some((lhs_tokens, rel)))
+                let guard_abs = entry_start + 1 + rel;
+                (&lhs_tokens[..rel], Some((&line[..eq_abs], guard_abs + 1)))
             }
             None => (lhs_tokens, None),
         };
@@ -1408,7 +1473,7 @@ impl Parser {
                 _ => {}
             }
         }
-        Some((name.as_str(), pat_slice, guard_ctx, &tokens[eq_idx + 1..]))
+        Some((name.as_str(), pat_slice, guard_ctx, (line, eq_abs + 1)))
     }
 
     /// Lowers one or more contiguous function clauses (`f pat... [if g] = body`)
@@ -1419,14 +1484,15 @@ impl Parser {
         fn_name: &str,
         start_span: &Span,
         name_span: &Span,
-        clause_lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        clause_entries: &[FnClauseEntry<'_>],
     ) -> Result<(Spanned<AST>, Span), Syntax> {
-        let mut parsed_clauses = Vec::with_capacity(clause_lines.len());
+        let mut parsed_clauses = Vec::with_capacity(clause_entries.len());
         let mut expected_arity: Option<usize> = None;
 
-        for line in clause_lines {
-            let (_, pat_slice, guard_ctx, rhs_slice) = Self::as_fn_clause_line(&line.item)
-                .expect("checked by caller");
+        for entry in clause_entries {
+            let (_, pat_slice, guard_ctx, (rhs_line, rhs_start)) =
+                Self::as_fn_clause_line_at(entry.line, entry.entry_start)
+                    .expect("checked by caller");
             let mut pat_idx = 0;
             let mut pat_idx_cur = Cursor::at(pat_slice, pat_idx);
             let pat_ast = self.parse_refutable_pattern_expr(&mut pat_idx_cur)?;
@@ -1444,7 +1510,7 @@ impl Parser {
                         "Maximum expression nesting depth ({}) exceeded",
                         MAX_PARSE_DEPTH
                     ),
-                    &line.span,
+                    &entry.span,
                 ));
             }
             match expected_arity {
@@ -1477,7 +1543,7 @@ impl Parser {
                             pats.len(),
                             hint
                         ),
-                        &line.span,
+                        &entry.span,
                     ));
                 }
                 _ => {}
@@ -1487,36 +1553,34 @@ impl Parser {
                     p.shadow_pattern_symbols(&pat.item);
                 }
                 let guard = match guard_ctx {
-                    Some((lhs_tokens, guard_idx)) => {
-                        let mut gi_cur = Cursor::at(lhs_tokens, guard_idx + 1);
+                    Some((guard_line, guard_start)) => {
+                        let mut gi_cur = Cursor::at(guard_line, guard_start);
                         let g = p.expr(&mut gi_cur, Prec::None)?;
-                        if gi_cur.idx < lhs_tokens.len() {
+                        if gi_cur.idx < guard_line.len() {
                             return Err(Syntax::error(
                                 &format!("Unexpected trailing token in `if` guard of `{}`", fn_name),
-                                &lhs_tokens[gi_cur.idx].span,
+                                &guard_line[gi_cur.idx].span,
                             ));
                         }
                         Some(g)
                     }
                     None => None,
                 };
-                let mut rhs_idx = 0;
-                let mut rhs_idx_cur = Cursor::at(rhs_slice, rhs_idx);
+                let mut rhs_idx_cur = Cursor::at(rhs_line, rhs_start);
                 let body = p.expr(&mut rhs_idx_cur, Prec::None)?;
-                rhs_idx = rhs_idx_cur.idx;
-                if rhs_idx < rhs_slice.len() {
+                if rhs_idx_cur.idx < rhs_line.len() {
                     return Err(Syntax::error(
                         &format!("Unexpected trailing token in body of `{}`", fn_name),
-                        &rhs_slice[rhs_idx].span,
+                        &rhs_line[rhs_idx_cur.idx].span,
                     ));
                 }
                 Ok((guard, body))
             })?;
-            parsed_clauses.push((pats, guard, body, line.span.clone()));
+            parsed_clauses.push((pats, guard, body, entry.span.clone()));
         }
 
         let arity = expected_arity.unwrap_or(1);
-        let end_span = clause_lines.last().unwrap().span.clone();
+        let end_span = clause_entries.last().unwrap().span.clone();
         let full_span = Span::combine(start_span, &end_span);
         let fn_body = if parsed_clauses.len() == 1
             && parsed_clauses[0].1.is_none()
@@ -1589,8 +1653,16 @@ impl Parser {
         ty_expr: Option<Spanned<TypeExpr>>,
         clause_lines: &[Spanned<Vec<Spanned<TokenTree>>>],
     ) -> Result<Spanned<AST>, Syntax> {
+        let entries: Vec<FnClauseEntry<'_>> = clause_lines
+            .iter()
+            .map(|line| FnClauseEntry {
+                line: &line.item,
+                entry_start: 0,
+                span: line.span.clone(),
+            })
+            .collect();
         let (fn_body, full_span) =
-            self.build_fn_clauses_body(fn_name, start_span, name_span, clause_lines)?;
+            self.build_fn_clauses_body(fn_name, start_span, name_span, &entries)?;
         let fn_sym = self.intern_user_symbol(fn_name, name_span)?;
         let base_pat = Spanned::new(Pattern::Symbol(fn_sym), name_span.clone());
         let lhs_pat = match ty_expr {
@@ -1607,12 +1679,13 @@ impl Parser {
         ))
     }
 
-    /// Splits `tokens` on top-level `,` separators, allowing an optional
-    /// trailing comma while rejecting empty leading or consecutive commas.
-    pub(super) fn split_strict_top_level_commas(
+    /// Splits `tokens` on top-level `,` separators, returning `(start, end)`
+    /// index ranges into `tokens`, allowing an optional trailing comma while
+    /// rejecting empty leading or consecutive commas.
+    pub(super) fn split_strict_top_level_comma_ranges(
         tokens: &[Spanned<TokenTree>],
-    ) -> Result<Vec<&[Spanned<TokenTree>]>, Syntax> {
-        let mut entries = Vec::new();
+    ) -> Result<Vec<(usize, usize)>, Syntax> {
+        let mut ranges = Vec::new();
         let mut start = 0;
         for (idx, tok) in tokens.iter().enumerate() {
             if matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
@@ -1622,14 +1695,46 @@ impl Parser {
                         &tok.span,
                     ));
                 }
-                entries.push(&tokens[start..idx]);
+                ranges.push((start, idx));
                 start = idx + 1;
             }
         }
         if start < tokens.len() {
-            entries.push(&tokens[start..]);
+            ranges.push((start, tokens.len()));
         }
-        Ok(entries)
+        Ok(ranges)
+    }
+
+    /// Splits `tokens` on top-level `,` separators, allowing an optional
+    /// trailing comma while rejecting empty leading or consecutive commas.
+    pub(super) fn split_strict_top_level_commas(
+        tokens: &[Spanned<TokenTree>],
+    ) -> Result<Vec<&[Spanned<TokenTree>]>, Syntax> {
+        Ok(Self::split_strict_top_level_comma_ranges(tokens)?
+            .into_iter()
+            .map(|(start, end)| &tokens[start..end])
+            .collect())
+    }
+
+    /// Splits `tokens` on top-level `,` separators, returning non-empty
+    /// `(start, end)` index ranges into `tokens`.
+    pub(super) fn split_top_level_comma_ranges(
+        tokens: &[Spanned<TokenTree>],
+    ) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
+                if idx > start {
+                    ranges.push((start, idx));
+                }
+                start = idx + 1;
+            }
+        }
+        if start < tokens.len() {
+            ranges.push((start, tokens.len()));
+        }
+        ranges
     }
 
     /// Splits `tokens` on top-level `,` separators.
@@ -1637,20 +1742,10 @@ impl Parser {
         tokens: &[Spanned<TokenTree>],
         _in_type_expr: bool,
     ) -> Vec<&[Spanned<TokenTree>]> {
-        let mut entries = Vec::new();
-        let mut start = 0;
-        for (idx, tok) in tokens.iter().enumerate() {
-            if matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
-                if idx > start {
-                    entries.push(&tokens[start..idx]);
-                }
-                start = idx + 1;
-            }
-        }
-        if start < tokens.len() {
-            entries.push(&tokens[start..]);
-        }
-        entries
+        Self::split_top_level_comma_ranges(tokens)
+            .into_iter()
+            .map(|(start, end)| &tokens[start..end])
+            .collect()
     }
 
     /// Parses a structural record type `{ field :: Type, ... }` or open row
@@ -1783,10 +1878,13 @@ impl Parser {
     #[inline(never)]
     fn parse_map_kv_entry(
         &mut self,
-        entry: &[Spanned<TokenTree>],
+        line: &[Spanned<TokenTree>],
+        start: usize,
+        end: usize,
         span: &Span,
         default_ns: Option<&str>,
     ) -> Result<(Spanned<AST>, Spanned<AST>), Syntax> {
+        let entry = &line[start..end];
         let esp = Spanned::build(entry).unwrap_or_else(|| span.clone());
         if entry.len() < 2 {
             return Err(Syntax::error(
@@ -1800,10 +1898,10 @@ impl Parser {
                 &esp,
             ));
         }
-        let mut key_idx_cur = Cursor::at(entry, 0);
+        let mut key_idx_cur = Cursor::at_in_brace(&line[..end], start);
         let mut key = self.expr(&mut key_idx_cur, Prec::Field)?;
-        let key_idx = key_idx_cur.idx;
-        if key_idx >= entry.len() {
+        let val_start = key_idx_cur.idx;
+        if val_start >= end {
             return Err(Syntax::error(
                 "Expected a value expression after map key inside `{ ... }`",
                 &key.span,
@@ -1818,37 +1916,21 @@ impl Parser {
                 }
             }
         }
-        let allow_map_key_grammar =
-            key_idx == 1 && matches!(entry[0].item, TokenTree::Lit(_));
-        let val = if allow_map_key_grammar {
-            let val_slice = &entry[key_idx..];
-            let mut val_idx_cur = Cursor::new(val_slice);
-            let v = self.expr(&mut val_idx_cur, Prec::None)?;
-            if val_idx_cur.idx < val_slice.len() {
-                return Err(Syntax::error(
-                    "Unexpected trailing token inside `{ ... }` map entry (separate multiple entries on the same line with `,`)",
-                    &val_slice[val_idx_cur.idx].span,
-                ));
-            }
-            v
-        } else {
-            let mut val_idx_cur = Cursor::at(entry, key_idx);
-            let v = self.expr(&mut val_idx_cur, Prec::None)?;
-            if val_idx_cur.idx < entry.len() {
-                return Err(Syntax::error(
-                    "Unexpected trailing token inside `{ ... }` map entry (separate multiple entries on the same line with `,`)",
-                    &entry[val_idx_cur.idx].span,
-                ));
-            }
-            v
-        };
+        let mut val_idx_cur = Cursor::at_in_brace(&line[..end], val_start);
+        let val = self.expr(&mut val_idx_cur, Prec::None)?;
+        if val_idx_cur.idx < end {
+            return Err(Syntax::error(
+                "Unexpected trailing token inside `{ ... }` map entry (separate multiple entries on the same line with `,`)",
+                &line[val_idx_cur.idx].span,
+            ));
+        }
         Ok((key, val))
     }
 
     #[inline(never)]
     fn parse_map_literal_spread(
         &mut self,
-        entries: Vec<&[Spanned<TokenTree>]>,
+        entries: Vec<(&[Spanned<TokenTree>], usize, usize)>,
         span: &Span,
         default_ns: Option<&str>,
     ) -> Result<Spanned<AST>, Syntax> {
@@ -1892,9 +1974,9 @@ impl Parser {
 
         let mut spread_count = 0usize;
         let mut had_kv = false;
-        for entry in entries {
-            let is_sp =
-                entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op, _) if op == "..");
+        for (line, start, end) in entries {
+            let is_sp = end - start >= 2
+                && matches!(&line[start].item, TokenTree::Op(op, _) if op == "..");
             if is_sp {
                 flush_pairs(&mut acc, &mut pending_pairs, span);
                 spread_count += 1;
@@ -1904,15 +1986,15 @@ impl Parser {
                             "Maximum expression nesting depth ({}) exceeded",
                             MAX_PARSE_DEPTH
                         ),
-                        &entry[0].span,
+                        &line[start].span,
                     ));
                 }
-                let mut i_cur = Cursor::at(entry, 1);
+                let mut i_cur = Cursor::at_in_brace(&line[..end], start + 1);
                 let mixin = self.expr(&mut i_cur, Prec::None)?;
-                if i_cur.idx < entry.len() {
+                if i_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token after `..` spread in `{ ... }` map literal",
-                        &entry[i_cur.idx].span,
+                        &line[i_cur.idx].span,
                     ));
                 }
                 acc = Some(match acc.take() {
@@ -1920,7 +2002,7 @@ impl Parser {
                     Some(prev) => {
                         let merge_fn = Spanned::new(
                             AST::Base(Base::Builtin(crate::common::Builtin::MapMerge)),
-                            entry[0].span.clone(),
+                            line[start].span.clone(),
                         );
                         let partial = Spanned::new(
                             AST::Base(Base::Call(Box::new(merge_fn), Box::new(mixin))),
@@ -1934,7 +2016,7 @@ impl Parser {
                 });
             } else {
                 had_kv = true;
-                let (k, v) = self.parse_map_kv_entry(entry, span, default_ns)?;
+                let (k, v) = self.parse_map_kv_entry(line, start, end, span, default_ns)?;
                 let pair_span = Span::combine(&k.span, &v.span);
                 pending_pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
             }
@@ -1974,9 +2056,11 @@ impl Parser {
         span: &Span,
         default_ns: Option<&str>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        let mut entries: Vec<(&[Spanned<TokenTree>], usize, usize)> = Vec::new();
         for line in lines {
-            entries.extend(Self::split_top_level_commas(&line.item, false));
+            for (start, end) in Self::split_top_level_comma_ranges(&line.item) {
+                entries.push((&line.item[..], start, end));
+            }
         }
 
         if entries.is_empty() {
@@ -1991,16 +2075,16 @@ impl Parser {
             ));
         }
 
-        let has_spread = entries.iter().any(|entry| {
-            entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op, _) if op == "..")
+        let has_spread = entries.iter().any(|&(line, start, end)| {
+            end - start >= 2 && matches!(&line[start].item, TokenTree::Op(op, _) if op == "..")
         });
         if has_spread {
             return self.parse_map_literal_spread(entries, span, default_ns);
         }
 
         let mut pairs = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let (k, v) = self.parse_map_kv_entry(entry, span, default_ns)?;
+        for (line, start, end) in entries {
+            let (k, v) = self.parse_map_kv_entry(line, start, end, span, default_ns)?;
             let pair_span = Span::combine(&k.span, &v.span);
             pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
         }
@@ -2080,21 +2164,24 @@ impl Parser {
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
         span: &Span,
     ) -> Result<Spanned<AST>, Syntax> {
-        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        let mut entries: Vec<(&[Spanned<TokenTree>], usize, usize)> = Vec::new();
         for line in lines {
-            entries.extend(Self::split_top_level_commas(&line.item, false));
+            for (start, end) in Self::split_top_level_comma_ranges(&line.item) {
+                entries.push((&line.item[..], start, end));
+            }
         }
 
-        let is_spread = |e: &[Spanned<TokenTree>]| {
-            e.len() >= 2 && matches!(&e[0].item, TokenTree::Op(op, _) if op == "..")
+        let is_spread = |(line, start, end): (&[Spanned<TokenTree>], usize, usize)| {
+            end - start >= 2 && matches!(&line[start].item, TokenTree::Op(op, _) if op == "..")
         };
-        let is_open_dots = |e: &[Spanned<TokenTree>]| {
-            e.len() == 1 && matches!(&e[0].item, TokenTree::Op(op, _) if op == "..")
+        let is_open_dots = |(line, start, end): (&[Spanned<TokenTree>], usize, usize)| {
+            end - start == 1 && matches!(&line[start].item, TokenTree::Op(op, _) if op == "..")
         };
 
         let parse_field = |p: &mut Self,
-                           entry: &[Spanned<TokenTree>]|
+                           (line, start, end): (&[Spanned<TokenTree>], usize, usize)|
          -> Result<(String, Spanned<AST>), Syntax> {
+            let entry = &line[start..end];
             if entry.len() == 1 {
                 let key = match &entry[0].item {
                     TokenTree::Iden(s) => s.clone(),
@@ -2110,14 +2197,12 @@ impl Parser {
                     TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
                     _ => unreachable!(),
                 };
-                let mut i = 0;
-                let mut i_cur = Cursor::at(&entry[2..], i);
+                let mut i_cur = Cursor::at_in_brace(&line[..end], start + 2);
                 let val = p.expr(&mut i_cur, Prec::None)?;
-                i = i_cur.idx;
-                if i < entry.len() - 2 {
+                if i_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token inside record field entry",
-                        &entry[2 + i].span,
+                        &line[i_cur.idx].span,
                     ));
                 }
                 Ok((key, val))
@@ -2127,20 +2212,21 @@ impl Parser {
         // Functional update: `Name { ..base, field = val, ... }`
         if entries.len() >= 2
             && is_spread(entries[0])
-            && entries[1..].iter().all(|e| Self::is_record_field_entry(e))
+            && entries[1..]
+                .iter()
+                .all(|&(line, start, end)| Self::is_record_field_entry(&line[start..end]))
         {
-            let mut bi = 0;
-            let mut bi_cur = Cursor::at(&entries[0][1..], bi);
+            let (base_line, base_start, base_end) = entries[0];
+            let mut bi_cur = Cursor::at_in_brace(&base_line[..base_end], base_start + 1);
             let base = self.expr(&mut bi_cur, Prec::None)?;
-            bi = bi_cur.idx;
-            if bi < entries[0].len() - 1 {
+            if bi_cur.idx < base_end {
                 return Err(Syntax::error(
                     "Unexpected trailing token after `..base` in record update",
-                    &entries[0][1 + bi].span,
+                    &base_line[bi_cur.idx].span,
                 ));
             }
             let mut fields = Vec::with_capacity(entries.len() - 1);
-            for entry in &entries[1..] {
+            for &entry in &entries[1..] {
                 fields.push(parse_field(self, entry)?);
             }
             return Ok(Spanned::new(
@@ -2151,9 +2237,11 @@ impl Parser {
 
         // Open destructuring pattern: `Name { field, .. }` (discard remaining fields).
         // `Name { field, ..rest }` is rejected under the 2-concept record model.
-        if let Some(last) = entries.last() {
+        if let Some(&last) = entries.last() {
             if is_spread(last) {
-                let esp = Spanned::build(last).unwrap_or_else(|| span.clone());
+                let (last_line, last_start, last_end) = last;
+                let esp = Spanned::build(&last_line[last_start..last_end])
+                    .unwrap_or_else(|| span.clone());
                 return Err(Syntax::error(
                     &format!(
                         "Record updates place the base first: write `{0} {{ ..base, field = val }}`. In patterns, nominal record `{0}` does not support `..rest` sub-record capture; use `{0} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select-map`",
@@ -2164,7 +2252,7 @@ impl Parser {
             }
             if is_open_dots(last) {
                 let mut fields = Vec::with_capacity(entries.len() - 1);
-                for entry in &entries[..entries.len() - 1] {
+                for &entry in &entries[..entries.len() - 1] {
                     fields.push(parse_field(self, entry)?);
                 }
                 return Ok(Spanned::new(
@@ -2242,13 +2330,14 @@ impl Parser {
             break;
         }
 
-        let slices = Self::split_strict_top_level_commas(trees)?;
+        let ranges = Self::split_strict_top_level_comma_ranges(trees)?;
 
         let prev_depth = self.depth;
         self.depth = self.depth.saturating_add(val_list_spans.len());
         let items_res: Result<Vec<Spanned<AST>>, Syntax> = (|| {
-            let mut items = Vec::with_capacity(slices.len());
-            for slice in slices {
+            let mut items = Vec::with_capacity(ranges.len());
+            for (start, end) in ranges {
+                let slice = &trees[start..end];
                 if let Some(first) = slice.first() {
                     if matches!(&first.item, TokenTree::Op(op, _) if op == "..") {
                         if slice.len() < 2 {
@@ -2258,7 +2347,8 @@ impl Parser {
                             ));
                             continue;
                         }
-                        let inner = self.expr(&mut Cursor::new(&slice[1..]), Prec::None)?;
+                        let mut spread_cur = Cursor::at(&trees[..end], start + 1);
+                        let inner = self.expr(&mut spread_cur, Prec::None)?;
                         let combined = Span::combine(&first.span, &inner.span);
                         items.push(Spanned::new(
                             AST::Sugar(Sugar::Spread(Some(Box::new(inner)))),
@@ -2267,7 +2357,8 @@ impl Parser {
                         continue;
                     }
                 }
-                items.push(self.expr(&mut Cursor::new(slice), Prec::None)?);
+                let mut item_cur = Cursor::at(&trees[..end], start);
+                items.push(self.expr(&mut item_cur, Prec::None)?);
             }
             Ok(items)
         })();
@@ -2296,8 +2387,8 @@ impl Parser {
                 span,
             ));
         }
-        let slices = Self::split_strict_top_level_commas(trees)?;
-        if slices.is_empty() {
+        let ranges = Self::split_strict_top_level_comma_ranges(trees)?;
+        if ranges.is_empty() {
             let empty_fn = Spanned::new(
                 AST::Base(Base::Builtin(crate::common::Builtin::SetEmpty)),
                 span.clone(),
@@ -2309,8 +2400,8 @@ impl Parser {
             ));
         }
 
-        let is_spread = |slice: &[Spanned<TokenTree>]| {
-            slice
+        let is_spread = |(start, end): (usize, usize)| {
+            trees[start..end]
                 .first()
                 .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == ".."))
         };
@@ -2345,18 +2436,16 @@ impl Parser {
             Ok(())
         };
 
-        let has_spread = slices.iter().any(|s| is_spread(s));
+        let has_spread = ranges.iter().copied().any(is_spread);
         if !has_spread {
-            let mut items = Vec::with_capacity(slices.len());
-            for slice in slices {
-                let mut idx = 0;
-                let mut idx_cur = Cursor::at(slice, idx);
+            let mut items = Vec::with_capacity(ranges.len());
+            for (start, end) in ranges {
+                let mut idx_cur = Cursor::at(&trees[..end], start);
                 let item = self.expr(&mut idx_cur, Prec::None)?;
-                idx = idx_cur.idx;
-                if idx < slice.len() {
+                if idx_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token inside `#{ ... }` set literal (separate elements on the same line with `,`)",
-                        &slice[idx].span,
+                        &trees[idx_cur.idx].span,
                     ));
                 }
                 check_dup_lit(&item)?;
@@ -2410,12 +2499,12 @@ impl Parser {
         };
 
         let mut spread_count = 0usize;
-        for slice in slices {
-            if is_spread(slice) {
-                if slice.len() < 2 {
+        for (start, end) in ranges {
+            if is_spread((start, end)) {
+                if end - start < 2 {
                     return Err(Syntax::error(
                         "Expected a set expression after `..` inside `#{ ... }`",
-                        &slice[0].span,
+                        &trees[start].span,
                     ));
                 }
                 flush(&mut acc, &mut pending, span);
@@ -2426,32 +2515,28 @@ impl Parser {
                             "Maximum expression nesting depth ({}) exceeded",
                             MAX_PARSE_DEPTH
                         ),
-                        &slice[0].span,
+                        &trees[start].span,
                     ));
                 }
-                let mut i = 1;
-                let mut i_cur = Cursor::at(slice, i);
+                let mut i_cur = Cursor::at(&trees[..end], start + 1);
                 let mixin = self.expr(&mut i_cur, Prec::None)?;
-                i = i_cur.idx;
-                if i < slice.len() {
+                if i_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token after `..` spread in `#{ ... }` set literal",
-                        &slice[i].span,
+                        &trees[i_cur.idx].span,
                     ));
                 }
                 acc = Some(match acc.take() {
                     None => mixin,
-                    Some(prev) => make_union(prev, mixin, &slice[0].span),
+                    Some(prev) => make_union(prev, mixin, &trees[start].span),
                 });
             } else {
-                let mut idx = 0;
-                let mut idx_cur = Cursor::at(slice, idx);
+                let mut idx_cur = Cursor::at(&trees[..end], start);
                 let item = self.expr(&mut idx_cur, Prec::None)?;
-                idx = idx_cur.idx;
-                if idx < slice.len() {
+                if idx_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token inside `#{ ... }` set literal (separate elements on the same line with `,`)",
-                        &slice[idx].span,
+                        &trees[idx_cur.idx].span,
                     ));
                 }
                 check_dup_lit(&item)?;
@@ -2779,12 +2864,14 @@ impl Parser {
         {
             self.parse_record_decl(cur, false)
         } else if !self.in_type_expr
+            && !self.in_pattern
             && iden == "grammar"
             && Self::cur_allows_grammar_header(cur)
             && Self::grammar_header_block_idx(cur.trees, cur.idx).is_some()
         {
             self.parse_grammar(cur)
         } else if !self.in_type_expr
+            && !self.in_pattern
             && iden == "actions"
             && Self::cur_allows_grammar_header(cur)
             && Self::actions_header_block_idx(cur.trees, cur.idx).is_some()
@@ -4573,6 +4660,10 @@ mod tests {
                 "shadowed set if-let",
                 "#{ if-let a, b = grammar do when true do 1 end end }",
             ),
+            (
+                "shadowed map if-let",
+                "{ :k if-let a, :k2 b = grammar do when true do 1 end end }",
+            ),
         ] {
             let toks = Lexer::lex(Source::source(src))
                 .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
@@ -4584,6 +4675,13 @@ mod tests {
             assert!(
                 exp_dbg.contains("Iden(\"if\")"),
                 "expander must not treat `{label}` as a grammar block, got: {exp_dbg}"
+            );
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parser must not enter `parse_grammar` for {label}: {e}"));
+            let ast_dbg = format!("{:?}", ast);
+            assert!(
+                !ast_dbg.contains("RegexProgram") && !ast_dbg.contains("Actions("),
+                "parser must not produce grammar/actions AST for {label}, got: {ast_dbg}"
             );
         }
 
@@ -4615,7 +4713,7 @@ mod tests {
                 other => panic!("expected block for {label}, got {other:?}"),
             };
             assert_eq!(
-                Parser::eq_belongs_to_conditional_bind_tt(line),
+                Parser::eq_belongs_to_conditional_bind_tt(line, false),
                 expected,
                 "unexpected `eq_belongs_to_conditional_bind_tt` result for {label}: `{src}`"
             );
@@ -4697,6 +4795,603 @@ mod tests {
             assert!(
                 dbg.contains("\"lit:sym<int>\""),
                 "expected compiled actions AST with `lit:sym<int>` handler for {label}, got: {dbg}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave12e_audit_round7_container_prefix_and_multiline_cond_bind() {
+        use crate::compiler::expand::Expander;
+        use crate::construct::token::Token;
+
+        let (_, prelude_macros) = crate::prelude::parse_prelude(&mut HashMap::new()).unwrap();
+        let mut when_only_env = crate::compiler::expand::MacroModule::default();
+        if let Some(when_macro) = prelude_macros.macros.get("when") {
+            when_only_env
+                .macros
+                .insert("when".to_string(), when_macro.clone());
+        }
+
+        // 1. [A7-H2] All 4 comma-splitting containers preserve the full pre-comma
+        //    container prefix so `Parser::cur_allows_grammar_header` refuses to
+        //    enter `parse_grammar` / `parse_actions` whenever `if-let` is shadowed
+        //    (or in maps even under the default prelude).
+        for (label, src, use_prelude) in [
+            (
+                "shadowed list if-let grammar flags",
+                "[if-let a, b = grammar do flags #{:i} end]",
+                false,
+            ),
+            (
+                "shadowed set if-let grammar flags",
+                "#{ if-let a, b = grammar do flags #{:i} end }",
+                false,
+            ),
+            (
+                "shadowed record if-let grammar flags",
+                "Rec { k = if-let a, b = grammar do flags #{:i} end }",
+                false,
+            ),
+            (
+                "shadowed map if-let grammar flags",
+                "{ :k if-let a, :k2 b = grammar do flags #{:i} end }",
+                false,
+            ),
+            (
+                "default-prelude map if-let grammar flags",
+                "{ :k if-let a, :k2 b = grammar do flags #{:i} end }",
+                true,
+            ),
+            (
+                "default-prelude ns-map if-let grammar flags",
+                "#:ns{ :k if-let a, :k2 b = grammar do flags #{:i} end }",
+                true,
+            ),
+            (
+                "shadowed list if-let actions",
+                "grammar Base do\n    token top { \\d+ }\nend\n[if-let a, b = actions A for Base do top = ctx -> 1 end]",
+                false,
+            ),
+            (
+                "shadowed list spread if-let grammar flags",
+                "[if-let a, ..b = grammar do flags #{:i} end]",
+                false,
+            ),
+            (
+                "shadowed set spread if-let grammar flags",
+                "#{ if-let a, ..b = grammar do flags #{:i} end }",
+                false,
+            ),
+            (
+                "shadowed map spread if-let grammar flags",
+                "{ ..if-let a, ..b = grammar do flags #{:i} end }",
+                false,
+            ),
+        ] {
+            let env = if use_prelude {
+                &prelude_macros
+            } else {
+                &when_only_env
+            };
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, env)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                !dbg.contains("RegexProgram") || label.contains("actions"),
+                "parser must not enter `parse_grammar` for {label}, got: {dbg}"
+            );
+            assert!(
+                !dbg.contains("Actions("),
+                "parser must not enter `parse_actions` for {label}, got: {dbg}"
+            );
+        }
+
+        // Direct `eq_belongs_to_conditional_bind_tt(..., true)` checks for brace lines.
+        for (label, src, expected) in [
+            ("brace keyword key if-let", "{ :k if-let a, :k2 b = 1 }", true),
+            ("brace second entry key if-let", "{ :a 1, :k if-let a, :k2 b = 1 }", true),
+            ("brace ident key if-let", "{ k if-let a, :k2 b = 1 }", false),
+            ("brace field-access key if-let", "{ obj.0 if-let a, :k2 b = 1 }", false),
+            ("brace spread if-let", "{ ..if-let a, ..b = 1 }", true),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let brace_line = match &tree.item {
+                TokenTree::Block(lines) => match &lines[0].item[0].item {
+                    TokenTree::Brace(blines) => &blines[0].item,
+                    other => panic!("expected brace for {label}, got {other:?}"),
+                },
+                other => panic!("expected block for {label}, got {other:?}"),
+            };
+            // Slice up through `=`.
+            let eq_pos = brace_line
+                .iter()
+                .rposition(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="))
+                .unwrap();
+            assert_eq!(
+                Parser::eq_belongs_to_conditional_bind_tt(&brace_line[..=eq_pos], true),
+                expected,
+                "unexpected brace `eq_belongs_to_conditional_bind_tt` result for {label}"
+            );
+        }
+
+        // 2. [A7-H1 / B7-H1] Multiline bare-tuple `when-match` / `if-let` inside
+        //    `[...]` and `#{...}` stay out of grammar/actions mode across Lexer,
+        //    Expander, and Parser.
+        for (label, src) in [
+            (
+                "multiline list when-match grammar",
+                "[when-match Some a\n b = grammar do flags #{:foo} end]",
+            ),
+            (
+                "multiline set when-match grammar",
+                "#{ when-match Some a\n b = grammar do flags #{:foo} end }",
+            ),
+            (
+                "multiline list if-let grammar",
+                "[if-let a\n b = grammar do\n    token = 1\n    ()\nend]",
+            ),
+            (
+                "multiline list if-let actions",
+                "grammar Base do\n    token top { \\d+ }\nend\n[if-let a\n b = actions A for Base do\n    top = ctx -> 1\nend]",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                !dbg.contains("Actions("),
+                "parser must not enter `parse_actions` for {label}, got: {dbg}"
+            );
+            if !label.contains("actions") {
+                assert!(
+                    !dbg.contains("RegexProgram"),
+                    "parser must not enter `parse_grammar` for {label}, got: {dbg}"
+                );
+            }
+        }
+
+        // 3. Normal multi-entry containers MUST continue allowing real grammars
+        //    and actions cleanly across `[...]`, `#{...}`, `Rec { ... }`, `{ ... }`,
+        //    `#:ns{ ... }`, and `Some { ... }`.
+        for (label, src) in [
+            (
+                "list second elem grammar",
+                "[1, grammar do\n    flags #{:a}\n    token top { \\d+ }\nend]",
+            ),
+            (
+                "set grammar",
+                "#{ grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+            (
+                "record second field grammar",
+                "Rec { a = 1, b = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+            (
+                "map second entry grammar",
+                "{ :a 1, :g grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+            (
+                "map first entry grammar",
+                "{ :g grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+            (
+                "ns-map second entry grammar",
+                "#:ns{ :a 1, :g grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+            (
+                "ctor map grammar",
+                "Some { :g grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            ),
+            (
+                "list sibling after completed if-let",
+                "[if-let a, b = 1 do 2 end, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend]",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                dbg.contains("RegexProgram") && dbg.contains("ascii: true"),
+                "expected compiled `:a` grammar AST for {label}, got: {dbg}"
+            );
+        }
+
+        for (label, src) in [
+            (
+                "list second elem actions",
+                "grammar Base do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\n[1, actions A for Base do\n    lit:sym<int> = ctx -> 1\nend]",
+            ),
+            (
+                "record second field actions",
+                "grammar Base do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\nRec { a = 1, b = actions A for Base do\n    lit:sym<int> = ctx -> 1\nend }",
+            ),
+            (
+                "map second entry actions",
+                "grammar Base do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\n{ :a 1, :act actions A for Base do\n    lit:sym<int> = ctx -> 1\nend }",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            assert!(
+                toks.item
+                    .iter()
+                    .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+                "lexer must enter actions mode for {label}"
+            );
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                dbg.contains("\"lit:sym<int>\""),
+                "expected compiled actions AST with `lit:sym<int>` handler for {label}, got: {dbg}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave12e_audit_round8_subcursor_fn_clause_impl_arms_and_pattern_guards() {
+        use crate::compiler::expand::Expander;
+        use crate::construct::token::Token;
+
+        let (_, prelude_macros) = crate::prelude::parse_prelude(&mut HashMap::new()).unwrap();
+
+        // Direct check that `Cursor::subslice` preserves `in_brace`.
+        let sample_toks = Lexer::lex(Source::source("a b c")).expect("lex sample");
+        let sample_tree = Reader::read(sample_toks).expect("read sample");
+        let sample_line = match &sample_tree.item {
+            TokenTree::Block(lines) => &lines[0].item,
+            other => panic!("expected block, got {other:?}"),
+        };
+        let brace_cur = Cursor::at_in_brace(sample_line, 0);
+        let brace_sub = brace_cur.subslice(1, 3);
+        assert!(brace_sub.in_brace);
+        assert_eq!(brace_sub.idx, 1);
+        assert_eq!(brace_sub.trees.len(), 3);
+        let plain_cur = Cursor::at(sample_line, 0);
+        let plain_sub = plain_cur.subslice(1, 3);
+        assert!(!plain_sub.in_brace);
+
+        // 1. [B8-H1] Sub-cursors inside `{ ... }` / `#:ns{ ... }` (`handle`,
+        //    `restart`, `if`, `match`) preserve `in_brace = true` under the
+        //    default prelude so `grammar` / `actions` do not enter header mode.
+        for (label, src) in [
+            (
+                "map handle grammar flags",
+                "{ :k if-let a, :k2 handle b = grammar do flags #{:i} end with do | E _ -> 1 end }",
+            ),
+            (
+                "map handle grammar when",
+                "{ :k if-let a, :k2 handle b = grammar do when true do 1 end end with do | E _ -> 1 end }",
+            ),
+            (
+                "map restart grammar flags",
+                "{ :k if-let a, :k2 restart b = grammar do flags #{:i} end with do | :r _ -> 1 end }",
+            ),
+            (
+                "map restart grammar when",
+                "{ :k if-let a, :k2 restart b = grammar do when true do 1 end end with do | :r _ -> 1 end }",
+            ),
+            (
+                "map if-handle grammar flags",
+                "{ :k if-let a, :k2 if handle b = grammar do flags #{:i} end with do | E _ -> true end do 1 end }",
+            ),
+            (
+                "map if-handle grammar when",
+                "{ :k if-let a, :k2 if handle b = grammar do when true do 1 end end with do | E _ -> true end do 1 end }",
+            ),
+            (
+                "map match-handle grammar flags",
+                "{ :k if-let a, :k2 match handle b = grammar do flags #{:i} end with do | E _ -> 1 end do | _ -> 1 end }",
+            ),
+            (
+                "map match-handle grammar when",
+                "{ :k if-let a, :k2 match handle b = grammar do when true do 1 end end with do | E _ -> 1 end do | _ -> 1 end }",
+            ),
+            (
+                "map if-match-handle grammar flags",
+                "{ :k if-let a, :k2 if match handle b = grammar do flags #{:i} end with do | E _ -> 1 end do | _ -> true end do 1 end }",
+            ),
+            (
+                "ns-map handle grammar flags",
+                "#:ns{ :k if-let a, :k2 handle b = grammar do flags #{:i} end with do | E _ -> 1 end }",
+            ),
+            (
+                "map handle actions",
+                "grammar Base do\n    token top { \\d+ }\nend\n{ :k if-let a, :k2 handle b = actions A for Base do top = ctx -> 1 end with do | E _ -> 1 end }",
+            ),
+            (
+                "map restart actions",
+                "grammar Base do\n    token top { \\d+ }\nend\n{ :k if-let a, :k2 restart b = actions A for Base do top = ctx -> 1 end with do | :r _ -> 1 end }",
+            ),
+            (
+                "map if-handle actions",
+                "grammar Base do\n    token top { \\d+ }\nend\n{ :k if-let a, :k2 if handle b = actions A for Base do top = ctx -> 1 end with do | E _ -> true end do 1 end }",
+            ),
+            (
+                "map match-handle actions",
+                "grammar Base do\n    token top { \\d+ }\nend\n{ :k if-let a, :k2 match handle b = actions A for Base do top = ctx -> 1 end with do | E _ -> 1 end do | _ -> 1 end }",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                !dbg.contains("Actions("),
+                "parser must not enter `parse_actions` for {label}, got: {dbg}"
+            );
+            if !label.contains("actions") {
+                assert!(
+                    !dbg.contains("RegexProgram"),
+                    "parser must not enter `parse_grammar` for {label}, got: {dbg}"
+                );
+            }
+        }
+
+        // 2. [A8-H1, A8-H2, B8-H2] Function clauses, `impl` methods, and
+        //    comma/bar-split guarded arms preserve full line prefixes.
+        for (label, src) in [
+            (
+                "zero-shadow fn clause guard if-let grammar flags",
+                "f x if if-let a = grammar do flags #{:foo} end",
+            ),
+            (
+                "zero-shadow fn clause guard if-let grammar when",
+                "f x if if-let a = grammar do when true do 1 end end",
+            ),
+            (
+                "zero-shadow fn clause guard if-let actions",
+                "grammar Base do\n    token top { \\d+ }\nend\nf x if if-let a = actions A for Base do top = ctx -> 1 end",
+            ),
+            (
+                "shadowed fn clause if-let grammar when",
+                "if-let = 0\nif-let x = grammar do when true do 1 end end",
+            ),
+            (
+                "shadowed fn clause if-let grammar flags",
+                "if-let = 0\nif-let x = grammar do flags #{:foo} end",
+            ),
+            (
+                "shadowed fn clause if-let actions",
+                "grammar Base do\n    token top { \\d+ }\nend\nif-let = 0\nif-let x = actions A for Base do top = ctx -> 1 end",
+            ),
+            (
+                "impl comma method if-let grammar when",
+                "if-let = x -> x\nimpl T for Int do f = if-let a, g = grammar do when true do 1 end end end",
+            ),
+            (
+                "impl comma method if-let grammar flags",
+                "if-let = x -> x\nimpl T for Int do f = if-let a, g = grammar do flags #{:foo} end end",
+            ),
+            (
+                "impl comma method if-let actions",
+                "grammar Base do\n    token top { \\d+ }\nend\nif-let = x -> x\nimpl T for Int do f = if-let a, g = actions A for Base do top = ctx -> 1 end end",
+            ),
+            (
+                "impl comma fn-clause method if-let grammar when",
+                "if-let = x -> x\nimpl T for Int do f = if-let a, g x = grammar do when true do 1 end end end",
+            ),
+            (
+                "impl comma guarded fn-clause method if-let grammar flags",
+                "if-let = x -> x\nimpl T for Int do f = if-let a, g x if b = grammar do flags #{:foo} end end",
+            ),
+            (
+                "match comma guarded arm if-let grammar when",
+                "if-let = x -> x\nmatch 1 do 0 -> if-let a, 1 if b = grammar do when true do 1 end end -> 2 end",
+            ),
+            (
+                "match comma guarded arm if-let grammar flags",
+                "if-let = x -> x\nmatch 1 do 0 -> if-let a, 1 if b = grammar do flags #{:foo} end -> 2 end",
+            ),
+            (
+                "match bar guarded arm if-let grammar when",
+                "if-let = x -> x\nmatch 1 do | 0 -> if-let a | 1 if b = grammar do when true do 1 end end -> 2 end",
+            ),
+            (
+                "match bar guarded arm if-let grammar flags",
+                "if-let = x -> x\nmatch 1 do | 0 -> if-let a | 1 if b = grammar do flags #{:foo} end -> 2 end",
+            ),
+            (
+                "match bar guarded arm if-let actions",
+                "grammar Base do\n    token top { \\d+ }\nend\nif-let = x -> x\nmatch 1 do | 0 -> if-let a | 1 if b = actions A for Base do top = ctx -> 1 end -> 2 end",
+            ),
+            (
+                "handle bar guarded arm if-let grammar when",
+                "if-let = x -> x\nhandle 1 with do | E 0 -> if-let a | E 1 if b = grammar do when true do 1 end end -> 2 end",
+            ),
+            (
+                "on-raise bar guarded arm if-let grammar when",
+                "if-let = x -> x\ndo\n    on-raise do | :a -> if-let a | :b if b = grammar do when true do 1 end end -> 2 end\n    1\nend",
+            ),
+            (
+                "on-warn bar guarded arm if-let grammar when",
+                "if-let = x -> x\ndo\n    on-warn do | :a -> if-let a | :b if b = grammar do when true do 1 end end -> 2 end\n    1\nend",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                !dbg.contains("Actions("),
+                "parser must not enter `parse_actions` for {label}, got: {dbg}"
+            );
+            if !label.contains("actions") {
+                assert!(
+                    !dbg.contains("RegexProgram"),
+                    "parser must not enter `parse_grammar` for {label}, got: {dbg}"
+                );
+            }
+        }
+
+        // 3. Contrast: valid `grammar` / `actions` headers in `handle`,
+        //    fn clauses, `impl`, `match`, `restart` MUST keep compiling cleanly.
+        for (label, src) in [
+            (
+                "map handle valid grammar",
+                "{ :k 1, :k2 handle b = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend with do | E _ -> b end }",
+            ),
+            (
+                "fn clause valid grammar",
+                "f x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            ),
+            (
+                "fn guarded clause valid grammar",
+                "f x if x > 0 = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            ),
+            (
+                "impl comma valid grammar",
+                "impl T for Int do f = 1, g = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend end",
+            ),
+            (
+                "match bar arm valid grammar",
+                "match 1 do | 1 -> grammar do\n    flags #{:a}\n    token top { \\d+ }\nend end",
+            ),
+            (
+                "match comma arm valid grammar",
+                "match 1 do 0 -> 1, 1 -> grammar do\n    flags #{:a}\n    token top { \\d+ }\nend end",
+            ),
+            (
+                "handle bar arm valid grammar",
+                "handle 1 with do | E _ -> grammar do\n    flags #{:a}\n    token top { \\d+ }\nend end",
+            ),
+            (
+                "restart bar arm valid grammar",
+                "restart 1 with do | :r _ -> grammar do\n    flags #{:a}\n    token top { \\d+ }\nend end",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                dbg.contains("RegexProgram") && dbg.contains("ascii: true"),
+                "expected compiled `:a` grammar AST for {label}, got: {dbg}"
+            );
+        }
+
+        for (label, src) in [
+            (
+                "fn clause valid actions",
+                "grammar Base do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\nf x = actions A for Base do\n    lit:sym<int> = ctx -> 1\nend",
+            ),
+            (
+                "impl comma valid actions",
+                "grammar Base do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\nimpl T for Int do f = 1, g = actions A for Base do\n    lit:sym<int> = ctx -> 1\nend end",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            assert!(
+                toks.item
+                    .iter()
+                    .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+                "lexer must enter actions mode for {label}"
+            );
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                dbg.contains("\"lit:sym<int>\""),
+                "expected compiled actions AST with `lit:sym<int>` handler for {label}, got: {dbg}"
+            );
+        }
+
+        // 4. [A8-L1] `grammar` / `actions` in pattern position MUST be rejected
+        //    as invalid patterns rather than entering `parse_grammar` / `parse_actions`.
+        for (label, src, forbidden_substr) in [
+            (
+                "match pattern grammar",
+                "match x do | grammar do flags #{:foo} end -> 1 end",
+                "Unknown grammar flag",
+            ),
+            (
+                "match paren pattern grammar",
+                "match x do | (grammar do flags #{:a}\n token top { \\d+ } end) -> 1 end",
+                "Unknown grammar flag",
+            ),
+            (
+                "fn clause param pattern grammar",
+                "f grammar do flags #{:foo} end x = 1",
+                "Unknown grammar flag",
+            ),
+            (
+                "fn clause paren param pattern grammar",
+                "f (grammar do flags #{:a}\n token top { \\d+ } end) = 1",
+                "Unknown grammar flag",
+            ),
+            (
+                "match pattern actions",
+                "match x do | actions A for Base do top = ctx -> 1 end -> 1 end",
+                "Unknown grammar `Base`",
+            ),
+            (
+                "fn clause param pattern actions",
+                "f actions A for Base do top = ctx -> 1 end x = 1",
+                "Unknown grammar `Base`",
+            ),
+            (
+                "fn clause paren param pattern actions",
+                "f (actions A for Base do top = ctx -> 1 end) = 1",
+                "Unknown grammar `Base`",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let err = Parser::parse(expanded)
+                .expect_err(&format!("expected invalid-pattern error for {label}"));
+            let msg = format!("{}", err);
+            assert!(
+                !msg.contains(forbidden_substr),
+                "{label} must reject as invalid pattern rather than entering grammar/actions parser, got: {msg}"
             );
         }
     }

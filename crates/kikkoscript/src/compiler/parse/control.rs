@@ -29,7 +29,6 @@ type HandleArmHead = (
     Spanned<Pattern<SharedSymbol>>,
     Option<usize>,
 );
-type TokenSlicePair<'a> = (&'a [Spanned<TokenTree>], &'a [Spanned<TokenTree>]);
 
 /// Returns `true` when source text between `prev.end()` and `curr.start()`
 /// contains a newline (within the same `Source` buffer).
@@ -165,9 +164,10 @@ pub(crate) fn split_arm_ranges(tokens: &[Spanned<TokenTree>]) -> Vec<(usize, usi
 }
 
 /// Splits a `match` / `handle` / `restart` arm line on top-level arm-delimiting
-/// `|` tokens, stripping each arm's leading `|` while keeping same-line and
-/// stacked cross-line pattern `|` alternatives inside their arm slice.
-fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
+/// `|` tokens, returning `(start, end)` token index ranges into `tokens` with
+/// each arm's leading `|` stripped while keeping same-line and stacked
+/// cross-line pattern `|` alternatives inside their arm range.
+fn split_arms_on_bar_ranges(tokens: &[Spanned<TokenTree>]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for (start, end) in split_arm_ranges(tokens) {
         let mut s = start;
@@ -175,30 +175,38 @@ fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]
             s += 1;
         }
         if s < end {
-            out.push(&tokens[s..end]);
+            out.push((s, end));
         }
     }
     out
 }
 
 /// Splits comma-separated inline arms (`1 -> :a, 2 -> :b` or `1 | 2 -> :a, 3 -> :b`)
-/// while preserving commas inside tuple patterns (`1, 2 -> ...`) and tuple bodies
-/// (`1 -> a, b`).
-fn split_comma_match_arms(slice: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
+/// within `tokens[range_start..range_end]`, returning `(start, end)` index ranges
+/// into `tokens` while preserving commas inside tuple patterns (`1, 2 -> ...`)
+/// and tuple bodies (`1 -> a, b`).
+fn split_comma_match_arm_ranges(
+    tokens: &[Spanned<TokenTree>],
+    range_start: usize,
+    range_end: usize,
+) -> Vec<(usize, usize)> {
+    let slice = &tokens[range_start..range_end];
     let last_arrow_idx = slice
         .iter()
-        .rposition(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
+        .rposition(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+        .map(|rel| range_start + rel);
     let mut parts = Vec::new();
-    let mut start = 0usize;
+    let mut start = range_start;
     let mut saw_arrow = false;
-    for (idx, tok) in slice.iter().enumerate() {
+    for (rel, tok) in slice.iter().enumerate() {
+        let idx = range_start + rel;
         match &tok.item {
             TokenTree::Op(op, _) if op == "->" => saw_arrow = true,
             TokenTree::Op(op, _)
                 if op == "," && saw_arrow && last_arrow_idx.is_some_and(|p| p > idx) =>
             {
                 if idx > start {
-                    parts.push(&slice[start..idx]);
+                    parts.push((start, idx));
                 }
                 start = idx + 1;
                 saw_arrow = false;
@@ -206,8 +214,8 @@ fn split_comma_match_arms(slice: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTr
             _ => {}
         }
     }
-    if start < slice.len() {
-        parts.push(&slice[start..]);
+    if start < range_end {
+        parts.push((start, range_end));
     }
     parts
 }
@@ -694,7 +702,7 @@ impl Parser {
             return Err(Syntax::error("Expected a condition after `if`", &kw_span));
         }
 
-        let mut cond_cur = Cursor::at(&cur.trees[..block_idx], cond_start);
+        let mut cond_cur = cur.subslice(cond_start, block_idx);
         let cond = self.expr(&mut cond_cur, Prec::Or)?;
         if !cond_cur.is_eof() {
             return Err(Syntax::error(
@@ -753,29 +761,31 @@ impl Parser {
     #[inline(never)]
     fn parse_match_guarded_arm(
         &mut self,
-        slice: &[Spanned<TokenTree>],
-        if_idx: usize,
-        arrow_idx: usize,
+        full_line: &[Spanned<TokenTree>],
+        arm_start: usize,
+        arm_end: usize,
+        if_abs: usize,
+        arrow_abs: usize,
     ) -> Result<MatchArm<Spanned<AST>, SharedSymbol>, Syntax> {
-        if if_idx == 0 {
+        if if_abs == arm_start {
             return Err(Syntax::error(
                 "Expected a pattern before `if` guard in `match` arm",
-                &slice[0].span,
+                &full_line[arm_start].span,
             ));
         }
-        if if_idx + 1 >= arrow_idx {
+        if if_abs + 1 >= arrow_abs {
             return Err(Syntax::error(
                 "Expected a boolean guard expression between `if` and `->`",
-                &slice[if_idx].span,
+                &full_line[if_abs].span,
             ));
         }
-        if arrow_idx + 1 >= slice.len() {
+        if arrow_abs + 1 >= arm_end {
             return Err(Syntax::error(
                 "Expected an arm body expression after `->`",
-                &slice[arrow_idx].span,
+                &full_line[arrow_abs].span,
             ));
         }
-        if let Some(bar) = slice[if_idx + 1..arrow_idx]
+        if let Some(bar) = full_line[if_abs + 1..arrow_abs]
             .iter()
             .find(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
         {
@@ -784,19 +794,20 @@ impl Parser {
                 &bar.span,
             ));
         }
-        let mut pat_cur = Cursor::new(&slice[..if_idx]);
+        let pat_slice = &full_line[arm_start..if_abs];
+        let mut pat_cur = Cursor::new(pat_slice);
         let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
         if !pat_cur.is_eof() {
             return Err(Syntax::error(
                 "Unexpected trailing token in `match` arm pattern",
-                &slice[pat_cur.idx].span,
+                &pat_slice[pat_cur.idx].span,
             ));
         }
         let pattern = self.ast_to_pattern(pat_ast)?;
         let (guard, body) = self.with_lexical_schema_scope(|p| {
             p.shadow_pattern_symbols(&pattern.item);
-            let guard = p.expr(&mut Cursor::at(&slice[..arrow_idx], if_idx + 1), Prec::None)?;
-            let body = p.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
+            let guard = p.expr(&mut Cursor::at(&full_line[..arrow_abs], if_abs + 1), Prec::None)?;
+            let body = p.expr(&mut Cursor::at(&full_line[..arm_end], arrow_abs + 1), Prec::None)?;
             Ok((guard, body))
         })?;
         Ok(MatchArm {
@@ -809,12 +820,15 @@ impl Parser {
     #[inline(never)]
     fn parse_match_unguarded_arm(
         &mut self,
-        slice: &[Spanned<TokenTree>],
+        full_line: &[Spanned<TokenTree>],
+        arm_start: usize,
+        arm_end: usize,
         arms: &mut Vec<MatchArm<Spanned<AST>, SharedSymbol>>,
     ) -> Result<(), Syntax> {
-        for sub in split_comma_match_arms(slice) {
-            let sub_span = Spanned::build(sub).unwrap_or_else(|| slice[0].span.clone());
-            let Some(arrow_idx) = sub
+        for (sub_start, sub_end) in split_comma_match_arm_ranges(full_line, arm_start, arm_end) {
+            let sub = &full_line[sub_start..sub_end];
+            let sub_span = Spanned::build(sub).unwrap_or_else(|| full_line[arm_start].span.clone());
+            let Some(arrow_rel) = sub
                 .iter()
                 .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
             else {
@@ -823,31 +837,39 @@ impl Parser {
                     &sub_span,
                 ));
             };
-            if arrow_idx == 0 || arrow_idx + 1 >= sub.len() {
+            if arrow_rel == 0 || arrow_rel + 1 >= sub.len() {
                 return Err(Syntax::error(
                     "Expected a `pattern -> body` arm inside `match`",
                     &sub_span,
                 ));
             }
-            if let Some(if_idx) = sub[..arrow_idx]
+            let arrow_abs = sub_start + arrow_rel;
+            if let Some(if_rel) = sub[..arrow_rel]
                 .iter()
                 .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
             {
-                arms.push(self.parse_match_guarded_arm(sub, if_idx, arrow_idx)?);
+                arms.push(self.parse_match_guarded_arm(
+                    full_line,
+                    sub_start,
+                    sub_end,
+                    sub_start + if_rel,
+                    arrow_abs,
+                )?);
                 continue;
             }
-            let mut pat_cur = Cursor::new(&sub[..arrow_idx]);
+            let pat_slice = &full_line[sub_start..arrow_abs];
+            let mut pat_cur = Cursor::new(pat_slice);
             let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
             if !pat_cur.is_eof() {
                 return Err(Syntax::error(
                     "Unexpected trailing token in `match` arm pattern",
-                    &sub[pat_cur.idx].span,
+                    &pat_slice[pat_cur.idx].span,
                 ));
             }
             let pattern = self.ast_to_pattern(pat_ast)?;
             let body = self.with_lexical_schema_scope(|p| {
                 p.shadow_pattern_symbols(&pattern.item);
-                p.expr(&mut Cursor::new(&sub[arrow_idx + 1..]), Prec::None)
+                p.expr(&mut Cursor::at(&full_line[..sub_end], arrow_abs + 1), Prec::None)
             })?;
             arms.push(MatchArm {
                 pattern,
@@ -1077,7 +1099,7 @@ impl Parser {
         let scrutinee_opt = if is_point_free {
             None
         } else {
-            Some(self.expr(&mut Cursor::at(&cur.trees[..scrut_end], scrut_start), Prec::None)?)
+            Some(self.expr(&mut cur.subslice(scrut_start, scrut_end), Prec::None)?)
         };
         let block_tree = &cur.trees[scrut_end];
         let block_span = block_tree.span.clone();
@@ -1089,17 +1111,18 @@ impl Parser {
 
         let mut arms = Vec::new();
         for line in lines {
-            let arm_slices = split_arms_on_bar(&line.item);
-            for mut slice in arm_slices {
-                if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
-                        slice = &slice[..slice.len() - 1];
-                    }
+            let full_line = &line.item;
+            for (arm_start, mut arm_end) in split_arms_on_bar_ranges(full_line) {
+                if arm_end > arm_start
+                    && matches!(&full_line[arm_end - 1].item, TokenTree::Op(op, _) if op == ",")
+                {
+                    arm_end -= 1;
                 }
-                if slice.is_empty() {
+                if arm_start >= arm_end {
                     continue;
                 }
 
+                let slice = &full_line[arm_start..arm_end];
                 let arrow_pos = slice
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
@@ -1108,11 +1131,17 @@ impl Parser {
                         .iter()
                         .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 });
-                if let (Some(if_idx), Some(arrow_idx)) = (if_pos, arrow_pos) {
-                    arms.push(self.parse_match_guarded_arm(slice, if_idx, arrow_idx)?);
+                if let (Some(if_rel), Some(arrow_rel)) = (if_pos, arrow_pos) {
+                    arms.push(self.parse_match_guarded_arm(
+                        full_line,
+                        arm_start,
+                        arm_end,
+                        arm_start + if_rel,
+                        arm_start + arrow_rel,
+                    )?);
                     continue;
                 }
-                self.parse_match_unguarded_arm(slice, &mut arms)?;
+                self.parse_match_unguarded_arm(full_line, arm_start, arm_end, &mut arms)?;
             }
         }
 
@@ -1366,20 +1395,23 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn split_handle_arm_slice<'a>(
-        mut slice: &'a [Spanned<TokenTree>],
+    fn split_handle_arm_range(
+        full_line: &[Spanned<TokenTree>],
+        arm_start: usize,
+        mut arm_end: usize,
         block_span: &Span,
-    ) -> Result<Option<TokenSlicePair<'a>>, Syntax> {
-        if let Some(last) = slice.last() {
-            if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
-                slice = &slice[..slice.len() - 1];
-            }
+    ) -> Result<Option<(usize, usize)>, Syntax> {
+        if arm_end > arm_start
+            && matches!(&full_line[arm_end - 1].item, TokenTree::Op(op, _) if op == ",")
+        {
+            arm_end -= 1;
         }
-        if slice.is_empty() {
+        if arm_start >= arm_end {
             return Ok(None);
         }
 
-        let arrow_idx = slice
+        let slice = &full_line[arm_start..arm_end];
+        let arrow_rel = slice
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
             .ok_or_else(|| {
@@ -1390,16 +1422,15 @@ impl Parser {
                 )
             })?;
 
-        let lhs = &slice[..arrow_idx];
-        let rhs = &slice[arrow_idx + 1..];
-        if lhs.is_empty() || rhs.is_empty() {
+        let arrow_abs = arm_start + arrow_rel;
+        if arrow_rel == 0 || arrow_abs + 1 >= arm_end {
             let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
             return Err(Syntax::error(
                 "Expected `Effect pattern -> body` or `raise pattern -> body` inside handler arm",
                 &span,
             ));
         }
-        Ok(Some((lhs, rhs)))
+        Ok(Some((arrow_abs, arm_end)))
     }
 
     #[inline(never)]
@@ -1410,19 +1441,29 @@ impl Parser {
     ) -> Result<Vec<HandleArm<Spanned<AST>, SharedSymbol>>, Syntax> {
         let mut arms = Vec::new();
         for line in lines {
-            for slice in split_arms_on_bar(&line.item) {
-                let Some((lhs, rhs)) = Self::split_handle_arm_slice(slice, block_span)? else {
+            let full_line = &line.item;
+            for (arm_start, raw_end) in split_arms_on_bar_ranges(full_line) {
+                let Some((arrow_abs, arm_end)) =
+                    Self::split_handle_arm_range(full_line, arm_start, raw_end, block_span)?
+                else {
                     continue;
                 };
+                let lhs = &full_line[arm_start..arrow_abs];
                 let head = self.parse_handle_arm_head(lhs)?;
-                let (kind, pattern, guard_start) = *head;
+                let (kind, pattern, guard_start_rel) = *head;
                 let (guard, arm_body) = self.with_lexical_schema_scope(|p| {
                     p.shadow_pattern_symbols(&pattern.item);
-                    let guard = match guard_start {
-                        Some(gs) => Some(p.expr(&mut Cursor::at(lhs, gs), Prec::None)?),
+                    let guard = match guard_start_rel {
+                        Some(gs_rel) => Some(p.expr(
+                            &mut Cursor::at(&full_line[..arrow_abs], arm_start + gs_rel),
+                            Prec::None,
+                        )?),
                         None => None,
                     };
-                    let body = p.expr(&mut Cursor::new(rhs), Prec::None)?;
+                    let body = p.expr(
+                        &mut Cursor::at(&full_line[..arm_end], arrow_abs + 1),
+                        Prec::None,
+                    )?;
                     Ok((guard, body))
                 })?;
                 arms.push(HandleArm {
@@ -1487,7 +1528,7 @@ impl Parser {
             self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
             self.with_lexical_schema_scope(|p| {
-                p.expr(&mut Cursor::at(&cur.trees[..with_idx], body_start), Prec::None)
+                p.expr(&mut cur.subslice(body_start, with_idx), Prec::None)
             })?
         };
 
@@ -1863,17 +1904,19 @@ impl Parser {
         let redundant_kw = if is_warn { "warn" } else { "raise" };
         let mut arms = Vec::new();
         for line in lines {
-            for mut slice in split_arms_on_bar(&line.item) {
-                if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
-                        slice = &slice[..slice.len() - 1];
-                    }
+            let full_line = &line.item;
+            for (arm_start, mut arm_end) in split_arms_on_bar_ranges(full_line) {
+                if arm_end > arm_start
+                    && matches!(&full_line[arm_end - 1].item, TokenTree::Op(op, _) if op == ",")
+                {
+                    arm_end -= 1;
                 }
-                if slice.is_empty() {
+                if arm_start >= arm_end {
                     continue;
                 }
 
-                let arrow_idx = slice
+                let slice = &full_line[arm_start..arm_end];
+                let arrow_rel = slice
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
                     .ok_or_else(|| {
@@ -1884,9 +1927,9 @@ impl Parser {
                         )
                     })?;
 
-                let lhs = &slice[..arrow_idx];
-                let rhs = &slice[arrow_idx + 1..];
-                if lhs.is_empty() || rhs.is_empty() {
+                let arrow_abs = arm_start + arrow_rel;
+                let lhs = &full_line[arm_start..arrow_abs];
+                if lhs.is_empty() || arrow_abs + 1 >= arm_end {
                     let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                     return Err(Syntax::error(
                         &format!("Expected `pattern -> body` inside `{}` arm", form_name),
@@ -1895,7 +1938,7 @@ impl Parser {
                 }
 
                 // Optional `if <guard>` or `where <guard>` strictly before `->`.
-                let (pat_slice, guard_start) = if let Some(if_idx) = lhs
+                let (pat_slice, guard_start_abs) = if let Some(if_idx) = lhs
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 {
@@ -1914,7 +1957,7 @@ impl Parser {
                             &lhs[if_idx].span,
                         ));
                     }
-                    (&lhs[..if_idx], Some(if_idx + 1))
+                    (&lhs[..if_idx], Some(arm_start + if_idx + 1))
                 } else {
                     (lhs, None)
                 };
@@ -1933,11 +1976,17 @@ impl Parser {
 
                 let (guard, arm_body) = self.with_lexical_schema_scope(|p| {
                     p.shadow_pattern_symbols(&pattern.item);
-                    let guard = match guard_start {
-                        Some(gs) => Some(p.expr(&mut Cursor::at(lhs, gs), Prec::None)?),
+                    let guard = match guard_start_abs {
+                        Some(gs_abs) => Some(p.expr(
+                            &mut Cursor::at(&full_line[..arrow_abs], gs_abs),
+                            Prec::None,
+                        )?),
                         None => None,
                     };
-                    let body = p.expr(&mut Cursor::new(rhs), Prec::None)?;
+                    let body = p.expr(
+                        &mut Cursor::at(&full_line[..arm_end], arrow_abs + 1),
+                        Prec::None,
+                    )?;
                     Ok((guard, body))
                 })?;
                 arms.push(HandleArm {
@@ -1971,17 +2020,19 @@ impl Parser {
     ) -> Result<Vec<RestartArm<Spanned<AST>, SharedSymbol>>, Syntax> {
         let mut arms = Vec::new();
         for line in lines {
-            for mut slice in split_arms_on_bar(&line.item) {
-                if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
-                        slice = &slice[..slice.len() - 1];
-                    }
+            let full_line = &line.item;
+            for (arm_start, mut arm_end) in split_arms_on_bar_ranges(full_line) {
+                if arm_end > arm_start
+                    && matches!(&full_line[arm_end - 1].item, TokenTree::Op(op, _) if op == ",")
+                {
+                    arm_end -= 1;
                 }
-                if slice.is_empty() {
+                if arm_start >= arm_end {
                     continue;
                 }
 
-                let arrow_idx = slice
+                let slice = &full_line[arm_start..arm_end];
+                let arrow_rel = slice
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
                     .ok_or_else(|| {
@@ -1995,9 +2046,9 @@ impl Parser {
                         )
                     })?;
 
-                let lhs = &slice[..arrow_idx];
-                let rhs = &slice[arrow_idx + 1..];
-                if lhs.is_empty() || rhs.is_empty() {
+                let arrow_abs = arm_start + arrow_rel;
+                let lhs = &full_line[arm_start..arrow_abs];
+                if lhs.is_empty() || arrow_abs + 1 >= arm_end {
                     let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                     return Err(Syntax::error(
                         &format!(
@@ -2038,7 +2089,10 @@ impl Parser {
 
                 let arm_body = self.with_lexical_schema_scope(|p| {
                     p.shadow_pattern_symbols(&pattern.item);
-                    p.expr(&mut Cursor::new(rhs), Prec::None)
+                    p.expr(
+                        &mut Cursor::at(&full_line[..arm_end], arrow_abs + 1),
+                        Prec::None,
+                    )
                 })?;
                 arms.push(RestartArm {
                     name,
@@ -2101,7 +2155,7 @@ impl Parser {
             self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
             self.with_lexical_schema_scope(|p| {
-                p.expr(&mut Cursor::at(&cur.trees[..with_idx], body_start), Prec::None)
+                p.expr(&mut cur.subslice(body_start, with_idx), Prec::None)
             })?
         };
 
