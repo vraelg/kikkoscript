@@ -595,6 +595,11 @@ pub struct DoEndElseTracker {
 
 impl DoEndElseTracker {
     #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.state != ElseChainState::None
+    }
+
+    #[inline]
     pub fn is_after_else(&self) -> bool {
         self.state == ElseChainState::AfterElse
     }

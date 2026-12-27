@@ -60,24 +60,106 @@ fn fresh_module_id() -> usize {
     NEXT_MACRO_MODULE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct InlineExpandCtx {
+    in_brace: bool,
+    allow_leading_grammar: bool,
+}
+
+impl InlineExpandCtx {
+    const BLOCK_LINE: Self = Self {
+        in_brace: false,
+        allow_leading_grammar: true,
+    };
+    const BRACE_LINE: Self = Self {
+        in_brace: true,
+        allow_leading_grammar: true,
+    };
+    const SEQ_START: Self = Self {
+        in_brace: false,
+        allow_leading_grammar: true,
+    };
+    const SEQ_AFTER_HEAD: Self = Self {
+        in_brace: false,
+        allow_leading_grammar: false,
+    };
+    const AFTER_HEAD: Self = Self {
+        in_brace: false,
+        allow_leading_grammar: false,
+    };
+}
+
+/// Returns `true` when `prev_slice` places `if-let` or `when-match` at a valid
+/// conditional-bind macro-invocation start position (mirroring
+/// `Lexer::prev_surviving_allows_cond_bind`).
+fn prev_allows_cond_bind_tt(
+    prev_slice: &[Spanned<TokenTree>],
+    ctx: InlineExpandCtx,
+) -> bool {
+    let Some(prev) = prev_slice.last() else {
+        return ctx.allow_leading_grammar;
+    };
+    let prev_prev_is_dot = prev_slice.len() >= 2
+        && matches!(
+            &prev_slice[prev_slice.len() - 2].item,
+            TokenTree::Op(op, _) if op == "."
+        );
+    match &prev.item {
+        TokenTree::Op(op, _) => {
+            !prev_prev_is_dot
+                && matches!(
+                    op.as_str(),
+                    "=" | ":=" | "->" | "=>" | "::" | "," | ".." | "|>" | "|?>"
+                )
+        }
+        TokenTree::Iden(kw) => {
+            !prev_prev_is_dot
+                && matches!(kw.as_str(), "do" | "else" | "defer" | "if" | "match")
+        }
+        TokenTree::Lit(_) if ctx.in_brace => {
+            prev_slice.len() == 1
+                || matches!(
+                    &prev_slice[prev_slice.len() - 2].item,
+                    TokenTree::Op(op, _) if op == ","
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` when `prev_slice` ends at `=` belonging to an enclosing
 /// `if-let <pat> = <expr> do` or `when-match <pat> = <expr> do` header.
-fn eq_belongs_to_conditional_bind_tt(prev_slice: &[Spanned<TokenTree>]) -> bool {
+fn eq_belongs_to_conditional_bind_tt(
+    prev_slice: &[Spanned<TokenTree>],
+    ctx: InlineExpandCtx,
+) -> bool {
     let mut i = prev_slice.len().saturating_sub(1);
     while i > 0 {
         i -= 1;
         match &prev_slice[i].item {
-            TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "->" | "=>" | ",") => {
+            TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "->" | "=>") => {
                 return false;
             }
             TokenTree::Iden(kw) => {
                 let prev_is_dot = i > 0
                     && matches!(&prev_slice[i - 1].item, TokenTree::Op(op, _) if op == ".");
-                if !prev_is_dot {
-                    if matches!(kw.as_str(), "if-let" | "when-match") {
+                if prev_is_dot {
+                    continue;
+                }
+                if matches!(kw.as_str(), "if-let" | "when-match") {
+                    let next_is_zero_pat_term = matches!(
+                        prev_slice.get(i + 1).map(|t| &t.item),
+                        Some(TokenTree::Op(op, _)) if matches!(op.as_str(), "=" | "::" | ",")
+                    );
+                    if !next_is_zero_pat_term && prev_allows_cond_bind_tt(&prev_slice[..i], ctx) {
                         return true;
                     }
-                    if matches!(kw.as_str(), "do" | "else") {
+                } else if matches!(kw.as_str(), "do" | "else") {
+                    let next_is_field_op = matches!(
+                        prev_slice.get(i + 1).map(|t| &t.item),
+                        Some(TokenTree::Op(op, _)) if op == "=" || op == "::"
+                    );
+                    if !next_is_field_op {
                         return false;
                     }
                 }
@@ -92,13 +174,16 @@ fn eq_belongs_to_conditional_bind_tt(prev_slice: &[Spanned<TokenTree>]) -> bool 
 /// places `grammar [Name] do ... end` in a valid expression-start position
 /// (never after `.`, `if`, `match`, `while`, `for`, `in`, `if-let`/`when-match`
 /// `=`, or an arbitrary call-head identifier like `f grammar do`).
-fn prev_allows_grammar_header(prev_slice: &[Spanned<TokenTree>], in_brace: bool) -> bool {
+fn prev_allows_grammar_header(
+    prev_slice: &[Spanned<TokenTree>],
+    ctx: InlineExpandCtx,
+) -> bool {
     let Some(prev) = prev_slice.last() else {
-        return true;
+        return ctx.allow_leading_grammar;
     };
     match &prev.item {
         TokenTree::Op(op, _) => match op.as_str() {
-            "=" => !eq_belongs_to_conditional_bind_tt(prev_slice),
+            "=" => !eq_belongs_to_conditional_bind_tt(prev_slice, ctx),
             ":=" | "->" | "=>" | "," | ".." => true,
             _ => false,
         },
@@ -110,7 +195,7 @@ fn prev_allows_grammar_header(prev_slice: &[Spanned<TokenTree>], in_brace: bool)
                 );
             !prev_prev_is_dot && matches!(kw.as_str(), "do" | "else" | "defer")
         }
-        TokenTree::Lit(_) if in_brace => {
+        TokenTree::Lit(_) if ctx.in_brace => {
             prev_slice.len() == 1
                 || matches!(
                     &prev_slice[prev_slice.len() - 2].item,
@@ -126,12 +211,12 @@ fn grammar_block_offset(
     cur: Option<&TokenTree>,
     next1: Option<&TokenTree>,
     next2: Option<&TokenTree>,
-    in_brace: bool,
+    ctx: InlineExpandCtx,
 ) -> Option<usize> {
     if !matches!(cur, Some(TokenTree::Iden(kw)) if kw == "grammar") {
         return None;
     }
-    if !prev_allows_grammar_header(prev_tokens, in_brace) {
+    if !prev_allows_grammar_header(prev_tokens, ctx) {
         return None;
     }
     match next1 {
@@ -802,7 +887,8 @@ impl<'a> ExpanderState<'a> {
             if tokens.is_empty() {
                 continue;
             }
-            let walked = self.expand_inline_macros_in(tokens, &line_span, depth, true)?;
+            let walked =
+                self.expand_inline_macros_in(tokens, &line_span, depth, InlineExpandCtx::BRACE_LINE)?;
             out_lines.push(Spanned::new(walked, line_span));
         }
         Ok(out_lines)
@@ -871,10 +957,11 @@ impl<'a> ExpanderState<'a> {
         let expanded = self.walk(expanded, depth + 1)?;
         if end_idx < tokens.len() {
             let mut line_out = vec![expanded];
-            line_out.extend(self.expand_inline_macros(
+            line_out.extend(self.expand_inline_macros_in(
                 tokens[end_idx..].to_vec(),
                 line_span,
                 depth,
+                InlineExpandCtx::AFTER_HEAD,
             )?);
             Ok(Some(Spanned::new(line_out, line_span.clone())))
         } else {
@@ -1733,7 +1820,7 @@ impl<'a> ExpanderState<'a> {
         line_span: &Span,
         depth: usize,
     ) -> Result<TokenTrees, Syntax> {
-        self.expand_inline_macros_in(tokens, line_span, depth, false)
+        self.expand_inline_macros_in(tokens, line_span, depth, InlineExpandCtx::BLOCK_LINE)
     }
 
     fn expand_inline_macros_in(
@@ -1741,7 +1828,7 @@ impl<'a> ExpanderState<'a> {
         tokens: TokenTrees,
         line_span: &Span,
         depth: usize,
-        in_brace: bool,
+        ctx: InlineExpandCtx,
     ) -> Result<TokenTrees, Syntax> {
         let lowered = self.lower_quotes_in_tokens(tokens)?;
         // Fast path: when no token in this sequence can trigger an inline
@@ -1781,7 +1868,7 @@ impl<'a> ExpanderState<'a> {
                     slots[i].as_ref().map(|t| &t.item),
                     slots.get(i + 1).and_then(|o| o.as_ref()).map(|t| &t.item),
                     slots.get(i + 2).and_then(|o| o.as_ref()).map(|t| &t.item),
-                    in_brace,
+                    ctx,
                 ) {
                     let b_idx = i + b_off;
                     out.push(slots[i].take().unwrap());
@@ -1808,7 +1895,7 @@ impl<'a> ExpanderState<'a> {
             lowered,
             line_span,
             depth,
-            in_brace,
+            ctx,
             &mut pushed_lambda_scopes,
         );
         for _ in 0..pushed_lambda_scopes {
@@ -2044,7 +2131,7 @@ impl<'a> ExpanderState<'a> {
         lowered: TokenTrees,
         line_span: &Span,
         depth: usize,
-        in_brace: bool,
+        ctx: InlineExpandCtx,
         pushed_lambda_scopes: &mut usize,
     ) -> Result<TokenTrees, Syntax> {
         let mut out = Vec::with_capacity(lowered.len());
@@ -2181,7 +2268,7 @@ impl<'a> ExpanderState<'a> {
                 lowered.get(i).map(|t| &t.item),
                 lowered.get(i + 1).map(|t| &t.item),
                 lowered.get(i + 2).map(|t| &t.item),
-                in_brace,
+                ctx,
             ) {
                 let b_idx = i + b_off;
                 out.push(lowered[i].clone());
@@ -2230,16 +2317,17 @@ impl<'a> ExpanderState<'a> {
                 let expanded = self.walk(expanded, depth + 1)?;
                 let mut out = vec![expanded];
                 if end_idx < lowered.len() {
-                    out.extend(self.expand_inline_macros(
+                    out.extend(self.expand_inline_macros_in(
                         lowered[end_idx..].to_vec(),
                         span,
                         depth,
+                        InlineExpandCtx::SEQ_AFTER_HEAD,
                     )?);
                 }
                 return Ok(out);
             }
         }
-        self.expand_inline_macros(lowered, span, depth)
+        self.expand_inline_macros_in(lowered, span, depth, InlineExpandCtx::SEQ_START)
     }
 
     fn expand_form(
@@ -2271,10 +2359,11 @@ impl<'a> ExpanderState<'a> {
                         return Ok(expanded);
                     }
                     let mut out = vec![expanded];
-                    out.extend(self.expand_inline_macros(
+                    out.extend(self.expand_inline_macros_in(
                         form[end_idx..].to_vec(),
                         &span,
                         depth,
+                        InlineExpandCtx::AFTER_HEAD,
                     )?);
                     return Ok(Spanned::new(TokenTree::Form(out), span));
                 }
@@ -4878,7 +4967,10 @@ fn find_block_terminated_end(
             k > arg_start && matches!(&tokens[k - 1].item, TokenTree::Op(op, _) if op == ".");
 
         if inner.is_empty() {
-            if stop_at_comma && matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
+            if stop_at_comma
+                && (!waiting_eq || k == arg_start)
+                && matches!(&tok.item, TokenTree::Op(op, _) if op == ",")
+            {
                 return Some(k);
             }
             if stop_at_else

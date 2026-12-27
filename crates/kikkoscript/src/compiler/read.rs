@@ -58,7 +58,10 @@ enum PrevKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiscardOutcome {
-    Completed { discarded_bare_comma: bool },
+    Completed {
+        saw_sep: bool,
+        discarded_bare_comma: bool,
+    },
     Pending,
     Malformed,
 }
@@ -194,15 +197,18 @@ impl<'a> SliceStmtChecker<'a> {
             }
         }
         DiscardOutcome::Completed {
+            saw_sep: false,
             discarded_bare_comma: false,
         }
     }
 
     fn discard_one(&mut self) -> DiscardOutcome {
         let mut remaining_discards = 1usize;
+        let mut saw_sep = false;
         let mut discarded_bare_comma = false;
         while remaining_discards > 0 {
             while matches!(self.peek_token(), Some(Token::Sep)) {
+                saw_sep = true;
                 self.pos += 1;
             }
             let Some(tok) = self.next_token() else {
@@ -300,6 +306,7 @@ impl<'a> SliceStmtChecker<'a> {
             }
         }
         DiscardOutcome::Completed {
+            saw_sep,
             discarded_bare_comma,
         }
     }
@@ -421,6 +428,7 @@ impl<'a> SliceStmtChecker<'a> {
                     let discarded_bare_comma = match self.discard_one() {
                         DiscardOutcome::Completed {
                             discarded_bare_comma,
+                            ..
                         } => discarded_bare_comma,
                         DiscardOutcome::Pending => return GroupOutcome::PendingEof,
                         DiscardOutcome::Malformed => return GroupOutcome::Malformed,
@@ -559,23 +567,15 @@ impl<'a> SliceStmtChecker<'a> {
                         else_tracker.on_sep();
                     }
                 }
-                Token::Discard => {
-                    let pos_before_discard = self.pos;
-                    match self.discard_one() {
-                        DiscardOutcome::Completed { .. } => {
-                            if in_do_end {
-                                let saw_sep = self.tokens[pos_before_discard..self.pos]
-                                    .iter()
-                                    .any(|t| matches!(t.item, Token::Sep));
-                                if saw_sep {
-                                    else_tracker.on_sep();
-                                }
-                            }
+                Token::Discard => match self.discard_one() {
+                    DiscardOutcome::Completed { saw_sep, .. } => {
+                        if in_do_end && saw_sep {
+                            else_tracker.on_sep();
                         }
-                        DiscardOutcome::Pending => return GroupOutcome::PendingEof,
-                        DiscardOutcome::Malformed => return GroupOutcome::Malformed,
                     }
-                }
+                    DiscardOutcome::Pending => return GroupOutcome::PendingEof,
+                    DiscardOutcome::Malformed => return GroupOutcome::Malformed,
+                },
                 Token::Op(op, _spacing) => {
                     // `Reader::block` splits a new line for prefix/spread operators
                     // (`@`, `$`, `..$`, `$$`, `..`, `->`, and attached prefix `-`/`+`/`.`),

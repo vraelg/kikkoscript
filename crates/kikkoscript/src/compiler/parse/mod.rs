@@ -347,6 +347,35 @@ impl Parser {
         exported_res
     }
 
+    /// Returns `true` when `prev_slice` places `if-let` or `when-match` at a
+    /// valid conditional-bind start position (mirroring
+    /// `Lexer::prev_surviving_allows_cond_bind` and
+    /// `Expander::prev_allows_cond_bind_tt`).
+    fn prev_allows_cond_bind_tt(prev_slice: &[Spanned<TokenTree>]) -> bool {
+        let Some(prev) = prev_slice.last() else {
+            return true;
+        };
+        let prev_prev_is_dot = prev_slice.len() >= 2
+            && matches!(
+                &prev_slice[prev_slice.len() - 2].item,
+                TokenTree::Op(op, _) if op == "."
+            );
+        match &prev.item {
+            TokenTree::Op(op, _) => {
+                !prev_prev_is_dot
+                    && matches!(
+                        op.as_str(),
+                        "=" | ":=" | "->" | "=>" | "::" | "," | ".." | "|>" | "|?>"
+                    )
+            }
+            TokenTree::Iden(kw) => {
+                !prev_prev_is_dot
+                    && matches!(kw.as_str(), "do" | "else" | "defer" | "if" | "match")
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` when `prev_slice` ends at `=` belonging to an enclosing
     /// `if-let <pat> = <expr> do` or `when-match <pat> = <expr> do` header.
     fn eq_belongs_to_conditional_bind_tt(prev_slice: &[Spanned<TokenTree>]) -> bool {
@@ -354,17 +383,31 @@ impl Parser {
         while i > 0 {
             i -= 1;
             match &prev_slice[i].item {
-                TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "->" | "=>" | ",") => {
+                TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "->" | "=>") => {
                     return false;
                 }
                 TokenTree::Iden(kw) => {
                     let prev_is_dot = i > 0
                         && matches!(&prev_slice[i - 1].item, TokenTree::Op(op, _) if op == ".");
-                    if !prev_is_dot {
-                        if matches!(kw.as_str(), "if-let" | "when-match") {
+                    if prev_is_dot {
+                        continue;
+                    }
+                    if matches!(kw.as_str(), "if-let" | "when-match") {
+                        let next_is_zero_pat_term = matches!(
+                            prev_slice.get(i + 1).map(|t| &t.item),
+                            Some(TokenTree::Op(op, _)) if matches!(op.as_str(), "=" | "::" | ",")
+                        );
+                        if !next_is_zero_pat_term
+                            && Self::prev_allows_cond_bind_tt(&prev_slice[..i])
+                        {
                             return true;
                         }
-                        if matches!(kw.as_str(), "do" | "else") {
+                    } else if matches!(kw.as_str(), "do" | "else") {
+                        let next_is_field_op = matches!(
+                            prev_slice.get(i + 1).map(|t| &t.item),
+                            Some(TokenTree::Op(op, _)) if op == "=" || op == "::"
+                        );
+                        if !next_is_field_op {
                             return false;
                         }
                     }
@@ -2743,6 +2786,7 @@ impl Parser {
             self.parse_grammar(cur)
         } else if !self.in_type_expr
             && iden == "actions"
+            && Self::cur_allows_grammar_header(cur)
             && Self::actions_header_block_idx(cur.trees, cur.idx).is_some()
         {
             self.parse_actions(cur)
@@ -4382,6 +4426,278 @@ mod tests {
                     "expander must expand `when` inside non-grammar block for {label}\nexpanded: {expanded_dbg}\nast: {dbg}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wave12e_audit_round5_actions_header_guard() {
+        use crate::compiler::expand::Expander;
+        use crate::construct::token::Token;
+
+        let (_, prelude_macros) = crate::prelude::parse_prelude(&mut HashMap::new()).unwrap();
+
+        for (label, src) in [
+            ("call arg lowercase", "f actions a for G do 1 end"),
+            ("call arg uppercase", "f actions A for G do 1 end"),
+            ("map dotted key", "{ obj.0 actions A for G do 1 end }"),
+            (
+                "if-let rhs",
+                "if-let Some x = actions A for G do 1 else 0 end",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                !dbg.contains("Actions("),
+                "parser must not produce Actions AST for {label}, got: {dbg}"
+            );
+        }
+
+        // `f actions A for G do lit:sym<int> = ctx -> 1 end` must neither lex
+        // `:sym<int>` in actions mode nor enter `parse_actions`.
+        let sym_call = "f actions A for G do\n    lit:sym<int> = ctx -> 1\nend";
+        let toks = Lexer::lex(Source::source(sym_call))
+            .expect("call with actions-like tokens must lex cleanly");
+        assert!(
+            !toks
+                .item
+                .iter()
+                .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+            "lexer must not enter actions mode for `{sym_call}`"
+        );
+        let tree = Reader::read(toks).expect("reader must succeed");
+        let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+            .expect("expander must succeed");
+        match Parser::parse(expanded) {
+            Ok((ast, _)) => {
+                let dbg = format!("{:?}", ast);
+                assert!(
+                    !dbg.contains("Actions("),
+                    "parser must not enter `parse_actions`, got: {dbg}"
+                );
+            }
+            Err(err) => {
+                let msg = format!("{}", err);
+                assert!(
+                    !msg.contains("action") && !msg.contains("grammar"),
+                    "parser must not fail inside `parse_actions`, got: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave12e_audit_round6_cond_bind_and_header_parity() {
+        use crate::compiler::expand::Expander;
+        use crate::construct::token::Token;
+
+        let (_, prelude_macros) = crate::prelude::parse_prelude(&mut HashMap::new()).unwrap();
+
+        // 1. [A6-H2] Bare tuple patterns in list/set/record/map contexts must NOT
+        //    produce `Grammar` or `Actions` AST nodes (both with and without prelude
+        //    macros so Expander's `eq_belongs_to_conditional_bind_tt` is exercised directly).
+        for (label, src) in [
+            (
+                "list if-let bare tuple",
+                "[if-let a, b = grammar do token f { :a 1 } end]",
+            ),
+            (
+                "list second elem if-let bare tuple",
+                "[1, if-let a, b = grammar do token f { :a 1 } end]",
+            ),
+            (
+                "set if-let bare tuple",
+                "#{ if-let a, b = grammar do token f { :a 1 } end }",
+            ),
+            (
+                "list when-match bare tuple",
+                "[when-match a, b = grammar do token f { :a 1 } end]",
+            ),
+            (
+                "record field if-let bare tuple",
+                "Rec { k = if-let a, b = grammar do token f { :a 1 } end }",
+            ),
+            (
+                "list if-let bare tuple actions",
+                "[if-let a, b = actions A for G do 1 end]",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            assert!(
+                !toks
+                    .item
+                    .iter()
+                    .any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
+                "lexer must not enter grammar mode for {label}"
+            );
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree.clone(), &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                !dbg.contains("RegexProgram") && !dbg.contains("\"lit:sym<int>\""),
+                "parser must not produce compiled grammar/actions AST for {label}, got: {dbg}"
+            );
+        }
+
+        // Verify `Expander::eq_belongs_to_conditional_bind_tt` directly in list/set/brace
+        // contexts (even when `if-let` is shadowed so it is not expanded first): inner
+        // `when` macro must still expand instead of being skipped as a grammar block.
+        let mut when_only_env = crate::compiler::expand::MacroModule::default();
+        if let Some(when_macro) = prelude_macros.macros.get("when") {
+            when_only_env
+                .macros
+                .insert("when".to_string(), when_macro.clone());
+        }
+        for (label, src) in [
+            (
+                "shadowed list if-let",
+                "[if-let a, b = grammar do when true do 1 end end]",
+            ),
+            (
+                "shadowed brace if-let",
+                "Rec { k = if-let a, b = grammar do when true do 1 end end }",
+            ),
+            (
+                "shadowed set if-let",
+                "#{ if-let a, b = grammar do when true do 1 end end }",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &when_only_env)
+                .unwrap_or_else(|e| panic!("when-only expand failed for {label}: {e}"));
+            let exp_dbg = format!("{:?}", expanded);
+            assert!(
+                exp_dbg.contains("Iden(\"if\")"),
+                "expander must not treat `{label}` as a grammar block, got: {exp_dbg}"
+            );
+        }
+
+        // Verify `Parser::eq_belongs_to_conditional_bind_tt` directly across
+        // bare-tuple commas, non-start `if-let`, zero-token `(if-let, x = ...)`,
+        // `if-let if-let =`, `else,`, and completed sibling `if-let` expressions.
+        for (label, src, expected) in [
+            ("bare tuple if-let", "if-let a, b =", true),
+            ("bare tuple when-match", "when-match a, b =", true),
+            ("double if-let pat", "if-let if-let =", true),
+            ("fn param if-let", "f if-let y =", false),
+            ("ctor pat if-let", "Pair if-let y =", false),
+            ("zero-token comma if-let", "if-let, x =", false),
+            ("zero-token eq if-let", "if-let =", false),
+            ("zero-token ascription if-let", "if-let :: Int, x =", false),
+            ("else comma break", "if-let a else, x =", false),
+            (
+                "sibling after completed if-let",
+                "if-let a, b = 1 do 2 end, x =",
+                false,
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let line = match &tree.item {
+                TokenTree::Block(lines) => &lines[0].item,
+                other => panic!("expected block for {label}, got {other:?}"),
+            };
+            assert_eq!(
+                Parser::eq_belongs_to_conditional_bind_tt(line),
+                expected,
+                "unexpected `eq_belongs_to_conditional_bind_tt` result for {label}: `{src}`"
+            );
+        }
+
+        // 2. [A6-H3 / B6-L1] Non-start `if-let`, zero-token `(if-let, x = ...)`,
+        //    sibling list item after completed `if-let`, and continuation-head
+        //    multiline `grammar`/`actions` headers MUST parse as real grammars/actions.
+        for (label, src) in [
+            (
+                "fn param if-let grammar",
+                "f if-let y = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            ),
+            (
+                "ctor as-pat if-let grammar",
+                "Pair if-let as p = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            ),
+            (
+                "ctor tuple-pat if-let grammar",
+                "Pair if-let, y = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            ),
+            (
+                "paren zero-token comma if-let grammar",
+                "(if-let, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend)",
+            ),
+            (
+                "list sibling after completed if-let",
+                "[if-let a, b = 1 do 2 end, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend]",
+            ),
+            (
+                "multiline grammar and",
+                "grammar\nand do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                dbg.contains("RegexProgram") && dbg.contains("ascii: true"),
+                "expected compiled `:a` grammar AST for {label}, got: {dbg}"
+            );
+        }
+
+        for (label, src) in [
+            (
+                "fn param if-let actions",
+                "grammar G do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\nf if-let y = actions A for G do\n    lit:sym<int> = ctx -> 1\nend",
+            ),
+            (
+                "multiline actions with for G",
+                "grammar G do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\nactions\nwith for G do\n    lit:sym<int> = ctx -> 1\nend",
+            ),
+            (
+                "multiline actions A for with",
+                "grammar with do\n    proto token lit { <*> }\n    multi token lit:sym<int> { \\d+ }\nend\nactions A for\nwith do\n    lit:sym<int> = ctx -> 1\nend",
+            ),
+        ] {
+            let toks = Lexer::lex(Source::source(src))
+                .unwrap_or_else(|e| panic!("lex failed for {label}: {e}"));
+            assert!(
+                toks.item
+                    .iter()
+                    .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+                "lexer must enter actions mode for {label}"
+            );
+            let tree = Reader::read(toks)
+                .unwrap_or_else(|e| panic!("read failed for {label}: {e}"));
+            let (expanded, _) = Expander::expand_with_env(tree, &prelude_macros)
+                .unwrap_or_else(|e| panic!("expand failed for {label}: {e}"));
+            let (ast, _) = Parser::parse(expanded)
+                .unwrap_or_else(|e| panic!("parse failed for {label}: {e}"));
+            let dbg = format!("{:?}", ast);
+            assert!(
+                dbg.contains("\"lit:sym<int>\""),
+                "expected compiled actions AST with `lit:sym<int>` handler for {label}, got: {dbg}"
+            );
         }
     }
 }

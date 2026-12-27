@@ -340,20 +340,108 @@ impl DiscardTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrammarHeaderState {
+    None,
+    AfterGrammar,
+    AfterGrammarDollar,
+    AfterGrammarName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionsHeaderState {
+    None,
+    AfterActions,
+    AfterName,
+    AfterFor,
+    AfterTarget,
+    AfterTargetDot,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CondBindState {
+    #[default]
+    None,
+    /// Immediately after surviving `if-let` / `when-match` (0 surviving pattern tokens yet).
+    JustSawKw,
+    /// Reading pattern tokens after `if-let` / `when-match` (>= 1 surviving pattern token).
+    InPat,
+    /// Immediately after surviving `else` or non-opening `do` inside `JustSawKw`/`InPat`
+    /// (if next surviving token is `=` or `::`, it was a field/binding name; otherwise clears).
+    InPatAfterBreakKw,
+}
+
+impl CondBindState {
+    #[inline]
+    fn on_other(&mut self) {
+        *self = match *self {
+            Self::JustSawKw | Self::InPat => Self::InPat,
+            Self::None | Self::InPatAfterBreakKw => Self::None,
+        };
+    }
+
+    #[inline]
+    fn on_cond_bind_kw(&mut self, allowed_at_start: bool) {
+        *self = match *self {
+            Self::None | Self::InPatAfterBreakKw => {
+                if allowed_at_start {
+                    Self::JustSawKw
+                } else {
+                    Self::None
+                }
+            }
+            Self::JustSawKw | Self::InPat => Self::InPat,
+        };
+    }
+
+    #[inline]
+    fn on_comma(&mut self) {
+        *self = match *self {
+            Self::InPat => Self::InPat,
+            Self::None | Self::JustSawKw | Self::InPatAfterBreakKw => Self::None,
+        };
+    }
+
+    #[inline]
+    fn on_break_kw(&mut self) {
+        *self = match *self {
+            Self::JustSawKw | Self::InPat => Self::InPatAfterBreakKw,
+            Self::None | Self::InPatAfterBreakKw => Self::None,
+        };
+    }
+
+    #[inline]
+    fn on_eq(&mut self) -> bool {
+        let was_cond_bind = matches!(*self, Self::InPat | Self::InPatAfterBreakKw);
+        *self = Self::None;
+        was_cond_bind
+    }
+
+    #[inline]
+    fn on_ascription(&mut self) {
+        *self = match *self {
+            Self::InPat | Self::InPatAfterBreakKw => Self::InPat,
+            Self::None | Self::JustSawKw => Self::None,
+        };
+    }
+}
+
 /// Incremental O(1)-per-token state tracked per active delimiter frame (plus the
 /// root depth-0 frame) for `if-let`/`when-match` conditional binds, `Token::Sep`
-/// line continuation, map-key literal entry starts, and nominal `Label { ... }`
-/// opener detection across arbitrary-length `#_` discards.
+/// line continuation, map-key literal entry starts, `grammar`/`actions` header
+/// recognition, surviving `.` tracking, and nominal `Label { ... }` opener
+/// detection across arbitrary-length `#_` discards.
 #[derive(Debug, Clone, Copy)]
 struct FrameState {
-    in_cond_bind_pat: bool,
+    cond_bind: CondBindState,
     last_eq_was_cond_bind: bool,
     last_sig_was_label: bool,
     after_splitting_sep: bool,
+    last_non_sep_was_after_dot: bool,
+    grammar_hdr: GrammarHeaderState,
+    actions_hdr: ActionsHeaderState,
     last_non_sep_idx: Option<usize>,
-    last_sep_prev_non_sep_idx: Option<usize>,
     last_brace_key_lit_idx: Option<usize>,
-    last_discard_tok_idx: Option<usize>,
     discard: DiscardTracker,
 }
 
@@ -361,14 +449,15 @@ impl FrameState {
     #[inline]
     const fn new() -> Self {
         Self {
-            in_cond_bind_pat: false,
+            cond_bind: CondBindState::None,
             last_eq_was_cond_bind: false,
             last_sig_was_label: false,
             after_splitting_sep: false,
+            last_non_sep_was_after_dot: false,
+            grammar_hdr: GrammarHeaderState::None,
+            actions_hdr: ActionsHeaderState::None,
             last_non_sep_idx: None,
-            last_sep_prev_non_sep_idx: None,
             last_brace_key_lit_idx: None,
-            last_discard_tok_idx: None,
             discard: DiscardTracker::new(),
         }
     }
@@ -637,33 +726,36 @@ impl Lexer {
         let first_byte = self.source.contents.as_bytes()[self.index];
 
         if self.in_grammar_body() {
-            if let Some(flags_kind) =
-                looks_like_grammar_flags(&self.source.contents[self.index..self.end])
-            {
-                if self.at_grammar_stmt_start() {
-                    match flags_kind {
-                        GrammarFlagsLookahead::Set => {
-                            self.lex_grammar_flags()?;
+            if self.can_be_stmt_start_fast(true) {
+                if let Some(flags_kind) =
+                    looks_like_grammar_flags(&self.source.contents[self.index..self.end])
+                {
+                    if self.at_grammar_stmt_start() {
+                        match flags_kind {
+                            GrammarFlagsLookahead::Set => {
+                                self.lex_grammar_flags()?;
+                            }
+                            GrammarFlagsLookahead::DiscardBetween => {
+                                let after_flags = self.index + 5;
+                                let discard_pos =
+                                    skip_non_nl_ws(&self.source.contents, after_flags, self.end);
+                                return Err(Syntax::error(
+                                    "Unexpected `#_` between `flags` and `#{...}` in `grammar` block",
+                                    &Span::new(&self.source, discard_pos, 2),
+                                ));
+                            }
                         }
-                        GrammarFlagsLookahead::DiscardBetween => {
-                            let after_flags = self.index + 5;
-                            let discard_pos =
-                                skip_non_nl_ws(&self.source.contents, after_flags, self.end);
-                            return Err(Syntax::error(
-                                "Unexpected `#_` between `flags` and `#{...}` in `grammar` block",
-                                &Span::new(&self.source, discard_pos, 2),
-                            ));
-                        }
+                        return Ok(LexStep::Handled);
                     }
+                } else if looks_like_grammar_rule(&self.source.contents[self.index..self.end])
+                    && self.at_grammar_stmt_start()
+                {
+                    self.lex_grammar_rule()?;
                     return Ok(LexStep::Handled);
                 }
-            } else if looks_like_grammar_rule(&self.source.contents[self.index..self.end])
-                && self.at_grammar_stmt_start()
-            {
-                self.lex_grammar_rule()?;
-                return Ok(LexStep::Handled);
             }
         } else if self.in_actions_body()
+            && self.can_be_stmt_start_fast(false)
             && looks_like_actions_sym_name(&self.source.contents[self.index..self.end])
             && self.at_grammar_stmt_start()
         {
@@ -960,16 +1052,26 @@ impl Lexer {
         self.delim_stack.last_mut().map(|f| &mut f.delim)
     }
 
-    /// Returns `true` when `self.tokens[tok_idx]` causes `Reader::block` or
-    /// `Reader::list` to continue the logical line across a following `Token::Sep`.
+    /// Returns `true` when the most recent surviving non-`Sep` token in the
+    /// current delimiter frame is `.` (which always continues lines across
+    /// `Token::Sep` and ignores `#_` discards).
+    #[inline]
+    fn prev_surviving_is_dot(&self) -> bool {
+        self.current_frame()
+            .last_non_sep_idx
+            .is_some_and(|i| matches!(&self.tokens[i].item, Token::Op(op, _) if op == "."))
+    }
+
+    /// Returns `true` when `self.tokens[tok_idx]` (the current frame's latest
+    /// surviving non-`Sep` token) causes `Reader::block` or `Reader::list` to
+    /// continue the logical line across a following `Token::Sep`.
     #[inline]
     fn is_line_continuing_token(&self, tok_idx: usize, in_brace: bool) -> bool {
         match &self.tokens[tok_idx].item {
             Token::Op(op, _) => !(in_brace && op == ","),
             Token::Iden(kw) => {
-                let prev_is_dot = tok_idx > 0
-                    && matches!(&self.tokens[tok_idx - 1].item, Token::Op(op, _) if op == ".");
-                !prev_is_dot && matches!(kw.as_str(), "if" | "and" | "or" | "with")
+                !self.current_frame().last_non_sep_was_after_dot
+                    && matches!(kw.as_str(), "if" | "and" | "or" | "with")
             }
             _ => false,
         }
@@ -1042,13 +1144,33 @@ impl Lexer {
         (idx, prev_do_depth)
     }
 
+    /// O(1) read-only pre-filter checked before scanning line lookaheads for
+    /// `flags #{...}`, grammar rules, or `actions` `:sym` names so each
+    /// lookahead runs at most once per logical line.
+    #[inline]
+    fn can_be_stmt_start_fast(&self, is_grammar: bool) -> bool {
+        let state = if is_grammar {
+            self.grammar_frames.last().map(|f| f.line)
+        } else {
+            self.actions_frames.last().map(|f| f.line)
+        };
+        let Some(state) = state else {
+            return false;
+        };
+        if state.is_poisoned() {
+            return false;
+        }
+        if state.stmt_start >= self.tokens.len() {
+            return true;
+        }
+        !(state.in_pending_discard()
+            || (state.line_non_empty
+                && (!state.after_sep || state.after_op || state.after_kw_cont)))
+    }
+
     fn at_grammar_stmt_start(&mut self) -> bool {
         let Some((is_grammar, state)) = self.active_line_state() else {
-            return match self.tokens.last().map(|t| &t.item) {
-                None | Some(Token::Sep) => true,
-                Some(Token::Iden(s)) => s == "do",
-                _ => false,
-            };
+            return false;
         };
         if state.is_poisoned() {
             return false;
@@ -1101,14 +1223,21 @@ impl Lexer {
             let is_lit = matches!(self.tokens[idx].item, Token::Lit(_));
             let is_label = matches!(self.tokens[idx].item, Token::Label(_));
             let at_brace_entry_start = is_lit && self.is_at_brace_entry_start();
+            let prev_is_dot = self.prev_surviving_is_dot();
             let frame = self.current_frame_mut();
             if frame.discard.on_atom() {
-                frame.last_discard_tok_idx = Some(idx);
                 true
             } else {
                 if at_brace_entry_start {
                     frame.last_brace_key_lit_idx = Some(idx);
                 }
+                if frame.after_splitting_sep {
+                    frame.cond_bind = CondBindState::None;
+                }
+                frame.cond_bind.on_other();
+                frame.last_non_sep_was_after_dot = prev_is_dot;
+                frame.grammar_hdr = GrammarHeaderState::None;
+                frame.actions_hdr = ActionsHeaderState::None;
                 frame.last_sig_was_label = is_label;
                 frame.after_splitting_sep = false;
                 frame.last_non_sep_idx = Some(idx);
@@ -1131,127 +1260,152 @@ impl Lexer {
         }
     }
 
+    /// Returns `true` when the surviving tokens preceding `grammar` (or
+    /// `actions`) in the current delimiter frame place the header in a valid
+    /// expression-start position, using only O(1) surviving [`FrameState`]
+    /// latches (immune to intervening `#_` discards and newlines).
     #[inline]
-    fn classify_prev_for_grammar_header(&self, idx: usize, allow_map_lit: bool) -> bool {
-        let toks = self.tokens.as_slice();
-        match &toks[idx].item {
-            Token::Open(_) => true,
+    fn prev_surviving_allows_grammar_header(&self) -> bool {
+        let frame = self.current_frame();
+        if frame.after_splitting_sep {
+            return true;
+        }
+        let Some(idx) = frame.last_non_sep_idx else {
+            return true;
+        };
+        match &self.tokens[idx].item {
             Token::Op(op, _) => match op.as_str() {
-                "=" => !self.current_frame().last_eq_was_cond_bind,
+                "=" => !frame.last_eq_was_cond_bind,
                 ":=" | "->" | "=>" | "," | ".." => true,
                 _ => false,
             },
             Token::Iden(kw) => {
-                let prev_prev_is_dot = idx > 0
-                    && matches!(&toks[idx - 1].item, Token::Op(op, _) if op == ".");
-                !prev_prev_is_dot && matches!(kw.as_str(), "do" | "else" | "defer")
+                !frame.last_non_sep_was_after_dot
+                    && matches!(kw.as_str(), "do" | "else" | "defer")
             }
-            Token::Lit(_) if allow_map_lit => {
-                self.current_frame().last_brace_key_lit_idx == Some(idx)
-            }
+            Token::Lit(_) => frame.last_brace_key_lit_idx == Some(idx),
             _ => false,
         }
     }
 
-    /// Inspects tokens immediately preceding `do` to detect a `grammar [Name]`
-    /// header at a valid expression-start position in O(1) time (excluding
-    /// field accesses such as `obj.grammar do`, conditional/scrutinee heads
-    /// such as `if grammar do` or `match grammar do`, `if-let`/`when-match`
-    /// bindings, line-continued operators/keywords, and call arguments such as
-    /// `f grammar do`).
-    fn is_grammar_header(&self) -> bool {
-        let toks = self.tokens.as_slice();
-        if toks.is_empty() {
-            return false;
-        }
-        let kw_idx = if matches!(&toks[toks.len() - 1].item, Token::Iden(k) if k == "grammar") {
-            toks.len() - 1
-        } else if toks.len() >= 2
-            && matches!(toks[toks.len() - 1].item, Token::Label(_) | Token::Iden(_))
-            && matches!(&toks[toks.len() - 2].item, Token::Iden(k) if k == "grammar")
-        {
-            toks.len() - 2
-        } else if toks.len() >= 3
-            && matches!(toks[toks.len() - 1].item, Token::Label(_) | Token::Iden(_))
-            && matches!(&toks[toks.len() - 2].item, Token::Op(op, _) if op == "$")
-            && matches!(&toks[toks.len() - 3].item, Token::Iden(k) if k == "grammar")
-        {
-            toks.len() - 3
-        } else {
-            return false;
-        };
-        if self
-            .current_frame()
-            .last_discard_tok_idx
-            .is_some_and(|d| d >= kw_idx)
-        {
-            return false;
-        }
-        let Some(prev_idx) = kw_idx.checked_sub(1) else {
-            return true;
-        };
-        if matches!(toks[prev_idx].item, Token::Sep) {
-            let Some(p) = self.current_frame().last_sep_prev_non_sep_idx else {
-                return true;
-            };
-            if matches!(self.current_delim(), Some(LexDelim::Paren)) {
-                return self.classify_prev_for_grammar_header(p, false);
-            }
-            let in_brace = matches!(
-                self.current_delim(),
-                Some(LexDelim::Curly { .. } | LexDelim::NsCurly)
-            );
-            if self.is_line_continuing_token(p, in_brace) {
-                return self.classify_prev_for_grammar_header(p, false);
-            }
+    /// Returns `true` when the surviving tokens preceding `if-let` or
+    /// `when-match` in the current delimiter frame place the keyword at a valid
+    /// conditional-bind macro-invocation start position, matching `Expander`.
+    #[inline]
+    fn prev_surviving_allows_cond_bind(&self) -> bool {
+        let frame = self.current_frame();
+        if frame.after_splitting_sep {
             return true;
         }
-        self.classify_prev_for_grammar_header(prev_idx, true)
+        let Some(idx) = frame.last_non_sep_idx else {
+            return true;
+        };
+        match &self.tokens[idx].item {
+            Token::Op(op, _) => {
+                !frame.last_non_sep_was_after_dot
+                    && matches!(
+                        op.as_str(),
+                        "=" | ":=" | "->" | "=>" | "::" | "," | ".." | "|>" | "|?>"
+                    )
+            }
+            Token::Iden(kw) => {
+                !frame.last_non_sep_was_after_dot
+                    && matches!(kw.as_str(), "do" | "else" | "defer" | "if" | "match")
+            }
+            Token::Lit(_) => frame.last_brace_key_lit_idx == Some(idx),
+            _ => false,
+        }
     }
 
-    /// Inspects tokens immediately preceding `do` to detect an
-    /// `actions Name for seg(.seg)*` header while rejecting call expressions
-    /// such as `f actions a for b do ... end`.
-    fn is_actions_header(&self) -> bool {
-        let toks = self.tokens.as_slice();
-        if toks.len() < 4 {
-            return false;
-        }
-        let mut idx = toks.len() - 1;
-        if !matches!(toks[idx].item, Token::Label(_) | Token::Iden(_)) {
-            return false;
-        }
-        while idx >= 2
+    /// Checks the surviving per-frame `grammar [Name]` header latch in O(1)
+    /// time (excluding field accesses such as `obj.grammar do`, conditional or
+    /// scrutinee heads such as `if grammar do` or `match grammar do`,
+    /// `if-let`/`when-match` bindings, line-continued operators/keywords,
+    /// discarded tokens, and call arguments such as `f grammar do`).
+    #[inline]
+    fn is_grammar_header(&self) -> bool {
+        let frame = self.current_frame();
+        !frame.after_splitting_sep
             && matches!(
-                &toks[idx - 1].item,
-                Token::Op(op, spacing) if op == "." && (spacing.is_tight() || spacing.is_synthetic())
+                frame.grammar_hdr,
+                GrammarHeaderState::AfterGrammar | GrammarHeaderState::AfterGrammarName
             )
-            && matches!(toks[idx - 2].item, Token::Label(_) | Token::Iden(_))
-        {
-            idx -= 2;
+    }
+
+    /// Checks the surviving per-frame `actions Name for seg(.seg)*` header
+    /// latch in O(1) time while rejecting call expressions such as
+    /// `f actions a for b do ... end`.
+    #[inline]
+    fn is_actions_header(&self) -> bool {
+        let frame = self.current_frame();
+        !frame.after_splitting_sep && frame.actions_hdr == ActionsHeaderState::AfterTarget
+    }
+
+    /// Updates surviving per-frame latches for a non-discarded, non-opener
+    /// `Token::Iden`.
+    #[inline]
+    fn record_surviving_iden(
+        &mut self,
+        s: &str,
+        tok_idx: usize,
+        prev_is_dot: bool,
+        next_is_field_op: bool,
+    ) {
+        let in_list = matches!(self.current_delim(), Some(LexDelim::Other));
+        let continues_line = !prev_is_dot
+            && matches!(s, "and" | "or" | "with")
+            && (in_list || !next_is_field_op);
+        let prev_allows_grammar = self.prev_surviving_allows_grammar_header();
+        let prev_allows_cond_bind = self.prev_surviving_allows_cond_bind();
+        let frame = self.current_frame_mut();
+        if frame.after_splitting_sep && !continues_line {
+            frame.cond_bind = CondBindState::None;
+            frame.grammar_hdr = GrammarHeaderState::None;
+            frame.actions_hdr = ActionsHeaderState::None;
         }
-        if idx < 3 {
-            return false;
+        let next_grammar_hdr = match frame.grammar_hdr {
+            GrammarHeaderState::AfterGrammar | GrammarHeaderState::AfterGrammarDollar => {
+                GrammarHeaderState::AfterGrammarName
+            }
+            GrammarHeaderState::None | GrammarHeaderState::AfterGrammarName => {
+                if s == "grammar" && !prev_is_dot && prev_allows_grammar {
+                    GrammarHeaderState::AfterGrammar
+                } else {
+                    GrammarHeaderState::None
+                }
+            }
+        };
+        let next_actions_hdr = match frame.actions_hdr {
+            ActionsHeaderState::AfterActions => ActionsHeaderState::AfterName,
+            ActionsHeaderState::AfterName if s == "for" => ActionsHeaderState::AfterFor,
+            ActionsHeaderState::AfterFor | ActionsHeaderState::AfterTargetDot => {
+                ActionsHeaderState::AfterTarget
+            }
+            _ => {
+                if s == "actions" && !prev_is_dot && prev_allows_grammar {
+                    ActionsHeaderState::AfterActions
+                } else {
+                    ActionsHeaderState::None
+                }
+            }
+        };
+        if !prev_is_dot {
+            match s {
+                "if-let" | "when-match" => {
+                    frame.cond_bind.on_cond_bind_kw(prev_allows_cond_bind);
+                }
+                "else" | "do" => frame.cond_bind.on_break_kw(),
+                _ => frame.cond_bind.on_other(),
+            }
+        } else {
+            frame.cond_bind.on_other();
         }
-        let kw_for = &toks[idx - 1];
-        let name = &toks[idx - 2];
-        let kw_act = &toks[idx - 3];
-        if !(matches!(&kw_act.item, Token::Iden(k) if k == "actions")
-            && matches!(name.item, Token::Label(_) | Token::Iden(_))
-            && matches!(&kw_for.item, Token::Iden(k) if k == "for"))
-        {
-            return false;
-        }
-        let prev = idx.checked_sub(4).map(|p| &toks[p].item);
-        matches!(prev, None | Some(Token::Sep))
-            || matches!(
-                prev,
-                Some(Token::Iden(k)) if matches!(k.as_str(), "do" | "else")
-            )
-            || matches!(
-                prev,
-                Some(Token::Op(op, _)) if op == "=" || op == "->"
-            )
+        frame.grammar_hdr = next_grammar_hdr;
+        frame.actions_hdr = next_actions_hdr;
+        frame.last_non_sep_was_after_dot = prev_is_dot;
+        frame.last_sig_was_label = false;
+        frame.after_splitting_sep = false;
+        frame.last_non_sep_idx = Some(tok_idx);
     }
 
     /// Returns `true` in O(1) time when an opening `{` begins a nominal record
@@ -1278,12 +1432,19 @@ impl Lexer {
             Token::Open(delim) => {
                 let is_curly = matches!(delim, Delim::Curly);
                 let is_nominal = is_curly && self.is_nominal_curly_opener();
+                let prev_is_dot = self.prev_surviving_is_dot();
                 let was_discarded = {
                     let frame = self.current_frame_mut();
                     if frame.discard.on_group(is_curly) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
                         true
                     } else {
+                        if frame.after_splitting_sep {
+                            frame.cond_bind = CondBindState::None;
+                        }
+                        frame.cond_bind.on_other();
+                        frame.last_non_sep_was_after_dot = prev_is_dot;
+                        frame.grammar_hdr = GrammarHeaderState::None;
+                        frame.actions_hdr = ActionsHeaderState::None;
                         frame.last_sig_was_label = false;
                         frame.after_splitting_sep = false;
                         frame.last_non_sep_idx = Some(tok_idx);
@@ -1338,10 +1499,11 @@ impl Lexer {
                     )
                 ) {
                     let closed = self.delim_stack.pop().unwrap();
-                    if closed.was_discarded {
-                        self.current_frame_mut().last_discard_tok_idx = Some(tok_idx);
-                    } else {
+                    if !closed.was_discarded {
                         let frame = self.current_frame_mut();
+                        frame.last_non_sep_was_after_dot = false;
+                        frame.grammar_hdr = GrammarHeaderState::None;
+                        frame.actions_hdr = ActionsHeaderState::None;
                         frame.last_sig_was_label = false;
                         frame.after_splitting_sep = false;
                         frame.last_non_sep_idx = Some(tok_idx);
@@ -1350,10 +1512,16 @@ impl Lexer {
                         }
                     }
                 } else {
+                    let prev_is_dot = self.prev_surviving_is_dot();
                     let frame = self.current_frame_mut();
-                    if frame.discard.on_token(&tok.item) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
-                    } else {
+                    if !frame.discard.on_token(&tok.item) {
+                        if frame.after_splitting_sep {
+                            frame.cond_bind = CondBindState::None;
+                        }
+                        frame.cond_bind.on_other();
+                        frame.last_non_sep_was_after_dot = prev_is_dot;
+                        frame.grammar_hdr = GrammarHeaderState::None;
+                        frame.actions_hdr = ActionsHeaderState::None;
                         frame.last_sig_was_label = false;
                         frame.after_splitting_sep = false;
                         frame.last_non_sep_idx = Some(tok_idx);
@@ -1366,53 +1534,73 @@ impl Lexer {
                     self.current_delim(),
                     Some(LexDelim::Curly { .. } | LexDelim::NsCurly)
                 );
-                let consumed = {
-                    let frame = self.current_frame_mut();
-                    if frame.discard.on_token(&tok.item) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
-                        true
-                    } else {
-                        false
-                    }
-                };
+                let consumed = self.current_frame_mut().discard.on_token(&tok.item);
                 if !consumed {
                     let prev_non_sep = self.current_frame().last_non_sep_idx;
                     let continues_line = in_paren
                         || prev_non_sep
                             .is_some_and(|p| self.is_line_continuing_token(p, in_brace));
                     let frame = self.current_frame_mut();
-                    frame.last_sep_prev_non_sep_idx = prev_non_sep;
                     frame.after_splitting_sep = !continues_line;
                     if !in_paren {
                         frame.last_sig_was_label = false;
-                    }
-                    if !continues_line {
-                        frame.in_cond_bind_pat = false;
                     }
                 }
                 if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
                     tracker.on_sep();
                 }
             }
-            Token::Op(op, _) => {
+            Token::Op(op, spacing) => {
+                let prev_is_dot = self.prev_surviving_is_dot();
+                let in_list = matches!(self.current_delim(), Some(LexDelim::Other));
+                let op_starts_new_line = (!in_list && op == "@")
+                    || matches!(op.as_str(), "$" | "..$" | "$$" | ".." | "->")
+                    || (matches!(op.as_str(), "-" | "+" | ".") && spacing.is_prefix());
                 let consumed = {
                     let frame = self.current_frame_mut();
                     if frame.discard.on_token(&tok.item) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
                         true
                     } else {
+                        if frame.after_splitting_sep && op_starts_new_line {
+                            frame.cond_bind = CondBindState::None;
+                            frame.grammar_hdr = GrammarHeaderState::None;
+                            frame.actions_hdr = ActionsHeaderState::None;
+                        }
+                        frame.grammar_hdr = if op == "$"
+                            && frame.grammar_hdr == GrammarHeaderState::AfterGrammar
+                        {
+                            GrammarHeaderState::AfterGrammarDollar
+                        } else {
+                            GrammarHeaderState::None
+                        };
+                        frame.actions_hdr = if op == "."
+                            && (spacing.is_tight() || spacing.is_synthetic())
+                            && frame.actions_hdr == ActionsHeaderState::AfterTarget
+                        {
+                            ActionsHeaderState::AfterTargetDot
+                        } else {
+                            ActionsHeaderState::None
+                        };
+                        frame.last_non_sep_was_after_dot = prev_is_dot;
                         frame.last_sig_was_label = false;
                         frame.after_splitting_sep = false;
                         frame.last_non_sep_idx = Some(tok_idx);
                         match op.as_str() {
                             "=" => {
-                                frame.last_eq_was_cond_bind = frame.in_cond_bind_pat;
-                                frame.in_cond_bind_pat = false;
+                                frame.last_eq_was_cond_bind = frame.cond_bind.on_eq();
                             }
-                            ":=" | "->" | "=>" | "," => {
-                                frame.in_cond_bind_pat = false;
+                            "::" => {
+                                frame.cond_bind.on_ascription();
                             }
-                            _ => {}
+                            ":=" | "->" | "=>" => {
+                                frame.cond_bind = CondBindState::None;
+                            }
+                            "," => {
+                                frame.cond_bind.on_comma();
+                            }
+                            _ => {
+                                frame.cond_bind.on_other();
+                            }
                         }
                         false
                     }
@@ -1424,12 +1612,33 @@ impl Lexer {
                 }
             }
             Token::Label(_) => {
+                let prev_is_dot = self.prev_surviving_is_dot();
                 let consumed = {
                     let frame = self.current_frame_mut();
                     if frame.discard.on_token(&tok.item) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
                         true
                     } else {
+                        if frame.after_splitting_sep {
+                            frame.cond_bind = CondBindState::None;
+                            frame.grammar_hdr = GrammarHeaderState::None;
+                            frame.actions_hdr = ActionsHeaderState::None;
+                        }
+                        frame.cond_bind.on_other();
+                        frame.grammar_hdr = match frame.grammar_hdr {
+                            GrammarHeaderState::AfterGrammar
+                            | GrammarHeaderState::AfterGrammarDollar => {
+                                GrammarHeaderState::AfterGrammarName
+                            }
+                            _ => GrammarHeaderState::None,
+                        };
+                        frame.actions_hdr = match frame.actions_hdr {
+                            ActionsHeaderState::AfterActions => ActionsHeaderState::AfterName,
+                            ActionsHeaderState::AfterFor | ActionsHeaderState::AfterTargetDot => {
+                                ActionsHeaderState::AfterTarget
+                            }
+                            _ => ActionsHeaderState::None,
+                        };
+                        frame.last_non_sep_was_after_dot = prev_is_dot;
                         frame.last_sig_was_label = true;
                         frame.after_splitting_sep = false;
                         frame.last_non_sep_idx = Some(tok_idx);
@@ -1444,15 +1653,22 @@ impl Lexer {
             }
             Token::Lit(_) => {
                 let at_brace_entry_start = self.is_at_brace_entry_start();
+                let prev_is_dot = self.prev_surviving_is_dot();
                 let consumed = {
                     let frame = self.current_frame_mut();
                     if frame.discard.on_token(&tok.item) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
                         true
                     } else {
                         if at_brace_entry_start {
                             frame.last_brace_key_lit_idx = Some(tok_idx);
                         }
+                        if frame.after_splitting_sep {
+                            frame.cond_bind = CondBindState::None;
+                        }
+                        frame.cond_bind.on_other();
+                        frame.last_non_sep_was_after_dot = prev_is_dot;
+                        frame.grammar_hdr = GrammarHeaderState::None;
+                        frame.actions_hdr = ActionsHeaderState::None;
                         frame.last_sig_was_label = false;
                         frame.after_splitting_sep = false;
                         frame.last_non_sep_idx = Some(tok_idx);
@@ -1466,32 +1682,47 @@ impl Lexer {
                 }
             }
             Token::Discard => {
-                let frame = self.current_frame_mut();
-                let _ = frame.discard.on_token(&tok.item);
-                frame.last_discard_tok_idx = Some(tok_idx);
+                let _ = self.current_frame_mut().discard.on_token(&tok.item);
             }
             Token::Iden(s) => {
+                // Consume discarded `.field` targets (`#_.do`, `#_ x.do`,
+                // `#_.end`, `#_ x.end`) before checking `do`/`end` delimiters.
+                if matches!(
+                    self.current_frame().discard.discard_phase,
+                    DiscardPhase::WantDotField | DiscardPhase::AttachDotField
+                ) {
+                    let _ = self.current_frame_mut().discard.on_token(&tok.item);
+                    return;
+                }
                 let is_do_or_end = matches!(s.as_str(), "do" | "end");
-                let in_do_end = matches!(self.current_delim(), Some(LexDelim::DoEnd(_)));
-                let in_pending_discard = self.current_frame().discard.in_pending_discard();
+                let (in_do_end, tracker_active) = match self.current_delim() {
+                    Some(LexDelim::DoEnd(t)) => (true, t.is_active()),
+                    _ => (false, false),
+                };
+                let frame = self.current_frame();
+                let in_pending_discard = frame.discard.in_pending_discard();
+                let needs_cont_kw_lookahead = !in_pending_discard
+                    && matches!(s.as_str(), "and" | "or" | "with")
+                    && frame.after_splitting_sep
+                    && (frame.cond_bind != CondBindState::None
+                        || frame.grammar_hdr != GrammarHeaderState::None
+                        || frame.actions_hdr != ActionsHeaderState::None)
+                    && !matches!(self.current_delim(), Some(LexDelim::Other | LexDelim::Paren));
                 let needs_lookahead = is_do_or_end
-                    || in_do_end
-                    || matches!(s.as_str(), "if-let" | "when-match" | "else");
+                    || (in_do_end && (s == "else" || tracker_active))
+                    || needs_cont_kw_lookahead;
                 if !needs_lookahead {
-                    let frame = self.current_frame_mut();
-                    if frame.discard.on_token(&tok.item) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
-                    } else {
-                        frame.last_sig_was_label = false;
-                        frame.after_splitting_sep = false;
-                        frame.last_non_sep_idx = Some(tok_idx);
+                    if self.current_frame_mut().discard.on_token(&tok.item) {
+                        return;
+                    }
+                    let prev_is_dot = self.prev_surviving_is_dot();
+                    self.record_surviving_iden(s, tok_idx, prev_is_dot, false);
+                    if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
+                        tracker.on_atom();
                     }
                     return;
                 }
-                let prev_is_dot = self
-                    .tokens
-                    .last()
-                    .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "."));
+                let prev_is_dot = self.prev_surviving_is_dot();
                 // Look ahead past horizontal whitespace (and newlines/comments when checking
                 // for closing `}` in curly `do` record puns) to mirror `Reader::is_do_opener` /
                 // `Reader::is_end_closer_at` (`end = ...`, `{ end :: Int }`, `Rec { do }`).
@@ -1538,9 +1769,10 @@ impl Lexer {
                 } else {
                     false
                 };
-                let suppress_do_end =
-                    followed_by_eq || (in_curly && followed_by_ascription) || is_field_pun;
-                if is_do_or_end && !prev_is_dot && !suppress_do_end {
+                let opens_discarded_do = in_pending_discard && s == "do";
+                let suppress_do_end = !in_pending_discard
+                    && (followed_by_eq || (in_curly && followed_by_ascription) || is_field_pun);
+                if opens_discarded_do || (is_do_or_end && !prev_is_dot && !suppress_do_end) {
                     if s == "do" {
                         if !in_pending_discard {
                             let is_chain_do = match self.current_delim_mut() {
@@ -1550,10 +1782,13 @@ impl Lexer {
                             if is_chain_do {
                                 let frame = self.current_frame_mut();
                                 frame.discard.discard_attach = DiscardAttach::None;
+                                frame.last_non_sep_was_after_dot = false;
+                                frame.grammar_hdr = GrammarHeaderState::None;
+                                frame.actions_hdr = ActionsHeaderState::None;
                                 frame.last_sig_was_label = false;
                                 frame.after_splitting_sep = false;
                                 frame.last_non_sep_idx = Some(tok_idx);
-                                frame.in_cond_bind_pat = false;
+                                frame.cond_bind = CondBindState::None;
                                 return;
                             }
                         }
@@ -1562,9 +1797,15 @@ impl Lexer {
                         let was_discarded = {
                             let frame = self.current_frame_mut();
                             if frame.discard.on_group(false) {
-                                frame.last_discard_tok_idx = Some(tok_idx);
                                 true
                             } else {
+                                if frame.after_splitting_sep {
+                                    frame.cond_bind = CondBindState::None;
+                                }
+                                frame.cond_bind.on_other();
+                                frame.last_non_sep_was_after_dot = false;
+                                frame.grammar_hdr = GrammarHeaderState::None;
+                                frame.actions_hdr = ActionsHeaderState::None;
                                 frame.last_sig_was_label = false;
                                 frame.after_splitting_sep = false;
                                 frame.last_non_sep_idx = Some(tok_idx);
@@ -1622,10 +1863,11 @@ impl Lexer {
                             LexDelim::DoEnd(tracker) => tracker.started_with_bar(),
                             _ => false,
                         };
-                        if closed.was_discarded {
-                            self.current_frame_mut().last_discard_tok_idx = Some(tok_idx);
-                        } else {
+                        if !closed.was_discarded {
                             let frame = self.current_frame_mut();
+                            frame.last_non_sep_was_after_dot = false;
+                            frame.grammar_hdr = GrammarHeaderState::None;
+                            frame.actions_hdr = ActionsHeaderState::None;
                             frame.last_sig_was_label = false;
                             frame.after_splitting_sep = false;
                             frame.last_non_sep_idx = Some(tok_idx);
@@ -1636,30 +1878,13 @@ impl Lexer {
                         return;
                     }
                 }
-                let consumed = {
-                    let frame = self.current_frame_mut();
-                    if frame.discard.on_token(&tok.item) {
-                        frame.last_discard_tok_idx = Some(tok_idx);
-                        true
-                    } else {
-                        frame.last_sig_was_label = false;
-                        frame.after_splitting_sep = false;
-                        frame.last_non_sep_idx = Some(tok_idx);
-                        if !prev_is_dot && !followed_by_eq && !followed_by_ascription {
-                            if matches!(s.as_str(), "if-let" | "when-match") {
-                                frame.in_cond_bind_pat = true;
-                            } else if s == "else" {
-                                frame.in_cond_bind_pat = false;
-                            }
-                        }
-                        false
-                    }
-                };
-                if !consumed {
-                    if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
-                        let next_is_field_op = followed_by_eq || followed_by_ascription;
-                        tracker.on_token(&tok.item, prev_is_dot, next_is_field_op);
-                    }
+                if self.current_frame_mut().discard.on_token(&tok.item) {
+                    return;
+                }
+                let next_is_field_op = followed_by_eq || followed_by_ascription;
+                self.record_surviving_iden(s, tok_idx, prev_is_dot, next_is_field_op);
+                if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
+                    tracker.on_token(&tok.item, prev_is_dot, next_is_field_op);
                 }
             }
         }
@@ -3489,6 +3714,20 @@ fn take_ident_len_at(contents: &str, start: usize, end: usize, first: char) -> u
     take_ident_len_from(contents, start, end, first.len_utf8())
 }
 
+#[inline]
+fn bytes_contain_eq_spaced(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(|w| w == b" = ")
+}
+
+#[inline]
+fn bytes_start_with_single_eq_after_ws(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b'=') && !matches!(bytes.get(i + 1), Some(b'=' | b'>'))
+}
+
 fn looks_like_actions_sym_name(rest: &str) -> bool {
     let Some(first_ch) = rest.chars().next() else {
         return false;
@@ -3498,27 +3737,39 @@ fn looks_like_actions_sym_name(rest: &str) -> bool {
     }
     let name_len = take_ident_len_at(rest, 0, rest.len(), first_ch);
     let tail = &rest[name_len..];
-    let after_sym = if let Some(inner) = tail.strip_prefix(":sym<") {
-        let line = inner.split('\n').next().unwrap_or(inner);
-        match line.find('>') {
+    if let Some(inner) = tail.strip_prefix(":sym<") {
+        // `lex_actions_sym_name` enforces a 1,024-byte cap on `:sym<...>`
+        // content, so a valid closing `>` sits within the first 1,025 bytes.
+        let bytes = inner.as_bytes();
+        let scan_limit = bytes.len().min(1_025);
+        let mut line_end = 0usize;
+        let mut gt_idx = None;
+        while line_end < scan_limit {
+            let b = bytes[line_end];
+            if b == b'\n' {
+                break;
+            }
+            if b == b'>' {
+                gt_idx = Some(line_end);
+                break;
+            }
+            line_end += 1;
+        }
+        match gt_idx {
             Some(gt) => {
-                let tail_after = line[gt + 1..].trim_start_matches([' ', '\t']);
-                if tail_after.starts_with('=')
-                    && !tail_after.starts_with("==")
-                    && !tail_after.starts_with("=>")
-                {
+                if bytes_start_with_single_eq_after_ws(&bytes[gt + 1..]) {
                     return true;
                 }
                 // Unterminated `:sym<int = ctx -> ...` where `>` only appeared later inside `->`.
-                return line[..gt].contains(" = ");
+                bytes_contain_eq_spaced(&bytes[..gt])
             }
-            // Still trigger on unterminated `:sym<... = ...` so the lexer
-            // reports a crisp unterminated `:sym<...>` diagnostic.
-            None => return line.contains(" = "),
+            // Still trigger on unterminated `:sym<... = ...` within the bounded
+            // prefix so the lexer reports a crisp unterminated `:sym<...>` diagnostic.
+            None => bytes_contain_eq_spaced(&bytes[..line_end]),
         }
     } else if let Some(inner) = tail.strip_prefix(":sym(") {
         let bytes = inner.as_bytes();
-        let scan_limit = bytes.len().min(2048);
+        let scan_limit = bytes.len().min(2_048);
         let mut i = 0usize;
         let mut in_quote: Option<u8> = None;
         let mut close_idx = None;
@@ -3543,20 +3794,12 @@ fn looks_like_actions_sym_name(rest: &str) -> bool {
             i += 1;
         }
         match close_idx {
-            Some(rp) => {
-                let tail_line = inner[rp + 1..].split('\n').next().unwrap_or("");
-                tail_line
-            }
-            None => {
-                let line = inner.split('\n').next().unwrap_or(inner);
-                return line.contains(" = ");
-            }
+            Some(rp) => bytes_start_with_single_eq_after_ws(&bytes[rp + 1..]),
+            None => bytes_contain_eq_spaced(&bytes[..i]),
         }
     } else {
-        return false;
-    };
-    let after_ws = after_sym.trim_start_matches([' ', '\t']);
-    after_ws.starts_with('=') && !after_ws.starts_with("==") && !after_ws.starts_with("=>")
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5098,7 +5341,7 @@ mod test {
         );
 
         // Nested delimiters inside `if-let` / `when-match` patterns preserve
-        // outer `in_cond_bind_pat` so `= grammar do` does not enter grammar mode.
+        // outer `cond_bind` so `= grammar do` does not enter grammar mode.
         for non_grammar in [
             "if-let Some (a, b) = grammar do\n    token x { :k 1 }\nend\ndo a end",
             "if-let Rec { a = 1 } = grammar do\n    token x { :k 1 }\nend\ndo a end",
@@ -5174,5 +5417,446 @@ mod test {
             })
             .expect("expected compiled rule after long discard in flags");
         assert!(rx.flags().ascii);
+    }
+
+    #[test]
+    fn wave12e_audit_round4_surviving_frame_latches_and_discard_alignment() {
+        // 1. [A4-H1 / B4-H1 / A4-M1 / A4-H2] Non-grammar positions that must NOT
+        //    enter grammar mode (intervening discarded `,`/`=`, surviving `.` across
+        //    newlines/discards, bare tuple patterns, `if-let else =`, `if-let do =`,
+        //    and discarded `grammar` keyword).
+        for non_grammar in [
+            "f #_ , grammar do\n    flags #{:a}\n    token num { :a 1 }\nend",
+            "f #_ , grammar do\n    token num { :k 1 }\nend",
+            "f #_\n , grammar do\n    token num { :k 1 }\nend",
+            "(f\n #_ , grammar do\n    token num { :k 1 }\nend)",
+            "if-let Some x = #_ , grammar do\n    token num { :k 1 }\nend",
+            "f #_ = grammar do\n    token x = 1\nend",
+            "g = #_ grammar do\n    token num { :k 1 }\nend",
+            "#_ . if-let Some x = grammar do\n    token num { :k 1 }\nend",
+            "obj.\nelse grammar do\n    token num { :k 1 }\nend",
+            "obj.\ndefer grammar do\n    token num { :k 1 }\nend",
+            "if-let a, b = grammar do\n    token x { :a 1 }\nend",
+            "when-match a, b = grammar do\n    token x { :a 1 }\nend",
+            "(if-let a, b = grammar do\n    token x { :a 1 }\nend)",
+            "if-let else = grammar do\n    token x { :a 1 }\nend",
+            "if-let do = grammar do\n    token x { :a 1 }\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(non_grammar))
+                .unwrap_or_else(|e| panic!("expected plain lexing for `{non_grammar}`, got: {e}"))
+                .item;
+            assert!(
+                !toks.iter().any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
+                "must NOT enter grammar mode for: {non_grammar}"
+            );
+        }
+
+        // 2. [A4-H1 / B4-H1 / A4-M1 / A4-H2 / B4-M1 / A4-L1] Valid grammar headers
+        //    and surviving-`.` / discard-aligned bodies that MUST enter grammar mode
+        //    and apply `:a` cleanly.
+        for valid_grammar in [
+            "g = #_ \"doc\" grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "x = 1\n#_ \"doc\" grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "x =\n#_ 1 grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "{ :g #_ 1 grammar do\n    flags #{:a}\n    token num { \\d+ }\nend }",
+            "g = #_ (foo) grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "g = grammar #_ 1 do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "g = grammar #_ 1 G #_ 2 do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "obj.\nif\ngrammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "obj.\nif-let x = grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "if-let = grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "Rec { if-let = grammar do\n    flags #{:a}\n    token num { \\d+ }\nend }",
+            // [A4-M1] Surviving `.` across `\n` / `#_` inside grammar spreads and `flags`
+            "grammar G do\n    flags #{ #_ (r.\n do), :a }\n    .. (rec.\n do)\n    .. (rec.#_ 1 do)\n    .. base.\n end\n    token num { \\d+ }\nend",
+            // [B4-M1] Discarded `do = 1\n end`, `{ #_ do :: Int\n end }`, `#_.do`, `#_ x.do`
+            "grammar G do\n    #_ do = 1\n    end\n    #_ { #_ do :: Int\n    end }\n    #_.do\n    #_ x.do\n    #_.end\n    #_ x.end\n    flags #{:a}\n    token num { \\d+ }\nend",
+            // [A4-L1] Discarded `(\n)` inside `else if` chain in discarded `do ... end`
+            "grammar G do\n    #_ do\n        if true do 1 else #_ (\n        ) if true do 2 end\n    end\n    flags #{:a}\n    token num { \\d+ }\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(valid_grammar))
+                .unwrap_or_else(|e| {
+                    panic!("expected valid grammar lexing for `{valid_grammar}`, got: {e}")
+                })
+                .item;
+            let rx = toks
+                .iter()
+                .find_map(|t| match &t.item {
+                    Token::Lit(Lit::Regex(rx)) => Some(rx),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected compiled regex rule for: {valid_grammar}"));
+            assert!(
+                rx.flags().ascii,
+                "expected `:a` flag applied for: {valid_grammar}"
+            );
+        }
+
+        // 3. [A4-M1] `token top { 'a' } #_ . end` MUST close the grammar frame on `end`
+        //    so trailing `token outside { :k 1 }` is NOT lexed as a grammar rule.
+        let close_after_discard_dot = "grammar G do\n    token top { 'a' } #_ . end\ntoken outside { :k 1 }\n";
+        let toks = Lexer::lex(Source::source(close_after_discard_dot))
+            .expect("`token top { 'a' } #_ . end` must close grammar cleanly")
+            .item;
+        let rx_count = toks
+            .iter()
+            .filter(|t| matches!(t.item, Token::Lit(Lit::Regex(_))))
+            .count();
+        assert_eq!(
+            rx_count, 1,
+            "trailing `token outside` after `#_ . end` must not be lexed in grammar mode"
+        );
+
+        // 4. [A4-M1] `ctx.\n end` inside `actions` MUST NOT close the actions frame early.
+        let actions_dot_nl_end = "actions Eval for G do\n    a = ctx -> ctx.\n    end\n    op:sym<+> = _ -> 1\nend\n";
+        let act_toks = Lexer::lex(Source::source(actions_dot_nl_end))
+            .expect("`ctx.\\n end` inside actions must lex cleanly")
+            .item;
+        assert!(
+            act_toks
+                .iter()
+                .any(|t| matches!(&t.item, Token::Iden(s) if s == "op:sym<+>")),
+            "actions frame must remain active after `ctx.\\n end`"
+        );
+    }
+
+    #[test]
+    fn wave12e_audit_round5_actions_linear_and_cond_bind_state_machine() {
+        // 1. [A5-H1] Pathological single-line `:sym<` and `:sym()` repetitions inside
+        //    `actions` must run in strictly linear time via `can_be_stmt_start_fast`.
+        let patho_sym_angle = format!(
+            "actions A for G do\n    {}\nend",
+            "a:sym< ".repeat(4000)
+        );
+        let patho_sym_paren = format!(
+            "actions A for G do\n    {}\nend",
+            "a:sym() ".repeat(4000)
+        );
+
+        #[cfg(feature = "std")]
+        let start_time = std::time::Instant::now();
+
+        let toks_angle = Lexer::lex(Source::source(&patho_sym_angle))
+            .expect("pathological `a:sym< ` line must lex linearly")
+            .item;
+        assert!(!toks_angle.is_empty());
+
+        let toks_paren = Lexer::lex(Source::source(&patho_sym_paren))
+            .expect("pathological `a:sym() ` line must lex linearly")
+            .item;
+        assert!(!toks_paren.is_empty());
+
+        #[cfg(feature = "std")]
+        assert!(
+            start_time.elapsed() < std::time::Duration::from_secs(5),
+            "round 5 linear-time actions lexer suite took {:?} (expected well under 5s)",
+            start_time.elapsed()
+        );
+
+        // Valid `:sym` action bindings still lex as canonicalized identifiers.
+        let valid_actions = Lexer::lex(Source::source(
+            "actions A for G do\n    lit:sym<int> = ctx -> 1\n    op:sym('->') = ctx -> 2\nend",
+        ))
+        .expect("valid actions block must lex cleanly")
+        .item;
+        assert!(valid_actions
+            .iter()
+            .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")));
+        assert!(valid_actions
+            .iter()
+            .any(|t| matches!(&t.item, Token::Iden(s) if s == "op:sym<->>")));
+
+        // 2. [A5-H2 / B5-M1] Multiline `if-let`/`when-match` patterns across `\n=` /
+        //    `\n|` / `\n,` / `\n::` and `else #_ 0 =` must NOT enter grammar mode.
+        for non_grammar in [
+            "if-let Some x\n= grammar do\n    token f { :a 1 }\nend",
+            "when-match Some x\n= grammar do\n    token f { :a 1 }\nend",
+            "if-let (a, b)\n= grammar do\n    token f { :a 1 }\nend",
+            "if-let A\n| B = grammar do\n    token f { :a 1 }\nend",
+            "if-let a\n, b = grammar do\n    token f { :a 1 }\nend",
+            "if-let Some x\n:: Option[Int] = grammar do\n    token f { :a 1 }\nend",
+            "if-let a else #_ 0 = grammar do\n    token f { :a 1 }\nend",
+            "if-let a else #_ 0 :: Any = grammar do\n    token f { :a 1 }\nend",
+            "if-let a else\n= grammar do\n    token f { :a 1 }\nend",
+            "if true do\n    if-let a else #_ 0 = grammar do\n        token f { :a 1 }\n    end\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(non_grammar))
+                .unwrap_or_else(|e| panic!("expected plain lexing for `{non_grammar}`, got: {e}"))
+                .item;
+            assert!(
+                !toks.iter().any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
+                "must NOT enter grammar mode for: {non_grammar}"
+            );
+        }
+
+        // 3. [A5-H3 / B5-M1 / A5-L1] Zero-token `if-let` before `#_ 0 =` / `\n=` /
+        //    `#_ 0 ::`, `else b =`, nominal pun followed by `with =`, and
+        //    `grammar $\n name do ... end` MUST enter grammar mode with `:a`.
+        for valid_grammar in [
+            "if-let #_ 0 = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "Rec { if-let #_ 0 = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
+            "(if-let\n = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend)",
+            "if-let\n= grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "if-let #_ 0 :: { top :: Regex } = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "(if-let #_ 1 :: Any, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend)",
+            "Rec {\n    if-let\n    with = grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end\n}",
+            "if-let a else b = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "macro make-g = [name] -> quote do\n    grammar $\n    name do\n        flags #{:a}\n        token top { \\d+ }\n    end\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(valid_grammar))
+                .unwrap_or_else(|e| {
+                    panic!("expected valid grammar lexing for `{valid_grammar}`, got: {e}")
+                })
+                .item;
+            let rx = toks
+                .iter()
+                .find_map(|t| match &t.item {
+                    Token::Lit(Lit::Regex(rx)) => Some(rx),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected compiled regex rule for: {valid_grammar}"));
+            assert!(
+                rx.flags().ascii,
+                "expected `:a` flag applied for: {valid_grammar}"
+            );
+        }
+
+        // 4. [A5-M1 / B5-M2] Non-header `actions` call arguments must NOT enter actions mode.
+        let non_actions = Lexer::lex(Source::source(
+            "f actions A for G do\n    lit:sym<int> = ctx -> 1\nend",
+        ))
+        .expect("call with `actions` argument must lex as plain tokens")
+        .item;
+        assert!(
+            !non_actions
+                .iter()
+                .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+            "`f actions A for G do ... end` must not enter actions mode"
+        );
+
+        // 5. [B5-L1] `DoEndElseTracker` fast path inside `do ... end` preserves
+        //    `first_tok_is_bar` for non-bar-leading inner blocks before `else if`.
+        let bar_check = Lexer::lex(Source::source(
+            "if true do\n    match do\n        foo\n        | x -> x\n    end\nelse if true do\n    grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end\nend",
+        ))
+        .expect("`else if` after bar-second inner `do` block must lex cleanly")
+        .item;
+        let bar_rx = bar_check
+            .iter()
+            .find_map(|t| match &t.item {
+                Token::Lit(Lit::Regex(rx)) => Some(rx),
+                _ => None,
+            })
+            .expect("expected compiled regex in `else if` branch");
+        assert!(bar_rx.flags().ascii);
+    }
+
+    #[test]
+    fn wave12e_audit_round6_actions_bounds_cond_bind_and_header_sep() {
+        // 1. [A6-H1] Sequential single-line `actions` blocks with `:sym<` / `:sym()` /
+        //    overlong `:sym(` must lex in strictly linear time without scanning to EOF.
+        let patho_angle_seq = "actions A for G do a:sym< end , ".repeat(4000);
+        let patho_paren_seq = "actions A for G do a:sym() end , ".repeat(4000);
+        let patho_long_paren =
+            format!("actions A for G do a:sym({} ) end , ", " ".repeat(2050)).repeat(500);
+
+        #[cfg(feature = "std")]
+        let start_time = std::time::Instant::now();
+
+        assert!(!Lexer::lex(Source::source(&patho_angle_seq))
+            .expect("sequential `a:sym<` actions blocks must lex linearly")
+            .item
+            .is_empty());
+        assert!(!Lexer::lex(Source::source(&patho_paren_seq))
+            .expect("sequential `a:sym()` actions blocks must lex linearly")
+            .item
+            .is_empty());
+        assert!(!Lexer::lex(Source::source(&patho_long_paren))
+            .expect("sequential long `a:sym(...)` actions blocks must lex linearly")
+            .item
+            .is_empty());
+
+        #[cfg(feature = "std")]
+        assert!(
+            start_time.elapsed() < std::time::Duration::from_secs(5),
+            "round 6 linear-time actions lexer suite took {:?} (expected well under 5s)",
+            start_time.elapsed()
+        );
+
+        // Max-length (1024-byte) `:sym<...>` still lexes as a canonicalized identifier,
+        // and multibyte UTF-8 near the 1025/2048 scan caps never panics.
+        let max_sym_body = "x".repeat(1_024);
+        let max_sym_src = format!(
+            "actions A for G do\n    lit:sym<{max_sym_body}> = ctx -> 1\nend"
+        );
+        let max_sym_toks = Lexer::lex(Source::source(&max_sym_src))
+            .expect("1024-byte `:sym<...>` must lex cleanly")
+            .item;
+        let expected_sym_name = format!("lit:sym<{max_sym_body}>");
+        assert!(max_sym_toks
+            .iter()
+            .any(|t| matches!(&t.item, Token::Iden(s) if s == &expected_sym_name)));
+
+        let utf8_angle = format!(
+            "actions A for G do\n    a:sym<{} end\n",
+            "\u{00e9}".repeat(600)
+        );
+        assert!(Lexer::lex(Source::source(&utf8_angle)).is_ok());
+        let utf8_paren = format!(
+            "actions A for G do\n    a:sym({} ) end\n",
+            "\u{00e9}".repeat(1100)
+        );
+        assert!(Lexer::lex(Source::source(&utf8_paren)).is_ok());
+
+        // 2. [A6-H2] Bare tuple patterns in `[...]`, `{...}`, `#:ns{...}`, `#{...}`
+        //    preserve `CondBindState::InPat` across `,` so `grammar` / `actions` RHS
+        //    does NOT enter grammar/actions mode.
+        for non_grammar in [
+            "[if-let a, b = grammar do\n    token f { :a 1 }\nend]",
+            "{ k = if-let a, b = grammar do\n    token f { :a 1 }\nend }",
+            "#:ns{ :k if-let a, b = grammar do\n    token f { :a 1 }\nend }",
+            "[1, if-let a, b = grammar do\n    token f { :a 1 }\nend]",
+            "#{ if-let a, b = grammar do\n    token f { :a 1 }\nend }",
+            "[when-match a, b = grammar do\n    token f { :a 1 }\nend]",
+            "if-let if-let = grammar do\n    token f { :a 1 }\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(non_grammar))
+                .unwrap_or_else(|e| panic!("expected plain lexing for `{non_grammar}`, got: {e}"))
+                .item;
+            assert!(
+                !toks.iter().any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
+                "must NOT enter grammar mode for: {non_grammar}"
+            );
+        }
+
+        let tuple_actions = Lexer::lex(Source::source(
+            "[if-let a, b = actions A for G do\n    lit:sym<int> = ctx -> 1\nend]",
+        ))
+        .expect("`[if-let a, b = actions ...]` must lex cleanly")
+        .item;
+        assert!(
+            !tuple_actions
+                .iter()
+                .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+            "`[if-let a, b = actions ...]` must not enter actions mode"
+        );
+
+        // 3. [A6-H3] Non-start `if-let` (`f if-let y = ...`, `Pair if-let y = ...`),
+        //    zero-token `(if-let, x = ...)`, `if-let a else, x = ...`, and sibling
+        //    element after a completed `if-let` MUST enter grammar/actions mode.
+        for valid_grammar in [
+            "f if-let y = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "Pair if-let y = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "(if-let, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend)",
+            "[if-let, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend]",
+            "if-let a else, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "[if-let a, b = 1 do 2 end, x = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend]",
+        ] {
+            let toks = Lexer::lex(Source::source(valid_grammar))
+                .unwrap_or_else(|e| {
+                    panic!("expected valid grammar lexing for `{valid_grammar}`, got: {e}")
+                })
+                .item;
+            let rx = toks
+                .iter()
+                .find_map(|t| match &t.item {
+                    Token::Lit(Lit::Regex(rx)) => Some(rx),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected compiled regex rule for: {valid_grammar}"));
+            assert!(
+                rx.flags().ascii,
+                "expected `:a` flag applied for: {valid_grammar}"
+            );
+        }
+
+        let fn_actions = Lexer::lex(Source::source(
+            "f if-let y = actions A for G do\n    lit:sym<int> = ctx -> 1\nend",
+        ))
+        .expect("`f if-let y = actions ...` must lex cleanly")
+        .item;
+        assert!(
+            fn_actions
+                .iter()
+                .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+            "`f if-let y = actions A for G do ...` must enter actions mode"
+        );
+
+        // 4. [B6-L1] Deferred `grammar_hdr` / `actions_hdr` clearing across `Token::Sep`
+        //    for continuation-head keywords (`and`, `or`, `with`) while still splitting
+        //    before `do` or non-continuation identifiers/labels.
+        for valid_cont_grammar in [
+            "grammar\nand do\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "grammar\nand\ndo\n    flags #{:a}\n    token top { \\d+ }\nend",
+            "actions\nwith = grammar do\n    flags #{:a}\n    token top { \\d+ }\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(valid_cont_grammar))
+                .unwrap_or_else(|e| {
+                    panic!("expected valid grammar lexing for `{valid_cont_grammar}`, got: {e}")
+                })
+                .item;
+            let rx = toks
+                .iter()
+                .find_map(|t| match &t.item {
+                    Token::Lit(Lit::Regex(rx)) => Some(rx),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("expected compiled regex rule for: {valid_cont_grammar}")
+                });
+            assert!(
+                rx.flags().ascii,
+                "expected `:a` flag applied for: {valid_cont_grammar}"
+            );
+        }
+
+        for valid_cont_actions in [
+            "actions\nwith for G do\n    lit:sym<int> = ctx -> 1\nend",
+            "actions A for\nwith do\n    lit:sym<int> = ctx -> 1\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(valid_cont_actions))
+                .unwrap_or_else(|e| {
+                    panic!("expected valid actions lexing for `{valid_cont_actions}`, got: {e}")
+                })
+                .item;
+            assert!(
+                toks.iter()
+                    .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+                "expected actions mode for: {valid_cont_actions}"
+            );
+        }
+
+        for split_non_grammar in [
+            "grammar G\ndo\n    token f { :a 1 }\nend",
+            "grammar\nG do\n    token f { :a 1 }\nend",
+            "grammar\nfoo do\n    token f { :a 1 }\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(split_non_grammar))
+                .unwrap_or_else(|e| {
+                    panic!("expected plain lexing for `{split_non_grammar}`, got: {e}")
+                })
+                .item;
+            assert!(
+                !toks.iter().any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
+                "split newline must NOT enter grammar mode for: {split_non_grammar}"
+            );
+        }
+
+        for split_non_actions in [
+            "actions A for G\ndo\n    lit:sym<int> = ctx -> 1\nend",
+            "actions\nA for G do\n    lit:sym<int> = ctx -> 1\nend",
+            "actions A for\nG do\n    lit:sym<int> = ctx -> 1\nend",
+        ] {
+            let toks = Lexer::lex(Source::source(split_non_actions))
+                .unwrap_or_else(|e| {
+                    panic!("expected plain lexing for `{split_non_actions}`, got: {e}")
+                })
+                .item;
+            assert!(
+                !toks
+                    .iter()
+                    .any(|t| matches!(&t.item, Token::Iden(s) if s == "lit:sym<int>")),
+                "split newline must NOT enter actions mode for: {split_non_actions}"
+            );
+        }
     }
 }

@@ -3241,6 +3241,1066 @@ end
     }
 }
 
+#[test]
+fn wave12e_pass2_audit_round4_remediation_regressions() {
+    // 1. [A4-H1 / B4-H1] Surviving `GrammarHeaderState` latches across `#_` discards:
+    //    false positives (`f #_ , grammar do ...`, `f #_ = grammar do ...`,
+    //    `if-let Some x = #_ , grammar do ...`) must NOT enter grammar mode, while
+    //    valid grammars separated by `#_` discards (`g = #_ "doc" grammar do`,
+    //    `x = 1\n#_ "doc" grammar do`, `x =\n#_ 1 grammar do`,
+    //    `{ :g #_ 1 grammar do ... }`, `g = #_ (foo) grammar do`,
+    //    `g = grammar #_ 1 do`, `g = grammar #_ 1 G #_ 2 do`) MUST compile with `:a`.
+    let a4h1_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+r-discard-comma-flags = do
+    flags = _ -> ()
+    token = _ -> m -> m
+    num = 0
+    grammar = 1
+    f = g -> blk -> (g, blk)
+    (_, res) = f #_ , grammar do
+        flags #{:a}
+        token num { :a 1 }
+    end
+    match map-get :a res do | Some n -> n | None -> 0 end
+end
+
+r-discard-comma-map = do
+    token = _ -> m -> m
+    num = 0
+    grammar = 1
+    f = g -> blk -> (g, blk)
+    (_, res) = f #_ , grammar do
+        token num { :k 7 }
+    end
+    match map-get :k res do | Some n -> n | None -> 0 end
+end
+
+r-discard-comma-nl = do
+    token = _ -> m -> m
+    num = 0
+    grammar = 1
+    f = g -> blk -> (g, blk)
+    (_, res) = f #_
+    , grammar do
+        token num { :k 8 }
+    end
+    match map-get :k res do | Some n -> n | None -> 0 end
+end
+
+r-discard-comma-paren = do
+    token = _ -> m -> m
+    num = 0
+    grammar = 1
+    f = g -> blk -> (g, blk)
+    (_, res) = (f
+        #_ , grammar do
+            token num { :k 9 }
+        end)
+    match map-get :k res do | Some n -> n | None -> 0 end
+end
+
+r-discard-eq = do
+    grammar = 1
+    f = g -> blk -> g + blk
+    f #_ = grammar do
+        token = 41
+        token
+    end
+end
+
+r-if-let-discard-comma = do
+    token = _ -> m -> m
+    num = 0
+    grammar = Some 10
+    if-let x = #_ , grammar do
+        m = token num { :k 32 }
+        x + (match map-get :k m do | Some n -> n | None -> 0 end)
+    else
+        0
+    end
+end
+
+r-when-match-discard-comma = do
+    token = _ -> m -> m
+    num = 0
+    grammar = Some 11
+    when-match Some x = #_ , grammar do
+        m = token num { :k 31 }
+        x + (match map-get :k m do | Some n -> n | None -> 0 end)
+    else
+        0
+    end
+end
+
+g-doc = #_ "doc" grammar do
+    flags #{:a}
+    token num { \d+ }
+end
+
+x-prev = 1
+#_ "doc" grammar G-After-Nl-Doc do
+    flags #{:a}
+    token num { \d+ }
+end
+
+g-after-eq-nl =
+    #_ 1 grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+
+m-key-discard = { :g #_ 1 grammar do
+    flags #{:a}
+    token num { \d+ }
+end }
+g-from-map = match map-get :g m-key-discard do
+    | Some g -> g
+    | None -> g-doc
+end
+
+g-after-group = #_ (1 + 2) grammar do
+    flags #{:a}
+    token num { \d+ }
+end
+
+g-before-do = grammar #_ 1 do
+    flags #{:a}
+    token num { \d+ }
+end
+
+g-around-name = do
+    grammar #_ 1 Named-Discarded #_ 2 do
+        flags #{:a}
+        token num { \d+ }
+    end
+    Named-Discarded
+end
+
+(
+    r-discard-comma-flags,
+    r-discard-comma-map,
+    r-discard-comma-nl,
+    r-discard-comma-paren,
+    r-discard-eq,
+    r-if-let-discard-comma,
+    r-when-match-discard-comma,
+    is-ok (grammar-parse-result g-doc "num" "12"),
+    is-ok (grammar-parse-result g-doc "num" "\u{0661}"),
+    is-ok (grammar-parse-result G-After-Nl-Doc "num" "12"),
+    is-ok (grammar-parse-result G-After-Nl-Doc "num" "\u{0661}"),
+    is-ok (grammar-parse-result g-after-eq-nl "num" "12"),
+    is-ok (grammar-parse-result g-after-eq-nl "num" "\u{0661}"),
+    is-ok (grammar-parse-result g-from-map "num" "12"),
+    is-ok (grammar-parse-result g-from-map "num" "\u{0661}"),
+    is-ok (grammar-parse-result g-after-group "num" "12"),
+    is-ok (grammar-parse-result g-after-group "num" "\u{0661}"),
+    is-ok (grammar-parse-result g-before-do "num" "12"),
+    is-ok (grammar-parse-result g-before-do "num" "\u{0661}"),
+    is-ok (grammar-parse-result g-around-name "num" "12"),
+    is-ok (grammar-parse-result g-around-name "num" "\u{0661}"),
+)
+"#;
+    assert_eq!(
+        eval_script(a4h1_code),
+        Data::tuple(vec![
+            Data::Integer(1),
+            Data::Integer(7),
+            Data::Integer(8),
+            Data::Integer(9),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+
+    // 2. [A4-M1 / B4-H1 / B4-M1 / A4-L1] Surviving `.` across `#_` / `\n`,
+    //    `token top { 'a' } #_ . end`, `#_ . if-let ...`, `flags #{ #_ (r.\n do), :a }`,
+    //    `.. (rec.#_ 1 do)`, `#_ do = 1\n end`, `{ #_ do :: Int\n end }`, `#_.do`, `#_ x.do`,
+    //    and `SliceStmtChecker::discard_one` top-level `saw_sep` for `#_ (\n )`.
+    let a4m1_b4m1_a4l1_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+base-g = grammar do
+    token b { 'b' }
+end
+record Holder = { do :: { b :: Regex } }
+rec = Holder { do = base-g }
+
+grammar G-Discard-Dot-End do
+    flags #{ #_ (r.
+ do), :a }
+    .. (rec.#_ 1 do)
+    token top { \d+ } #_ . end
+
+r-discard-dot-if-let = do
+    token = _ -> m -> m
+    num = 0
+    grammar = Some 15
+    #_ . if-let x = grammar do
+        m = token num { :k 27 }
+        x + (match map-get :k m do | Some n -> n | None -> 0 end)
+    else
+        0
+    end
+end
+
+grammar G-Discarded-Do-Eq do
+    #_ do = 1
+    end
+    #_ { #_ do :: Int
+    end }
+    #_.do
+    #_ rec.do
+    flags #{:a}
+    token num { \d+ }
+end
+
+m-curly-discard = { #_ do :: Int
+    end
+    :v 99
+}
+r-curly-discard = match map-get :v m-curly-discard do | Some n -> n | None -> 0 end
+
+grammar G-Else-Paren-Nl do
+    #_ do
+        if true do 1 else #_ (
+        ) if true do 2 end
+    end
+    flags #{:a}
+    token num { \d+ }
+end
+
+(
+    is-ok (grammar-parse-result G-Discard-Dot-End "top" "12"),
+    is-ok (grammar-parse-result G-Discard-Dot-End "top" "\u{0661}"),
+    is-ok (grammar-parse-result G-Discard-Dot-End "b" "b"),
+    r-discard-dot-if-let,
+    is-ok (grammar-parse-result G-Discarded-Do-Eq "num" "12"),
+    is-ok (grammar-parse-result G-Discarded-Do-Eq "num" "\u{0661}"),
+    r-curly-discard,
+    is-ok (grammar-parse-result G-Else-Paren-Nl "num" "12"),
+    is-ok (grammar-parse-result G-Else-Paren-Nl "num" "\u{0661}"),
+)
+"#;
+    assert_eq!(
+        eval_script(a4m1_b4m1_a4l1_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Integer(99),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+
+    // 3. [A4-H2] Bare tuple patterns (`if-let a, b = grammar do`, `when-match a, b = grammar do`,
+    //    `(if-let a, b = grammar do ...)`) return `Map`, NOT `Regex`, while
+    //    `Rec { if-let = grammar do flags #{:a}\n token num { \d+ } end }` and
+    //    `if-let = grammar do ... end` (even with `macro flags = ...` in scope)
+    //    treat `if-let =` as a field/variable binding and compile the grammar with `:a`.
+    let a4h2_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+r-if-let-tuple = do
+    token = _ -> m -> m
+    x = 0
+    grammar = Some (10, 32)
+    m = if-let a, b = grammar do
+        token x { :a (a + b) }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-when-match-tuple = do
+    token = _ -> m -> m
+    x = 0
+    grammar = (Some 12, 30)
+    m = when-match Some a, b = grammar do
+        token x { :a (a + b) }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-paren-if-let-tuple = do
+    token = _ -> m -> m
+    x = 0
+    grammar = Some (20, 22)
+    m = (if-let a, b = grammar do
+        token x { :a (a + b) }
+    else
+        { :a 0 }
+    end)
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+record Do-Box = { do :: Int }
+
+r-if-let-do-pat = do
+    token = _ -> m -> m
+    x = 0
+    grammar = Some 42
+    m = if-let do = grammar do
+        token x { :a (Do-Box { do }).do }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+record If-Let-Field = { if-let :: { num :: Regex } }
+record If-Let-Pun-Sibling = { if-let :: Int, g :: { num :: Regex } }
+
+(r-rec-asc, r-rec-uni, r-var-asc, r-var-uni, r-pun-asc, r-pun-uni) = do
+    macro flags = [_] -> quote do 999 end
+    rec = If-Let-Field {
+        if-let = grammar do
+            flags #{:a}
+            token num { \d+ }
+        end
+    }
+    if-let = grammar do
+        flags #{:a}
+        token num { \d+ }
+    end
+    sib = (-> do
+        if-let = 1
+        If-Let-Pun-Sibling {
+            if-let,
+            g = grammar do
+                flags #{:a}
+                token num { \d+ }
+            end
+        }
+    end) ()
+    (
+        is-ok (grammar-parse-result rec.if-let "num" "12"),
+        is-ok (grammar-parse-result rec.if-let "num" "\u{0661}"),
+        is-ok (grammar-parse-result if-let "num" "12"),
+        is-ok (grammar-parse-result if-let "num" "\u{0661}"),
+        is-ok (grammar-parse-result sib.g "num" "12"),
+        is-ok (grammar-parse-result sib.g "num" "\u{0661}"),
+    )
+end
+
+(
+    r-if-let-tuple,
+    r-when-match-tuple,
+    r-paren-if-let-tuple,
+    r-if-let-do-pat,
+    r-rec-asc,
+    r-rec-uni,
+    r-var-asc,
+    r-var-uni,
+    r-pun-asc,
+    r-pun-uni,
+)
+"#;
+    assert_eq!(
+        eval_script(a4h2_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+
+    // 4. [B4-M2] Trailing `grammar do ... end` after an already-expanded head macro
+    //    must NOT be misclassified as a leading grammar block in form, block, or list
+    //    contexts, while a comma after a head macro in a list still allows a grammar.
+    let b4m2_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+f :: Int -> (Int | ()) -> Int
+f = g -> blk -> g + (if is-int blk do blk else 0 end)
+grammar = 0
+
+r-form = (if-let h = Some f do h else f end grammar do when true do 42 end end)
+r-form-wm = (when-match Some h = Some f do h else f end grammar do when true do 42 end end)
+
+r-block = do
+    if-let h = Some f do h else f end grammar do when true do 42 end end
+end
+
+r-list = match [if-let h = Some f do h else f end grammar do when true do 42 end end] do
+    | [v] -> v
+    | _ -> 0
+end
+
+base-g = grammar do
+    token num { \d+ }
+end
+gs = [if-let g = Some base-g do g else base-g end, grammar do
+    flags #{:a}
+    token num { \d+ }
+end]
+g-second = match gs do
+    | [_, second] -> second
+    | _ -> base-g
+end
+
+(
+    r-form,
+    r-form-wm,
+    r-block,
+    r-list,
+    is-ok (grammar-parse-result g-second "num" "12"),
+    is-ok (grammar-parse-result g-second "num" "\u{0661}"),
+)
+"#;
+    assert_eq!(
+        eval_script(b4m2_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+}
+
+#[test]
+fn wave12e_pass2_audit_round5_remediation_regressions() {
+    // 1. [A5-H2] Multiline `if-let` / `when-match` patterns across `\n=`, `\n|`,
+    //    `\n,`, and `\n::` must evaluate their body `token f { :a 1 }` as a Map
+    //    rather than entering grammar mode.
+    let a5h2_code = r#"
+type Boxed = | Boxed Int
+type Choice = | A | B
+
+r-if-let-nl-eq = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (Boxed 10)
+    m = if-let Boxed x
+    = grammar do
+        token f { :a x }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-when-match-nl-eq = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some 11
+    m = when-match Some x
+    = grammar do
+        token f { :a x }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-if-let-paren-nl-eq = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (6, 7)
+    m = if-let (a, b)
+    = grammar do
+        token f { :a (a + b) }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-if-let-or-nl = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some B
+    m = if-let A
+    | B = grammar do
+        token f { :a 14 }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-if-let-comma-nl = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (7, 8)
+    m = if-let a
+    , b = grammar do
+        token f { :a (a + b) }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-when-match-ascription-nl = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some 16
+    m = when-match Some x
+    :: Option[Int] = grammar do
+        token f { :a x }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+r-if-let-ascription-nl = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (Boxed 17)
+    m = if-let Boxed x
+    :: Boxed = grammar do
+        token f { :a x }
+    else
+        { :a 0 }
+    end
+    match map-get :a m do | Some n -> n | None -> 0 end
+end
+
+(
+    r-if-let-nl-eq,
+    r-when-match-nl-eq,
+    r-if-let-paren-nl-eq,
+    r-if-let-or-nl,
+    r-if-let-comma-nl,
+    r-when-match-ascription-nl,
+    r-if-let-ascription-nl,
+)
+"#;
+    assert_eq!(
+        eval_script(a5h2_code),
+        Data::tuple(vec![
+            Data::Integer(10),
+            Data::Integer(11),
+            Data::Integer(13),
+            Data::Integer(14),
+            Data::Integer(15),
+            Data::Integer(16),
+            Data::Integer(17),
+        ])
+    );
+
+    // 2. [A5-H3 / B5-M1] Surviving-token `CondBindState` handles `#_ 0` and `\n`
+    //    between `if-let` / `else` and `=` / `::` identically to `Reader` and `Parser`.
+    let a5h3_b5m1_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+record If-Let-Box = { if-let :: { top :: Regex } }
+record Pun-With-Box = { if-let :: Int, with :: { top :: Regex } }
+
+(
+    r-var-asc, r-var-uni,
+    r-rec-asc, r-rec-uni,
+    r-paren-asc, r-paren-uni,
+    r-typed-asc, r-typed-uni,
+    r-tuple-asc, r-tuple-uni,
+    r-with-asc, r-with-uni,
+) = do
+    macro flags = [_] -> quote do 999 end
+
+    g-var = do
+        if-let #_ 0 = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end
+        if-let
+    end
+
+    g-rec = (If-Let-Box {
+        if-let #_ 0 = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end
+    }).if-let
+
+    g-paren = do
+        if-let = 0
+        (if-let
+         = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end)
+        if-let
+    end
+
+    g-typed = do
+        if-let #_ 0 :: { top :: Regex } = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end
+        if-let
+    end
+
+    g-tuple = do
+        if-let = 0
+        (if-let #_ 1 :: { top :: Regex } = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end)
+        if-let
+    end
+
+    g-with = (-> do
+        if-let = 1
+        (Pun-With-Box {
+            if-let
+            with = grammar do
+                flags #{:a}
+                token top { \d+ }
+            end
+        }).with
+    end) ()
+
+    (
+        is-ok (grammar-parse-result g-var "top" "12"),
+        is-ok (grammar-parse-result g-var "top" "\u{0661}"),
+        is-ok (grammar-parse-result g-rec "top" "12"),
+        is-ok (grammar-parse-result g-rec "top" "\u{0661}"),
+        is-ok (grammar-parse-result g-paren "top" "12"),
+        is-ok (grammar-parse-result g-paren "top" "\u{0661}"),
+        is-ok (grammar-parse-result g-typed "top" "12"),
+        is-ok (grammar-parse-result g-typed "top" "\u{0661}"),
+        is-ok (grammar-parse-result g-tuple "top" "12"),
+        is-ok (grammar-parse-result g-tuple "top" "\u{0661}"),
+        is-ok (grammar-parse-result g-with "top" "12"),
+        is-ok (grammar-parse-result g-with "top" "\u{0661}"),
+    )
+end
+
+(
+    r-var-asc, r-var-uni,
+    r-rec-asc, r-rec-uni,
+    r-paren-asc, r-paren-uni,
+    r-typed-asc, r-typed-uni,
+    r-tuple-asc, r-tuple-uni,
+    r-with-asc, r-with-uni,
+)
+"#;
+    assert_eq!(
+        eval_script(a5h3_b5m1_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+
+    // `(if-let #_ 1 :: Int, x = grammar do flags #{:a}\n token top { \d+ } end)` inside
+    // parens (where `,` does NOT split entries) relies on `::` clearing `JustSawKw`
+    // so `grammar` compiles to `{ top :: Regex }` (failing only when unifying `{ top :: Regex }`
+    // with the 2-tuple LHS `(if-let :: Int, x)`, not inside `macro flags` or the lexer).
+    let paren_ascription_comma_err = compile_with_prelude_checked(Source::source(
+        "do\n    macro flags = [_] -> quote do 999 end\n    (if-let #_ 1 :: Int, x = grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end)\nend",
+    ))
+    .expect_err("tuple LHS with grammar RHS must report tuple unification mismatch");
+    let paren_ascription_comma_msg = format!("{}", paren_ascription_comma_err);
+    assert!(
+        paren_ascription_comma_msg.contains("{ top :: Regex }"),
+        "expected grammar RHS type `{{ top :: Regex }}` after `(if-let #_ 1 :: Int, x =`, got: {paren_ascription_comma_msg}"
+    );
+
+    // `if-let a else #_ 0 = grammar do token f { :k 1 } end` must NOT enter
+    // grammar mode in the lexer (otherwise `:k` fails as an unknown regex adverb).
+    let else_discard_err = compile_with_prelude_checked(Source::source(
+        "if-let a else #_ 0 = grammar do\n    token f { :k 1 }\nend",
+    ))
+    .expect_err("malformed `else` in `if-let` pattern must fail after lexing");
+    let else_discard_msg = format!("{}", else_discard_err);
+    assert!(
+        !else_discard_msg.contains("regex") && !else_discard_msg.contains("adverb"),
+        "`if-let a else #_ 0 = grammar do` must not enter grammar mode, got: {else_discard_msg}"
+    );
+
+    // 3. [A5-M1 / B5-M2 / A5-L1] Non-header `actions` evaluates cleanly as an
+    //    ordinary identifier in call, map, and `if-let` positions, and
+    //    `grammar $\n name do ... end` inside a macro compiles and matches cleanly.
+    let a5m1_a5l1_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+type Tag-A = | A
+type Tag-G = | G
+
+r-actions-call = do
+    f = p1 -> p2 -> p3 -> _ -> p5 -> p1 + p2 + p3 + p5
+    actions = 10
+    a = 11
+    for = 20
+    f actions a for G do 1 end
+end
+
+r-actions-map-dotted = do
+    obj = (:k, 0)
+    actions = _ -> p3 -> _ -> p5 -> p3 + p5
+    for = 41
+    m = { obj.0 actions A for G do 1 end }
+    match map-get :k m do | Some n -> n | None -> 0 end
+end
+
+r-actions-if-let = do
+    actions = _ -> p3 -> _ -> Some p3
+    for = 42
+    if-let x = actions A for G do
+        x
+    else
+        0
+    end
+end
+
+macro make-g = [name] -> quote do
+    grammar $
+    name do
+        flags #{:a}
+        token top { \d+ }
+    end
+end
+
+make-g Splice-Nl-G
+
+(
+    r-actions-call,
+    r-actions-map-dotted,
+    r-actions-if-let,
+    is-ok (grammar-parse-result Splice-Nl-G "top" "12"),
+    is-ok (grammar-parse-result Splice-Nl-G "top" "\u{0661}"),
+)
+"#;
+    assert_eq!(
+        eval_script(a5m1_a5l1_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+}
+
+#[test]
+fn wave12e_pass2_audit_round6_remediation_regressions() {
+    // 1. [A6-H2] Bare tuple patterns inside `[...]`, `Rec { k = ... }`, `[1, ...]`,
+    //    `#{ ... }`, and `[when-match ...]` evaluate `token f { :a ... }` as a `Map`
+    //    (NOT a `Regex`), and `[if-let a, b = actions A for G do ... end]` stays out
+    //    of actions mode.
+    let a6h2_code = r#"
+record Map-Box = { k :: Map[Keyword, Int] }
+type Tag-A = | A
+type Tag-G = | G
+
+r-list = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (20, 22)
+    xs = [if-let a, b = grammar do
+        token f { :a (a + b) }
+    else
+        { :a 0 }
+    end]
+    match xs do
+        | [m] -> match map-get :a m do | Some n -> n | None -> 0 end
+        | _ -> 0
+    end
+end
+
+r-rec = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (10, 32)
+    box = Map-Box { k = if-let a, b = grammar do
+        token f { :a (a + b) }
+    else
+        { :a 0 }
+    end }
+    match map-get :a box.k do | Some n -> n | None -> 0 end
+end
+
+r-list-second = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (15, 27)
+    xs = [{ :a 1 }, if-let a, b = grammar do
+        token f { :a (a + b) }
+    else
+        { :a 0 }
+    end]
+    match xs do
+        | [_, m] -> match map-get :a m do | Some n -> n | None -> 0 end
+        | _ -> 0
+    end
+end
+
+r-set = do
+    token = _ -> m -> m
+    f = 0
+    grammar = Some (30, 12)
+    s = #{ if-let a, b = grammar do
+        token f { :a (a + b) }
+    else
+        { :a 0 }
+    end }
+    set-has { :a 42 } s
+end
+
+r-when-match = do
+    token = _ -> m -> m
+    f = 0
+    grammar = (Some 18, 24)
+    xs = [when-match Some a, b = grammar do
+        token f { :a (a + b) }
+    else
+        { :a 0 }
+    end]
+    match xs do
+        | [m] -> match map-get :a m do | Some n -> n | None -> 0 end
+        | _ -> 0
+    end
+end
+
+r-list-actions = do
+    actions = _ -> _ -> _ -> Some (19, 23)
+    for = 0
+    xs = [if-let a, b = actions A for G do
+        a + b
+    else
+        0
+    end]
+    match xs do
+        | [n] -> n
+        | _ -> 0
+    end
+end
+
+(r-list, r-rec, r-list-second, r-set, r-when-match, r-list-actions)
+"#;
+    assert_eq!(
+        eval_script(a6h2_code),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Integer(42),
+            Data::Integer(42),
+        ])
+    );
+
+    // `[if-let a, b = actions A for G do lit:sym<int> = ctx -> 1 end]` must NOT
+    // enter actions mode (fails as plain syntax/type error rather than unknown grammar `G`).
+    let tuple_actions_err = compile_with_prelude_checked(Source::source(
+        "[if-let a, b = actions A for G do\n    lit:sym<int> = ctx -> 1\nend]",
+    ))
+    .expect_err("bare `:sym<int>` outside actions mode must fail");
+    let tuple_actions_msg = format!("{}", tuple_actions_err);
+    assert!(
+        !tuple_actions_msg.contains("Unknown grammar"),
+        "`[if-let a, b = actions A for G do ...]` must not enter `parse_actions`, got: {tuple_actions_msg}"
+    );
+
+    // 2. [A6-H3 / B6-L1] Non-start `if-let` (`f if-let y = grammar/actions`,
+    //    `Pair if-let y = grammar`, `(if-let, x = grammar)`), and multiline
+    //    continuation-head `grammar\nand`, `actions\nwith for G`, `actions A for\nwith`
+    //    compile and run cleanly even with `macro flags` in scope.
+    let a6h3_b6l1_code = r#"
+is-ok = r -> match r do
+    | Ok _ -> true
+    | Err _ -> false
+end
+
+unwrap-int = r -> match r do
+    | Ok n -> n
+    | Err _ -> -1
+end
+
+grammar G do
+    proto token lit { <*> }
+    multi token lit:sym<int> { \d+ }
+end
+
+grammar with do
+    proto token lit { <*> }
+    multi token lit:sym<int> { \d+ }
+end
+
+(
+    r-fn-asc, r-fn-uni,
+    r-fn-act,
+    r-list-comma-asc, r-list-comma-uni,
+    r-and-asc, r-and-uni,
+    r-act-with,
+    r-act-for-with,
+) = do
+    macro flags = [_] -> quote do 999 end
+
+    f if-let y = grammar do
+        flags #{:a}
+        token top { \d+ }
+    end
+
+    f-act if-let y = actions A for G do
+        lit:sym<int> = ctx -> 42
+    end
+
+    g-fn = f 1 2
+    r-act-unit = f-act 1 2 == ()
+
+    g-list-comma = do
+        if-let = ()
+        _ = [if-let, x = grammar do
+            flags #{:a}
+            token top { \d+ }
+        end]
+        x
+    end
+
+    grammar
+    and do
+        flags #{:a}
+        token top { \d+ }
+    end
+
+    actions Eval-And for and do
+        top = ctx -> ctx.text
+    end
+
+    actions A2 for
+    with do
+        lit:sym<int> = ctx -> 99
+    end
+
+    actions
+    with for G do
+        lit:sym<int> = ctx -> 77
+    end
+
+    (
+        is-ok (grammar-parse-result g-fn "top" "12"),
+        is-ok (grammar-parse-result g-fn "top" "\u{0661}"),
+        r-act-unit,
+        is-ok (grammar-parse-result g-list-comma "top" "12"),
+        is-ok (grammar-parse-result g-list-comma "top" "\u{0661}"),
+        is-ok (Eval-And.parse.top "12"),
+        is-ok (Eval-And.parse.top "\u{0661}"),
+        unwrap-int ((with).parse.lit "123"),
+        unwrap-int (A2.parse.lit "123"),
+    )
+end
+
+(
+    r-fn-asc, r-fn-uni,
+    r-fn-act,
+    r-list-comma-asc, r-list-comma-uni,
+    r-and-asc, r-and-uni,
+    r-act-with,
+    r-act-for-with,
+)
+"#;
+    assert_eq!(
+        eval_script(a6h3_b6l1_code),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Integer(77),
+            Data::Integer(99),
+        ])
+    );
+
+    // `Pair if-let as p = grammar do ... end`, `Pair if-let, y = grammar do ... end`,
+    // and `(if-let, x = grammar do ... end)` all compile the RHS as `{ top :: Regex }`
+    // (failing only at type-unification against the LHS pattern, never inside `macro flags`
+    // or the lexer/parser).
+    for (label, src) in [
+        (
+            "Pair if-let as p",
+            "type Pair-Box = | Pair Int\ndo\n    macro flags = [_] -> quote do 999 end\n    Pair if-let as p = grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end\nend",
+        ),
+        (
+            "Pair if-let, y",
+            "type Pair-Box = | Pair Int\ndo\n    macro flags = [_] -> quote do 999 end\n    Pair if-let, y = grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end\nend",
+        ),
+        (
+            "(if-let, x = grammar do ...)",
+            "do\n    macro flags = [_] -> quote do 999 end\n    (if-let, x = grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end)\nend",
+        ),
+    ] {
+        let pair_ctor_err = match compile_with_prelude_checked(Source::source(src)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected type unification mismatch for `{label}`"),
+        };
+        let pair_ctor_msg = format!("{}", pair_ctor_err);
+        assert!(
+            pair_ctor_msg.contains("{ top :: Regex }"),
+            "expected grammar RHS type `{{ top :: Regex }}` for `{label}`, got: {pair_ctor_msg}"
+        );
+    }
+}
+
+
 
 
 

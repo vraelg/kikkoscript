@@ -87,8 +87,8 @@ impl<'a> Host<'a> {
     /// `Dir-Walk-Entries`, `Dir-Mkdir`, `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`,
     /// `Dir-Remove-All`, `Dir-Remove-Temp`, `Dir-Path-Query`, `Dir-Symlink`,
     /// `Dir-Readlink`, `Dir-Rename`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`,
-    /// `Dir-Sha256-Hex`, plus legacy `Dir-Walk` kept for historical `.kkb` v2
-    /// compatibility while `std.os.dir-walk` emits `Dir-Walk-Entries`).
+    /// `Dir-Sha256-Hex`, and reserved `Dir-Walk` (slot 63) for `.kkb` v2
+    /// compatibility; `std.os.dir-walk` delegates to `Dir-Walk-Entries` (slot 68)).
     /// Called automatically by [`Host::with_ro_dir`], [`Host::with_rw_dir`],
     /// [`Host::with_dir_cap_handle`], and [`Host::with_mktemp_dir`].
     pub fn with_dir_cap_handlers(self) -> Self {
