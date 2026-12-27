@@ -7,11 +7,15 @@
 ;;;; and `Host::sandbox` unless explicitly granted by the Rust `Host` or `kk run`
 ;;;; confinement flags, or mocked locally with `on-effect` for deterministic testing.
 
+;;; Working directory specification for `Proc-Req` and `Interactive-Proc-Req`.
+type Proc-Cwd =
+    | Cwd-Path String
+    | Cwd-Dir (Dir-Cap, String)
+
 ;;; Shell-free subprocess invocation request (`exec-proc`).
 record Proc-Req = {
     argv :: List[String],
-    cwd :: Option[String],
-    cwd-dir :: Option[(Dir-Cap, String)],
+    cwd :: Option[Proc-Cwd],
     stdin :: Bytes,
     env :: Option[Map[String, String]],
     timeout-ms :: Option[Int],
@@ -20,7 +24,7 @@ record Proc-Req = {
 ;;; Interactive stdio-inheriting shell-free subprocess request (`exec-interactive`).
 record Interactive-Proc-Req = {
     argv :: List[String],
-    cwd :: Option[String],
+    cwd :: Option[Proc-Cwd],
     env :: Option[Map[String, String]],
 }
 
@@ -85,6 +89,16 @@ record Mktemp-Dir = {
 record Dir-Path = {
     dir :: Dir-Cap,
     path :: String,
+}
+
+;;; Options record for `dir-write-bytes-opts` and `dir-write-file-opts`
+;;; (override selectively via `Write-Opts { ..default-write-opts, mode = Some 0o644, sync = true }`;
+;;; `mode = None` defaults to `0o600`, `mode = Some m` accepts `0..=0o777` with
+;;; setuid/setgid/sticky bits forbidden; `sync = true` calls `fsync` on the temp
+;;; file and parent directory across atomic `rename`).
+record Write-Opts = {
+    mode :: Option[Int],
+    sync :: Bool,
 }
 
 ;;; Jailed `Dir-Cap` atomic byte-write request record.
@@ -182,8 +196,8 @@ std = mod do
             dir-cap, dir-caps, dir-open-sub, dir-downgrade-ro,
             dir-path, dir-read-file, dir-read-bytes,
             sha256-sri, dir-sha256-hex, dir-sha256-sri,
-            dir-write-bytes, dir-write-bytes-sync, dir-write-bytes-mode,
-            dir-write-file, dir-write-file-mode, dir-write-file-mode-sync,
+            default-write-opts, dir-write-bytes, dir-write-bytes-opts,
+            dir-write-file, dir-write-file-opts,
             dir-lstat, dir-stat, dir-list, dir-walk, dir-walk-entries,
             dir-mkdir, dir-mkdir-all,
             dir-chmod, dir-remove, dir-remove-all, dir-remove-temp,
@@ -203,7 +217,6 @@ std = mod do
         __cmd-run = argv -> Exec-Proc (Proc-Req {
             argv = argv,
             cwd = None,
-            cwd-dir = None,
             stdin = bytes-empty (),
             env = None,
             timeout-ms = None,
@@ -213,8 +226,7 @@ std = mod do
         __cmd-run-in :: To-String[d] => d -> List[String] -> Result[Proc-Output, Proc-Error] can Exec-Proc
         __cmd-run-in = dir argv -> Exec-Proc (Proc-Req {
             argv = argv,
-            cwd = Some (to-string dir),
-            cwd-dir = None,
+            cwd = Some (Cwd-Path (to-string dir)),
             stdin = bytes-empty (),
             env = None,
             timeout-ms = None,
@@ -357,7 +369,6 @@ std = mod do
         default-proc = Proc-Req {
             argv = [],
             cwd = None,
-            cwd-dir = None,
             stdin = bytes-empty (),
             env = None,
             timeout-ms = None,
@@ -523,6 +534,14 @@ std = mod do
         dir-read-bytes :: Dir-Cap -> String -> Result[Bytes, String] can Dir-Read-Bytes
         dir-read-bytes = dir path -> Dir-Read-Bytes (Dir-Path { dir = dir, path = path })
 
+        ;;; Default atomic write options (`0o600` mode, `sync = false`; override
+        ;;; selectively via `Write-Opts { ..default-write-opts, mode = Some 0o644 }`).
+        default-write-opts :: Write-Opts
+        default-write-opts = Write-Opts {
+            mode = None,
+            sync = false,
+        }
+
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
         ;;; handle with default `0o600` mode (`O_NOFOLLOW | O_NONBLOCK`,
         ;;; sibling temp file + fd-level `fchmod` + `rename`).
@@ -531,11 +550,20 @@ std = mod do
             Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = data, mode = None })
 
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
-        ;;; handle with default `0o600` mode, calling `fsync` (`File::sync_all`)
-        ;;; on the temporary file before atomic `rename`.
-        dir-write-bytes-sync :: Dir-Cap -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes-Sync
-        dir-write-bytes-sync = dir path data ->
-            Dir-Write-Bytes-Sync (Dir-Write-Req { dir = dir, path = path, data = data, mode = None })
+        ;;; handle honoring `Write-Opts` (`mode = None` defaults to `0o600`,
+        ;;; `mode = Some m` applies an explicit POSIX mode in `0..=0o777` such as
+        ;;; `0o644` or `0o755` with setuid/setgid/sticky bits forbidden;
+        ;;; `sync = true` dispatches `Dir-Write-Bytes-Sync` with `fsync` on the
+        ;;; temporary file and parent directory before returning).
+        dir-write-bytes-opts :: Write-Opts -> Dir-Cap -> String -> Bytes -> Result[(), String] can (Dir-Write-Bytes, Dir-Write-Bytes-Sync)
+        dir-write-bytes-opts = opts dir path data -> do
+            req = Dir-Write-Req { dir = dir, path = path, data = data, mode = opts.mode }
+            if opts.sync do
+                Dir-Write-Bytes-Sync req
+            else
+                Dir-Write-Bytes req
+            end
+        end
 
         ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
         ;;; handle with default `0o600` mode.
@@ -544,25 +572,11 @@ std = mod do
             Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = None })
 
         ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
-        ;;; handle with an explicit POSIX mode in `0..=0o777` (setuid/setgid/sticky
-        ;;; bits forbidden).
-        dir-write-file-mode :: Int -> Dir-Cap -> String -> String -> Result[(), String] can Dir-Write-Bytes
-        dir-write-file-mode = mode dir path text ->
-            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = Some mode })
-
-        ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
-        ;;; handle with an explicit POSIX mode in `0..=0o777`, calling `fsync`
-        ;;; (`File::sync_all`) on the temporary file and parent directory before returning.
-        dir-write-file-mode-sync :: Int -> Dir-Cap -> String -> String -> Result[(), String] can Dir-Write-Bytes-Sync
-        dir-write-file-mode-sync = mode dir path text ->
-            Dir-Write-Bytes-Sync (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = Some mode })
-
-        ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
-        ;;; handle with an explicit POSIX mode in `0..=0o777` (e.g. `420` for
-        ;;; `0o644` or `493` for `0o755`; setuid/setgid/sticky bits forbidden).
-        dir-write-bytes-mode :: Int -> Dir-Cap -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes
-        dir-write-bytes-mode = mode dir path data ->
-            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = data, mode = Some mode })
+        ;;; handle honoring `Write-Opts` (`mode = Some 0o644` / `0o755` in `0..=0o777`,
+        ;;; `sync = true` for `Dir-Write-Bytes-Sync` `fsync` durability).
+        dir-write-file-opts :: Write-Opts -> Dir-Cap -> String -> String -> Result[(), String] can (Dir-Write-Bytes, Dir-Write-Bytes-Sync)
+        dir-write-file-opts = opts dir path text ->
+            dir-write-bytes-opts opts dir path (bytes-from-str text)
 
         ;;; Performs symlink-safe `lstat` on an entry inside a jailed `Dir-Cap`.
         dir-lstat :: Dir-Cap -> String -> Result[Fs-Stat, String] can Dir-Lstat
@@ -667,7 +681,7 @@ std = mod do
         ;;; a regular file inside a jailed `Dir-Cap` via streaming `Dir-Sha256-Hex`.
         dir-sha256-sri :: Dir-Cap -> String -> Result[String, String] can Dir-Sha256-Hex
         dir-sha256-sri = dir path -> match Dir-Sha256-Hex (Dir-Path { dir = dir, path = path }) do
-            | Ok hex -> match bytes-from-hex-strict hex do
+            | Ok hex -> match bytes-from-hex hex do
                 | Ok raw -> Ok ("sha256-" ~ base64-encode raw)
                 | Err msg -> Err msg
             end

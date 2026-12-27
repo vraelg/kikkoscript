@@ -420,7 +420,7 @@ impl Unifier {
                 curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bool, None)
             }
             Builtin::BytesToHex => pure_fn(self, Ty::Bytes, Ty::String),
-            Builtin::BytesFromHex | Builtin::BytesFromHexStrict => {
+            Builtin::BytesFromHex => {
                 let res = self.result_ty(Ty::Bytes, Ty::String);
                 pure_fn(self, Ty::String, res)
             }
@@ -735,6 +735,19 @@ impl Unifier {
                 let err_ty = self.parse_error_ty();
                 let res = self.result_ty(Ty::List(Box::new(span_ty)), err_ty);
                 curried_fn(self, vec![g_rec, Ty::String, Ty::String], res, None)
+            }
+            Builtin::GrammarScanSpansOpts => {
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let opts_rec = self.grammar_opts_ty();
+                let span_ty = self.scan_span_ty();
+                let err_ty = self.parse_error_ty();
+                let res = self.result_ty(Ty::List(Box::new(span_ty)), err_ty);
+                curried_fn(
+                    self,
+                    vec![opts_rec, g_rec, Ty::String, Ty::String],
+                    res,
+                    None,
+                )
             }
             Builtin::RecordMerge => {
                 // Unreachable when reached via `infer` (blocked at `Base::Builtin(RecordMerge)`);

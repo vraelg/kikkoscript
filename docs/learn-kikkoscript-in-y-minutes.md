@@ -874,7 +874,7 @@ captured-in = do
     ([], None)
 end
 assert-eq captured (['echo', "a'b; echo injected", '42'], None)
-assert-eq captured-in (['ls', '-la'], Some '/tmp')
+assert-eq captured-in (['ls', '-la'], Some (Cwd-Path '/tmp'))
 ```
 
 ---

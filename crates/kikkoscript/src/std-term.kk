@@ -41,46 +41,6 @@ type Dirty-Step[s, r] =
     | Redraw s
     | Quit r
 
-;;; Pure single-line text input widget with UTF-8 grapheme cursor motion,
-;;; masked passphrase mode, placeholder text, and optional validation error.
-record Text-Input = {
-    value :: String,
-    cursor :: Int,
-    placeholder :: String,
-    masked :: Bool,
-    error :: Option[String],
-}
-
-;;; Single selectable entry inside a `Multi-Select` checklist widget.
-record Multi-Select-Item = {
-    id :: String,
-    label :: String,
-    selected :: Bool,
-    disabled :: Bool,
-}
-
-;;; Pure multi-selection checklist widget with keyboard navigation and disabled items.
-record Multi-Select = {
-    items :: List[Multi-Select-Item],
-    cursor :: Int,
-}
-
-;;; Pure scrollable text viewport tracking visible window `offset` and `height`.
-record Viewport = {
-    lines :: List[String],
-    offset :: Int,
-    height :: Int,
-}
-
-;;; Pure confirmation modal supporting either `y`/`n` keypresses (`phrase = None`)
-;;; or exact confirmation-phrase typing (`phrase = Some req`).
-record Confirm = {
-    prompt :: String,
-    phrase :: Option[String],
-    input :: Text-Input,
-    confirmed :: Bool,
-}
-
 effect Term-Enter-Raw
 effect Term-Exit-Raw
 effect Term-Enter-Alt
@@ -103,11 +63,7 @@ std = mod do
             move-to, clear-screen, clear-line,
             pad-right, pad-left, truncate-width,
             draw-box, render-list, render-table, render-status-bar, render-progress,
-            make-text-input, set-text-input-error, update-text-input, render-text-input,
-            make-multi-select, update-multi-select, selected-ids, render-multi-select,
-            make-viewport, update-viewport, render-viewport,
             wrap-text, vstack, hstack,
-            make-confirm, update-confirm, is-confirmed, render-confirm,
             run-app, run-app-dirty, with-mock-term,
         }
 
@@ -462,224 +418,6 @@ std = mod do
             "[${str-repeat filled "█"}${str-repeat (max 0 (safe-width - filled)) "░"}] ${pct}%"
         end
 
-        ;;; Constructs an empty `Text-Input` with `placeholder` text and optional
-        ;;; `masked` passphrase rendering.
-        make-text-input :: String -> Bool -> Text-Input
-        make-text-input = placeholder masked -> Text-Input {
-            value = "",
-            cursor = 0,
-            placeholder = placeholder,
-            masked = masked,
-            error = None,
-        }
-
-        ;;; Sets or clears the validation error banner on a `Text-Input`.
-        set-text-input-error :: Option[String] -> Text-Input -> Text-Input
-        set-text-input-error = err ti -> Text-Input { ..ti, error = err }
-
-        ;;; Applies a `Term-Key` edit or cursor motion to `ti`, keeping `cursor`
-        ;;; clamped to UTF-8 grapheme cluster bounds `[0, str-len value]` and clearing
-        ;;; stale validation errors on edit.
-        update-text-input :: Term-Key -> Text-Input -> Text-Input
-        update-text-input = key ti -> do
-            n = str-len ti.value
-            cur = clamp 0 n ti.cursor
-            match key do
-                | Key-Char ch -> do
-                    before = str-slice 0 cur ti.value
-                    after = str-slice cur n ti.value
-                    prefix = before ~ ch
-                    next-val = prefix ~ after
-                    next-cur = clamp 0 (str-len next-val) (str-len prefix)
-                    Text-Input { ..ti, value = next-val, cursor = next-cur, error = None }
-                end
-                | Key-Backspace -> if cur > 0 do
-                    before = str-slice 0 (cur - 1) ti.value
-                    after = str-slice cur n ti.value
-                    Text-Input { ..ti, value = before ~ after, cursor = cur - 1, error = None }
-                else
-                    Text-Input { ..ti, cursor = 0 }
-                end
-                | Key-Delete -> if cur < n do
-                    before = str-slice 0 cur ti.value
-                    after = str-slice (cur + 1) n ti.value
-                    Text-Input { ..ti, value = before ~ after, cursor = cur, error = None }
-                else
-                    Text-Input { ..ti, cursor = n }
-                end
-                | Key-Left -> Text-Input { ..ti, cursor = max 0 (cur - 1) }
-                | Key-Right -> Text-Input { ..ti, cursor = min n (cur + 1) }
-                | Key-Home -> Text-Input { ..ti, cursor = 0 }
-                | Key-End -> Text-Input { ..ti, cursor = n }
-                | Key-Ctrl "u" -> Text-Input { ..ti, value = "", cursor = 0, error = None }
-                | _ -> Text-Input { ..ti, cursor = cur }
-            end
-        end
-
-        ;;; Renders `ti` within `width` display columns, masking each grapheme as `"*"`
-        ;;; when `ti.masked` is `true`, showing a dim placeholder when empty, drawing a
-        ;;; reverse-video cursor cell, and appending a styled error line when `ti.error`
-        ;;; is `Some msg`.
-        render-text-input :: Int -> Text-Input -> String
-        render-text-input = width ti -> do
-            w = max 1 width
-            main-line = if str-is-empty ti.value do
-                ph = sanitize-line ti.placeholder
-                if w <= 1 or str-is-empty ph do
-                    "\x1B[7m \x1B[0m"
-                else
-                    "\x1B[7m \x1B[0m" ~ style-dim false (truncate-width (w - 1) ph)
-                end
-            else
-                n = str-len ti.value
-                cur = clamp 0 n ti.cursor
-                gs = if ti.masked do
-                    map (_ -> "*") (range 0 n)
-                else
-                    map sanitize-line (str-graphemes ti.value)
-                end
-                before-gs = list-slice 0 cur gs
-                at-cur = list-get-or cur " " gs
-                after = str-concat (list-slice (cur + 1) n gs)
-                cur-w = max 1 (str-display-width at-cur)
-                budget = max 0 (w - cur-w)
-                take-tail-fit = (rev-gs, used, acc) -> match rev-gs do
-                    | [] -> str-concat (list-reverse acc)
-                    | [g, ..tail] -> do
-                        gw = str-display-width g
-                        if used + gw > budget do
-                            str-concat (list-reverse acc)
-                        else
-                            take-tail-fit (tail, used + gw, [..acc, g])
-                        end
-                    end
-                end
-                before = take-tail-fit (list-reverse before-gs, 0, [])
-                truncate-width w (before ~ "\x1B[7m" ~ at-cur ~ "\x1B[0m" ~ after)
-            end
-            match ti.error do
-                | Some msg -> main-line ~ "\n" ~ style-fg false :red (truncate-width w (sanitize-line msg))
-                | None -> main-line
-            end
-        end
-
-        ;;; Constructs a `Multi-Select` widget initialized at cursor `0`.
-        make-multi-select :: List[Multi-Select-Item] -> Multi-Select
-        make-multi-select = items -> Multi-Select { items = items, cursor = 0 }
-
-        ;;; Applies keyboard navigation (`Up`/`k`, `Down`/`j`, `Home`, `End`) and
-        ;;; spacebar toggling (ignoring `disabled` items) to a `Multi-Select` widget.
-        update-multi-select :: Term-Key -> Multi-Select -> Multi-Select
-        update-multi-select = key ms -> do
-            n = count ms.items
-            if n == 0 do
-                Multi-Select { ..ms, cursor = 0 }
-            else
-                max-idx = n - 1
-                cur = clamp 0 max-idx ms.cursor
-                match key do
-                    | Key-Up | Key-Char "k" -> Multi-Select { ..ms, cursor = max 0 (cur - 1) }
-                    | Key-Down | Key-Char "j" -> Multi-Select { ..ms, cursor = min max-idx (cur + 1) }
-                    | Key-Home -> Multi-Select { ..ms, cursor = 0 }
-                    | Key-End -> Multi-Select { ..ms, cursor = max-idx }
-                    | Key-Char " " -> do
-                        toggle = item -> if item.disabled do
-                            item
-                        else
-                            Multi-Select-Item { ..item, selected = not item.selected }
-                        end
-                        next-items = option-or ms.items (list-update cur toggle ms.items)
-                        Multi-Select { items = next-items, cursor = cur }
-                    end
-                    | _ -> Multi-Select { ..ms, cursor = cur }
-                end
-            end
-        end
-
-        ;;; Returns the `id`s of all currently selected items in list order.
-        selected-ids :: Multi-Select -> List[String]
-        selected-ids = ms -> ms.items |> filter .selected |> map .id
-
-        ;;; Renders a `Multi-Select` checklist within `width` display columns using
-        ;;; `[x]` / `[ ]` / `[-]` markers, `>` cursor highlight, and ANSI-preserving
-        ;;; `truncate-width`.
-        render-multi-select :: Int -> Multi-Select -> List[String]
-        render-multi-select = width ms -> do
-            n = count ms.items
-            cur = if n == 0 do 0 else clamp 0 (n - 1) ms.cursor end
-            go = (idx, rem, acc) -> match rem do
-                | [] -> acc
-                | [item, ..tail] -> do
-                    is-cur = idx == cur
-                    marker = if is-cur do "> " else "  " end
-                    box = if item.disabled do
-                        "[-] "
-                    else if item.selected do
-                        "[x] "
-                    else
-                        "[ ] "
-                    end
-                    raw = marker ~ box ~ sanitize-line item.label
-                    styled = if item.disabled do
-                        style-dim false raw
-                    else if is-cur do
-                        style-bold false (style-fg false :cyan raw)
-                    else
-                        raw
-                    end
-                    go (idx + 1, tail, [..acc, truncate-width width styled])
-                end
-            end
-            go (0, ms.items, [])
-        end
-
-        ;;; Constructs a scrollable `Viewport` displaying `max 1 height` rows starting at offset `0`.
-        make-viewport :: Int -> List[String] -> Viewport
-        make-viewport = height lines -> Viewport {
-            lines = lines,
-            offset = 0,
-            height = max 1 height,
-        }
-
-        ;;; Scrolls `vp` in response to navigation keys (`Down`/`j`, `Up`/`k`,
-        ;;; `Page-Down`, `Page-Up`, `Home`/`g`, `End`/`G`), clamping `offset` to
-        ;;; `[0, max 0 (count lines - height)]`.
-        update-viewport :: Term-Key -> Viewport -> Viewport
-        update-viewport = key vp -> do
-            h = max 1 vp.height
-            max-off = max 0 (count vp.lines - h)
-            cur = clamp 0 max-off vp.offset
-            next-off = match key do
-                | Key-Down | Key-Char "j" -> clamp 0 max-off (cur + 1)
-                | Key-Up | Key-Char "k" -> clamp 0 max-off (cur - 1)
-                | Key-Page-Down -> clamp 0 max-off (cur + h)
-                | Key-Page-Up -> clamp 0 max-off (cur - h)
-                | Key-Home | Key-Char "g" -> 0
-                | Key-End | Key-Char "G" -> max-off
-                | _ -> cur
-            end
-            Viewport { ..vp, offset = next-off, height = h }
-        end
-
-        ;;; Slices the visible `height` rows of `vp`, padding or truncating every row
-        ;;; safely to `width` display columns.
-        render-viewport :: Int -> Viewport -> List[String]
-        render-viewport = width vp -> do
-            h = max 1 vp.height
-            w = max 0 width
-            max-off = max 0 (count vp.lines - h)
-            off = clamp 0 max-off vp.offset
-            visible = list-slice off (off + h) vp.lines
-            formatted = map (line -> pad-right w (sanitize-line line)) visible
-            missing = max 0 (h - count formatted)
-            if missing == 0 do
-                formatted
-            else
-                blank = str-repeat w " "
-                formatted ++ map (_ -> blank) (range 0 missing)
-            end
-        end
-
         ;;; Wraps `text` by words and UAX #29 graphemes to fit within `max 1 width`
         ;;; terminal display columns, sanitizing tabs and splitting overlong words
         ;;; cleanly without stalling.
@@ -763,82 +501,6 @@ std = mod do
             go (0, [])
         end
 
-        ;;; Constructs a confirmation modal; pass `None` for `y`/`n` confirmation or
-        ;;; `Some phrase` to require typing `phrase` and pressing `Enter`.
-        make-confirm :: String -> Option[String] -> Confirm
-        make-confirm = prompt phrase -> do
-            ph = match phrase do
-                | Some req -> "Type '" ~ req ~ "' and press Enter"
-                | None -> "Press y to confirm, n to cancel"
-            end
-            Confirm {
-                prompt = prompt,
-                phrase = phrase,
-                input = make-text-input ph false,
-                confirmed = false,
-            }
-        end
-
-        ;;; Updates `confirm` with a keypress (`y`/`Y`/`n`/`N` when `phrase == None`,
-        ;;; or `Text-Input` editing plus `Key-Enter` verification when `phrase == Some req`).
-        update-confirm :: Term-Key -> Confirm -> Confirm
-        update-confirm = key confirm -> match confirm.phrase do
-            | None -> match key do
-                | Key-Char "y" | Key-Char "Y" -> Confirm { ..confirm, confirmed = true }
-                | Key-Char "n" | Key-Char "N" | Key-Esc -> Confirm { ..confirm, confirmed = false }
-                | _ -> confirm
-            end
-            | Some req -> match key do
-                | Key-Enter -> if confirm.input.value == req do
-                    Confirm {
-                        ..confirm,
-                        input = set-text-input-error None confirm.input,
-                        confirmed = true,
-                    }
-                else
-                    Confirm {
-                        ..confirm,
-                        input = set-text-input-error (Some ("Expected exact phrase: " ~ req)) confirm.input,
-                        confirmed = false,
-                    }
-                end
-                | Key-Esc -> Confirm { ..confirm, confirmed = false }
-                | other -> Confirm {
-                    ..confirm,
-                    input = update-text-input other confirm.input,
-                    confirmed = false,
-                }
-            end
-        end
-
-        ;;; Returns `true` when the user has confirmed the modal.
-        is-confirmed :: Confirm -> Bool
-        is-confirmed = confirm -> confirm.confirmed
-
-        ;;; Renders `confirm` as a Unicode-boxed modal of width `max 6 width`.
-        render-confirm :: Int -> Confirm -> String
-        render-confirm = width confirm -> do
-            w = max 6 width
-            inner = max 2 (w - 2)
-            prompt-lines = wrap-text inner confirm.prompt
-            body = match confirm.phrase do
-                | None -> do
-                    hint = if confirm.confirmed do "[Confirmed]" else "[y] Confirm   [n] Cancel" end
-                    prompt-lines ++ ["", hint]
-                end
-                | Some req -> do
-                    status = if confirm.confirmed do
-                        "[Confirmed]"
-                    else
-                        "Type \"" ~ req ~ "\" and press Enter"
-                    end
-                    input-lines = str-lines (render-text-input inner confirm.input)
-                    prompt-lines ++ ["", status] ++ input-lines
-                end
-            end
-            draw-box w "Confirm" body
-        end
-
         ;;; Pure Elm-architecture TUI event loop: renders `view state` via `Term-Write`,
         ;;; polls `Term-Read-Event poll-ms`, and transitions via `update state ev`
         ;;; until `update` returns `None`, returning the final `state`.
@@ -854,31 +516,40 @@ std = mod do
             loop init-state
         end
 
-        ;;; Flicker-free Elm-architecture TUI event loop: renders frames wrapped in
-        ;;; DEC synchronized output (`\x1B[?2026h\x1B[H` ... `\x1B[K` per line joined
-        ;;; by `\r\n` ... `\x1B[J\x1B[?2026l`) without `\x1B[2J` clear flicker,
-        ;;; skipping `view` and `Term-Write` completely on `No-Redraw`.
-        run-app-dirty :: Int -> s -> (s -> String can e) -> (s -> Term-Event -> Dirty-Step[s, r] can e) -> r can (Term-Write, Term-Read-Event, ..e)
+        ;;; Flicker-free Elm-architecture TUI event loop: queries `Term-Size` once
+        ;;; before entering the loop (updating row count on `Ev-Resize`), clips
+        ;;; rendered output to the active terminal height so oversized frames never
+        ;;; scroll the alternate screen, wraps frames in DEC synchronized output
+        ;;; (`\x1B[?2026h\x1B[H` ... `\x1B[K` per line joined by `\r\n` ...
+        ;;; `\x1B[J\x1B[?2026l`) without `\x1B[2J` clear flicker, and skips `view`
+        ;;; and `Term-Write` completely on `No-Redraw`.
+        run-app-dirty :: Int -> s -> (s -> String can e) -> (s -> Term-Event -> Dirty-Step[s, r] can e) -> r can (Term-Size, Term-Write, Term-Read-Event, ..e)
         run-app-dirty = poll-ms init-state view update -> do
-            render-sync = state -> do
+            (_, init-rows) = Term-Size ()
+            render-sync = (state, rows) -> do
                 lines = str-lines (view state)
-                body = str-join "\r\n" (map (line -> line ~ "\x1B[K") lines)
+                clipped = if rows > 0 do list-slice 0 rows lines else lines end
+                body = str-join "\r\n" (map (line -> line ~ "\x1B[K") clipped)
                 Term-Write ("\x1B[?2026h\x1B[H" ~ body ~ "\x1B[J\x1B[?2026l")
             end
-            loop = (state, dirty) -> do
+            loop = (state, dirty, rows) -> do
                 if dirty do
-                    render-sync state
+                    render-sync (state, rows)
                 else
                     ()
                 end
                 ev = Term-Read-Event poll-ms
+                next-rows = match ev do
+                    | Ev-Resize (_, r) -> r
+                    | _ -> rows
+                end
                 match update state ev do
-                    | No-Redraw next-s -> loop (next-s, false)
-                    | Redraw next-s -> loop (next-s, true)
+                    | No-Redraw next-s -> loop (next-s, false, next-rows)
+                    | Redraw next-s -> loop (next-s, true, next-rows)
                     | Quit result -> result
                 end
             end
-            loop (init-state, true)
+            loop (init-state, true, init-rows)
         end
 
         ;;; Pure zero-`mut` deterministic TUI test handler simulating a terminal of

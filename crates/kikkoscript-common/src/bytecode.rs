@@ -1419,4 +1419,51 @@ mod tests {
             err
         );
     }
+
+    #[test]
+    fn legacy_bytes_from_hex_strict_decodes_to_bytes_from_hex_and_round_trips() {
+        let mut payload = Vec::new();
+        write_u32(&mut payload, 0); // globals
+        write_u32(&mut payload, 0); // sources
+        write_u32(&mut payload, 0); // decls
+        write_u16(&mut payload, 0); // arity
+        write_u32(&mut payload, 3); // code len
+        payload.push(Opcode::Con as u8);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        write_u32(&mut payload, 0); // captures
+        write_u32(&mut payload, 0); // spans
+        write_u32(&mut payload, 1); // 1 constant
+        payload.push(TAG_BUILTIN);
+        write_str(&mut payload, "bytes-from-hex-strict").unwrap();
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&BYTECODE_MAGIC);
+        frame.extend_from_slice(&BYTECODE_VERSION.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        frame.extend_from_slice(&Sha256::digest_bytes(&frame));
+
+        let decoded = decode_lambda(&frame)
+            .expect("legacy .kkb v2 TAG_BUILTIN bytes-from-hex-strict must decode cleanly");
+        assert_eq!(
+            decoded.constants,
+            alloc::vec![Data::Builtin(Builtin::BytesFromHex)]
+        );
+
+        let (untrusted_decoded, _) = decode_host_bytecode_untrusted(&frame)
+            .expect("untrusted .kkb v2 decode must also accept legacy bytes-from-hex-strict");
+        assert_eq!(
+            untrusted_decoded.constants,
+            alloc::vec![Data::Builtin(Builtin::BytesFromHex)]
+        );
+
+        // Canonical re-encoding writes `bytes-from-hex` and round-trips cleanly.
+        let reencoded = encode_lambda(&decoded).expect("canonical re-encode must succeed");
+        let round_tripped = decode_lambda(&reencoded).expect("canonical re-decode must succeed");
+        assert_eq!(
+            round_tripped.constants,
+            alloc::vec![Data::Builtin(Builtin::BytesFromHex)]
+        );
+    }
 }

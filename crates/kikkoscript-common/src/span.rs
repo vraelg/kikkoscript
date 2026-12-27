@@ -511,13 +511,58 @@ impl<T> Spanned<T> {
         Spanned { item, span }
     }
 
-    /// Joins a Vector of spanned items into a single span.
+    /// Joins a slice of spanned items into a single span in one zero-allocation
+    /// pass matching [`Span::join`] bit-for-bit.
     pub fn build(spanneds: &[Spanned<T>]) -> Option<Span> {
-        let spans = spanneds
-            .iter()
-            .map(|s| s.span.clone())
-            .collect::<Vec<Span>>();
-        Span::join(spans)
+        let (last, rest) = spanneds.split_last()?;
+        let first = &last.span;
+        let mut offset = first.offset;
+        let mut end = first.end();
+        let mut best_origin = first.macro_origin.as_ref();
+        let mut best_depth: Option<usize> = None;
+        let mut synthetic_id = first.synthetic_id;
+
+        for item in rest.iter().rev() {
+            let b = &item.span;
+            assert!(
+                first.same_source(b),
+                "Can't combine two Spans with separate sources"
+            );
+            offset = offset.min(b.offset);
+            end = end.max(b.end());
+
+            if let Some(bo) = &b.macro_origin {
+                match best_origin {
+                    None => {
+                        best_origin = Some(bo);
+                        best_depth = None;
+                    }
+                    Some(ao) => {
+                        let ao_depth = *best_depth.get_or_insert_with(|| chain_depth(ao));
+                        let bo_depth = chain_depth(bo);
+                        if bo_depth > ao_depth {
+                            best_origin = Some(bo);
+                            best_depth = Some(bo_depth);
+                        }
+                    }
+                }
+            }
+
+            if synthetic_id != 0 || b.synthetic_id != 0 {
+                let mixed = synthetic_id
+                    .wrapping_mul(0x9E37_79B1)
+                    ^ b.synthetic_id.wrapping_add(1);
+                synthetic_id = if mixed == 0 { 1 } else { mixed };
+            }
+        }
+
+        Some(Span {
+            source: Arc::clone(&first.source),
+            offset,
+            length: end - offset,
+            macro_origin: best_origin.map(Arc::clone),
+            synthetic_id,
+        })
     }
 
     pub fn map<B>(self, f: fn(T) -> B) -> Spanned<B> {
@@ -584,5 +629,117 @@ mod test {
         let multi_out = format!("{}", multi);
         assert!(multi_out.contains("1 > let x = 1"));
         assert!(multi_out.contains("2 > let y = 2"));
+    }
+
+    fn assert_span_bit_equal(a: &Span, b: &Span) {
+        assert!(Arc::ptr_eq(&a.source, &b.source));
+        assert_eq!(a.offset, b.offset);
+        assert_eq!(a.length, b.length);
+        assert_eq!(a.synthetic_id, b.synthetic_id);
+        assert_eq!(a.key(), b.key());
+        assert_eq!(a.macro_origin, b.macro_origin);
+        match (&a.macro_origin, &b.macro_origin) {
+            (Some(ao), Some(bo)) => assert!(Arc::ptr_eq(ao, bo)),
+            (None, None) => {}
+            _ => panic!("macro_origin presence mismatch"),
+        }
+    }
+
+    #[test]
+    fn spanned_build_matches_span_join_bit_for_bit() {
+        let source = Source::source("alpha beta gamma delta epsilon");
+
+        // Empty slice.
+        let empty: Vec<Spanned<u8>> = vec![];
+        assert!(Spanned::build(&empty).is_none());
+        assert!(Span::join(vec![]).is_none());
+
+        // Single span (plain and synthetic + macro origin).
+        let o1 = Arc::new(MacroOrigin {
+            macro_name: "m1".to_string(),
+            call_site: Span::new(&source, 0, 5),
+        });
+        let s_single = Span::new(&source, 6, 4)
+            .with_shared_macro_origin(&o1)
+            .with_synthetic_id(7);
+        let built_single = Spanned::build(&[Spanned::new(0u8, s_single.clone())]).unwrap();
+        let joined_single = Span::join(vec![s_single]).unwrap();
+        assert_span_bit_equal(&built_single, &joined_single);
+
+        // Multi-span with mixed synthetic_ids (including 0, non-zero, and zero-mix wrap).
+        let spans_mixed = vec![
+            Span::new(&source, 11, 5),
+            Span::new(&source, 0, 5).with_synthetic_id(3),
+            Span::new(&source, 17, 5).with_synthetic_id(0),
+            Span::new(&source, 6, 4).with_synthetic_id(42),
+            Span::new(&source, 23, 7).with_synthetic_id(0),
+        ];
+        let spanneds_mixed: Vec<_> = spans_mixed
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, sp)| Spanned::new(i, sp))
+            .collect();
+        let built_mixed = Spanned::build(&spanneds_mixed).unwrap();
+        let joined_mixed = Span::join(spans_mixed).unwrap();
+        assert_span_bit_equal(&built_mixed, &joined_mixed);
+
+        // Nested MacroOrigin chains covering deeper-left, deeper-right, tie-breaking, and None.
+        let o2 = Arc::new(MacroOrigin {
+            macro_name: "m2".to_string(),
+            call_site: Span::new(&source, 6, 4).with_shared_macro_origin(&o1),
+        });
+        let o2_tie = Arc::new(MacroOrigin {
+            macro_name: "m2_tie".to_string(),
+            call_site: Span::new(&source, 11, 5).with_shared_macro_origin(&o1),
+        });
+        let o3 = Arc::new(MacroOrigin {
+            macro_name: "m3".to_string(),
+            call_site: Span::new(&source, 17, 5).with_shared_macro_origin(&o2),
+        });
+
+        let cases = vec![
+            vec![
+                Span::new(&source, 0, 5).with_shared_macro_origin(&o3),
+                Span::new(&source, 6, 4).with_shared_macro_origin(&o1),
+                Span::new(&source, 11, 5),
+            ],
+            vec![
+                Span::new(&source, 0, 5).with_shared_macro_origin(&o2),
+                Span::new(&source, 6, 4).with_shared_macro_origin(&o2_tie),
+            ],
+            vec![
+                Span::new(&source, 0, 5),
+                Span::new(&source, 6, 4).with_shared_macro_origin(&o1),
+                Span::new(&source, 11, 5).with_shared_macro_origin(&o3),
+                Span::new(&source, 17, 5).with_shared_macro_origin(&o2),
+            ],
+            vec![
+                Span::new(&source, 0, 5).with_synthetic_id(0x9E37_79B1u32.wrapping_sub(1)),
+                Span::new(&source, 6, 4).with_synthetic_id(1),
+            ],
+        ];
+        for case in cases {
+            let spanneds: Vec<_> = case
+                .iter()
+                .cloned()
+                .map(|sp| Spanned::new((), sp))
+                .collect();
+            let built = Spanned::build(&spanneds).unwrap();
+            let joined = Span::join(case).unwrap();
+            assert_span_bit_equal(&built, &joined);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Can't combine two Spans with separate sources")]
+    fn spanned_build_panics_on_separate_sources() {
+        let s1 = Source::source("abc");
+        let s2 = Source::source("def");
+        let items = vec![
+            Spanned::new(1u8, Span::new(&s1, 0, 3)),
+            Spanned::new(2u8, Span::new(&s2, 0, 3)),
+        ];
+        let _ = Spanned::build(&items);
     }
 }

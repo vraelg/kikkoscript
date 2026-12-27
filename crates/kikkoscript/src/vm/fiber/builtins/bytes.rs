@@ -266,15 +266,11 @@ impl Fiber {
                 let mac = crate::common::sha256::hmac_sha256(&key, &msg);
                 Ok(BuiltinOutcome::Value(Data::bytes(mac.to_vec())))
             }
-            Builtin::BytesFromHex | Builtin::BytesFromHexStrict => {
+            Builtin::BytesFromHex => {
                 let op = builtin.name();
                 let s = expect_str_ref(span, &arg, op)?;
                 self.charge_work_steps(s.len())?;
-                let raw = if builtin == Builtin::BytesFromHexStrict {
-                    s.as_bytes()
-                } else {
-                    s.trim().as_bytes()
-                };
+                let raw = s.as_bytes();
                 if raw.len() % 2 != 0 {
                     return Ok(BuiltinOutcome::Value(Data::label(
                         "Err",

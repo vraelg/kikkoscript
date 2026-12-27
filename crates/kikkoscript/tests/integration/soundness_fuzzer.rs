@@ -485,7 +485,8 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 "use std.os.{{ cmd, cmd-in }}\nv = {}\n_ = cmd [\"echo\", v]\ncmd-in \"/tmp\" [\"echo\", v]\n",
                 lit
             );
-            let mut captured_reqs: Vec<(Option<String>, Vec<String>)> = Vec::new();
+            let mut captured_reqs: Vec<(Option<kikkoscript::kernel::ProcCwd>, Vec<String>)> =
+                Vec::new();
             {
                 let mut sh_host = Host::sandbox(200_000).on_effect::<
                     kikkoscript::kernel::ExecProc,
@@ -511,7 +512,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 vec![
                     (None, vec!["echo".to_string(), payload.clone()]),
                     (
-                        Some("/tmp".to_string()),
+                        Some(kikkoscript::kernel::ProcCwd::Path("/tmp".to_string())),
                         vec!["echo".to_string(), payload.clone()],
                     ),
                 ]

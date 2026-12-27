@@ -3378,18 +3378,18 @@ pub(crate) fn resolve_dir_cap_cwd(
     let (canonical_root, target, _) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, true)?;
     let meta = fs::symlink_metadata(&target)
-        .map_err(|err| format!("Unable to inspect cwd-dir '{}': {}", rel, err))?;
+        .map_err(|err| format!("Unable to inspect Cwd-Dir '{}': {}", rel, err))?;
     if meta.file_type().is_symlink() {
-        return Err(format!("Access denied: cwd-dir '{}' is a symlink", rel));
+        return Err(format!("Access denied: Cwd-Dir '{}' is a symlink", rel));
     }
     if !meta.file_type().is_dir() {
-        return Err(format!("Access denied: cwd-dir '{}' is not a directory", rel));
+        return Err(format!("Access denied: Cwd-Dir '{}' is not a directory", rel));
     }
     let canonical_target = fs::canonicalize(&target)
-        .map_err(|err| format!("Unable to canonicalize cwd-dir '{}': {}", rel, err))?;
+        .map_err(|err| format!("Unable to canonicalize Cwd-Dir '{}': {}", rel, err))?;
     if !canonical_target.starts_with(&canonical_root) {
         return Err(format!(
-            "Access denied: cwd-dir '{}' escapes directory capability root",
+            "Access denied: Cwd-Dir '{}' escapes directory capability root",
             rel
         ));
     }
@@ -3403,14 +3403,14 @@ pub(crate) fn resolve_dir_cap_cwd(
     {
         use std::os::unix::fs::MetadataExt;
         let post_meta = fs::symlink_metadata(&canonical_target)
-            .map_err(|err| format!("Unable to verify cwd-dir '{}': {}", rel, err))?;
+            .map_err(|err| format!("Unable to verify Cwd-Dir '{}': {}", rel, err))?;
         if post_meta.file_type().is_symlink()
             || !post_meta.file_type().is_dir()
             || post_meta.dev() != meta.dev()
             || post_meta.ino() != meta.ino()
         {
             return Err(format!(
-                "Access denied: cwd-dir '{}' changed concurrently",
+                "Access denied: Cwd-Dir '{}' changed concurrently",
                 rel
             ));
         }

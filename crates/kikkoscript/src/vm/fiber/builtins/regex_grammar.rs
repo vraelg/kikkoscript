@@ -4,8 +4,7 @@ use crate::{
         regex::{
             format_found_at, line_col_at, CompiledGrammar, FlatCap, FlatCst, FlatCstNode,
             GrammarOptions, ParseError, ParseErrorKind, RegexMatch, RegexRuntimeError, RuleCard,
-            RuleId, SliceContext, SpanNode, TraceEvent, DEFAULT_MAX_GRAMMAR_BYTES,
-            DEFAULT_MAX_RULE_DEPTH, FLAT_ALIAS_NONE,
+            RuleId, SliceContext, SpanNode, TraceEvent, DEFAULT_MAX_RULE_DEPTH, FLAT_ALIAS_NONE,
         },
         sync::lock_unpoisoned,
     },
@@ -2833,22 +2832,34 @@ impl Fiber {
                     }
                 }
             }
-            Builtin::GrammarScanSpans => {
+            Builtin::GrammarScanSpans | Builtin::GrammarScanSpansOpts => {
                 let op = builtin.name();
-                let (g_data, token_data, txt_data) = expect_tuple3(span, arg, op)?;
+                let has_opts = builtin == Builtin::GrammarScanSpansOpts;
+                let (mut opts, g_data, token_data, txt_data) = if has_opts {
+                    let (opts_data, g, t, txt) = expect_tuple4(span, arg, op)?;
+                    (
+                        extract_grammar_opts(opts_data, op, &|msg| type_err(span, msg))?,
+                        g,
+                        t,
+                        txt,
+                    )
+                } else {
+                    let (g, t, txt) = expect_tuple3(span, arg, op)?;
+                    (GrammarOptions::default(), g, t, txt)
+                };
                 let token_rule = expect_str_ref(span, &token_data, op)?;
                 let text_ss = expect_kk_str_ref(span, &txt_data, op)?;
                 let text = text_ss.as_str();
-                let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
+                let step_cap = if has_opts {
+                    opts.max_steps = opts.max_steps.min(MAX_GRAMMAR_OPT_STEPS);
+                    opts.max_steps
+                } else {
+                    5_000_000
+                };
+                let (outer_cap, init_budget) = self.take_op_step_budget(step_cap);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                let opts = GrammarOptions {
-                    max_depth: DEFAULT_MAX_RULE_DEPTH,
-                    max_steps: budget,
-                    max_bytes: DEFAULT_MAX_GRAMMAR_BYTES,
-                    max_alloc_bytes: max_out,
-                    ..GrammarOptions::default()
-                };
+                opts.max_alloc_bytes = max_out;
                 let (cg, rem_opts) = match self.compile_or_lookup_grammar(
                     g_data,
                     token_rule,

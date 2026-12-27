@@ -1,8 +1,4 @@
-use core::{
-    f64,
-    iter::{once, Iterator, Peekable},
-    str::{Chars, FromStr},
-};
+use core::{f64, str::FromStr};
 
 use crate::{
     common::{
@@ -17,18 +13,48 @@ use crate::{
     construct::token::{Delim, DoEndElseTracker, OpSpacing, Token, Tokens},
 };
 
-const OP_CHARS: &str = "!$%&*+,-./:<=>?@^|~";
 const MAX_INTERPOLATION_DEPTH: usize = 64;
 const MAX_INTERP_SCAN_DEPTH: usize = 32;
+
+#[inline]
+const fn is_op_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'$'
+            | b'%'
+            | b'&'
+            | b'*'
+            | b'+'
+            | b','
+            | b'-'
+            | b'.'
+            | b'/'
+            | b':'
+            | b'<'
+            | b'='
+            | b'>'
+            | b'?'
+            | b'@'
+            | b'^'
+            | b'|'
+            | b'~'
+    )
+}
+
+#[inline]
+const fn is_ascii_ws_non_nl(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | 0x0B | 0x0C)
+}
+
+#[inline]
+const fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
 
 #[derive(Debug)]
 enum LexDelim {
     DoEnd(DoEndElseTracker),
     Other,
-}
-
-macro_rules! RemainingIter {
-    () => { Peekable<impl Iterator<Item = char>> };
 }
 
 #[derive(Debug)]
@@ -72,13 +98,14 @@ impl Lexer {
                 &Span::point(&source, start),
             ));
         }
+        let cap_limit = if depth == 0 { 4096 } else { 64 };
         let mut lexer = Lexer {
             source,
             range_start: start,
             index: start,
             end,
             depth,
-            tokens: vec![],
+            tokens: Vec::with_capacity((end.saturating_sub(start) / 4).min(cap_limit)),
             do_depth: 0,
             curly_depth: 0,
             delim_stack: vec![],
@@ -98,20 +125,20 @@ impl Lexer {
         lexer.strip();
 
         while lexer.index < lexer.end {
-            let rest = &lexer.source.contents[lexer.index..lexer.end];
+            let first_byte = lexer.source.contents.as_bytes()[lexer.index];
 
             if lexer.in_grammar_body()
                 && lexer.at_grammar_stmt_start()
-                && looks_like_grammar_rule(rest)
+                && looks_like_grammar_rule(&lexer.source.contents[lexer.index..lexer.end])
             {
                 lexer.lex_grammar_rule()?;
             } else if lexer.in_actions_body()
                 && lexer.at_grammar_stmt_start()
-                && looks_like_actions_sym_name(rest)
+                && looks_like_actions_sym_name(&lexer.source.contents[lexer.index..lexer.end])
             {
                 lexer.lex_actions_sym_name()?;
-            } else if rest.starts_with('"') {
-                let qcount = count_leading_byte(rest, b'"');
+            } else if first_byte == b'"' {
+                let qcount = count_leading_byte(&lexer.source.contents[lexer.index..lexer.end], b'"');
                 if qcount >= 3 {
                     lexer.lex_multi_double_string(qcount)?;
                 } else if qcount == 2 {
@@ -120,17 +147,13 @@ impl Lexer {
                         .tokens
                         .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
                     lexer.index += 2;
-                } else if lexer.string_has_interpolation() {
-                    lexer.lex_interpolated_string()?;
                 } else {
-                    let (tok, len) = lexer.string()?;
-                    let sp = Span::new(&lexer.source, lexer.index, len);
-                    lexer.tokens.push(Spanned::new(tok, sp));
-                    lexer.index += len;
+                    lexer.lex_single_double_string()?;
                 }
                 lexer.on_lexed_atom();
-            } else if rest.starts_with('\'') {
-                let qcount = count_leading_byte(rest, b'\'');
+            } else if first_byte == b'\'' {
+                let qcount =
+                    count_leading_byte(&lexer.source.contents[lexer.index..lexer.end], b'\'');
                 if qcount >= 3 {
                     let (tok, len) = lexer.lex_multi_single_string(qcount)?;
                     let sp = Span::new(&lexer.source, lexer.index, len);
@@ -149,7 +172,7 @@ impl Lexer {
                     lexer.index += len;
                 }
                 lexer.on_lexed_atom();
-            } else if rest.starts_with('/') && lexer.can_start_ad_hoc_regex() {
+            } else if first_byte == b'/' && lexer.can_start_ad_hoc_regex() {
                 let (tok, len) = lexer.lex_ad_hoc_regex()?;
                 let sp = Span::new(&lexer.source, lexer.index, len);
                 lexer.tokens.push(Spanned::new(tok, sp));
@@ -428,7 +451,6 @@ impl Lexer {
                     self.curly_depth += 1;
                 }
                 self.delim_stack.push(LexDelim::Other);
-                return;
             }
             Token::Close(delim) => {
                 if matches!(delim, Delim::Curly) {
@@ -440,72 +462,92 @@ impl Lexer {
                         tracker.on_nested_group_complete();
                     }
                 }
-                return;
             }
             Token::Sep => {
                 if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
                     tracker.on_sep();
                 }
-                return;
             }
-            _ => {}
-        }
-        let prev_is_dot = self
-            .tokens
-            .last()
-            .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "."));
-        // Look ahead past horizontal whitespace to avoid misclassifying field or
-        // action rule names such as `end = ...` or `{ end :: Int }`. Note that
-        // `end :: Type` outside `{ ... }` is a block type ascription and MUST close `do`.
-        let after = self.source.contents[self.index..self.end].trim_start_matches([' ', '\t']);
-        let followed_by_field_op = (self.curly_depth > 0 && after.starts_with("::"))
-            || (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"));
-        if !prev_is_dot && !followed_by_field_op {
-            match &tok.item {
-                Token::Iden(s) if s == "do" => {
-                    let is_chain_do = match self.delim_stack.last_mut() {
-                        Some(LexDelim::DoEnd(tracker)) => tracker.on_do(),
-                        _ => false,
-                    };
-                    if is_chain_do {
-                        return;
-                    }
-                    let is_grammar = self.is_grammar_header();
-                    let is_actions = self.is_actions_header();
-                    self.do_depth += 1;
-                    self.delim_stack.push(LexDelim::DoEnd(DoEndElseTracker::default()));
-                    if is_grammar {
-                        self.grammar_depths.push(self.do_depth);
-                    }
-                    if is_actions {
-                        self.actions_depths.push(self.do_depth);
-                    }
-                    return;
+            Token::Op(op, _) => {
+                if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+                    tracker.on_op(op);
                 }
-                Token::Iden(s) if s == "end" && self.do_depth > 0 => {
-                    if self.grammar_depths.last() == Some(&self.do_depth) {
-                        self.grammar_depths.pop();
+            }
+            Token::Label(_) | Token::Lit(_) => {
+                if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+                    tracker.on_atom();
+                }
+            }
+            Token::Discard => {}
+            Token::Iden(s) => {
+                let prev_is_dot = self
+                    .tokens
+                    .last()
+                    .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "."));
+                // Look ahead past horizontal whitespace to avoid misclassifying field or
+                // action rule names such as `end = ...` or `{ end :: Int }`. Note that
+                // `end :: Type` outside `{ ... }` is a block type ascription and MUST close `do`.
+                let bytes = self.source.contents.as_bytes();
+                let mut p = self.index;
+                while p < self.end && matches!(bytes[p], b' ' | b'\t') {
+                    p += 1;
+                }
+                let followed_by_field_op = if p >= self.end {
+                    false
+                } else {
+                    match bytes[p] {
+                        b':' => {
+                            self.curly_depth > 0 && p + 1 < self.end && bytes[p + 1] == b':'
+                        }
+                        b'=' => p + 1 >= self.end || !matches!(bytes[p + 1], b'=' | b'>'),
+                        _ => false,
                     }
-                    if self.actions_depths.last() == Some(&self.do_depth) {
-                        self.actions_depths.pop();
-                    }
-                    self.do_depth -= 1;
-                    if matches!(self.delim_stack.last(), Some(LexDelim::DoEnd(_))) {
-                        let started_with_bar = match self.delim_stack.pop() {
-                            Some(LexDelim::DoEnd(closed)) => closed.started_with_bar(),
+                };
+                if !prev_is_dot && !followed_by_field_op {
+                    if s == "do" {
+                        let is_chain_do = match self.delim_stack.last_mut() {
+                            Some(LexDelim::DoEnd(tracker)) => tracker.on_do(),
                             _ => false,
                         };
-                        if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
-                            tracker.on_nested_do_end_complete(started_with_bar);
+                        if is_chain_do {
+                            return;
                         }
+                        let is_grammar = self.is_grammar_header();
+                        let is_actions = self.is_actions_header();
+                        self.do_depth += 1;
+                        self.delim_stack
+                            .push(LexDelim::DoEnd(DoEndElseTracker::default()));
+                        if is_grammar {
+                            self.grammar_depths.push(self.do_depth);
+                        }
+                        if is_actions {
+                            self.actions_depths.push(self.do_depth);
+                        }
+                        return;
+                    } else if s == "end" && self.do_depth > 0 {
+                        if self.grammar_depths.last() == Some(&self.do_depth) {
+                            self.grammar_depths.pop();
+                        }
+                        if self.actions_depths.last() == Some(&self.do_depth) {
+                            self.actions_depths.pop();
+                        }
+                        self.do_depth -= 1;
+                        if matches!(self.delim_stack.last(), Some(LexDelim::DoEnd(_))) {
+                            let started_with_bar = match self.delim_stack.pop() {
+                                Some(LexDelim::DoEnd(closed)) => closed.started_with_bar(),
+                                _ => false,
+                            };
+                            if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+                                tracker.on_nested_do_end_complete(started_with_bar);
+                            }
+                        }
+                        return;
                     }
-                    return;
                 }
-                _ => {}
+                if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+                    tracker.on_token(&tok.item, prev_is_dot, followed_by_field_op);
+                }
             }
-        }
-        if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
-            tracker.on_token(&tok.item, prev_is_dot, followed_by_field_op);
         }
     }
 
@@ -546,59 +588,33 @@ impl Lexer {
         &self.source.contents[self.index..self.index + len]
     }
 
-    /// Returns all characters after the current index position up to `self.end`.
-    fn remaining(&self) -> Chars<'_> {
-        self.source.contents[self.index..self.end].chars()
-    }
-
     fn strip(&mut self) {
-        loop {
-            let mut remaining = self.remaining().peekable();
-            let mut new_index = self.index;
-            let old_index = new_index;
-
-            while let Some(c) = remaining.peek() {
-                if !c.is_whitespace() || *c == '\n' {
+        let bytes = self.source.contents.as_bytes();
+        let end = self.end;
+        let mut idx = self.index;
+        while idx < end {
+            let b = bytes[idx];
+            if is_ascii_ws_non_nl(b) {
+                idx += 1;
+            } else if b == b';' {
+                // Strip single-line Lisp comment (`; ...` to end of line, keeping `#` free).
+                idx += 1;
+                while idx < end && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                break;
+            } else if b >= 0x80 {
+                let c = self.source.contents[idx..end].chars().next().unwrap();
+                if c.is_whitespace() {
+                    idx += c.len_utf8();
+                } else {
                     break;
                 }
-                new_index += c.len_utf8();
-                remaining.next();
-            }
-
-            // Strip single-line Lisp comment (`; ...` to end of line, keeping `#` free).
-            if let Some(';') = remaining.next() {
-                new_index += 1;
-                for c in remaining {
-                    if c == '\n' {
-                        break;
-                    }
-                    new_index += c.len_utf8();
-                }
-            }
-
-            self.index = new_index;
-            if old_index == new_index {
+            } else {
                 break;
             }
         }
-    }
-
-    fn take_while<T>(
-        &self,
-        remaining: &mut RemainingIter!(),
-        wrap: impl Fn(&str) -> T,
-        mut pred: impl FnMut(char) -> bool,
-    ) -> (T, usize) {
-        let mut len = 0;
-        while let Some(n) = remaining.peek() {
-            if !pred(*n) {
-                break;
-            }
-            len += n.len_utf8();
-            remaining.next();
-        }
-        let inside = &self.grab_from_index(len);
-        (wrap(inside), len)
+        self.index = idx;
     }
 
     /// Decodes a string escape sequence starting immediately after `\` at byte
@@ -656,9 +672,28 @@ impl Lexer {
     /// only `\'` and `\\`; every other backslash sequence is preserved literally.
     fn single_quoted_string(&self) -> Result<(Token, usize), Syntax> {
         let mut pos = self.index + 1; // skip opening '\''
-        let mut string = String::new();
         let bytes = self.source.contents.as_bytes();
 
+        // Fast single-pass slice copy when no backslash appears before the closing quote.
+        while pos < self.end {
+            match bytes[pos] {
+                b'\'' => {
+                    let s = self.source.contents[self.index + 1..pos].to_string();
+                    return Ok((Token::Lit(Lit::String(s)), (pos + 1) - self.index));
+                }
+                b'\\' => break,
+                _ => pos += 1,
+            }
+        }
+
+        if pos >= self.end {
+            return Err(Syntax::error(
+                "Unexpected end of source while parsing single-quoted string literal",
+                &Span::point(&self.source, pos),
+            ));
+        }
+
+        let mut string = self.source.contents[self.index + 1..pos].to_string();
         while pos < self.end {
             match bytes[pos] {
                 b'\\' => {
@@ -672,6 +707,10 @@ impl Lexer {
                 }
                 b'\'' => {
                     return Ok((Token::Lit(Lit::String(string)), (pos + 1) - self.index));
+                }
+                b if b < 0x80 => {
+                    string.push(b as char);
+                    pos += 1;
                 }
                 _ => {
                     let c = self.source.contents[pos..self.end].chars().next().unwrap();
@@ -884,27 +923,57 @@ impl Lexer {
         Ok(())
     }
 
-    /// Lookahead check for whether the single-delimiter `"..."` literal starting
-    /// at `self.index` contains an unescaped `${` interpolation splice.
-    fn string_has_interpolation(&self) -> bool {
-        let slice = &self.source.contents[self.index..self.end];
-        let mut chars = slice.chars().peekable();
-        if chars.next() != Some('"') {
-            return false;
-        }
-        let mut escape = false;
-        while let Some(c) = chars.next() {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                return false;
-            } else if c == '$' && chars.peek() == Some(&'{') {
-                return true;
+    /// Lexes a single-delimiter `"..."` literal in one byte pass when no `\`
+    /// escape or `${` interpolation is present, falling back to
+    /// `lex_interpolated_string` or `string` only when needed.
+    fn lex_single_double_string(&mut self) -> Result<(), Syntax> {
+        let bytes = self.source.contents.as_bytes();
+        let mut pos = self.index + 1;
+        let mut has_escape = false;
+        let mut has_interp = false;
+        while pos < self.end {
+            match bytes[pos] {
+                b'"' => break,
+                b'\\' => {
+                    has_escape = true;
+                    pos += 1;
+                    if pos < self.end {
+                        if bytes[pos] < 0x80 {
+                            pos += 1;
+                        } else {
+                            pos += self.source.contents[pos..self.end]
+                                .chars()
+                                .next()
+                                .unwrap()
+                                .len_utf8();
+                        }
+                    }
+                }
+                b'$' if pos + 1 < self.end && bytes[pos + 1] == b'{' => {
+                    has_interp = true;
+                    break;
+                }
+                _ => pos += 1,
             }
         }
-        false
+
+        if !has_interp && !has_escape && pos < self.end && bytes[pos] == b'"' {
+            let content = self.source.contents[self.index + 1..pos].to_string();
+            let len = (pos + 1) - self.index;
+            let sp = Span::new(&self.source, self.index, len);
+            self.tokens
+                .push(Spanned::new(Token::Lit(Lit::String(content)), sp));
+            self.index = pos + 1;
+            Ok(())
+        } else if has_interp {
+            self.lex_interpolated_string()
+        } else {
+            let (tok, len) = self.string()?;
+            let sp = Span::new(&self.source, self.index, len);
+            self.tokens.push(Spanned::new(tok, sp));
+            self.index += len;
+            Ok(())
+        }
     }
 
     /// Parses a `${expr}` or custom-delimiter `${= expr =}` / `${== expr ==}`
@@ -1599,27 +1668,31 @@ impl Lexer {
     }
 
     /// Must start with two-byte prefix `0?`, where `?` indicates radix.
-    fn integer_literal(
-        &self,
-        radix: u32,
-        mut remaining: RemainingIter!(),
-    ) -> Result<(Token, usize), Syntax> {
+    fn integer_literal(&self, radix: u32) -> Result<(Token, usize), Syntax> {
+        let bytes = self.source.contents.as_bytes();
+        let mut pos = self.index + 2;
         let mut has_digit = false;
-        let digits_len = self
-            .take_while(
-                &mut remaining,
-                |_| (),
-                |n| {
-                    if n.is_digit(radix) {
-                        has_digit = true;
-                        true
-                    } else {
-                        n == '_'
-                    }
-                },
-            )
-            .1;
-        let len = 2 + digits_len;
+        let mut has_underscore = false;
+        while pos < self.end {
+            let b = bytes[pos];
+            let is_digit = match radix {
+                2 => matches!(b, b'0' | b'1'),
+                8 => matches!(b, b'0'..=b'7'),
+                10 => b.is_ascii_digit(),
+                16 => b.is_ascii_hexdigit(),
+                _ => false,
+            };
+            if is_digit {
+                has_digit = true;
+                pos += 1;
+            } else if b == b'_' {
+                has_underscore = true;
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        let len = pos - self.index;
         if !has_digit {
             return Err(Syntax::error(
                 "Expected digits after integer radix prefix",
@@ -1627,8 +1700,8 @@ impl Lexer {
             ));
         }
 
-        let raw_digits = &self.grab_from_index(len)[2..];
-        let integer = if raw_digits.contains('_') {
+        let raw_digits = &self.source.contents[self.index + 2..pos];
+        let integer = if has_underscore {
             let cleaned: String = raw_digits.chars().filter(|&c| c != '_').collect();
             i64::from_str_radix(&cleaned, radix)
         } else {
@@ -1644,81 +1717,88 @@ impl Lexer {
         Ok((Token::Lit(Lit::Integer(integer?)), len))
     }
 
-    fn radix_literal(
-        &self,
-        n: char,
-        remaining: RemainingIter!(),
-    ) -> Result<(Token, usize), Syntax> {
-        match n {
-            'b' => self.integer_literal(2, remaining),
-            'o' => self.integer_literal(8, remaining),
-            'd' => self.integer_literal(10, remaining),
-            'x' => self.integer_literal(16, remaining),
-            _ => {
-                let remaining = once('0').chain(once(n)).chain(remaining);
-                self.decimal_literal(remaining.peekable())
+    fn decimal_literal(&self) -> Result<(Token, usize), Syntax> {
+        let bytes = self.source.contents.as_bytes();
+        let mut pos = self.index;
+        let mut has_underscore = false;
+        while pos < self.end {
+            let b = bytes[pos];
+            if b.is_ascii_digit() {
+                pos += 1;
+            } else if b == b'_' {
+                has_underscore = true;
+                pos += 1;
+            } else {
+                break;
             }
         }
-    }
-
-    fn decimal_literal(&self, mut remaining: RemainingIter!()) -> Result<(Token, usize), Syntax> {
-        let mut len = self
-            .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit() || n == '_')
-            .1;
 
         let mut has_dot = false;
         let mut has_exp = false;
 
-        if matches!(remaining.peek(), Some(&'.')) {
-            let after_dot = &self.source.contents[self.index + len + 1..self.end];
-            let next_after_dot = after_dot.chars().next();
-            if !matches!(next_after_dot, Some('.') | Some('_'))
-                && !next_after_dot.is_some_and(|c| c.is_alphabetic())
-            {
-                remaining.next(); // consume '.'
-                len += 1;
-                len += self
-                    .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit() || n == '_')
-                    .1;
+        if pos < self.end && bytes[pos] == b'.' {
+            let after_dot_pos = pos + 1;
+            let allow_dot = if after_dot_pos >= self.end {
+                true
+            } else {
+                let nb = bytes[after_dot_pos];
+                if nb < 0x80 {
+                    nb != b'.' && nb != b'_' && !nb.is_ascii_alphabetic()
+                } else {
+                    !self.source.contents[after_dot_pos..self.end]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic())
+                }
+            };
+            if allow_dot {
+                pos += 1; // consume '.'
+                while pos < self.end {
+                    let b = bytes[pos];
+                    if b.is_ascii_digit() {
+                        pos += 1;
+                    } else if b == b'_' {
+                        has_underscore = true;
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
                 has_dot = true;
             }
         }
 
-        if matches!(remaining.peek(), Some(&'e') | Some(&'E')) {
-            remaining.next();
-            len += 1;
-            if matches!(remaining.peek(), Some(&'+') | Some(&'-')) {
-                remaining.next();
-                len += 1;
+        if pos < self.end && matches!(bytes[pos], b'e' | b'E') {
+            pos += 1;
+            if pos < self.end && matches!(bytes[pos], b'+' | b'-') {
+                pos += 1;
             }
             let mut has_exp_digit = false;
-            let exp_digits = self
-                .take_while(
-                    &mut remaining,
-                    |_| (),
-                    |n| {
-                        if n.is_ascii_digit() {
-                            has_exp_digit = true;
-                            true
-                        } else {
-                            n == '_'
-                        }
-                    },
-                )
-                .1;
+            while pos < self.end {
+                let b = bytes[pos];
+                if b.is_ascii_digit() {
+                    has_exp_digit = true;
+                    pos += 1;
+                } else if b == b'_' {
+                    has_underscore = true;
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
             if !has_exp_digit {
                 return Err(Syntax::error(
                     "Expected exponent digits in floating-point literal",
-                    &Span::new(&self.source, self.index, len),
+                    &Span::new(&self.source, self.index, pos - self.index),
                 ));
             }
-            len += exp_digits;
             has_exp = true;
         }
 
-        let raw = self.grab_from_index(len);
+        let len = pos - self.index;
+        let raw = &self.source.contents[self.index..pos];
         let cleaned_buf;
-        let num_str: &str = if raw.contains('_') {
+        let num_str: &str = if has_underscore {
             cleaned_buf = raw.chars().filter(|&c| c != '_').collect::<String>();
             &cleaned_buf
         } else {
@@ -1760,54 +1840,77 @@ impl Lexer {
 
     /// Computes whitespace adjacency around an operator covering `start..end`.
     fn op_spacing_for(&self, start: usize, end: usize) -> OpSpacing {
+        let bytes = self.source.contents.as_bytes();
         let space_before = if start <= self.range_start
             || matches!(self.tokens.last().map(|t| &t.item), Some(Token::Discard))
         {
             true
         } else {
-            self.source.contents[self.range_start..start]
-                .chars()
-                .next_back()
-                .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ';'))
+            let prev_b = bytes[start - 1];
+            if prev_b < 0x80 {
+                is_ascii_ws(prev_b) || matches!(prev_b, b'(' | b'[' | b'{' | b',' | b';')
+            } else {
+                self.source.contents[self.range_start..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| c.is_whitespace())
+            }
         };
         let space_after = if end >= self.end {
             true
         } else {
-            self.source.contents[end..self.end]
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';'))
+            let next_b = bytes[end];
+            if next_b < 0x80 {
+                is_ascii_ws(next_b) || matches!(next_b, b')' | b']' | b'}' | b',' | b';')
+            } else {
+                self.source.contents[end..self.end]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace())
+            }
         };
         OpSpacing::from_adj(space_before, space_after)
     }
 
     /// Parses the next token. Expects horizontal whitespace and comments to be stripped.
     fn next_token(&mut self) -> Result<Spanned<Token>, Syntax> {
-        let mut remaining = self.remaining().peekable();
+        let bytes = self.source.contents.as_bytes();
+        let b = bytes[self.index];
 
-        let (token, len) = match remaining.next().unwrap() {
-            '\n' => self.take_while(
-                &mut once('\n').chain(remaining).peekable(),
-                |_| Token::Sep,
-                |n| n.is_whitespace(),
-            ),
+        let (token, len) = match b {
+            b'\n' => {
+                let mut pos = self.index + 1;
+                while pos < self.end {
+                    let nb = bytes[pos];
+                    if is_ascii_ws(nb) {
+                        pos += 1;
+                    } else if nb >= 0x80 {
+                        let ch = self.source.contents[pos..self.end].chars().next().unwrap();
+                        if ch.is_whitespace() {
+                            pos += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                (Token::Sep, pos - self.index)
+            }
 
-            '(' if Some(')') == remaining.peek().copied() => {
-                remaining.next();
+            b'(' if self.index + 1 < self.end && bytes[self.index + 1] == b')' => {
                 (Token::Lit(Lit::Unit), 2)
             }
 
-            '#' if remaining.peek().copied() == Some('{') => {
-                remaining.next();
+            b'#' if self.index + 1 < self.end && bytes[self.index + 1] == b'{' => {
                 (Token::Open(Delim::Set), 2)
             }
 
-            '#' if remaining.peek().copied() == Some('_') => {
-                remaining.next();
+            b'#' if self.index + 1 < self.end && bytes[self.index + 1] == b'_' => {
                 (Token::Discard, 2)
             }
 
-            '#' if remaining.peek().copied() == Some(':') => {
+            b'#' if self.index + 1 < self.end && bytes[self.index + 1] == b':' => {
                 let after_colon = self.index + 2;
                 let rest_after = &self.source.contents[after_colon..self.end];
                 let Some(first_ns) = rest_after
@@ -1853,44 +1956,79 @@ impl Lexer {
                 (Token::Open(Delim::NsCurly(ns)), total_len)
             }
 
-            '(' => (Token::Open(Delim::Paren), 1),
-            '{' => (Token::Open(Delim::Curly), 1),
-            '[' => (Token::Open(Delim::Square), 1),
-            ')' => (Token::Close(Delim::Paren), 1),
-            '}' => (Token::Close(Delim::Curly), 1),
-            ']' => (Token::Close(Delim::Square), 1),
-            ',' => (
+            b'(' => (Token::Open(Delim::Paren), 1),
+            b'{' => (Token::Open(Delim::Curly), 1),
+            b'[' => (Token::Open(Delim::Square), 1),
+            b')' => (Token::Close(Delim::Paren), 1),
+            b'}' => (Token::Close(Delim::Curly), 1),
+            b']' => (Token::Close(Delim::Square), 1),
+            b',' => (
                 Token::Op(",".to_string(), self.op_spacing_for(self.index, self.index + 1)),
                 1,
             ),
 
             // First-class `:keyword` and qualified `:ns/name` / `:net.tls/verify`
             // literals, keeping `::` (type signature) and `:=` (mutation) as operators.
-            ':' if remaining
-                .peek()
-                .is_some_and(|c| c.is_alphabetic() || *c == '_') =>
+            b':' if self.index + 1 < self.end
+                && {
+                    let nb = bytes[self.index + 1];
+                    if nb < 0x80 {
+                        nb.is_ascii_alphabetic() || nb == b'_'
+                    } else {
+                        self.source.contents[self.index + 1..self.end]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphabetic())
+                    }
+                } =>
             {
-                let first_kw = remaining.next().unwrap();
-                let mut total =
-                    take_ident_len_at(&self.source.contents, self.index + 1, self.end, first_kw);
+                let first_kw_len = if bytes[self.index + 1] < 0x80 {
+                    1
+                } else {
+                    self.source.contents[self.index + 1..self.end]
+                        .chars()
+                        .next()
+                        .unwrap()
+                        .len_utf8()
+                };
+                let mut total = take_ident_len_from(
+                    &self.source.contents,
+                    self.index + 1,
+                    self.end,
+                    first_kw_len,
+                );
                 let after_first = self.index + 1 + total;
 
                 let mut scan = after_first;
                 let mut found_slash = false;
                 loop {
-                    let tail = &self.source.contents[scan..self.end];
-                    if tail.starts_with('/') {
+                    if scan >= self.end {
+                        break;
+                    }
+                    if bytes[scan] == b'/' {
                         found_slash = true;
                         break;
                     }
-                    if let Some(after_dot) = tail.strip_prefix('.') {
-                        if let Some(ch) = after_dot.chars().next() {
-                            if ch.is_alphabetic() || ch == '_' {
-                                let seg_len = take_ident_len_at(
+                    if bytes[scan] == b'.' && scan + 1 < self.end {
+                        let nb = bytes[scan + 1];
+                        if nb < 0x80 {
+                            if nb.is_ascii_alphabetic() || nb == b'_' {
+                                let seg_len = take_ident_len_from(
                                     &self.source.contents,
                                     scan + 1,
                                     self.end,
-                                    ch,
+                                    1,
+                                );
+                                scan += 1 + seg_len;
+                                continue;
+                            }
+                        } else if let Some(ch) = self.source.contents[scan + 1..self.end].chars().next() {
+                            if ch.is_alphabetic() {
+                                let seg_len = take_ident_len_from(
+                                    &self.source.contents,
+                                    scan + 1,
+                                    self.end,
+                                    ch.len_utf8(),
                                 );
                                 scan += 1 + seg_len;
                                 continue;
@@ -1920,7 +2058,7 @@ impl Lexer {
                         first_local,
                     );
                     let end_pos = slash_pos + 1 + local_len;
-                    if self.source.contents[end_pos..self.end].starts_with('/') {
+                    if end_pos < self.end && bytes[end_pos] == b'/' {
                         return Err(Syntax::error(
                             "Qualified keyword may contain at most one `/` separator (use dots for nested namespaces, e.g. `:net.tls/verify`)",
                             &Span::new(&self.source, self.index, (end_pos + 1) - self.index),
@@ -1934,17 +2072,16 @@ impl Lexer {
                 (Token::Lit(Lit::Keyword(name)), 1 + total)
             }
 
-            // Label (PascalCase / Title-Kebab, e.g. `Some`, `Zero-Div`, `Server-Cfg`)
-            c if c.is_alphabetic() && c.is_uppercase() => {
-                let len = self.take_ident_len(c);
+            // ASCII Label (PascalCase / Title-Kebab, e.g. `Some`, `Zero-Div`, `Server-Cfg`)
+            b'A'..=b'Z' => {
+                let len = take_ident_len_from(&self.source.contents, self.index, self.end, 1);
                 let text = self.grab_from_index(len);
                 (Token::Label(text.to_string()), len)
             }
 
-            // Identifier (snake_case / kebab-case, e.g. `my-var`, `utf-8`, `q`, `rx`)
-            // and lowercase boolean literals (`true`, `false`).
-            c if c.is_alphabetic() || c == '_' => {
-                let len = self.take_ident_len(c);
+            // ASCII Identifier (snake_case / kebab-case) and lowercase booleans (`true`, `false`).
+            b'a'..=b'z' | b'_' => {
+                let len = take_ident_len_from(&self.source.contents, self.index, self.end, 1);
                 let text = self.grab_from_index(len);
                 let tok = match text {
                     "true" => Token::Lit(Lit::Boolean(true)),
@@ -1954,15 +2091,13 @@ impl Lexer {
                 (tok, len)
             }
 
-            c @ '0'..='9' => {
+            b'0'..=b'9' => {
                 if self.is_after_field_dot() {
-                    let len = self
-                        .take_while(
-                            &mut once(c).chain(remaining).peekable(),
-                            |_| (),
-                            |n| n.is_ascii_digit(),
-                        )
-                        .1;
+                    let mut pos = self.index + 1;
+                    while pos < self.end && bytes[pos].is_ascii_digit() {
+                        pos += 1;
+                    }
+                    let len = pos - self.index;
                     let raw = self.grab_from_index(len);
                     let integer = i64::from_str(raw).map_err(|_| {
                         Syntax::error(
@@ -1971,35 +2106,66 @@ impl Lexer {
                         )
                     })?;
                     (Token::Lit(Lit::Integer(integer)), len)
-                } else if c == '0' {
-                    if let Some(n) = remaining.next() {
-                        self.radix_literal(n, remaining)?
-                    } else {
-                        (Token::Lit(Lit::Integer(0)), 1)
+                } else if b == b'0' && self.index + 1 < self.end {
+                    match bytes[self.index + 1] {
+                        b'b' => self.integer_literal(2)?,
+                        b'o' => self.integer_literal(8)?,
+                        b'd' => self.integer_literal(10)?,
+                        b'x' => self.integer_literal(16)?,
+                        _ => self.decimal_literal()?,
                     }
                 } else {
-                    self.decimal_literal(once(c).chain(remaining).peekable())?
+                    self.decimal_literal()?
                 }
             }
 
-            '"' => self.string()?,
-            '\'' => self.single_quoted_string()?,
+            b'"' => self.string()?,
+            b'\'' => self.single_quoted_string()?,
 
-            c if OP_CHARS.contains(c) => {
-                let (op_str, len) = self.take_while(
-                    &mut once(c).chain(remaining).peekable(),
-                    |s| s.to_string(),
-                    |n| n != ',' && OP_CHARS.contains(n),
-                );
-                let spacing = self.op_spacing_for(self.index, self.index + len);
+            b if is_op_byte(b) => {
+                let mut end_pos = self.index + 1;
+                while end_pos < self.end {
+                    let nb = bytes[end_pos];
+                    if nb == b',' || !is_op_byte(nb) {
+                        break;
+                    }
+                    end_pos += 1;
+                }
+                let len = end_pos - self.index;
+                let op_str = self.source.contents[self.index..end_pos].to_string();
+                let spacing = self.op_spacing_for(self.index, end_pos);
                 (Token::Op(op_str, spacing), len)
+            }
+
+            b if b >= 0x80 => {
+                let c = self.source.contents[self.index..self.end]
+                    .chars()
+                    .next()
+                    .unwrap();
+                if c.is_alphabetic() && c.is_uppercase() {
+                    let len = self.take_ident_len(c);
+                    let text = self.grab_from_index(len);
+                    (Token::Label(text.to_string()), len)
+                } else if c.is_alphabetic() {
+                    let len = self.take_ident_len(c);
+                    let text = self.grab_from_index(len);
+                    (Token::Iden(text.to_string()), len)
+                } else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Hmm... The character `{}` is not recognized in this context - check for encoding issues or typos",
+                            c,
+                        ),
+                        &Span::point(&self.source, self.index),
+                    ));
+                }
             }
 
             unknown => {
                 return Err(Syntax::error(
                     &format!(
                         "Hmm... The character `{}` is not recognized in this context - check for encoding issues or typos",
-                        unknown,
+                        unknown as char,
                     ),
                     &Span::point(&self.source, self.index),
                 ))
@@ -2017,27 +2183,47 @@ fn count_leading_byte(s: &str, byte: u8) -> usize {
     s.bytes().take_while(|&b| b == byte).count()
 }
 
-fn take_ident_len_at(contents: &str, start: usize, end: usize, first: char) -> usize {
-    let mut len = first.len_utf8();
-    let mut chars = contents[start + len..end].chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_alphanumeric() || ch == '_' {
-            chars.next();
-            len += ch.len_utf8();
-        } else if ch == '-' {
-            let mut lookahead = chars.clone();
-            lookahead.next();
-            if lookahead.peek().is_some_and(|next| next.is_alphanumeric()) {
-                chars.next();
-                len += 1;
+fn take_ident_len_from(contents: &str, start: usize, end: usize, first_len: usize) -> usize {
+    let bytes = contents.as_bytes();
+    let mut pos = start + first_len;
+    while pos < end {
+        let b = bytes[pos];
+        if b < 0x80 {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                pos += 1;
+            } else if b == b'-' {
+                if pos + 1 < end {
+                    let next = bytes[pos + 1];
+                    if next < 0x80 {
+                        if next.is_ascii_alphanumeric() {
+                            pos += 2;
+                            continue;
+                        }
+                    } else if let Some(ch) = contents[pos + 1..end].chars().next() {
+                        if ch.is_alphanumeric() {
+                            pos += 1 + ch.len_utf8();
+                            continue;
+                        }
+                    }
+                }
+                break;
             } else {
                 break;
             }
         } else {
-            break;
+            let ch = contents[pos..end].chars().next().unwrap();
+            if ch.is_alphanumeric() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
         }
     }
-    len
+    pos - start
+}
+
+fn take_ident_len_at(contents: &str, start: usize, end: usize, first: char) -> usize {
+    take_ident_len_from(contents, start, end, first.len_utf8())
 }
 
 fn looks_like_actions_sym_name(rest: &str) -> bool {
@@ -3196,5 +3382,83 @@ mod test {
                 "header must not enter grammar mode: {header}"
             );
         }
+    }
+
+    #[test]
+    fn lex_range_bounds_initial_token_capacity_by_depth() {
+        let padding: String = core::iter::repeat_n('a', 262_144).collect();
+
+        // Depth 0 caps initial capacity at 4096 even for large single-comment files.
+        let comment_src = format!("; {}\n1", padding);
+        let root_tokens = Lexer::lex(Source::source(&comment_src))
+            .expect("large comment source must lex cleanly")
+            .item;
+        assert_eq!(root_tokens.len(), 2); // Newline + Lit(1)
+        assert!(
+            root_tokens.capacity() <= 4096,
+            "root token capacity must be bounded to <= 4096, got {}",
+            root_tokens.capacity()
+        );
+
+        // Nested interpolation at depth > 0 caps initial capacity at 64.
+        let nested_src = Source::source(&comment_src);
+        let deep_tokens = Lexer::lex_range(Arc::clone(&nested_src), 0, nested_src.contents.len(), 60)
+            .expect("lex_range at depth 60 must succeed");
+        assert_eq!(deep_tokens.len(), 2); // Newline + Lit(1)
+        assert!(
+            deep_tokens.capacity() <= 64,
+            "nested token capacity at depth 60 must be bounded to <= 64, got {}",
+            deep_tokens.capacity()
+        );
+
+        // Valid nested `"${...}"` interpolations wrapping a large comment and literal
+        // lex cleanly without quadratic or OOM preallocation.
+        let valid_depth = 15usize;
+        let mut valid_nested = String::with_capacity(padding.len() + valid_depth * 6 + 16);
+        for _ in 0..valid_depth {
+            valid_nested.push_str("\"${");
+        }
+        valid_nested.push_str("; ");
+        valid_nested.push_str(&padding);
+        valid_nested.push_str("\n1");
+        for _ in 0..valid_depth {
+            valid_nested.push_str("}\"");
+        }
+        let nested_ok = Lexer::lex(Source::source(&valid_nested))
+            .expect("15-level nested interpolation around large comment must lex cleanly")
+            .item;
+        assert!(
+            nested_ok.capacity() <= 4096,
+            "nested interpolation output capacity must stay bounded, got {}",
+            nested_ok.capacity()
+        );
+
+        // 60-level nested `"${...}"` around a large comment fails cleanly at the
+        // scanner depth cap without panic or large preallocation.
+        let deep_depth = 60usize;
+        let mut deep_nested = String::with_capacity(padding.len() + deep_depth * 6 + 16);
+        for _ in 0..deep_depth {
+            deep_nested.push_str("\"${");
+        }
+        deep_nested.push_str("; ");
+        deep_nested.push_str(&padding);
+        deep_nested.push_str("\n1");
+        for _ in 0..deep_depth {
+            deep_nested.push_str("}\"");
+        }
+        assert!(
+            Lexer::lex(Source::source(&deep_nested)).is_err(),
+            "60-level nested interpolation must fail cleanly at scanner depth bound"
+        );
+
+        // Unterminated single-quoted string without backslashes fails cleanly at EOF.
+        let unterminated = format!("'{}", padding);
+        let err = Lexer::lex(Source::source(&unterminated))
+            .expect_err("unterminated single-quoted string must fail");
+        assert!(
+            format!("{}", err).contains("Unexpected end of source while parsing single-quoted string literal"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

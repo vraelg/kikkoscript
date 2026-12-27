@@ -44,14 +44,32 @@ pub(crate) const DEP_PARAM_PREFIX: &str = "__kikko_dep_";
 /// separately rejects `#`).
 #[inline]
 pub(crate) fn is_reserved_compiler_ident(name: &str) -> bool {
-    name.starts_with("__kikko_")
-        || name == "__repl_env"
-        || name == "__repl_result"
-        || name == "__StdMapPathModule"
-        || name == "__OpaqueSessionValue"
-        || name == crate::compiler::unify::STD_MAP_PATH_MODULE_TY_NAME
-        || name == crate::compiler::unify::OPAQUE_SESSION_VALUE_TY_NAME
-        || name.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+    const fn starts_with_dunder(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() >= 2 && b[0] == b'_' && b[1] == b'_'
+    }
+    const _: () = {
+        assert!(crate::common::NOMINAL_PROVENANCE_SEP.is_ascii());
+        assert!(starts_with_dunder(
+            crate::compiler::unify::STD_MAP_PATH_MODULE_TY_NAME
+        ));
+        assert!(starts_with_dunder(
+            crate::compiler::unify::OPAQUE_SESSION_VALUE_TY_NAME
+        ));
+    };
+    let bytes = name.as_bytes();
+    if bytes.starts_with(b"__")
+        && (name.starts_with("__kikko_")
+            || name == "__repl_env"
+            || name == "__repl_result"
+            || name == "__StdMapPathModule"
+            || name == "__OpaqueSessionValue"
+            || name == crate::compiler::unify::STD_MAP_PATH_MODULE_TY_NAME
+            || name == crate::compiler::unify::OPAQUE_SESSION_VALUE_TY_NAME)
+    {
+        return true;
+    }
+    bytes.contains(&(crate::common::NOMINAL_PROVENANCE_SEP as u8))
 }
 
 /// Format / compiler schema tag mixed into every [`ModuleId`] digest so format

@@ -778,7 +778,7 @@ mod tests {
                 r#"
 use std.os.{{
     uid, dir-cap, dir-caps, dir-path, dir-read-bytes, csprng-bytes,
-    exec-proc, dir-write-bytes-mode, mktemp-dir, dir-lstat, default-proc
+    exec-proc, default-write-opts, dir-write-bytes-opts, mktemp-dir, dir-lstat, default-proc
 }}
 
 uid-ok = match (uid ()) do
@@ -797,11 +797,11 @@ rand = match (csprng-bytes 4) do
     Ok b -> bytes-to-hex b
     Err _ -> ""
 end
-cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some repo-dir, stdin = raw }})) do
+cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some (Cwd-Path repo-dir), stdin = raw }})) do
     Ok p -> sha256-hex p.stdout
     Err _ -> ""
 end
-wrote = match (dir-write-bytes-mode 420 out "digest.txt" (bytes-from-str cat-hash)) do
+wrote = match (dir-write-bytes-opts (Write-Opts {{ ..default-write-opts, mode = Some 420 }}) out "digest.txt" (bytes-from-str cat-hash)) do
     Ok () -> true
     Err _ -> false
 end
@@ -849,7 +849,7 @@ end
         assert!(out.join("digest.txt").is_file());
 
         // `--allow-exec` without `--ro-dir`/`--rw-dir` permits ambient `cwd = None`
-        // while still forbidding explicit `cwd = Some "/"` via `forbid_exec_explicit_cwd`.
+        // while still forbidding explicit `cwd = Some (Cwd-Path "/")` via `forbid_exec_explicit_cwd`.
         let ambient_script = base.join("ambient_exec.kk");
         fs::write(
             &ambient_script,
@@ -861,7 +861,7 @@ ambient-ok = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdi
     | Ok p -> p.exit-code == 0 and bytes-to-str p.stdout == Ok "ok"
     | Err _ -> false
 end
-explicit-denied = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some "/", stdin = raw }}) do
+explicit-denied = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some (Cwd-Path "/"), stdin = raw }}) do
     | Err (Proc-Denied _) -> true
     | _ -> false
 end
@@ -906,7 +906,7 @@ end
 exec-capped = match exec-proc (Proc-Req {{
     ..default-proc,
     argv = ["{cat}"],
-    cwd = Some repo-dir,
+    cwd = Some (Cwd-Path repo-dir),
     stdin = bytes-from-str "0123456789abcdef",
 }}) do
     | Err (Proc-Output-Limit _) -> true

@@ -69,7 +69,7 @@ false-code = match (exec-proc (Proc-Req { ..default-proc, argv = [false-bin] }))
     Ok out -> out.exit-code
     Err _ -> -1
 end
-ls-err = match (exec-proc (Proc-Req { ..default-proc, argv = [ls-bin, "definitely-missing-kikko-file"], cwd = Some work-dir })) do
+ls-err = match (exec-proc (Proc-Req { ..default-proc, argv = [ls-bin, "definitely-missing-kikko-file"], cwd = Some (Cwd-Path work-dir) })) do
     Ok out -> (out.exit-code != 0, bytes-len out.stderr > 0)
     Err _ -> (false, false)
 end
@@ -81,7 +81,7 @@ explicit-env = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], en
     Ok out -> str-trim (result-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
-cwd-out = match (exec-proc (Proc-Req { ..default-proc, argv = [pwd-bin], cwd = Some work-dir })) do
+cwd-out = match (exec-proc (Proc-Req { ..default-proc, argv = [pwd-bin], cwd = Some (Cwd-Path work-dir) })) do
     Ok out -> str-trim (result-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
@@ -304,7 +304,7 @@ fn jailed_dir_cap_enforces_ro_vs_rw_atomic_writes_chmod_mkdir_and_symlink_blocki
 
     let src = r#"
 use std.os.{
-    dir-cap, dir-caps, dir-list, dir-read-file, dir-write-bytes, dir-write-bytes-mode,
+    dir-cap, dir-caps, dir-list, dir-read-file, dir-write-bytes, default-write-opts, dir-write-bytes-opts,
     dir-lstat, dir-mkdir, dir-chmod, dir-remove
 }
 
@@ -344,21 +344,21 @@ wr-ok = match (dir-write-bytes out "staged/manifest.bin" (bytes-from-list [1, 2,
     Ok () -> true
     Err _ -> false
 end
-wr-644-ok = match (dir-write-bytes-mode 420 out "staged/options.nix" (bytes-from-str "{}\n")) do
+wr-644-ok = match (dir-write-bytes-opts (Write-Opts { ..default-write-opts, mode = Some 420 }) out "staged/options.nix" (bytes-from-str "{}\n")) do
     Ok () -> match (dir-lstat out "staged/options.nix") do
         Ok s -> s.mode == 420
         Err _ -> false
     end
     Err _ -> false
 end
-wr-755-ok = match (dir-write-bytes-mode 493 out "staged/run.sh" (bytes-from-str "echo ok\n")) do
+wr-755-ok = match (dir-write-bytes-opts (Write-Opts { ..default-write-opts, mode = Some 493 }) out "staged/run.sh" (bytes-from-str "echo ok\n")) do
     Ok () -> match (dir-lstat out "staged/run.sh") do
         Ok s -> s.mode == 493
         Err _ -> false
     end
     Err _ -> false
 end
-setuid-denied = match (dir-write-bytes-mode 2541 out "staged/suid" (bytes-from-str "x")) do
+setuid-denied = match (dir-write-bytes-opts (Write-Opts { ..default-write-opts, mode = Some 2541 }) out "staged/suid" (bytes-from-str "x")) do
     Err _ -> true
     Ok _ -> false
 end
@@ -378,7 +378,7 @@ chmod-link-denied = match (dir-chmod 384 out "link-out.txt") do
     Err _ -> true
     Ok _ -> false
 end
-write-link-denied = match (dir-write-bytes-mode 420 out "link-out.txt" (bytes-from-str "clobber")) do
+write-link-denied = match (dir-write-bytes-opts (Write-Opts { ..default-write-opts, mode = Some 420 }) out "link-out.txt" (bytes-from-str "clobber")) do
     Err _ -> true
     Ok _ -> false
 end
@@ -453,7 +453,7 @@ end
     // 2. Full Kikko-style planner pipeline with deterministic `Csprng-Bytes` replay.
     let script = r#"
 use std.json.{ parse, get-in, as-string }
-use std.os.{ uid, csprng-bytes, dir-cap, dir-read-file, dir-read-bytes, dir-write-bytes-mode, dir-lstat, mktemp-dir }
+use std.os.{ uid, csprng-bytes, dir-cap, dir-read-file, dir-read-bytes, default-write-opts, dir-write-bytes-opts, dir-lstat, mktemp-dir }
 
 ;; Check non-root identity + umask + JSON nested lookup + CSPRNG + SHA-256 + atomic 0700 mktemp.
 uid-ok = match (uid ()) do
@@ -491,7 +491,7 @@ stage-ok = match (mktemp-dir "kikko-stage") do
             Err _ -> false
         end
         body = bytes-from-str (rev ~ ":" ~ host-id)
-        wrote = match (dir-write-bytes-mode 420 stage.dir "PROVENANCE.txt" body) do
+        wrote = match (dir-write-bytes-opts (Write-Opts { ..default-write-opts, mode = Some 420 }) stage.dir "PROVENANCE.txt" body) do
             Ok () -> true
             Err _ -> false
         end

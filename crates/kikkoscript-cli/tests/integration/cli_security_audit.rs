@@ -191,7 +191,7 @@ false-ok = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{false_bin}"] 
     Ok out -> out.exit-code != 0
     Err _ -> false
 end
-ls-stderr = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}", "no-such-kikko-file-audit"], cwd = Some "{cwd}" }})) do
+ls-stderr = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}", "no-such-kikko-file-audit"], cwd = Some (Cwd-Path "{cwd}") }})) do
     Ok out -> out.exit-code != 0 and bytes-len out.stderr > 0
     Err _ -> false
 end
@@ -210,7 +210,7 @@ sh-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["/bin/sh", "-c
 end
 
 ;; 6. CRIT-3: Escaping `cwd` outside granted dir roots and dangerous `LD_PRELOAD`/`BASH_ENV` env keys are denied.
-cwd-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}"], cwd = Some "/" }})) do
+cwd-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}"], cwd = Some (Cwd-Path "/") }})) do
     Err (Proc-Denied _) -> true
     _ -> false
 end
@@ -319,7 +319,7 @@ fn ro_dir_and_rw_dir_enforce_atomic_modes_forbid_special_bits_and_block_symlink_
         format!(
             r#"
 use std.os.{{
-    dir-cap, dir-caps, dir-read-bytes, dir-write-bytes, dir-write-bytes-mode,
+    dir-cap, dir-caps, dir-read-bytes, dir-write-bytes, default-write-opts, dir-write-bytes-opts,
     dir-lstat, dir-mkdir, dir-chmod, dir-remove
 }}
 
@@ -335,21 +335,22 @@ assert-eq (is-err (dir-read-bytes repo "escape-link/secret.txt")) true
 assert-eq (is-err (dir-read-bytes repo "../outside/secret.txt")) true
 
 ;; Read-write atomic explicit modes: default 0600, explicit 0644 (420), explicit 0755 (493)
+mode-opts = m -> Write-Opts {{ ..default-write-opts, mode = Some m }}
 assert-eq (is-ok (dir-write-bytes out "secret.key" raw)) true
-assert-eq (is-ok (dir-write-bytes-mode 420 out "kikko-options.nix" (bytes-from-str "{{}}\n"))) true
-assert-eq (is-ok (dir-write-bytes-mode 493 out "install.sh" (bytes-from-str "echo ok\n"))) true
+assert-eq (is-ok (dir-write-bytes-opts (mode-opts 420) out "kikko-options.nix" (bytes-from-str "{{}}\n"))) true
+assert-eq (is-ok (dir-write-bytes-opts (mode-opts 493) out "install.sh" (bytes-from-str "echo ok\n"))) true
 
 ;; Special bits (setuid 04755=2541, setgid 02755=1517, sticky 01755=1005) forbidden everywhere
-assert-eq (is-err (dir-write-bytes-mode 2541 out "suid" raw)) true
-assert-eq (is-err (dir-write-bytes-mode 1517 out "sgid" raw)) true
-assert-eq (is-err (dir-write-bytes-mode 1005 out "sticky" raw)) true
+assert-eq (is-err (dir-write-bytes-opts (mode-opts 2541) out "suid" raw)) true
+assert-eq (is-err (dir-write-bytes-opts (mode-opts 1517) out "sgid" raw)) true
+assert-eq (is-err (dir-write-bytes-opts (mode-opts 1005) out "sticky" raw)) true
 assert-eq (is-err (dir-chmod 2541 out "secret.key")) true
 assert-eq (is-err (dir-mkdir 2541 out "suid-dir")) true
 
 ;; Symlink and traversal defenses on writable dir
-assert-eq (is-err (dir-write-bytes-mode 420 out "out-symlink.txt" raw)) true
+assert-eq (is-err (dir-write-bytes-opts (mode-opts 420) out "out-symlink.txt" raw)) true
 assert-eq (is-err (dir-chmod 420 out "out-symlink.txt")) true
-assert-eq (is-err (dir-write-bytes-mode 420 out "../outside/secret.txt" raw)) true
+assert-eq (is-err (dir-write-bytes-opts (mode-opts 420) out "../outside/secret.txt" raw)) true
 assert-eq (is-err (dir-remove out ".")) true
 
 ;; fd-level fchmod works on real subdir
@@ -359,7 +360,7 @@ assert-eq (is-ok (dir-chmod 488 out "subdir")) true
 ;; FIFO lstat & write rejection
 fifo-check = if {has_fifo} do
     (match (dir-lstat out "out.fifo") do | Ok s -> s.kind == Fs-Fifo | Err _ -> false end)
-    and (is-err (dir-write-bytes-mode 420 out "out.fifo" raw))
+    and (is-err (dir-write-bytes-opts (mode-opts 420) out "out.fifo" raw))
 else
     true
 end

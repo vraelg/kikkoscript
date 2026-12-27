@@ -1,15 +1,15 @@
-//! Wave 12D Pass 3 integration tests covering:
-//! - White-Glove #1: `std.term` flicker-free `run-app-dirty`, `with-suspended-tui`,
-//!   pure zero-`mut` widgets (`Text-Input`, `Multi-Select`, `Viewport`, `Confirm`),
-//!   and layout helpers (`wrap-text`, `vstack`, `hstack`).
+//! Wave 12D Pass 3 & Wave 12E Pass 1 integration tests covering:
+//! - White-Glove #1: `std.term` flicker-free `run-app-dirty` (with terminal row
+//!   clipping and `Ev-Resize` tracking), `with-suspended-tui`, layout helpers
+//!   (`wrap-text`, `vstack`, `hstack`), and pruning of stateful Elm widgets.
 //! - White-Glove #7 Stdlib Pack: `prelude.kk` collection helpers (`for-each`,
 //!   `find-index`, `take-while`, `drop-while`, `split-by`, `try-reduce`,
-//!   `list-sort-str`), `std.fmt` (`str-pad-left-with`, `str-pad-right-with`,
-//!   `int-to-hex-padded`, `str-escape-sh`), and `std.cli` (`get-int-opt`,
-//!   `get-enum-opt`, `get-key-val-opts`).
-//! - Retirement of the 4 duplicate aliases (`reverse`, `dissoc`, `set-inter`,
-//!   `std.map.{map-get-in, map-assoc-in, map-update-in}`) and clearing of the 3
-//!   keeper `;; TODO:` comments (`count`, `str-at`, `str-to-bytes`).
+//!   polymorphic `Ord[a]` `list-sort`), `std.fmt` (`fmt-pad-left-with`,
+//!   `fmt-pad-right-with`, `int-to-hex-padded`, `str-escape-sh`), and `std.cli`
+//!   (`get-int-opt`, `get-enum-opt`, `get-key-val-opts`).
+//! - Retirement of duplicate aliases (`reverse`, `dissoc`, `set-inter`,
+//!   `std.map.{map-get-in, map-assoc-in, map-update-in}`, `list-sort-str`,
+//!   `str-pad-*-with`) and clearing of the 3 keeper `;; TODO:` comments.
 
 use kikkoscript::{compile_with_prelude_checked, host::Host, Source};
 
@@ -127,6 +127,52 @@ nested-ok =
         :show-cursor, :exit-alt, :exit-raw,
     ]
 
+;; 6. `run-app-dirty` terminal row clipping: initial `Term-Size` rows clip oversized
+;;    views, `Ev-Resize` dynamically updates clipping height, and `Term-Size` is
+;;    queried only ONCE before entering the loop (not per-frame).
+tall-view = tag -> "L1-${tag}\nL2-${tag}\nL3-${tag}\nL4-${tag}\nL5-${tag}"
+clip-events = [
+    Ev-Resize (80, 5),
+    Ev-Resize (80, 2),
+    Ev-Key (Key-Char "q"),
+]
+((clip-res, size-queries), clip-frames) = with-mock-term (80, 3) clip-events (-> do
+    run-state 0 (-> do
+        on-effect k do
+            | Term-Size () -> do
+                modify-state inc
+                k.resume (Term-Size ())
+            end
+        end
+        run-app-dirty 10 0 (n -> tall-view (to-string n)) (n ev -> match ev do
+            | Ev-Resize _ -> Redraw (n + 1)
+            | Ev-Key (Key-Char "q") -> Quit n
+            | _ -> No-Redraw n
+        end)
+    end)
+end)
+cf0 = list-get-or 0 "" clip-frames
+cf1 = list-get-or 1 "" clip-frames
+cf2 = list-get-or 2 "" clip-frames
+row-clip-ok =
+    clip-res == 2
+    and size-queries == 1
+    and count clip-frames == 3
+    and str-contains "L1-0" cf0
+    and str-contains "L3-0" cf0
+    and not (str-contains "L4-0" cf0)
+    and str-contains "L1-1" cf1
+    and str-contains "L5-1" cf1
+    and str-contains "L1-2" cf2
+    and str-contains "L2-2" cf2
+    and not (str-contains "L3-2" cf2)
+
+;; Non-positive row height (`0`) disables clipping safely.
+(_, zero-rows-frames) = with-mock-term (80, 0) [Ev-Eof] (->
+    run-app-dirty 10 () (_ -> "A\nB\nC") (_ _ -> Quit ())
+)
+zero-rows-ok = str-contains "A\x1B[K\r\nB\x1B[K\r\nC\x1B[K" (list-get-or 0 "" zero-rows-frames)
+
 [
     frame-count-ok,
     final-res-ok,
@@ -137,11 +183,13 @@ nested-ok =
     suspend-raise-ok,
     suspend-partial-ok,
     nested-ok,
+    row-clip-ok,
+    zero-rows-ok,
 ]
 "#,
         )
         .expect("run-app-dirty and with-suspended-tui must pass");
-    assert_eq!(checks, vec![true; 9]);
+    assert_eq!(checks, vec![true; 11]);
 }
 
 #[test]
@@ -152,153 +200,10 @@ fn wave12d_p3_wg1_pure_widgets_and_vt_layout() {
             r#"
 use std.term.{
     pad-right, pad-left, draw-box, render-table,
-    make-text-input, set-text-input-error, update-text-input, render-text-input,
-    make-multi-select, update-multi-select, selected-ids, render-multi-select,
-    make-viewport, update-viewport, render-viewport,
-    make-confirm, update-confirm, is-confirmed, render-confirm,
     wrap-text, vstack, hstack,
 }
 
-;; 1. `Text-Input`: placeholder, UTF-8 grapheme editing, error clearing, masked mode, narrow scroll.
-ti0 = make-text-input "Enter host" false
-ti0-rendered = render-text-input 20 ti0
-ti-placeholder-ok =
-    str-contains "Enter host" ti0-rendered
-    and str-contains "\x1B[2m" ti0-rendered
-    and str-display-width ti0-rendered <= 20
-
-ti1 = ti0
-    |> update-text-input (Key-Char "a")
-    |> update-text-input (Key-Char "e\u{0301}")
-    |> update-text-input (Key-Char "👨‍👩‍👧‍👦")
-    |> update-text-input (Key-Char "b")
-    |> update-text-input Key-Left
-    |> update-text-input Key-Left
-    |> update-text-input (Key-Char "X")
-;; Graphemes: ["a", "e\u{0301}", "X", "👨‍👩‍👧‍👦", "b"], cursor = 3
-ti-grapheme-insert-ok = ti1.value == "ae\u{0301}X👨‍👩‍👧‍👦b" and ti1.cursor == 3
-
-ti-comb = ti0
-    |> update-text-input (Key-Char "e")
-    |> update-text-input (Key-Char "b")
-    |> update-text-input Key-Left
-    |> update-text-input (Key-Char "\u{0301}")
-;; Combining mark merges with preceding "e"; cursor stays at grapheme index 1 (before "b").
-ti-comb-ok = ti-comb.value == "e\u{0301}b" and ti-comb.cursor == 1
-
-ti2 = ti1
-    |> update-text-input Key-Delete
-    |> update-text-input Key-Backspace
-    |> update-text-input Key-Home
-    |> update-text-input Key-Backspace
-;; Delete removed family emoji; Backspace removed "X"; Home->0; Backspace at 0 is no-op.
-ti-delete-bs-ok = ti2.value == "ae\u{0301}b" and ti2.cursor == 0
-
-ti-end = ti2 |> update-text-input Key-End |> update-text-input Key-Delete
-ti-end-ok = ti-end.value == "ae\u{0301}b" and ti-end.cursor == 3
-
-ti-err = set-text-input-error (Some "Invalid hostname") ti-end
-ti-err-lines = str-lines (render-text-input 24 ti-err)
-ti-err-ok =
-    count ti-err-lines == 2
-    and str-contains "\x1B[31m" (list-get-or 1 "" ti-err-lines)
-    and str-contains "Invalid hostname" (list-get-or 1 "" ti-err-lines)
-    and is-none (update-text-input (Key-Char "z") ti-err).error
-
-ti-cleared = update-text-input (Key-Ctrl "u") ti-err
-ti-ctrl-u-ok = ti-cleared.value == "" and ti-cleared.cursor == 0 and is-none ti-cleared.error
-
-;; Masked passphrase mode must never leak plaintext.
-pw = make-text-input "Passphrase" true
-    |> update-text-input (Key-Char "s")
-    |> update-text-input (Key-Char "e")
-    |> update-text-input (Key-Char "c")
-    |> update-text-input (Key-Char "r")
-    |> update-text-input (Key-Char "e")
-    |> update-text-input (Key-Char "t")
-pw-rendered = render-text-input 20 pw
-pw-narrow = render-text-input 5 pw
-ti-masked-ok =
-    str-contains "******" pw-rendered
-    and not (str-contains "secret" pw-rendered)
-    and not (str-contains "s" (str-scrub-ansi pw-rendered))
-    and str-display-width pw-rendered <= 20
-    and str-display-width pw-narrow <= 5
-
-;; 2. `Multi-Select`: navigation, toggle, disabled refusal, `selected-ids`, ANSI truncation.
-ms0 = make-multi-select [
-    Multi-Select-Item { id = "ssh", label = "OpenSSH daemon", selected = false, disabled = false },
-    Multi-Select-Item { id = "locked", label = "Locked core service", selected = false, disabled = true },
-    Multi-Select-Item { id = "fw", label = "NFTables firewall", selected = true, disabled = false },
-]
-ms1 = ms0
-    |> update-multi-select (Key-Char " ")
-    |> update-multi-select Key-Down
-    |> update-multi-select (Key-Char " ")
-    |> update-multi-select Key-End
-    |> update-multi-select (Key-Char " ")
-    |> update-multi-select Key-Home
-    |> update-multi-select Key-Up
-ms-lines = render-multi-select 14 ms1
-ms-ok =
-    selected-ids ms1 == ["ssh"]
-    and ms1.cursor == 0
-    and count ms-lines == 3
-    and all (l -> str-display-width l <= 14) ms-lines
-    and str-contains "> [x]" (str-scrub-ansi (list-get-or 0 "" ms-lines))
-    and str-contains "[-]" (str-scrub-ansi (list-get-or 1 "" ms-lines))
-    and str-contains "[ ]" (str-scrub-ansi (list-get-or 2 "" ms-lines))
-
-;; 3. `Viewport`: height clamping, scroll keys (`j`/`k`/`PgDn`/`PgUp`/`g`/`G`), width bounds.
-vp-clamped = make-viewport 0 ["only"]
-vp0 = make-viewport 3 ["l0", "l1", "l2", "l3", "l4", "l5", "l6"]
-vp-down = vp0 |> update-viewport (Key-Char "j") |> update-viewport Key-Page-Down
-vp-end = vp0 |> update-viewport (Key-Char "G") |> update-viewport Key-Page-Down
-vp-top = vp-end |> update-viewport (Key-Char "g") |> update-viewport Key-Up
-vp-rendered = render-viewport 8 vp-end
-vp-short = render-viewport 6 (make-viewport 3 ["hi"])
-vp-ok =
-    vp-clamped.height == 1
-    and vp-down.offset == 4
-    and vp-end.offset == 4
-    and vp-top.offset == 0
-    and count vp-rendered == 3
-    and all (l -> str-display-width l == 8) vp-rendered
-    and str-trim (list-get-or 0 "" vp-rendered) == "l4"
-    and str-trim (list-get-or 2 "" vp-rendered) == "l6"
-    and count vp-short == 3
-    and all (l -> str-display-width l == 6) vp-short
-
-;; 4. `Confirm`: `y`/`n` mode and exact typed-phrase mode with boxed rendering.
-c-yn = make-confirm "Apply firewall changes?" None
-c-yn-yes = update-confirm (Key-Char "y") c-yn
-c-yn-no = update-confirm (Key-Char "n") c-yn-yes
-c-yn-box = str-lines (render-confirm 32 c-yn-yes)
-confirm-yn-ok =
-    not (is-confirmed c-yn)
-    and is-confirmed c-yn-yes
-    and not (is-confirmed c-yn-no)
-    and all (l -> str-display-width l == 32) c-yn-box
-
-c-ph0 = make-confirm "Wipe partition /dev/nvme0n1" (Some "ERASE")
-c-ph-bad = c-ph0
-    |> update-confirm (Key-Char "E")
-    |> update-confirm (Key-Char "R")
-    |> update-confirm Key-Enter
-c-ph-good = c-ph-bad
-    |> update-confirm (Key-Char "A")
-    |> update-confirm (Key-Char "S")
-    |> update-confirm (Key-Char "E")
-    |> update-confirm Key-Enter
-c-ph-box = str-lines (render-confirm 40 c-ph-bad)
-confirm-phrase-ok =
-    not (is-confirmed c-ph-bad)
-    and is-some c-ph-bad.input.error
-    and is-confirmed c-ph-good
-    and is-none c-ph-good.input.error
-    and all (l -> str-display-width l == 40) c-ph-box
-
-;; 5. Layout: `wrap-text`, `vstack`, and 80-column `hstack` on Linux VT dimensions.
+;; 1. Layout: `wrap-text`, `vstack`, and 80-column `hstack` on Linux VT dimensions.
 wrapped = wrap-text 10 "hello world from kikko"
 wrapped-long = wrap-text 4 "abcdefghij"
 wrapped-cjk-narrow = wrap-text 1 "漢a"
@@ -317,10 +222,9 @@ layout-ok =
     and count cols-80 == 3
     and all (l -> str-display-width l == 80) cols-80
 
-;; 6. Odd-width CJK truncation alignment across `pad-right`, `pad-left`,
-;;    `hstack`, `render-viewport`, `draw-box`, and `render-table`.
+;; 2. Odd-width CJK truncation alignment across `pad-right`, `pad-left`,
+;;    `hstack`, `draw-box`, and `render-table`.
 cjk-hstack = hstack 2 [(5, ["漢字漢", "hello"]), (4, ["col2", "col2"])]
-cjk-vp = render-viewport 5 (make-viewport 2 ["漢字漢", "hello"])
 cjk-box = str-lines (draw-box 7 "" ["漢字漢", "hello"])
 cjk-tbl = render-table ["A", "B"] [5, 4] [["漢字漢", "col2"], ["hello", "col2"]]
 odd-cjk-align-ok =
@@ -330,58 +234,61 @@ odd-cjk-align-ok =
     and str-display-width (pad-left 5 "漢字漢") == 5
     and cjk-hstack == ["漢字   col2", "hello  col2"]
     and all (l -> str-display-width l == 11) cjk-hstack
-    and cjk-vp == ["漢字 ", "hello"]
-    and all (l -> str-display-width l == 5) cjk-vp
     and all (l -> str-display-width l == 7) cjk-box
     and all (l -> str-display-width l == 12) cjk-tbl
 
 [
-    ti-placeholder-ok,
-    ti-grapheme-insert-ok,
-    ti-comb-ok,
-    ti-delete-bs-ok,
-    ti-end-ok,
-    ti-err-ok,
-    ti-ctrl-u-ok,
-    ti-masked-ok,
-    ms-ok,
-    vp-ok,
-    confirm-yn-ok,
-    confirm-phrase-ok,
     layout-ok,
     odd-cjk-align-ok,
 ]
 "#,
         )
-        .expect("pure std.term widgets and layout helpers must pass");
-    assert_eq!(checks, vec![true; 14]);
+        .expect("std.term layout helpers and CJK alignment must pass");
+    assert_eq!(checks, vec![true; 2]);
 
-    // Verify lazy std.term auto-loading via the new nominal type labels alone (without mentioning `std.term`).
+    // Verify lazy std.term auto-loading via `Dirty-Step` labels alone (without mentioning `std.term`).
     let auto_loaded: bool = host
         .eval_str_as(
             r#"
-ti = Text-Input { value = "ok", cursor = 2, placeholder = "", masked = false, error = None }
-vp = Viewport { lines = ["a"], offset = 0, height = 1 }
-ms = Multi-Select { items = [Multi-Select-Item { id = "1", label = "one", selected = true, disabled = false }], cursor = 0 }
-cf = Confirm { prompt = "p", phrase = None, input = ti, confirmed = true }
 step = No-Redraw 1
 match step do
-    | No-Redraw n -> n == 1 and vp.height == 1 and count ms.items == 1 and cf.confirmed
+    | No-Redraw n -> n == 1
     | Redraw _ | Quit _ -> false
 end
 "#,
         )
-        .expect("new std.term nominal labels must auto-load std.term lazily");
+        .expect("Dirty-Step nominal labels must auto-load std.term lazily");
     assert!(auto_loaded);
+
+    // Verify pruned stateful Elm widgets and their helpers are completely absent from `std.term`.
+    for pruned in [
+        "use std.term.{ make-text-input }\nmake-text-input \"x\" false",
+        "use std.term.{ make-multi-select }\nmake-multi-select []",
+        "use std.term.{ make-viewport }\nmake-viewport 5 []",
+        "use std.term.{ make-confirm }\nmake-confirm \"p\" None",
+        "Text-Input { value = \"\", cursor = 0, placeholder = \"\", masked = false, error = None }",
+        "Viewport { lines = [], offset = 0, height = 1 }",
+        "Multi-Select { items = [], cursor = 0 }",
+        "Confirm { prompt = \"\", phrase = None, input = (), confirmed = false }",
+    ] {
+        assert!(
+            compile_with_prelude_checked(Source::source(pruned)).is_err(),
+            "pruned std.term widget must be rejected: `{}`",
+            pruned
+        );
+    }
 }
 
 #[test]
 fn wave12d_p3_wg7_prelude_fmt_and_cli_stdlib_pack() {
-    let mut host = Host::sandbox(2_000_000);
+    let mut host = Host::sandbox(2_000_000)
+        .with_value("nan-val", f64::NAN)
+        .with_value("inf-val", f64::INFINITY)
+        .with_value("ninf-val", f64::NEG_INFINITY);
     let checks: Vec<bool> = host
         .eval_str_as(
             r#"
-use std.fmt.{ str-pad-left-with, str-pad-right-with, int-to-hex-padded, str-escape-sh }
+use std.fmt.{ fmt-pad-left-with, fmt-pad-right-with, int-to-hex-padded, str-escape-sh }
 use std.cli.{ default-cmd, opt-spec, parse-args, get-int-opt, get-enum-opt, get-key-val-opts }
 
 ;; 1. Prelude collection pack (effect-polymorphic, tail-recursive, short-circuiting).
@@ -422,19 +329,51 @@ try-reduce-ok =
     and tr-err-val == Err "neg"
     and tr-err-steps == 3
 
-sort-str-ok =
-    list-sort-str ["delta", "alpha", "charlie", "bravo"] == ["alpha", "bravo", "charlie", "delta"]
-    and list-sort-str [] == []
+;; Polymorphic `Ord[a]` `list-sort` across standard impls and custom `impl Ord`.
+record Task-Item = {
+    prio :: Int,
+    name :: String,
+}
+
+impl Ord for Task-Item do
+    compare = a b -> do
+        c = compare a.prio b.prio
+        if c == 0 do compare a.name b.name else c end
+    end
+end
+
+sorted-floats = list-sort [3.0e0, nan-val, ninf-val, 1.0e0, inf-val]
+sorted-tasks = list-sort [
+    Task-Item { prio = 2, name = "b" },
+    Task-Item { prio = 1, name = "z" },
+    Task-Item { prio = 1, name = "a" },
+]
+sort-ord-ok =
+    list-sort ["delta", "alpha", "charlie", "bravo"] == ["alpha", "bravo", "charlie", "delta"]
+    and list-sort ([] :: List[String]) == []
+    and list-sort [3, 1, 4, 1, 5] == [1, 1, 3, 4, 5]
+    and list-sort [(), ()] == [(), ()]
+    and list-sort [true, false, true, false] == [false, false, true, true]
+    and list-sort [rat 3 4, rat 1 2, rat 2 3] == [rat 1 2, rat 2 3, rat 3 4]
+    and list-sort [:zeta, :alpha, :beta] == [:alpha, :beta, :zeta]
+    and list-sort [Some 3, None, Some 1, None, Some 2] == [None, None, Some 1, Some 2, Some 3]
+    and list-sort [(2, "a"), (1, "z"), (1, "a")] == [(1, "a"), (1, "z"), (2, "a")]
+    and list-get 0 sorted-floats == Some ninf-val
+    and list-get 1 sorted-floats == Some 1.0e0
+    and list-get 3 sorted-floats == Some inf-val
+    and match list-get 4 sorted-floats do | Some f -> is-nan f | None -> false end
+    and compare (-0.0e0) 0.0e0 == 0
+    and map .name sorted-tasks == ["a", "z", "b"]
 
 ;; 2. `std.fmt` additions: padding, signed zero-padded hex, POSIX shell escaping.
 pad-ok =
-    str-pad-left-with 5 "0" "42" == "00042"
-    and str-pad-right-with 6 "." "hi" == "hi...."
-    and str-pad-left-with 7 "--" "hi" == "----hi"
-    and str-pad-left-with 5 "" "hi" == "hi"
-    and str-pad-right-with 5 "\x1B[31m" "hi" == "hi"
-    and str-pad-left-with 2 "0" "hello" == "hello"
-    and str-pad-right-with (-1) "0" "hi" == "hi"
+    fmt-pad-left-with 5 "0" "42" == "00042"
+    and fmt-pad-right-with 6 "." "hi" == "hi...."
+    and fmt-pad-left-with 7 "--" "hi" == "----hi"
+    and fmt-pad-left-with 5 "" "hi" == "hi"
+    and fmt-pad-right-with 5 "\x1B[31m" "hi" == "hi"
+    and fmt-pad-left-with 2 "0" "hello" == "hello"
+    and fmt-pad-right-with (-1) "0" "hi" == "hi"
 
 hex-ok =
     int-to-hex-padded 4 255 == "00ff"
@@ -495,7 +434,7 @@ end
     tw-dw-ok,
     split-by-ok,
     try-reduce-ok,
-    sort-str-ok,
+    sort-ord-ok,
     pad-ok,
     hex-ok,
     sh-ok,
@@ -511,11 +450,16 @@ end
 
 #[test]
 fn wave12d_p3_retired_aliases_rejected_and_keepers_intact() {
-    // 1. All 4 retired duplicate aliases must fail to resolve cleanly.
+    // 1. All retired duplicate aliases and renamed helpers must fail to resolve cleanly.
     for retired in [
         "reverse [1, 2, 3]",
         "dissoc :a { :a 1 }",
         "set-inter #{1, 2} #{2, 3}",
+        "list-sort-str [\"b\", \"a\"]",
+        "use std.fmt.{ str-pad-left-with }\nstr-pad-left-with 4 \"0\" \"1\"",
+        "use std.fmt.{ str-pad-right-with }\nstr-pad-right-with 4 \"0\" \"1\"",
+        "std.fmt.str-pad-left-with 4 \"0\" \"1\"",
+        "std.fmt.str-pad-right-with 4 \"0\" \"1\"",
         "use std.map.{ map-get-in }\nmap-get-in [:a] { :a 1 }",
         "use std.map.{ map-assoc-in }\nmap-assoc-in [:a] 2 { :a 1 }",
         "use std.map.{ map-update-in }\nmap-update-in [:a] 0 inc { :a 1 }",

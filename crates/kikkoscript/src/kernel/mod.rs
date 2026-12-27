@@ -234,22 +234,79 @@ impl_newtype_effect!(ExecShell, "Exec-Shell", String);
 pub struct Exec(pub Vec<String>);
 impl_newtype_effect!(Exec, "Exec", Vec<String>);
 
+/// Working directory specification for [`ExecProc`] and [`ExecInteractive`],
+/// matching `std.os`'s `type Proc-Cwd = | Cwd-Path String | Cwd-Dir (Dir-Cap, String)`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProcCwd {
+    Path(String),
+    Dir(UserDataHandle, String),
+}
+
+impl Inject for ProcCwd {
+    fn serialize(param: Self) -> Data {
+        match param {
+            Self::Path(s) => Data::label("Cwd-Path", String::serialize(s)),
+            Self::Dir(handle, rel) => Data::label(
+                "Cwd-Dir",
+                Data::tuple(vec![
+                    UserDataHandle::serialize(handle),
+                    String::serialize(rel),
+                ]),
+            ),
+        }
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) => {
+                let (tag, inner) = lbl.into_parts();
+                match tag.as_str() {
+                    "Cwd-Path" => String::deserialize_bounded(inner, depth - 1).map(Self::Path),
+                    "Cwd-Dir" => match inner {
+                        Data::Tuple(elems) if elems.len() == 2 => {
+                            let mut it = elems.into_vec().into_iter();
+                            let handle = UserDataHandle::deserialize_bounded(it.next()?, depth - 1)?;
+                            let rel = String::deserialize_bounded(it.next()?, depth - 1)?;
+                            Some(Self::Dir(handle, rel))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        let mut variants = BTreeMap::new();
+        variants.insert(String::from("Cwd-Path"), String::ty());
+        variants.insert(
+            String::from("Cwd-Dir"),
+            Ty::Tuple(vec![UserDataHandle::ty(), String::ty()]),
+        );
+        Ty::Variant(FieldRow::from_fields(variants, Some(RowVarId(0))))
+    }
+}
+
 /// Structured shell-free subprocess invocation (`effect Exec-Proc`; bypasses
-/// `/bin/sh -c` completely with explicit `argv`, optional `cwd` or jailed
-/// `cwd-dir`, raw `Bytes` `stdin`, and explicit clean `env`).
+/// `/bin/sh -c` completely with explicit `argv`, optional `cwd` (`Cwd-Path` or
+/// jailed `Cwd-Dir`), raw `Bytes` `stdin`, and explicit clean `env`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecProc {
     pub argv: Vec<String>,
-    pub cwd: Option<String>,
-    pub cwd_dir: Option<(UserDataHandle, String)>,
+    pub cwd: Option<ProcCwd>,
     pub stdin: Bytes,
     pub env: Option<BTreeMap<String, String>>,
     pub timeout_ms: Option<i64>,
 }
 impl_record_effect!(ExecProc, "Exec-Proc", {
     argv: Vec<String> => "argv",
-    cwd: Option<String> => "cwd",
-    cwd_dir: Option<(UserDataHandle, String)> => "cwd-dir",
+    cwd: Option<ProcCwd> => "cwd",
     stdin: Bytes => "stdin",
     env: Option<BTreeMap<String, String>> => "env",
     timeout_ms: Option<i64> => "timeout-ms",
@@ -803,12 +860,12 @@ impl_newtype_effect!(OsWhich, "Os-Which", String);
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecInteractive {
     pub argv: Vec<String>,
-    pub cwd: Option<String>,
+    pub cwd: Option<ProcCwd>,
     pub env: Option<BTreeMap<String, String>>,
 }
 impl_record_effect!(ExecInteractive, "Exec-Interactive", {
     argv: Vec<String> => "argv",
-    cwd: Option<String> => "cwd",
+    cwd: Option<ProcCwd> => "cwd",
     env: Option<BTreeMap<String, String>> => "env",
 });
 
@@ -1969,8 +2026,16 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
             let resolved = crate::host::resolve_exec_program(prog)?;
             let mut c = Command::new(resolved);
             c.args(args);
-            if let Some(ref cwd) = req.cwd {
-                c.current_dir(validate_exec_cwd(cwd, "Exec-Proc", None)?);
+            match req.cwd {
+                Some(ProcCwd::Path(ref p)) => {
+                    c.current_dir(validate_exec_cwd(p, "Exec-Proc", None)?);
+                }
+                Some(ProcCwd::Dir(ref handle, ref rel)) => {
+                    let canon = crate::host_os::resolve_dir_cap_cwd(handle, rel)
+                        .map_err(ProcError::Denied)?;
+                    c.current_dir(canon);
+                }
+                None => {}
             }
             c.env_clear();
             if let Some(ref env_map) = req.env {

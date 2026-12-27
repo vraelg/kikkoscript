@@ -218,7 +218,8 @@
           mkKikkoScriptBin =
             { name
             , src
-            , entry ? "src/main.kk"
+            , bin ? null
+            , entry ? (if bin != null then "." else "src/main.kk")
             , binName ? name
             , emitRust ? false
             , static ? isLinux
@@ -227,12 +228,16 @@
             , meta ? { }
             }:
             assert pkgs.lib.assertMsg
+              (bin == null || (builtins.isString bin && bin != ""))
+              "mkKikkoScriptBin: bin must be null or a non-empty string (got ${builtins.toJSON bin})";
+            assert pkgs.lib.assertMsg
               (binName != "" && binName != "." && binName != ".." && !(pkgs.lib.hasInfix "/" binName))
               "mkKikkoScriptBin: binName must be a single non-empty filename without '/' (got ${builtins.toJSON binName})";
             let
               useStatic = static && isLinux;
               kkPkg = if useStatic then kikkoscript-static else kikkoscript;
-              escapedFlags = pkgs.lib.escapeShellArgs buildFlags;
+              allBuildFlags = (pkgs.lib.optionals (bin != null) [ "--bin" bin ]) ++ buildFlags;
+              escapedFlags = pkgs.lib.escapeShellArgs allBuildFlags;
               escapedEntry = pkgs.lib.escapeShellArg entry;
               escapedBinName = pkgs.lib.escapeShellArg binName;
             in

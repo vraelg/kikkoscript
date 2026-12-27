@@ -82,6 +82,9 @@ macro_rules! define_builtins {
             /// `hoist.rs`, and all internal formatters remain strictly memory-bounded).
             pub fn from_bytecode_name(name: &str) -> Option<Builtin> {
                 match name {
+                    // Backward-compatibility alias for older `.kkb` v2 artifacts
+                    // compiled before `bytes-from-hex` became strict by default.
+                    "bytes-from-hex-strict" => Some(Builtin::BytesFromHex),
                     $(
                         $name if matches!(
                             BuiltinVisibility::$vis,
@@ -368,12 +371,12 @@ define_builtins! {
     GrammarTraceOpts => ("grammar-trace-opts", 4, Public),
     /// Internal bounded flat-CST grammar reducer (`opts grammar start-rule reducers schema-plan input`).
     GrammarReduceFlatOpts => ("__grammar-reduce-flat-opts", 6, CompilerInternal),
-    /// Strict hexadecimal decoder (`String -> Result[Bytes, String]`) rejecting any whitespace.
-    BytesFromHexStrict => ("bytes-from-hex-strict", 1, Public),
     /// Strict RFC 8259 JSON serializer (`Json -> Result[String, String]`) rejecting non-finite floats.
     JsonStringifyStrict => ("json-stringify-strict", 1, Public),
     /// Flat resynchronizing grammar token scanner (`grammar token-rule input -> Result[List[Scan-Span], Parse-Error]`).
     GrammarScanSpans => ("grammar-scan-spans", 3, Public),
+    /// Bounded flat resynchronizing grammar token scanner (`opts grammar token-rule input -> Result[List[Scan-Span], Parse-Error]`).
+    GrammarScanSpansOpts => ("grammar-scan-spans-opts", 4, Public),
     /// First UTF-8 byte offset of `needle` inside `hay` (`String -> String -> Option[Int]`).
     StrByteIndexOf => ("str-byte-index-of", 2, Public),
     /// First UTF-8 byte offset of `needle` inside `hay` starting at byte `offset` (`String -> Int -> String -> Option[Int]`).
@@ -442,6 +445,33 @@ mod tests {
         assert_eq!(
             Builtin::from_bytecode_name("grammar-trace-opts"),
             Some(Builtin::GrammarTraceOpts)
+        );
+
+        assert_eq!(
+            Builtin::GrammarScanSpansOpts.name(),
+            "grammar-scan-spans-opts"
+        );
+        assert_eq!(Builtin::GrammarScanSpansOpts.arity(), 4);
+        assert_eq!(
+            Builtin::GrammarScanSpansOpts.visibility(),
+            BuiltinVisibility::Public
+        );
+        assert_eq!(
+            Builtin::from_name("grammar-scan-spans-opts"),
+            Some(Builtin::GrammarScanSpansOpts)
+        );
+        assert_eq!(
+            Builtin::from_bytecode_name("grammar-scan-spans-opts"),
+            Some(Builtin::GrammarScanSpansOpts)
+        );
+    }
+
+    #[test]
+    fn retired_bytes_from_hex_strict_decodes_in_bytecode_only() {
+        assert_eq!(Builtin::from_name("bytes-from-hex-strict"), None);
+        assert_eq!(
+            Builtin::from_bytecode_name("bytes-from-hex-strict"),
+            Some(Builtin::BytesFromHex)
         );
     }
 }

@@ -570,7 +570,7 @@ is-empty = coll -> match coll do
 end
 
 ;;; Returns the length of list `coll` in O(1) time.
-count = coll -> list-len coll
+count = list-len
 
 ;;; Tail-recursive left fold over `coll` starting from `init`.
 reduce = step init coll -> do
@@ -1139,11 +1139,65 @@ list-sort-by = lte coll -> do
     sort coll
 end
 
-;;; Stable ascending sort over numeric lists (`Num[a] => List[a] -> List[a]`).
-list-sort = coll -> list-sort-by (a b -> a <= b) coll
+;;; Open static total-ordering trait (`compare :: a -> a -> Int`, returning a
+;;; negative integer when `a < b`, `0` when `a == b`, and a positive integer
+;;; when `a > b`; standard impls return `-1`, `0`, or `1`).
+;;; Backs polymorphic `list-sort`; custom types can participate via
+;;; `impl Ord for My-Type do compare = ... end`.
+trait Ord[a] = do
+    compare :: a -> a -> Int
+end
 
-;;; Stable ascending lexicographic sort over string lists (`List[String] -> List[String]`).
-list-sort-str = coll -> list-sort-by (a b -> str-compare a b <= 0) coll
+impl Ord for () do
+    compare = _ _ -> 0
+end
+
+impl Ord for Bool do
+    compare = a b -> match (a, b) do
+        | (false, true) -> -1
+        | (true, false) -> 1
+        | _ -> 0
+    end
+end
+
+impl Ord for Int do
+    compare = a b -> if a < b do -1 else if a > b do 1 else 0 end
+end
+
+impl Ord for Float do
+    compare = a b -> if a < b do -1 else if a > b do 1 else 0 end
+end
+
+impl Ord for Rat do
+    compare = a b -> if a < b do -1 else if a > b do 1 else 0 end
+end
+
+impl Ord for String do
+    compare = a b -> str-compare a b
+end
+
+impl Ord for Keyword do
+    compare = a b -> str-compare (__prim-to-string a) (__prim-to-string b)
+end
+
+impl Ord for Option[a] where Ord[a] do
+    compare = a b -> match (a, b) do
+        | (None, None) -> 0
+        | (None, Some _) -> -1
+        | (Some _, None) -> 1
+        | (Some x, Some y) -> compare x y
+    end
+end
+
+impl Ord for (a, b) where (Ord[a], Ord[b]) do
+    compare = (a1, a2) (b1, b2) -> do
+        c = compare a1 b1
+        if c == 0 do compare a2 b2 else c end
+    end
+end
+
+;;; Stable ascending sort over any `Ord[a]` list (`Ord[a] => List[a] -> List[a]`).
+list-sort = coll -> list-sort-by (a b -> compare a b <= 0) coll
 
 ;; --- Condition & Warning Combinators -----------------------------------------
 
@@ -1533,7 +1587,7 @@ end
 ;; --- Condition-Powered Testing Assertions ------------------------------------
 
 ;;; Signals `:std/assertion-failed` (with a `:continue` restart) if `cond` is `false`.
-assert = cond message -> when (not cond) do
+assert = cond message -> if not cond do
     on-restart do
         | :continue -> ()
     end
@@ -1542,7 +1596,7 @@ end
 
 ;;; Signals `:std/assertion-failed` with structured `actual` / `expected` fields when
 ;;; `actual != expected`.
-assert-eq = actual expected -> when (actual != expected) do
+assert-eq = actual expected -> if actual != expected do
     on-restart do
         | :continue -> ()
     end

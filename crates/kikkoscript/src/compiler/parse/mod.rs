@@ -451,6 +451,16 @@ impl Parser {
     }
 
     #[inline]
+    pub(super) fn has_active_schemas(&self) -> bool {
+        !self.grammar_schemas.is_empty()
+            || !self.module_grammars.is_empty()
+            || self
+                .module_frames
+                .last()
+                .is_some_and(|f| !f.local_bound_names.is_empty())
+    }
+
+    #[inline]
     fn should_record_undo(&self) -> bool {
         self.non_mod_block_depth > 0 || self.module_frames.len() > 1
     }
@@ -494,6 +504,9 @@ impl Parser {
     }
 
     pub(super) fn shadow_local_value(&mut self, name: &str) {
+        if !self.has_active_schemas() {
+            return;
+        }
         let record_undo = self.should_record_undo();
         if let Some(prev_gram) = self.grammar_schemas.remove(name) {
             if record_undo {
@@ -515,12 +528,44 @@ impl Parser {
     }
 
     pub(super) fn shadow_symbol(&mut self, sym: SharedSymbol) {
-        if let Some(name) = self.symbol_name(sym).map(str::to_string) {
-            self.shadow_local_value(&name);
+        if !self.has_active_schemas() {
+            return;
+        }
+        let Some(name) = self.symbol_names.get(sym.0).map(String::as_str) else {
+            return;
+        };
+        let record_undo = self.non_mod_block_depth > 0 || self.module_frames.len() > 1;
+        if let Some(prev_gram) = self.grammar_schemas.remove(name) {
+            if record_undo {
+                self.schema_undo
+                    .push(SchemaUndo::Grammar(name.to_string(), Some(prev_gram)));
+            }
+        }
+        if let Some(prev_mod) = self.module_grammars.remove(name) {
+            if record_undo {
+                self.schema_undo
+                    .push(SchemaUndo::Module(name.to_string(), Some(prev_mod)));
+            }
+        }
+        if self.non_mod_block_depth == 0 {
+            if let Some(frame) = self.module_frames.last_mut() {
+                frame.local_bound_names.remove(name);
+            }
         }
     }
 
     pub(super) fn shadow_pattern_symbols(&mut self, pat: &Pattern<SharedSymbol>) {
+        if !self.has_active_schemas() {
+            return;
+        }
+        match pat {
+            Pattern::Wildcard | Pattern::Lit(_) => return,
+            Pattern::Symbol(sym) => {
+                self.shadow_symbol(*sym);
+                return;
+            }
+            _ => {}
+        }
         let mut stack = vec![pat];
         while let Some(cur) = stack.pop() {
             match cur {
@@ -787,6 +832,10 @@ impl Parser {
             self.last_expr_schema = None;
             None
         };
+
+        if stashed.is_none() && !self.has_active_schemas() {
+            return Ok(());
+        }
 
         let Some((innermost_pat, outer_pats)) = pats.split_last() else {
             return Ok(());
@@ -1193,12 +1242,19 @@ impl Parser {
         if tokens.len() < 4 {
             return None;
         }
-        if Self::is_disallowed_pub_prefix(tokens) {
+        if matches!(
+            &tokens[1].item,
+            TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "::" | ",")
+        ) || matches!(&tokens[1].item, TokenTree::Iden(s) if s == "as")
+        {
             return None;
         }
         let TokenTree::Iden(name) = &tokens[0].item else {
             return None;
         };
+        if Self::is_disallowed_pub_prefix(tokens) {
+            return None;
+        }
         if name == "_"
             || ResIden::try_new(name).is_some()
             || matches!(
@@ -1214,13 +1270,6 @@ impl Parser {
                     | "opaque"
                     | "grammar"
             )
-        {
-            return None;
-        }
-        if matches!(
-            &tokens[1].item,
-            TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "::" | ",")
-        ) || matches!(&tokens[1].item, TokenTree::Iden(s) if s == "as")
         {
             return None;
         }
@@ -2499,13 +2548,30 @@ impl Parser {
     }
 
     #[inline(never)]
+    fn parse_iden_leaf(
+        &mut self,
+        iden: &str,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let sp = cur.trees[cur.idx].span.clone();
+        if iden == "_" {
+            cur.idx += 1;
+            return Ok(Spanned::new(AST::Base(Base::Wildcard), sp));
+        }
+        let sym = self.intern_user_symbol(iden, &sp)?;
+        cur.idx += 1;
+        Ok(Spanned::new(AST::Base(Base::Symbol(sym)), sp))
+    }
+
+    #[inline(never)]
     fn parse_iden_prefix(
         &mut self,
         iden: &str,
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        // Fast path for the recursively-nesting control/module keywords so
-        // their stack frames stay minimal on 2 MiB debug stacks.
+        // Fast path for recursively-nesting control/module keywords so their
+        // stack frames stay minimal on 2 MiB debug stacks; leaf identifiers
+        // and non-recursive keywords delegate to dedicated non-recursive helpers.
         match iden {
             "if" => self.parse_if(cur),
             "match" => self.parse_match(cur),
@@ -2513,7 +2579,12 @@ impl Parser {
             "handler" => self.parse_handler(cur),
             "restart" => self.parse_restart(cur),
             "mod" => self.parse_mod(cur),
-            _ => self.parse_iden_prefix_slow(iden, cur),
+            "not" | "opaque" | "on-restart" | "on-raise" | "on-warn" | "on-effect" | "else"
+            | "and" | "or" | "as" | "pub" | "record" | "grammar" | "actions" | "type" | "trait"
+            | "impl" | "effect" | "raise" | "warn" | "defer" | "mut" | "use" | "macro" => {
+                self.parse_iden_prefix_slow(iden, cur)
+            }
+            _ => self.parse_iden_leaf(iden, cur),
         }
     }
 

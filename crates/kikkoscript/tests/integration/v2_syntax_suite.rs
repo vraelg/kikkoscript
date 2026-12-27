@@ -478,7 +478,8 @@ captured = do
     on-effect k do
         | Exec-Proc req -> do
             cwd-prefix = match req.cwd do
-                | Some d -> d ~ "::"
+                | Some (Cwd-Path d) -> d ~ "::"
+                | Some (Cwd-Dir _) -> "DIR::"
                 | None -> ""
             end
             k.resume (Ok (Proc-Output {

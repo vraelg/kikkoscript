@@ -56,28 +56,49 @@ fn has_newline_between_spans(prev: &Span, curr: &Span) -> bool {
 ///   typed or-patterns (`| (x :: Int) | (x :: String) -> ...`)
 /// - Arm-body union annotations (`| 1 | 2 -> y :: Int | String\n| 3 | 4 -> z`)
 pub(crate) fn split_arm_ranges(tokens: &[Spanned<TokenTree>]) -> Vec<(usize, usize)> {
-    let last_arrow_idx = tokens
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    if !tokens[1..]
         .iter()
-        .rposition(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
+        .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
+    {
+        return vec![(0, tokens.len())];
+    }
+    let has_type_ann = tokens
+        .iter()
+        .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "::"));
+    let last_arrow_idx = if has_type_ann {
+        tokens
+            .iter()
+            .rposition(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+    } else {
+        None
+    };
     // Precompute in one O(N) right-to-left pass whether the slice strictly
     // after `tokens[i]` reaches a top-level `->` before any unannotated `|`
     // delimiter, replacing per-bar forward scans.
-    let mut starts_after = vec![false; tokens.len()];
-    let mut res_no_ann = false;
-    let mut res_ann = false;
-    for i in (0..tokens.len()).rev() {
-        starts_after[i] = res_no_ann;
-        match &tokens[i].item {
-            TokenTree::Op(op, _) if op == "::" => res_no_ann = res_ann,
-            TokenTree::Op(op, _) if op == "->" => {
-                res_no_ann = true;
-                res_ann = true;
+    let starts_after = if has_type_ann {
+        let mut arr = vec![false; tokens.len()];
+        let mut res_no_ann = false;
+        let mut res_ann = false;
+        for i in (0..tokens.len()).rev() {
+            arr[i] = res_no_ann;
+            match &tokens[i].item {
+                TokenTree::Op(op, _) if op == "::" => res_no_ann = res_ann,
+                TokenTree::Op(op, _) if op == "->" => {
+                    res_no_ann = true;
+                    res_ann = true;
+                }
+                TokenTree::Iden(kw) if kw == "if" => res_ann = res_no_ann,
+                TokenTree::Op(op, _) if op == "|" => res_no_ann = false,
+                _ => {}
             }
-            TokenTree::Iden(kw) if kw == "if" => res_ann = res_no_ann,
-            TokenTree::Op(op, _) if op == "|" => res_no_ann = false,
-            _ => {}
         }
-    }
+        arr
+    } else {
+        Vec::new()
+    };
     let mut arm_ranges: Vec<(usize, usize)> = Vec::new();
     let mut cur_start: Option<usize> = None;
     let mut in_type_ann = false;

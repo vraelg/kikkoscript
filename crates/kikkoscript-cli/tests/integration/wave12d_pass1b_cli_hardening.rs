@@ -483,7 +483,7 @@ ambient = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat_bin}"], std
     | Ok p -> p.exit-code == 0 and bytes-to-str p.stdout == Ok "ok"
     | Err _ -> false
 end
-explicit-mk = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat_bin}"], cwd = Some "{mk_dir}", stdin = raw }}) do
+explicit-mk = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat_bin}"], cwd = Some (Cwd-Path "{mk_dir}"), stdin = raw }}) do
     | Err (Proc-Denied _) -> true
     | _ -> false
 end

@@ -47,7 +47,7 @@ record Parse-Error = {
 }
 
 ;;; Resource bounds record for `grammar-parse-opts`, `grammar-parse-spans-opts`,
-;;; `grammar-trace-opts`, and `actions` `parse-opts`
+;;; `grammar-trace-opts`, `grammar-scan-spans-opts`, and `actions` `parse-opts`
 ;;; (override selectively via `Grammar-Opts { ..default-opts, max-depth = 64 }`).
 record Grammar-Opts = {
     max-depth :: Int,
@@ -70,7 +70,8 @@ record Source-Loc = {
     offset :: Int,
 }
 
-;;; Flat grammar scan span emitted by `scan-spans` and `find-all`.
+;;; Flat grammar scan span emitted by `scan-spans`, `scan-spans-opts`,
+;;; `find-all`, and `find-all-opts`.
 record Scan-Span = {
     rule :: String,
     depth :: Int,
@@ -358,7 +359,7 @@ std = mod do
         @pub {
             default-opts, span-text, span-capture,
             make-line-index, offset-to-line-col, span-to-loc, format-span-diagnostic,
-            scan-spans, find-all,
+            scan-spans, scan-spans-opts, find-all, find-all-opts,
             action-one, action-all, action-cap,
             reduce-tree, reduce-tree-map,
             parse-with, parse-with-map,
@@ -370,7 +371,7 @@ std = mod do
         }
 
         ;;; Default resource bounds for `grammar-parse-opts`, `grammar-parse-spans-opts`,
-        ;;; `grammar-trace-opts`, and `actions` `parse-opts`.
+        ;;; `grammar-trace-opts`, `grammar-scan-spans-opts`, and `actions` `parse-opts`.
         default-opts :: Grammar-Opts
         default-opts = __grammar-typed-default-opts
 
@@ -539,17 +540,8 @@ std = mod do
             ]
         end
 
-        ;;; Scans `input` using resynchronizing flat-span matching starting at
-        ;;; `token-rule`, returning all matched `Scan-Span` records (including
-        ;;; nested subrule spans with `depth >= 1`) or `Err Parse-Error`.
-        scan-spans :: g -> String -> String -> Result[List[Scan-Span], Parse-Error]
-        scan-spans = grammar token-rule input -> grammar-scan-spans grammar token-rule input
-
-        ;;; Scans `input` for all top-level (`depth == 0`) matches of
-        ;;; `token-rule`, pairing each `Scan-Span` with its exact matched UTF-8
-        ;;; substring.
-        find-all :: g -> String -> String -> Result[List[(Scan-Span, String)], Parse-Error]
-        find-all = grammar token-rule input -> match grammar-scan-spans grammar token-rule input do
+        ;; Internal helper projecting top-level (`depth == 0`) scan spans to `(Scan-Span, String)`.
+        collect-top-spans = input res -> match res do
             | Err err -> Err err
             | Ok spans -> do
                 go = (rem, acc) -> match rem do
@@ -565,6 +557,31 @@ std = mod do
                 go (spans, [])
             end
         end
+
+        ;;; Scans `input` using resynchronizing flat-span matching starting at
+        ;;; `token-rule`, returning all matched `Scan-Span` records (including
+        ;;; nested subrule spans with `depth >= 1`) or `Err Parse-Error`.
+        scan-spans :: g -> String -> String -> Result[List[Scan-Span], Parse-Error]
+        scan-spans = grammar token-rule input -> grammar-scan-spans grammar token-rule input
+
+        ;;; Bounded corollary to `scan-spans` taking explicit `Grammar-Opts`
+        ;;; resource limits (`max-depth`, `max-steps`, `max-bytes`).
+        scan-spans-opts :: Grammar-Opts -> g -> String -> String -> Result[List[Scan-Span], Parse-Error]
+        scan-spans-opts = opts grammar token-rule input ->
+            grammar-scan-spans-opts opts grammar token-rule input
+
+        ;;; Scans `input` for all top-level (`depth == 0`) matches of
+        ;;; `token-rule`, pairing each `Scan-Span` with its exact matched UTF-8
+        ;;; substring.
+        find-all :: g -> String -> String -> Result[List[(Scan-Span, String)], Parse-Error]
+        find-all = grammar token-rule input ->
+            collect-top-spans input (grammar-scan-spans grammar token-rule input)
+
+        ;;; Bounded corollary to `find-all` taking explicit `Grammar-Opts`
+        ;;; resource limits (`max-depth`, `max-steps`, `max-bytes`).
+        find-all-opts :: Grammar-Opts -> g -> String -> String -> Result[List[(Scan-Span, String)], Parse-Error]
+        find-all-opts = opts grammar token-rule input ->
+            collect-top-spans input (grammar-scan-spans-opts opts grammar token-rule input)
 
         ;;; Safe single-child lookup helper for dynamic `Action-Ctx` reducers.
         action-one :: k -> { made :: Map[k, List[a]], .. } -> Option[a]

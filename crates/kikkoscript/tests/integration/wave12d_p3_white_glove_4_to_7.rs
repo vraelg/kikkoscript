@@ -1,12 +1,14 @@
-//! Wave 12D Pass 3 integration tests covering:
-//! - White-Glove #4: `cwd-dir` on `Proc-Req`, `dir-walk-entries`,
-//!   `dir-write-file-mode[-sync]`, `sha256-sri` / `dir-sha256-sri`,
-//!   `bytes-from-hex-strict`, `svuid`/`fsuid` in `Os-Uid-Info`,
+//! Wave 12D Pass 3 & Wave 12E Pass 1 integration tests covering:
+//! - White-Glove #4: unified `Proc-Cwd` (`Cwd-Path` / `Cwd-Dir`) on `Proc-Req`
+//!   and `Interactive-Proc-Req`, `dir-walk-entries`, `Write-Opts` +
+//!   `dir-write-{bytes,file}-opts`, `sha256-sri` / `dir-sha256-sri`,
+//!   strict-by-default `bytes-from-hex`, `svuid`/`fsuid` in `Os-Uid-Info`,
 //!   `std.os.environ` (`Read-Environ`), and Pass 1 R2 `forbid_exec_interactive`
 //!   reset semantics.
 //! - White-Glove #5: `std.grammar` `Line-Index`, `Source-Loc`, `Scan-Span`,
 //!   `make-line-index`, `offset-to-line-col`, `span-to-loc`,
-//!   `format-span-diagnostic`, `scan-spans` (`grammar-scan-spans`), `find-all`.
+//!   `format-span-diagnostic`, `scan-spans`, `scan-spans-opts`, `find-all`,
+//!   `find-all-opts` (`grammar-scan-spans`, `grammar-scan-spans-opts`).
 //! - White-Glove #6: `std.json.stringify-strict` (`json-stringify-strict`),
 //!   `std.ii.from-json-str-strict`, and `std.ii.to-json-projected`.
 //! - White-Glove #7: `str-byte-index-of`, `str-byte-index-of-from`,
@@ -24,9 +26,10 @@ use std::{
 
 use kikkoscript::{
     common::Data,
+    compile_with_prelude_checked,
     host::Host,
     kernel::{ExecInteractive, TermEvent},
-    EffectType, ResumeSignal, TermDriver, TermError,
+    EffectType, ResumeSignal, Source, TermDriver, TermError,
 };
 
 use crate::test_helpers::{block_on_ready, find_program, unique_temp_dir};
@@ -36,20 +39,26 @@ fn wave12d_p3_wg4_cwd_dir_with_mktemp_revocation_and_conflict() {
     let Some(pwd_bin) = find_program(&["/bin/pwd", "/usr/bin/pwd", "pwd"]) else {
         return;
     };
+    let Some(true_bin) = find_program(&["/bin/true", "/usr/bin/true", "true"]) else {
+        return;
+    };
 
     let tmp_base = unique_temp_dir("w12d_p3_cwd_dir_base");
     let other_root = unique_temp_dir("w12d_p3_cwd_dir_other");
 
     // 1. Under BOTH `forbid_exec_explicit_cwd()` (AmbientOnly) and
-    //    `with_exec_cwd_roots([other_root])` (Roots), `cwd-dir` backed by a
-    //    capability from `mktemp-dir` runs in root and subdir, works in
-    //    `exec-proc-batch`, rejects `cwd`+`cwd-dir` conflict, rejects symlink /
-    //    file / `..` targets, and fails closed after `dir-remove-temp`.
+    //    `with_exec_cwd_roots([other_root])` (Roots), `Cwd-Dir` backed by a
+    //    capability from `mktemp-dir` runs in root and subdir on BOTH
+    //    `exec-proc` / `exec-proc-batch` AND `exec-interactive`, rejects
+    //    symlink / file / `..` / path-outside targets, and fails closed after
+    //    `dir-remove-temp`.
     for mode in ["ambient-only", "roots"] {
         let mut host = Host::sandbox(2_000_000)
             .with_mktemp_dir(&tmp_base)
             .with_exec_allowlist([pwd_bin.clone()])
-            .with_value("pwd-bin", pwd_bin.clone());
+            .with_exec_interactive_allowlist([true_bin.clone()])
+            .with_value("pwd-bin", pwd_bin.clone())
+            .with_value("true-bin", true_bin.clone());
         host = if mode == "ambient-only" {
             host.forbid_exec_explicit_cwd()
         } else {
@@ -61,18 +70,19 @@ fn wave12d_p3_wg4_cwd_dir_with_mktemp_revocation_and_conflict() {
                 r#"
 use std.os.{
     mktemp-dir, dir-mkdir, dir-write-file, dir-symlink, dir-remove-temp,
-    exec-proc, exec-proc-batch, default-proc,
+    exec-proc, exec-proc-batch, exec-interactive,
+    default-proc, default-interactive-proc,
 }
 
 tmp = unwrap (mktemp-dir "cwddir")
-_ = unwrap (dir-mkdir 448 tmp.dir "sub")
+_ = unwrap (dir-mkdir 0o700 tmp.dir "sub")
 _ = unwrap (dir-write-file tmp.dir "file.txt" "hi")
 _ = unwrap (dir-symlink tmp.dir "sub" "sub-link")
 
 run-pwd = rel -> match exec-proc (Proc-Req {
     ..default-proc,
     argv = [pwd-bin],
-    cwd-dir = Some (tmp.dir, rel),
+    cwd = Some (Cwd-Dir (tmp.dir, rel)),
 }) do
     | Ok out if out.exit-code == 0 -> Ok (str-trim (result-or "" (bytes-to-str out.stdout)))
     | Ok out -> Err ("exit " ~ to-string out.exit-code)
@@ -91,8 +101,8 @@ sub-ok = match run-pwd "sub" do
 end
 
 batch-res = exec-proc-batch 2 [
-    Proc-Req { ..default-proc, argv = [pwd-bin], cwd-dir = Some (tmp.dir, "") },
-    Proc-Req { ..default-proc, argv = [pwd-bin], cwd-dir = Some (tmp.dir, "sub") },
+    Proc-Req { ..default-proc, argv = [pwd-bin], cwd = Some (Cwd-Dir (tmp.dir, "")) },
+    Proc-Req { ..default-proc, argv = [pwd-bin], cwd = Some (Cwd-Dir (tmp.dir, "sub")) },
 ]
 batch-ok = match batch-res do
     | [Ok o1, Ok o2] ->
@@ -101,13 +111,45 @@ batch-ok = match batch-res do
     | _ -> false
 end
 
-both-denied = match exec-proc (Proc-Req {
+path-denied = match exec-proc (Proc-Req {
     ..default-proc,
     argv = [pwd-bin],
-    cwd = Some tmp.path,
-    cwd-dir = Some (tmp.dir, ""),
+    cwd = Some (Cwd-Path tmp.path),
 }) do
-    | Err (Proc-Denied msg) -> str-contains "cannot set both cwd and cwd-dir" msg
+    | Err (Proc-Denied _) -> true
+    | _ -> false
+end
+
+inter-cwd-dir-ok = exec-interactive (Interactive-Proc-Req {
+    ..default-interactive-proc,
+    argv = [true-bin],
+    cwd = Some (Cwd-Dir (tmp.dir, "sub")),
+}) == Ok 0
+
+inter-escape-denied = match exec-interactive (Interactive-Proc-Req {
+    ..default-interactive-proc,
+    argv = [true-bin],
+    cwd = Some (Cwd-Dir (tmp.dir, "../")),
+}) do
+    | Err (Proc-Denied msg) -> str-contains "escapes" msg
+    | _ -> false
+end
+
+inter-sym-denied = match exec-interactive (Interactive-Proc-Req {
+    ..default-interactive-proc,
+    argv = [true-bin],
+    cwd = Some (Cwd-Dir (tmp.dir, "sub-link")),
+}) do
+    | Err (Proc-Denied msg) -> str-contains "symlink" msg
+    | _ -> false
+end
+
+inter-path-denied = match exec-interactive (Interactive-Proc-Req {
+    ..default-interactive-proc,
+    argv = [true-bin],
+    cwd = Some (Cwd-Path tmp.path),
+}) do
+    | Err (Proc-Denied _) -> true
     | _ -> false
 end
 
@@ -133,21 +175,60 @@ revoked-denied = match run-pwd "" do
     | Ok _ -> false
 end
 
-[root-ok, sub-ok, batch-ok, both-denied, escape-denied, file-denied, sym-denied, revoked-denied]
+inter-revoked-denied = match exec-interactive (Interactive-Proc-Req {
+    ..default-interactive-proc,
+    argv = [true-bin],
+    cwd = Some (Cwd-Dir (tmp.dir, "")),
+}) do
+    | Err (Proc-Denied msg) -> str-contains "revoked" msg
+    | _ -> false
+end
+
+[
+    root-ok, sub-ok, batch-ok, path-denied,
+    inter-cwd-dir-ok, inter-escape-denied, inter-sym-denied, inter-path-denied,
+    escape-denied, file-denied, sym-denied, revoked-denied, inter-revoked-denied,
+]
 "#,
             )
-            .unwrap_or_else(|e| panic!("cwd-dir test failed in mode {}: {}", mode, e));
+            .unwrap_or_else(|e| panic!("Cwd-Dir test failed in mode {}: {}", mode, e));
 
-        assert_eq!(checks.len(), 8);
-        assert!(checks[0], "root cwd-dir failed in mode {}", mode);
-        assert!(checks[1], "subdir cwd-dir failed in mode {}", mode);
-        assert!(checks[2], "batch cwd-dir failed in mode {}", mode);
-        assert!(checks[3], "cwd + cwd-dir conflict not denied in mode {}", mode);
-        assert!(checks[4], ".. escape not denied in mode {}", mode);
-        assert!(checks[5], "regular file cwd-dir not denied in mode {}", mode);
-        assert!(checks[6], "symlink cwd-dir not denied in mode {}", mode);
-        assert!(checks[7], "revoked temp cap cwd-dir not denied in mode {}", mode);
+        assert_eq!(checks.len(), 13);
+        assert!(checks[0], "root Cwd-Dir failed in mode {}", mode);
+        assert!(checks[1], "subdir Cwd-Dir failed in mode {}", mode);
+        assert!(checks[2], "batch Cwd-Dir failed in mode {}", mode);
+        assert!(checks[3], "Cwd-Path not denied in mode {}", mode);
+        assert!(checks[4], "exec-interactive Cwd-Dir failed in mode {}", mode);
+        assert!(checks[5], "exec-interactive .. escape not denied in mode {}", mode);
+        assert!(checks[6], "exec-interactive symlink Cwd-Dir not denied in mode {}", mode);
+        assert!(checks[7], "exec-interactive Cwd-Path not denied in mode {}", mode);
+        assert!(checks[8], ".. escape not denied in mode {}", mode);
+        assert!(checks[9], "regular file Cwd-Dir not denied in mode {}", mode);
+        assert!(checks[10], "symlink Cwd-Dir not denied in mode {}", mode);
+        assert!(checks[11], "revoked temp cap Cwd-Dir not denied in mode {}", mode);
+        assert!(checks[12], "exec-interactive revoked temp cap Cwd-Dir not denied in mode {}", mode);
     }
+
+    // 2. Compile-time rejection of removed `cwd-dir` field on `Proc-Req` and
+    //    bare string `cwd = Some "/tmp"` (dual-cwd conflict is unrepresentable).
+    for bad in [
+        "use std.os.{ default-proc }\nProc-Req { ..default-proc, cwd-dir = None }",
+        "use std.os.{ default-proc }\nProc-Req { ..default-proc, cwd = Some \"/tmp\" }",
+        "use std.os.{ default-interactive-proc }\nInteractive-Proc-Req { ..default-interactive-proc, cwd = Some \"/tmp\" }",
+    ] {
+        assert!(
+            compile_with_prelude_checked(Source::source(bad)).is_err(),
+            "removed cwd-dir or raw string cwd must fail typecheck: `{}`",
+            bad
+        );
+    }
+
+    // 3. Lazy auto-loading of `std.os` via `Proc-Cwd` / `Cwd-Path` alone.
+    let mut lazy = Host::sandbox(500_000);
+    let lazy_ok: bool = lazy
+        .eval_str_as("match Cwd-Path \"/tmp\" do | Cwd-Path p -> p == \"/tmp\" | Cwd-Dir _ -> false end")
+        .expect("bare Cwd-Path must lazily load std.os");
+    assert!(lazy_ok);
 
     let _ = fs::remove_dir_all(&tmp_base);
     let _ = fs::remove_dir_all(&other_root);
@@ -177,7 +258,7 @@ fn wave12d_p3_wg4_walk_entries_write_mode_sri_hex_uid_and_environ() {
         .eval_str_as(
             r##"
 use std.os.{
-    dir-cap, dir-mkdir, dir-write-file-mode, dir-write-file-mode-sync,
+    dir-cap, dir-mkdir, default-write-opts, dir-write-file-opts, dir-write-bytes-opts,
     dir-lstat, dir-walk-entries, dir-symlink, sha256-sri, dir-sha256-sri,
     uid, env, environ,
 }
@@ -185,15 +266,47 @@ use std.os.{
 work = unwrap (dir-cap "work")
 ro = unwrap (dir-cap "ro")
 
-_ = unwrap (dir-mkdir 448 work "sub")
-_ = unwrap (dir-write-file-mode 420 work "hello.txt" "abc")
-_ = unwrap (dir-write-file-mode-sync 493 work "sub/run.sh" "#!/bin/sh\n")
+_ = unwrap (dir-mkdir 0o700 work "sub")
+;; Exercise all 4 (mode, sync) combinations across `dir-write-file-opts` & `dir-write-bytes-opts`:
+;; 1. (Some 0o644, false) via `dir-write-file-opts`
+_ = unwrap (dir-write-file-opts (Write-Opts { ..default-write-opts, mode = Some 0o644 }) work "hello.txt" "abc")
+;; 2. (Some 0o755, true) via `dir-write-file-opts`
+_ = unwrap (dir-write-file-opts (Write-Opts { mode = Some 0o755, sync = true }) work "sub/run.sh" "#!/bin/sh\n")
+;; 3. (None, false) via `dir-write-bytes-opts` -> default 0o600
+_ = unwrap (dir-write-bytes-opts default-write-opts work "sub/def.bin" (bytes-from-str "0"))
+;; 4. (None, true) via `dir-write-bytes-opts` -> default 0o600 with sync
+_ = unwrap (dir-write-bytes-opts (Write-Opts { ..default-write-opts, sync = true }) work "sub/sync.bin" (bytes-from-str "1"))
 _ = unwrap (dir-symlink work "hello.txt" "link.txt")
 
 st-hello = unwrap (dir-lstat work "hello.txt")
 st-run = unwrap (dir-lstat work "sub/run.sh")
-bad-mode-err = is-err (dir-write-file-mode 2541 work "bad.txt" "x")
-ro-write-err = is-err (dir-write-file-mode-sync 420 ro "ro.txt" "x")
+st-def = unwrap (dir-lstat work "sub/def.bin")
+st-sync = unwrap (dir-lstat work "sub/sync.bin")
+default-modes-ok = st-def.mode == 0o600 and st-sync.mode == 0o600
+bad-mode-err = is-err (dir-write-file-opts (Write-Opts { ..default-write-opts, mode = Some 0o4755 }) work "bad.txt" "x")
+ro-write-err = is-err (dir-write-file-opts (Write-Opts { mode = Some 0o644, sync = true }) ro "ro.txt" "x")
+
+;; Verify `sync = false` dispatches `Dir-Write-Bytes` and `sync = true` dispatches `Dir-Write-Bytes-Sync`.
+dispatch-ok = do
+    ((), log) = run-state [] (-> do
+        on-effect k do
+            | Dir-Write-Bytes req -> do
+                modify-state (xs -> [..xs, (:nosync, req.mode)])
+                k.resume (Ok ())
+            end
+            | Dir-Write-Bytes-Sync req -> do
+                modify-state (xs -> [..xs, (:sync, req.mode)])
+                k.resume (Ok ())
+            end
+        end
+        _ = dir-write-file-opts default-write-opts work "a" "x"
+        _ = dir-write-file-opts (Write-Opts { ..default-write-opts, sync = true }) work "b" "x"
+        _ = dir-write-bytes-opts (Write-Opts { mode = Some 0o644, sync = false }) work "c" (bytes-from-str "x")
+        _ = dir-write-bytes-opts (Write-Opts { mode = Some 0o755, sync = true }) work "d" (bytes-from-str "x")
+        ()
+    end)
+    log == [(:nosync, None), (:sync, None), (:nosync, Some 0o644), (:sync, Some 0o755)]
+end
 
 entries = unwrap (dir-walk-entries work "")
 walk-paths = map (e -> e.path) entries
@@ -217,18 +330,17 @@ dir-sri-match = match dir-sha256-sri work "hello.txt" do
 end
 dir-sri-sym-err = is-err (dir-sha256-sri work "link.txt")
 
-hex-strict-ok = match bytes-from-hex-strict "0aFF" do
+hex-strict-ok = match bytes-from-hex "0aFF" do
     | Ok bs -> bytes-to-list bs == [10, 255]
     | Err _ -> false
 end
 hex-strict-rejects-ws =
-    is-err (bytes-from-hex-strict " 0a ")
-    and is-err (bytes-from-hex-strict "0a\n")
-    and is-err (bytes-from-hex-strict "0a\r\n")
-    and is-err (bytes-from-hex-strict "0a 0b")
-    and is-err (bytes-from-hex-strict "abc")
-    and is-ok (bytes-from-hex-strict "")
-    and is-ok (bytes-from-hex " 0a ")
+    is-err (bytes-from-hex " 0a ")
+    and is-err (bytes-from-hex "0a\n")
+    and is-err (bytes-from-hex "0a\r\n")
+    and is-err (bytes-from-hex "0a 0b")
+    and is-err (bytes-from-hex "abc")
+    and is-ok (bytes-from-hex "")
 
 u = unwrap (uid ())
 uid-sv-none = u.uid == 1000 and u.euid == 1000 and u.svuid == None and u.fsuid == None
@@ -245,6 +357,7 @@ env-all-ok =
     (walk-paths, walk-kinds, walk-file-size),
     (st-hello.mode, st-run.mode, sri-empty, sri-abc),
     [
+        default-modes-ok, dispatch-ok,
         bad-mode-err, ro-write-err, dir-sri-match, dir-sri-sym-err,
         hex-strict-ok, hex-strict-rejects-ws, uid-sv-none, env-all-ok,
     ],
@@ -253,8 +366,21 @@ env-all-ok =
         )
         .expect("WG4 script must succeed");
 
-    assert_eq!(walk_paths, vec!["hello.txt", "link.txt", "sub", "sub/run.sh"]);
-    assert_eq!(walk_kinds, vec!["file", "symlink", "dir", "file"]);
+    assert_eq!(
+        walk_paths,
+        vec![
+            "hello.txt",
+            "link.txt",
+            "sub",
+            "sub/def.bin",
+            "sub/run.sh",
+            "sub/sync.bin"
+        ]
+    );
+    assert_eq!(
+        walk_kinds,
+        vec!["file", "symlink", "dir", "file", "file", "file"]
+    );
     assert_eq!(walk_file_size, 3);
     assert_eq!(mode_644, 0o644);
     assert_eq!(mode_755, 0o755);
@@ -266,7 +392,29 @@ env-all-ok =
         sri_abc,
         "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
     );
-    assert_eq!(flags, vec![true; 8]);
+    assert_eq!(flags, vec![true; 10]);
+
+    // Retired `dir-write-*` suffix helpers and `bytes-from-hex-strict` must fail to resolve.
+    for retired in [
+        "bytes-from-hex-strict \"0a\"",
+        "use std.os.{ dir-write-bytes-sync }\ndir-write-bytes-sync",
+        "use std.os.{ dir-write-bytes-mode }\ndir-write-bytes-mode",
+        "use std.os.{ dir-write-file-mode }\ndir-write-file-mode",
+        "use std.os.{ dir-write-file-mode-sync }\ndir-write-file-mode-sync",
+    ] {
+        assert!(
+            compile_with_prelude_checked(Source::source(retired)).is_err(),
+            "retired function must fail to resolve: `{}`",
+            retired
+        );
+    }
+
+    // Lazy loading of `std.os` via `Write-Opts` alone.
+    let mut lazy_wo = Host::sandbox(500_000);
+    let lazy_wo_ok: bool = lazy_wo
+        .eval_str_as("(Write-Opts { mode = Some 0o644, sync = true }).sync")
+        .expect("bare Write-Opts must lazily load std.os");
+    assert!(lazy_wo_ok);
 
     // `Read-Environ` stays sealed by default on `Host::sandbox()`.
     let mut sealed = Host::sandbox(500_000);
@@ -298,12 +446,12 @@ u = unwrap (uid ())
         assert!(has_sv && has_fs);
     }
 
-    // `bytes-from-hex-strict` pre-charges step and memory budgets before allocating.
+    // `bytes-from-hex` pre-charges step and memory budgets before allocating.
     let huge_hex = "ab".repeat(50_000);
     let mut hex_step_tight = Host::sandbox(50).with_value("h", huge_hex.clone());
     let hex_step_err = hex_step_tight
-        .eval_str("bytes-from-hex-strict h")
-        .expect_err("bytes-from-hex-strict must fail fatally under tight step budget");
+        .eval_str("bytes-from-hex h")
+        .expect_err("bytes-from-hex must fail fatally under tight step budget");
     assert!(
         hex_step_err.to_string().contains("Budget")
             || hex_step_err.to_string().contains("step budget"),
@@ -314,8 +462,8 @@ u = unwrap (uid ())
         .with_memory_budget(4 * 1024)
         .with_value("h", huge_hex);
     let hex_mem_err = hex_mem_tight
-        .eval_str("bytes-from-hex-strict h")
-        .expect_err("bytes-from-hex-strict must fail fatally under tight memory budget");
+        .eval_str("bytes-from-hex h")
+        .expect_err("bytes-from-hex must fail fatally under tight memory budget");
     assert!(
         hex_mem_err.to_string().contains("Resource")
             || hex_mem_err.to_string().contains("memory"),
@@ -459,8 +607,8 @@ fn wave12d_p3_wg5_grammar_line_index_diagnostic_scan_spans_and_find_all() {
         .eval_str_as(
             r#"
 use std.grammar.{
-    make-line-index, offset-to-line-col, span-to-loc,
-    format-span-diagnostic, scan-spans, find-all,
+    default-opts, make-line-index, offset-to-line-col, span-to-loc,
+    format-span-diagnostic, scan-spans, scan-spans-opts, find-all, find-all-opts,
 }
 
 ;; 1. Line-Index + UTF-8 + CRLF + clamping
@@ -554,6 +702,43 @@ missing-rule-ok = match scan-spans Lex-G "no-such-rule" "abc" do
     | Ok _ -> false
 end
 
+;; 5b. `scan-spans-opts` and `find-all-opts` with custom `max-depth`, `max-steps`, and `max-bytes`
+grammar Nested-G do
+    token expr { '(' <expr> ')' | 'x' }
+end
+deep-paren = str-repeat 120 "(" ~ "x" ~ str-repeat 120 ")"
+opts-depth-ok =
+    match scan-spans-opts (Grammar-Opts { ..default-opts, max-depth = 160 }) Nested-G "expr" (" " ~ deep-paren ~ " ") do
+        | Ok spans -> any (s -> s.rule == "expr" and s.depth == 0 and s.start == 1 and s.end == 242) spans
+        | Err _ -> false
+    end
+    and match scan-spans-opts (Grammar-Opts { ..default-opts, max-depth = 4 }) Nested-G "expr" deep-paren do
+        | Err err -> err.kind == "Max-Depth"
+        | Ok _ -> false
+    end
+    and match find-all-opts (Grammar-Opts { ..default-opts, max-depth = 160 }) Nested-G "expr" (" " ~ deep-paren ~ " x") do
+        | Ok matches ->
+            map ((sp, txt) -> (sp.rule, txt)) matches == [("expr", deep-paren), ("expr", "x")]
+        | Err _ -> false
+    end
+
+;; Caller tight `max-steps` returns recoverable `Err Parse-Error { kind = "Step-Budget" }`
+;; even inside a sandbox host with a larger outer fiber budget.
+opts-steps-ok = match scan-spans-opts (Grammar-Opts { ..default-opts, max-steps = 20 }) Lex-G "item" (str-repeat 200 "foo ") do
+    | Err err -> err.kind == "Step-Budget"
+    | Ok _ -> false
+end
+
+opts-bytes-ok =
+    match find-all-opts (Grammar-Opts { ..default-opts, max-bytes = 5 }) Lex-G "item" "foo 123" do
+        | Err err -> err.kind == "Input-Too-Large"
+        | Ok _ -> false
+    end
+    and match find-all-opts (Grammar-Opts { ..default-opts, max-bytes = 12 }) Lex-G "item" "foo 123" do
+        | Ok matches -> map ((_, txt) -> txt) matches == ["foo", "123"]
+        | Err _ -> false
+    end
+
 ;; 6. O(N) make-line-index on 1,000-line file stays well within sandbox step budget
 big-src = str-repeat 1000 "line payload here\n"
 big-idx = make-line-index big-src
@@ -565,7 +750,8 @@ big-index-ok = list-len big-idx.line-starts == 1001 and big-loc.line == 1000
     [
         starts-ok, locs-ok, span-pair-ok,
         diag-crlf-tab-bidi-ok, diag-header-sanitized-ok, diag-huge-bounded,
-        scan-spans-ok, find-all-ok, missing-rule-ok, big-index-ok,
+        scan-spans-ok, find-all-ok, missing-rule-ok,
+        opts-depth-ok, opts-steps-ok, opts-bytes-ok, big-index-ok,
     ],
 )
 "#,
@@ -576,9 +762,9 @@ big-index-ok = list-len big-idx.line-starts == 1001 and big-loc.line == 1000
         diag_exact,
         "app.kk:2:9: unknown identifier\n  2 | let y = bad + 2\n    |         ^^^"
     );
-    assert_eq!(flags, vec![true; 10]);
+    assert_eq!(flags, vec![true; 13]);
 
-    // Budget enforcement for `grammar-scan-spans` (step budget + memory budget).
+    // Budget enforcement for `grammar-scan-spans` & `grammar-scan-spans-opts` (step + memory).
     let mut step_tight = Host::sandbox(2_000);
     let step_err = step_tight
         .eval_str(
@@ -594,6 +780,65 @@ grammar-scan-spans G "t" (str-repeat 5000 "a")
         step_err.to_string().contains("Budget") || step_err.to_string().contains("step budget"),
         "expected Budget error, got: {}",
         step_err
+    );
+
+    // Outer fiber step budget still fails FATALLY on `grammar-scan-spans-opts` even when
+    // caller requests a huge `max-steps` (5_000_000).
+    let mut opts_step_tight = Host::sandbox(2_000);
+    let opts_step_err = opts_step_tight
+        .eval_str(
+            r#"
+grammar G do
+    token t { 'a' }
+end
+opts = Grammar-Opts { max-depth = 96, max-steps = 5000000, max-bytes = 16777216 }
+grammar-scan-spans-opts opts G "t" (str-repeat 5000 "a")
+"#,
+        )
+        .expect_err("tight outer step budget must fail fatally on grammar-scan-spans-opts");
+    assert!(
+        opts_step_err.to_string().contains("Budget")
+            || opts_step_err.to_string().contains("step budget"),
+        "expected Budget error on grammar-scan-spans-opts, got: {}",
+        opts_step_err
+    );
+
+    // Lazy auto-loading of `std.grammar` via bare `grammar-scan-spans-opts` without `use std.grammar`.
+    let mut lazy_scan = Host::sandbox(500_000);
+    let lazy_scan_ok: bool = lazy_scan
+        .eval_str_as(
+            r#"
+grammar G do
+    token t { 'a' }
+end
+opts = Grammar-Opts { max-depth = 96, max-steps = 500000, max-bytes = 1024 }
+match grammar-scan-spans-opts opts G "t" "aba" do
+    | Ok spans -> list-len spans == 2
+    | Err _ -> false
+end
+"#,
+        )
+        .expect("bare grammar-scan-spans-opts must lazily load std.grammar");
+    assert!(lazy_scan_ok);
+
+    // Shadowed user-declared `record Grammar-Opts` must be rejected statically.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            r#"
+record Grammar-Opts = {
+    max-depth :: Int,
+    max-steps :: Int,
+    max-bytes :: Int,
+}
+grammar G do
+    token t { 'a' }
+end
+fake = Grammar-Opts { max-depth = 10, max-steps = 100, max-bytes = 100 }
+grammar-scan-spans-opts fake G "t" "a"
+"#
+        ))
+        .is_err(),
+        "shadowed Grammar-Opts record must be rejected by grammar-scan-spans-opts"
     );
 
     let mut mem_tight = Host::new().with_memory_budget(4 * 1024);
@@ -876,4 +1121,120 @@ rsplit-once-ok =
             err
         );
     }
+}
+
+#[test]
+fn kkb_v2_legacy_bytes_from_hex_strict_decodes_and_preserves_strict_semantics() {
+    use kikkoscript::{
+        common::{
+            bytecode::decode_host_bytecode,
+            sha256::Sha256,
+            Builtin,
+        },
+        host::HostBytecode,
+    };
+
+    let src = r#"
+ok = match bytes-from-hex "0aFF" do
+    | Ok b -> bytes-to-hex b == "0aff"
+    | Err _ -> false
+end
+ws-rejected = match bytes-from-hex "0a ff" do
+    | Err _ -> true
+    | Ok _ -> false
+end
+odd-rejected = match bytes-from-hex "abc" do
+    | Err _ -> true
+    | Ok _ -> false
+end
+prefix-rejected = match bytes-from-hex "0x0a" do
+    | Err _ -> true
+    | Ok _ -> false
+end
+[ok, ws-rejected, odd-rejected, prefix-rejected]
+"#;
+    let host = Host::sandbox(500_000);
+    let compiled = host
+        .compile_bytecode(Source::source(src))
+        .expect("bytes-from-hex script must compile to .kkb v2");
+    let canonical_bytes = compiled.to_bytes().expect("to_bytes must succeed");
+
+    // Rewrite every TAG_BUILTIN "bytes-from-hex" wire constant to legacy
+    // TAG_BUILTIN "bytes-from-hex-strict", update header payload_len, and
+    // recompute the SHA-256 integrity trailer.
+    let old_pat = {
+        let mut v = vec![11u8]; // TAG_BUILTIN
+        v.extend_from_slice(&(b"bytes-from-hex".len() as u32).to_be_bytes());
+        v.extend_from_slice(b"bytes-from-hex");
+        v
+    };
+    let new_pat = {
+        let mut v = vec![11u8]; // TAG_BUILTIN
+        v.extend_from_slice(&(b"bytes-from-hex-strict".len() as u32).to_be_bytes());
+        v.extend_from_slice(b"bytes-from-hex-strict");
+        v
+    };
+
+    let payload = &canonical_bytes[16..canonical_bytes.len() - 32];
+    let mut legacy_payload = Vec::with_capacity(payload.len() + 64);
+    let mut idx = 0usize;
+    let mut replaced = 0usize;
+    while idx < payload.len() {
+        if payload[idx..].starts_with(&old_pat) {
+            legacy_payload.extend_from_slice(&new_pat);
+            idx += old_pat.len();
+            replaced += 1;
+        } else {
+            legacy_payload.push(payload[idx]);
+            idx += 1;
+        }
+    }
+    assert!(
+        replaced > 0,
+        "expected at least one TAG_BUILTIN bytes-from-hex constant in compiled .kkb payload"
+    );
+
+    let mut legacy_kkb = Vec::with_capacity(16 + legacy_payload.len() + 32);
+    legacy_kkb.extend_from_slice(&canonical_bytes[..12]);
+    legacy_kkb.extend_from_slice(&(legacy_payload.len() as u32).to_be_bytes());
+    legacy_kkb.extend_from_slice(&legacy_payload);
+    legacy_kkb.extend_from_slice(&Sha256::digest_bytes(&legacy_kkb));
+
+    let (decoded_lam, _) =
+        decode_host_bytecode(&legacy_kkb).expect("legacy bytes-from-hex-strict .kkb must decode");
+    fn contains_bytes_from_hex(lam: &kikkoscript::common::lambda::Lambda) -> bool {
+        lam.constants.iter().any(|c| match c {
+            Data::Builtin(Builtin::BytesFromHex) => true,
+            Data::Lambda(inner) => contains_bytes_from_hex(inner),
+            _ => false,
+        })
+    }
+    assert!(
+        contains_bytes_from_hex(&decoded_lam),
+        "decoded legacy .kkb must resolve bytes-from-hex-strict to Builtin::BytesFromHex"
+    );
+
+    let legacy_bc =
+        HostBytecode::from_bytes(&legacy_kkb).expect("HostBytecode::from_bytes must succeed");
+    let mut runner = Host::sandbox(500_000);
+    let out = runner
+        .run_bytecode(legacy_bc.clone())
+        .expect("decoded legacy .kkb must execute cleanly");
+    assert_eq!(
+        out,
+        Data::list(vec![
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+
+    // Round-trip re-encode and re-execute to confirm canonical strict semantics survive.
+    let reencoded = legacy_bc.to_bytes().expect("re-encode must succeed");
+    let round_tripped = HostBytecode::from_bytes(&reencoded).expect("re-decode must succeed");
+    let out2 = runner
+        .run_bytecode(round_tripped)
+        .expect("round-tripped .kkb must preserve strict semantics");
+    assert_eq!(out2, out);
 }

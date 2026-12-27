@@ -1,12 +1,12 @@
 //! Wave 12B Pass 1A regression suite covering:
 //! - `KK-P0-02`: `Host::with_os_umask` portable hook.
 //! - `KK-P0-03`: Typed `effect Dir-Lookup`, `effect Dir-Caps`, `type Dir-Cap = UserData`,
-//!   `dir-write-bytes-sync`, `on-effect` mockability, and zero ambient globals.
+//!   `dir-write-bytes-opts` (`sync = true`), `on-effect` mockability, and zero ambient globals.
 //! - `KK-P0-04`: `std.json.parse-strict` / `parse-exact-strict` and `kikkoscript::json::parse_strict`.
 //! - `KK-P1-04` / `KK-P1-05`: `Exec-Proc` env overlay, `NIX_*` denylist, fail-closed CWD roots,
 //!   `forbid_exec_explicit_cwd`, `with_exec_max_output_bytes`, and no `execvp` fallback.
 //! - `KK-P1-06`: Public `platform_o_nofollow`/`platform_o_nonblock`, `dir-chmod` on `0o000`,
-//!   `dir-mkdir` on `0o300`/`0o100`, and `dir-write-bytes-sync`.
+//!   `dir-mkdir` on `0o300`/`0o100`, and `dir-write-bytes-opts` (`sync = true`).
 //! - `KK-P1-07`: `std.cli` parent flag/option propagation, `subcommand-required`,
 //!   `Opt-Spec.multiple`, and excess/variadic positional arguments.
 
@@ -34,16 +34,16 @@ fn wave12b_os_umask_custom_host_hook() {
 fn wave12b_dir_lookup_typechecks_without_globals_and_mocks_with_on_effect() {
     // 1. Static typechecking succeeds on a bare `Host::new()` with zero `--ro-dir`/`--rw-dir`.
     let script = r#"
-use std.os.{ dir-cap, dir-caps, dir-read-file, dir-write-bytes-sync }
+use std.os.{ dir-cap, dir-caps, dir-read-file, default-write-opts, dir-write-bytes-opts }
 
-run-plan :: () -> Result[String, String] can (Dir-Lookup, Dir-Caps, Dir-Read-File, Dir-Write-Bytes-Sync)
+run-plan :: () -> Result[String, String] can (Dir-Lookup, Dir-Caps, Dir-Read-File, Dir-Write-Bytes, Dir-Write-Bytes-Sync)
 run-plan = () -> do
     names = dir-caps ()
     match dir-cap "repo" do
         | Err e -> Err e
         | Ok repo -> match dir-read-file repo "flake.lock" do
             | Err e -> Err e
-            | Ok body -> match dir-write-bytes-sync repo "out.txt" (bytes-from-str body) do
+            | Ok body -> match dir-write-bytes-opts (Write-Opts { ..default-write-opts, sync = true }) repo "out.txt" (bytes-from-str body) do
                 | Err e -> Err e
                 | Ok () -> Ok (str-join "," names ~ ":" ~ body)
             end
@@ -60,7 +60,7 @@ end
         .with_user_data("fake-cap", 42i64)
         .eval_str_as(
             r#"
-use std.os.{ dir-cap, dir-caps, dir-read-file, dir-write-bytes-sync }
+use std.os.{ dir-cap, dir-caps, dir-read-file, default-write-opts, dir-write-bytes-opts }
 
 do
     on-effect k do
@@ -79,7 +79,7 @@ do
         | Err e -> Err e
         | Ok repo -> match dir-read-file repo "plan.ii" do
             | Err e -> Err e
-            | Ok txt -> match dir-write-bytes-sync repo "saved" (bytes-from-str txt) do
+            | Ok txt -> match dir-write-bytes-opts (Write-Opts { ..default-write-opts, sync = true }) repo "saved" (bytes-from-str txt) do
                 | Err e -> Err e
                 | Ok () -> Ok (str-join "," names ~ "|" ~ missing ~ "|" ~ txt)
             end
@@ -126,14 +126,14 @@ fn wave12b_dir_lookup_no_ambient_global_and_sync_write_and_non_readable_modes() 
         hijack_err
     );
 
-    // 3. `dir-caps`, `dir-cap`, `dir-write-bytes-sync`, `dir-chmod` on 0o000, and `dir-mkdir` on 0o300/0o100.
+    // 3. `dir-caps`, `dir-cap`, `dir-write-bytes-opts` (sync), `dir-chmod` on 0o000, and `dir-mkdir` on 0o300/0o100.
     let checks: Vec<bool> = Host::sandbox(1_000_000)
         .with_ro_dir("repo", &ro_dir)
         .with_rw_dir("out", &rw_dir)
         .eval_str_as(
             r#"
 use std.os.{
-    dir-cap, dir-caps, dir-read-file, dir-write-bytes-sync,
+    dir-cap, dir-caps, dir-read-file, default-write-opts, dir-write-bytes-opts,
     dir-lstat, dir-chmod, dir-mkdir
 }
 
@@ -142,8 +142,9 @@ unknown-ok = is-err (dir-cap "missing")
 repo = ok-unwrap (dir-cap "repo")
 out = ok-unwrap (dir-cap "out")
 
-ro-sync-denied = is-err (dir-write-bytes-sync repo "nope.txt" (bytes-from-str "x"))
-rw-sync-ok = is-ok (dir-write-bytes-sync out "SHA256SUMS" (bytes-from-str "abc  file\n"))
+sync-opts = Write-Opts { ..default-write-opts, sync = true }
+ro-sync-denied = is-err (dir-write-bytes-opts sync-opts repo "nope.txt" (bytes-from-str "x"))
+rw-sync-ok = is-ok (dir-write-bytes-opts sync-opts out "SHA256SUMS" (bytes-from-str "abc  file\n"))
 read-back = dir-read-file out "SHA256SUMS" == Ok "abc  file\n"
 mode-600 = match dir-lstat out "SHA256SUMS" do
     | Ok st -> st.mode == 384
@@ -420,11 +421,11 @@ ambient-denied = match exec-proc (Proc-Req { ..default-proc, argv = [env-bin], c
     | Err (Proc-Denied _) -> true
     | _ -> false
 end
-sym-denied = match exec-proc (Proc-Req { ..default-proc, argv = [env-bin], cwd = Some via-sym }) do
+sym-denied = match exec-proc (Proc-Req { ..default-proc, argv = [env-bin], cwd = Some (Cwd-Path via-sym) }) do
     | Err (Proc-Denied _) -> true
     | _ -> false
 end
-real-ok = is-ok (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], cwd = Some real-sub }))
+real-ok = is-ok (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], cwd = Some (Cwd-Path real-sub) }))
 [ambient-denied, sym-denied, real-ok]
 "#,
         )
@@ -440,7 +441,7 @@ real-ok = is-ok (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], cwd = S
         .eval_str_as(
             r#"
 use std.os.{ exec-proc, default-proc }
-explicit-denied = match exec-proc (Proc-Req { ..default-proc, argv = [env-bin], cwd = Some real-sub }) do
+explicit-denied = match exec-proc (Proc-Req { ..default-proc, argv = [env-bin], cwd = Some (Cwd-Path real-sub) }) do
     | Err (Proc-Denied _) -> true
     | _ -> false
 end

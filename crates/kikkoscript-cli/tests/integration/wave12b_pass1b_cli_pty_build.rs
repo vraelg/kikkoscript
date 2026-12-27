@@ -528,14 +528,14 @@ max-io-bytes = 65536
         format!(
             r#"@pub {{ render-plan, run-plan }}
 use std.os.{{
-    dir-cap, dir-caps, dir-path, dir-read-file, dir-write-bytes-sync,
+    dir-cap, dir-caps, dir-path, dir-read-file, default-write-opts, dir-write-bytes-opts,
     exec-proc, default-proc
 }}
 
 render-plan :: String -> String -> String
 render-plan = tag seed -> tag ~ ":" ~ seed
 
-run-plan :: String -> Result[String, String] can (Dir-Lookup, Dir-Caps, Dir-Path-Query, Dir-Read-File, Dir-Write-Bytes-Sync, Exec-Proc)
+run-plan :: String -> Result[String, String] can (Dir-Lookup, Dir-Caps, Dir-Path-Query, Dir-Read-File, Dir-Write-Bytes, Dir-Write-Bytes-Sync, Exec-Proc)
 run-plan = tag -> do
     caps = dir-caps ()
     match dir-cap "repo" do
@@ -552,7 +552,7 @@ run-plan = tag -> do
                         env-ok = match exec-proc (Proc-Req {{
                             ..default-proc,
                             argv = ["{env}"],
-                            cwd = Some repo-path,
+                            cwd = Some (Cwd-Path repo-path),
                             env = Some {{ "LC_ALL" "C" }},
                         }}) do
                             | Ok p -> match bytes-to-str p.stdout do
@@ -564,14 +564,14 @@ run-plan = tag -> do
                         path-override-denied = match exec-proc (Proc-Req {{
                             ..default-proc,
                             argv = ["{env}"],
-                            cwd = Some repo-path,
+                            cwd = Some (Cwd-Path repo-path),
                             env = Some {{ "PATH" "/tmp/kk-denied-path" }},
                         }}) do
                             | Err (Proc-Denied _) -> true
                             | _ -> false
                         end
                         body = render-plan tag seed ~ "|caps=" ~ str-join "," caps ~ "|big=" ~ to-string big-capped ~ "|env=" ~ to-string (env-ok and path-override-denied)
-                        match dir-write-bytes-sync out "plan.txt" (bytes-from-str body) do
+                        match dir-write-bytes-opts (Write-Opts {{ ..default-write-opts, sync = true }}) out "plan.txt" (bytes-from-str body) do
                             | Err e -> Err e
                             | Ok () -> Ok body
                         end

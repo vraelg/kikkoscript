@@ -1,3 +1,8 @@
+#[cfg(feature = "std")]
+use std::collections::hash_map::Entry as MapEntry;
+#[cfg(not(feature = "std"))]
+use alloc::collections::btree_map::Entry as MapEntry;
+
 use crate::{
     common::{
         Builtin,
@@ -180,28 +185,63 @@ pub struct HoistMeta {
     pub root_pub_entry_spans: Vec<(Spanned<String>, Spanned<String>)>,
 }
 
+/// Inline 1-element stack for [`ScopeNameIndex`], avoiding a per-binding heap
+/// `Vec` allocation in the common non-shadowed case.
+#[derive(Debug, Clone)]
+enum SymStack {
+    One(UniqueSymbol),
+    Many(Vec<UniqueSymbol>),
+}
+
 /// Transient O(1) lexical name index maintained per active scope on [`Hoister`]
 /// (never stored on [`Scope`] or [`SST`], keeping `SST` compact).
 #[derive(Debug, Clone, Default)]
 struct ScopeNameIndex {
-    locals_by_name: HashMap<SharedSymbol, Vec<UniqueSymbol>>,
-    nonlocals_by_name: HashMap<SharedSymbol, Vec<UniqueSymbol>>,
+    locals_by_name: HashMap<SharedSymbol, SymStack>,
+    nonlocals_by_name: HashMap<SharedSymbol, SymStack>,
 }
 
 impl ScopeNameIndex {
+    fn push_entry(map: &mut HashMap<SharedSymbol, SymStack>, shared: SharedSymbol, unique: UniqueSymbol) {
+        match map.entry(shared) {
+            MapEntry::Vacant(v) => {
+                v.insert(SymStack::One(unique));
+            }
+            MapEntry::Occupied(mut o) => match o.get_mut() {
+                SymStack::One(first) => {
+                    let prev = *first;
+                    *o.get_mut() = SymStack::Many(vec![prev, unique]);
+                }
+                SymStack::Many(stack) => stack.push(unique),
+            },
+        }
+    }
+
     fn insert_local(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
-        self.locals_by_name.entry(shared).or_default().push(unique);
+        Self::push_entry(&mut self.locals_by_name, shared, unique);
     }
 
     fn insert_nonlocal(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
-        self.nonlocals_by_name.entry(shared).or_default().push(unique);
+        Self::push_entry(&mut self.nonlocals_by_name, shared, unique);
     }
 
     fn remove_nonlocal(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
-        if let Some(stack) = self.nonlocals_by_name.get_mut(&shared) {
-            stack.retain(|u| *u != unique);
-            if stack.is_empty() {
-                self.nonlocals_by_name.remove(&shared);
+        if let MapEntry::Occupied(mut o) = self.nonlocals_by_name.entry(shared) {
+            match o.get_mut() {
+                SymStack::One(u) => {
+                    if *u == unique {
+                        o.remove();
+                    }
+                }
+                SymStack::Many(stack) => {
+                    stack.retain(|u| *u != unique);
+                    if stack.is_empty() {
+                        o.remove();
+                    } else if stack.len() == 1 {
+                        let only = stack[0];
+                        *o.get_mut() = SymStack::One(only);
+                    }
+                }
             }
         }
     }
@@ -221,13 +261,20 @@ impl ScopeNameIndex {
                 return Some(unique);
             }
         }
-        self.locals_by_name.get(&shared).and_then(|stack| {
-            stack
+        match self.locals_by_name.get(&shared)? {
+            SymStack::One(u) => {
+                if exclude != Some(*u) && !scope.is_expired_arm_local(*u) {
+                    Some(*u)
+                } else {
+                    None
+                }
+            }
+            SymStack::Many(stack) => stack
                 .iter()
                 .rev()
                 .find(|&&u| exclude != Some(u) && !scope.is_expired_arm_local(u))
-                .copied()
-        })
+                .copied(),
+        }
     }
 
     fn lookup_nonlocal_excluding(
@@ -235,13 +282,14 @@ impl ScopeNameIndex {
         shared: SharedSymbol,
         exclude: Option<UniqueSymbol>,
     ) -> Option<UniqueSymbol> {
-        self.nonlocals_by_name.get(&shared).and_then(|stack| {
-            stack
+        match self.nonlocals_by_name.get(&shared)? {
+            SymStack::One(u) => (exclude != Some(*u)).then_some(*u),
+            SymStack::Many(stack) => stack
                 .iter()
                 .rev()
                 .find(|&&u| exclude != Some(u))
-                .copied()
-        })
+                .copied(),
+        }
     }
 }
 
@@ -272,9 +320,12 @@ pub struct Hoister {
     /// Maps integers (index in vector) to string
     /// representation of symbol.
     symbol_table: SymbolTable,
-    /// Reverse lookup from `SharedSymbol` to its original source name (used
-    /// for exporting named bindings from `mod do ... end` scopes).
-    shared_names: HashMap<SharedSymbol, String>,
+    /// Reverse lookup from `SharedSymbol` index to its original source name (used
+    /// for exporting named bindings from `mod do ... end` scopes and diagnostics).
+    shared_names: Vec<Option<String>>,
+    /// Spillover reverse lookup for sparse or sentinel `SharedSymbol` IDs outside
+    /// the dense `shared_names` table; empty on all dense-interned compiles.
+    shared_names_overflow: HashMap<SharedSymbol, String>,
     /// Forward lookup from source name to interned `SharedSymbol` (used to
     /// resolve hidden `<name>#mod` sibling module bindings in `use` statements).
     name_to_shared: HashMap<String, SharedSymbol>,
@@ -336,8 +387,24 @@ impl Hoister {
     /// Creates a new hoister in a root scope.
     /// Note that the hoister will always have a root scope.
     fn new(symbols: HashMap<String, SharedSymbol>) -> Hoister {
-        let name_to_shared = symbols.clone();
-        let shared_names = symbols.into_iter().map(|(k, v)| (v, k)).collect();
+        let dense_cap = symbols.len().saturating_mul(2).max(64);
+        let mut max_dense: Option<usize> = None;
+        for &id in symbols.values() {
+            if id.0 < dense_cap {
+                max_dense = Some(max_dense.map_or(id.0, |m| m.max(id.0)));
+            }
+        }
+        let dense_len = max_dense.map_or(0, |m| m.saturating_add(1));
+        let mut shared_names = vec![None; dense_len];
+        let mut shared_names_overflow = HashMap::new();
+        for (name, &id) in &symbols {
+            if id.0 < dense_len {
+                shared_names[id.0] = Some(name.clone());
+            } else {
+                shared_names_overflow.insert(id, name.clone());
+            }
+        }
+        let name_to_shared = symbols;
         let root_pub = ModulePubContext {
             scope_depth: 1,
             ..ModulePubContext::default()
@@ -347,6 +414,7 @@ impl Hoister {
             scope_indices: vec![ScopeNameIndex::default()],
             symbol_table: SymbolTable::new(),
             shared_names,
+            shared_names_overflow,
             name_to_shared,
             module_shapes: HashMap::new(),
             external_shapes: HashMap::new(),
@@ -368,6 +436,17 @@ impl Hoister {
             portable_to_origin_id: HashMap::new(),
             preallocated_contract_sym: None,
             hoist_depth: 0,
+        }
+    }
+
+    #[inline]
+    fn shared_name(&self, sym: SharedSymbol) -> Option<&str> {
+        if let Some(Some(name)) = self.shared_names.get(sym.0) {
+            Some(name.as_str())
+        } else if !self.shared_names_overflow.is_empty() {
+            self.shared_names_overflow.get(&sym).map(String::as_str)
+        } else {
+            None
         }
     }
 
@@ -433,10 +512,13 @@ impl Hoister {
             Err(hoister.format_unresolved_hoists_error(&scope, &hoister.unresolved_hoists))
         } else {
             let exported_shape = hoister.extract_root_module_shape(&sst)?;
+            #[cfg(feature = "std")]
+            let mut symbol_names = HashMap::with_capacity(hoister.symbol_table.len());
+            #[cfg(not(feature = "std"))]
             let mut symbol_names = HashMap::new();
-            for (unique, shared) in hoister.symbol_table.iter() {
-                if let Some(name) = hoister.shared_names.get(shared) {
-                    symbol_names.insert(unique, name.clone());
+            for (unique, &shared) in hoister.symbol_table.iter() {
+                if let Some(name) = hoister.shared_name(shared) {
+                    symbol_names.insert(unique, name.to_string());
                 }
             }
             let mut root_pub_entry_spans: Vec<(Spanned<String>, Spanned<String>)> = Vec::new();
@@ -473,11 +555,10 @@ impl Hoister {
     ) -> Syntax {
         let mut entries: Vec<(String, &Spanned<UniqueSymbol>)> = unresolved
             .iter()
-            .map(|(symbol, entry)| {
+            .map(|(&symbol, entry)| {
                 let name = self
-                    .shared_names
-                    .get(symbol)
-                    .cloned()
+                    .shared_name(symbol)
+                    .map(str::to_string)
                     .unwrap_or_else(|| "<unknown>".to_string());
                 (name, &entry.spanned)
             })
@@ -494,9 +575,9 @@ impl Hoister {
             for unique in sc.locals.as_slice() {
                 let shared = self.symbol_table.name(unique);
                 if !unresolved.contains_key(&shared) {
-                    if let Some(name) = self.shared_names.get(&shared) {
+                    if let Some(name) = self.shared_name(shared) {
                         if !name.starts_with("__") && !name.contains('#') {
-                            known_names.insert(name.as_str());
+                            known_names.insert(name);
                         }
                     }
                 }
@@ -505,11 +586,11 @@ impl Hoister {
         // When invoked at the end of hoisting, the synthetic outer prelude/root
         // lambda scope has already been popped, so also collect all bound
         // symbols from `self.symbol_table` (excluding any unresolved names).
-        for (_, shared) in self.symbol_table.iter() {
-            if !unresolved.contains_key(shared) {
-                if let Some(name) = self.shared_names.get(shared) {
+        for (_, &shared) in self.symbol_table.iter() {
+            if !unresolved.contains_key(&shared) {
+                if let Some(name) = self.shared_name(shared) {
                     if !name.starts_with("__") && !name.contains('#') {
-                        known_names.insert(name.as_str());
+                        known_names.insert(name);
                     }
                 }
             }
@@ -613,7 +694,7 @@ impl Hoister {
         match pat {
             Pattern::Symbol(unique) => {
                 let shared = self.symbol_table.name(unique);
-                let name = self.shared_names.get(&shared).cloned();
+                let name = self.shared_name(shared).map(str::to_string);
                 if let Some(name) = name {
                     if let Some((p_shape, true)) = self.external_shapes.get(&name).cloned() {
                         let shape = self.portable_to_shape(&p_shape, &name);
@@ -698,11 +779,13 @@ impl Hoister {
     fn exit_arm(&mut self) {
         self.local_scope().exit_arm();
         let popped = self.arm_id_stack.pop();
-        if let Some((pop_depth, _)) = popped {
-            let parent_arm = self.current_arm_at_depth(pop_depth);
-            for entry in self.unresolved_hoists.values_mut() {
-                if entry.origin_arm == popped {
-                    entry.origin_arm = parent_arm;
+        if !self.unresolved_hoists.is_empty() {
+            if let Some((pop_depth, _)) = popped {
+                let parent_arm = self.current_arm_at_depth(pop_depth);
+                for entry in self.unresolved_hoists.values_mut() {
+                    if entry.origin_arm == popped {
+                        entry.origin_arm = parent_arm;
+                    }
                 }
             }
         }
@@ -728,32 +811,35 @@ impl Hoister {
         }
         self.scope_indices.pop();
         if let Some(mut scope) = self.scopes.pop() {
-            let new_top = self.scopes.len() - 1;
-            let new_top_arm = self.current_arm_at_depth(new_top);
-            let to_remove: Vec<(SharedSymbol, UniqueSymbol)> = scope
-                .locals
-                .as_slice()
-                .iter()
-                .copied()
-                .filter_map(|local| {
-                    let name = self.symbol_table.name(&local);
-                    if self.unresolved_hoists.get(&name).map(|u| u.spanned.item) == Some(local) {
-                        Some((name, local))
-                    } else {
-                        None
+            if !self.unresolved_hoists.is_empty() {
+                let new_top = self.scopes.len() - 1;
+                let new_top_arm = self.current_arm_at_depth(new_top);
+                let to_remove: Vec<(SharedSymbol, UniqueSymbol)> = scope
+                    .locals
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .filter_map(|local| {
+                        let name = self.symbol_table.name(&local);
+                        if self.unresolved_hoists.get(&name).map(|u| u.spanned.item) == Some(local)
+                        {
+                            Some((name, local))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for (name, local) in to_remove {
+                    scope.locals.remove(&local);
+                    if propagate_unresolved_to_parent {
+                        self.bind_local_current(name, local);
                     }
-                })
-                .collect();
-            for (name, local) in to_remove {
-                scope.locals.remove(&local);
-                if propagate_unresolved_to_parent {
-                    self.bind_local_current(name, local);
                 }
-            }
-            for entry in self.unresolved_hoists.values_mut() {
-                if entry.max_def_depth > new_top {
-                    entry.max_def_depth = new_top;
-                    entry.origin_arm = new_top_arm;
+                for entry in self.unresolved_hoists.values_mut() {
+                    if entry.max_def_depth > new_top {
+                        entry.max_def_depth = new_top;
+                        entry.origin_arm = new_top_arm;
+                    }
                 }
             }
             Some(scope)
@@ -797,12 +883,13 @@ impl Hoister {
 
     #[inline(never)]
     fn hoist_label(&mut self, sym: SharedSymbol, name: String) -> SST {
-        let cur_depth = self.scopes.len() - 1;
-        let cur_arm = self.current_arm_at_depth(cur_depth);
-        if let Some(unresolved_u) = self.unresolved_hoists.get(&sym).map(|e| e.spanned.item) {
-            if let Some(bound) = self.try_resolve_excluding(sym, Some(unresolved_u)) {
-                SST::Base(Base::Symbol(bound))
-            } else {
+        if !self.unresolved_hoists.is_empty() {
+            if let Some(unresolved_u) = self.unresolved_hoists.get(&sym).map(|e| e.spanned.item) {
+                if let Some(bound) = self.try_resolve_excluding(sym, Some(unresolved_u)) {
+                    return SST::Base(Base::Symbol(bound));
+                }
+                let cur_depth = self.scopes.len() - 1;
+                let cur_arm = self.current_arm_at_depth(cur_depth);
                 let entry = self.unresolved_hoists.get_mut(&sym).unwrap();
                 let unique = entry.spanned.item;
                 if entry.max_def_depth > cur_depth {
@@ -811,9 +898,10 @@ impl Hoister {
                 }
                 self.capture_all(sym, unique);
                 self.bind_local_current(sym, unique);
-                SST::Base(Base::Symbol(unique))
+                return SST::Base(Base::Symbol(unique));
             }
-        } else if let Some(unique) = self.try_resolve(sym) {
+        }
+        if let Some(unique) = self.try_resolve(sym) {
             SST::Base(Base::Symbol(unique))
         } else {
             SST::Base(Base::Label(UniqueSymbol(0), name))
@@ -1209,11 +1297,7 @@ impl Hoister {
     fn check_not_shadowing_mut(&self, shared: SharedSymbol, span: &Span) -> Result<(), Syntax> {
         if let Some(existing) = self.local_symbol(shared) {
             if self.mutable_symbols.contains(&existing) {
-                let name = self
-                    .shared_names
-                    .get(&shared)
-                    .map(|s| s.as_str())
-                    .unwrap_or("variable");
+                let name = self.shared_name(shared).unwrap_or("variable");
                 return Err(Syntax::error(
                     &format!(
                         "Cannot shadow mutable variable `{}` with `=` in the same scope",
@@ -1337,12 +1421,7 @@ impl Hoister {
         let item = match pattern.item.into_parts() {
             PatternParts::Wildcard => Pattern::Wildcard,
             PatternParts::Symbol(shared) => {
-                let name = self
-                    .shared_names
-                    .get(&shared)
-                    .map(|s| s.as_str())
-                    .unwrap_or("variable")
-                    .to_string();
+                let name = self.shared_name(shared).unwrap_or("variable").to_string();
                 match self.try_resolve(shared) {
                     Some(unique) if self.mutable_symbols.contains(&unique) => {
                         Pattern::Symbol(unique)
@@ -1399,12 +1478,7 @@ impl Hoister {
             }
             PatternParts::As(alias, inner) => {
                 let shared = alias.item;
-                let name = self
-                    .shared_names
-                    .get(&shared)
-                    .map(|s| s.as_str())
-                    .unwrap_or("variable")
-                    .to_string();
+                let name = self.shared_name(shared).unwrap_or("variable").to_string();
                 let bound = match self.try_resolve(shared) {
                     Some(unique) if self.mutable_symbols.contains(&unique) => unique,
                     Some(_) => {
@@ -1450,9 +1524,65 @@ impl Hoister {
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
     ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
+        if !pattern.item.contains_or() {
+            return Ok(self.walk_match_pattern_no_or(pattern));
+        }
         let outer_bound = HashSet::new();
         let mut seen = BTreeMap::new();
         self.walk_match_pattern_inner(pattern, false, &outer_bound, None, &mut seen)
+    }
+
+    fn walk_match_pattern_no_or(
+        &mut self,
+        pattern: Spanned<Pattern<SharedSymbol>>,
+    ) -> Spanned<Pattern<UniqueSymbol>> {
+        use crate::construct::tree::PatternParts;
+        let span = pattern.span;
+        let item = match pattern.item.into_parts() {
+            PatternParts::Wildcard => Pattern::Wildcard,
+            PatternParts::Symbol(shared) => {
+                let u = self.symbol_table.push(shared);
+                self.local_scope().bind_arm_local(shared, u);
+                Pattern::Symbol(u)
+            }
+            PatternParts::Lit(l) => Pattern::Lit(l),
+            PatternParts::Label(name, p) => {
+                Pattern::Label(name, Box::new(self.walk_match_pattern_no_or(*p)))
+            }
+            PatternParts::Tuple(t) => Pattern::Tuple(
+                t.into_iter()
+                    .map(|c| self.walk_match_pattern_no_or(c))
+                    .collect(),
+            ),
+            PatternParts::List { head, rest } => Pattern::List {
+                head: head
+                    .into_iter()
+                    .map(|c| self.walk_match_pattern_no_or(c))
+                    .collect(),
+                rest: rest.map(|r| Box::new(self.walk_match_pattern_no_or(*r))),
+            },
+            PatternParts::Record { name, fields, open } => Pattern::Record {
+                name,
+                fields: fields
+                    .into_iter()
+                    .map(|(k, p)| (k, self.walk_match_pattern_no_or(p)))
+                    .collect(),
+                open,
+            },
+            PatternParts::Typed(inner, ty) => {
+                Pattern::Typed(Box::new(self.walk_match_pattern_no_or(*inner)), ty)
+            }
+            PatternParts::As(alias, inner) => {
+                let u = self.symbol_table.push(alias.item);
+                self.local_scope().bind_arm_local(alias.item, u);
+                Pattern::As(
+                    Spanned::new(u, alias.span),
+                    Box::new(self.walk_match_pattern_no_or(*inner)),
+                )
+            }
+            PatternParts::Or(_) => unreachable!("contains_or was false"),
+        };
+        Spanned::new(item, span)
     }
 
     fn bind_match_pattern_sym(
@@ -1465,11 +1595,7 @@ impl Hoister {
         cur_seen: &mut BTreeMap<SharedSymbol, (UniqueSymbol, Span)>,
     ) -> Result<UniqueSymbol, Syntax> {
         if in_or && (cur_seen.contains_key(&shared) || outer_bound.contains(&shared)) {
-            let name = self
-                .shared_names
-                .get(&shared)
-                .map(|s| s.as_str())
-                .unwrap_or("variable");
+            let name = self.shared_name(shared).unwrap_or("variable");
             return Err(Syntax::error(
                 &format!(
                     "Duplicate variable binding `{}` within an or-pattern alternative",
@@ -1650,11 +1776,7 @@ impl Hoister {
             )?;
             for (&s, (_, sp)) in &alti_seen {
                 if !alt0_seen.contains_key(&s) {
-                    let name = self
-                        .shared_names
-                        .get(&s)
-                        .map(|n| n.as_str())
-                        .unwrap_or("variable");
+                    let name = self.shared_name(s).unwrap_or("variable");
                     return Err(Syntax::error(
                         &format!(
                             "Variable `{}` is bound in this alternative of an or-pattern but missing from an earlier alternative",
@@ -1666,11 +1788,7 @@ impl Hoister {
             }
             for &s in alt0_seen.keys() {
                 if !alti_seen.contains_key(&s) {
-                    let name = self
-                        .shared_names
-                        .get(&s)
-                        .map(|n| n.as_str())
-                        .unwrap_or("variable");
+                    let name = self.shared_name(s).unwrap_or("variable");
                     return Err(Syntax::error(
                         &format!(
                             "Variable `{}` is missing from this alternative of an or-pattern (every alternative must bind the same variables)",
@@ -1695,8 +1813,15 @@ impl Hoister {
         if let Some(&shared) = self.name_to_shared.get(name) {
             shared
         } else {
-            let shared = SharedSymbol(self.shared_names.len());
-            self.shared_names.insert(shared, name.to_string());
+            let mut idx = self.shared_names.len();
+            if !self.shared_names_overflow.is_empty() {
+                while let Some(existing) = self.shared_names_overflow.remove(&SharedSymbol(idx)) {
+                    self.shared_names.push(Some(existing));
+                    idx += 1;
+                }
+            }
+            let shared = SharedSymbol(idx);
+            self.shared_names.push(Some(name.to_string()));
             self.name_to_shared.insert(name.to_string(), shared);
             shared
         }
@@ -1711,8 +1836,7 @@ impl Hoister {
     }
 
     fn is_hidden_mod_symbol(&self, sym: SharedSymbol) -> bool {
-        self.shared_names
-            .get(&sym)
+        self.shared_name(sym)
             .is_some_and(|name| name.ends_with("#mod"))
     }
 
@@ -1925,7 +2049,7 @@ impl Hoister {
                 let unique = self.resolve_bind(local_sym.item, false, false);
                 self.record_use_binding(unique, spec.is_pub, target_shape);
                 if spec.is_pub {
-                    if let Some(local_name) = self.shared_names.get(&local_sym.item).cloned() {
+                    if let Some(local_name) = self.shared_name(local_sym.item).map(str::to_string) {
                         self.push_pub_use_entry(local_name, &local_sym.span);
                     }
                 }
@@ -1939,9 +2063,8 @@ impl Hoister {
                 let mut type_imports: Vec<(String, String)> = Vec::new();
                 for (field_name, local_sym) in entries {
                     let local_name = self
-                        .shared_names
-                        .get(&local_sym.item)
-                        .cloned()
+                        .shared_name(local_sym.item)
+                        .map(str::to_string)
                         .unwrap_or_else(|| field_name.clone());
                     if let Some(ref shape) = target_shape {
                         let is_runtime = shape.has_runtime_export(&field_name);
@@ -2218,9 +2341,9 @@ impl Hoister {
                 continue;
             }
             let shared = self.symbol_table.name(&local);
-            if let Some(name) = self.shared_names.get(&shared) {
+            if let Some(name) = self.shared_name(shared) {
                 if !name.ends_with("#mod") {
-                    local_by_name.insert(name.clone(), local);
+                    local_by_name.insert(name.to_string(), local);
                 }
             }
         }
@@ -2261,7 +2384,7 @@ impl Hoister {
                 }) || self.scopes.iter().any(|s| {
                     s.locals.as_slice().iter().any(|local| {
                         let shared = self.symbol_table.name(local);
-                        self.shared_names.get(&shared).is_some_and(|n| n == local_name)
+                        self.shared_name(shared).is_some_and(|n| n == local_name)
                     })
                 }));
             if ctx.declared_types.contains(local_name)
@@ -2483,7 +2606,7 @@ impl Hoister {
                     continue;
                 }
                 let shared = self.symbol_table.name(&local);
-                if let Some(name) = self.shared_names.get(&shared) {
+                if let Some(name) = self.shared_name(shared) {
                     if name.ends_with("#mod") || name.ends_with("#mh") {
                         continue;
                     }
@@ -2501,10 +2624,10 @@ impl Hoister {
                         seen_uniques.insert(local);
                     } else {
                         let idx = exports.len();
-                        non_internal_idx.insert(name.clone(), idx);
-                        used_names.insert(name.clone());
+                        non_internal_idx.insert(name.to_string(), idx);
+                        used_names.insert(name.to_string());
                         seen_uniques.insert(local);
-                        exports.push((name.clone(), local));
+                        exports.push((name.to_string(), local));
                     }
                 }
             }
@@ -2753,11 +2876,12 @@ impl Hoister {
             return Some(unique_symbol);
         }
 
-        let min_depth = if self.is_hidden_mod_symbol(name) {
-            self.hidden_mod_visible_floor()
-        } else {
-            0
-        };
+        let min_depth =
+            if !self.isolated_mod_floor.is_empty() && self.is_hidden_mod_symbol(name) {
+                self.hidden_mod_visible_floor()
+            } else {
+                0
+            };
         for depth in (min_depth..top).rev() {
             if let Some(unique_symbol) = self.scope_indices[depth]
                 .lookup_local_excluding(&self.scopes[depth], name, exclude)
@@ -2790,9 +2914,9 @@ impl Hoister {
         is_mut: bool,
         always_fresh: bool,
     ) -> UniqueSymbol {
-        let cur_depth = self.scopes.len() - 1;
-        let cur_arm = self.current_arm_at_depth(cur_depth);
-        if !always_fresh {
+        if !always_fresh && !self.unresolved_hoists.is_empty() {
+            let cur_depth = self.scopes.len() - 1;
+            let cur_arm = self.current_arm_at_depth(cur_depth);
             if let Some(entry) = self.unresolved_hoists.get(&name) {
                 if cur_depth <= entry.max_def_depth
                     && entry.origin_arm == cur_arm
@@ -2829,37 +2953,39 @@ impl Hoister {
     /// Resolves a variable reference, checking bound lexical locals/parameters
     /// before falling back to any pending forward hoist.
     fn resolve_symbol(&mut self, name: SharedSymbol, span: Span) -> UniqueSymbol {
-        let cur_depth = self.scopes.len() - 1;
-        let cur_arm = self.current_arm_at_depth(cur_depth);
         // If `name` is currently pending as an unresolved outer forward hoist,
         // still allow any lexical local/parameter/nonlocal shadowing it to win.
-        if let Some(unresolved_u) = self.unresolved_hoists.get(&name).map(|e| e.spanned.item) {
-            if let Some(bound) = self.try_resolve_excluding(name, Some(unresolved_u)) {
-                return bound;
+        if !self.unresolved_hoists.is_empty() {
+            if let Some(unresolved_u) = self.unresolved_hoists.get(&name).map(|e| e.spanned.item) {
+                if let Some(bound) = self.try_resolve_excluding(name, Some(unresolved_u)) {
+                    return bound;
+                }
+                let cur_depth = self.scopes.len() - 1;
+                let cur_arm = self.current_arm_at_depth(cur_depth);
+                let entry = self.unresolved_hoists.get_mut(&name).unwrap();
+                let unique_symbol = entry.spanned.item;
+                if entry.max_def_depth > cur_depth {
+                    entry.max_def_depth = cur_depth;
+                    entry.origin_arm = cur_arm;
+                }
+                self.capture_all(name, unique_symbol);
+                // Record in current scope's locals so eager use-before-assignment
+                // in the defining scope fails statically (lazy lambda scopes strip
+                // this entry in `exit_scope`).
+                self.bind_local_current(name, unique_symbol);
+                return unique_symbol;
             }
-            let entry = self.unresolved_hoists.get_mut(&name).unwrap();
-            let unique_symbol = entry.spanned.item;
-            if entry.max_def_depth > cur_depth {
-                entry.max_def_depth = cur_depth;
-                entry.origin_arm = cur_arm;
-            }
-            self.capture_all(name, unique_symbol);
-            // Record in current scope's locals so eager use-before-assignment
-            // in the defining scope fails statically (lazy lambda scopes strip
-            // this entry in `exit_scope`).
-            self.bind_local_current(name, unique_symbol);
-            return unique_symbol;
         }
 
-        // if we haven't seen the symbol before,
-        // we search backwards through scopes and build a hoisting
-        // chain
+        // If we haven't seen the symbol before, search backwards through scopes
+        // and build a hoisting chain.
         if let Some(unique_symbol) = self.try_resolve(name) {
             return unique_symbol;
         }
 
-        // if we didn't find it by searching backwards, we mark it
-        // as unresolved
+        // If we didn't find it by searching backwards, mark it as unresolved.
+        let cur_depth = self.scopes.len() - 1;
+        let cur_arm = self.current_arm_at_depth(cur_depth);
         let unique_symbol = self.symbol_table.push(name);
         self.capture_all(name, unique_symbol);
         self.unresolved_hoists.insert(
@@ -2871,31 +2997,59 @@ impl Hoister {
             },
         );
 
-        // put it in the local scope so we can check for use before
+        // Put it in the local scope so we can check for use before assignment.
         self.bind_local_current(name, unique_symbol);
         unique_symbol
     }
 
-    /// Replaces a symbol name with a unique identifier for
-    /// that symbol
+    /// Replaces a symbol name with a unique identifier or built-in primitive in
+    /// a single resolution pass.
     fn symbol(&mut self, name: SharedSymbol, span: Span) -> SST {
-        if !self.unresolved_hoists.contains_key(&name) && self.try_resolve(name).is_none() {
-            if let Some(builtin) = self
-                .shared_names
-                .get(&name)
-                .and_then(|s| Builtin::from_name(s))
-            {
-                if builtin.visibility() == crate::common::BuiltinVisibility::Public
-                    || span.source().is_builtin_std()
-                {
-                    return SST::Base(Base::Builtin(builtin));
+        if !self.unresolved_hoists.is_empty() {
+            if let Some(unresolved_u) = self.unresolved_hoists.get(&name).map(|e| e.spanned.item) {
+                if let Some(bound) = self.try_resolve_excluding(name, Some(unresolved_u)) {
+                    return SST::Base(Base::Symbol(bound));
                 }
+                let cur_depth = self.scopes.len() - 1;
+                let cur_arm = self.current_arm_at_depth(cur_depth);
+                let entry = self.unresolved_hoists.get_mut(&name).unwrap();
+                let unique_symbol = entry.spanned.item;
+                if entry.max_def_depth > cur_depth {
+                    entry.max_def_depth = cur_depth;
+                    entry.origin_arm = cur_arm;
+                }
+                self.capture_all(name, unique_symbol);
+                self.bind_local_current(name, unique_symbol);
+                return SST::Base(Base::Symbol(unique_symbol));
             }
         }
-        // if we are hoisting the variable,
-        // mark the variable as being used before its lexical
-        // definition
-        SST::Base(Base::Symbol(self.resolve_symbol(name, span)))
+
+        if let Some(unique_symbol) = self.try_resolve(name) {
+            return SST::Base(Base::Symbol(unique_symbol));
+        }
+
+        if let Some(builtin) = self.shared_name(name).and_then(Builtin::from_name) {
+            if builtin.visibility() == crate::common::BuiltinVisibility::Public
+                || span.source().is_builtin_std()
+            {
+                return SST::Base(Base::Builtin(builtin));
+            }
+        }
+
+        let cur_depth = self.scopes.len() - 1;
+        let cur_arm = self.current_arm_at_depth(cur_depth);
+        let unique_symbol = self.symbol_table.push(name);
+        self.capture_all(name, unique_symbol);
+        self.unresolved_hoists.insert(
+            name,
+            UnresolvedHoist {
+                spanned: Spanned::new(unique_symbol, span),
+                max_def_depth: cur_depth,
+                origin_arm: cur_arm,
+            },
+        );
+        self.bind_local_current(name, unique_symbol);
+        SST::Base(Base::Symbol(unique_symbol))
     }
 
     /// Walks a block, pre-allocating module-top-level boundary contract checker
@@ -2992,7 +3146,7 @@ impl Hoister {
     /// immutable bindings shadowing any outer names.
     fn is_synthetic_wrapper_pattern(&self, pat: &Pattern<SharedSymbol>) -> bool {
         let is_synth_sym = |sym: &SharedSymbol| {
-            self.shared_names.get(sym).is_some_and(|name| {
+            self.shared_name(*sym).is_some_and(|name| {
                 name == "__repl_env"
                     || name.starts_with(crate::prelude::HOST_GLOBAL_PARAM_PREFIX)
                     || name.starts_with(DEP_PARAM_PREFIX)
@@ -3166,5 +3320,56 @@ mod test_super {
     #[test]
     fn nested_capture() {
         assert!(test_source("_ -> do\n x = _ -> pi\n pi = 3\nend\npi = 3.14"));
+    }
+
+    #[test]
+    fn sparse_sentinel_shared_symbol_avoids_overflow_and_oom() {
+        use crate::common::Lit;
+
+        let tokens = Lexer::lex(Source::source("x = 42\nx")).unwrap();
+        let token_tree = Reader::read(tokens).unwrap();
+        let (ast, mut symbols) = Parser::parse(token_tree).unwrap();
+        let cst = Desugarer::desugar(ast).unwrap();
+        symbols.insert("sparse_sentinel".to_string(), SharedSymbol(usize::MAX - 2));
+        symbols.insert("max_sentinel".to_string(), SharedSymbol(usize::MAX));
+        let (_, _, meta) = Hoister::hoist_with_meta(cst, symbols)
+            .expect("sparse and max sentinel symbols must hoist without overflow or OOM");
+        assert!(meta.symbol_names.values().any(|n| n == "x"));
+
+        // Direct binding and lookup of a sparse sentinel SharedSymbol routes through
+        // `shared_names_overflow` and preserves its name in `HoistMeta`.
+        let src = Source::source("sentinel");
+        let sp = Span::new(&src, 0, src.contents.len());
+        let sentinel = SharedSymbol(usize::MAX - 2);
+        let assign = Spanned::new(
+            CST::Base(Base::assign(
+                Spanned::new(Pattern::Symbol(sentinel), sp.clone()),
+                Spanned::new(CST::Base(Base::Lit(Lit::Integer(7))), sp.clone()),
+            )),
+            sp.clone(),
+        );
+        let use_sym = Spanned::new(CST::Base(Base::Symbol(sentinel)), sp.clone());
+        let block = Spanned::new(CST::Base(Base::Block(vec![assign, use_sym])), sp);
+        let mut sparse_syms = HashMap::new();
+        sparse_syms.insert("sparse_sentinel".to_string(), sentinel);
+        let (_, _, sparse_meta) = Hoister::hoist_with_meta(block, sparse_syms)
+            .expect("CST referencing sparse sentinel SharedSymbol must hoist cleanly");
+        assert!(
+            sparse_meta
+                .symbol_names
+                .values()
+                .any(|n| n == "sparse_sentinel"),
+            "sparse sentinel name must resolve through overflow table"
+        );
+
+        // Interning fresh shared names must never collide with an overflow ID.
+        let mut collide_syms = HashMap::new();
+        collide_syms.insert("at_boundary".to_string(), SharedSymbol(64));
+        let mut hoister = Hoister::new(collide_syms);
+        for i in 0..70 {
+            let fresh = hoister.intern_shared_name(&format!("gen_{}", i));
+            assert_ne!(fresh, SharedSymbol(64));
+        }
+        assert_eq!(hoister.shared_name(SharedSymbol(64)), Some("at_boundary"));
     }
 }

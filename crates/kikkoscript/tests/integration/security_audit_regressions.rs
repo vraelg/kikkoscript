@@ -2150,9 +2150,9 @@ fn wave_3_host_os_exec_net_hardening_regressions() {
         let src = format!(
             r#"
 use std.os.{{ exec-proc, default-proc }}
-ok-cwd = is-ok (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some "{jail}" }}))
-esc-cwd = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some "{outside}" }}))
-sym-cwd = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some "{sym}" }}))
+ok-cwd = is-ok (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some (Cwd-Path "{jail}") }}))
+esc-cwd = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some (Cwd-Path "{outside}") }}))
+sym-cwd = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some (Cwd-Path "{sym}") }}))
 ld-err = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "LD_PRELOAD" "/tmp/pwn.so" }} }}))
 ifs-err = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "IFS" "/" }} }}))
 [ok-cwd, esc-cwd, sym-cwd, ld-err, ifs-err]

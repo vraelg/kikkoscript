@@ -169,9 +169,14 @@ fn wave1_backticks_removed_and_hygienic_std_os_cmd_macros() {
 use std.os.{ cmd, cmd-in }
 
 ; Mock Exec-Proc locally to inspect exact argv and cwd records.
+cwd-str = c -> match c do
+    | Some (Cwd-Path d) -> d
+    | _ -> "NONE"
+end
+
 capture = thunk -> handle do thunk () end with k do
     | Exec-Proc req -> k.resume (Ok (Proc-Output {
-        stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ option-or "NONE" req.cwd),
+        stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ cwd-str req.cwd),
         stderr = bytes-empty (),
         exit-code = 0,
         signal = None,
@@ -852,9 +857,14 @@ end
             r##"
 use std.os.{ cmd, cmd-in }
 
+cwd-str = c -> match c do
+    | Some (Cwd-Path d) -> d
+    | _ -> "NONE"
+end
+
 capture = thunk -> handle do thunk () end with k do
     | Exec-Proc req -> k.resume (Ok (Proc-Output {
-        stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ option-or "NONE" req.cwd ~ "#" ~ to-string (bytes-len req.stdin)),
+        stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ cwd-str req.cwd ~ "#" ~ to-string (bytes-len req.stdin)),
         stderr = bytes-empty (),
         exit-code = 0,
         signal = None,

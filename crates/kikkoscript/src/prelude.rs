@@ -684,11 +684,12 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                     | "ii-format" => {
                         needs.ii = true;
                     }
-                    "grammar" | "actions" | "grammar-scan-spans" | "__grammar-group-made" => {
+                    "grammar" | "actions" | "__grammar-group-made" => {
                         needs.grammar = true;
                     }
                     s if s.starts_with("grammar-parse")
                         || s.starts_with("grammar-trace")
+                        || s.starts_with("grammar-scan-spans")
                         || s.starts_with("__grammar-typed-") =>
                     {
                         needs.grammar = true;
@@ -731,6 +732,9 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Exec-Shell"
                 | "Exec"
                 | "Exec-Interactive"
+                | "Proc-Cwd"
+                | "Cwd-Path"
+                | "Cwd-Dir"
                 | "Proc-Req"
                 | "Proc-Output"
                 | "Proc-Error"
@@ -766,6 +770,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Dir-Remove-Temp"
                 | "Mktemp-Dir"
                 | "Dir-Path"
+                | "Write-Opts"
                 | "Dir-Write-Req"
                 | "Dir-Mode-Req"
                 | "Interactive-Proc-Req"
@@ -840,11 +845,6 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "No-Redraw"
                 | "Redraw"
                 | "Quit"
-                | "Text-Input"
-                | "Multi-Select-Item"
-                | "Multi-Select"
-                | "Viewport"
-                | "Confirm"
                 | "Key-Char"
                 | "Key-Enter"
                 | "Key-Esc"

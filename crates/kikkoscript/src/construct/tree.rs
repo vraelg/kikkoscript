@@ -272,8 +272,51 @@ impl<S: Copy> Pattern<S> {
 }
 
 impl<S> Pattern<S> {
-    /// Iteratively checks whether `self` contains any [`Pattern::Or`] node.
+    /// Checks whether `self` contains any [`Pattern::Or`] node, scanning up to
+    /// depth 16 without heap allocation before falling back to an explicit stack.
     pub fn contains_or(&self) -> bool {
+        fn check_shallow<S>(pat: &Pattern<S>, depth: usize) -> Option<bool> {
+            match pat {
+                Pattern::Or(_) => Some(true),
+                Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => Some(false),
+                _ if depth == 0 => None,
+                Pattern::Label(_, inner) | Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                    check_shallow(&inner.item, depth - 1)
+                }
+                Pattern::Tuple(xs) => {
+                    for x in xs {
+                        if check_shallow(&x.item, depth - 1)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                Pattern::List { head, rest } => {
+                    for x in head {
+                        if check_shallow(&x.item, depth - 1)? {
+                            return Some(true);
+                        }
+                    }
+                    if let Some(r) = rest {
+                        if check_shallow(&r.item, depth - 1)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                Pattern::Record { fields, .. } => {
+                    for (_, p) in fields {
+                        if check_shallow(&p.item, depth - 1)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+            }
+        }
+        if let Some(found) = check_shallow(self, 16) {
+            return found;
+        }
         let mut stack: Vec<&Pattern<S>> = vec![self];
         while let Some(cur) = stack.pop() {
             match cur {

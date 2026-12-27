@@ -50,7 +50,8 @@ impl Fiber {
             | Builtin::GrammarParseSpansOpts
             | Builtin::GrammarTrace
             | Builtin::GrammarTraceOpts
-            | Builtin::GrammarScanSpans => self.call_builtin_regex_grammar(builtin, arg, &span),
+            | Builtin::GrammarScanSpans
+            | Builtin::GrammarScanSpansOpts => self.call_builtin_regex_grammar(builtin, arg, &span),
 
             Builtin::BytesEmpty
             | Builtin::BytesFromList
@@ -69,7 +70,6 @@ impl Fiber {
             | Builtin::Sha256Hex
             | Builtin::HmacSha256
             | Builtin::BytesFromHex
-            | Builtin::BytesFromHexStrict
             | Builtin::Base64Encode
             | Builtin::Base64Decode
             | Builtin::BytesReadU32Be

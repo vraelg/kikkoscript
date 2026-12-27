@@ -3,7 +3,7 @@
 ;;;; Re-exports the prelude's `To-String` trait and `to-string` method alongside
 ;;;; composable formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`,
 ;;;; `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`,
-;;;; `str-pad-left-with`, `str-pad-right-with`, `int-to-hex-padded`,
+;;;; `fmt-pad-left-with`, `fmt-pad-right-with`, `int-to-hex-padded`,
 ;;;; `str-escape-sh`, `transfer-case`). Lazily loaded when a script references
 ;;;; `std.fmt`.
 
@@ -15,7 +15,7 @@ std = mod do
             fmt-concat, fmt-join, fmt-lines,
             fmt-bracket, fmt-kv, fmt-indent,
             fmt-pad-left, fmt-pad-right,
-            str-pad-left-with, str-pad-right-with,
+            fmt-pad-left-with, fmt-pad-right-with,
             int-to-hex-padded, str-escape-sh,
             transfer-case,
         }
@@ -68,8 +68,8 @@ std = mod do
         ;;; Left-pads `text` with repeated `fill` up to `width` display columns without exceeding `width`
         ;;; (returning `text` unchanged when `fill` has zero display width or `text`
         ;;; already fits).
-        str-pad-left-with :: Int -> String -> String -> String
-        str-pad-left-with = width fill text -> do
+        fmt-pad-left-with :: Int -> String -> String -> String
+        fmt-pad-left-with = width fill text -> do
             w = str-display-width text
             fill-w = str-display-width fill
             if fill-w <= 0 or w >= width do
@@ -82,8 +82,8 @@ std = mod do
         ;;; Right-pads `text` with repeated `fill` up to `width` display columns without exceeding `width`
         ;;; (returning `text` unchanged when `fill` has zero display width or `text`
         ;;; already fits).
-        str-pad-right-with :: Int -> String -> String -> String
-        str-pad-right-with = width fill text -> do
+        fmt-pad-right-with :: Int -> String -> String -> String
+        fmt-pad-right-with = width fill text -> do
             w = str-display-width text
             fill-w = str-display-width fill
             if fill-w <= 0 or w >= width do
@@ -100,8 +100,8 @@ std = mod do
         int-to-hex-padded = width n -> do
             raw = int-to-hex n
             match str-strip-prefix "-" raw do
-                | Some digits -> "-" ~ str-pad-left-with width "0" digits
-                | None -> str-pad-left-with width "0" raw
+                | Some digits -> "-" ~ fmt-pad-left-with width "0" digits
+                | None -> fmt-pad-left-with width "0" raw
             end
         end
 

@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     compat::*,
-    kernel::{Exec, ExecInteractive, ExecProc, ExecProcBatch, ExecShell, ProcError, ProcOutput},
+    kernel::{
+        Exec, ExecInteractive, ExecProc, ExecProcBatch, ExecShell, ProcCwd, ProcError, ProcOutput,
+    },
 };
 
 use super::{Host, SANDBOX_MAX_READ_BYTES};
@@ -58,12 +60,14 @@ enum ExecCwdPolicy {
     /// is configured).
     #[default]
     Unrestricted,
-    /// Rejects explicit `req.cwd = Some(...)` overrides while permitting ambient
-    /// `req.cwd = None` execution.
+    /// Rejects explicit `req.cwd = Some(Cwd-Path(...))` overrides while permitting
+    /// ambient `req.cwd = None` execution (capability-bearing `Cwd-Dir` is authorized
+    /// directly by its active `Dir-Cap`).
     AmbientOnly,
-    /// Both `req.cwd = Some(...)` and ambient `req.cwd = None` (`current_dir()`)
+    /// Both `req.cwd = Some(Cwd-Path(...))` and ambient `req.cwd = None` (`current_dir()`)
     /// must resolve inside one of the configured canonical root directories
-    /// (empty roots fails closed).
+    /// (empty roots fails closed; capability-bearing `Cwd-Dir` is authorized directly
+    /// by its active `Dir-Cap`).
     Roots(Vec<PathBuf>),
 }
 
@@ -362,12 +366,10 @@ pub(crate) fn resolve_exec_program(prog: &str) -> Result<PathBuf, ProcError> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_exec_command(
     op: &str,
     argv: &[String],
-    cwd: Option<&str>,
-    cwd_dir: Option<&(crate::common::UserDataHandle, String)>,
+    cwd: Option<&ProcCwd>,
     env: Option<&BTreeMap<String, String>>,
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
@@ -394,40 +396,37 @@ fn build_exec_command(
     let resolved = resolve_exec_program(prog)?;
     let mut c = Command::new(resolved);
     c.args(args);
-    if cwd.is_some() && cwd_dir.is_some() {
-        return Err(ProcError::Denied(
-            "cannot set both cwd and cwd-dir on Proc-Req".to_string(),
-        ));
-    }
-    if let Some((handle, rel)) = cwd_dir {
-        let canon_cwd =
-            crate::host_os::resolve_dir_cap_cwd(handle, rel).map_err(ProcError::Denied)?;
-        c.current_dir(&canon_cwd);
-    } else {
-        match (&policy.cwd, cwd) {
-            (ExecCwdPolicy::Unrestricted, Some(cwd_str)) => {
+    match cwd {
+        Some(ProcCwd::Dir(handle, rel)) => {
+            let canon_cwd =
+                crate::host_os::resolve_dir_cap_cwd(handle, rel).map_err(ProcError::Denied)?;
+            c.current_dir(&canon_cwd);
+        }
+        Some(ProcCwd::Path(cwd_str)) => match &policy.cwd {
+            ExecCwdPolicy::Unrestricted => {
                 let canon_cwd = crate::kernel::validate_exec_cwd(cwd_str, op, None)?;
                 c.current_dir(&canon_cwd);
             }
-            (ExecCwdPolicy::Unrestricted, None) => {}
-            (ExecCwdPolicy::AmbientOnly, Some(_)) => {
+            ExecCwdPolicy::AmbientOnly => {
                 return Err(ProcError::Denied(format!(
                     "{} explicit cwd overrides are forbidden by host policy",
                     op
                 )));
             }
-            (ExecCwdPolicy::AmbientOnly, None) => {}
-            (ExecCwdPolicy::Roots(roots), Some(cwd_str)) => {
+            ExecCwdPolicy::Roots(roots) => {
                 let canon_cwd =
                     crate::kernel::validate_exec_cwd(cwd_str, op, Some(roots.as_slice()))?;
                 c.current_dir(&canon_cwd);
             }
-            (ExecCwdPolicy::Roots(roots), None) => {
+        },
+        None => match &policy.cwd {
+            ExecCwdPolicy::Unrestricted | ExecCwdPolicy::AmbientOnly => {}
+            ExecCwdPolicy::Roots(roots) => {
                 let canon_ambient =
                     crate::kernel::validate_ambient_exec_cwd(op, roots.as_slice())?;
                 c.current_dir(&canon_ambient);
             }
-        }
+        },
     }
     if let Some(explicit_env) = env {
         match &policy.env {
@@ -493,8 +492,7 @@ fn exec_proc_with_policy_and_limit(
     let (prog, mut c) = build_exec_command(
         "Exec-Proc",
         &req.argv,
-        req.cwd.as_deref(),
-        req.cwd_dir.as_ref(),
+        req.cwd.as_ref(),
         req.env.as_ref(),
         allowlist,
         policy,
@@ -696,8 +694,7 @@ fn exec_interactive_with_policy(
     let (prog, mut c) = build_exec_command(
         "Exec-Interactive",
         &req.argv,
-        req.cwd.as_deref(),
-        None,
+        req.cwd.as_ref(),
         req.env.as_ref(),
         allowlist,
         policy,
@@ -894,10 +891,11 @@ impl<'a> Host<'a> {
     }
 
     /// Confines `Exec-Proc`, `Exec-Interactive`, and `Exec` working directories
-    /// (both explicit `req.cwd = Some(...)` and ambient `req.cwd = None`) to
+    /// (both explicit `req.cwd = Some (Cwd-Path ...)` and ambient `req.cwd = None`) to
     /// directories strictly within `allowed_roots`. Passing an empty iterator
     /// fails closed for path-based and ambient `cwd`; capability-bearing
-    /// `Proc-Req.cwd-dir` is authorized directly by its active `Dir-Cap`.
+    /// `Some (Cwd-Dir (cap, rel))` on `Proc-Req` and `Interactive-Proc-Req` is
+    /// authorized directly by its active `Dir-Cap`.
     pub fn with_exec_cwd_roots<I, P>(self, allowed_roots: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -910,10 +908,10 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Rejects explicit `req.cwd = Some(...)` overrides in `Exec-Proc` and
+    /// Rejects explicit `req.cwd = Some (Cwd-Path ...)` overrides in `Exec-Proc` and
     /// `Exec-Interactive` while permitting ambient `req.cwd = None` execution
     /// (useful for CLI runners granting `--allow-exec` without `--ro-dir`/`--rw-dir`).
-    /// Capability-bearing `Proc-Req.cwd-dir` is authorized directly by its
+    /// Capability-bearing `Some (Cwd-Dir (cap, rel))` is authorized directly by its
     /// active `Dir-Cap`.
     pub fn forbid_exec_explicit_cwd(self) -> Self {
         let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
@@ -1427,7 +1425,6 @@ mod tests {
                     emit_20k.to_string(),
                 ],
                 cwd: None,
-                cwd_dir: None,
                 stdin: crate::common::Bytes(Vec::new()),
                 env: None,
                 timeout_ms: Some(10_000),
@@ -1493,7 +1490,6 @@ mod tests {
                     emit_4k.to_string(),
                 ],
                 cwd: None,
-                cwd_dir: None,
                 stdin: crate::common::Bytes(Vec::new()),
                 env: None,
                 timeout_ms: Some(10_000),
