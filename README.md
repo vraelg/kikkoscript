@@ -34,7 +34,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
   has intentionally departed well past Passerine's original ~8k LOC minimalist
   core — adding Hybrid B + Castagna set-theoretic types, zero-dep Raku S05
   regexes and grammars, multi-parameter static traits, `where` contracts,
-  Lisp-grade conditions and restarts, and 16 lazy `std.*` modules. Anyone
+  Lisp-grade conditions and restarts, and 18 on-demand `std.*` modules. Anyone
   looking for Isaac Clayton's minimalist Passerine vision should inspect
   `passerine-base` directly; see [`ATTRIBUTION.md`](./ATTRIBUTION.md) for full
   upstream credit to Isaac Clayton and the Passerine community.
@@ -68,7 +68,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
 > callable zero-dep Raku S05 regexes (`/regex/`, `;` comments, `Regex <: String -> Bool`) & composable `grammar Name do ... end` (`proto`/`multi` `:sym<...>`, lookbehind, inline adverbs),
 > shell-free subprocesses (hygienic `std.os.cmd [...]` / `std.os.cmd-in dir [...]` macros and `std.os.exec-proc` via `Exec-Proc`),
 > hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade `:keyword` conditions & restarts,
-> 16 lazy `std` modules (`std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
+> 18 on-demand `std` modules (`std.ii`, `std.spec`, `std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
 > compact 16-byte SSO `KkStr`, exact `Rat` / `Bytes` / `F64Array`, separate compilation with cached `PreludeSnapshot`,
 > static last-use Vaporization, fixed-width `.kkb` v2 verified bytecode serialization with SHA-256 integrity,
 > shared `#![no_std]` `kikkoscript::json` codec, unused-variable linting, and the `kk` CLI
@@ -140,7 +140,7 @@ cargo test
 - [`docs/reference.md`](./docs/reference.md)
   — Concise, normative language reference manual (run `kk test docs/reference.md`).
 - [`docs/api.md`](./docs/api.md)
-  — Complete catalog of built-ins, `prelude.kk`, lazy `std` modules, and built-in conditions/restarts (run `kk test docs/api.md`).
+  — Complete catalog of built-ins, `prelude.kk`, on-demand `std` modules, and built-in conditions/restarts (run `kk test docs/api.md`).
 - [`docs/style-guide.md`](./docs/style-guide.md)
   — Canonical `kebab-case` & `Title-Kebab` naming guidelines (Clojure semantics translated to ML).
 - [`docs/epics/0001-completing-passerines-core.md`](./docs/epics/0001-completing-passerines-core.md)

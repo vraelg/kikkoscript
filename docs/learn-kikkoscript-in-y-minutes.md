@@ -402,7 +402,7 @@ declared **closed algebraic data type** (`type`, checked exhaustively via
 Maranget's algorithm), eliminating typo bugs statically. Core ADTs (`Option`,
 `Result`, `Token-Tree`) and condition records (`Contract-Fail`, etc.) live in
 `prelude.kk`, while domain types (`Tcp-*`, `Parse-Node`/`Grammar-Opts`,
-`Map-Select-*`) live in lazy `std.net`, `std.grammar`, and `std.map`.
+`Map-Select-*`) live in on-demand `std.net`, `std.grammar`, and `std.map`.
 
 File modules follow a **private-by-default** Rust-native disk layout (`src/lib.kk`
 for library exports, `src/main.kk` for binary entrypoints, `src/net.kk` +
@@ -1207,7 +1207,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + `std.supervisor` + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote do ... end` (`$x`, `..$xs`) |
 | **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` / `${= expr =}` interpolation via prelude `To-String` (`to-string`), strict `~` (strings) / `++` (sequences) / `+`,`-` (numeric) with whitespace-sensitive spacing, `str-concat`, universal `inspect`, `std.fmt` builders, trait-extensible `~~` & `std.pred` (`Accepts`), Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` (`;` comments, `Regex <: String -> Bool`) + `grammar Name do ... end` |
-| **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, lazy `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` v2 executables |
+| **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, on-demand `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` v2 executables |
 | **Resource Sandboxing** | OS processes / cgroups / WASM | Built-in VM `step_budget`, `max_frames`, `memory_budget`, jailed `Host` capabilities |
 
 ---
@@ -1215,7 +1215,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 ## Where to Go Next
 
 - **Architecture & Invariants**: [`ARCHITECTURE.md`](../ARCHITECTURE.md) (crate DAG, compiler pipeline, layout and safety invariants)
-- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 18 lazy `std.*` modules)
+- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 18 on-demand `std.*` modules)
 - **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib, `kk run`, `kk build`, and Umibudo workspaces)
 - **Rust FFI & Conditions Mini-Tutorial**: [`docs/learn-kikkoscript-rust-ffi-in-y-minutes.md`](./learn-kikkoscript-rust-ffi-in-y-minutes.md) (data-only `kikkoscript-common` derives, `HostModule`, crate tie-in with KikkoScript conditions & restarts, async supervision)
 - **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `CompileConfig`, `SandboxConfig`, `Inject`, `Effect`, `.kkb` v2 bytecode, `kikkoscript::ii`, `kikkoscript::json`, replay, async, `par_call`)
