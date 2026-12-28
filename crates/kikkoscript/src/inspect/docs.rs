@@ -262,7 +262,7 @@ pub(super) fn is_synthetic_field_name(name: &str) -> bool {
     name.starts_with("__") || name.ends_with("#mh") || name.ends_with("#mod")
 }
 
-pub(super) fn is_synthetic_sym_name(name: &str) -> bool {
+pub(crate) fn is_synthetic_sym_name(name: &str) -> bool {
     if is_synthetic_field_name(name) {
         return true;
     }
@@ -547,7 +547,7 @@ pub(super) fn build_completion_entries(
     let mut out = Vec::new();
 
     for sym in doc_symbols {
-        if seen.insert(sym.name.clone()) {
+        if !is_synthetic_sym_name(&sym.name) && seen.insert(sym.name.clone()) {
             let kind = match sym.kind {
                 DocumentSymbolKind::Function | DocumentSymbolKind::Macro => CompletionKind::Function,
                 DocumentSymbolKind::Type | DocumentSymbolKind::Trait => CompletionKind::Type,
@@ -720,37 +720,214 @@ pub(super) fn build_completion_entries(
     out
 }
 
+const MAX_QUALIFIED_ALIAS_SIGNATURES: usize = 256;
+const MAX_SYMBOL_SIGNATURE_VISITS: usize = 4_096;
+const MAX_QUALIFIED_SIGNATURE_BYTES: usize = 512 * 1024;
+
+/// Registers one qualified callable signature (`"{prefix}.{name}"`) only when
+/// its exact byte weight fits in `remaining_qualified_bytes`, debiting the
+/// budget before allocating `format!` strings or cloning signature/doc text.
+fn try_push_qualified_signature(
+    prefix: &str,
+    name: &str,
+    detail: &str,
+    doc: Option<&str>,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<SignatureEntry>,
+    remaining_qualified_bytes: &mut usize,
+) -> bool {
+    let doc_len = doc.map_or(0, str::len);
+    let full_name_len = prefix.len().saturating_add(1).saturating_add(name.len());
+    let entry_bytes = core::mem::size_of::<SignatureEntry>()
+        .saturating_add(full_name_len.saturating_mul(2))
+        .saturating_add(detail.len())
+        .saturating_add(doc_len);
+    if entry_bytes > *remaining_qualified_bytes {
+        return false;
+    }
+    *remaining_qualified_bytes -= entry_bytes;
+    let full_name = format!("{}.{}", prefix, name);
+    if !seen.contains(&full_name) {
+        seen.insert(full_name.clone());
+        out.push(SignatureEntry {
+            name: full_name,
+            signature: detail.to_string(),
+            documentation: doc.map(str::to_string),
+        });
+    }
+    true
+}
+
 fn push_symbol_signatures(
     prefix: Option<&str>,
     syms: &[DocumentSymbolInfo],
     seen: &mut BTreeSet<String>,
     out: &mut Vec<SignatureEntry>,
+    remaining_alias_budget: &mut usize,
+    remaining_visits: &mut usize,
+    remaining_qualified_bytes: &mut usize,
 ) {
     for sym in syms {
-        let full_name = match prefix {
-            Some(p) => format!("{}.{}", p, sym.name),
-            None => sym.name.clone(),
-        };
-        if let Some(ref detail) = sym.detail {
-            let is_callable = matches!(
+        if *remaining_visits == 0 {
+            return;
+        }
+        *remaining_visits -= 1;
+
+        if is_synthetic_sym_name(&sym.name) {
+            continue;
+        }
+
+        let is_callable = sym.detail.as_deref().is_some_and(|detail| {
+            matches!(
                 sym.kind,
                 DocumentSymbolKind::Function | DocumentSymbolKind::Effect
-            ) || (sym.kind != DocumentSymbolKind::Module && detail.contains("->"));
-            if is_callable && seen.insert(full_name.clone()) {
-                out.push(SignatureEntry {
-                    name: full_name.clone(),
-                    signature: detail.clone(),
-                    documentation: sym.doc.clone(),
-                });
+            ) || (sym.kind != DocumentSymbolKind::Module && detail.contains("->"))
+        });
+
+        match prefix {
+            None => {
+                // Keep top-level declarations unprojected under their local
+                // binding names so doc comments attach to in-file callers.
+                if is_callable {
+                    if let Some(ref detail) = sym.detail {
+                        if !seen.contains(&sym.name) {
+                            seen.insert(sym.name.clone());
+                            out.push(SignatureEntry {
+                                name: sym.name.clone(),
+                                signature: detail.clone(),
+                                documentation: sym.doc.clone(),
+                            });
+                        }
+                    }
+                }
+                if !sym.children.is_empty() {
+                    let child_prefix = if sym.kind == DocumentSymbolKind::Module {
+                        Some(sym.name.as_str())
+                    } else {
+                        None
+                    };
+                    push_symbol_signatures(
+                        child_prefix,
+                        &sym.children,
+                        seen,
+                        out,
+                        remaining_alias_budget,
+                        remaining_visits,
+                        remaining_qualified_bytes,
+                    );
+                }
             }
-        }
-        if !sym.children.is_empty() {
-            let child_prefix = if sym.kind == DocumentSymbolKind::Module {
-                Some(full_name.as_str())
-            } else {
-                None
-            };
-            push_symbol_signatures(child_prefix, &sym.children, seen, out);
+            Some(p) => {
+                if !sym.is_public {
+                    continue;
+                }
+                if sym.exported_names.is_empty() {
+                    if is_callable {
+                        if let Some(ref detail) = sym.detail {
+                            let _ = try_push_qualified_signature(
+                                p,
+                                &sym.name,
+                                detail,
+                                sym.doc.as_deref(),
+                                seen,
+                                out,
+                                remaining_qualified_bytes,
+                            );
+                        }
+                    }
+                    if !sym.children.is_empty() {
+                        if sym.kind == DocumentSymbolKind::Module {
+                            let full_name_len =
+                                p.len().saturating_add(1).saturating_add(sym.name.len());
+                            if full_name_len <= *remaining_qualified_bytes {
+                                *remaining_qualified_bytes -= full_name_len;
+                                let nested_prefix = format!("{}.{}", p, sym.name);
+                                push_symbol_signatures(
+                                    Some(nested_prefix.as_str()),
+                                    &sym.children,
+                                    seen,
+                                    out,
+                                    remaining_alias_budget,
+                                    remaining_visits,
+                                    remaining_qualified_bytes,
+                                );
+                            }
+                        } else {
+                            push_symbol_signatures(
+                                None,
+                                &sym.children,
+                                seen,
+                                out,
+                                remaining_alias_budget,
+                                remaining_visits,
+                                remaining_qualified_bytes,
+                            );
+                        }
+                    }
+                } else {
+                    // Register qualified `@pub` aliases for nested module
+                    // members under strict alias-count, visit, and cumulative
+                    // byte caps so nested multi-alias modules cannot trigger
+                    // exponential or large-doc cloning blowup.
+                    let mut recursed_non_module_children = false;
+                    for exp in &sym.exported_names {
+                        if is_synthetic_sym_name(exp) {
+                            continue;
+                        }
+                        if *remaining_alias_budget == 0 || *remaining_visits == 0 {
+                            break;
+                        }
+                        *remaining_alias_budget -= 1;
+                        if is_callable {
+                            if let Some(ref detail) = sym.detail {
+                                let pushed = try_push_qualified_signature(
+                                    p,
+                                    exp,
+                                    detail,
+                                    sym.doc.as_deref(),
+                                    seen,
+                                    out,
+                                    remaining_qualified_bytes,
+                                );
+                                if !pushed && sym.children.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                        if !sym.children.is_empty() {
+                            if sym.kind == DocumentSymbolKind::Module {
+                                let full_name_len =
+                                    p.len().saturating_add(1).saturating_add(exp.len());
+                                if full_name_len > *remaining_qualified_bytes {
+                                    break;
+                                }
+                                *remaining_qualified_bytes -= full_name_len;
+                                let nested_prefix = format!("{}.{}", p, exp);
+                                push_symbol_signatures(
+                                    Some(nested_prefix.as_str()),
+                                    &sym.children,
+                                    seen,
+                                    out,
+                                    remaining_alias_budget,
+                                    remaining_visits,
+                                    remaining_qualified_bytes,
+                                );
+                            } else if !recursed_non_module_children {
+                                recursed_non_module_children = true;
+                                push_symbol_signatures(
+                                    None,
+                                    &sym.children,
+                                    seen,
+                                    out,
+                                    remaining_alias_budget,
+                                    remaining_visits,
+                                    remaining_qualified_bytes,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -768,8 +945,19 @@ pub(super) fn build_signature_entries(
 ) -> Vec<SignatureEntry> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
+    let mut remaining_alias_budget = MAX_QUALIFIED_ALIAS_SIGNATURES;
+    let mut remaining_visits = MAX_SYMBOL_SIGNATURE_VISITS;
+    let mut remaining_qualified_bytes = MAX_QUALIFIED_SIGNATURE_BYTES;
 
-    push_symbol_signatures(None, doc_symbols, &mut seen, &mut out);
+    push_symbol_signatures(
+        None,
+        doc_symbols,
+        &mut seen,
+        &mut out,
+        &mut remaining_alias_budget,
+        &mut remaining_visits,
+        &mut remaining_qualified_bytes,
+    );
 
     // Active-document callable schemes (defined or `use`-imported in this file,
     // plus top-level `std.*` effects, excluding sibling modules and record modules).

@@ -142,7 +142,7 @@ fn wave4_std_ii_module_and_exact_rat_arithmetic() {
     let script = r#"
 use std.ii.{
     parse, stringify, stringify-pretty, format,
-    get-kw, get-field, get-index, get-in,
+    get-keyword, get-field, get-index, get-in,
     as-rat, as-int, as-string, as-bool, as-keyword, as-list, as-map, as-set, as-record, as-option, as-tag,
 }
 
@@ -162,11 +162,11 @@ raw = '''
     '''
 
 doc = unwrap (parse raw)
-a = unwrap (get-kw :order/a doc |?> as-rat)
-b = unwrap (get-kw :order/b doc |?> as-rat)
+a = unwrap (get-keyword :order/a doc |?> as-rat)
+b = unwrap (get-keyword :order/b doc |?> as-rat)
 assert-eq (a + b) (rat 3 10)
 
-third = unwrap (get-kw :order/third doc |?> as-rat)
+third = unwrap (get-keyword :order/third doc |?> as-rat)
 assert-eq (third * (rat 3 1)) (rat 1 1)
 
 cfg-name = get-in [II-Keyword :order/cfg, II-Str "name"] doc |?> as-string
@@ -175,10 +175,10 @@ assert-eq cfg-name (Some "demo")
 second-item = get-in [II-Keyword :order/items, II-Int 1] doc |?> as-int
 assert-eq second-item (Some 20)
 
-assert-eq (get-kw :order/opt doc |?> as-option) (Some (Some (II-Str "hi")))
-assert-eq (get-kw :order/none doc |?> as-option) (Some None)
-assert-eq (get-kw :order/when doc |?> as-tag) (Some ("inst", II-Str "2026-12-18T06:00:00Z"))
-assert-eq (get-kw :id doc |?> as-tag) (Some ("uuid", II-Str "550e8400-e29b-41d4-a716-446655440000"))
+assert-eq (get-keyword :order/opt doc |?> as-option) (Some (Some (II-Str "hi")))
+assert-eq (get-keyword :order/none doc |?> as-option) (Some None)
+assert-eq (get-keyword :order/when doc |?> as-tag) (Some ("inst", II-Str "2026-12-18T06:00:00Z"))
+assert-eq (get-keyword :id doc |?> as-tag) (Some ("uuid", II-Str "550e8400-e29b-41d4-a716-446655440000"))
 
 ; Round-trip compact, pretty, and comment-preserving format inside KK
 assert-eq (unwrap (parse (stringify doc))) doc
@@ -213,12 +213,12 @@ fn wave4_host_registered_custom_tags_and_par_propagation() {
     let mut host = Host::new().with_ii_tags(reg).with_par();
 
     let script = r##"
-use std.ii.{ parse, get-kw, as-rat, as-string }
+use std.ii.{ parse, get-keyword, as-rat, as-string }
 use std.par.{ par-map }
 
 doc = unwrap (parse "{ :price #cents 1999, :code #upper \"kikko\" }")
-assert-eq (get-kw :price doc |?> as-rat) (Some (rat 1999 100))
-assert-eq (get-kw :code doc |?> as-string) (Some "KIKKO")
+assert-eq (get-keyword :price doc |?> as-rat) (Some (rat 1999 100))
+assert-eq (get-keyword :code doc |?> as-string) (Some "KIKKO")
 
 ; Strict mode rejects unknown tags cleanly as Err
 bad = parse "#unknown 42"
@@ -235,10 +235,10 @@ true
 }
 
 #[test]
-fn wave4_script_level_parse_with_and_parse_strict() {
+fn wave4_script_level_parse_with_and_parse_with_strict() {
     let mut host = Host::new();
     let script = r##"
-use std.ii.{ parse-with, parse-strict, get-kw, as-int }
+use std.ii.{ parse-with, parse-with-strict, get-keyword, as-int }
 
 handlers = {
     "double" (v -> match v do
@@ -248,14 +248,14 @@ handlers = {
 }
 
 res = unwrap (parse-with handlers "{ :a #double 21, :keep #other \"ok\" }")
-assert-eq (get-kw :a res |?> as-int) (Some 42)
-assert-eq (get-kw :keep res) (Some (II-Tag ("other", II-Str "ok")))
+assert-eq (get-keyword :a res |?> as-int) (Some 42)
+assert-eq (get-keyword :keep res) (Some (II-Tag ("other", II-Str "ok")))
 
-; `parse-strict` rejects unregistered tags (except `#inst` and `#uuid`)
-strict-ok = parse-strict handlers "{ :a #double 5, :ts #inst \"2026-01-01T00:00:00Z\" }"
+; `parse-with-strict` rejects unregistered tags (except `#inst` and `#uuid`)
+strict-ok = parse-with-strict handlers "{ :a #double 5, :ts #inst \"2026-01-01T00:00:00Z\" }"
 assert (match strict-ok do | Ok _ -> true | Err _ -> false end)
 
-strict-err = parse-strict handlers "{ :a #other 5 }"
+strict-err = parse-with-strict handlers "{ :a #other 5 }"
 assert (match strict-err do | Err _ -> true | Ok _ -> false end)
 true
 "##;
@@ -408,7 +408,7 @@ fn wave4_session_lazy_std_ii_persistence() {
         .eval_str(r#"doc = unwrap (std.ii.parse "{ :lang \"kikko\", :exact 0.1 }")"#)
         .expect("prompt 1 loads std.ii");
     let exact = session
-        .eval_str("std.ii.get-kw :exact doc |?> std.ii.as-rat")
+        .eval_str("std.ii.get-keyword :exact doc |?> std.ii.as-rat")
         .expect("prompt 2 reuses loaded std.ii and II value");
     assert_eq!(
         exact,

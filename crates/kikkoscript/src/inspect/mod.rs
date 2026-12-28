@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-mod docs;
+pub(crate) mod docs;
 mod hover;
 mod kk_highlight;
 mod lint;
@@ -60,9 +60,10 @@ use quickfix::compute_quick_fixes;
 use semantic::build_semantic_tokens;
 use signature::{compute_signature_params, extract_call_context_at};
 use symbols::{
-    collect_cross_module_macro_refs, collect_defs_and_symbols, collect_macro_body_referenced_idents,
-    collect_pub_decl_refs, collect_raw_macro_refs, extract_raw_macro_symbols,
-    extract_raw_root_pub_locals, index_sibling_module_defs, DefIndex,
+    annotate_pub_exports, collect_cross_module_macro_refs, collect_defs_and_symbols,
+    collect_macro_body_referenced_idents, collect_pub_decl_refs, collect_raw_macro_refs,
+    extract_raw_macro_symbols, extract_raw_root_pub_entries, index_sibling_module_defs,
+    record_pub_export, DefIndex,
 };
 
 /// 0-based UTF-16 line/column span paired with UTF-8 byte offsets, matching
@@ -139,6 +140,14 @@ pub struct DocumentSymbolInfo {
     /// declarations in modules without `@pub`, or only `@pub`-exported items
     /// when `@pub` encapsulation is active).
     pub is_public: bool,
+    /// Explicit `@pub` export names when this public declaration is exported
+    /// under at least one alias (for example `["pred"]` for
+    /// `@pub { mk-pred as pred }`, or `["dual", "dual-alias"]` for
+    /// `@pub { dual, dual as dual-alias }`).
+    ///
+    /// Empty when `is_public == false` or when exported strictly under its own
+    /// local `name` (zero allocation on the common path).
+    pub exported_names: Vec<String>,
 }
 
 /// Hover documentation bound to a source span.
@@ -413,7 +422,7 @@ struct PreparedDocument {
     user_tree: Spanned<TokenTree>,
     self_path: String,
     macro_referenced_names: HashSet<String>,
-    raw_root_pub_locals: HashSet<String>,
+    raw_root_pub_entries: Vec<(String, String)>,
     macro_def_map: HashMap<String, (TextRange, Option<String>, Option<String>)>,
 }
 
@@ -462,7 +471,7 @@ fn prepare_document_analysis(
     // Collect `macro name = ...` symbols and call-site links before macro
     // expansion strips macro declarations from the AST.
     let macro_referenced_names = collect_macro_body_referenced_idents(&user_tree);
-    let raw_root_pub_locals = extract_raw_root_pub_locals(&user_tree);
+    let raw_root_pub_entries = extract_raw_root_pub_entries(&user_tree);
     let (macro_symbols, macro_defs) =
         extract_raw_macro_symbols(&user_tree, source, &doc_by_target_line);
     analysis.symbols.extend(macro_symbols);
@@ -498,7 +507,7 @@ fn prepare_document_analysis(
         user_tree,
         self_path,
         macro_referenced_names,
-        raw_root_pub_locals,
+        raw_root_pub_entries,
         macro_def_map,
     })
 }
@@ -529,7 +538,7 @@ fn finish_document_analysis(
         raw_tokens,
         self_path,
         macro_referenced_names,
-        raw_root_pub_locals,
+        raw_root_pub_entries,
         macro_def_map,
         ..
     } = prepared;
@@ -599,11 +608,41 @@ fn finish_document_analysis(
         .symbols
         .sort_by_key(|s| (s.range.start_byte, s.selection_range.start_byte));
     if pipeline.meta.root_has_pub {
-        for sym in &mut analysis.symbols {
-            sym.is_public = pipeline.meta.root_pub_locals.contains(&sym.name)
-                || (sym.kind == DocumentSymbolKind::Macro
-                    && raw_root_pub_locals.contains(&sym.name));
+        let mut exports_by_local: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut seen_exports: HashSet<(&str, &str)> = HashSet::new();
+        for (local, exported) in &pipeline.meta.root_pub_entry_spans {
+            record_pub_export(
+                &mut exports_by_local,
+                &mut seen_exports,
+                local.item.as_str(),
+                exported.item.as_str(),
+            );
         }
+        let has_macros = analysis
+            .symbols
+            .iter()
+            .any(|s| s.kind == DocumentSymbolKind::Macro);
+        let macro_exports_by_local = if has_macros {
+            let mut map: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut seen_macro: HashSet<(&str, &str)> = HashSet::new();
+            for (local, exported) in &raw_root_pub_entries {
+                record_pub_export(
+                    &mut map,
+                    &mut seen_macro,
+                    local.as_str(),
+                    exported.as_str(),
+                );
+            }
+            Some(map)
+        } else {
+            None
+        };
+        annotate_pub_exports(
+            &mut analysis.symbols,
+            &exports_by_local,
+            macro_exports_by_local.as_ref(),
+            &mut index.used_export_alias_bytes,
+        );
     }
 
     collect_hovers_and_refs(

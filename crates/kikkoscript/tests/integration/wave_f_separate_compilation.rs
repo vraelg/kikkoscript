@@ -429,7 +429,7 @@ use std.pred.{ accepts }
 use std.json.{ parse-exact, stringify, get-in, as-int }
 use std.map.{ get-in as map-get-in }
 use std.cli.{ parse-args, has-flag, get-arg }
-use std.supervisor.{ supervise, default-supervisor-opts, child-spec }
+use std.supervisor.{ supervise, default-opts, child-spec }
 
 parsed = match (parse-exact '{"a":{"b":7}}') do
     | Ok v -> v
@@ -455,7 +455,7 @@ cli-ok = match (parse-args spec ["-v", "pos1"]) do
     | Cli-Ok r -> (has-flag "verbose" r) and (get-arg 0 r == Some "pos1")
     | _ -> false
 end
-sup-out = supervise default-supervisor-opts [
+sup-out = supervise default-opts [
     child-spec "w" Temporary (_ -> 42)
 ]
 ((to-string 7, nested), (pred-ok, cli-ok), (stringify (Json-Arr [Json-Int 1, Json-Int 2]), sup-out.restarts == 0 and m-nested == Some 9))
@@ -606,7 +606,7 @@ fn separate_compilation_preserves_std_map_path_exports_and_soundness() {
     let dir = TempDir::new("std_map_path_exports");
     dir.write(
         "helper.kk",
-        "@pub use std.map.{ get-in, assoc-in, update-in, select-map }\n",
+        "@pub use std.map.{ get-in, assoc-in, update-in, select }\n",
     );
     dir.write(
         "main.kk",
@@ -618,7 +618,7 @@ a = helper.get-in [:a, :b] { :a { :b 41 } } |> map-option inc
 b = helper.assoc-in [:a, :b] 7 { :a { :b 1 } } |> helper.get-in [:a, :b]
 c = helper.update-in [:a, :b] 0 inc { :a { :b 9 } } |> hgi [:a, :b]
 spec = Map-Select-Spec { required = [:k], defaults = {} }
-d = helper.select-map spec { :k 1 }
+d = helper.select spec { :k 1 }
 _ = d
 (a, b, c)
 "#,

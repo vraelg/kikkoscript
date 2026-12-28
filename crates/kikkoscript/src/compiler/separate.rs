@@ -1,7 +1,7 @@
 //! Separate module compilation, content-addressed [`ModuleCache`] execution,
 //! and verified O(modules) bytecode linking.
 //!
-//! Each compiled module (including `prelude.kk`, all 18 `std-*.kk` modules,
+//! Each compiled module (including `prelude.kk`, all 19 `std-*.kk` modules,
 //! and sibling `.kk` files in a multi-file [`Module`] tree) compiles
 //! independently against its dependencies' [`ModuleInterface`]s into a
 //! [`CompiledModule`] (`interface` + parameterized `init_lambda: Arc<Lambda>`).

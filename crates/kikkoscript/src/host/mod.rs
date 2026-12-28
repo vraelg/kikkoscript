@@ -696,7 +696,7 @@ impl<'a> Host<'a> {
     }
 
     /// Grants the script argument vector (`Os-Args`, backing `std.os.args` and
-    /// `std.cli.parse-env-args`). Works in both `std` and `#![no_std]` hosts.
+    /// `std.cli.parse-os-args`). Works in both `std` and `#![no_std]` hosts.
     pub fn with_args<I, S>(self, args: I) -> Self
     where
         I: IntoIterator<Item = S>,

@@ -14,9 +14,9 @@ fn std_stream_transducers_sinks_early_stop_and_sink_both() {
 
     let src = r#"
 use std.stream.{
-    collect, collect-raw, into-list, into-set, into-map, transduce, run-stream,
+    collect, collect-raw, into-list, into-set, into-map, transduce, run,
     then-flow, mapping, filtering, keeping, flat-mapping, taking, dropping,
-    taking-while, dropping-while, dedupe, chunk,
+    taking-while, dropping-while, deduping, chunking,
     to-list, to-set, to-map, to-map-by, to-joined, to-sum, to-count,
     to-first, to-last, to-any, to-all, sink-both, sink-map, reduced,
 }
@@ -76,16 +76,16 @@ asym = collect-raw (sink-both to-first to-count) [10, 20, 30, 40]
 end)
 
 ; 5. `keeping`, `flat-mapping` mid-sublist stop, `dropping`, `taking-while`,
-;    `dropping-while`, `dedupe`, and `chunk` (flushing trailing partial batch).
+;    `dropping-while`, `deduping`, and `chunking` (flushing trailing partial batch).
 kept = into-list (keeping (n -> if is-even n do Some (n / 2) else None end)) [1, 2, 3, 4, 5, 6]
 flat-cut = into-list (flat-mapping (n -> [n, n * 10, n * 100]) |> then-flow (taking 5)) [1, 2, 3]
 sliced = into-list (dropping 2 |> then-flow (taking-while (n -> n < 8))) [1, 2, 3, 5, 7, 9, 4]
 dropped-w = into-list (dropping-while (n -> n < 5)) [1, 3, 5, 2, 6]
-deduped = into-list dedupe [1, 1, 2, 2, 2, 3, 1, 1]
-chunked = into-list (chunk 2) [1, 2, 3, 4, 5]
+deduped = into-list deduping [1, 1, 2, 2, 2, 3, 1, 1]
+chunked = into-list (chunking 2) [1, 2, 3, 4, 5]
 
 ; 6. Sinks: `to-set`, `to-map`, `to-map-by`, `to-string`, `to-last`, `to-all`,
-;    custom user `Sink`, `transduce`, and `run-stream`.
+;    custom user `Sink`, `transduce`, and `run`.
 s-set = into-set (mapping (n -> n % 3)) [1, 2, 3, 4, 5, 6]
 s-map = into-map (mapping (n -> (n, n * n))) [2, 3]
 eps = [Endpoint { id = "api", port = 443 }, Endpoint { id = "db", port = 5432 }]
@@ -106,7 +106,7 @@ mm = collect-raw custom-min-max [4, 1, 9, 2, 7]
 
 transduced = transduce (filtering is-even) (acc n -> if acc + n > 10 do reduced acc else Continue (acc + n) end) 0 [2, 4, 6, 8]
 
-(_, emitted-code) = run-state 0 (-> run-stream (filtering is-odd |> then-flow (taking 2)) (n -> modify-state (acc -> acc * 10 + n)) [2, 3, 4, 5, 7, 9])
+(_, emitted-code) = run-state 0 (-> run (filtering is-odd |> then-flow (taking 2)) (n -> modify-state (acc -> acc * 10 + n)) [2, 3, 4, 5, 7, 9])
 
 (
     (first-three-evens, seen-count, run-a, run-b),
@@ -201,7 +201,7 @@ transduced = transduce (filtering is-even) (acc n -> if acc + n > 10 do reduced 
         ])
     );
 
-    // Group 5: custom sink, transduce, run-stream
+    // Group 5: custom sink, transduce, run
     assert_eq!(
         groups[4],
         Data::tuple(vec![
@@ -252,7 +252,7 @@ fn std_ord_comparators_tie_breaking_and_make_ops_functor() {
     let src = r#"
 use std.ord.{
     compare-int, compare-float, compare-rat, compare-bool, compare-str, compare-keyword,
-    compare-by, reverse-ord, then-ord, sort-with, sort-by, make-ops,
+    compare-by, reverse, then-compare, sort-with, sort-by, make-ops,
     int-ops, str-ops, keyword-ops,
 }
 
@@ -273,17 +273,17 @@ prim-cmps = (
     compare-bool false true,
 )
 
-; 2. Multi-key lexicographic tie-breaking with `.field` sections + `then-ord` + `reverse-ord`
+; 2. Multi-key lexicographic tie-breaking with `.field` sections + `then-compare` + `reverse`
 servers = [
     Server { host = "b.local", port = 443 },
     Server { host = "a.local", port = 8080 },
     Server { host = "a.local", port = 80 },
     Server { host = "b.local", port = 80 },
 ]
-by-host-then-port = compare-by .host compare-str |> then-ord (compare-by .port compare-int)
+by-host-then-port = compare-by .host compare-str |> then-compare (compare-by .port compare-int)
 srv-ops = make-ops (Ord-Spec { compare = by-host-then-port })
 sorted-srvs = srv-ops.sort servers |> map (s -> "${s.host}:${s.port}")
-desc-ports = sort-by .port (reverse-ord compare-int) servers |> map .port
+desc-ports = sort-by .port (reverse compare-int) servers |> map .port
 
 ; 3. Value-level functor over a plain user `mod` with an algebraic effect:
 ;    proves `make-ops` propagates `can e` automatically with zero trait ceremony.
@@ -307,7 +307,7 @@ eff-ops = make-ops counted-ord
 end)
 
 ; 4. `sort-with` direct helper + `lt`/`le`/`gt`/`ge`/`eq`/`min`/`max`
-direct-desc = sort-with (reverse-ord compare-int) [1, 4, 2, 3]
+direct-desc = sort-with (reverse compare-int) [1, 4, 2, 3]
 preds = (
     int-ops.lt 1 2,
     int-ops.le 2 2,

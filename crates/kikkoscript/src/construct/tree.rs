@@ -1304,7 +1304,7 @@ impl Pattern<SharedSymbol> {
                         let rec_name = &label_chain[0].0;
                         return Err((
                             format!(
-                                "Nominal record `{0}` does not support `..rest` sub-record capture; use `{0} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select-map`",
+                                "Nominal record `{0}` does not support `..rest` sub-record capture; use `{0} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select`",
                                 rec_name
                             ),
                             tail_ast.span,

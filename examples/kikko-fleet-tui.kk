@@ -6,7 +6,7 @@
 ;;;; - `std.stream` (`collect`, `collect-queue`, `filtering`, `mapping`, `then-flow`,
 ;;;;   `sink-both`, `to-sum`, `to-count`, `to-list`) + `trait Arith` for single-pass
 ;;;;   exact `Rat` CPU and `Int` memory aggregation.
-;;;; - `std.term` (`with-tui`, `run-app`, `term-size`, `draw-box`, `render-list`,
+;;;; - `std.term` (`with-tui`, `run-app`, `size`, `draw-box`, `render-list`,
 ;;;;   `render-table`, `render-status-bar`, `render-progress`, `style-fg`,
 ;;;;   `style-bold`, `clear-screen`, `with-mock-term`) with pure headless testing.
 
@@ -16,7 +16,7 @@ use std.stream.{
     sink-both, to-sum, to-count, to-list,
 }
 use std.term.{
-    with-tui, with-mock-term, run-app, term-size,
+    with-tui, with-mock-term, run-app, size,
     style-bold, style-fg, clear-screen,
     draw-box, render-list, render-table, render-status-bar, render-progress,
 }
@@ -132,7 +132,7 @@ render-dashboard = model -> do
 end
 
 run-fleet-tui-with-queue = no-color initial-hosts queue on-tick -> with-tui (-> do
-    (cols, rows) = term-size ()
+    (cols, rows) = size ()
     init-model = Tui-Model {
         cols = cols,
         rows = rows,

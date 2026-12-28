@@ -1,6 +1,6 @@
 ;;;; Pure zero-`mut` declarative CLI argument parser and help generator (`std.cli`).
 ;;;;
-;;;; Import with `use std.cli.{..}` or `use std.cli.{ parse-args, parse-env-args, format-help, has-flag, get-opt, get-opt-or, get-opts, get-arg, get-int-opt, get-enum-opt, get-key-val-opts }`.
+;;;; Import with `use std.cli.{..}` or `use std.cli.{ parse-args, parse-os-args, format-help, has-flag, get-opt, get-opt-or, get-opts, get-arg, get-int-opt, get-enum-opt, get-key-val-opts }`.
 ;;;; Lazily loaded (together with `std.os` for `Os-Args`) when a script references `std.cli`.
 
 ;;; Specification of a boolean command-line flag (`--verbose`, `-v`).
@@ -45,7 +45,7 @@ record Cmd-Info = {
 type Cmd-Spec =
     | Cmd-Spec Cmd-Info
 
-;;; Parsed command-line invocation produced by `parse-args` / `parse-env-args`.
+;;; Parsed command-line invocation produced by `parse-args` / `parse-os-args`.
 record Parsed-Cli = {
     command :: List[String],
     flags :: Set[String],
@@ -66,8 +66,8 @@ std = mod do
     @pub { cli }
     cli = mod do
         @pub {
-            flag-spec, opt-spec, arg-spec, default-cmd,
-            format-help, parse-args, parse-env-args,
+            flag-spec, opt-spec, arg-spec, cmd-spec,
+            format-help, parse-args, parse-os-args,
             has-flag, get-opt, get-opt-or, get-opts, get-arg,
             get-int-opt, get-enum-opt, get-key-val-opts,
         }
@@ -102,8 +102,8 @@ std = mod do
         }
 
         ;;; Creates a minimal empty `Cmd-Spec` with the given command name and summary.
-        default-cmd :: String -> String -> Cmd-Spec
-        default-cmd = name about -> Cmd-Spec (Cmd-Info {
+        cmd-spec :: String -> String -> Cmd-Spec
+        cmd-spec = name about -> Cmd-Spec (Cmd-Info {
             name = name,
             version = "",
             about = about,
@@ -459,8 +459,8 @@ std = mod do
         end
 
         ;;; Reads `Os-Args ()` from the host and parses them against `spec`.
-        parse-env-args :: Cmd-Spec -> Cli-Outcome can Os-Args
-        parse-env-args = spec -> parse-args spec (Os-Args ())
+        parse-os-args :: Cmd-Spec -> Cli-Outcome can Os-Args
+        parse-os-args = spec -> parse-args spec (Os-Args ())
 
         ;;; Returns `true` if boolean flag `name` was set.
         has-flag :: String -> Parsed-Cli -> Bool

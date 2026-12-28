@@ -56,14 +56,14 @@ record Grammar-Opts = {
 }
 
 ;;; Precomputed UTF-8 line-start byte offset index for O(log L) source location
-;;; lookup (`make-line-index`, `offset-to-line-col`, `span-to-loc`).
+;;; lookup (`make-line-index`, `offset-to-loc`, `span-to-loc`).
 record Line-Index = {
     source :: String,
     line-starts :: List[Int],
 }
 
 ;;; 1-based line and Unicode scalar column location paired with a clamped
-;;; 0-based UTF-8 byte offset (`offset-to-line-col`, `span-to-loc`).
+;;; 0-based UTF-8 byte offset (`offset-to-loc`, `span-to-loc`).
 record Source-Loc = {
     line :: Int,
     col :: Int,
@@ -366,7 +366,7 @@ std = mod do
     grammar = mod do
         @pub {
             default-opts, span-text, span-capture,
-            make-line-index, offset-to-line-col, span-to-loc,
+            make-line-index, offset-to-loc, span-to-loc,
             format-span-diagnostic, make-span-formatter,
             scan-spans, scan-spans-opts, find-all, find-all-opts,
             action-one, action-all, action-cap,
@@ -417,8 +417,8 @@ std = mod do
         ;;; Maps a 0-based UTF-8 byte `offset` to its 1-based `(line, col)` and
         ;;; clamped scalar-boundary `offset` in O(log L) via binary search over
         ;;; `idx.line-starts`.
-        offset-to-line-col :: Line-Index -> Int -> Source-Loc
-        offset-to-line-col = idx offset -> do
+        offset-to-loc :: Line-Index -> Int -> Source-Loc
+        offset-to-loc = idx offset -> do
             src = idx.source
             safe-off = __grammar-typed-clamp-off src offset
             starts = idx.line-starts
@@ -457,7 +457,7 @@ std = mod do
         ;;; `(start-loc, end-loc)` pair using a precomputed `Line-Index`.
         span-to-loc :: Line-Index -> Int -> Int -> (Source-Loc, Source-Loc)
         span-to-loc = idx start end-off ->
-            (offset-to-line-col idx start, offset-to-line-col idx end-off)
+            (offset-to-loc idx start, offset-to-loc idx end-off)
 
         ;;; Formats a structured `Span-Diagnostic` with a sanitized
         ;;; `<file>:<line>:<col>: <message>` header, sanitized source line
@@ -474,8 +474,8 @@ std = mod do
             src = idx.source
             src-len = str-byte-len src
             starts = idx.line-starts
-            start-loc = offset-to-line-col idx start
-            end-loc = offset-to-line-col idx (max start end-off)
+            start-loc = offset-to-loc idx start
+            end-loc = offset-to-loc idx (max start end-off)
             line-idx = start-loc.line - 1
             line-start = option-or 0 (list-get line-idx starts)
             raw-line-end = match list-get (line-idx + 1) starts do

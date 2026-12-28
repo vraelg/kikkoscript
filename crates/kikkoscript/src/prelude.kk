@@ -1630,5 +1630,5 @@ end
 ;; Domain-specific effects and helpers live in lazy `std.*` modules:
 ;; `std.net`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`,
 ;; `std.grammar`, `std.map`, `std.pred`, `std.spec`, `std.fmt`, `std.stream`,
-;; `std.ord`, `std.ii`, `std.json`, `std.concurrency`, `std.supervisor`, and
-;; `std.par`.
+;; `std.ord`, `std.ii`, `std.json`, `std.concurrency`, `std.supervisor`,
+;; `std.par`, and `std.crypto`.

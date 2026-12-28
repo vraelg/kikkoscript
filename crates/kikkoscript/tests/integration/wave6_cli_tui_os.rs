@@ -92,8 +92,8 @@ fn std_cli_parser_help_subcommands_validation_and_env_args() {
         .eval_str_as(
             r#"
 use std.cli.{
-    flag-spec, opt-spec, arg-spec, default-cmd, format-help,
-    parse-args, parse-env-args, has-flag, get-opt, get-opt-or, get-opts, get-arg
+    flag-spec, opt-spec, arg-spec, cmd-spec, format-help,
+    parse-args, parse-os-args, has-flag, get-opt, get-opt-or, get-opts, get-arg
 }
 
 deploy-cmd = Cmd-Spec (Cmd-Info {
@@ -149,7 +149,7 @@ root-cmd = Cmd-Spec (Cmd-Info {
     subcommand-required = true,
 })
 
-c1 = match parse-env-args root-cmd do
+c1 = match parse-os-args root-cmd do
     | Cli-Ok p ->
         p.command == ["kikko-ctl", "deploy"]
         and has-flag "verbose" p
@@ -316,8 +316,8 @@ fn std_term_pure_mock_widgets_and_host_driver_raii_cleanup_on_exit() {
         .eval_str_as(
             r#"
 use std.term.{
-    with-tui, with-mock-term, run-app, term-size,
-    no-color-active, style-bold, truncate-width, pad-right,
+    with-tui, with-mock-term, run-app, size,
+    no-color-active, style-bold, truncate-width, pad-width-right,
     draw-box, render-list, render-table, render-status-bar, render-progress
 }
 
@@ -327,7 +327,7 @@ use std.term.{
     Ev-Key Key-Up,
     Ev-Key (Key-Char "q"),
 ] (-> with-tui (-> do
-    (cols, _rows) = term-size ()
+    (cols, _rows) = size ()
     view = sel -> str-join "\n" (render-list true sel cols ["Inbox", "Sent", "Drafts"])
     update = sel ev -> match ev do
         | Ev-Key Key-Down -> Some (min 2 (sel + 1))
@@ -340,7 +340,7 @@ end))
 
 nc-ok = no-color-active (Some "1") and not (no-color-active (Some "")) and not (no-color-active None)
 style-ok = style-bold true "hi" == "hi" and str-contains "\x1B[1m" (style-bold false "hi")
-trunc-ok = truncate-width 5 "日本語abc" == "日本" and str-display-width (pad-right 6 "日本") == 6
+trunc-ok = truncate-width 5 "日本語abc" == "日本" and str-display-width (pad-width-right 6 "日本") == 6
 box-ok = count (str-lines (draw-box 12 "Info" ["ok"])) == 3
 tbl-ok = count (render-table ["Host", "State"] [8, 6] [["alpha", "up"]]) == 3
 bar-ok = str-display-width (render-status-bar true 20 "Kikko" "v2") == 20
@@ -369,12 +369,12 @@ prog-ok = render-progress 4 2 4 == "[██░░] 50%"
         .with_term_driver(Box::new(&mut driver))
         .eval_str(
             r#"
-use std.term.{ with-tui, term-write, term-read-event }
+use std.term.{ with-tui, write, read-event }
 use std.io.{ exit }
 
 with-tui (-> do
-    term-write "frame-0"
-    _ = term-read-event 10
+    write "frame-0"
+    _ = read-event 10
     exit 9
 end)
 "#,
@@ -512,7 +512,7 @@ fn session_lazily_loads_path_io_cli_and_term_without_clobbering() {
 
     let cli_res = sess
         .eval_str(
-            "use std.cli.{ default-cmd, parse-args }\nmatch parse-args (default-cmd \"t\" \"d\") [\"--help\"] do | Cli-Help _ -> true | _ -> false end",
+            "use std.cli.{ cmd-spec, parse-args }\nmatch parse-args (cmd-spec \"t\" \"d\") [\"--help\"] do | Cli-Help _ -> true | _ -> false end",
         )
         .expect("Session loads std.cli (and transitive std.os)");
     assert_eq!(cli_res, Data::Boolean(true));
@@ -544,15 +544,15 @@ use std.ord.{ str-ops }
 use std.net.{ tcp-open }
 use std.grammar.{ default-opts }
 use std.map.{ get-in }
-use std.supervisor.{ default-supervisor-opts }
+use std.supervisor.{ default-opts as supervisor-opts }
 use std.io.{ with-io-buffer, println }
-use std.cli.{ default-cmd, format-help }
+use std.cli.{ cmd-spec, format-help }
 use std.term.{ render-progress }
 use std.path.{ relative }
-use std.fmt.{ to-string, fmt-kv }
+use std.fmt.{ to-string, kv }
 use std.pred.{ in-range, matches }
 
-_ = (par-map, tcp-open, default-opts, default-supervisor-opts)
+_ = (par-map, tcp-open, default-opts, supervisor-opts)
 c-ok = scope (_ -> 42) == 42
 j-ok = stringify (Json-Int 7) == "7"
 o-ok = format-utc-iso8601 0 == "1970-01-01T00:00:00.000Z"
@@ -561,10 +561,10 @@ ord-ok = str-ops.sort ["b", "a"] == ["a", "b"]
 m-ok = get-in [:a] { :a 1 } == Some 1
 (_, out, _) = with-io-buffer [] (-> println "ok")
 io-ok = out == "ok\n"
-cli-ok = str-contains "demo" (format-help (default-cmd "demo" "help"))
+cli-ok = str-contains "demo" (format-help (cmd-spec "demo" "help"))
 term-ok = render-progress 2 2 2 == "[██] 100%"
 path-ok = relative "/a/b" "/a/c/d" == "../c/d"
-fmt-ok = to-string [1, 2] == "[1, 2]" and fmt-kv "n" 7 == "n = 7"
+fmt-ok = to-string [1, 2] == "[1, 2]" and kv "n" 7 == "n = 7"
 pred-ok = matches (in-range 1 10) 5 and (5 ~~ in-range 1 10)
 c-ok and j-ok and o-ok and s-ok and ord-ok and m-ok and io-ok and cli-ok and term-ok and path-ok and fmt-ok and pred-ok
 "#,
@@ -578,7 +578,7 @@ fn wave12d_std_term_ansi_truncate_draw_box_sanitization_and_ctrl_c_fleet_tui() {
     let checks: Vec<bool> = Host::sandbox(2_000_000)
         .eval_str_as(
             r#"
-use std.term.{ truncate-width, pad-right, draw-box, render-progress, style-fg, style-bold }
+use std.term.{ truncate-width, pad-width-right, draw-box, render-progress, style-fg, style-bold }
 
 ;; 1. ANSI-preserving `truncate-width` preserves escapes zero-width and resets on truncation.
 t1 = truncate-width 5 "\x1B[31mhello world\x1B[0m" == "\x1B[31mhello\x1B[0m"
@@ -593,8 +593,8 @@ styled-wide = style-bold false (style-fg false :cyan "status-running-ok")
 t9 = str-display-width (truncate-width 6 styled-wide) == 6
     and str-ends-with "\x1B[0m" (truncate-width 6 styled-wide)
     and str-contains "\x1B[1m" (truncate-width 6 styled-wide)
-t10 = str-display-width (pad-right 8 "\x1B[32mabcdefghij\x1B[0m") == 8
-    and str-ends-with "\x1B[0m" (pad-right 8 "\x1B[32mabcdefghij\x1B[0m")
+t10 = str-display-width (pad-width-right 8 "\x1B[32mabcdefghij\x1B[0m") == 8
+    and str-ends-with "\x1B[0m" (pad-width-right 8 "\x1B[32mabcdefghij\x1B[0m")
 
 ;; 1b. OSC 8 hyperlinks are closed cleanly with `\x1B]8;;\x07\x1B[0m` on truncation.
 t11 = truncate-width 5 "\x1B]8;;https://example.com\x07hello world\x1B]8;;\x07"

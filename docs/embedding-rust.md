@@ -101,7 +101,7 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_stdin(&mut reader)` / `with_stdin_max_bytes(reader, cap)` | `Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes` | Bounded UTF-8/binary stdin reader strictly scoped to the provided `BufRead` and capped against unbounded allocations; does not implicitly wire OS TTY `Read-Password` (opt in explicitly via `with_posix_read_password*` or `with_read_password`) |
 | `with_read_password(f)` / `with_posix_read_password()` / `with_posix_read_password_max_bytes(cap)` | `Read-Password` | Opt-in echo-off passphrase prompting (`std.io.read-password`): custom callback (`Fn(&str) -> Result<Option<String>, String>`) works in both `std` and `#![no_std]` hosts, while the POSIX builders disable terminal echo via `stty -echo`, write prompts to stderr, restore settings on drop, and fail closed when stdin is not a TTY (explicitly wired by `kk run --allow-stdin` outside `--sandbox` and non-`Pure` `kk build` binaries) |
 | `with_exit()` | `Exit` | Explicitly grants `Exit`, cleanly unwinding every active `defer` frame in LIFO order and returning `Err(HostError::Exit(code))` |
-| `with_args(iter)` | `Os-Args` | Supplies explicit script argv to `std.os.args` and `std.cli.parse-env-args` |
+| `with_args(iter)` | `Os-Args` | Supplies explicit script argv to `std.os.args` and `std.cli.parse-os-args` |
 | `with_is_tty(in, out, err)` / `with_real_tty()` | `Is-Tty` | Synthetic or real TTY stream inspection (`std::io::IsTerminal`) |
 | `with_term_driver(Box<dyn TermDriver>)` / `with_posix_term()` | `std.term` `Term-*` | Zero-`unsafe` POSIX terminal/TUI driver (or deterministic `MockTermDriver` for headless tests) |
 | `with_seed(u64)` | `Random` | Deterministic SplitMix64 PRNG per host (not cryptographic) |

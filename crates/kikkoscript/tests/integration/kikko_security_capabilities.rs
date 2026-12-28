@@ -1402,11 +1402,11 @@ fn wave12d_term_driver_suspend_resume_around_exec_interactive_and_read_password(
         .with_value("true-bin", true_bin.clone())
         .eval_str_as(
             r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.os.{ exec-interactive, default-interactive-proc }
 use std.io.{ read-password }
 
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 _ = Term-Enter-Alt ()
 _ = Term-Hide-Cursor ()
@@ -1449,9 +1449,9 @@ end
     }));
     let async_val = poll_ready(async_host.eval_str_async(
         r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.io.{ read-password }
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 read-password "Async: "
 "#,
@@ -1536,11 +1536,11 @@ read-password "Async: "
         .with_value("true-bin", true_bin)
         .eval_str_as(
             r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.os.{ exec-interactive, default-interactive-proc }
 use std.io.{ read-password }
 
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 a = match exec-interactive (Interactive-Proc-Req { ..default-interactive-proc, argv = [true-bin] }) do
     | Err (Proc-Denied msg) -> str-contains "cannot run Exec-Interactive while terminal is active" msg

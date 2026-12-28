@@ -1129,9 +1129,9 @@ use mylib.{ web, timeout-ms }
 fn v2_1_phase4_prelude_reorg_and_std_map_paths() {
     let mut host = Host::new();
 
-    // 1. `std.map`: `select-map`, `select-all-map`, `get-in`, `assoc-in`, `update-in`
+    // 1. `std.map`: `select`, `select-all`, `get-in`, `assoc-in`, `update-in`
     let map_src = r#"
-use std.map.{ select-map, select-all-map, get-in, assoc-in, update-in }
+use std.map.{ select, select-all, get-in, assoc-in, update-in }
 
 ; Homogeneous nested maps (2-level and 3-level)
 counts = { :us { :east 10, :west 20 } }
@@ -1156,10 +1156,10 @@ new-port = cfg2 |> get-in [:db, :db/port]
 cfg3 = cfg2 |> assoc-in [:cache, :cache/ttl] 60
 cache-ttl = cfg3 |> get-in [:cache, :cache/ttl]
 
-; `select-map` and `select-all-map`
+; `select` and `select-all`
 schema = Map-Select-Spec { required = [:db/host], defaults = { :db/port "5432" } }
-sel = { :db/host "a", :extra "x" } |> select-map schema
-sel-all = { :db/host "a", :extra "x" } |> select-all-map schema
+sel = { :db/host "a", :extra "x" } |> select schema
+sel-all = { :db/host "a", :extra "x" } |> select-all schema
 
 ; Prelude assertions still present without imports
 assert (east-v == 10) "east-v"
@@ -1269,8 +1269,8 @@ end
     // 3. Moved helpers & dropped duplicate alias are no longer ambient in raw prelude.
     for removed in [
         "grammar-default-opts",
-        "select-map",
-        "select-all-map",
+        "select",
+        "select-all",
         "grammar-parse-with",
         "default-grammar-opts",
         "span-text",

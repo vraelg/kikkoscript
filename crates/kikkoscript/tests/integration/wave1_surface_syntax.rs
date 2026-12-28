@@ -377,7 +377,7 @@ fn wave1_prelude_to_string_interpolation_std_io_std_fmt_and_inspect() {
         host.eval_str(
             r#"
 use std.io.{ print, println, eprint, eprintln }
-use std.fmt.{ fmt-join, fmt-concat, fmt-kv }
+use std.fmt.{ join, concat, kv }
 
 type User = | User String
 impl To-String for User do
@@ -423,9 +423,9 @@ eprintln true
     to-string (1, 2, 3),
     to-string (1, 2, 3, 4),
     "hello ${u} tok=${tok}",
-    fmt-join ", " [1, 2, 3],
-    fmt-concat ["a", "b"],
-    fmt-kv "port" 8080,
+    join ", " [1, 2, 3],
+    concat ["a", "b"],
+    kv "port" 8080,
     inspect "hi",
     inspect (x -> x),
     inspect (Plain-Box 9),

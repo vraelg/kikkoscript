@@ -126,7 +126,7 @@ def read_until(marker, stage):
         )
 
 try:
-    # 1. Wait for raw-mode prompt written via `term-write "RAW_READY\nLINE2\n"`.
+    # 1. Wait for raw-mode prompt written via `write "RAW_READY\nLINE2\n"`.
     #    Requiring `\r\n` directly confirms `OPOST`/`ONLCR` preservation.
     read_until(b"RAW_READY\r\nLINE2\r\n", "raw_ready_onlcr")
 
@@ -222,7 +222,7 @@ fn pty_live_tui_receives_keystrokes_preserves_onlcr_and_clean_post_raw_read_line
     fs::write(
         &script,
         r#"use std.io.{ println, read-line, flush }
-use std.term.{ with-raw-term, term-write, term-read-event }
+use std.term.{ with-raw-term, write, read-event }
 
 ev-label = ev -> match ev do
     | Ev-Key (Key-Char c) -> "CHAR:" ~ c
@@ -234,9 +234,9 @@ ev-label = ev -> match ev do
 end
 
 (ev1, ev2) = with-raw-term (-> do
-    _ = term-write "RAW_READY\nLINE2\n"
-    e1 = term-read-event 3000
-    e2 = term-read-event 3000
+    _ = write "RAW_READY\nLINE2\n"
+    e1 = read-event 3000
+    e2 = read-event 3000
     (ev-label e1, ev-label e2)
 end)
 
@@ -374,12 +374,12 @@ fn pty_per_call_stdin_uses_one_byte_tty_reads_without_stealing_typeahead_from_ra
     fs::write(
         &script,
         r#"use std.io.{ println, read-line, flush }
-use std.term.{ with-raw-term, term-read-event }
+use std.term.{ with-raw-term, read-event }
 
 println "PROMPT_READY"
 _ = flush ()
 line = option-or "<EOF>" (read-line ())
-ev = with-raw-term (-> match term-read-event 3000 do
+ev = with-raw-term (-> match read-event 3000 do
     | Ev-Key (Key-Char c) -> "CHAR:" ~ c
     | Ev-Timeout -> "TIMEOUT"
     | Ev-Eof -> "EOF"
@@ -1047,15 +1047,15 @@ fn pty_read_event_before_raw_and_blocked_reader_teardown_never_deadlock() {
 
     let dir = temp_dir("pty_r1_a_h1");
 
-    // 1. Calling `term-read-event 0` before `Term-Enter-Raw ()` on a live PTY
+    // 1. Calling `read-event 0` before `Term-Enter-Raw ()` on a live PTY
     //    must fail fast instead of spawning `kk-term-stdin` on a canonical TTY,
     //    and leave the PTY in cooked canonical mode with zero deadlock.
     let pre_raw_script = dir.join("pre_raw_read.kk");
     fs::write(
         &pre_raw_script,
-        r#"use std.term.{ term-read-event, with-raw-term }
+        r#"use std.term.{ read-event, with-raw-term }
 
-_ = term-read-event 0
+_ = read-event 0
 with-raw-term (-> ())
 "#,
     )
@@ -1067,9 +1067,9 @@ with-raw-term (-> ())
     fs::write(
         &raw_roundtrip_script,
         r#"use std.io.{ println }
-use std.term.{ with-raw-term, term-read-event }
+use std.term.{ with-raw-term, read-event }
 
-_ = with-raw-term (-> term-read-event 20)
+_ = with-raw-term (-> read-event 20)
 println "RAW_ROUNDTRIP_OK"
 "#,
     )
@@ -1091,10 +1091,10 @@ println "RAW_ROUNDTRIP_OK"
             format!(
                 r#"use std.io.{{ println }}
 use std.os.{{ exec-interactive, default-interactive-proc, sleep-ms }}
-use std.term.{{ with-raw-term, term-read-event }}
+use std.term.{{ with-raw-term, read-event }}
 
 stty-rc = with-raw-term (-> do
-    _ = term-read-event 20
+    _ = read-event 20
     rc = exec-interactive (Interactive-Proc-Req {{
         ..default-interactive-proc,
         argv = ["{stty}", "-icanon", "-echo", "-isig", "min", "1", "time", "0"],
@@ -1229,7 +1229,7 @@ finally:
     };
     assert_ne!(
         pre_rc, 0,
-        "term-read-event before term-enter-raw on TTY must fail cleanly"
+        "std.term.read-event before Term-Enter-Raw on TTY must fail cleanly"
     );
     let pre_stderr = pre_raw.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
     assert!(

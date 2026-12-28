@@ -1,9 +1,9 @@
 ;;;; Pure zero-`mut` explicit formatting module (`std.fmt`).
 ;;;;
 ;;;; Re-exports the prelude's `To-String` trait and `to-string` method alongside
-;;;; composable formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`,
-;;;; `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`,
-;;;; `fmt-pad-left-with`, `fmt-pad-right-with`, `int-to-hex-padded`,
+;;;; composable formatting builders (`concat`, `join`, `join-lines`,
+;;;; `bracket`, `kv`, `indent`, `pad-left`, `pad-right`,
+;;;; `pad-left-with`, `pad-right-with`, `int-to-hex-padded`,
 ;;;; `transfer-case`). Lazily loaded when a script references
 ;;;; `std.fmt`.
 
@@ -12,10 +12,10 @@ std = mod do
     fmt = mod do
         @pub {
             To-String, fmt-to-string as to-string,
-            fmt-concat, fmt-join, fmt-lines,
-            fmt-bracket, fmt-kv, fmt-indent,
-            fmt-pad-left, fmt-pad-right,
-            fmt-pad-left-with, fmt-pad-right-with,
+            concat, join, join-lines,
+            bracket, kv, indent,
+            pad-left, pad-right,
+            pad-left-with, pad-right-with,
             int-to-hex-padded,
             transfer-case,
         }
@@ -25,42 +25,42 @@ std = mod do
         fmt-to-string = val -> to-string val
 
         ;;; Formats every element of `xs` via `To-String` and concatenates them in one pass.
-        fmt-concat :: To-String[a] => List[a] -> String
-        fmt-concat = xs -> str-concat (map to-string xs)
+        concat :: To-String[a] => List[a] -> String
+        concat = xs -> str-concat (map to-string xs)
 
         ;;; Formats every element of `xs` via `To-String` and joins them with `sep`.
-        fmt-join :: To-String[a] => String -> List[a] -> String
-        fmt-join = sep xs -> str-join sep (map to-string xs)
+        join :: To-String[a] => String -> List[a] -> String
+        join = sep xs -> str-join sep (map to-string xs)
 
-        ;;; Joins `lines` with `\n`.
-        fmt-lines :: List[String] -> String
-        fmt-lines = lines -> str-join "\n" lines
+        ;;; Joins `xs` with `\n`.
+        join-lines :: List[String] -> String
+        join-lines = xs -> str-join "\n" xs
 
         ;;; Wraps `body` between `open` and `close` delimiters.
-        fmt-bracket :: String -> String -> String -> String
-        fmt-bracket = open close body -> str-concat [open, body, close]
+        bracket :: String -> String -> String -> String
+        bracket = open close body -> str-concat [open, body, close]
 
         ;;; Formats a `key = value` pair using `To-String` on `val`.
-        fmt-kv :: To-String[a] => String -> a -> String
-        fmt-kv = key val -> str-concat [key, " = ", to-string val]
+        kv :: To-String[a] => String -> a -> String
+        kv = key val -> str-concat [key, " = ", to-string val]
 
         ;;; Prefixes every non-empty line in `text` with `spaces` ASCII spaces.
-        fmt-indent :: Int -> String -> String
-        fmt-indent = spaces text -> do
+        indent :: Int -> String -> String
+        indent = spaces text -> do
             pad = str-repeat (max 0 spaces) " "
             str-join "\n" (map (line -> if str-is-empty line do "" else pad ~ line end) (str-lines text))
         end
 
-        ;;; Left-pads `text` with ASCII spaces to at least `width` grapheme columns.
-        fmt-pad-left :: Int -> String -> String
-        fmt-pad-left = width text -> do
+        ;;; Left-pads `text` with ASCII spaces to at least `width` display columns (never truncating).
+        pad-left :: Int -> String -> String
+        pad-left = width text -> do
             w = str-display-width text
             if w >= width do text else str-repeat (width - w) " " ~ text end
         end
 
-        ;;; Right-pads `text` with ASCII spaces to at least `width` grapheme columns.
-        fmt-pad-right :: Int -> String -> String
-        fmt-pad-right = width text -> do
+        ;;; Right-pads `text` with ASCII spaces to at least `width` display columns (never truncating).
+        pad-right :: Int -> String -> String
+        pad-right = width text -> do
             w = str-display-width text
             if w >= width do text else text ~ str-repeat (width - w) " " end
         end
@@ -68,8 +68,8 @@ std = mod do
         ;;; Left-pads `text` with repeated `fill` up to `width` display columns without exceeding `width`
         ;;; (returning `text` unchanged when `fill` has zero display width or `text`
         ;;; already fits).
-        fmt-pad-left-with :: Int -> String -> String -> String
-        fmt-pad-left-with = width fill text -> do
+        pad-left-with :: Int -> String -> String -> String
+        pad-left-with = width fill text -> do
             w = str-display-width text
             fill-w = str-display-width fill
             if fill-w <= 0 or w >= width do
@@ -82,8 +82,8 @@ std = mod do
         ;;; Right-pads `text` with repeated `fill` up to `width` display columns without exceeding `width`
         ;;; (returning `text` unchanged when `fill` has zero display width or `text`
         ;;; already fits).
-        fmt-pad-right-with :: Int -> String -> String -> String
-        fmt-pad-right-with = width fill text -> do
+        pad-right-with :: Int -> String -> String -> String
+        pad-right-with = width fill text -> do
             w = str-display-width text
             fill-w = str-display-width fill
             if fill-w <= 0 or w >= width do
@@ -100,9 +100,9 @@ std = mod do
         int-to-hex-padded = width n -> do
             raw = int-to-hex n
             if str-starts-with "-" raw do
-                "-" ~ fmt-pad-left-with width "0" (str-strip-prefix "-" raw)
+                "-" ~ pad-left-with width "0" (str-strip-prefix "-" raw)
             else
-                fmt-pad-left-with width "0" raw
+                pad-left-with width "0" raw
             end
         end
 

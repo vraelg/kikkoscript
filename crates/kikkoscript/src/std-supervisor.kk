@@ -1,7 +1,7 @@
 ;;;; KikkoScript OTP-Inspired Supervision Trees (`std.supervisor`).
 ;;;;
 ;;;; Import with `use std.supervisor.{..}` or
-;;;; `use std.supervisor.{ supervise, supervise-strict, default-supervisor-opts, child-spec }`.
+;;;; `use std.supervisor.{ supervise, supervise-strict, default-opts, child-spec }`.
 ;;;;
 ;;;; Built strictly as a pure, zero-`mut` library on top of `std.concurrency`
 ;;;; nurseries and bounded queues. Supports `One-For-One`, `One-For-All`, and
@@ -51,7 +51,7 @@ std = mod do
         }
 
         @pub {
-            default-supervisor-opts, child-spec, supervise, supervise-strict,
+            default-opts, child-spec, supervise, supervise-strict,
         }
 
         type Sup-Event[a] =
@@ -63,8 +63,8 @@ std = mod do
 
         ;;; Default supervisor configuration: `One-For-One` strategy, up to 3
         ;;; restarts within a sliding window of 10 supervisor ticks.
-        default-supervisor-opts :: Supervisor-Opts
-        default-supervisor-opts = Supervisor-Opts {
+        default-opts :: Supervisor-Opts
+        default-opts = Supervisor-Opts {
             strategy = One-For-One,
             max-restarts = 3,
             window-ticks = 10,

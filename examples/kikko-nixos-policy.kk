@@ -3,26 +3,26 @@
 ;;;; Demonstrates an end-to-end declarative infrastructure workflow:
 ;;;; - `std.ii`: inert `.ii` manifest parsing with `#:kikko{...}` namespaced maps,
 ;;;;   `#_` discards, `'''...'''` Nix heredocs, `#inst` timestamps, exact `Rat`
-;;;;   quotas, and custom `#mib` / `#cores` tags resolved via `parse-strict`.
+;;;;   quotas, and custom `#mib` / `#cores` tags resolved via `parse-with-strict`.
 ;;;; - Raku S05 `grammar`: `~` goal-matching (`'[' ~ ']'`, `'{' ~ '}'`) for
 ;;;;   automatic `FAILGOAL` opener diagnostics plus `&` and `&&` conjunction rules
 ;;;;   reduced via `std.grammar.parse-with-result-map`.
-;;;; - `std.spec`: data-driven `spec-keys`, `spec-all`, `spec-by`, `coll-bounded`,
-;;;;   `matching`, `validate`, `explain-str`, and `assert-spec` (`:use-value`).
+;;;; - `std.spec`: data-driven `keys`, `all-of`, `by`, `list-bounded`,
+;;;;   `matching`, `validate`, `explain-str`, and `assert-valid` (`:use-value`).
 ;;;; - `trait Arith` + `std.stream`: single-pass `sink-both` / `to-sum` / `to-count`
 ;;;;   rollups over `Int`, exact `Rat`, and a custom `impl Arith for Quota`.
 ;;;; - `std.os.cmd`: shell-free `Exec-Proc` verification with `..spread` flags.
 
 use std.grammar.{ parse-with-result-map }
 use std.ii.{
-    parse-strict, format, stringify-pretty,
-    get-kw, as-string, as-bool, as-int, as-rat, as-list, as-map, as-keyword,
+    parse-with-strict, format, stringify-pretty,
+    get-keyword, as-string, as-bool, as-int, as-rat, as-list, as-map, as-keyword,
 }
 use std.os.{ cmd }
-use std.pred.{ in-range }
+use std.pred as pred
 use std.spec.{
-    matching, spec-all, spec-by, spec-keys, coll-bounded, one-of-spec,
-    in-range-spec, validate, explain-str, assert-spec,
+    matching, all-of, by, keys, list-bounded, one-of,
+    in-range, validate, explain-str, assert-valid,
 }
 use std.stream.{ collect, filtering, mapping, then-flow, sink-both, to-sum, to-count }
 
@@ -198,25 +198,25 @@ ii-tag-handlers = {
 }
 
 ;; `std.spec` validators for firewall rules and host policies.
-port-spec = in-range-spec :kikko/port "TCP/UDP port (1..65535)" 1 65535
+port-spec = in-range :kikko/port "TCP/UDP port (1..65535)" 1 65535
 unit-spec = matching :kikko/unit "systemd unit identifier" /^ <[a..z]> <[a..z0..9-]> ** 2..23 $/
-tier-spec = one-of-spec :kikko/tier "deployment tier" #{:tier/prod, :tier/staging, :tier/edge}
+tier-spec = one-of :kikko/tier "deployment tier" #{:tier/prod, :tier/staging, :tier/edge}
 
-rule-spec = spec-all :kikko/firewall-rule [
-    spec-by :fw/unit .unit unit-spec,
-    spec-by :fw/ports .ports (coll-bounded :fw/port-list 1 (Some 16) port-spec),
+rule-spec = all-of :kikko/firewall-rule [
+    by :fw/unit .unit unit-spec,
+    by :fw/ports .ports (list-bounded :fw/port-list 1 (Some 16) port-spec),
 ]
 
-host-spec = spec-all :kikko/host-policy [
-    spec-by :host/name .name (matching :host/hostname "DNS host label" /^ <[a..z]> <[a..z0..9-]>+ $/),
-    spec-by :host/tier .tier tier-spec,
-    spec-by :host/cpu .quota.cpu (matching :host/cpu-budget "positive CPU budget" (c -> c > 0.0 and c <= 64.0)),
-    spec-by :host/mem .quota.mem-mib (matching :host/mem-budget "memory budget (64..262144 MiB)" (in-range 64 262144)),
-    spec-by :host/rules .rules (coll-bounded :host/rule-list 1 (Some 32) rule-spec),
+host-spec = all-of :kikko/host-policy [
+    by :host/name .name (matching :host/hostname "DNS host label" /^ <[a..z]> <[a..z0..9-]>+ $/),
+    by :host/tier .tier tier-spec,
+    by :host/cpu .quota.cpu (matching :host/cpu-budget "positive CPU budget" (c -> c > 0.0 and c <= 64.0)),
+    by :host/mem .quota.mem-mib (matching :host/mem-budget "memory budget (64..262144 MiB)" (pred.in-range 64 262144)),
+    by :host/rules .rules (list-bounded :host/rule-list 1 (Some 32) rule-spec),
 ]
 
-;; Also validate raw host `.ii` metadata keys using `spec-keys`.
-host-ii-keys-spec = spec-keys :kikko/host-ii (Keys-Spec {
+;; Also validate raw host `.ii` metadata keys using `keys`.
+host-ii-keys-spec = keys :kikko/host-ii (Keys-Spec {
     req = [:kikko/name, :kikko/tier, :kikko/enabled, :kikko/cpu, :kikko/mem, :kikko/rules],
     opt = [:kikko/nix-extra],
     specs = {},
@@ -234,13 +234,13 @@ decode-host = node -> match as-map node do
         match validate host-ii-keys-spec kw-map do
             | Err _report -> Err (explain-str host-ii-keys-spec kw-map)
             | Ok _ -> do
-                name = get-kw :kikko/name node |?> as-string |> option-or ""
-                tier = get-kw :kikko/tier node |?> as-keyword |> option-or :tier/invalid
-                enabled = get-kw :kikko/enabled node |?> as-bool |> option-or false
-                cpu = get-kw :kikko/cpu node |?> as-rat |> option-or 0.0
-                mem = get-kw :kikko/mem node |?> as-int |> option-or 0
-                nix-extra = get-kw :kikko/nix-extra node |?> as-string |> option-or ""
-                raw-rules = get-kw :kikko/rules node |?> as-list |> option-or []
+                name = get-keyword :kikko/name node |?> as-string |> option-or ""
+                tier = get-keyword :kikko/tier node |?> as-keyword |> option-or :tier/invalid
+                enabled = get-keyword :kikko/enabled node |?> as-bool |> option-or false
+                cpu = get-keyword :kikko/cpu node |?> as-rat |> option-or 0.0
+                mem = get-keyword :kikko/mem node |?> as-int |> option-or 0
+                nix-extra = get-keyword :kikko/nix-extra node |?> as-string |> option-or ""
+                raw-rules = get-keyword :kikko/rules node |?> as-list |> option-or []
                 rule-texts = keep as-string raw-rules
                 parsed = reduce (acc line -> match acc do
                     | Err e -> Err e
@@ -301,14 +301,14 @@ evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
         | Ok _ -> ()
         | Err e -> raise :kikko/ii-format-error e
     end
-    doc = match parse-strict ii-tag-handlers manifest-ii do
+    doc = match parse-with-strict ii-tag-handlers manifest-ii do
         | Ok v -> v
         | Err e -> raise :kikko/ii-parse-error e
     end
-    fleet-name = get-kw :kikko/fleet doc |?> as-string |> option-or "unnamed"
-    raw-hosts = get-kw :kikko/hosts doc |?> as-list |> option-or []
+    fleet-name = get-keyword :kikko/fleet doc |?> as-string |> option-or "unnamed"
+    raw-hosts = get-keyword :kikko/hosts doc |?> as-list |> option-or []
     hosts = map (entry -> match decode-host entry do
-        | Ok h -> assert-spec host-spec h
+        | Ok h -> assert-valid host-spec h
         | Err msg -> raise :kikko/invalid-host msg
     end) raw-hosts
 

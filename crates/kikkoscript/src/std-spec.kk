@@ -1,16 +1,16 @@
 ;;;; Pure zero-`mut` data-driven specification and validation module (`std.spec`).
 ;;;;
 ;;;; Import with `use std.spec.{..}` or selective imports such as
-;;;; `use std.spec.{ pred, matching, spec-all, spec-and, spec-or, spec-keys, spec-by, spec-prism, coll-of, is-valid, explain-data, explain-str, validate, assert-spec }`.
+;;;; `use std.spec.{ pred, matching, all-of, and-of, or-of, keys, by, prism, list-of, is-valid, explain-data, explain-str, validate, assert-valid }`.
 ;;;; Lazily loaded (together with `std.pred`) when a script references `std.spec`
 ;;;; or any spec type (`Spec`, `Spec-Problem`, `Spec-Report`, `Keys-Spec`).
 ;;;;
 ;;;; Reuses `std.pred.Accepts` (`~~`) in both directions:
-;;;; - `matching :net/port "TCP port" (in-range 1 65535)` wraps any `Accepts`
+;;;; - `matching :net/port "TCP port" (std.pred.in-range 1 65535)` wraps any `Accepts`
 ;;;;   matcher (`/regex/`, `#{...}` set, `Int-Range`, `Map`, predicate, or custom
 ;;;;   `impl Accepts`) into a named `Spec`.
 ;;;; - `impl Accepts for [Spec[a], a]` lets every `Spec[a]` participate directly in
-;;;;   `val ~~ my-spec` and `xs |> filter (matches my-spec)`.
+;;;;   `val ~~ my-spec` and `xs |> filter (std.pred.matches my-spec)`.
 
 ;;; Single validation failure reported inside `Spec-Report.problems`.
 record Spec-Problem = {
@@ -22,7 +22,7 @@ record Spec-Problem = {
 }
 
 ;;; Structured validation failure report returned by `explain-data` and
-;;; `validate`, and raised as `:std.spec/invalid` by `assert-spec`.
+;;; `validate`, and raised as `:std.spec/invalid` by `assert-valid`.
 record Spec-Report = {
     spec :: Keyword,
     value :: String,
@@ -54,18 +54,18 @@ std = mod do
     @pub { spec }
     spec = mod do
         @pub use pred.{ Accepts }
-        use pred.{ accepts, matches }
+        use pred.{ accepts }
 
         @pub {
-            spec-pred, spec-pred as pred, matching, named,
-            regex-spec, one-of-spec, in-range-spec,
-            spec-and, spec-all, spec-or,
-            spec-option, spec-result,
-            spec-by, spec-prism,
-            coll-of, coll-bounded, set-of, map-of,
+            mk-pred as pred, matching, named,
+            from-regex, one-of, in-range,
+            and-of, all-of, or-of,
+            option, result,
+            by, prism,
+            list-of, list-bounded, set-of, map-of,
             tuple2, tuple3,
-            spec-keys, req-key, opt-key, closed-keys,
-            is-valid, explain-data, explain-str, validate, assert-spec,
+            keys, req-key, opt-key, closed-keys,
+            is-valid, explain-data, explain-str, validate, assert-valid,
         }
 
         push-key :: Keyword -> List[Keyword | Int | String] -> List[Keyword | Int | String]
@@ -150,8 +150,8 @@ std = mod do
         ;;; Validates `val` against `spec`, returning `val` unchanged on success or
         ;;; raising `:std.spec/invalid` with a `Spec-Report` payload and a
         ;;; `:use-value` restart on failure.
-        assert-spec :: Spec[a] -> a -> a can raise :std.spec/invalid
-        assert-spec = s val -> do
+        assert-valid :: Spec[a] -> a -> a can raise :std.spec/invalid
+        assert-valid = s val -> do
             on-restart do
                 | :use-value replacement -> replacement
             end
@@ -162,8 +162,8 @@ std = mod do
         end
 
         ;;; Builds a named `Spec[a]` from a pure predicate function `a -> Bool`.
-        spec-pred :: Keyword -> String -> (a -> Bool) -> Spec[a]
-        spec-pred = tag desc check-fn -> Spec {
+        mk-pred :: Keyword -> String -> (a -> Bool) -> Spec[a]
+        mk-pred = tag desc check-fn -> Spec {
             name = tag,
             desc = desc,
             check = path via val -> if check-fn val do
@@ -177,7 +177,7 @@ std = mod do
         }
 
         ;;; Builds a named `Spec[a]` from any pure `std.pred.Accepts` matcher
-        ;;; (`/regex/`, `#{...}` set, `in-range lo hi`, `Map`, predicate, or custom
+        ;;; (`/regex/`, `#{...}` set, `std.pred.in-range lo hi`, `Map`, predicate, or custom
         ;;; `impl Accepts`).
         matching :: Accepts[pat, a] can () => Keyword -> String -> pat -> Spec[a]
         matching = tag desc pat -> Spec {
@@ -202,21 +202,21 @@ std = mod do
         }
 
         ;;; Builds a named `Spec[String]` matching a compiled Raku `/regex/`.
-        regex-spec :: Keyword -> String -> Regex -> Spec[String]
-        regex-spec = tag desc rx -> matching tag desc rx
+        from-regex :: Keyword -> String -> Regex -> Spec[String]
+        from-regex = tag desc rx -> matching tag desc rx
 
         ;;; Builds a named `Spec[a]` requiring membership in persistent `Set[a]`.
-        one-of-spec :: Keyword -> String -> Set[a] -> Spec[a]
-        one-of-spec = tag desc allowed -> matching tag desc allowed
+        one-of :: Keyword -> String -> Set[a] -> Spec[a]
+        one-of = tag desc allowed -> matching tag desc allowed
 
         ;;; Builds a named `Spec[Int]` requiring `lo <= n <= hi`.
-        in-range-spec :: Keyword -> String -> Int -> Int -> Spec[Int]
-        in-range-spec = tag desc lo hi -> matching tag desc (pred.in-range lo hi)
+        in-range :: Keyword -> String -> Int -> Int -> Spec[Int]
+        in-range = tag desc lo hi -> matching tag desc (pred.in-range lo hi)
 
         ;;; Short-circuiting sequential conjunction (Clojure `s/and`): stops at the
         ;;; first failing spec in `specs`.
-        spec-and :: Keyword -> List[Spec[a]] -> Spec[a]
-        spec-and = tag specs -> Spec {
+        and-of :: Keyword -> List[Spec[a]] -> Spec[a]
+        and-of = tag specs -> Spec {
             name = tag,
             desc = "and " ~ to-string tag,
             check = path via val -> do
@@ -234,8 +234,8 @@ std = mod do
 
         ;;; Accumulating conjunction: runs every spec in `specs` and collects all
         ;;; validation problems in order.
-        spec-all :: Keyword -> List[Spec[a]] -> Spec[a]
-        spec-all = tag specs -> Spec {
+        all-of :: Keyword -> List[Spec[a]] -> Spec[a]
+        all-of = tag specs -> Spec {
             name = tag,
             desc = "all " ~ to-string tag,
             check = path via val -> do
@@ -247,8 +247,8 @@ std = mod do
         ;;; Tagged disjunction (Clojure `s/or`): succeeds on the first matching
         ;;; `(branch-tag, spec)` entry, or reports all failed branches tagged with
         ;;; their branch keyword in `via`.
-        spec-or :: Keyword -> List[(Keyword, Spec[a])] -> Spec[a]
-        spec-or = tag branches -> Spec {
+        or-of :: Keyword -> List[(Keyword, Spec[a])] -> Spec[a]
+        or-of = tag branches -> Spec {
             name = tag,
             desc = "or " ~ to-string tag,
             check = path via val -> do
@@ -275,8 +275,8 @@ std = mod do
         }
 
         ;;; Validates `Option[a]`: accepts `None`, and validates `Some x` with `inner`.
-        spec-option :: Spec[a] -> Spec[Option[a]]
-        spec-option = inner -> Spec {
+        option :: Spec[a] -> Spec[Option[a]]
+        option = inner -> Spec {
             name = inner.name,
             desc = "Option[" ~ inner.desc ~ "]",
             check = path via opt -> match opt do
@@ -286,8 +286,8 @@ std = mod do
         }
 
         ;;; Validates `Result[a, e]`: validates `Ok x` with `ok-spec` and `Err e` with `err-spec`.
-        spec-result :: Spec[a] -> Spec[e] -> Spec[Result[a, e]]
-        spec-result = ok-spec err-spec -> Spec {
+        result :: Spec[a] -> Spec[e] -> Spec[Result[a, e]]
+        result = ok-spec err-spec -> Spec {
             name = :std.spec/result,
             desc = "Result[" ~ ok-spec.desc ~ ", " ~ err-spec.desc ~ "]",
             check = path via res -> match res do
@@ -298,8 +298,8 @@ std = mod do
 
         ;;; Projects a field or derived value via `proj` (such as `.port`) and
         ;;; validates it with `inner`, pushing `key-tag` onto `path`.
-        spec-by :: Keyword -> (a -> b) -> Spec[b] -> Spec[a]
-        spec-by = key-tag proj inner -> Spec {
+        by :: Keyword -> (a -> b) -> Spec[b] -> Spec[a]
+        by = key-tag proj inner -> Spec {
             name = key-tag,
             desc = to-string key-tag ~ ": " ~ inner.desc,
             check = path via val -> inner.check (push-key key-tag path) via (proj val),
@@ -307,8 +307,8 @@ std = mod do
 
         ;;; Narrows a union, `Json`, or ADT value with `extract :: a -> Option[b]`
         ;;; before running `inner :: Spec[b]`.
-        spec-prism :: Keyword -> String -> (a -> Option[b]) -> Spec[b] -> Spec[a]
-        spec-prism = tag expected-desc extract inner -> Spec {
+        prism :: Keyword -> String -> (a -> Option[b]) -> Spec[b] -> Spec[a]
+        prism = tag expected-desc extract inner -> Spec {
             name = tag,
             desc = expected-desc,
             check = path via val -> match extract val do
@@ -324,8 +324,8 @@ std = mod do
 
         ;;; Validates every element of `List[a]` against `elem-spec`, recording 0-based
         ;;; element indices in `path`.
-        coll-of :: Keyword -> Spec[a] -> Spec[List[a]]
-        coll-of = tag elem-spec -> Spec {
+        list-of :: Keyword -> Spec[a] -> Spec[List[a]]
+        list-of = tag elem-spec -> Spec {
             name = tag,
             desc = "list of " ~ elem-spec.desc,
             check = path via xs -> do
@@ -343,8 +343,8 @@ std = mod do
 
         ;;; Validates a list's length bounds (`min-len <= count xs`, and `<= max`
         ;;; when `max-len` is `Some max`) and every element against `elem-spec`.
-        coll-bounded :: Keyword -> Int -> Option[Int] -> Spec[a] -> Spec[List[a]]
-        coll-bounded = tag min-len max-len elem-spec -> Spec {
+        list-bounded :: Keyword -> Int -> Option[Int] -> Spec[a] -> Spec[List[a]]
+        list-bounded = tag min-len max-len elem-spec -> Spec {
             name = tag,
             desc = "bounded list of " ~ elem-spec.desc,
             check = path via xs -> do
@@ -368,7 +368,7 @@ std = mod do
                         )]
                     | _ -> []
                 end
-                elem-probs = (coll-of tag elem-spec).check path via xs
+                elem-probs = (list-of tag elem-spec).check path via xs
                 min-probs ++ max-probs ++ elem-probs
             end,
         }
@@ -474,8 +474,8 @@ std = mod do
         ;;; Checks all `ks.req` keys for presence, validates every present key
         ;;; registered in `ks.specs`, and (when `ks.closed` is `true`) rejects
         ;;; unknown keys not in `ks.req`, `ks.opt`, or `ks.specs`.
-        spec-keys :: Keyword -> Keys-Spec[v] -> Spec[Map[Keyword, v]]
-        spec-keys = tag ks -> do
+        keys :: Keyword -> Keys-Spec[v] -> Spec[Map[Keyword, v]]
+        keys = tag ks -> do
             req-keys = distinct ks.req
             allowed = set-union (set-from req-keys) (set-union (set-from ks.opt) (set-from (map-keys ks.specs)))
             Spec {

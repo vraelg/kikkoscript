@@ -1,7 +1,7 @@
 ;;;; Pure zero-`mut` trait-extensible smartmatch and composable predicate library (`std.pred`).
 ;;;;
 ;;;; Import with `use std.pred.{..}` or
-;;;; `use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, pred-and, pred-or, pred-not, pred-all, pred-any, by }`.
+;;;; `use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, both, either, complement, all-of, any-of, by }`.
 ;;;; Lazily loaded when a script references `std.pred` or `Int-Range`.
 ;;;;
 ;;;; User-defined nominal records and ADTs can implement `impl Accepts for [My-Pat, My-Val] do ... end`
@@ -19,7 +19,7 @@ std = mod do
         @pub {
             Accepts, accepts, matches,
             in-range, eq-to, not-eq, one-of,
-            pred-and, pred-or, pred-not, pred-all, pred-any,
+            both, either, complement, all-of, any-of,
             by,
         }
 
@@ -69,19 +69,19 @@ std = mod do
         one-of = allowed val -> any (item -> item == val) allowed
 
         ;;; Short-circuiting logical conjunction of two predicates (`p x and q x`).
-        pred-and = p q x -> p x and q x
+        both = p q x -> p x and q x
 
         ;;; Short-circuiting logical disjunction of two predicates (`p x or q x`).
-        pred-or = p q x -> p x or q x
+        either = p q x -> p x or q x
 
         ;;; Logical negation of a predicate (`not (p x)`).
-        pred-not = p x -> not (p x)
+        complement = p x -> not (p x)
 
         ;;; Returns a predicate satisfied when every predicate in `preds` accepts `x`.
-        pred-all = preds x -> all (p -> p x) preds
+        all-of = preds x -> all (p -> p x) preds
 
         ;;; Returns a predicate satisfied when at least one predicate in `preds` accepts `x`.
-        pred-any = preds x -> any (p -> p x) preds
+        any-of = preds x -> any (p -> p x) preds
 
         ;;; Projects a value with `proj` (such as `.port`) before testing with `pred`.
         by = proj pred x -> pred (proj x)

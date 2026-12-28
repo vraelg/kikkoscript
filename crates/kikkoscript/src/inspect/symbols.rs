@@ -30,6 +30,11 @@ pub(super) type RawMacroSymbols = (
     Vec<(String, TextRange, Option<String>)>,
 );
 
+/// Maximum number of explicit `@pub` export aliases recorded per symbol.
+pub(super) const MAX_EXPORT_ALIASES_PER_SYMBOL: usize = 64;
+/// Maximum cumulative bytes allocated across all `exported_names` in a single document.
+pub(super) const MAX_TOTAL_EXPORT_ALIAS_BYTES: usize = 64 * 1024;
+
 #[derive(Default)]
 pub(super) struct DefIndex {
     pub(super) self_path: String,
@@ -76,6 +81,9 @@ pub(super) struct DefIndex {
     pub(super) pub_decls: Vec<PubDeclGroup>,
     pub(super) top_level_syms: HashMap<String, UniqueSymbol>,
     pub(super) side_table: crate::compiler::unify::TypedSideTable,
+    /// Cumulative bytes charged to [`DocumentSymbolInfo::exported_names`]
+    /// across the document so adversarial `@pub` alias lists stay strictly bounded.
+    pub(super) used_export_alias_bytes: usize,
 }
 
 impl DefIndex {
@@ -785,7 +793,7 @@ pub(super) fn extract_raw_macro_symbols(
                 && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
             {
                 if let TokenTree::Iden(name) = &line.item[1].item {
-                    if !name.starts_with("__")
+                    if !super::docs::is_synthetic_sym_name(name)
                         && Arc::ptr_eq(line.item[1].span.source(), user_source)
                     {
                         let sel = span_to_text_range(&line.item[1].span);
@@ -800,6 +808,7 @@ pub(super) fn extract_raw_macro_symbols(
                             selection_range: sel,
                             children: Vec::new(),
                             is_public: true,
+                            exported_names: Vec::new(),
                         });
                         defs.push((name.clone(), sel, doc));
                     }
@@ -948,11 +957,12 @@ pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) ->
     out
 }
 
-/// Extracts local names listed in top-level `@pub { ... }` directives from the
-/// pre-expansion [`TokenTree`] so public macros (which `Expander` strips from
-/// runtime `@pub` lists) preserve `is_public = true` in `kk doc` and `inspect`.
-pub(super) fn extract_raw_root_pub_locals(tree: &Spanned<TokenTree>) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// Extracts `(local, exported)` pairs listed in top-level `@pub { ... }`
+/// directives from the pre-expansion [`TokenTree`] so public macros (which
+/// `Expander` strips from runtime `@pub` lists) preserve public visibility and
+/// export aliases in `kk doc` and `inspect`.
+pub(super) fn extract_raw_root_pub_entries(tree: &Spanned<TokenTree>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     let TokenTree::Block(lines) = &tree.item else {
         return out;
     };
@@ -981,15 +991,117 @@ pub(super) fn extract_raw_root_pub_locals(tree: &Spanned<TokenTree>) -> HashSet<
                 .item
                 .split(|t| matches!(&t.item, TokenTree::Op(op, _) if op == ","))
             {
-                if let Some(first) = slice.first() {
-                    if let TokenTree::Iden(name) | TokenTree::Label(name) = &first.item {
-                        out.insert(name.clone());
+                match slice {
+                    [tok] => {
+                        if let TokenTree::Iden(name) | TokenTree::Label(name) = &tok.item {
+                            out.push((name.clone(), name.clone()));
+                        }
                     }
+                    [orig, as_tok, alias]
+                        if matches!(&as_tok.item, TokenTree::Iden(kw) if kw == "as") =>
+                    {
+                        if let (
+                            TokenTree::Iden(local) | TokenTree::Label(local),
+                            TokenTree::Iden(exported) | TokenTree::Label(exported),
+                        ) = (&orig.item, &alias.item)
+                        {
+                            out.push((local.clone(), exported.clone()));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
     out
+}
+
+/// Records a `(local, exported)` `@pub` export pair in O(1) expected time,
+/// skipping synthetic compiler/macro names on both sides and enforcing the
+/// per-symbol alias cap [`MAX_EXPORT_ALIASES_PER_SYMBOL`].
+pub(super) fn record_pub_export<'a>(
+    exports_by_local: &mut HashMap<&'a str, Vec<&'a str>>,
+    seen: &mut HashSet<(&'a str, &'a str)>,
+    local: &'a str,
+    exported: &'a str,
+) {
+    if super::docs::is_synthetic_sym_name(local) || super::docs::is_synthetic_sym_name(exported) {
+        return;
+    }
+    let list = exports_by_local.entry(local).or_default();
+    if list.len() >= MAX_EXPORT_ALIASES_PER_SYMBOL {
+        return;
+    }
+    if seen.insert((local, exported)) {
+        list.push(exported);
+    }
+}
+
+/// Annotates `is_public` and `exported_names` on a module's
+/// [`DocumentSymbolInfo`] list without mutating local declaration `name`s or
+/// cloning subtrees.
+///
+/// - Unexported declarations remain in place with `is_public = false` and
+///   empty `exported_names`.
+/// - Declarations exported strictly under their own local `name` receive
+///   `is_public = true` and empty `exported_names` (zero allocation).
+/// - Declarations exported under at least one alias receive `is_public = true`
+///   and `exported_names` listing each exported name in declaration order,
+///   capped per symbol and pre-charged against [`MAX_TOTAL_EXPORT_ALIAS_BYTES`].
+pub(super) fn annotate_pub_exports(
+    symbols: &mut [DocumentSymbolInfo],
+    exports_by_local: &HashMap<&str, Vec<&str>>,
+    macro_exports_by_local: Option<&HashMap<&str, Vec<&str>>>,
+    used_alias_bytes: &mut usize,
+) {
+    for sym in symbols {
+        let lookup_map = if sym.kind == DocumentSymbolKind::Macro {
+            macro_exports_by_local.unwrap_or(exports_by_local)
+        } else {
+            exports_by_local
+        };
+        let Some(exp_names) = lookup_map
+            .get(sym.name.as_str())
+            .filter(|list| !list.is_empty())
+        else {
+            sym.is_public = false;
+            sym.exported_names.clear();
+            continue;
+        };
+
+        // Fast path: exported strictly under its own local name (zero allocation).
+        if exp_names.len() == 1 && exp_names[0] == sym.name.as_str() {
+            sym.is_public = true;
+            sym.exported_names.clear();
+            continue;
+        }
+
+        let mut collected = Vec::new();
+        for &exp in exp_names.iter().take(MAX_EXPORT_ALIASES_PER_SYMBOL) {
+            let cost = exp.len().saturating_add(core::mem::size_of::<String>());
+            if used_alias_bytes.saturating_add(cost) > MAX_TOTAL_EXPORT_ALIAS_BYTES {
+                break;
+            }
+            *used_alias_bytes = used_alias_bytes.saturating_add(cost);
+            collected.push(exp.to_string());
+        }
+
+        if collected.is_empty() {
+            // Byte budget exhausted before any alias could be recorded.
+            // Preserve visibility only if the symbol is also exported under
+            // its own local name so alias-only private locals never leak.
+            sym.is_public = exp_names.contains(&sym.name.as_str());
+            sym.exported_names.clear();
+        } else if collected.len() == 1 && collected[0] == sym.name {
+            let cost = sym.name.len().saturating_add(core::mem::size_of::<String>());
+            *used_alias_bytes = used_alias_bytes.saturating_sub(cost);
+            sym.is_public = true;
+            sym.exported_names.clear();
+        } else {
+            sym.is_public = true;
+            sym.exported_names = collected;
+        }
+    }
 }
 
 /// Scans `user_tree` before macro expansion for cross-module `use mod.{ mac }`,
@@ -1891,6 +2003,7 @@ fn collect_pattern_defs(
                                         selection_range: sel,
                                         children: core::mem::take(&mut s.children),
                                         is_public: true,
+                                        exported_names: Vec::new(),
                                     });
                                 }
                             }
@@ -2009,6 +2122,7 @@ fn collect_pattern_defs(
                                         selection_range: sel,
                                         children: core::mem::take(&mut s.children),
                                         is_public: true,
+                                        exported_names: Vec::new(),
                                     });
                                 }
                             }
@@ -2145,21 +2259,32 @@ pub(super) fn collect_defs_and_symbols(
             } => {
                 let mut mod_children = nested_symbols.pop().unwrap_or_default();
                 if let Some(ref type_exports) = sm.type_exports {
-                    let mut pub_locals: HashSet<&str> = HashSet::new();
+                    let mut exports_by_local: HashMap<&str, Vec<&str>> = HashMap::new();
+                    let mut seen_exports: HashSet<(&str, &str)> = HashSet::new();
                     for (exp_name, sym) in &sm.exports {
-                        if exp_name.ends_with("#mh") || exp_name.starts_with("__") {
-                            continue;
-                        }
                         if let Some(local_name) = names.get(sym) {
-                            pub_locals.insert(local_name.as_str());
+                            record_pub_export(
+                                &mut exports_by_local,
+                                &mut seen_exports,
+                                local_name.as_str(),
+                                exp_name.as_str(),
+                            );
                         }
                     }
-                    for (_, local_type) in type_exports.iter() {
-                        pub_locals.insert(local_type.as_str());
+                    for (exp_type, local_type) in type_exports.iter() {
+                        record_pub_export(
+                            &mut exports_by_local,
+                            &mut seen_exports,
+                            local_type.as_str(),
+                            exp_type.as_str(),
+                        );
                     }
-                    for child in &mut mod_children {
-                        child.is_public = pub_locals.contains(child.name.as_str());
-                    }
+                    annotate_pub_exports(
+                        &mut mod_children,
+                        &exports_by_local,
+                        None,
+                        &mut index.used_export_alias_bytes,
+                    );
                 }
                 let active_symbols = nested_symbols.last_mut().unwrap_or(symbols);
                 if is_top_level && is_user_span(&node.span, user_source) {
@@ -2491,6 +2616,7 @@ pub(super) fn collect_defs_and_symbols(
                                                             selection_range: sel,
                                                             children: Vec::new(),
                                                             is_public: true,
+                                                            exported_names: Vec::new(),
                                                         });
                                                     }
                                                 }
@@ -2813,6 +2939,7 @@ pub(super) fn collect_defs_and_symbols(
                                                     selection_range: alias_origin.unwrap_or(origin),
                                                     children: Vec::new(),
                                                     is_public: true,
+                                                    exported_names: Vec::new(),
                                                 });
                                             }
                                         }
@@ -2887,6 +3014,7 @@ pub(super) fn collect_defs_and_symbols(
                                         selection_range: sel,
                                         children: Vec::new(),
                                         is_public: true,
+                                        exported_names: Vec::new(),
                                     });
                                 }
                             }
@@ -2933,6 +3061,7 @@ pub(super) fn collect_defs_and_symbols(
                                         selection_range: sel,
                                         children: Vec::new(),
                                         is_public: true,
+                                        exported_names: Vec::new(),
                                     });
                                 }
                             }
@@ -3049,6 +3178,7 @@ pub(super) fn collect_defs_and_symbols(
                                         selection_range: sel,
                                         children: Vec::new(),
                                         is_public: true,
+                                        exported_names: Vec::new(),
                                     });
                                 }
                             }
@@ -3170,6 +3300,7 @@ pub(super) fn collect_defs_and_symbols(
                                             selection_range: mrange,
                                             children: Vec::new(),
                                             is_public: true,
+                                            exported_names: Vec::new(),
                                         });
                                     }
                                 }
@@ -3216,6 +3347,7 @@ pub(super) fn collect_defs_and_symbols(
                                         selection_range: sel,
                                         children: method_children,
                                         is_public: true,
+                                        exported_names: Vec::new(),
                                     });
                                 }
                             }

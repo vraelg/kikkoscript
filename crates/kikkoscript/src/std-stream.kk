@@ -24,12 +24,12 @@ std = mod do
         @pub {
             reduced, is-reduced, unreduced, then-flow,
             mapping, filtering, keeping, flat-mapping,
-            taking, dropping, taking-while, dropping-while, dedupe, chunk,
+            taking, dropping, taking-while, dropping-while, deduping, chunking,
             to-list, to-set, to-map, to-map-by, to-joined,
             to-sum, to-product, to-count, to-first, to-last, to-any, to-all,
             sink-map, sink-both,
             collect, collect-raw, into-list, into-set, into-map,
-            transduce, run-stream, collect-queue,
+            transduce, run, collect-queue,
         }
 
         ;; --- Step Helpers & Left-to-Right Pipeline Composition ---------------
@@ -170,8 +170,8 @@ std = mod do
         }
 
         ;;; Removes consecutive duplicate items in a single pass.
-        dedupe :: { init :: () -> acc can ei, step :: acc -> a -> Stream-Step[acc] can es, complete :: acc -> out can ec, .. } -> Sink[() -> (Option[a], acc) can ei, (Option[a], acc) -> a -> Stream-Step[(Option[a], acc)] can es, (Option[a], acc) -> out can ec] can ex
-        dedupe = downstream -> Sink {
+        deduping :: { init :: () -> acc can ei, step :: acc -> a -> Stream-Step[acc] can es, complete :: acc -> out can ec, .. } -> Sink[() -> (Option[a], acc) can ei, (Option[a], acc) -> a -> Stream-Step[(Option[a], acc)] can es, (Option[a], acc) -> out can ec] can ex
+        deduping = downstream -> Sink {
             init = -> (None, downstream.init ()),
             step = (prev, acc) item -> match prev do
                 | Some p if p == item -> Continue (prev, acc)
@@ -185,8 +185,8 @@ std = mod do
 
         ;;; Groups items into fixed-size `List[a]` batches of `size` (clamped to `>= 1`),
         ;;; flushing any trailing partial batch when the stream completes.
-        chunk :: Int -> { init :: () -> acc can ei, step :: acc -> List[a] -> Stream-Step[acc] can e, complete :: acc -> out can e, .. } -> Sink[() -> (List[a], acc) can ei, (List[a], acc) -> a -> Stream-Step[(List[a], acc)] can e, (List[a], acc) -> out can e] can ex
-        chunk = size downstream -> do
+        chunking :: Int -> { init :: () -> acc can ei, step :: acc -> List[a] -> Stream-Step[acc] can e, complete :: acc -> out can e, .. } -> Sink[() -> (List[a], acc) can ei, (List[a], acc) -> a -> Stream-Step[(List[a], acc)] can e, (List[a], acc) -> out can e] can ex
+        chunking = size downstream -> do
             cap = if size <= 0 do 1 else size end
             Sink {
                 init = -> ([], downstream.init ()),
@@ -389,8 +389,8 @@ std = mod do
             collect (Sink { init = -> init-val, step = step-fn, complete = identity }) xform coll
 
         ;;; Runs an effectful callback `f` over every surviving item with zero list allocation.
-        run-stream :: (Sink[() -> () can ei, () -> b -> Stream-Step[()] can ef, () -> () can ec] -> { init :: () -> acc can e, step :: acc -> a -> Stream-Step[acc] can e, complete :: acc -> out can e, .. } can e) -> (b -> r can ef) -> List[a] -> out can e
-        run-stream = xform f coll -> collect (Sink {
+        run :: (Sink[() -> () can ei, () -> b -> Stream-Step[()] can ef, () -> () can ec] -> { init :: () -> acc can e, step :: acc -> a -> Stream-Step[acc] can e, complete :: acc -> out can e, .. } can e) -> (b -> r can ef) -> List[a] -> out can e
+        run = xform f coll -> collect (Sink {
             init = -> (),
             step = _ item -> do
                 f item

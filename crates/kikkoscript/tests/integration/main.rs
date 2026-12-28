@@ -121,6 +121,7 @@ mod wave12d_p2b_grammar_types_ii_json;
 mod wave12d_p3_tui_stdlib_and_aliases;
 mod wave12d_p3_white_glove_4_to_7;
 mod wave13a_host_net_os_core;
+mod wave13a_namespace_naming_audit;
 mod wave13a_secrets_crypto_symmetry;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;

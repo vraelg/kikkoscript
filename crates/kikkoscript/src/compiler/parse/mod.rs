@@ -2244,7 +2244,7 @@ impl Parser {
                     .unwrap_or_else(|| span.clone());
                 return Err(Syntax::error(
                     &format!(
-                        "Record updates place the base first: write `{0} {{ ..base, field = val }}`. In patterns, nominal record `{0}` does not support `..rest` sub-record capture; use `{0} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select-map`",
+                        "Record updates place the base first: write `{0} {{ ..base, field = val }}`. In patterns, nominal record `{0}` does not support `..rest` sub-record capture; use `{0} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select`",
                         rec_name
                     ),
                     &esp,

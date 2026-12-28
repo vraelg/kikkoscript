@@ -2564,14 +2564,14 @@ par-map (s -> regex-match /(a+)+b/ s) [evil, evil, evil, evil]
         .eval_str_as(
             r#"
 use std.supervisor.{
-    supervise, supervise-strict, default-supervisor-opts, child-spec,
+    supervise, supervise-strict, default-opts, child-spec,
 }
 use std.concurrency.{ yield }
 
 ; (a) One-For-One + Transient worker fails twice then succeeds on 3rd attempt.
 mut tries-a = 0
 mut b-starts = 0
-rep1 = supervise default-supervisor-opts [
+rep1 = supervise default-opts [
     child-spec "flaky" Transient (s -> do
         tries-a := tries-a + 1
         yield s
@@ -2658,8 +2658,8 @@ end
     let s_res = sess
         .eval_str(
             r#"
-use std.supervisor.{ supervise, default-supervisor-opts, child-spec }
-r = supervise default-supervisor-opts [child-spec "one" Temporary (_ -> 7)]
+use std.supervisor.{ supervise, default-opts, child-spec }
+r = supervise default-opts [child-spec "one" Temporary (_ -> 7)]
 map-get "one" r.results
 "#,
         )

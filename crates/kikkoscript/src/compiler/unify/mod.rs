@@ -11962,15 +11962,15 @@ mod r14_l2_tests {
         // Positive: direct std.map, aliased std.map, named imports, std.json.get-in,
         // and std.ii.get-in continue to work cleanly.
         let ok_src = r#"
-use std.map.{ select-map as sm-sel, get-in as sm-gi }
+use std.map.{ select as sm-sel, get-in as sm-gi }
 use std.map as sm
 
 spec-a = Map-Select-Spec { required = [:a], defaults = {} }
 spec-k = Map-Select-Spec { required = [:k], defaults = {} }
-a = std.map.select-map spec-a { :a 1 }
+a = std.map.select spec-a { :a 1 }
 b = std.map.get-in [:a] { :a 10 } |> map-option inc
 c = sm.get-in [:a, :b] { :a { :b 20 } } |> map-option inc
-d = sm.select-map spec-k { :k 2 }
+d = sm.select spec-k { :k 2 }
 e = sm-sel spec-k { :k 3 }
 f = sm-gi [:x] { :x 30 } |> map-option inc
 j = std.json.get-in ["a"] (Json-Obj { "a" (Json-Int 4) })

@@ -32,7 +32,7 @@ fn kk_build_standalone_executable_and_kkb_bytecode_end_to_end() {
         &app_kk,
         r#"#!/usr/bin/env kk run
 use std.io.{ println, eprintln, exit }
-use std.cli.{ opt-spec, parse-env-args, get-opt-or }
+use std.cli.{ opt-spec, parse-os-args, get-opt-or }
 
 spec = Cmd-Spec (Cmd-Info {
     name = "greeter",
@@ -47,7 +47,7 @@ spec = Cmd-Spec (Cmd-Info {
 
 defer (eprintln "defer-cleaned")
 
-match parse-env-args spec do
+match parse-os-args spec do
     | Cli-Ok p -> do
         println ("hello " ~ (get-opt-or "greet" "anon" p))
         exit 13

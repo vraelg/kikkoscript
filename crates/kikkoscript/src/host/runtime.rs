@@ -2494,9 +2494,9 @@ mod tests {
         let pw: Option<String> = host
             .eval_str_as(
                 r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.io.{ read-password }
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 _ = Term-Enter-Alt ()
 _ = Term-Hide-Cursor ()
@@ -2545,9 +2545,9 @@ end
         let pw2: Option<String> = host2
             .eval_str_as(
                 r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.io.{ read-password }
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 match read-password "PW2: " do
     | Ok opt -> opt
@@ -2576,9 +2576,9 @@ end
         let err = host3
             .eval_str(
                 r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.io.{ read-password }
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 read-password "PW3: "
 "#,
@@ -2654,9 +2654,9 @@ read-password "PW3: "
         let err = host
             .eval_str(
                 r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.os.{ exec-interactive, default-interactive-proc }
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 exec-interactive (Interactive-Proc-Req { ..default-interactive-proc, argv = ["true"] })
 "#,
@@ -2775,9 +2775,9 @@ exec-interactive (Interactive-Proc-Req { ..default-interactive-proc, argv = ["tr
         let msg: String = host
             .eval_str_as(
                 r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.io.{ read-password }
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 _ = Term-Enter-Alt ()
 _ = Term-Hide-Cursor ()

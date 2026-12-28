@@ -55,30 +55,30 @@ std = mod do
     @pub { term }
     term = mod do
         @pub {
-            term-size, term-write, term-read-event,
+            size, write, read-event,
             with-raw-term, with-alt-screen, with-hidden-cursor, with-tui, with-suspended-tui,
             no-color-active, style-wrap,
             style-bold, style-dim, style-italic, style-underline,
             style-fg, style-bg, style-reset,
             move-to, clear-screen, clear-line,
-            pad-right, pad-left, truncate-width,
+            pad-width-right, pad-width-left, truncate-width,
             draw-box, render-list, render-table, render-status-bar, render-progress,
             wrap-text, vstack, hstack,
             run-app, run-app-dirty, with-mock-term,
         }
 
         ;;; Queries terminal dimensions as `(cols, rows)`.
-        term-size :: () -> (Int, Int) can Term-Size
-        term-size = () -> Term-Size ()
+        size :: () -> (Int, Int) can Term-Size
+        size = () -> Term-Size ()
 
         ;;; Writes a rendered ANSI frame to the terminal and flushes immediately.
-        term-write :: String -> () can Term-Write
-        term-write = frame -> Term-Write frame
+        write :: String -> () can Term-Write
+        write = frame -> Term-Write frame
 
         ;;; Reads the next `Term-Event`, waiting up to `timeout-ms` milliseconds
         ;;; (pass `-1` to block until an event arrives).
-        term-read-event :: Int -> Term-Event can Term-Read-Event
-        term-read-event = timeout-ms -> Term-Read-Event timeout-ms
+        read-event :: Int -> Term-Event can Term-Read-Event
+        read-event = timeout-ms -> Term-Read-Event timeout-ms
 
         ;;; Enters raw terminal mode for the dynamic extent of `thunk ()`,
         ;;; restoring cooked terminal mode via `defer` on normal return, error, or `exit`.
@@ -316,9 +316,10 @@ std = mod do
             walk (0, ansi-matches, 0, [], [], false, false)
         end
 
-        ;;; Pads `text` on the right with spaces to terminal display width `width`.
-        pad-right :: Int -> String -> String
-        pad-right = width text -> do
+        ;;; Pads or ANSI-safely truncates `text` on the right with spaces to exact
+        ;;; terminal display width `width`.
+        pad-width-right :: Int -> String -> String
+        pad-width-right = width text -> do
             w = str-display-width text
             if w >= width do
                 clipped = truncate-width width text
@@ -329,9 +330,10 @@ std = mod do
             end
         end
 
-        ;;; Pads `text` on the left with spaces to terminal display width `width`.
-        pad-left :: Int -> String -> String
-        pad-left = width text -> do
+        ;;; Pads or ANSI-safely truncates `text` on the left with spaces to exact
+        ;;; terminal display width `width`.
+        pad-width-left :: Int -> String -> String
+        pad-width-left = width text -> do
             w = str-display-width text
             if w >= width do
                 clipped = truncate-width width text
@@ -361,7 +363,7 @@ std = mod do
                     "┌" ~ label ~ (str-repeat rem "─") ~ "┐"
                 end
             end
-            body = map (line -> "│" ~ (pad-right inner (sanitize-line line)) ~ "│") lines
+            body = map (line -> "│" ~ (pad-width-right inner (sanitize-line line)) ~ "│") lines
             bot = "└" ~ (str-repeat inner "─") ~ "┘"
             str-join "\n" ([top] ++ body ++ [bot])
         end
@@ -374,7 +376,7 @@ std = mod do
                 | [item, ..tail] -> do
                     is-sel = idx == selected
                     prefix = if is-sel do "> " else "  " end
-                    line = pad-right width (prefix ~ item)
+                    line = pad-width-right width (prefix ~ item)
                     styled = if is-sel do style-bold no-color (style-fg no-color :cyan line) else line end
                     go (idx + 1, tail, [styled, ..acc])
                 end
@@ -387,8 +389,8 @@ std = mod do
         render-table = headers widths rows -> do
             fmt-row = cells -> do
                 go = (ws, cs, acc) -> match (ws, cs) do
-                    | ([w, ..tw], [c, ..tc]) -> go (tw, tc, [pad-right w c, ..acc])
-                    | ([w, ..tw], []) -> go (tw, [], [pad-right w "", ..acc])
+                    | ([w, ..tw], [c, ..tc]) -> go (tw, tc, [pad-width-right w c, ..acc])
+                    | ([w, ..tw], []) -> go (tw, [], [pad-width-right w "", ..acc])
                     | _ -> str-join " │ " (list-reverse acc)
                 end
                 go (widths, cells, [])
@@ -404,7 +406,7 @@ std = mod do
             rw = str-display-width right
             gap = max 1 (width - lw - rw)
             line = truncate-width width (left ~ (str-repeat gap " ") ~ right)
-            style-bold no-color (style-bg no-color :blue (style-fg no-color :white (pad-right width line)))
+            style-bold no-color (style-bg no-color :blue (style-fg no-color :white (pad-width-right width line)))
         end
 
         ;;; Renders a Unicode progress bar (`[████░░░░] 50%`) of bar width `bar-width`.
@@ -489,7 +491,7 @@ std = mod do
                 cells = map ((col-w, lines) -> do
                     safe-w = max 0 col-w
                     cell = list-get-or r "" lines
-                    pad-right safe-w (sanitize-line cell)
+                    pad-width-right safe-w (sanitize-line cell)
                 end) cols
                 str-join sep cells
             end

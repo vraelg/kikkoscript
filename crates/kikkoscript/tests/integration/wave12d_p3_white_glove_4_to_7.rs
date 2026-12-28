@@ -7,7 +7,7 @@
 //!   `std.os.environ` (`Read-Environ`), and Pass 1 R2 `forbid_exec_interactive`
 //!   reset semantics.
 //! - White-Glove #5: `std.grammar` `Line-Index`, `Source-Loc`, `Scan-Span`,
-//!   `make-line-index`, `offset-to-line-col`, `span-to-loc`,
+//!   `make-line-index`, `offset-to-loc`, `span-to-loc`,
 //!   `format-span-diagnostic`, `scan-spans`, `scan-spans-opts`, `find-all`,
 //!   `find-all-opts` (`grammar-scan-spans`, `grammar-scan-spans-opts`).
 //! - White-Glove #6: `std.json.stringify-strict` (`json-stringify-strict`),
@@ -535,9 +535,9 @@ fn wave12d_p3_pass1_r2_forbid_exec_interactive_cleared_on_override_and_allowlist
     }
 
     let script = r#"
-use std.term.{ term-size }
+use std.term.{ size }
 use std.os.{ exec-interactive, default-interactive-proc }
-_ = term-size ()
+_ = size ()
 _ = Term-Enter-Raw ()
 exec-interactive (Interactive-Proc-Req { ..default-interactive-proc, argv = ["true"] })
 "#;
@@ -612,7 +612,7 @@ fn wave12d_p3_wg5_grammar_line_index_diagnostic_scan_spans_and_find_all() {
         .eval_str_as(
             r#"
 use std.grammar.{
-    default-opts, make-line-index, offset-to-line-col, span-to-loc,
+    default-opts, make-line-index, offset-to-loc, span-to-loc,
     format-span-diagnostic, make-span-formatter, scan-spans, scan-spans-opts, find-all, find-all-opts,
 }
 
@@ -622,11 +622,11 @@ idx = make-line-index src
 ;; byte layout: α(0..2) β(2..4) \r(4) \n(5) γ(6..8) δ(8..10) \n(10) e(11) n(12) d(13)
 starts-ok = idx.line-starts == [0, 6, 11]
 
-l0 = offset-to-line-col idx 0
-l-mid = offset-to-line-col idx 3 ; mid-codepoint inside β -> clamps to 2
-l-l2 = offset-to-line-col idx 8  ; δ on line 2 col 2
-l-neg = offset-to-line-col idx -5
-l-eof = offset-to-line-col idx 999
+l0 = offset-to-loc idx 0
+l-mid = offset-to-loc idx 3 ; mid-codepoint inside β -> clamps to 2
+l-l2 = offset-to-loc idx 8  ; δ on line 2 col 2
+l-neg = offset-to-loc idx -5
+l-eof = offset-to-loc idx 999
 
 locs-ok =
     l0 == Source-Loc { line = 1, col = 1, offset = 0 }
@@ -763,7 +763,7 @@ opts-bytes-ok =
 ;; 6. O(N) make-line-index on 1,000-line file stays well within sandbox step budget
 big-src = str-repeat 1000 "line payload here\n"
 big-idx = make-line-index big-src
-big-loc = offset-to-line-col big-idx (str-byte-len big-src - 2)
+big-loc = offset-to-loc big-idx (str-byte-len big-src - 2)
 big-index-ok = list-len big-idx.line-starts == 1001 and big-loc.line == 1000
 
 (

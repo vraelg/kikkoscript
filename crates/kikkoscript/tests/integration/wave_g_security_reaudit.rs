@@ -689,7 +689,7 @@ fn sec_14_term_negative_timeout_and_write_size_cap() {
         .with_memory_budget(64 * 1024 * 1024)
         .with_term_driver(Box::new(&mut driver))
         .with_value("huge", huge)
-        .eval_str("use std.term.{ term-write }\nterm-write huge")
+        .eval_str("use std.term.{ write }\nwrite huge")
         .expect_err("oversized Term-Write must fail closed");
     assert!(
         err.to_string().contains("maximum limit"),

@@ -2157,7 +2157,7 @@ or-res = (
     Ok 9 |> unwrap-or 7,
 )
 
-use std.map.{ select-map, select-all-map }
+use std.map.{ select, select-all }
 schema = Map-Select-Spec {
     required = ["host"],
     defaults = map-from [("port", "443")],
@@ -2165,13 +2165,13 @@ schema = Map-Select-Spec {
 map-res = map-from [("host", "kikko.local"), ("drop", "no")]
     |> map-filter (k _ -> k != "drop")
     |> update-vals str-upper
-    |> select-map schema
+    |> select schema
     |> (r -> r.selected)
     |> map-get "host"
     |> unwrap-or ""
 
 all-map-res = map-from [("host", "a"), ("extra", "b")]
-    |> select-all-map schema
+    |> select-all schema
     |> (r -> r.selected)
     |> map-count
 

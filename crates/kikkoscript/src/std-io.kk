@@ -78,10 +78,10 @@ std = mod do
         ;;; unwinding every active `defer` block in exact LIFO order first.
         exit = (code :: Int) -> Exit code
 
-        ;;; Pure zero-`mut` test handler capturing `Write` / `Write-Err` / `Flush`
-        ;;; and replaying `stdin-lines` for `Read-Line` / `Read-Stdin` /
-        ;;; `Read-Stdin-Bytes` / `Read-Password` (returning
-        ;;; `(result, stdout-text, stderr-text)`).
+        ;;; Pure zero-`mut` test handler capturing `Write` / `Write-Err` / `Flush`,
+        ;;; answering `Is-Tty` with `false`, and replaying `stdin-lines` for
+        ;;; `Read-Line` / `Read-Stdin` / `Read-Stdin-Bytes` / `Read-Password` /
+        ;;; `Read-Password-Secret` (returning `(result, stdout-text, stderr-text)`).
         with-io-buffer = stdin-lines thunk -> do
             runner = do
                 on-effect k do

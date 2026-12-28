@@ -3,18 +3,18 @@
 ;;;; Demonstrates:
 ;;;; - Raku S05 grammar with `'"' ~ '"'` goal-matching for RFC 4180 quoted
 ;;;;   CSV fields (giving `FAILGOAL` diagnostics on unclosed quotes) and `&`/`&&`
-;;;;   conjunction for SKU validation (with `std.spec.one-of-spec` for currency).
+;;;;   conjunction for SKU validation (with `std.spec.one-of` for currency).
 ;;;; - Exact `Rat` financial arithmetic + custom `impl Arith for Ledger-Totals`.
 ;;;; - Zero-allocation single-pass `std.stream` transducers (`keeping`, `mapping`,
-;;;;   `dedupe`, `chunk`, `then-flow`, `sink-both`, `to-sum`, `to-count`).
+;;;;   `deduping`, `chunking`, `then-flow`, `sink-both`, `to-sum`, `to-count`).
 ;;;; - `std.spec` validation, `:skip-row` / `:use-value` condition restarts,
 ;;;;   `collect-warnings` outlier detection, and canonical `std.ii` output.
 
 use std.grammar.{ parse-with-result-map }
 use std.ii.{ stringify-pretty }
-use std.spec.{ matching, spec-all, spec-by, one-of-spec, validate, explain-str }
+use std.spec.{ matching, all-of, by, one-of, validate, explain-str }
 use std.stream.{
-    collect, keeping, mapping, dedupe, chunk, then-flow,
+    collect, keeping, mapping, deduping, chunking, then-flow,
     sink-both, to-sum, to-count,
 }
 
@@ -106,12 +106,12 @@ end
 
 sku-valid = s -> is-ok (grammar-parse-result Sku-Grammar "TOP" s)
 
-order-spec = spec-all :etl/order [
-    spec-by :order/sku .sku (matching :order/sku-fmt "SKU format" sku-valid),
-    spec-by :order/currency .currency (one-of-spec :order/currency-code "ISO currency" #{"USD", "EUR", "JPY"}),
-    spec-by :order/qty .qty (matching :order/qty-pos "positive quantity" (q -> q > 0 and q <= 10000)),
-    spec-by :order/unit-price .unit-price (matching :order/price-pos "positive unit price" (p -> p > 0.0)),
-    spec-by :order/tax-rate .tax-rate (matching :order/tax-range "tax rate 0..1" (r -> r >= 0.0 and r <= 1.0)),
+order-spec = all-of :etl/order [
+    by :order/sku .sku (matching :order/sku-fmt "SKU format" sku-valid),
+    by :order/currency .currency (one-of :order/currency-code "ISO currency" #{"USD", "EUR", "JPY"}),
+    by :order/qty .qty (matching :order/qty-pos "positive quantity" (q -> q > 0 and q <= 10000)),
+    by :order/unit-price .unit-price (matching :order/price-pos "positive unit price" (p -> p > 0.0)),
+    by :order/tax-rate .tax-rate (matching :order/tax-range "tax rate 0..1" (r -> r >= 0.0 and r <= 1.0)),
 ]
 
 decode-order-row = (line-no, line) -> do
@@ -189,7 +189,7 @@ run-csv-etl = raw-csv -> do
 
     ;; Single-pass `std.stream` pipeline: keep valid rows, dedupe consecutive exact duplicates,
     ;; compute totals + accepted count + currency breakdown + 2-row chunk count in one pass.
-    xform = keeping identity |> then-flow dedupe
+    xform = keeping identity |> then-flow deduping
     currency-sink = Sink {
         init = -> {},
         step = acc ord -> do
@@ -202,7 +202,7 @@ run-csv-etl = raw-csv -> do
     ((totals, accepted-n), (per-ccy, batches)) = collect (
         sink-both
         (sink-both (mapping order-to-totals to-sum) to-count)
-        (sink-both currency-sink (chunk 2 to-count))
+        (sink-both currency-sink (chunking 2 to-count))
     ) xform parsed-rows
 
     ii-doc = II-Map {

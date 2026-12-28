@@ -1827,7 +1827,7 @@ pub(crate) struct InspectPipelineOutput {
 }
 
 /// Inspects a [`Source`] that matches the exact compiled-in `prelude.kk` or
-/// one of the 18 built-in `std-*.kk` files with its true internal compilation
+/// one of the 19 built-in `std-*.kk` files with its true internal compilation
 /// dependencies (so `kk doc` and `kk lsp` analyze stdlib sources accurately
 /// without duplicating `prelude` or colliding with self-imported `std.*` types).
 ///

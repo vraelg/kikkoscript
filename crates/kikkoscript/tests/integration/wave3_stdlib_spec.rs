@@ -439,19 +439,19 @@ x
 #[test]
 fn wave3_std_spec_validation_and_explain_data() {
     // 1. Standalone `use std.spec.{..}` without explicit `use std.pred.{..}`:
-    //    `pred`, `matching`, `~~`, `spec-all`, `spec-and`, `spec-or`, `spec-by`,
-    //    `spec-option`, `spec-result`, `coll-of`, `coll-bounded`, `set-of`, `map-of`,
-    //    `tuple2`, `tuple3`, `explain-data`, `explain-str`, `validate`, `assert-spec`.
+    //    `pred`, `matching`, `~~`, `all-of`, `and-of`, `or-of`, `by`,
+    //    `option`, `result`, `list-of`, `list-bounded`, `set-of`, `map-of`,
+    //    `tuple2`, `tuple3`, `explain-data`, `explain-str`, `validate`, `assert-valid`.
     let spec_script = r#"
 use std.spec.{
     pred, matching, named,
-    spec-and, spec-all, spec-or,
-    spec-option, spec-result,
-    spec-by, spec-prism,
-    coll-of, coll-bounded, set-of, map-of,
+    and-of, all-of, or-of,
+    option, result,
+    by, prism,
+    list-of, list-bounded, set-of, map-of,
     tuple2, tuple3,
-    spec-keys, req-key, opt-key, closed-keys,
-    is-valid, explain-data, explain-str, validate, assert-spec,
+    keys, req-key, opt-key, closed-keys,
+    is-valid, explain-data, explain-str, validate, assert-valid,
 }
 use std.pred.{ in-range, matches }
 
@@ -472,12 +472,12 @@ assert-eq ("kikko.local" ~~ host-spec) true
 assert-eq ("BAD HOST!" ~~ host-spec) false
 assert-eq ([80, 0, 443, 70000] |> filter (matches port-spec)) [80, 443]
 
-; Nominal record validation via `spec-all` + `spec-by`.
-server-spec = spec-all :net/server [
-    spec-by :net/host .host host-spec,
-    spec-by :net/port .port port-spec,
-    spec-by :app/env  .env  env-spec,
-    spec-by :app/tags .tags (coll-bounded :app/tags 1 (Some 3) tag-spec),
+; Nominal record validation via `all-of` + `by`.
+server-spec = all-of :net/server [
+    by :net/host .host host-spec,
+    by :net/port .port port-spec,
+    by :app/env  .env  env-spec,
+    by :app/tags .tags (list-bounded :app/tags 1 (Some 3) tag-spec),
 ]
 
 good = Server-Cfg { host = "api.kikko.local", port = 8443, env = :prod, tags = ["edge", "tls"] }
@@ -499,8 +499,8 @@ bad-str = explain-str server-spec bad
 assert (str-contains ":net/host" bad-str) "explain-str must mention :net/host"
 assert (str-contains "[1]" bad-str) "explain-str must mention list index [1]"
 
-; `spec-and` short-circuits; `spec-or` checks tagged branches.
-pos-even = spec-and :num/pos-even [
+; `and-of` short-circuits; `or-of` checks tagged branches.
+pos-even = and-of :num/pos-even [
     pred :num/pos "positive" (n -> n > 0),
     pred :num/even "even" is-even,
 ]
@@ -511,7 +511,7 @@ neg-odd-probs = match explain-data pos-even (-3) do
 end
 assert-eq neg-odd-probs 1
 
-port-or-zero = spec-or :net/port-or-off [
+port-or-zero = or-of :net/port-or-off [
     (:disabled, pred :num/zero "zero" (n -> n == 0)),
     (:enabled, port-spec),
 ]
@@ -519,12 +519,12 @@ assert-eq (is-valid port-or-zero 0) true
 assert-eq (is-valid port-or-zero 8080) true
 assert-eq (is-valid port-or-zero (-5)) false
 
-; `spec-option`, `spec-result`, `set-of`, `map-of`, `tuple2`, `tuple3`, `named`.
-assert-eq (is-valid (spec-option port-spec) None) true
-assert-eq (is-valid (spec-option port-spec) (Some 80)) true
-assert-eq (is-valid (spec-option port-spec) (Some 0)) false
-assert-eq (is-valid (spec-result port-spec tag-spec) (Ok 443)) true
-assert-eq (is-valid (spec-result port-spec tag-spec) (Err "")) false
+; `option`, `result`, `set-of`, `map-of`, `tuple2`, `tuple3`, `named`.
+assert-eq (is-valid (option port-spec) None) true
+assert-eq (is-valid (option port-spec) (Some 80)) true
+assert-eq (is-valid (option port-spec) (Some 0)) false
+assert-eq (is-valid (result port-spec tag-spec) (Ok 443)) true
+assert-eq (is-valid (result port-spec tag-spec) (Err "")) false
 assert-eq (is-valid (set-of :net/ports port-spec) #{80, 443}) true
 assert-eq (is-valid (set-of :net/ports port-spec) #{80, 0}) false
 assert-eq (is-valid (map-of :app/headers tag-spec tag-spec) { "x-id" "1" }) true
@@ -532,7 +532,7 @@ assert-eq (is-valid (tuple2 :app/pair host-spec port-spec) ("a.local", 80)) true
 assert-eq (is-valid (tuple3 :app/triple host-spec port-spec env-spec) ("a.local", 80, :dev)) true
 assert-eq (is-valid (named :custom/port port-spec) 80) true
 
-; Data-driven `spec-keys` (Clojure `s/keys`) with `spec-prism` on heterogeneous maps.
+; Data-driven `keys` (Clojure `s/keys`) with `prism` on heterogeneous maps.
 as-str :: (String | Int | Bool) -> Option[String]
 as-str = x -> if is-string x do Some x else None end
 as-int :: (String | Int | Bool) -> Option[Int]
@@ -540,13 +540,13 @@ as-int = x -> if is-int x do Some x else None end
 as-bool :: (String | Int | Bool) -> Option[Bool]
 as-bool = x -> if is-bool x do Some x else None end
 
-db-keys-spec = spec-keys :db/config (Keys-Spec {
+db-keys-spec = keys :db/config (Keys-Spec {
     req = [:db/host, :db/port],
     opt = [:db/tls],
     specs = {
-        :db/host (spec-prism :db/host "String" as-str host-spec),
-        :db/port (spec-prism :db/port "Int" as-int port-spec),
-        :db/tls  (spec-prism :db/tls  "Bool" as-bool (pred :db/tls-flag "bool" (_ -> true))),
+        :db/host (prism :db/host "String" as-str host-spec),
+        :db/port (prism :db/port "Int" as-int port-spec),
+        :db/tls  (prism :db/tls  "Bool" as-bool (pred :db/tls-flag "bool" (_ -> true))),
     },
     closed = true,
 })
@@ -561,8 +561,8 @@ end
 ; Missing `:db/port` + unknown `:db/extra`.
 assert-eq (count bad-db-report.problems) 2
 
-; Composable `req-key`, `opt-key`, `closed-keys` + `assert-spec` restart recovery.
-mini-spec = spec-all :mini/cfg [
+; Composable `req-key`, `opt-key`, `closed-keys` + `assert-valid` restart recovery.
+mini-spec = all-of :mini/cfg [
     req-key :port port-spec,
     opt-key :backup port-spec,
     closed-keys [:port, :backup],
@@ -577,7 +577,7 @@ recovered = do
             err.restart :use-value 8080
         end
     end
-    assert-spec port-spec (-9)
+    assert-valid port-spec (-9)
 end
 assert-eq recovered 8080
 true
@@ -591,11 +591,11 @@ true
     let standalone_ok: bool = Host::sandbox(200_000)
         .eval_str_as(
             r#"
-use std.spec.{ pred, regex-spec, one-of-spec, in-range-spec }
+use std.spec.{ pred, from-regex, one-of, in-range }
 pos  = pred :n/pos "positive" (n -> n > 0)
-word = regex-spec :s/word "lowercase word" /^<[a..z]>+$/
-env  = one-of-spec :app/env "env" #{:dev, :prod}
-port = in-range-spec :net/port "port" 1 65535
+word = from-regex :s/word "lowercase word" /^<[a..z]>+$/
+env  = one-of :app/env "env" #{:dev, :prod}
+port = in-range :net/port "port" 1 65535
 (7 ~~ pos)
     and not (0 ~~ pos)
     and ("kikko" ~~ word)
@@ -905,7 +905,7 @@ fn wave3_r1_h1_into_standalone_empty_targets_and_m1_smartmatch() {
     let ok: bool = Host::sandbox(500_000)
         .eval_str_as(
             r#"
-use std.spec.{ pred, spec-option, spec-result, coll-of, set-of, map-of, in-range-spec }
+use std.spec.{ pred, option, result, list-of, set-of, map-of, in-range }
 
 ; H1: Standalone empty-collection targets in `into` without downstream unification.
 s1 = [1, 2, 1] |> into #{}
@@ -922,15 +922,15 @@ assert-eq (set-count (dedup-set 1)) 1
 assert-eq (set-count (dedup-set "hi")) 1
 
 ; M1: Smartmatch `~~` with polymorphic/empty LHS values and nested vars in `pat`.
-port-spec = in-range-spec :net/port "port" 1 65535
+port-spec = in-range :net/port "port" 1 65535
 tag-spec  = pred :app/tag "tag" (s -> not (str-is-empty s))
 
-assert-eq (None ~~ (spec-option port-spec)) true
-assert-eq ([] ~~ (coll-of :net/ports port-spec)) true
+assert-eq (None ~~ (option port-spec)) true
+assert-eq ([] ~~ (list-of :net/ports port-spec)) true
 assert-eq (#{} ~~ (set-of :net/ports port-spec)) true
 assert-eq ({} ~~ (map-of :app/h tag-spec port-spec)) true
-assert-eq (Ok 443 ~~ (spec-result port-spec tag-spec)) true
-assert-eq (Some 1 ~~ (spec-option (pred :k/ok "ok" (_ -> true)))) true
+assert-eq (Ok 443 ~~ (result port-spec tag-spec)) true
+assert-eq (Some 1 ~~ (option (pred :k/ok "ok" (_ -> true)))) true
 true
 "#,
         )
@@ -1148,13 +1148,13 @@ res
         hover_ty.contents
     );
 
-    // L2: Duplicate `req` keys in `spec-keys` emit one problem, and `group-by` scales linearly.
+    // L2: Duplicate `req` keys in `std.spec.keys` emit one problem, and `group-by` scales linearly.
     let ok: bool = Host::sandbox(200_000)
         .eval_str_as(
             r#"
-use std.spec.{ spec-keys, explain-data, is-valid }
+use std.spec.{ keys, explain-data, is-valid }
 
-ks = spec-keys :app/cfg (Keys-Spec { req = [:a, :a], opt = [], specs = {}, closed = false })
+ks = keys :app/cfg (Keys-Spec { req = [:a, :a], opt = [], specs = {}, closed = false })
 assert-eq (is-valid ks {}) false
 probs = match explain-data ks {} do
     | Some r -> count r.problems
@@ -1168,7 +1168,7 @@ assert-eq (count (map-get-or :all [] grouped)) 500
 true
 "#,
         )
-        .expect("L2 `spec-keys` dedup and `group-by` CoW scaling must pass");
+        .expect("L2 `std.spec.keys` dedup and `group-by` CoW scaling must pass");
     assert!(ok);
 }
 

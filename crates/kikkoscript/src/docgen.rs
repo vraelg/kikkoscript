@@ -13,9 +13,10 @@ use crate::{
     common::{Module, Source},
     compat::*,
     inspect::{
-        analyze_document, analyze_module_document, highlight_kk_ansi_with_shared_budget,
-        push_sanitized_terminal_text, DiagnosticInfo, DocumentSymbolInfo, DocumentSymbolKind,
-        DEFAULT_HIGHLIGHT_STEP_BUDGET, MAX_HIGHLIGHT_RENDER_BYTES,
+        analyze_document, analyze_module_document, docs::is_synthetic_sym_name,
+        highlight_kk_ansi_with_shared_budget, push_sanitized_terminal_text, DiagnosticInfo,
+        DocumentSymbolInfo, DocumentSymbolKind, DEFAULT_HIGHLIGHT_STEP_BUDGET,
+        MAX_HIGHLIGHT_RENDER_BYTES,
     },
 };
 
@@ -35,19 +36,249 @@ fn source_path_string(source: &Source) -> String {
     source.path_str().to_string()
 }
 
-fn filter_public_symbols(symbols: Vec<DocumentSymbolInfo>) -> Vec<DocumentSymbolInfo> {
-    symbols
-        .into_iter()
-        .filter(|sym| {
-            sym.is_public && !sym.name.starts_with("__") && !sym.name.ends_with("#mh")
-        })
-        .map(|mut sym| {
-            if !sym.children.is_empty() {
-                sym.children = filter_public_symbols(sym.children);
+/// Maximum total projected symbol nodes allocated during `kk doc` alias expansion.
+const MAX_DOCGEN_SYMBOLS: usize = 4_096;
+/// Maximum cumulative byte budget for `kk doc` symbol projection clones (2 MiB).
+const MAX_DOCGEN_PROJECTION_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct ProjectionBudget {
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+}
+
+impl ProjectionBudget {
+    fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        Self {
+            remaining_nodes: max_nodes,
+            remaining_bytes: max_bytes,
+        }
+    }
+
+    fn debit_primary(&mut self, nodes: usize, bytes: usize) {
+        self.remaining_nodes = self.remaining_nodes.saturating_sub(nodes);
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(bytes);
+    }
+
+    fn try_consume(&mut self, nodes: usize, bytes: usize) -> bool {
+        if nodes > self.remaining_nodes || bytes > self.remaining_bytes {
+            return false;
+        }
+        self.remaining_nodes -= nodes;
+        self.remaining_bytes -= bytes;
+        true
+    }
+}
+
+fn symbol_parts_bytes(name: &str, detail: Option<&str>, doc: Option<&str>) -> usize {
+    core::mem::size_of::<DocumentSymbolInfo>()
+        .saturating_add(name.len())
+        .saturating_add(detail.map_or(0, str::len))
+        .saturating_add(doc.map_or(0, str::len))
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '-' || ch == '_'
+}
+
+fn rewrite_projected_detail(
+    detail: &str,
+    local_name: &str,
+    exp_name: &str,
+    kind: DocumentSymbolKind,
+) -> String {
+    if local_name == exp_name {
+        return detail.to_string();
+    }
+    if let Some(rest) = detail
+        .strip_prefix(local_name)
+        .and_then(|s| s.strip_prefix(" :: "))
+    {
+        return format!("{} :: {}", exp_name, rest);
+    }
+    let prefixes: &[&str] = match kind {
+        DocumentSymbolKind::Type => &["opaque record ", "opaque type ", "record ", "type "],
+        DocumentSymbolKind::Trait => &["trait "],
+        DocumentSymbolKind::Effect => &["effect "],
+        _ => &[],
+    };
+    for prefix in prefixes {
+        if let Some(after_prefix) = detail.strip_prefix(prefix) {
+            if let Some(rest) = after_prefix.strip_prefix(local_name) {
+                if rest.chars().next().is_none_or(|c| !is_ident_continue(c)) {
+                    return format!("{}{}{}", prefix, exp_name, rest);
+                }
             }
-            sym
-        })
-        .collect()
+        }
+    }
+    detail.to_string()
+}
+
+fn filter_public_symbols(symbols: Vec<DocumentSymbolInfo>) -> Vec<DocumentSymbolInfo> {
+    let mut budget = ProjectionBudget::new(MAX_DOCGEN_SYMBOLS, MAX_DOCGEN_PROJECTION_BYTES);
+    filter_public_symbols_budgeted(symbols, &mut budget).0
+}
+
+fn filter_public_symbols_budgeted(
+    symbols: Vec<DocumentSymbolInfo>,
+    budget: &mut ProjectionBudget,
+) -> (Vec<DocumentSymbolInfo>, usize, usize) {
+    let mut out = Vec::new();
+    let mut out_nodes = 0usize;
+    let mut out_bytes = 0usize;
+
+    for mut sym in symbols {
+        if !sym.is_public || is_synthetic_sym_name(&sym.name) {
+            continue;
+        }
+        let raw_exported = core::mem::take(&mut sym.exported_names);
+
+        if raw_exported.is_empty() {
+            let own_bytes =
+                symbol_parts_bytes(&sym.name, sym.detail.as_deref(), sym.doc.as_deref());
+            budget.debit_primary(1, own_bytes);
+            let (children, children_nodes, children_bytes) = if sym.children.is_empty() {
+                (Vec::new(), 0, 0)
+            } else {
+                filter_public_symbols_budgeted(sym.children, budget)
+            };
+            sym.children = children;
+            out.push(sym);
+            out_nodes = out_nodes.saturating_add(1).saturating_add(children_nodes);
+            out_bytes = out_bytes
+                .saturating_add(own_bytes)
+                .saturating_add(children_bytes);
+            continue;
+        }
+
+        // Deduplicate and filter synthetic export aliases in O(K).
+        let mut valid_exports: Vec<&str> = Vec::with_capacity(raw_exported.len());
+        let mut seen_exp: HashSet<&str> = HashSet::new();
+        for exp in &raw_exported {
+            if !is_synthetic_sym_name(exp) && seen_exp.insert(exp.as_str()) {
+                valid_exports.push(exp.as_str());
+            }
+        }
+        if valid_exports.is_empty() {
+            continue;
+        }
+
+        if valid_exports.len() == 1 {
+            let exp = valid_exports[0];
+            if exp != sym.name {
+                sym.detail = sym
+                    .detail
+                    .as_deref()
+                    .map(|d| rewrite_projected_detail(d, &sym.name, exp, sym.kind));
+                sym.name = exp.to_string();
+            }
+            let own_bytes =
+                symbol_parts_bytes(&sym.name, sym.detail.as_deref(), sym.doc.as_deref());
+            budget.debit_primary(1, own_bytes);
+            let (children, children_nodes, children_bytes) = if sym.children.is_empty() {
+                (Vec::new(), 0, 0)
+            } else {
+                filter_public_symbols_budgeted(sym.children, budget)
+            };
+            sym.children = children;
+            out.push(sym);
+            out_nodes = out_nodes.saturating_add(1).saturating_add(children_nodes);
+            out_bytes = out_bytes
+                .saturating_add(own_bytes)
+                .saturating_add(children_bytes);
+            continue;
+        }
+
+        // Multi-alias export (`valid_exports.len() >= 2`):
+        // 1. Pre-compute primary entry metadata and debit its primary node.
+        let primary_exp = valid_exports[0];
+        let primary_detail = if primary_exp != sym.name {
+            sym.detail
+                .as_deref()
+                .map(|d| rewrite_projected_detail(d, &sym.name, primary_exp, sym.kind))
+        } else {
+            None
+        };
+        let primary_own_bytes = symbol_parts_bytes(
+            primary_exp,
+            primary_detail.as_deref().or(sym.detail.as_deref()),
+            sym.doc.as_deref(),
+        );
+        budget.debit_primary(1, primary_own_bytes);
+
+        // 2. Recursively project children once before considering alias clones.
+        let (children, children_nodes, children_bytes) = if sym.children.is_empty() {
+            (Vec::new(), 0, 0)
+        } else {
+            filter_public_symbols_budgeted(sym.children, budget)
+        };
+        sym.children = children;
+
+        // 3. Emit additional alias clones strictly within remaining node and byte budgets.
+        let subtree_nodes = 1usize.saturating_add(children_nodes);
+        let detail_min_len = sym
+            .detail
+            .as_deref()
+            .map_or(0, |d| d.len().saturating_sub(sym.name.len()));
+        let doc_len = sym.doc.as_deref().map_or(0, str::len);
+        let mut extras = Vec::new();
+        let mut extras_nodes = 0usize;
+        let mut extras_bytes = 0usize;
+
+        for &exp in &valid_exports[1..] {
+            let min_clone_bytes = core::mem::size_of::<DocumentSymbolInfo>()
+                .saturating_add(exp.len())
+                .saturating_add(detail_min_len)
+                .saturating_add(doc_len)
+                .saturating_add(children_bytes);
+            if subtree_nodes > budget.remaining_nodes || min_clone_bytes > budget.remaining_bytes {
+                break;
+            }
+            let alias_detail = if exp != sym.name {
+                sym.detail
+                    .as_deref()
+                    .map(|d| rewrite_projected_detail(d, &sym.name, exp, sym.kind))
+            } else {
+                None
+            };
+            let alias_own_bytes = symbol_parts_bytes(
+                exp,
+                alias_detail.as_deref().or(sym.detail.as_deref()),
+                sym.doc.as_deref(),
+            );
+            let clone_bytes = alias_own_bytes.saturating_add(children_bytes);
+            if !budget.try_consume(subtree_nodes, clone_bytes) {
+                break;
+            }
+            let mut cloned = sym.clone();
+            if let Some(d) = alias_detail {
+                cloned.detail = Some(d);
+            }
+            cloned.name = exp.to_string();
+            extras.push(cloned);
+            extras_nodes = extras_nodes.saturating_add(subtree_nodes);
+            extras_bytes = extras_bytes.saturating_add(clone_bytes);
+        }
+
+        // 4. Finalize primary entry in place (preserving `@pub` declaration order).
+        if let Some(d) = primary_detail {
+            sym.detail = Some(d);
+        }
+        if primary_exp != sym.name {
+            sym.name = primary_exp.to_string();
+        }
+        out.push(sym);
+        out.extend(extras);
+        out_nodes = out_nodes
+            .saturating_add(subtree_nodes)
+            .saturating_add(extras_nodes);
+        out_bytes = out_bytes
+            .saturating_add(primary_own_bytes)
+            .saturating_add(children_bytes)
+            .saturating_add(extras_bytes);
+    }
+
+    (out, out_nodes, out_bytes)
 }
 
 fn format_module_summary(sym: &DocumentSymbolInfo) -> String {
@@ -1413,6 +1644,161 @@ effect Net-IO = (Tcp-Open, Tcp-Write)
             !alias_hover.contents.contains("Net-IO :: effect Net-IO"),
             "hover must not duplicate effect alias header: {}",
             alias_hover.contents
+        );
+    }
+
+    #[test]
+    fn rewrite_projected_detail_handles_signature_and_header_prefixes() {
+        assert_eq!(
+            rewrite_projected_detail(
+                "mk-pred :: Keyword -> String -> (a -> Bool) -> Spec[a]",
+                "mk-pred",
+                "pred",
+                DocumentSymbolKind::Function,
+            ),
+            "pred :: Keyword -> String -> (a -> Bool) -> Spec[a]"
+        );
+        assert_eq!(
+            rewrite_projected_detail(
+                "Keyword -> String -> (a -> Bool) -> Spec[a]",
+                "mk-pred",
+                "pred",
+                DocumentSymbolKind::Function,
+            ),
+            "Keyword -> String -> (a -> Bool) -> Spec[a]"
+        );
+        assert_eq!(
+            rewrite_projected_detail(
+                "opaque record Secret-Box[a]",
+                "Secret-Box",
+                "Public-Box",
+                DocumentSymbolKind::Type,
+            ),
+            "opaque record Public-Box[a]"
+        );
+        assert_eq!(
+            rewrite_projected_detail(
+                "type Foo-Bar = Int",
+                "Foo",
+                "Baz",
+                DocumentSymbolKind::Type,
+            ),
+            "type Foo-Bar = Int"
+        );
+    }
+
+    #[test]
+    fn filter_public_symbols_filters_synthetics_and_enforces_projection_budgets() {
+        use crate::inspect::TextRange;
+
+        let dummy_range = TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line: 0,
+            end_col: 1,
+            start_byte: 0,
+            end_byte: 1,
+        };
+        let mk_sym = |name: &str, doc: Option<String>, exported: Vec<&str>, children: Vec<DocumentSymbolInfo>| {
+            DocumentSymbolInfo {
+                name: name.to_string(),
+                kind: if children.is_empty() {
+                    DocumentSymbolKind::Function
+                } else {
+                    DocumentSymbolKind::Module
+                },
+                detail: Some("Int -> Int".to_string()),
+                doc,
+                range: dummy_range,
+                selection_range: dummy_range,
+                children,
+                is_public: true,
+                exported_names: exported.into_iter().map(String::from).collect(),
+            }
+        };
+
+        // 1. Synthetic local names and synthetic export aliases are both filtered.
+        let syms = vec![
+            mk_sym("__priv", None, vec![], vec![]),
+            mk_sym("helper#mh", None, vec![], vec![]),
+            mk_sym("gen#m12", None, vec![], vec![]),
+            mk_sym("ns#mod", None, vec![], vec![]),
+            mk_sym(
+                "real-fn",
+                None,
+                vec!["good-pub", "__bad", "leak#mh", "hyg#m3", "mod#mod", "good-pub"],
+                vec![],
+            ),
+            mk_sym("only-synth-alias", None, vec!["__x", "y#m7"], vec![]),
+        ];
+        let filtered = filter_public_symbols(syms);
+        let names: Vec<&str> = filtered.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["good-pub"]);
+
+        // 2. Flat large-doc symbol with 200 aliases stops deterministically at byte cap.
+        let big_doc = "x".repeat(128 * 1024);
+        let aliases: Vec<String> = (0..200).map(|i| format!("alias-{}", i)).collect();
+        let flat_sym = DocumentSymbolInfo {
+            name: "big-fn".to_string(),
+            kind: DocumentSymbolKind::Function,
+            detail: Some("Int -> Int".to_string()),
+            doc: Some(big_doc),
+            range: dummy_range,
+            selection_range: dummy_range,
+            children: Vec::new(),
+            is_public: true,
+            exported_names: aliases,
+        };
+        let mut byte_budget = ProjectionBudget::new(MAX_DOCGEN_SYMBOLS, MAX_DOCGEN_PROJECTION_BYTES);
+        let (flat_out, flat_nodes, flat_bytes) =
+            filter_public_symbols_budgeted(vec![flat_sym], &mut byte_budget);
+        assert!(
+            flat_out.len() > 1 && flat_out.len() <= 17,
+            "expected byte budget to cap 128 KiB doc clones to <= 17 entries, got {}",
+            flat_out.len()
+        );
+        assert_eq!(flat_out.len(), flat_nodes);
+        assert!(
+            flat_bytes <= MAX_DOCGEN_PROJECTION_BYTES + 256 * 1024,
+            "projected bytes must stay bounded, got {}",
+            flat_bytes
+        );
+        assert_eq!(flat_out[0].name, "alias-0");
+
+        // 3. 12-deep 4-alias billion-laughs symbol tree stays strictly within MAX_DOCGEN_SYMBOLS.
+        let mut node = mk_sym("leaf", None, vec!["l1", "l2", "l3", "l4"], vec![]);
+        for depth in (1..=12).rev() {
+            let a1 = format!("m{}-a1", depth);
+            let a2 = format!("m{}-a2", depth);
+            let a3 = format!("m{}-a3", depth);
+            let a4 = format!("m{}-a4", depth);
+            node = DocumentSymbolInfo {
+                name: format!("m{}", depth),
+                kind: DocumentSymbolKind::Module,
+                detail: None,
+                doc: None,
+                range: dummy_range,
+                selection_range: dummy_range,
+                children: vec![node],
+                is_public: true,
+                exported_names: vec![a1, a2, a3, a4],
+            };
+        }
+        let mut node_budget = ProjectionBudget::new(MAX_DOCGEN_SYMBOLS, MAX_DOCGEN_PROJECTION_BYTES);
+        let (nested_out, nested_nodes, nested_bytes) =
+            filter_public_symbols_budgeted(vec![node], &mut node_budget);
+        assert!(!nested_out.is_empty());
+        assert!(
+            nested_nodes <= MAX_DOCGEN_SYMBOLS,
+            "billion-laughs projection must stay <= {} nodes, got {}",
+            MAX_DOCGEN_SYMBOLS,
+            nested_nodes
+        );
+        assert!(
+            nested_bytes <= MAX_DOCGEN_PROJECTION_BYTES,
+            "billion-laughs projection must stay <= {} bytes, got {}",
+            MAX_DOCGEN_PROJECTION_BYTES,
+            nested_bytes
         );
     }
 }

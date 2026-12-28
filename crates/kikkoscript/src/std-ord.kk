@@ -1,6 +1,6 @@
 ;;;; KikkoScript Comparator Combinators & Value-Level Functor (`std.ord`).
 ;;;;
-;;;; Import with `use std.ord.{..}` or `use std.ord.{ compare-int, compare-str, compare-by, then-ord, reverse-ord, make-ops, sort-by }`.
+;;;; Import with `use std.ord.{..}` or `use std.ord.{ compare-int, compare-str, compare-by, then-compare, reverse, make-ops, sort-by }`.
 ;;;; Composable total-order comparators (`a -> a -> Int`, returning `-1`, `0`, `1`)
 ;;;; and the value-level `make-ops` functor taking any `{ compare :: a -> a -> Int can e, .. }`
 ;;;; record or `mod` and producing `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`.
@@ -16,7 +16,7 @@ std = mod do
         @pub {
             compare-num, compare-int, compare-float, compare-rat, compare-bool,
             compare-str, compare-str-nfc, compare-keyword,
-            compare-by, reverse-ord, then-ord, sort-with, sort-by,
+            compare-by, reverse, then-compare, sort-with, sort-by,
             make-ops, int-ops, str-ops, nfc-ops, keyword-ops,
         }
 
@@ -65,11 +65,11 @@ std = mod do
         compare-by = key-fn cmp -> a b -> cmp (key-fn a) (key-fn b)
 
         ;;; Inverts any comparator into descending order.
-        reverse-ord = cmp -> a b -> cmp b a
+        reverse = cmp -> a b -> cmp b a
 
         ;;; Chains a secondary tie-breaker comparator in data-last pipeline order:
-        ;;; `compare-by .host compare-str |> then-ord (compare-by .port compare-int)`.
-        then-ord = secondary primary -> a b -> do
+        ;;; `compare-by .host compare-str |> then-compare (compare-by .port compare-int)`.
+        then-compare = secondary primary -> a b -> do
             r = primary a b
             if r == 0 do secondary a b else r end
         end

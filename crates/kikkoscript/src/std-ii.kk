@@ -31,10 +31,10 @@ std = mod do
     @pub { ii }
     ii = mod do
         @pub {
-            parse, parse-with, parse-strict, resolve-tags, resolve-tags-strict,
+            parse, parse-with, parse-with-strict, resolve-tags, resolve-tags-strict,
             stringify, stringify-pretty, try-stringify, try-stringify-pretty, format,
             from-json, to-json,
-            get-key, get-kw, get-field, get-index, get-in,
+            get-key, get-keyword, get-field, get-index, get-in,
             as-bool, as-int, as-rat, as-float, as-string, as-keyword,
             as-list, as-map, as-set, as-record, as-option, as-tag,
         }
@@ -243,8 +243,8 @@ std = mod do
 
         ;;; Parses an `.ii` document and strictly resolves all custom tags using
         ;;; `handlers`, rejecting unregistered tags (except `#inst` and `#uuid`).
-        parse-strict :: Map[String, II -> Result[II, String]] -> String -> Result[II, String]
-        parse-strict = handlers input -> match parse input do
+        parse-with-strict :: Map[String, II -> Result[II, String]] -> String -> Result[II, String]
+        parse-with-strict = handlers input -> match parse input do
             | Ok val -> resolve-tags-strict handlers val
             | Err e -> Err e
         end
@@ -258,8 +258,8 @@ std = mod do
         end
 
         ;;; Looks up a keyword key (e.g. `:db/host`) in an `II-Map`.
-        get-kw :: Keyword -> II -> Option[II]
-        get-kw = kw val -> get-key (II-Keyword kw) val
+        get-keyword :: Keyword -> II -> Option[II]
+        get-keyword = kw val -> get-key (II-Keyword kw) val
 
         ;;; Looks up a named field in an `II-Record` or a string key in an `II-Map`.
         get-field :: String -> II -> Option[II]

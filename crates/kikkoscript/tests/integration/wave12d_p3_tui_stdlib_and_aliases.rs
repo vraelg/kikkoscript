@@ -4,8 +4,8 @@
 //!   (`wrap-text`, `vstack`, `hstack`), and pruning of stateful Elm widgets.
 //! - White-Glove #7 Stdlib Pack: `prelude.kk` collection helpers (`for-each`,
 //!   `find-index`, `take-while`, `drop-while`, `split-by`, `try-reduce`,
-//!   polymorphic `Ord[a]` `list-sort`), `std.fmt` (`fmt-pad-left-with`,
-//!   `fmt-pad-right-with`, `int-to-hex-padded`), and `std.cli`
+//!   polymorphic `Ord[a]` `list-sort`), `std.fmt` (`pad-left-with`,
+//!   `pad-right-with`, `int-to-hex-padded`), and `std.cli`
 //!   (`get-int-opt`, `get-enum-opt`, `get-key-val-opts`).
 //! - Retirement of duplicate aliases and Pass 2 pruned stdlib helpers
 //!   (`reverse`, `dissoc`, `set-inter`,
@@ -23,7 +23,7 @@ fn wave12d_p3_wg1_run_app_dirty_and_with_suspended_tui() {
         .eval_str_as(
             r#"
 use std.term.{
-    term-size, with-tui, with-suspended-tui, with-mock-term, run-app-dirty,
+    size, with-tui, with-suspended-tui, with-mock-term, run-app-dirty,
 }
 
 ;; 1. `run-app-dirty`: DEC 2026 sync output, zero `\x1B[2J`, `No-Redraw` skips view & write.
@@ -67,10 +67,10 @@ empty-frame-ok =
     empty-res == :done
     and empty-frames == ["\x1B[?2026h\x1B[H\x1B[J\x1B[?2026l"]
 
-;; Effectful `view` (querying `term-size ()`) composes cleanly with `run-app-dirty`.
+;; Effectful `view` (querying `size ()`) composes cleanly with `run-app-dirty`.
 (eff-res, eff-frames) = with-mock-term (80, 24) [Ev-Eof] (->
     run-app-dirty 10 () (_ -> do
-        (cols, rows) = term-size ()
+        (cols, rows) = size ()
         "${cols}x${rows}"
     end) (_ _ -> Quit :ok)
 )
@@ -202,7 +202,7 @@ fn wave12d_p3_wg1_pure_widgets_and_vt_layout() {
         .eval_str_as(
             r#"
 use std.term.{
-    pad-right, pad-left, draw-box, render-table,
+    pad-width-right, pad-width-left, draw-box, render-table,
     wrap-text, vstack, hstack,
 }
 
@@ -225,16 +225,16 @@ layout-ok =
     and count cols-80 == 3
     and all (l -> str-display-width l == 80) cols-80
 
-;; 2. Odd-width CJK truncation alignment across `pad-right`, `pad-left`,
+;; 2. Odd-width CJK truncation alignment across `pad-width-right`, `pad-width-left`,
 ;;    `hstack`, `draw-box`, and `render-table`.
 cjk-hstack = hstack 2 [(5, ["漢字漢", "hello"]), (4, ["col2", "col2"])]
 cjk-box = str-lines (draw-box 7 "" ["漢字漢", "hello"])
 cjk-tbl = render-table ["A", "B"] [5, 4] [["漢字漢", "col2"], ["hello", "col2"]]
 odd-cjk-align-ok =
-    pad-right 5 "漢字漢" == "漢字 "
-    and pad-left 5 "漢字漢" == " 漢字"
-    and str-display-width (pad-right 5 "漢字漢") == 5
-    and str-display-width (pad-left 5 "漢字漢") == 5
+    pad-width-right 5 "漢字漢" == "漢字 "
+    and pad-width-left 5 "漢字漢" == " 漢字"
+    and str-display-width (pad-width-right 5 "漢字漢") == 5
+    and str-display-width (pad-width-left 5 "漢字漢") == 5
     and cjk-hstack == ["漢字   col2", "hello  col2"]
     and all (l -> str-display-width l == 11) cjk-hstack
     and all (l -> str-display-width l == 7) cjk-box
@@ -291,8 +291,8 @@ fn wave12d_p3_wg7_prelude_fmt_and_cli_stdlib_pack() {
     let checks: Vec<bool> = host
         .eval_str_as(
             r#"
-use std.fmt.{ fmt-pad-left-with, fmt-pad-right-with, int-to-hex-padded }
-use std.cli.{ default-cmd, opt-spec, parse-args, get-int-opt, get-enum-opt, get-key-val-opts }
+use std.fmt.{ pad-left-with, pad-right-with, int-to-hex-padded }
+use std.cli.{ cmd-spec, opt-spec, parse-args, get-int-opt, get-enum-opt, get-key-val-opts }
 
 ;; 1. Prelude collection pack (effect-polymorphic, tail-recursive, short-circuiting).
 (fe-res, fe-sum) = run-state 0 (-> for-each (x -> modify-state (s -> s + x)) [10, 20, 30])
@@ -370,13 +370,13 @@ sort-ord-ok =
 
 ;; 2. `std.fmt` additions: padding and signed zero-padded hex.
 pad-ok =
-    fmt-pad-left-with 5 "0" "42" == "00042"
-    and fmt-pad-right-with 6 "." "hi" == "hi...."
-    and fmt-pad-left-with 7 "--" "hi" == "----hi"
-    and fmt-pad-left-with 5 "" "hi" == "hi"
-    and fmt-pad-right-with 5 "\x1B[31m" "hi" == "hi"
-    and fmt-pad-left-with 2 "0" "hello" == "hello"
-    and fmt-pad-right-with (-1) "0" "hi" == "hi"
+    pad-left-with 5 "0" "42" == "00042"
+    and pad-right-with 6 "." "hi" == "hi...."
+    and pad-left-with 7 "--" "hi" == "----hi"
+    and pad-left-with 5 "" "hi" == "hi"
+    and pad-right-with 5 "\x1B[31m" "hi" == "hi"
+    and pad-left-with 2 "0" "hello" == "hello"
+    and pad-right-with (-1) "0" "hi" == "hi"
 
 hex-ok =
     int-to-hex-padded 4 255 == "00ff"
@@ -386,7 +386,7 @@ hex-ok =
     and int-to-hex-padded 16 (-9223372036854775807 - 1) == "-8000000000000000"
 
 ;; 3. `std.cli` typed extractors: `get-int-opt`, `get-enum-opt`, `get-key-val-opts`.
-base-cmd = default-cmd "ctl" "Control CLI"
+base-cmd = cmd-spec "ctl" "Control CLI"
 spec = match base-cmd do
     | Cmd-Spec info -> Cmd-Spec (Cmd-Info {
         ..info,

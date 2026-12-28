@@ -1894,3 +1894,117 @@ get-host = r -> r.host
     assert_tok("r has { host :: String }", 8, 4, "property");
     assert_tok("get-host = r -> r.host", 11, 1, "parameter");
 }
+
+#[test]
+fn wave13a_lsp_document_symbol_and_rename_preserve_local_names_under_pub_alias() {
+    let uri = "file:///mem/pub-alias-rename.kk";
+    let src = concat!(
+        "@pub { internal-add as add }\n",
+        "internal-add = a b -> a + b\n",
+        "other = x -> x + 1\n",
+    );
+
+    let (internal_line, internal_col) = find_pos(src, "internal-add =");
+    let (other_line, other_col) = find_pos(src, "other =");
+
+    let msgs = run_lsp_requests(&[
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"text":{}}}}}}}"#,
+            json_str(uri),
+            json_str(src)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+            json_str(uri)
+        ),
+        // Renaming `other` -> `internal-add` must be rejected as a top-level collision.
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{},"character":{}}},"newName":"internal-add"}}}}"#,
+            json_str(uri),
+            other_line,
+            other_col
+        ),
+        // Renaming `internal-add` -> `add` must be accepted cleanly.
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{},"character":{}}},"newName":"add"}}}}"#,
+            json_str(uri),
+            internal_line,
+            internal_col
+        ),
+    ]);
+
+    let diags = diagnostics_for_uri(&msgs, uri);
+    let errors: Vec<&Json> = diags
+        .iter()
+        .filter(|d| d.get("severity").and_then(json_i64) == Some(1))
+        .collect();
+    assert!(errors.is_empty(), "expected zero errors, got {:?}", errors);
+
+    // 1. `documentSymbol` reports local `internal-add` and `other` with exact `selectionRange`s.
+    let syms = response_by_id(&msgs, 1)
+        .get("result")
+        .and_then(Json::as_array)
+        .expect("documentSymbol result must be an array");
+    let sym_names: Vec<&str> = syms
+        .iter()
+        .filter_map(|s| s.get("name").and_then(Json::as_str))
+        .collect();
+    assert_eq!(sym_names, vec!["internal-add", "other"]);
+
+    let check_sel_range = |sym: &Json, exp_line: usize, exp_start: usize, exp_end: usize| {
+        let sel = sym
+            .get("selectionRange")
+            .expect("selectionRange must be present");
+        let start = sel.get("start").expect("selectionRange.start");
+        let end = sel.get("end").expect("selectionRange.end");
+        assert_eq!(start.get("line").and_then(json_i64), Some(exp_line as i64));
+        assert_eq!(
+            start.get("character").and_then(json_i64),
+            Some(exp_start as i64)
+        );
+        assert_eq!(end.get("line").and_then(json_i64), Some(exp_line as i64));
+        assert_eq!(end.get("character").and_then(json_i64), Some(exp_end as i64));
+    };
+    check_sel_range(
+        &syms[0],
+        internal_line,
+        internal_col,
+        internal_col + "internal-add".len(),
+    );
+    check_sel_range(&syms[1], other_line, other_col, other_col + "other".len());
+
+    // 2. Renaming `other` -> `internal-add` is rejected as a top-level collision.
+    let reject_err = response_by_id(&msgs, 2)
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Json::as_str)
+        .expect("renaming `other` -> `internal-add` must return a JSON-RPC error");
+    assert!(
+        reject_err.contains("already exists"),
+        "expected top-level collision error, got: {}",
+        reject_err
+    );
+
+    // 3. Renaming `internal-add` -> `add` is accepted cleanly with valid edits.
+    let rename_resp = response_by_id(&msgs, 3);
+    assert!(
+        rename_resp.get("error").is_none(),
+        "renaming `internal-add` -> `add` must not be falsely rejected: {:?}",
+        rename_resp
+    );
+    let edits = rename_resp
+        .get("result")
+        .and_then(|r| r.get("changes"))
+        .and_then(|c| c.get(uri))
+        .and_then(Json::as_array)
+        .expect("expected workspace edit changes for uri");
+    assert_eq!(
+        edits.len(),
+        2,
+        "expected edits at `@pub` local reference and declaration, got {:?}",
+        edits
+    );
+    for edit in edits {
+        assert_eq!(edit.get("newText").and_then(Json::as_str), Some("add"));
+    }
+}

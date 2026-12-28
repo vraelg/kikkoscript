@@ -1486,8 +1486,8 @@ bw = (
     bit-not 0,
 )
 
-; 2. Record <-> Map bridges & Clojure 1.13-style data-driven `std.map.{ select-map, select-all-map }`
-use std.map.{ select-map, select-all-map }
+; 2. Record <-> Map bridges & Clojure 1.13-style data-driven `std.map.{ select, select-all }`
+use std.map.{ select, select-all }
 record Cfg-Rec = { host :: String, user :: String }
 cfg-rec = Cfg-Rec { host = "localhost", user = "admin" }
 r-keys = record-keys cfg-rec
@@ -1499,8 +1499,8 @@ schema = Map-Select-Spec {
     defaults = map-from [("port", "5432"), ("tls", "true")],
 }
 incoming = map-from [("host", "db.local"), ("extra", "ignored")]
-sel = incoming |> select-map schema
-sel-all = incoming |> select-all-map schema
+sel = incoming |> select schema
+sel-all = incoming |> select-all schema
 
 (
     (a, b, c, d, fl, cl, rd, sq, el, tr, conv, p-ok, p-err, pf-ok),
@@ -4803,7 +4803,7 @@ r-no-else = when-match Ok _ = Err "skip" do () end
 #[test]
 fn std_map_nested_path_direct_calls_and_annotated_selectors() {
     let src = r#"
-use std.map.{ select-map, select-all-map, get-in, assoc-in, update-in, deep-merge }
+use std.map.{ select, select-all, get-in, assoc-in, update-in, deep-merge }
 
 nested = { :db { :port 5432, :replicas 3 } }
 cfgs = [
@@ -4826,8 +4826,8 @@ ports-a1 = assoced-1 |> map (c -> std.map.get-in [:db, :port] c |> option-or 0)
 reps-a2 = assoced-2 |> map (c -> get-in [:db, :replicas] c |> option-or 0)
 
 spec = Map-Select-Spec { required = [:a], defaults = { :b 2 } }
-sel = select-map spec { :a 1, :c 3 }
-sel-all = select-all-map spec { :a 1, :c 3 }
+sel = select spec { :a 1, :c 3 }
+sel-all = select-all spec { :a 1, :c 3 }
 merged = deep-merge { :db { :port 6000 } } nested
 merged-port = get-in [:db, :port] merged |> option-or 0
 

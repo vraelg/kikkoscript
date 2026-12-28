@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn standalone_facade_handles_nominal_types_toml_host_module_signals_and_replay() {
         let script = r#"
-use std.ii.{ parse, get-kw, as-string }
+use std.ii.{ parse, get-keyword, as-string }
 
 type Policy-Verdict =
     | Verdict-Allow String
@@ -356,7 +356,7 @@ meta-ii = match parse '{ :vault/ref #secret-ref "api-token" }' do
     | Ok v -> v
     | Err e -> raise :bridge/ii-err e
 end
-ref-uri = get-kw :vault/ref meta-ii |?> as-string |> option-or ""
+ref-uri = get-keyword :vault/ref meta-ii |?> as-string |> option-or ""
 
 warn :policy/bridge-version toml.version
 

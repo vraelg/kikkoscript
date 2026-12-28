@@ -336,14 +336,14 @@ assert-eq (:db/host db-map, :net/region db-map, :env db-map) (Some 'pg.local', S
 assert-eq (:port overridden, :missing overridden) (Some '6432', None)
 assert-eq ([defaults, overridden] |> map :port) [Some '5432', Some '6432']
 
-;; Data-driven `select-map` from `std.map` with `Map-Select-Spec`
-use std.map.{ select-map }
+;; Data-driven `select` from `std.map` with `Map-Select-Spec`
+use std.map.{ select }
 schema = Map-Select-Spec {
     required = [:host, :db],
     defaults = { :port '5432' },
 }
 sel = { :host 'db.local', :extra 'ignored' }
-    |> select-map schema
+    |> select schema
 assert-eq (:port sel.selected |> option-or '') '5432'
 assert-eq sel.missing [:db]
 assert-eq (map-keys sel.excess) [:extra]
@@ -571,13 +571,13 @@ intermediate list allocations across six orthogonal pieces:
 2. **Namespaced `:ns/name` keywords** (`:svc/name`, `:net.tls/mode`, `:http/port`, `:audit/owner`): Multiple subsystems can share a flat open map without key collisions, inspect namespaces via `keyword-ns` / `keyword-name`, and call any keyword directly as a map lookup (`:svc/env svc -> Option[v]`).
 3. **Open persistent `{ :ns/key val }` maps + Hybrid B unions**: `Map[Keyword, String | Int | Keyword]` holds heterogeneous domain facts without wrapper-enum boilerplate while still checking every branch statically via occurrence typing (`is-keyword`, `is-int`, `is-string`).
 4. **Nominal-to-open bridge (`record-keys`, `record-has`, `record-to-map`)**: Keep closed nominal `record`s where invariants are fixed, and lift them into open persistent maps at serialization, audit, or schema-checking boundaries.
-5. **Data-driven boundary schemas & nested paths (`std.map`)**: Selection specs (`Map-Select-Spec`) are plain first-class values passed to `select-map` (strict allowlist + defaults + `missing` + `excess`) or `select-all-map` (open-world accretion: keeps unknown downstream keys while filling defaults and listing `missing` required keys), alongside `get-in`, `assoc-in`, and `update-in`.
-6. **Callable `#{...}` sets (`Set[a] <: a -> Bool`) & single-pass `std.stream` transducers**: Sets plug directly into `filter` and `std.stream.filtering` as predicates; `std.stream` composes `filtering`, `keeping`, `mapping`, `dedupe`, and `taking` into one zero-allocation push-fold pass — and `sink-both` + `sink-map` compute multiple aggregates in that same pass, reusable over both lists and `std.concurrency` queues (`collect-queue`).
+5. **Data-driven boundary schemas & nested paths (`std.map`)**: Selection specs (`Map-Select-Spec`) are plain first-class values passed to `select` (strict allowlist + defaults + `missing` + `excess`) or `select-all` (open-world accretion: keeps unknown downstream keys while filling defaults and listing `missing` required keys), alongside `get-in`, `assoc-in`, and `update-in`.
+6. **Callable `#{...}` sets (`Set[a] <: a -> Bool`) & single-pass `std.stream` transducers**: Sets plug directly into `filter` and `std.stream.filtering` as predicates; `std.stream` composes `filtering`, `keeping`, `mapping`, `deduping`, and `taking` into one zero-allocation push-fold pass — and `sink-both` + `sink-map` compute multiple aggregates in that same pass, reusable over both lists and `std.concurrency` queues (`collect-queue`).
 
 ```kk
-use std.map.{ select-map, select-all-map, get-in, assoc-in, update-in }
+use std.map.{ select, select-all, get-in, assoc-in, update-in }
 use std.stream.{
-    collect, collect-raw, then-flow, filtering, mapping, dedupe, taking,
+    collect, collect-raw, then-flow, filtering, mapping, deduping, taking,
     sink-both, sink-map, to-list, to-sum, to-product, to-count
 }
 
@@ -636,7 +636,7 @@ end
 
 ;; Single-pass fused push-fold pipeline: drop non-live entries, collapse adjacent
 ;; duplicates, cap at 3 entries, and compute names + `(total-weight, count)` in ONE pass
-live-flow = filtering is-live |> then-flow dedupe |> then-flow (taking 3)
+live-flow = filtering is-live |> then-flow deduping |> then-flow (taking 3)
 stats-sink = sink-both (mapping service-weight to-sum) to-count
     |> sink-map ((total, n) -> (total, if n == 0 do 0 else total / n end))
 dual-sink = sink-both (mapping service-label to-list) stats-sink
@@ -664,7 +664,7 @@ assert-eq (get-in [:net/ingress, :net.tls/mode] bumped) (Some 'mutual-tls')
 assert-eq (get-in [:db/primary, :db/pool] bumped) (Some 32)
 assert-eq (keyword-ns :net.tls/mode, keyword-name :net.tls/mode) (Some 'net.tls', 'mode')
 
-;; 5. Data-driven boundary schemas: strict (`select-map`) vs. open-world (`select-all-map`)
+;; 5. Data-driven boundary schemas: strict (`select`) vs. open-world (`select-all`)
 ingress-schema = Map-Select-Spec {
     required = [:net.tls/mode]
     defaults = { :http/retries '3' }
@@ -672,12 +672,12 @@ ingress-schema = Map-Select-Spec {
 raw-ingress = { :net.tls/mode 'strict', :audit/owner 'platform' }
 
 ;; Strict allowlist: tracks unexpected `:audit/owner` in `excess`
-strict-res = select-map ingress-schema raw-ingress
+strict-res = select ingress-schema raw-ingress
 assert-eq (:http/retries strict-res.selected, strict-res.missing, map-keys strict-res.excess) (Some '3', [], [:audit/owner])
 
 ;; Open-world accretion: fills defaults and checks required keys while preserving
 ;; `:audit/owner` untouched for downstream consumers
-open-res = select-all-map ingress-schema raw-ingress
+open-res = select-all ingress-schema raw-ingress
 assert-eq (:http/retries open-res.selected, :audit/owner open-res.selected, open-res.missing) (Some '3', Some 'platform', [])
 ```
 
@@ -1215,7 +1215,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 ## Where to Go Next
 
 - **Architecture & Invariants**: [`ARCHITECTURE.md`](../ARCHITECTURE.md) (crate DAG, compiler pipeline, layout and safety invariants)
-- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 18 on-demand `std.*` modules)
+- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 19 on-demand `std.*` modules, including `std.crypto`)
 - **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib, `kk run`, `kk build`, and Umibudo workspaces)
 - **Rust FFI & Conditions Mini-Tutorial**: [`docs/learn-kikkoscript-rust-ffi-in-y-minutes.md`](./learn-kikkoscript-rust-ffi-in-y-minutes.md) (data-only `kikkoscript-common` derives, `HostModule`, crate tie-in with KikkoScript conditions & restarts, async supervision)
 - **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `CompileConfig`, `SandboxConfig`, `Inject`, `Effect`, `.kkb` v2 bytecode, `kikkoscript::ii`, `kikkoscript::json`, replay, async, `par_call`)

@@ -9,9 +9,9 @@
 ;;;;   single-pass finding aggregation and severity scoring.
 ;;;; - `impl To-String for Lint-Finding` for structured report formatting.
 
-use std.ii.{ parse, stringify-pretty, get-kw, as-int, as-bool }
+use std.ii.{ parse, stringify-pretty, get-keyword, as-int, as-bool }
 use std.pred.{ in-range }
-use std.spec.{ matching, spec-all, spec-by, validate, explain-str }
+use std.spec.{ matching, all-of, by, validate, explain-str }
 use std.stream.{ collect, filtering, mapping, then-flow, sink-both, to-sum, to-count }
 
 type Severity =
@@ -103,8 +103,8 @@ grammar Naming-Grammar do
     token binding-name { [ <has-underscore> | <has-upper> ] & <[a..z]> <[a..zA..Z0..9_-]>+ && <!before 'if'> <[a..zA..Z0..9_-]>+ }
 end
 
-config-spec = spec-all :lint/config [
-    spec-by :lint/max-line-len .max-line-len (matching :lint/line-range "max-line-len (40..240)" (in-range 40 240)),
+config-spec = all-of :lint/config [
+    by :lint/max-line-len .max-line-len (matching :lint/line-range "max-line-len (40..240)" (in-range 40 240)),
 ]
 
 parse-lint-config :: String -> Result[Lint-Config, String]
@@ -112,11 +112,11 @@ parse-lint-config = raw-ii -> match parse raw-ii do
     | Err e -> Err e
     | Ok doc -> do
         cfg = Lint-Config {
-            max-line-len = get-kw :lint/max-line-len doc |?> as-int |> option-or 100,
-            forbid-mut = get-kw :lint/forbid-mut doc |?> as-bool |> option-or true,
-            forbid-shell = get-kw :lint/forbid-shell doc |?> as-bool |> option-or true,
-            forbid-comment-bang = get-kw :lint/forbid-comment-bang doc |?> as-bool |> option-or true,
-            check-naming = get-kw :lint/check-naming doc |?> as-bool |> option-or true,
+            max-line-len = get-keyword :lint/max-line-len doc |?> as-int |> option-or 100,
+            forbid-mut = get-keyword :lint/forbid-mut doc |?> as-bool |> option-or true,
+            forbid-shell = get-keyword :lint/forbid-shell doc |?> as-bool |> option-or true,
+            forbid-comment-bang = get-keyword :lint/forbid-comment-bang doc |?> as-bool |> option-or true,
+            check-naming = get-keyword :lint/check-naming doc |?> as-bool |> option-or true,
         }
         match validate config-spec cfg do
             | Ok valid -> Ok valid

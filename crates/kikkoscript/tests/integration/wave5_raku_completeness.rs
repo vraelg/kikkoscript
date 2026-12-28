@@ -509,12 +509,12 @@ assert-eq (str-contains "99" (inspect (Opaque-Box { n = 99 }))) true
     );
     assert_eq!(prelude_out, Data::keyword("ok"));
 
-    // 4. `std.fmt` (`To-String` re-export + `fmt-join`/`fmt-concat`/`fmt-kv` builders)
+    // 4. `std.fmt` (`To-String` re-export + `join`/`concat`/`kv` builders)
     //    and `std.pred` (multi-parameter `Accepts`, trait-backed `~~`, and predicate combinators).
     let out = eval(
         r#"
-use std.fmt.{ To-String, to-string, fmt-join, fmt-concat, fmt-lines, fmt-bracket, fmt-kv, fmt-indent, fmt-pad-left, fmt-pad-right }
-use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, pred-and, pred-or, pred-not, pred-all, pred-any, by }
+use std.fmt.{ To-String, to-string, join, concat, join-lines, bracket, kv, indent, pad-left, pad-right }
+use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, both, either, complement, all-of, any-of, by }
 
 ; Custom nominal record implementing `To-String`
 record Endpoint = { host :: String, port :: Int }
@@ -526,13 +526,13 @@ ep = Endpoint { host = "api.local", port = 443 }
 assert-eq (to-string ep) "api.local:443"
 assert-eq (to-string [1, 2, 3]) "[1, 2, 3]"
 assert-eq (to-string (Some 42), to-string (Ok ep :: Result[Endpoint, String])) ("Some 42", "Ok api.local:443")
-assert-eq (fmt-join ", " [ep, Endpoint { host = "db.local", port = 5432 }]) "api.local:443, db.local:5432"
-assert-eq (fmt-concat [1, 2, 3]) "123"
-assert-eq (fmt-kv "endpoint" ep) "endpoint = api.local:443"
-assert-eq (fmt-bracket "<" ">" "ok") "<ok>"
-assert-eq (fmt-indent 2 (fmt-lines ["a", "", "b"])) "  a\n\n  b"
-assert-eq (fmt-pad-left 4 "7", fmt-pad-right 4 "7") ("   7", "7   ")
-assert-eq (fmt-concat ["x", "y", "z"]) "xyz"
+assert-eq (join ", " [ep, Endpoint { host = "db.local", port = 5432 }]) "api.local:443, db.local:5432"
+assert-eq (concat [1, 2, 3]) "123"
+assert-eq (kv "endpoint" ep) "endpoint = api.local:443"
+assert-eq (bracket "<" ">" "ok") "<ok>"
+assert-eq (indent 2 (join-lines ["a", "", "b"])) "  a\n\n  b"
+assert-eq (pad-left 4 "7", pad-right 4 "7") ("   7", "7   ")
+assert-eq (concat ["x", "y", "z"]) "xyz"
 
 ; Built-in `Accepts` impls via `matches` and `~~`
 assert-eq (matches /^ 'api' / "api.local") true
@@ -568,16 +568,16 @@ eff-match = do
 end
 assert-eq eff-match (true, false)
 
-; Composable predicate combinators (`by`, `pred-and`, `pred-or`, `pred-not`, `pred-all`, `pred-any`, `eq-to`, `not-eq`, `one-of`)
-is-prod-api = pred-and (by .host (matches p-api)) (by .port (matches (in-range 80 443)))
+; Composable predicate combinators (`by`, `both`, `either`, `complement`, `all-of`, `any-of`, `eq-to`, `not-eq`, `one-of`)
+is-prod-api = both (by .host (matches p-api)) (by .port (matches (in-range 80 443)))
 eps = [
     Endpoint { host = "api.edge", port = 443 },
     Endpoint { host = "api.dev", port = 8080 },
     Endpoint { host = "web.edge", port = 443 },
 ]
 assert-eq (eps |> filter is-prod-api |> map .host) ["api.edge"]
-assert-eq (pred-or (eq-to 1) (eq-to 3) 3, pred-not (eq-to 2) 3, one-of [:a, :b] :b) (true, true, true)
-assert-eq (pred-all [not-eq 0, matches (in-range 1 10)] 5, pred-any [eq-to 9, eq-to 5] 5) (true, true)
+assert-eq (either (eq-to 1) (eq-to 3) 3, complement (eq-to 2) 3, one-of [:a, :b] :b) (true, true, true)
+assert-eq (all-of [not-eq 0, matches (in-range 1 10)] 5, any-of [eq-to 9, eq-to 5] 5) (true, true)
 :ok
 "#,
     );

@@ -23,7 +23,7 @@ std = mod do
     @pub { map }
     map = mod do
         @pub {
-            select-map, select-all-map,
+            select, select-all,
             get-in, assoc-in, update-in, deep-merge,
         }
 
@@ -31,8 +31,8 @@ std = mod do
         ;;; missing / excess). Retains only keys in `spec.required` or
         ;;; `spec.defaults`, fills absent defaults, and reports missing keys and
         ;;; excess keys separately.
-        select-map :: { required :: List[k], defaults :: Map[k, v], .. } -> Map[k, v] -> Map-Selected[k, v]
-        select-map = spec coll -> do
+        select :: { required :: List[k], defaults :: Map[k, v], .. } -> Map[k, v] -> Map-Selected[k, v]
+        select = spec coll -> do
             default-keys = map-keys spec.defaults
             allowed = set-union (set-from default-keys) (set-from spec.required)
             selected = reduce (
@@ -48,8 +48,8 @@ std = mod do
 
         ;;; Data-driven open map selector retaining all input keys while filling
         ;;; absent defaults from `spec.defaults` and listing missing required keys.
-        select-all-map :: { required :: List[k], defaults :: Map[k, v], .. } -> Map[k, v] -> Map-Selected-All[k, v]
-        select-all-map = spec coll -> do
+        select-all :: { required :: List[k], defaults :: Map[k, v], .. } -> Map[k, v] -> Map-Selected-All[k, v]
+        select-all = spec coll -> do
             merged = map-merge coll spec.defaults
             missing = filter (key -> not (map-has key merged)) spec.required
             Map-Selected-All { selected = merged, missing = missing }
