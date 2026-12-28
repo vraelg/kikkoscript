@@ -86,6 +86,7 @@ define_builtin_nominal_type_names!(
     "Line-Index",
     "Source-Loc",
     "Scan-Span",
+    "Span-Diagnostic",
     "Action-Ctx",
     "Span-Action-Ctx",
     "Action-Env-Ctx",
@@ -98,6 +99,7 @@ define_builtin_nominal_type_names!(
     "Spec",
     "Keys-Spec",
     "Tcp-Read",
+    "Tcp-Read-Str",
     "Tcp-Target",
     "Tcp-Write-Req",
     "Tcp-Read-Req",
@@ -117,6 +119,7 @@ define_builtin_nominal_type_names!(
     "Dir-Mode-Req",
     "Dir-Symlink-Req",
     "Dir-Rename-Req",
+    "Batch-Opts",
     "Dir-Walk-Entry",
     "Task-Handle",
     "Scope-Handle",
@@ -6562,8 +6565,8 @@ mod w12a_decls_tests {
             Parser::parse_with_symbols(prelude_expanded, &mut prelude_syms).expect("parse prelude");
         collect_ast_type_decl_names(&prelude_ast.item, &mut declared);
 
-        // Parse all 18 std.* modules and extract every TypeDecl name.
-        assert_eq!(StdMod::ALL.len(), 18);
+        // Parse all 19 std.* modules and extract every TypeDecl name.
+        assert_eq!(StdMod::ALL.len(), 19);
         for which in StdMod::ALL {
             let src = Source::builtin_std(which.raw_source(), which.submod_name());
             let toks = Lexer::lex(src).expect("lex std module");

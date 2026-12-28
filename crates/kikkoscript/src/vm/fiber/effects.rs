@@ -1031,8 +1031,14 @@ impl Fiber {
                 }
                 Data::Label(lbl) if lbl.1 == Data::Unit => {
                     // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
+                    // Preserve any opaque provenance attached to the nullary constructor.
                     let arg = self.stack.pop_data();
-                    let res = Data::label(lbl.into_parts().0, arg);
+                    let opaque = lbl.opaque().cloned();
+                    let tag_name = lbl.into_parts().0;
+                    let res = match opaque {
+                        Some(tag) => Data::label_opaque(tag_name, arg, tag),
+                        None => Data::label(tag_name, arg),
+                    };
                     if n == 1 {
                         self.stack.push_data(res);
                         self.ip += ip_advance;

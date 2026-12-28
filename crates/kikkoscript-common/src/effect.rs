@@ -88,7 +88,10 @@ pub const DIR_SHA256_HEX_EFFECT_ID: EffectId = EffectId(65);
 pub const EXEC_PROC_BATCH_EFFECT_ID: EffectId = EffectId(66);
 pub const DIR_REMOVE_TEMP_EFFECT_ID: EffectId = EffectId(67);
 pub const DIR_WALK_ENTRIES_EFFECT_ID: EffectId = EffectId(68);
-pub const READ_ENVIRON_EFFECT_ID: EffectId = EffectId(69);
+pub const READ_ALL_ENV_EFFECT_ID: EffectId = EffectId(69);
+pub const DIR_SHA256_BYTES_EFFECT_ID: EffectId = EffectId(70);
+pub const EXEC_PROC_BATCH_OPTS_EFFECT_ID: EffectId = EffectId(71);
+pub const READ_PASSWORD_SECRET_EFFECT_ID: EffectId = EffectId(72);
 
 /// Maps a built-in `std.*` effect declaration name to its reserved [`EffectId`].
 /// Callers must only apply this to declarations originating from an authenticated
@@ -163,7 +166,10 @@ pub fn builtin_std_effect_id(name: &str) -> Option<EffectId> {
         "Exec-Proc-Batch" => EXEC_PROC_BATCH_EFFECT_ID,
         "Dir-Remove-Temp" => DIR_REMOVE_TEMP_EFFECT_ID,
         "Dir-Walk-Entries" => DIR_WALK_ENTRIES_EFFECT_ID,
-        "Read-Environ" => READ_ENVIRON_EFFECT_ID,
+        "Read-All-Env" | "Read-Environ" => READ_ALL_ENV_EFFECT_ID,
+        "Dir-Sha256-Bytes" => DIR_SHA256_BYTES_EFFECT_ID,
+        "Exec-Proc-Batch-Opts" => EXEC_PROC_BATCH_OPTS_EFFECT_ID,
+        "Read-Password-Secret" => READ_PASSWORD_SECRET_EFFECT_ID,
         _ => return None,
     })
 }

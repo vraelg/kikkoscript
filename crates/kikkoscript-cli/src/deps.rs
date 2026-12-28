@@ -43,7 +43,7 @@ use kikkoscript::{
 
 use crate::{
     manifest::{
-        is_valid_git_rev, strip_trailing_slashes, validate_git_url,
+        is_valid_effect_name, is_valid_git_rev, strip_trailing_slashes, validate_git_url,
         verify_no_symlink_components_under, verify_relative_path_no_symlinks,
         write_bytes_atomic_excl, DependencySpec, EffectsMetadata, HostMetadata, Manifest,
         ResolvedTarget, WorkspaceContext, WorkspaceMember,
@@ -75,6 +75,13 @@ pub struct LockedPackage {
     pub source: String,
     pub rev: Option<String>,
     pub checksum: String,
+    /// Statically extracted concrete effect footprint for this package
+    /// (`Some(empty)` = verified pure; `None` = legacy v1 lockfile without
+    /// recorded effects, treated fail-closed as empty `{}` during verification).
+    pub effects: Option<BTreeSet<String>>,
+    /// `true` when this package or any exported nested submodule exports at
+    /// least one compile-time hygienic macro (defaults to `false` when omitted).
+    pub exports_macros: bool,
 }
 
 /// Deterministic `Umibudo.lock` representation (version 1), keyed uniquely by
@@ -114,6 +121,13 @@ impl Lockfile {
                 out.push_str(&format!("rev = {}\n", quote_str(rev)));
             }
             out.push_str(&format!("checksum = {}\n", quote_str(&pkg.checksum)));
+            if let Some(ref effects) = pkg.effects {
+                let items: Vec<String> = effects.iter().map(|e| quote_str(e)).collect();
+                out.push_str(&format!("effects = [{}]\n", items.join(", ")));
+            }
+            if pkg.exports_macros {
+                out.push_str("exports-macros = true\n");
+            }
         }
         out
     }
@@ -126,9 +140,12 @@ impl Lockfile {
         let mut cur_source: Option<String> = None;
         let mut cur_rev: Option<String> = None;
         let mut cur_checksum: Option<String> = None;
+        let mut cur_effects: Option<BTreeSet<String>> = None;
+        let mut cur_exports_macros: Option<bool> = None;
         let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         let mut in_pkg = false;
 
+        #[allow(clippy::too_many_arguments)]
         let flush = |in_pkg: bool,
                      packages: &mut BTreeMap<(String, String), LockedPackage>,
                      cur_name: &mut Option<String>,
@@ -136,6 +153,8 @@ impl Lockfile {
                      cur_source: &mut Option<String>,
                      cur_rev: &mut Option<String>,
                      cur_checksum: &mut Option<String>,
+                     cur_effects: &mut Option<BTreeSet<String>>,
+                     cur_exports_macros: &mut Option<bool>,
                      seen_keys: &mut BTreeSet<String>|
          -> Result<(), String> {
             if !in_pkg {
@@ -155,6 +174,8 @@ impl Lockfile {
                 .take()
                 .ok_or_else(|| format!("Umibudo.lock package `{}` missing `checksum`", name))?;
             let rev = cur_rev.take();
+            let effects = cur_effects.take();
+            let exports_macros = cur_exports_macros.take().unwrap_or(false);
             let key = (name.clone(), source.clone());
             if packages.contains_key(&key) {
                 return Err(format!(
@@ -170,15 +191,21 @@ impl Lockfile {
                     source,
                     rev,
                     checksum,
+                    effects,
+                    exports_macros,
                 },
             );
             Ok(())
         };
 
-        for (idx, raw_line) in input.lines().enumerate() {
+        let raw_lines: Vec<&str> = input.lines().collect();
+        let mut idx = 0usize;
+        while idx < raw_lines.len() {
             let line_no = idx + 1;
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let raw_line = raw_lines[idx];
+            idx += 1;
+            let line = strip_lock_comment(raw_line).trim();
+            if line.is_empty() {
                 continue;
             }
             if line == "[[package]]" {
@@ -190,6 +217,8 @@ impl Lockfile {
                     &mut cur_source,
                     &mut cur_rev,
                     &mut cur_checksum,
+                    &mut cur_effects,
+                    &mut cur_exports_macros,
                     &mut seen_keys,
                 )?;
                 in_pkg = true;
@@ -202,7 +231,22 @@ impl Lockfile {
                 ));
             };
             let key = k.trim();
-            let val = v.trim();
+            let mut val_owned = v.trim().to_string();
+            if val_owned.starts_with('[') {
+                let mut delim_state = LockDelimiterState::default();
+                delim_state.feed(&val_owned);
+                while idx < raw_lines.len() && !delim_state.is_balanced() {
+                    let cont = strip_lock_comment(raw_lines[idx]).trim();
+                    idx += 1;
+                    if !cont.is_empty() {
+                        val_owned.push(' ');
+                        val_owned.push_str(cont);
+                        delim_state.feed(" ");
+                        delim_state.feed(cont);
+                    }
+                }
+            }
+            let val = val_owned.trim();
             if !in_pkg {
                 if key == "version" {
                     if version.is_some() {
@@ -228,13 +272,44 @@ impl Lockfile {
                         key, line_no
                     ));
                 }
-                let s = unquote_str(val, line_no)?;
                 match key {
-                    "name" => cur_name = Some(s),
-                    "version" => cur_version = Some(s),
-                    "source" => cur_source = Some(s),
-                    "rev" => cur_rev = Some(s),
-                    "checksum" => cur_checksum = Some(s),
+                    "name" => cur_name = Some(unquote_str(val, line_no)?),
+                    "version" => cur_version = Some(unquote_str(val, line_no)?),
+                    "source" => cur_source = Some(unquote_str(val, line_no)?),
+                    "rev" => cur_rev = Some(unquote_str(val, line_no)?),
+                    "checksum" => cur_checksum = Some(unquote_str(val, line_no)?),
+                    "effects" => {
+                        let items = parse_lock_string_array(val, line_no)?;
+                        let mut eff_set = BTreeSet::new();
+                        for eff in items {
+                            if !is_valid_effect_name(&eff) {
+                                return Err(format!(
+                                    "Invalid effect name `{}` on line {} of Umibudo.lock",
+                                    eff, line_no
+                                ));
+                            }
+                            if !eff_set.insert(eff.clone()) {
+                                return Err(format!(
+                                    "Duplicate effect name `{}` on line {} of Umibudo.lock",
+                                    eff, line_no
+                                ));
+                            }
+                        }
+                        cur_effects = Some(eff_set);
+                    }
+                    "exports-macros" => {
+                        let b = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean `{}` for `exports-macros` on line {} of Umibudo.lock (expected `true` or `false`)",
+                                    val, line_no
+                                ));
+                            }
+                        };
+                        cur_exports_macros = Some(b);
+                    }
                     other => {
                         return Err(format!(
                             "Unknown [[package]] key `{}` on line {} of Umibudo.lock",
@@ -253,6 +328,8 @@ impl Lockfile {
             &mut cur_source,
             &mut cur_rev,
             &mut cur_checksum,
+            &mut cur_effects,
+            &mut cur_exports_macros,
             &mut seen_keys,
         )?;
 
@@ -283,6 +360,21 @@ pub struct ResolveOptions {
     /// `--example`, `kk check --tests`, `kk tree --dev`). Never propagated to
     /// transitive dependencies.
     pub include_dev: bool,
+    /// Optional explicit `--cache-dir` passed from the CLI, forwarded as a
+    /// fallback location for `cache.key` when `$HOME` and `$XDG_CACHE_HOME`
+    /// are read-only or unavailable.
+    pub cache_dir: Option<PathBuf>,
+    /// Permits consulting ambient `KK_CACHE_DIR` when `cache_dir` is `None`.
+    /// Set to `false` under `--sandbox` or `--no-cache`.
+    pub allow_env_cache_dir: bool,
+}
+
+/// Typed classification of workspace lock resolution errors so `kk add --offline`
+/// tolerates ONLY uncached git checkouts when network fetch is disabled and fails
+/// closed on all other errors (syntax, type, effect isolation, symlinks, cycles).
+pub(crate) enum WorkspaceLockError {
+    UncachedGitOffline(String),
+    Other(String),
 }
 
 /// One node in the deterministic dependency tree rendered by `kk tree`.
@@ -298,7 +390,7 @@ pub struct DepTreeNode {
     pub children: Vec<DepTreeNode>,
 }
 
-fn read_existing_lockfile(lock_path: &Path) -> Result<Option<Lockfile>, String> {
+pub(crate) fn read_existing_lockfile(lock_path: &Path) -> Result<Option<Lockfile>, String> {
     let meta = match fs::symlink_metadata(lock_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -344,6 +436,8 @@ pub fn resolve_package_module(
         canon_workspace_root: canon_root.clone(),
         allow_fetch,
         expected_lock: existing_lock.clone(),
+        explicit_key_base: crate::cache::resolve_explicit_key_base(None, true)?,
+        hit_uncached_git_offline: false,
         active_stack: vec![(pkg.name.clone(), canon_root)],
         memo: BTreeMap::new(),
         resolved_edges: 0,
@@ -393,6 +487,11 @@ pub fn load_target_module(
         canon_workspace_root: canon_ws,
         allow_fetch: opts.allow_fetch,
         expected_lock: existing_lock.clone(),
+        explicit_key_base: crate::cache::resolve_explicit_key_base(
+            opts.cache_dir.as_deref(),
+            opts.allow_env_cache_dir,
+        )?,
+        hit_uncached_git_offline: false,
         active_stack: vec![(pkg.name.clone(), canon_pkg)],
         memo: BTreeMap::new(),
         resolved_edges: 0,
@@ -421,7 +520,13 @@ pub fn load_target_module(
     if let Some(expected) = existing_lock {
         verify_lockfile_subset(&expected, &state.lock)?;
         if opts.locked {
-            let full_lock = resolve_workspace_lock_inner(ws_ctx, false, Some(&expected))?;
+            let full_lock = resolve_workspace_lock_inner(
+                ws_ctx,
+                false,
+                Some(&expected),
+                opts.cache_dir.as_deref(),
+                opts.allow_env_cache_dir,
+            )?;
             verify_lockfile_exact(&expected, &full_lock)?;
         } else if !ws_ctx.is_workspace
             && (member.manifest.dev_dependencies.is_empty() || opts.include_dev)
@@ -463,6 +568,11 @@ pub fn resolve_member_dep_modules(
         canon_workspace_root: canon_ws,
         allow_fetch: opts.allow_fetch,
         expected_lock: existing_lock.clone(),
+        explicit_key_base: crate::cache::resolve_explicit_key_base(
+            opts.cache_dir.as_deref(),
+            opts.allow_env_cache_dir,
+        )?,
+        hit_uncached_git_offline: false,
         active_stack: vec![(pkg.name.clone(), canon_pkg)],
         memo: BTreeMap::new(),
         resolved_edges: 0,
@@ -483,7 +593,13 @@ pub fn resolve_member_dep_modules(
     if let Some(expected) = existing_lock {
         verify_lockfile_subset(&expected, &state.lock)?;
         if opts.locked {
-            let full_lock = resolve_workspace_lock_inner(ws_ctx, false, Some(&expected))?;
+            let full_lock = resolve_workspace_lock_inner(
+                ws_ctx,
+                false,
+                Some(&expected),
+                opts.cache_dir.as_deref(),
+                opts.allow_env_cache_dir,
+            )?;
             verify_lockfile_exact(&expected, &full_lock)?;
         } else if !ws_ctx.is_workspace
             && (member.manifest.dev_dependencies.is_empty() || opts.include_dev)
@@ -505,19 +621,113 @@ pub fn resolve_member_dep_modules(
 }
 
 /// Resolves all `[dependencies]` and direct `[dev-dependencies]` of every
-/// member in `ws_ctx` into a single deterministic workspace [`Lockfile`].
-pub fn resolve_workspace_lock(
+/// member in `ws_ctx` into a single deterministic workspace [`Lockfile`],
+/// threading an optional explicit `--cache-dir` for `cache.key` fallback.
+pub fn resolve_workspace_lock_with_cache_dir(
     ws_ctx: &WorkspaceContext,
     allow_fetch: bool,
+    cache_dir: Option<&Path>,
 ) -> Result<Lockfile, String> {
-    resolve_workspace_lock_inner(ws_ctx, allow_fetch, None)
+    resolve_workspace_lock_inner(ws_ctx, allow_fetch, None, cache_dir, true)
+}
+
+/// Like [`resolve_workspace_lock_with_cache_dir`], classifying uncached-git
+/// offline failures distinctly from all other resolution errors.
+pub(crate) fn resolve_workspace_lock_classified(
+    ws_ctx: &WorkspaceContext,
+    allow_fetch: bool,
+    cache_dir: Option<&Path>,
+) -> Result<Lockfile, WorkspaceLockError> {
+    resolve_workspace_lock_inner_classified(ws_ctx, allow_fetch, None, cache_dir, true)
+}
+
+/// Validates a single direct dependency edge (path or git: manifest load,
+/// in-memory module build, transitive resolution, `analyze_package_effects`,
+/// and `enforce_dep_effect_isolation`) before workspace-wide lock resolution so
+/// `kk add --offline` never masks a broken or disallowed new dependency (or an
+/// already-cached git dependency) behind an unrelated earlier-sorted uncached
+/// git dependency.
+pub(crate) fn validate_single_dep_edge(
+    ws_ctx: &WorkspaceContext,
+    member: &WorkspaceMember,
+    dep_name: &str,
+    spec: &DependencySpec,
+    allow_fetch: bool,
+) -> Result<(), WorkspaceLockError> {
+    let explicit_key_base =
+        crate::cache::resolve_explicit_key_base(None, true).map_err(WorkspaceLockError::Other)?;
+    let canon_ws =
+        fs::canonicalize(&ws_ctx.lock_root).unwrap_or_else(|_| ws_ctx.lock_root.clone());
+    let canon_pkg = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
+    let mut state = ResolveState {
+        workspace_root: ws_ctx.lock_root.clone(),
+        canon_workspace_root: canon_ws,
+        allow_fetch,
+        expected_lock: None,
+        explicit_key_base,
+        hit_uncached_git_offline: false,
+        active_stack: vec![(member.name.clone(), canon_pkg)],
+        memo: BTreeMap::new(),
+        resolved_edges: 0,
+        lock: Lockfile::empty(),
+        lock_canon_origins: BTreeMap::new(),
+    };
+    let res = (|| -> Result<(), String> {
+        let loc = resolve_single_dep_location(
+            &mut state,
+            &member.name,
+            &member.root,
+            dep_name,
+            spec,
+            None,
+        )?;
+        let memo_dep = resolve_dep_memoized(&mut state, dep_name, &loc)?;
+        enforce_dep_effect_isolation(
+            &member.name,
+            dep_name,
+            spec,
+            &memo_dep.effects,
+            memo_dep.exports_macros,
+        )
+    })();
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if state.hit_uncached_git_offline => {
+            Err(WorkspaceLockError::UncachedGitOffline(err))
+        }
+        Err(err) => Err(WorkspaceLockError::Other(err)),
+    }
 }
 
 fn resolve_workspace_lock_inner(
     ws_ctx: &WorkspaceContext,
     allow_fetch: bool,
     expected_lock: Option<&Lockfile>,
+    cache_dir: Option<&Path>,
+    allow_env_cache_dir: bool,
 ) -> Result<Lockfile, String> {
+    resolve_workspace_lock_inner_classified(
+        ws_ctx,
+        allow_fetch,
+        expected_lock,
+        cache_dir,
+        allow_env_cache_dir,
+    )
+    .map_err(|e| match e {
+        WorkspaceLockError::UncachedGitOffline(msg) | WorkspaceLockError::Other(msg) => msg,
+    })
+}
+
+fn resolve_workspace_lock_inner_classified(
+    ws_ctx: &WorkspaceContext,
+    allow_fetch: bool,
+    expected_lock: Option<&Lockfile>,
+    cache_dir: Option<&Path>,
+    allow_env_cache_dir: bool,
+) -> Result<Lockfile, WorkspaceLockError> {
+    let explicit_key_base =
+        crate::cache::resolve_explicit_key_base(cache_dir, allow_env_cache_dir)
+            .map_err(WorkspaceLockError::Other)?;
     let canon_ws =
         fs::canonicalize(&ws_ctx.lock_root).unwrap_or_else(|_| ws_ctx.lock_root.clone());
     let mut state = ResolveState {
@@ -525,6 +735,8 @@ fn resolve_workspace_lock_inner(
         canon_workspace_root: canon_ws,
         allow_fetch,
         expected_lock: expected_lock.cloned(),
+        explicit_key_base,
+        hit_uncached_git_offline: false,
         active_stack: Vec::new(),
         memo: BTreeMap::new(),
         resolved_edges: 0,
@@ -533,20 +745,26 @@ fn resolve_workspace_lock_inner(
     };
 
     for member in &ws_ctx.members {
-        let pkg = member.manifest.pkg()?;
+        let pkg = member.manifest.pkg().map_err(WorkspaceLockError::Other)?;
         let canon_pkg = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
         state.active_stack.clear();
         state.active_stack.push((pkg.name.clone(), canon_pkg));
         // Resolve runtime dependencies + direct dev-dependencies (never transitive dev-deps).
         let dummy = Module::from_parts(Source::named("", "<lock>"), Vec::new());
-        let _ = resolve_children_recursive(
+        if let Err(err) = resolve_children_recursive(
             &mut state,
             dummy,
             &member.root,
             &member.manifest,
             true,
             None,
-        )?;
+        ) {
+            return if state.hit_uncached_git_offline {
+                Err(WorkspaceLockError::UncachedGitOffline(err))
+            } else {
+                Err(WorkspaceLockError::Other(err))
+            };
+        }
     }
 
     Ok(state.lock)
@@ -579,6 +797,11 @@ pub fn build_dep_tree(
         canon_workspace_root: canon_ws,
         allow_fetch: opts.allow_fetch,
         expected_lock: existing_lock.clone(),
+        explicit_key_base: crate::cache::resolve_explicit_key_base(
+            opts.cache_dir.as_deref(),
+            opts.allow_env_cache_dir,
+        )?,
+        hit_uncached_git_offline: false,
         active_stack: vec![(pkg.name.clone(), canon_pkg.clone())],
         memo: BTreeMap::new(),
         resolved_edges: 0,
@@ -600,7 +823,13 @@ pub fn build_dep_tree(
     if let Some(expected) = existing_lock {
         verify_lockfile_subset(&expected, &state.lock)?;
         if opts.locked {
-            let full_lock = resolve_workspace_lock_inner(ws_ctx, false, Some(&expected))?;
+            let full_lock = resolve_workspace_lock_inner(
+                ws_ctx,
+                false,
+                Some(&expected),
+                opts.cache_dir.as_deref(),
+                opts.allow_env_cache_dir,
+            )?;
             verify_lockfile_exact(&expected, &full_lock)?;
         }
     }
@@ -617,7 +846,17 @@ pub fn build_dep_tree(
     })
 }
 
+fn format_effects_toml_list(effects: &BTreeSet<String>) -> String {
+    if effects.is_empty() {
+        "[]".to_string()
+    } else {
+        let items: Vec<String> = effects.iter().map(|e| quote_str(e)).collect();
+        format!("[{}]", items.join(", "))
+    }
+}
+
 fn verify_lockfile_subset(expected: &Lockfile, actual: &Lockfile) -> Result<(), String> {
+    let empty_effects = BTreeSet::new();
     for (key, act_pkg) in &actual.packages {
         let Some(prev) = expected.packages.get(key) else {
             return Err(format!(
@@ -633,6 +872,24 @@ fn verify_lockfile_subset(expected: &Lockfile, actual: &Lockfile) -> Result<(), 
             return Err(format!(
                 "Umibudo.lock checksum mismatch for dependency `{}` (expected {}, found {}); run `kk lock` to update the lockfile intentionally",
                 act_pkg.name, prev.checksum, act_pkg.checksum
+            ));
+        }
+        let prev_effects = prev.effects.as_ref().unwrap_or(&empty_effects);
+        let act_effects = act_pkg.effects.as_ref().unwrap_or(&empty_effects);
+        if prev_effects != act_effects {
+            return Err(format!(
+                "Umibudo.lock effect footprint mismatch for dependency `{}` (locked {}, found {}); run `kk lock` or `kk update --accept-effect-changes` to update the lockfile intentionally",
+                act_pkg.name,
+                format_effects_toml_list(prev_effects),
+                format_effects_toml_list(act_effects),
+            ));
+        }
+        if prev.exports_macros != act_pkg.exports_macros {
+            return Err(format!(
+                "Umibudo.lock macro export footprint mismatch for dependency `{}` (locked exports-macros = {}, found exports-macros = {}); run `kk lock` or `kk update --accept-effect-changes` to update the lockfile intentionally",
+                act_pkg.name,
+                prev.exports_macros,
+                act_pkg.exports_macros,
             ));
         }
     }
@@ -669,8 +926,16 @@ pub fn write_lockfile_atomic(lock_path: &Path, content: &str) -> Result<(), Stri
     write_bytes_atomic_excl(lock_path, content.as_bytes(), false)
 }
 
-/// Implements `kk fetch [--locked] [--offline] [PATH]`.
-pub fn fetch_with_opts(path: PathBuf, locked: bool, offline: bool) -> Result<(), String> {
+/// Implements `kk fetch [--locked] [--offline] [--cache-dir DIR] [PATH]`.
+pub fn fetch_with_opts(
+    path: PathBuf,
+    locked: bool,
+    offline: bool,
+    cache_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    // Validate explicit `--cache-dir` / ambient `KK_CACHE_DIR` upfront before
+    // any workspace/git work begins.
+    crate::cache::resolve_explicit_key_base(cache_dir.as_deref(), true)?;
     let ws_ctx = WorkspaceContext::discover(&path)?;
     let lock_path = ws_ctx.lock_root.join(LOCKFILE);
     let existing = read_existing_lockfile(&lock_path)?;
@@ -681,7 +946,13 @@ pub fn fetch_with_opts(path: PathBuf, locked: bool, offline: bool) -> Result<(),
         ));
     }
     let allow_fetch = !offline;
-    let lockfile = resolve_workspace_lock_inner(&ws_ctx, allow_fetch, existing.as_ref())?;
+    let lockfile = resolve_workspace_lock_inner(
+        &ws_ctx,
+        allow_fetch,
+        existing.as_ref(),
+        cache_dir.as_deref(),
+        true,
+    )?;
     if let Some(expected) = existing {
         verify_lockfile_exact(&expected, &lockfile)?;
         println!(
@@ -705,15 +976,21 @@ pub fn fetch_with_opts(path: PathBuf, locked: bool, offline: bool) -> Result<(),
 /// Implements `kk fetch [PATH]`.
 #[cfg(test)]
 pub fn fetch(path: PathBuf) -> Result<(), String> {
-    fetch_with_opts(path, false, false)
+    fetch_with_opts(path, false, false, None)
 }
 
-/// Implements `kk lock [--offline] [PATH]`: resolves/fetches workspace
-/// dependencies and intentionally regenerates `Umibudo.lock` deterministically
-/// and atomically.
-pub fn lock_with_opts(path: PathBuf, offline: bool) -> Result<(), String> {
+/// Implements `kk lock [--offline] [--cache-dir DIR] [PATH]`: resolves/fetches
+/// workspace dependencies and intentionally regenerates `Umibudo.lock`
+/// deterministically and atomically.
+pub fn lock_with_opts(
+    path: PathBuf,
+    offline: bool,
+    cache_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    crate::cache::resolve_explicit_key_base(cache_dir.as_deref(), true)?;
     let ws_ctx = WorkspaceContext::discover(&path)?;
-    let lockfile = resolve_workspace_lock(&ws_ctx, !offline)?;
+    let lockfile =
+        resolve_workspace_lock_with_cache_dir(&ws_ctx, !offline, cache_dir.as_deref())?;
     let lock_path = ws_ctx.lock_root.join(LOCKFILE);
     write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
     println!(
@@ -728,7 +1005,7 @@ pub fn lock_with_opts(path: PathBuf, offline: bool) -> Result<(), String> {
 /// Implements `kk lock [PATH]`.
 #[cfg(test)]
 pub fn lock(path: PathBuf) -> Result<(), String> {
-    lock_with_opts(path, false)
+    lock_with_opts(path, false, None)
 }
 
 /// Resolves a Git branch, tag, or `HEAD` ref at `git_url` into an exact
@@ -833,13 +1110,24 @@ struct GitBoundary {
     canon_root: PathBuf,
 }
 
+#[derive(Clone)]
+struct MemoizedDep {
+    module: Module,
+    manifest: Manifest,
+    checksum: String,
+    effects: BTreeSet<String>,
+    exports_macros: bool,
+}
+
 struct ResolveState {
     workspace_root: PathBuf,
     canon_workspace_root: PathBuf,
     allow_fetch: bool,
     expected_lock: Option<Lockfile>,
+    explicit_key_base: Option<PathBuf>,
+    hit_uncached_git_offline: bool,
     active_stack: Vec<(String, PathBuf)>,
-    memo: BTreeMap<(PathBuf, bool), (Module, String, String)>,
+    memo: BTreeMap<(PathBuf, bool), MemoizedDep>,
     resolved_edges: usize,
     lock: Lockfile,
     lock_canon_origins: BTreeMap<(String, String), PathBuf>,
@@ -1100,7 +1388,7 @@ fn resolve_single_dep_location(
         Option<GitBoundary>,
         bool,
     ) = match spec {
-        DependencySpec::Path { path } => {
+        DependencySpec::Path { path, .. } => {
             let raw_path = Path::new(path);
             if enclosing_git.is_some()
                 && (raw_path.is_absolute()
@@ -1217,7 +1505,7 @@ fn resolve_single_dep_location(
                 (resolved, format!("path:{}", path), None, None, true)
             }
         }
-        DependencySpec::Git { git, rev } => {
+        DependencySpec::Git { git, rev, .. } => {
             let allow_file = enclosing_git.is_none();
             let is_file_scheme = validate_git_url(git, allow_file).map_err(|reason| {
                 format!(
@@ -1251,14 +1539,7 @@ fn resolve_single_dep_location(
                 .workspace_root
                 .join(DEPS_CACHE_REL)
                 .join(format!("{}-{}-{}", dep_name, rev, &url_hash[..8]));
-            ensure_git_checkout(
-                &state.workspace_root,
-                &cache_dir,
-                git,
-                rev,
-                state.allow_fetch,
-                is_file_scheme,
-            )?;
+            ensure_git_checkout(state, &cache_dir, git, rev, is_file_scheme)?;
             let canon_cache = fs::canonicalize(&cache_dir).map_err(|e| {
                 format!(
                     "Could not canonicalize Git cache `{}`: {}",
@@ -1332,6 +1613,102 @@ fn resolve_single_dep_location(
     })
 }
 
+fn enforce_dep_effect_isolation(
+    parent_pkg: &str,
+    dep_name: &str,
+    spec: &DependencySpec,
+    actual_effects: &BTreeSet<String>,
+    exports_macros: bool,
+) -> Result<(), String> {
+    let allowed = spec.allow_effects_set();
+    let disallowed: Vec<&str> = actual_effects
+        .iter()
+        .filter(|e| !allowed.contains(e.as_str()))
+        .map(String::as_str)
+        .collect();
+    if exports_macros && !spec.allow_macros() {
+        if disallowed.is_empty() {
+            return Err(format!(
+                "Effect isolation violation: dependency `{}` required by `{}` exports compile-time macro(s), which can expand to arbitrary effects in callers; declare `allow-macros = true` on `{}` in `{}`'s Umibudo.toml",
+                dep_name, parent_pkg, dep_name, parent_pkg,
+            ));
+        }
+        let mut needed: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
+        needed.extend(disallowed.iter().copied());
+        let needed_list: Vec<String> = needed.iter().map(|e| quote_str(e)).collect();
+        return Err(format!(
+            "Effect isolation violation: dependency `{}` required by `{}` exports compile-time macro(s) and uses disallowed effect(s) [{}]; declare `allow-effects = [{}], allow-macros = true` on `{}` in `{}`'s Umibudo.toml",
+            dep_name,
+            parent_pkg,
+            disallowed.join(", "),
+            needed_list.join(", "),
+            dep_name,
+            parent_pkg,
+        ));
+    }
+    if disallowed.is_empty() {
+        return Ok(());
+    }
+    let mut needed: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
+    needed.extend(disallowed.iter().copied());
+    let needed_list: Vec<String> = needed.iter().map(|e| quote_str(e)).collect();
+    Err(format!(
+        "Effect isolation violation: dependency `{}` required by `{}` uses disallowed effect(s) [{}]; declare `allow-effects = [{}]` on `{}` in `{}`'s Umibudo.toml",
+        dep_name,
+        parent_pkg,
+        disallowed.join(", "),
+        needed_list.join(", "),
+        dep_name,
+        parent_pkg,
+    ))
+}
+
+fn resolve_dep_memoized(
+    state: &mut ResolveState,
+    dep_name: &str,
+    loc: &ResolvedDepLocation,
+) -> Result<MemoizedDep, String> {
+    let memo_key = (loc.canon_dep.clone(), true);
+    if let Some(cached) = state.memo.get(&memo_key).cloned() {
+        return Ok(cached);
+    }
+    state
+        .active_stack
+        .push((dep_name.to_string(), loc.canon_dep.clone()));
+    let load_res = (|| -> Result<MemoizedDep, String> {
+        let (dep_base, dep_manifest, checksum) =
+            load_and_hash_package_in_memory(&loc.dep_dir, true)?;
+        let dep_edition = match dep_manifest.pkg()?.edition.as_deref() {
+            Some(ed) => kikkoscript::Edition::parse(ed).map_err(|e| e.to_string())?,
+            None => kikkoscript::Edition::default(),
+        };
+        // Transitive dependencies NEVER receive `include_dev = true`.
+        let resolved_mod = resolve_children_recursive(
+            state,
+            dep_base,
+            &loc.dep_dir,
+            &dep_manifest,
+            false,
+            loc.child_git_boundary.as_ref(),
+        )?;
+        let report =
+            kikkoscript::analyze_package_effects(&resolved_mod, dep_edition, true).map_err(
+                |e| format!("Failed to analyze effects of dependency `{}`: {}", dep_name, e),
+            )?;
+        Ok(MemoizedDep {
+            module: resolved_mod,
+            manifest: dep_manifest,
+            checksum,
+            effects: report.effect_names,
+            exports_macros: report.exports_macros,
+        })
+    })();
+    state.active_stack.pop();
+    let entry = load_res?;
+    state.memo.insert(memo_key, entry.clone());
+    Ok(entry)
+}
+
 fn resolve_children_recursive(
     state: &mut ResolveState,
     base: Module,
@@ -1375,37 +1752,20 @@ fn resolve_children_recursive(
             enclosing_git,
         )?;
 
-        let memo_key = (loc.canon_dep.clone(), true);
-        let (mut dep_mod, dep_version, checksum) = if let Some((cached_mod, ver, sum)) =
-            state.memo.get(&memo_key).cloned()
-        {
-            (cached_mod.with_name(dep_name.clone()), ver, sum)
-        } else {
-            state
-                .active_stack
-                .push((dep_name.clone(), loc.canon_dep.clone()));
-            let load_res = (|| -> Result<(Module, String, String), String> {
-                let (dep_base, dep_manifest, checksum) =
-                    load_and_hash_package_in_memory(&loc.dep_dir, true)?;
-                let ver = dep_manifest.pkg()?.version.clone();
-                // Transitive dependencies NEVER receive `include_dev = true`.
-                let resolved_mod = resolve_children_recursive(
-                    state,
-                    dep_base,
-                    &loc.dep_dir,
-                    &dep_manifest,
-                    false,
-                    loc.child_git_boundary.as_ref(),
-                )?;
-                Ok((resolved_mod, ver, checksum))
-            })();
-            state.active_stack.pop();
-            let (resolved_mod, ver, sum) = load_res?;
-            state
-                .memo
-                .insert(memo_key, (resolved_mod.clone(), ver.clone(), sum.clone()));
-            (resolved_mod.with_name(dep_name.clone()), ver, sum)
-        };
+        let memo_dep = resolve_dep_memoized(state, dep_name, &loc)?;
+        // Enforce per-edge `allow-effects` and `allow-macros` isolation on EVERY edge,
+        // including memoized diamond hits, so a second consumer with tighter permissions
+        // can never inherit a sibling consumer's broader allowlist.
+        enforce_dep_effect_isolation(
+            &pkg.name,
+            dep_name,
+            spec,
+            &memo_dep.effects,
+            memo_dep.exports_macros,
+        )?;
+
+        let dep_version = memo_dep.manifest.pkg()?.version.clone();
+        let mut dep_mod = memo_dep.module.with_name(dep_name.clone());
 
         // Isolate external dependencies so they never see consumer siblings,
         // and mark `[dev-dependencies]` root-only so `lib`, `src/` siblings,
@@ -1423,7 +1783,9 @@ fn resolve_children_recursive(
                 version: dep_version,
                 source: loc.source_str,
                 rev: loc.rev_opt,
-                checksum,
+                checksum: memo_dep.checksum,
+                effects: Some(memo_dep.effects),
+                exports_macros: memo_dep.exports_macros,
             },
         )?;
         children.push(dep_mod);
@@ -1461,8 +1823,15 @@ fn build_dep_tree_children(
             spec,
             enclosing_git,
         )?;
-        let (_, dep_manifest, checksum) = load_and_hash_package_in_memory(&loc.dep_dir, true)?;
-        let dep_pkg = dep_manifest.pkg()?;
+        let memo_dep = resolve_dep_memoized(state, dep_name, &loc)?;
+        enforce_dep_effect_isolation(
+            &pkg.name,
+            dep_name,
+            spec,
+            &memo_dep.effects,
+            memo_dep.exports_macros,
+        )?;
+        let dep_pkg = memo_dep.manifest.pkg()?;
 
         record_locked_package(
             state,
@@ -1472,7 +1841,9 @@ fn build_dep_tree_children(
                 version: dep_pkg.version.clone(),
                 source: loc.source_str.clone(),
                 rev: loc.rev_opt.clone(),
-                checksum,
+                checksum: memo_dep.checksum.clone(),
+                effects: Some(memo_dep.effects.clone()),
+                exports_macros: memo_dep.exports_macros,
             },
         )?;
 
@@ -1487,7 +1858,7 @@ fn build_dep_tree_children(
                 state,
                 seen_tree,
                 &loc.dep_dir,
-                &dep_manifest,
+                &memo_dep.manifest,
                 false,
                 loc.child_git_boundary.as_ref(),
             );
@@ -1501,8 +1872,8 @@ fn build_dep_tree_children(
             source_label: loc.source_str,
             is_dev,
             deduped: already_expanded,
-            host: dep_manifest.host.clone(),
-            effects: dep_manifest.effects.clone(),
+            host: memo_dep.manifest.host.clone(),
+            effects: memo_dep.manifest.effects.clone(),
             children,
         });
     }
@@ -2336,8 +2707,9 @@ fn write_checkout_seal(
     git_url: &str,
     rev: &str,
     tree_digest: &[u8; 32],
+    explicit_key_base: Option<&Path>,
 ) -> Result<(), String> {
-    let auth_key = crate::cache::local_cache_auth_key();
+    let auth_key = crate::cache::local_cache_auth_key_with_fallback(explicit_key_base);
     let tree_hex = crate::cache::hex_encode_32(tree_digest);
     let mac = crate::cache::hmac_sha256(
         &auth_key,
@@ -2372,6 +2744,7 @@ fn verify_cached_git_checkout(
     cache_dir: &Path,
     git_url: &str,
     rev: &str,
+    explicit_key_base: Option<&Path>,
 ) -> Result<(), String> {
     let meta = fs::symlink_metadata(cache_dir)
         .map_err(|e| format!("Could not inspect cache dir `{}`: {}", cache_dir.display(), e))?;
@@ -2457,7 +2830,7 @@ fn verify_cached_git_checkout(
             cache_dir.display()
         )
     })?;
-    let auth_key = crate::cache::local_cache_auth_key();
+    let auth_key = crate::cache::local_cache_auth_key_with_fallback(explicit_key_base);
     let expected_mac = crate::cache::hmac_sha256(
         &auth_key,
         &[
@@ -2486,17 +2859,16 @@ fn verify_cached_git_checkout(
 }
 
 fn ensure_git_checkout(
-    workspace_root: &Path,
+    state: &mut ResolveState,
     cache_dir: &Path,
     git_url: &str,
     rev: &str,
-    allow_fetch: bool,
     is_file_scheme: bool,
 ) -> Result<(), String> {
     validate_git_url(git_url, is_file_scheme)?;
 
     // Reject symlinks on `.umibudo` and `.umibudo/deps` before inspecting or creating cache entries.
-    let umibudo_dir = workspace_root.join(".umibudo");
+    let umibudo_dir = state.workspace_root.join(".umibudo");
     if let Ok(m) = fs::symlink_metadata(&umibudo_dir) {
         if m.file_type().is_symlink() || !m.file_type().is_dir() {
             return Err(format!(
@@ -2505,7 +2877,7 @@ fn ensure_git_checkout(
             ));
         }
     }
-    let deps_dir = workspace_root.join(DEPS_CACHE_REL);
+    let deps_dir = state.workspace_root.join(DEPS_CACHE_REL);
     if let Ok(m) = fs::symlink_metadata(&deps_dir) {
         if m.file_type().is_symlink() || !m.file_type().is_dir() {
             return Err(format!(
@@ -2516,10 +2888,16 @@ fn ensure_git_checkout(
     }
 
     if fs::symlink_metadata(cache_dir).is_ok() {
-        return verify_cached_git_checkout(cache_dir, git_url, rev);
+        return verify_cached_git_checkout(
+            cache_dir,
+            git_url,
+            rev,
+            state.explicit_key_base.as_deref(),
+        );
     }
 
-    if !allow_fetch {
+    if !state.allow_fetch {
+        state.hit_uncached_git_offline = true;
         return Err(format!(
             "Git dependency `{}` (rev `{}`) is not cached in `{}` and network fetch is disabled (run `kk fetch` first)",
             git_url,
@@ -2619,7 +2997,13 @@ fn ensure_git_checkout(
                 return Err(err);
             }
         };
-        if let Err(err) = write_checkout_seal(&staging_dir, git_url, rev, &tree_digest) {
+        if let Err(err) = write_checkout_seal(
+            &staging_dir,
+            git_url,
+            rev,
+            &tree_digest,
+            state.explicit_key_base.as_deref(),
+        ) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
@@ -2632,7 +3016,14 @@ fn ensure_git_checkout(
                     cache_dir.display()
                 ));
             }
-            if verify_cached_git_checkout(cache_dir, git_url, rev).is_ok() {
+            if verify_cached_git_checkout(
+                cache_dir,
+                git_url,
+                rev,
+                state.explicit_key_base.as_deref(),
+            )
+            .is_ok()
+            {
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Ok(());
             }
@@ -2872,6 +3263,117 @@ fn quote_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn strip_lock_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+#[derive(Default)]
+struct LockDelimiterState {
+    bracket_depth: i32,
+    brace_depth: i32,
+    in_quotes: bool,
+    escape: bool,
+}
+
+impl LockDelimiterState {
+    fn feed(&mut self, s: &str) {
+        for ch in s.chars() {
+            if self.in_quotes {
+                if self.escape {
+                    self.escape = false;
+                } else if ch == '\\' {
+                    self.escape = true;
+                } else if ch == '"' {
+                    self.in_quotes = false;
+                }
+            } else {
+                match ch {
+                    '"' => self.in_quotes = true,
+                    '[' => self.bracket_depth += 1,
+                    ']' => self.bracket_depth -= 1,
+                    '{' => self.brace_depth += 1,
+                    '}' => self.brace_depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn is_balanced(&self) -> bool {
+        !self.in_quotes && self.bracket_depth <= 0 && self.brace_depth <= 0
+    }
+}
+
+fn parse_lock_string_array(val: &str, line_no: usize) -> Result<Vec<String>, String> {
+    let trimmed = val.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return Err(format!(
+            "Expected string array on line {} of Umibudo.lock",
+            line_no
+        ));
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == ',' {
+            let part = inner[start..idx].trim();
+            if part.is_empty() {
+                return Err(format!(
+                    "Empty array element on line {} of Umibudo.lock",
+                    line_no
+                ));
+            }
+            items.push(unquote_str(part, line_no)?);
+            start = idx + 1;
+        }
+    }
+    if in_str {
+        return Err(format!(
+            "Unterminated string in array on line {} of Umibudo.lock",
+            line_no
+        ));
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(unquote_str(tail, line_no)?);
+    }
+    Ok(items)
 }
 
 fn unquote_str(val: &str, line_no: usize) -> Result<String, String> {
@@ -3224,6 +3726,8 @@ mod tests {
                 source: "path:../ghost".to_string(),
                 rev: None,
                 checksum: "sha256:00".to_string(),
+                effects: Some(BTreeSet::new()),
+                exports_macros: false,
             },
         );
         fs::write(top.join(LOCKFILE), stale_lock.to_toml_string()).unwrap();
@@ -3236,6 +3740,15 @@ mod tests {
         assert!(Lockfile::parse(dup_key).is_err());
         let dup_pkg = "version = 1\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\nsource = \"path:a\"\nchecksum = \"sha256:00\"\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\nsource = \"path:a\"\nchecksum = \"sha256:11\"\n";
         assert!(Lockfile::parse(dup_pkg).is_err());
+
+        // `exports-macros` lockfile parsing: accepts true/false, rejects invalid/duplicate values.
+        let ok_macros = "version = 1\n\n[[package]]\nname = \"m\"\nversion = \"0.1.0\"\nsource = \"path:m\"\nchecksum = \"sha256:00\"\neffects = []\nexports-macros = true\n";
+        let parsed_m = Lockfile::parse(ok_macros).expect("valid exports-macros = true must parse");
+        assert!(parsed_m.find_by_name("m").unwrap().exports_macros);
+        let bad_macros = "version = 1\n\n[[package]]\nname = \"m\"\nversion = \"0.1.0\"\nsource = \"path:m\"\nchecksum = \"sha256:00\"\nexports-macros = \"yes\"\n";
+        assert!(Lockfile::parse(bad_macros).is_err());
+        let dup_macros = "version = 1\n\n[[package]]\nname = \"m\"\nversion = \"0.1.0\"\nsource = \"path:m\"\nchecksum = \"sha256:00\"\nexports-macros = true\nexports-macros = false\n";
+        assert!(Lockfile::parse(dup_macros).is_err());
 
         // 6. Cycle detection prints full cycle chain.
         let cyc = base.join("cycle");
@@ -3361,5 +3874,50 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lockfile_parse_multiline_effects_inline_comments_and_linear_scaling() {
+        let with_comments = r#"
+# Top comment
+version = 1 # schema version
+
+[[package]]
+name = "net-helper" # package name
+version = "0.2.0"
+source = "git+https://example.com/net-helper.git#0123456789abcdef0123456789abcdef01234567" # hash inside quotes kept
+rev = "0123456789abcdef0123456789abcdef01234567"
+checksum = "sha256:deadbeef"
+effects = [ # opening inline comment
+  "Read-Env", # note on first effect
+  # standalone comment inside array
+  "Clock-Now", # note on second effect
+] # closing inline comment
+"#;
+        let parsed = Lockfile::parse(with_comments)
+            .expect("multi-line lockfile effects with inline comments must parse");
+        let pkg = parsed
+            .find_by_name("net-helper")
+            .expect("net-helper package");
+        assert_eq!(
+            pkg.source,
+            "git+https://example.com/net-helper.git#0123456789abcdef0123456789abcdef01234567"
+        );
+        let effs = pkg.effects.as_ref().expect("effects must be Some");
+        assert!(effs.contains("Read-Env") && effs.contains("Clock-Now") && effs.len() == 2);
+
+        // Multi-thousand-line `effects = [...]` array must complete in O(N) without quadratic rescanning.
+        let mut big = String::from(
+            "version = 1\n\n[[package]]\nname = \"big-effs\"\nversion = \"0.1.0\"\nsource = \"path+../big-effs\"\nchecksum = \"sha256:abcd\"\neffects = [\n",
+        );
+        let count = 3_000usize;
+        for i in 0..count {
+            big.push_str(&format!("  \"Eff-{}\", # note {}\n", i, i));
+        }
+        big.push_str("]\n");
+
+        let parsed_big = Lockfile::parse(&big).expect("3000-line effects array must parse");
+        let big_pkg = parsed_big.find_by_name("big-effs").expect("big-effs");
+        assert_eq!(big_pkg.effects.as_ref().unwrap().len(), count);
     }
 }

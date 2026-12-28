@@ -80,6 +80,7 @@ pub(crate) mod test_helpers {
     }
 }
 
+mod capability_isolation_core;
 mod doctests;
 mod dogfood_experiments;
 mod effects_and_conditions;
@@ -119,6 +120,8 @@ mod wave12d_p2_regex_grammar_actions;
 mod wave12d_p2b_grammar_types_ii_json;
 mod wave12d_p3_tui_stdlib_and_aliases;
 mod wave12d_p3_white_glove_4_to_7;
+mod wave13a_host_net_os_core;
+mod wave13a_secrets_crypto_symmetry;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;
 mod wave_g_security_reaudit;

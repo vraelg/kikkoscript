@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
 use crate::{
     common::{
         Builtin, Data,
@@ -6,6 +8,8 @@ use crate::{
     compat::*,
     vm::trace::Trace,
 };
+
+static NEXT_OPAQUE_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::{
     helpers::{expect_int, expect_kk_str_ref, expect_str_ref, expect_tuple2, expect_tuple3, type_err},
@@ -64,6 +68,47 @@ impl Fiber {
             ));
         }
         Ok(rem_slice.find(needle).map(|rel| offset + rel))
+    }
+
+    /// Budget-metered reverse UTF-8 byte search over `&hay.as_bytes()[..window_end]`
+    /// using O(N + M) reverse Two-Way search so `window_end` need not fall on a
+    /// UTF-8 character boundary while every match of valid UTF-8 `needle` is
+    /// guaranteed to lie on valid UTF-8 boundaries.
+    fn rfind_str_in_window_budgeted(
+        &mut self,
+        needle: &str,
+        window_end: usize,
+        hay: &str,
+        op: &str,
+        span: &Span,
+    ) -> Result<Option<usize>, Trace> {
+        let hay_window = &hay.as_bytes()[..window_end.min(hay.len())];
+        if self.remaining_step_budget().is_some() {
+            let (_, init_budget) = self.take_op_step_budget(usize::MAX);
+            let mut budget = init_budget;
+            let res = crate::common::unicode::grapheme::rfind_bytes_budgeted(
+                hay_window,
+                needle.as_bytes(),
+                &mut budget,
+            );
+            self.commit_op_step_budget(init_budget, budget);
+            match res {
+                Ok(found) => Ok(found),
+                Err(_) => Err(Trace::error(
+                    "Budget",
+                    &format!("`{}` exceeded VM step budget", op),
+                    vec![span.clone()],
+                )),
+            }
+        } else {
+            let mut unlimited = usize::MAX;
+            let res = crate::common::unicode::grapheme::rfind_bytes_budgeted(
+                hay_window,
+                needle.as_bytes(),
+                &mut unlimited,
+            );
+            Ok(res.expect("unlimited reverse search cannot exceed budget"))
+        }
     }
 
     /// Legacy bytecode compatibility handler for `Builtin::StrByteSlice` (`.kkb`
@@ -531,6 +576,58 @@ impl Fiber {
                     }
                 }
             }
+            Builtin::StrIndexOfFrom => {
+                let (needle_data, from_data, hay_data) =
+                    expect_tuple3(span, arg, "str-index-of-from")?;
+                let needle = expect_str_ref(span, &needle_data, "str-index-of-from")?;
+                let from = expect_int(span, from_data, "str-index-of-from")?;
+                let hay_kk = expect_kk_str_ref(span, &hay_data, "str-index-of-from")?;
+                let Ok(from_gi) = usize::try_from(from) else {
+                    return Ok(Data::none_shared());
+                };
+                let hay = hay_kk.as_str();
+                if hay_kk.is_flat_ascii() {
+                    if from_gi > hay.len() {
+                        return Ok(Data::none_shared());
+                    }
+                    match self.find_str_from_budgeted(
+                        needle,
+                        from_gi,
+                        hay,
+                        "str-index-of-from",
+                        span,
+                    )? {
+                        Some(b_idx) => Ok(Data::label("Some", Data::Integer(b_idx as i64))),
+                        None => Ok(Data::none_shared()),
+                    }
+                } else if self.remaining_step_budget().is_some() {
+                    let (_, init_budget) = self.take_op_step_budget(usize::MAX);
+                    let mut budget = init_budget;
+                    let res = crate::common::unicode::grapheme::grapheme_index_of_from_budgeted(
+                        hay,
+                        needle,
+                        from_gi,
+                        &mut budget,
+                    );
+                    self.commit_op_step_budget(init_budget, budget);
+                    match res {
+                        Ok(Some(g_idx)) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        Ok(None) => Ok(Data::none_shared()),
+                        Err(_) => Err(Trace::error(
+                            "Budget",
+                            "`str-index-of-from` exceeded VM step budget",
+                            vec![span.clone()],
+                        )),
+                    }
+                } else {
+                    match crate::common::unicode::grapheme::grapheme_index_of_from(
+                        hay, needle, from_gi,
+                    ) {
+                        Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        None => Ok(Data::none_shared()),
+                    }
+                }
+            }
             Builtin::StrByteIndexOf => {
                 let (needle_data, hay_data) = expect_tuple2(span, arg, "str-byte-index-of")?;
                 let needle = expect_str_ref(span, &needle_data, "str-byte-index-of")?;
@@ -599,6 +696,105 @@ impl Fiber {
                     }
                 }
             }
+            Builtin::StrLastIndexOfFrom => {
+                let (needle_data, from_data, hay_data) =
+                    expect_tuple3(span, arg, "str-last-index-of-from")?;
+                let needle = expect_str_ref(span, &needle_data, "str-last-index-of-from")?;
+                let from = expect_int(span, from_data, "str-last-index-of-from")?;
+                let hay_kk = expect_kk_str_ref(span, &hay_data, "str-last-index-of-from")?;
+                let Ok(max_gi) = usize::try_from(from) else {
+                    return Ok(Data::none_shared());
+                };
+                let hay = hay_kk.as_str();
+                if hay_kk.is_flat_ascii() {
+                    if max_gi > hay.len() {
+                        return Ok(Data::none_shared());
+                    }
+                    if needle.is_empty() {
+                        return Ok(Data::label("Some", Data::Integer(max_gi as i64)));
+                    }
+                    let window_end = hay.len().min(max_gi.saturating_add(needle.len()));
+                    match self.rfind_str_in_window_budgeted(
+                        needle,
+                        window_end,
+                        hay,
+                        "str-last-index-of-from",
+                        span,
+                    )? {
+                        Some(b_idx) => Ok(Data::label("Some", Data::Integer(b_idx as i64))),
+                        None => Ok(Data::none_shared()),
+                    }
+                } else if self.remaining_step_budget().is_some() {
+                    let (_, init_budget) = self.take_op_step_budget(usize::MAX);
+                    let mut budget = init_budget;
+                    let res =
+                        crate::common::unicode::grapheme::grapheme_last_index_of_from_budgeted(
+                            hay,
+                            needle,
+                            max_gi,
+                            &mut budget,
+                        );
+                    self.commit_op_step_budget(init_budget, budget);
+                    match res {
+                        Ok(Some(g_idx)) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        Ok(None) => Ok(Data::none_shared()),
+                        Err(_) => Err(Trace::error(
+                            "Budget",
+                            "`str-last-index-of-from` exceeded VM step budget",
+                            vec![span.clone()],
+                        )),
+                    }
+                } else {
+                    match crate::common::unicode::grapheme::grapheme_last_index_of_from(
+                        hay, needle, max_gi,
+                    ) {
+                        Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        None => Ok(Data::none_shared()),
+                    }
+                }
+            }
+            Builtin::StrByteLastIndexOf => {
+                let (needle_data, hay_data) = expect_tuple2(span, arg, "str-byte-last-index-of")?;
+                let needle = expect_str_ref(span, &needle_data, "str-byte-last-index-of")?;
+                let hay = expect_str_ref(span, &hay_data, "str-byte-last-index-of")?;
+                match self.rfind_str_in_window_budgeted(
+                    needle,
+                    hay.len(),
+                    hay,
+                    "str-byte-last-index-of",
+                    span,
+                )? {
+                    Some(pos) => Ok(Data::label("Some", Data::Integer(pos as i64))),
+                    None => Ok(Data::none_shared()),
+                }
+            }
+            Builtin::StrByteLastIndexOfFrom => {
+                let (needle_data, off_data, hay_data) =
+                    expect_tuple3(span, arg, "str-byte-last-index-of-from")?;
+                let needle = expect_str_ref(span, &needle_data, "str-byte-last-index-of-from")?;
+                let off = expect_int(span, off_data, "str-byte-last-index-of-from")?;
+                let hay = expect_str_ref(span, &hay_data, "str-byte-last-index-of-from")?;
+                let Ok(offset) = usize::try_from(off) else {
+                    return Ok(Data::none_shared());
+                };
+                if offset > hay.len() || !hay.is_char_boundary(offset) {
+                    return Ok(Data::none_shared());
+                }
+                if needle.is_empty() {
+                    return Ok(Data::label("Some", Data::Integer(offset as i64)));
+                }
+                let window_end = hay.len().min(offset.saturating_add(needle.len()));
+                match self.rfind_str_in_window_budgeted(
+                    needle,
+                    window_end,
+                    hay,
+                    "str-byte-last-index-of-from",
+                    span,
+                )? {
+                    Some(pos) => Ok(Data::label("Some", Data::Integer(pos as i64))),
+                    None => Ok(Data::none_shared()),
+                }
+            }
             Builtin::StrStripPrefix => {
                 let (pre_data, s_data) = expect_tuple2(span, arg, "str-strip-prefix")?;
                 let pre = expect_str_ref(span, &pre_data, "str-strip-prefix")?;
@@ -616,9 +812,9 @@ impl Fiber {
                         .slice_bytes_with_alloc(pre.len(), s.len())
                         .expect("valid strip-prefix UTF-8 slice");
                     debug_assert_eq!(actual_b, alloc_b);
-                    Ok(Data::label("Some", Data::String(sliced)))
+                    Ok(Data::String(sliced))
                 } else {
-                    Ok(Data::none_shared())
+                    Ok(s_data)
                 }
             }
             Builtin::StrStripSuffix => {
@@ -639,9 +835,9 @@ impl Fiber {
                         .slice_bytes_with_alloc(0, end)
                         .expect("valid strip-suffix UTF-8 slice");
                     debug_assert_eq!(actual_b, alloc_b);
-                    Ok(Data::label("Some", Data::String(sliced)))
+                    Ok(Data::String(sliced))
                 } else {
-                    Ok(Data::none_shared())
+                    Ok(s_data)
                 }
             }
             Builtin::StrSplitOnce => {
@@ -1008,60 +1204,227 @@ impl Fiber {
                 Ok(Data::string(out))
             }
             Builtin::Inspect => {
-                // Format with a hard byte bound BEFORE allocating unbounded
-                // output so shared DAG bombs cannot OOM the host.
-                let max_bytes = self.remaining_memory_budget().unwrap_or(16 * 1024 * 1024);
+                // Format with a hard byte bound derived from BOTH remaining
+                // memory and step budgets BEFORE allocating output so shared
+                // DAG bombs cannot OOM or stall the host.
+                let (max_bytes, step_limited) = self.format_max_bytes_budget(1);
                 match arg.format_inspect_bounded(max_bytes) {
                     Ok(rendered) => {
                         self.charge_work_steps(rendered.len())?;
                         self.charge_bytes(rendered.len())?;
                         Ok(Data::string(rendered))
                     }
-                    Err(_) => {
-                        if let Some(limit) = self.budgets.memory_budget {
-                            self.charge_bytes(limit.saturating_add(1))?;
+                    Err(_) => Err(self.format_budget_exceeded_err(
+                        "inspect",
+                        max_bytes,
+                        1,
+                        step_limited,
+                        span,
+                    )),
+                }
+            }
+            Builtin::OpaqueScopeNew => {
+                let id = NEXT_OPAQUE_SCOPE_ID.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(Data::Integer(id as i64))
+            }
+            Builtin::SealOpaqueRecord => {
+                let (ty_data, scope_data, val_data) =
+                    expect_tuple3(span, arg, "__seal-opaque-record")?;
+                let ty_name = expect_str_ref(span, &ty_data, "__seal-opaque-record")?;
+                let scope_id = expect_int(span, scope_data, "__seal-opaque-record")? as u64;
+                match val_data {
+                    Data::Record(mut rec) => {
+                        let tag_bytes = core::mem::size_of::<crate::common::OpaqueTag>()
+                            .saturating_add(ty_name.len())
+                            .saturating_add(16);
+                        if Arc::strong_count(&rec) > 1 {
+                            let n = rec.len();
+                            self.charge_work_steps(n.saturating_add(ty_name.len()))?;
+                            let clone_bytes = core::mem::size_of::<crate::common::RecordData>()
+                                .saturating_add(
+                                    n.saturating_mul(core::mem::size_of::<(String, Data)>()),
+                                )
+                                .saturating_add(tag_bytes);
+                            self.charge_bytes(clone_bytes)?;
+                        } else {
+                            self.charge_work_steps(ty_name.len())?;
+                            self.charge_bytes(tag_bytes)?;
                         }
-                        Err(Trace::error(
-                            "Resource",
-                            &format!(
-                                "`inspect` output exceeded maximum formatting limit ({} bytes)",
-                                max_bytes
-                            ),
-                            vec![span.clone()],
-                        ))
+                        let tag = crate::common::OpaqueTag::new(ty_name, scope_id);
+                        Arc::make_mut(&mut rec).set_opaque(Some(tag));
+                        Ok(Data::Record(rec))
                     }
+                    other => Err(type_err(
+                        span,
+                        &format!(
+                            "`__seal-opaque-record` expects a Record, found '{}'",
+                            other.format_preview(256)
+                        ),
+                    )),
+                }
+            }
+            Builtin::SealOpaqueLabel => {
+                let (ty_data, scope_data, val_data) =
+                    expect_tuple3(span, arg, "__seal-opaque-label")?;
+                let ty_name = expect_str_ref(span, &ty_data, "__seal-opaque-label")?;
+                let scope_id = expect_int(span, scope_data, "__seal-opaque-label")? as u64;
+                match val_data {
+                    Data::Label(lbl) => {
+                        let tag_bytes = core::mem::size_of::<crate::common::OpaqueTag>()
+                            .saturating_add(ty_name.len())
+                            .saturating_add(16);
+                        let mut work_units = ty_name.len();
+                        let mut alloc_bytes = tag_bytes;
+                        if lbl.strong_count() > 1 {
+                            work_units = work_units.saturating_add(lbl.0.len());
+                            alloc_bytes = alloc_bytes
+                                .saturating_add(core::mem::size_of::<(String, Data)>())
+                                .saturating_add(lbl.0.len())
+                                .saturating_add(16);
+                        }
+                        self.charge_work_steps(work_units)?;
+                        self.charge_bytes(alloc_bytes)?;
+                        let tag = crate::common::OpaqueTag::new(ty_name, scope_id);
+                        Ok(Data::Label(lbl.into_opaque(tag)))
+                    }
+                    other => Err(type_err(
+                        span,
+                        &format!(
+                            "`__seal-opaque-label` expects a Label, found '{}'",
+                            other.format_preview(256)
+                        ),
+                    )),
+                }
+            }
+            Builtin::InspectScoped => {
+                let (scopes_data, val_data) = expect_tuple2(span, arg, "__inspect-scoped")?;
+                let scope_items = match scopes_data {
+                    Data::List(items) => items,
+                    other => {
+                        return Err(type_err(
+                            span,
+                            &format!(
+                                "`__inspect-scoped` expects a List of scope IDs, found '{}'",
+                                other.format_preview(256)
+                            ),
+                        ));
+                    }
+                };
+                let scope_len = scope_items.len();
+                self.charge_work_steps(scope_len)?;
+                if scope_len > 16 {
+                    let sort_units = scope_len.saturating_mul(scope_len.ilog2() as usize + 1);
+                    self.charge_work_steps(sort_units)?;
+                }
+                self.charge_bytes(scope_len.saturating_mul(core::mem::size_of::<u64>()))?;
+                let mut active_scopes: Vec<u64> = Vec::with_capacity(scope_len);
+                for item in scope_items.iter() {
+                    match item {
+                        Data::Integer(id) => active_scopes.push(*id as u64),
+                        other => {
+                            return Err(type_err(
+                                span,
+                                &format!(
+                                    "`__inspect-scoped` expects Int scope IDs, found '{}'",
+                                    other.format_preview(256)
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if active_scopes.len() > 1 {
+                    active_scopes.sort_unstable();
+                    active_scopes.dedup();
+                }
+                let scope_factor = (active_scopes.len() / 16).max(1);
+                let (max_bytes, step_limited) = self.format_max_bytes_budget(scope_factor);
+                match val_data.format_inspect_bounded_in_scopes(max_bytes, &active_scopes) {
+                    Ok(rendered) => {
+                        self.charge_work_steps(rendered.len().saturating_mul(scope_factor))?;
+                        self.charge_bytes(rendered.len())?;
+                        Ok(Data::string(rendered))
+                    }
+                    Err(_) => Err(self.format_budget_exceeded_err(
+                        "inspect",
+                        max_bytes,
+                        scope_factor,
+                        step_limited,
+                        span,
+                    )),
                 }
             }
             Builtin::PrimToString => match arg {
                 Data::String(s) => Ok(Data::String(s)),
                 other => {
-                    // Format with a hard byte bound BEFORE allocating unbounded
-                    // output so shared DAG bombs cannot OOM the host.
-                    let max_bytes = self.remaining_memory_budget().unwrap_or(16 * 1024 * 1024);
+                    // Format with a hard byte bound derived from BOTH remaining
+                    // memory and step budgets BEFORE allocating output so shared
+                    // DAG bombs cannot OOM or stall the host.
+                    let (max_bytes, step_limited) = self.format_max_bytes_budget(1);
                     match other.format_bounded(max_bytes) {
                         Ok(rendered) => {
                             self.charge_work_steps(rendered.len())?;
                             self.charge_bytes(rendered.len())?;
                             Ok(Data::string(rendered))
                         }
-                        Err(_) => {
-                            if let Some(limit) = self.budgets.memory_budget {
-                                self.charge_bytes(limit.saturating_add(1))?;
-                            }
-                            Err(Trace::error(
-                                "Resource",
-                                &format!(
-                                    "`to-string` output exceeded maximum formatting limit ({} bytes)",
-                                    max_bytes
-                                ),
-                                vec![span.clone()],
-                            ))
-                        }
+                        Err(_) => Err(self.format_budget_exceeded_err(
+                            "to-string",
+                            max_bytes,
+                            1,
+                            step_limited,
+                            span,
+                        )),
                     }
                 }
             },
             _ => unreachable!("non-string builtin routed to strings"),
         }
+    }
+
+    fn format_max_bytes_budget(&self, scope_factor: usize) -> (usize, bool) {
+        let mem_cap = self.remaining_memory_budget().unwrap_or(16 * 1024 * 1024);
+        if let Some(rem_steps) = self.remaining_step_budget() {
+            let factor = scope_factor.max(1);
+            let step_cap = rem_steps.saturating_mul(64).saturating_add(63) / factor;
+            if step_cap < mem_cap {
+                return (step_cap, true);
+            }
+        }
+        (mem_cap, false)
+    }
+
+    fn format_budget_exceeded_err(
+        &mut self,
+        op_name: &str,
+        max_bytes: usize,
+        scope_factor: usize,
+        step_limited: bool,
+        span: &Span,
+    ) -> Trace {
+        if step_limited {
+            let _ = self.charge_work_steps(
+                max_bytes
+                    .saturating_mul(scope_factor.max(1))
+                    .saturating_add(64),
+            );
+            return Trace::error(
+                "Budget",
+                &format!("`{}` exceeded VM step budget", op_name),
+                vec![span.clone()],
+            );
+        }
+        if let Some(limit) = self.budgets.memory_budget {
+            if let Err(t) = self.charge_bytes(limit.saturating_add(1)) {
+                return t;
+            }
+        }
+        Trace::error(
+            "Resource",
+            &format!(
+                "`{}` output exceeded maximum formatting limit ({} bytes)",
+                op_name, max_bytes
+            ),
+            vec![span.clone()],
+        )
     }
 
     fn norm_err_to_trace(

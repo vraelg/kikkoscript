@@ -61,6 +61,24 @@ pub(super) fn expect_bytes(span: &Span, d: Data, op: &str) -> Result<crate::comm
     }
 }
 
+pub(super) fn expect_secret_bytes(
+    span: &Span,
+    d: Data,
+    op: &str,
+) -> Result<crate::common::SecretBytes, Trace> {
+    match d {
+        Data::SecretBytes(s) => Ok(s),
+        other => Err(type_err(
+            span,
+            &format!(
+                "`{}` expects Secret-Bytes, found '{}'",
+                op,
+                other.format_preview(256)
+            ),
+        )),
+    }
+}
+
 pub(super) fn expect_f64_arr(span: &Span, d: Data, op: &str) -> Result<Arc<Vec<f64>>, Trace> {
     match d {
         Data::FloatArray(v) => Ok(v),

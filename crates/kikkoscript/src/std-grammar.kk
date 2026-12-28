@@ -79,6 +79,14 @@ record Scan-Span = {
     end :: Int,
 }
 
+;;; Structured source-span diagnostic input for `format-span-diagnostic`.
+record Span-Diagnostic = {
+    file :: String,
+    index :: Line-Index,
+    span :: Scan-Span,
+    message :: String,
+}
+
 ;;; Bottom-up action context passed to each rule reducer over `Parse-Node` trees.
 record Action-Ctx[a] = {
     rule :: String,
@@ -358,7 +366,8 @@ std = mod do
     grammar = mod do
         @pub {
             default-opts, span-text, span-capture,
-            make-line-index, offset-to-line-col, span-to-loc, format-span-diagnostic,
+            make-line-index, offset-to-line-col, span-to-loc,
+            format-span-diagnostic, make-span-formatter,
             scan-spans, scan-spans-opts, find-all, find-all-opts,
             action-one, action-all, action-cap,
             reduce-tree, reduce-tree-map,
@@ -450,13 +459,18 @@ std = mod do
         span-to-loc = idx start end-off ->
             (offset-to-line-col idx start, offset-to-line-col idx end-off)
 
-        ;;; Formats a source-span diagnostic message with a sanitized
+        ;;; Formats a structured `Span-Diagnostic` with a sanitized
         ;;; `<file>:<line>:<col>: <message>` header, sanitized source line
         ;;; (expanding tabs, neutralizing control and BiDi characters, and
         ;;; bounding huge single lines around the span), and aligned caret
         ;;; underline.
-        format-span-diagnostic :: String -> Line-Index -> Int -> Int -> String -> String
-        format-span-diagnostic = file idx start end-off message -> do
+        format-span-diagnostic :: Span-Diagnostic -> String
+        format-span-diagnostic = diag -> do
+            file = diag.file
+            idx = diag.index
+            start = diag.span.start
+            end-off = diag.span.end
+            message = diag.message
             src = idx.source
             src-len = str-byte-len src
             starts = idx.line-starts
@@ -539,6 +553,18 @@ std = mod do
                 "\n  ", num-pad, " | ", carets,
             ]
         end
+
+        ;;; Curried diagnostic formatter builder
+        ;;; (`fmt = make-span-formatter "foo.kk" idx; fmt span "bad token"`),
+        ;;; delegating directly to `format-span-diagnostic`.
+        make-span-formatter :: String -> Line-Index -> Scan-Span -> String -> String
+        make-span-formatter = file idx span message ->
+            format-span-diagnostic (Span-Diagnostic {
+                file = file,
+                index = idx,
+                span = span,
+                message = message,
+            })
 
         ;; Internal helper projecting top-level (`depth == 0`) scan spans to `(Scan-Span, String)`.
         collect-top-spans = input res -> match res do

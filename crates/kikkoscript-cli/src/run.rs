@@ -330,8 +330,8 @@ fn run_with_streams_inner<'a>(
     if opts.no_cache && opts.cache_dir.is_some() {
         return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk run`".to_string());
     }
-    if let Some(ref cache_dir) = opts.cache_dir {
-        crate::cache::validate_cache_dir_flag(cache_dir)?;
+    if !opts.sandbox && !opts.no_cache {
+        crate::cache::resolve_explicit_key_base(opts.cache_dir.as_deref(), true)?;
     }
 
     for prog in &opts.allow_exec {
@@ -603,17 +603,24 @@ fn run_with_streams_inner<'a>(
                     allow_fetch,
                     opts.locked,
                     false,
+                    opts.cache_dir.as_deref(),
+                    !opts.no_cache,
                 )? {
                     host = host.with_edition(pkg_ctx.edition);
                     if !pkg_ctx.siblings.is_empty() {
+                        let cache = crate::cache::resolve_persistent_cache(
+                            opts.cache_dir.as_deref(),
+                            opts.no_cache,
+                            &pkg_ctx.ws_ctx.lock_root,
+                        )?;
                         let module = Module::from_parts(source, pkg_ctx.siblings);
                         run_module_with_optional_cache(
                             &mut host,
                             &module,
                             pkg_ctx.edition,
                             &opts,
-                            &pkg_ctx.ws_ctx.lock_root,
-                        )?
+                            cache.as_ref(),
+                        )
                     } else {
                         host.eval_source(source)
                     }
@@ -638,21 +645,26 @@ fn run_with_streams_inner<'a>(
             None => Edition::default(),
         };
         host = host.with_edition(edition);
+        let cache = if opts.sandbox {
+            None
+        } else {
+            crate::cache::resolve_persistent_cache(
+                opts.cache_dir.as_deref(),
+                opts.no_cache,
+                &ws_ctx.lock_root,
+            )?
+        };
         let resolve_opts = ResolveOptions {
             lock_root: ws_ctx.lock_root.clone(),
             allow_fetch,
             locked: opts.locked,
             verify_lock_if_present: true,
             include_dev: target.kind == TargetKind::Example,
+            cache_dir: opts.cache_dir.clone(),
+            allow_env_cache_dir: !opts.sandbox && !opts.no_cache,
         };
         let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
-        run_module_with_optional_cache(
-            &mut host,
-            &module,
-            edition,
-            &opts,
-            &ws_ctx.lock_root,
-        )?
+        run_module_with_optional_cache(&mut host, &module, edition, &opts, cache.as_ref())
     };
 
     match eval_res {
@@ -667,15 +679,8 @@ fn run_module_with_optional_cache(
     module: &Module,
     edition: Edition,
     opts: &RunOpts,
-    lock_root: &Path,
-) -> Result<Result<Data, HostError>, String> {
-    // Under `--sandbox` or `--no-cache`, never read from or write to any
-    // persistent cache directory.
-    let cache = if opts.sandbox {
-        None
-    } else {
-        crate::cache::resolve_persistent_cache(opts.cache_dir.as_deref(), opts.no_cache, lock_root)?
-    };
+    cache: Option<&PersistentCache>,
+) -> Result<Data, HostError> {
     if let Some(cache) = cache {
         // Key persistent bytecode cache by module tree, edition, macro policy,
         // registered effect handlers, and explicit forbid flags (directory
@@ -695,22 +700,21 @@ fn run_module_with_optional_cache(
         }
         let key = PersistentCache::compute_module_tree_key(module, edition, true, fp.as_bytes());
         if let Some(cached_bc) = cache.load_bytecode(key, false) {
-            return Ok(host.run_bytecode(cached_bc));
+            return host.run_bytecode(cached_bc);
         }
         let mut mod_cache = ModuleCache::new();
         match host.compile_module_bytecode_with_cache(module, &mut mod_cache) {
             Ok(bc) => {
                 let _ = cache.store_bytecode(key, &bc);
-                let _ = cache.store_module_interfaces(&mod_cache);
-                Ok(host.run_bytecode(bc))
+                host.run_bytecode(bc)
             }
-            Err(err) => Ok(Err(err)),
+            Err(err) => Err(err),
         }
     } else {
         let mut mod_cache = ModuleCache::new();
         match host.compile_module_bytecode_with_cache(module, &mut mod_cache) {
-            Ok(bc) => Ok(host.run_bytecode(bc)),
-            Err(err) => Ok(Err(err)),
+            Ok(bc) => host.run_bytecode(bc),
+            Err(err) => Err(err),
         }
     }
 }

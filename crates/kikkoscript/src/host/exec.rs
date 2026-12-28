@@ -1,10 +1,11 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::{
     compat::*,
     kernel::{
-        Exec, ExecInteractive, ExecProc, ExecProcBatch, ExecShell, ProcCwd, ProcError, ProcOutput,
+        Exec, ExecInteractive, ExecProc, ExecProcBatch, ExecProcBatchOpts, ExecShell, ProcCwd,
+        ProcError, ProcOutput,
     },
 };
 
@@ -488,7 +489,13 @@ fn exec_proc_with_policy_and_limit(
     policy: &ExecPolicy,
     max_output_bytes: usize,
     shared_budget: Option<&Arc<AtomicUsize>>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<ProcOutput, ProcError> {
+    if cancel_flag.is_some_and(|cf| cf.load(Ordering::Acquire)) {
+        return Err(ProcError::Denied(String::from(
+            "batch cancelled by fail-fast",
+        )));
+    }
     let (prog, mut c) = build_exec_command(
         "Exec-Proc",
         &req.argv,
@@ -521,6 +528,7 @@ fn exec_proc_with_policy_and_limit(
         max_output_bytes,
         effective_timeout,
         shared_budget,
+        cancel_flag,
     )
 }
 
@@ -529,15 +537,53 @@ fn exec_proc_with_policy(
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
 ) -> Result<ProcOutput, ProcError> {
-    exec_proc_with_policy_and_limit(req, allowlist, policy, policy.max_output_bytes, None)
+    exec_proc_with_policy_and_limit(req, allowlist, policy, policy.max_output_bytes, None, None)
+}
+
+fn batch_item_failed(res: &Result<ProcOutput, ProcError>) -> bool {
+    match res {
+        Err(_) => true,
+        Ok(out) => out.exit_code != 0 || out.signal.is_some(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExecBatchKind {
+    Legacy,
+    Opts,
+}
+
+impl ExecBatchKind {
+    fn effect_name(self) -> &'static str {
+        match self {
+            ExecBatchKind::Legacy => "Exec-Proc-Batch",
+            ExecBatchKind::Opts => "Exec-Proc-Batch-Opts",
+        }
+    }
+
+    fn concurrency_param(self) -> &'static str {
+        match self {
+            ExecBatchKind::Legacy => "max-parallel",
+            ExecBatchKind::Opts => "max-concurrency",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExecBatchConfig {
+    kind: ExecBatchKind,
+    max_parallel: i64,
+    fail_fast: bool,
 }
 
 fn run_batch_item(
+    kind: ExecBatchKind,
     req: &ExecProc,
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
     remaining_batch_bytes: &Arc<AtomicUsize>,
     batch_total_cap: usize,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<ProcOutput, ProcError> {
     match exec_proc_with_policy_and_limit(
         req,
@@ -545,11 +591,13 @@ fn run_batch_item(
         policy,
         policy.max_output_bytes,
         Some(remaining_batch_bytes),
+        cancel_flag,
     ) {
         Ok(out) => Ok(out),
         Err(ProcError::OutputLimit(msg)) if msg.contains("shared batch output limit") => {
             Err(ProcError::OutputLimit(format!(
-                "Exec-Proc-Batch cumulative output exceeded maximum limit of {} bytes",
+                "{} cumulative output exceeded maximum limit of {} bytes",
+                kind.effect_name(),
                 batch_total_cap
             )))
         }
@@ -558,19 +606,29 @@ fn run_batch_item(
 }
 
 fn exec_proc_batch_with_policy_and_cap(
-    max_parallel: i64,
+    cfg: ExecBatchConfig,
     reqs: &[ExecProc],
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
     host_max_par: usize,
     batch_total_cap: usize,
 ) -> Result<Vec<Result<ProcOutput, ProcError>>, String> {
+    let ExecBatchConfig {
+        kind,
+        max_parallel,
+        fail_fast,
+    } = cfg;
     if max_parallel < 1 {
-        return Err("Exec-Proc-Batch requires max-parallel >= 1".to_string());
+        return Err(format!(
+            "{} requires {} >= 1",
+            kind.effect_name(),
+            kind.concurrency_param()
+        ));
     }
     if reqs.len() > MAX_EXEC_BATCH_LEN {
         return Err(format!(
-            "Exec-Proc-Batch request count {} exceeds maximum batch size ({})",
+            "{} request count {} exceeds maximum batch size ({})",
+            kind.effect_name(),
             reqs.len(),
             MAX_EXEC_BATCH_LEN
         ));
@@ -587,19 +645,33 @@ fn exec_proc_batch_with_policy_and_cap(
 
     if worker_count == 1 {
         let mut out = Vec::with_capacity(reqs.len());
+        let mut cancelled = false;
         for req in reqs {
-            out.push(run_batch_item(
+            if cancelled {
+                out.push(Err(ProcError::Denied(String::from(
+                    "batch cancelled by fail-fast",
+                ))));
+                continue;
+            }
+            let res = run_batch_item(
+                kind,
                 req,
                 allowlist,
                 policy,
                 &remaining_batch_bytes,
                 batch_total_cap,
-            ));
+                None,
+            );
+            if fail_fast && batch_item_failed(&res) {
+                cancelled = true;
+            }
+            out.push(res);
         }
         return Ok(out);
     }
 
     let next_idx = AtomicUsize::new(0);
+    let cancel_flag = AtomicBool::new(false);
     let slots: Vec<std::sync::Mutex<Option<Result<ProcOutput, ProcError>>>> =
         (0..reqs.len()).map(|_| std::sync::Mutex::new(None)).collect();
 
@@ -608,13 +680,25 @@ fn exec_proc_batch_with_policy_and_cap(
         if idx >= reqs.len() {
             break;
         }
-        let res = run_batch_item(
-            &reqs[idx],
-            allowlist,
-            policy,
-            &remaining_batch_bytes,
-            batch_total_cap,
-        );
+        let res = if fail_fast && cancel_flag.load(Ordering::Acquire) {
+            Err(ProcError::Denied(String::from(
+                "batch cancelled by fail-fast",
+            )))
+        } else {
+            let item_res = run_batch_item(
+                kind,
+                &reqs[idx],
+                allowlist,
+                policy,
+                &remaining_batch_bytes,
+                batch_total_cap,
+                fail_fast.then_some(&cancel_flag),
+            );
+            if fail_fast && batch_item_failed(&item_res) {
+                cancel_flag.store(true, Ordering::Release);
+            }
+            item_res
+        };
         *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
     };
 
@@ -645,7 +729,10 @@ fn exec_proc_batch_with_policy_and_cap(
     });
 
     if worker_panicked {
-        return Err("Exec-Proc-Batch worker thread panicked unexpectedly".to_string());
+        return Err(format!(
+            "{} worker thread panicked unexpectedly",
+            kind.effect_name()
+        ));
     }
 
     Ok(slots
@@ -654,16 +741,19 @@ fn exec_proc_batch_with_policy_and_cap(
             slot.into_inner()
                 .unwrap_or_else(|e| e.into_inner())
                 .unwrap_or_else(|| {
-                    Err(ProcError::IoError(
-                        "Exec-Proc-Batch worker did not produce a result".to_string(),
-                    ))
+                    Err(ProcError::IoError(format!(
+                        "{} worker did not produce a result",
+                        kind.effect_name()
+                    )))
                 })
         })
         .collect())
 }
 
 fn exec_proc_batch_with_policy(
+    kind: ExecBatchKind,
     max_parallel: i64,
+    fail_fast: bool,
     reqs: &[ExecProc],
     allowlist: Option<&BTreeSet<String>>,
     policy: &ExecPolicy,
@@ -675,7 +765,11 @@ fn exec_proc_batch_with_policy(
         .saturating_mul(reqs.len())
         .min(MAX_BATCH_TOTAL_BYTES);
     exec_proc_batch_with_policy_and_cap(
-        max_parallel,
+        ExecBatchConfig {
+            kind,
+            max_parallel,
+            fail_fast,
+        },
         reqs,
         allowlist,
         policy,
@@ -776,11 +870,13 @@ impl<'a> Host<'a> {
         )
     }
 
-    /// Explicitly forbids both `Exec-Proc` and `Exec-Proc-Batch`, failing
-    /// closed with `msg` strictly on their built-in `EffectId`s.
+    /// Explicitly forbids `Exec-Proc`, `Exec-Proc-Batch`, and
+    /// `Exec-Proc-Batch-Opts`, failing closed with `msg` strictly on their
+    /// built-in `EffectId`s.
     pub fn forbid_exec_proc_with_message(self, msg: impl Into<String>) -> Self {
         let msg_single = msg.into();
         let msg_batch = msg_single.clone();
+        let msg_batch_opts = msg_single.clone();
         self.on_builtin_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(
             crate::common::effect::EXEC_PROC_EFFECT_ID,
             move |_| Err(msg_single.clone()),
@@ -788,6 +884,10 @@ impl<'a> Host<'a> {
         .on_builtin_effect::<ExecProcBatch, Vec<Result<ProcOutput, ProcError>>, _>(
             crate::common::effect::EXEC_PROC_BATCH_EFFECT_ID,
             move |_| Err(msg_batch.clone()),
+        )
+        .on_builtin_effect::<ExecProcBatchOpts, Vec<Result<ProcOutput, ProcError>>, _>(
+            crate::common::effect::EXEC_PROC_BATCH_OPTS_EFFECT_ID,
+            move |_| Err(msg_batch_opts.clone()),
         )
     }
 
@@ -933,6 +1033,8 @@ impl<'a> Host<'a> {
         let pol_proc = Arc::clone(&self.exec_policy);
         let pol_batch = Arc::clone(&self.exec_policy);
         let par_batch = Arc::clone(&self.par_policy);
+        let pol_batch_opts = Arc::clone(&self.exec_policy);
+        let par_batch_opts = Arc::clone(&self.par_policy);
         let pol_inter = Arc::clone(&self.exec_policy);
 
         self.on_builtin_effect::<ExecShell, String, _>(
@@ -1002,7 +1104,42 @@ impl<'a> Host<'a> {
                             .map(|n| n.get())
                             .unwrap_or(1)
                     });
-                exec_proc_batch_with_policy(max_par, &reqs, None, &policy, host_max_par)
+                exec_proc_batch_with_policy(
+                    ExecBatchKind::Legacy,
+                    max_par,
+                    false,
+                    &reqs,
+                    None,
+                    &policy,
+                    host_max_par,
+                )
+            },
+        )
+        .on_builtin_effect::<ExecProcBatchOpts, Vec<Result<ProcOutput, ProcError>>, _>(
+            crate::common::effect::EXEC_PROC_BATCH_OPTS_EFFECT_ID,
+            move |ExecProcBatchOpts((opts, reqs))| {
+                let policy = pol_batch_opts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let host_max_par = par_batch_opts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .max_threads
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(1)
+                    });
+                exec_proc_batch_with_policy(
+                    ExecBatchKind::Opts,
+                    opts.max_concurrency,
+                    opts.fail_fast,
+                    &reqs,
+                    None,
+                    &policy,
+                    host_max_par,
+                )
             },
         )
         .on_builtin_effect::<ExecInteractive, Result<i64, ProcError>, _>(
@@ -1048,10 +1185,13 @@ impl<'a> Host<'a> {
         self.caps.forbid_exec_interactive = false;
         let allow_proc = allow.clone();
         let allow_batch = allow.clone();
+        let allow_batch_opts = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);
         let pol_batch = Arc::clone(&self.exec_policy);
         let par_batch = Arc::clone(&self.par_policy);
+        let pol_batch_opts = Arc::clone(&self.exec_policy);
+        let par_batch_opts = Arc::clone(&self.par_policy);
         self.forbid_shell()
             .on_builtin_effect::<Exec, String, _>(
                 crate::common::effect::EXEC_EFFECT_ID,
@@ -1109,9 +1249,38 @@ impl<'a> Host<'a> {
                                 .unwrap_or(1)
                         });
                     exec_proc_batch_with_policy(
+                        ExecBatchKind::Legacy,
                         max_par,
+                        false,
                         &reqs,
                         Some(&allow_batch),
+                        &policy,
+                        host_max_par,
+                    )
+                },
+            )
+            .on_builtin_effect::<ExecProcBatchOpts, Vec<Result<ProcOutput, ProcError>>, _>(
+                crate::common::effect::EXEC_PROC_BATCH_OPTS_EFFECT_ID,
+                move |ExecProcBatchOpts((opts, reqs))| {
+                    let policy = pol_batch_opts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let host_max_par = par_batch_opts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .max_threads
+                        .unwrap_or_else(|| {
+                            std::thread::available_parallelism()
+                                .map(|n| n.get())
+                                .unwrap_or(1)
+                        });
+                    exec_proc_batch_with_policy(
+                        ExecBatchKind::Opts,
+                        opts.max_concurrency,
+                        opts.fail_fast,
+                        &reqs,
+                        Some(&allow_batch_opts),
                         &policy,
                         host_max_par,
                     )
@@ -1439,8 +1608,19 @@ mod tests {
             max_output_bytes: 64 * 1024,
         };
         let batch_cap = 32 * 1024;
-        let results = exec_proc_batch_with_policy_and_cap(6, &reqs, None, &policy, 6, batch_cap)
-            .expect("parallel batch must return cleanly without panicking");
+        let results = exec_proc_batch_with_policy_and_cap(
+            ExecBatchConfig {
+                kind: ExecBatchKind::Legacy,
+                max_parallel: 6,
+                fail_fast: false,
+            },
+            &reqs,
+            None,
+            &policy,
+            6,
+            batch_cap,
+        )
+        .expect("parallel batch must return cleanly without panicking");
         assert_eq!(results.len(), 6);
 
         let mut total_ok_bytes: usize = 0;
@@ -1495,9 +1675,19 @@ mod tests {
                 timeout_ms: Some(10_000),
             })
             .collect();
-        let exact_results =
-            exec_proc_batch_with_policy_and_cap(4, &exact_reqs, None, &policy, 4, 16 * 1024)
-                .expect("exact-fit parallel batch must succeed");
+        let exact_results = exec_proc_batch_with_policy_and_cap(
+            ExecBatchConfig {
+                kind: ExecBatchKind::Legacy,
+                max_parallel: 4,
+                fail_fast: false,
+            },
+            &exact_reqs,
+            None,
+            &policy,
+            4,
+            16 * 1024,
+        )
+        .expect("exact-fit parallel batch must succeed");
         assert_eq!(exact_results.len(), 4);
         let exact_total: usize = exact_results
             .into_iter()

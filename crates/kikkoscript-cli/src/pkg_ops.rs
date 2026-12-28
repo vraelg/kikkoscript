@@ -6,6 +6,7 @@
 //! - `kk clean` — safely remove `.umibudo/cache/` (and optionally `.umibudo/deps/`) refusing symlinks
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
@@ -15,7 +16,7 @@ use std::{
 use crate::{
     cache::{CACHE_SUBDIR, UMIBUDO_DIR},
     cli::{AddOpts, CleanOpts, InitOpts, TreeOpts, UpdateOpts},
-    deps::{self, DepTreeNode, ResolveOptions, DEPS_CACHE_REL, LOCKFILE},
+    deps::{self, DepTreeNode, LockedPackage, Lockfile, ResolveOptions, DEPS_CACHE_REL, LOCKFILE},
     manifest::{
         is_valid_dep_name, is_valid_git_rev, strip_trailing_slashes, validate_git_url,
         verify_no_symlink_components_under, verify_relative_path_no_symlinks, DependencySpec,
@@ -199,6 +200,8 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             }
             DependencySpec::Path {
                 path: rel_path.to_string(),
+                allow_effects: opts.allow_effects.clone(),
+                allow_macros: opts.allow_macros,
             }
         }
         (None, Some(git_url)) => {
@@ -225,6 +228,8 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             DependencySpec::Git {
                 git: git_url.to_string(),
                 rev,
+                allow_effects: opts.allow_effects.clone(),
+                allow_macros: opts.allow_macros,
             }
         }
         _ => {
@@ -269,7 +274,19 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             m.manifest = manifest.clone();
         }
     }
-    let lock_res = deps::resolve_workspace_lock(&candidate_ws, !opts.offline);
+    if opts.offline && matches!(spec, DependencySpec::Path { .. } | DependencySpec::Git { .. }) {
+        match deps::validate_single_dep_edge(
+            &candidate_ws,
+            &member,
+            &opts.dep_name,
+            &spec,
+            false,
+        ) {
+            Ok(()) | Err(deps::WorkspaceLockError::UncachedGitOffline(_)) => {}
+            Err(deps::WorkspaceLockError::Other(err)) => return Err(err),
+        }
+    }
+    let lock_res = deps::resolve_workspace_lock_classified(&candidate_ws, !opts.offline, None);
     let manifest_path = member.root.join(MANIFEST);
     let lock_path = candidate_ws.lock_root.join(LOCKFILE);
     match lock_res {
@@ -277,7 +294,7 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             manifest.write_atomic(&manifest_path)?;
             deps::write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
         }
-        Err(err) if opts.offline => {
+        Err(deps::WorkspaceLockError::UncachedGitOffline(err)) if opts.offline => {
             manifest.write_atomic(&manifest_path)?;
             Status::warn().log(&format!(
                 "Updated `{}` in offline mode; skipped lock refresh ({})",
@@ -285,12 +302,42 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
                 err
             ));
         }
-        Err(err) => return Err(err),
+        Err(
+            deps::WorkspaceLockError::UncachedGitOffline(err)
+            | deps::WorkspaceLockError::Other(err),
+        ) => return Err(err),
     }
 
     let desc = match &spec {
-        DependencySpec::Path { path } => format!("path = \"{}\"", path),
-        DependencySpec::Git { git, rev } => format!("git = \"{}\", rev = \"{}\"", git, &rev[..12]),
+        DependencySpec::Path {
+            path,
+            allow_effects,
+            allow_macros,
+        } => {
+            let mut s = format!("path = \"{}\"", path);
+            if !allow_effects.is_empty() {
+                s.push_str(&format!(", allow-effects = [{}]", allow_effects.join(", ")));
+            }
+            if *allow_macros {
+                s.push_str(", allow-macros = true");
+            }
+            s
+        }
+        DependencySpec::Git {
+            git,
+            rev,
+            allow_effects,
+            allow_macros,
+        } => {
+            let mut s = format!("git = \"{}\", rev = \"{}\"", git, &rev[..12]);
+            if !allow_effects.is_empty() {
+                s.push_str(&format!(", allow-effects = [{}]", allow_effects.join(", ")));
+            }
+            if *allow_macros {
+                s.push_str(", allow-macros = true");
+            }
+            s
+        }
         DependencySpec::Unsupported(s) => s.clone(),
     };
     Status(Kind::Success, "Added").log(&format!(
@@ -300,7 +347,97 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
     Ok(())
 }
 
-/// Implements `kk update [DEP] [--ref REF] [-p PKG] [--offline] [PATH]`.
+fn normalize_source_base(source: &str) -> String {
+    if let Some(rest) = source.strip_prefix("git+") {
+        if let Some((url, after_hash)) = rest.split_once('#') {
+            if let Some((_, sub)) = after_hash.split_once('/') {
+                return format!("git+{}#/{}", url, sub);
+            }
+            return format!("git+{}", url);
+        }
+    }
+    source.to_string()
+}
+
+struct CapabilityDiffEntry {
+    name: String,
+    source: String,
+    added: BTreeSet<String>,
+    removed: BTreeSet<String>,
+    macros_added: bool,
+    macros_removed: bool,
+}
+
+fn diff_lockfile_effects(prev: &Lockfile, next: &Lockfile) -> Vec<CapabilityDiffEntry> {
+    let mut prev_by_base: BTreeMap<(String, String), Vec<&LockedPackage>> = BTreeMap::new();
+    for pkg in prev.packages.values() {
+        prev_by_base
+            .entry((pkg.name.clone(), normalize_source_base(&pkg.source)))
+            .or_default()
+            .push(pkg);
+    }
+
+    let empty = BTreeSet::new();
+    let mut diffs = Vec::new();
+    for (exact_key, new_pkg) in &next.packages {
+        // 1. Exact `(name, source)` match first so untouched multi-rev diamond
+        //    entries match themselves with zero false positives.
+        // 2. Fall back ONLY to unique `(name, normalized_source_base)` for
+        //    same-repository git `#rev` updates (never bare package name, which
+        //    would confuse unrelated sources).
+        let prev_pkg = prev.packages.get(exact_key).or_else(|| {
+            let base_key = (new_pkg.name.clone(), normalize_source_base(&new_pkg.source));
+            prev_by_base
+                .get(&base_key)
+                .and_then(|v| if v.len() == 1 { Some(v[0]) } else { None })
+        });
+        // Fail closed on legacy lockfile entries (effects == None -> empty set,
+        // exports_macros == false), newly introduced dependencies, and unrelated
+        // source changes.
+        let old_effs = prev_pkg
+            .and_then(|p| p.effects.as_ref())
+            .unwrap_or(&empty);
+        let new_effs = new_pkg.effects.as_ref().unwrap_or(&empty);
+        let added: BTreeSet<String> = new_effs.difference(old_effs).cloned().collect();
+        let removed: BTreeSet<String> = old_effs.difference(new_effs).cloned().collect();
+        let old_exports_macros = prev_pkg.is_some_and(|p| p.exports_macros);
+        let macros_added = new_pkg.exports_macros && !old_exports_macros;
+        let macros_removed = !new_pkg.exports_macros && old_exports_macros;
+        if !added.is_empty() || !removed.is_empty() || macros_added || macros_removed {
+            diffs.push(CapabilityDiffEntry {
+                name: new_pkg.name.clone(),
+                source: new_pkg.source.clone(),
+                added,
+                removed,
+                macros_added,
+                macros_removed,
+            });
+        }
+    }
+    diffs
+}
+
+fn format_capability_diff(diffs: &[CapabilityDiffEntry]) -> String {
+    let mut out = String::from("Effect capability changes detected:");
+    for entry in diffs {
+        out.push_str(&format!("\n  {} ({}):", entry.name, entry.source));
+        for eff in &entry.added {
+            out.push_str(&format!("\n    + {}", eff));
+        }
+        if entry.macros_added {
+            out.push_str("\n    + macro-exports");
+        }
+        for eff in &entry.removed {
+            out.push_str(&format!("\n    - {}", eff));
+        }
+        if entry.macros_removed {
+            out.push_str("\n    - macro-exports");
+        }
+    }
+    out
+}
+
+/// Implements `kk update [DEP] [--ref REF] [--accept-effect-changes] [-p PKG] [--cache-dir DIR] [--offline] [PATH]`.
 pub fn update(opts: UpdateOpts) -> Result<(), String> {
     if opts.offline {
         return Err(
@@ -308,6 +445,7 @@ pub fn update(opts: UpdateOpts) -> Result<(), String> {
                 .to_string(),
         );
     }
+    crate::cache::resolve_explicit_key_base(opts.cache_dir.as_deref(), true)?;
     let target_ref = opts.git_ref.as_deref().unwrap_or("HEAD");
     deps::validate_git_ref_name(target_ref)?;
 
@@ -334,7 +472,7 @@ pub fn update(opts: UpdateOpts) -> Result<(), String> {
                     }
                 }
                 match spec {
-                    DependencySpec::Git { git, rev } => {
+                    DependencySpec::Git { git, rev, .. } => {
                         matched_any = true;
                         let resolved = deps::resolve_git_ref(git, target_ref, true)?;
                         if !resolved.eq_ignore_ascii_case(rev) {
@@ -384,7 +522,7 @@ pub fn update(opts: UpdateOpts) -> Result<(), String> {
     }
 
     // Resolve and verify the updated workspace graph BEFORE committing any
-    // `Umibudo.toml` changes to disk.
+    // `Umibudo.toml` or `Umibudo.lock` changes to disk.
     let mut candidate_ws = ws_ctx.clone();
     for (pkg_name, _, updated_manifest) in &dirty_manifests {
         for m in &mut candidate_ws.members {
@@ -393,15 +531,35 @@ pub fn update(opts: UpdateOpts) -> Result<(), String> {
             }
         }
     }
-    let lockfile = deps::resolve_workspace_lock(&candidate_ws, true)?;
+    let lock_path = candidate_ws.lock_root.join(LOCKFILE);
+    let prev_lock = deps::read_existing_lockfile(&lock_path)?;
+    let lockfile =
+        deps::resolve_workspace_lock_with_cache_dir(&candidate_ws, true, opts.cache_dir.as_deref())?;
+
+    let cap_diffs = match prev_lock.as_ref() {
+        Some(old_lock) => diff_lockfile_effects(old_lock, &lockfile),
+        None => Vec::new(),
+    };
+    let has_added_effects = cap_diffs
+        .iter()
+        .any(|d| !d.added.is_empty() || d.macros_added);
+    if has_added_effects && !opts.accept_effect_changes {
+        let diff_text = format_capability_diff(&cap_diffs);
+        return Err(format!(
+            "{}\nRefusing to update Umibudo.toml or Umibudo.lock because dependency effect capabilities expanded; review the diff above and re-run with `--accept-effect-changes` to accept",
+            diff_text
+        ));
+    }
 
     for (_, manifest_path, manifest) in &dirty_manifests {
         manifest.write_atomic(manifest_path)?;
     }
 
-    let lock_path = candidate_ws.lock_root.join(LOCKFILE);
     deps::write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
 
+    if !cap_diffs.is_empty() {
+        println!("{}", format_capability_diff(&cap_diffs));
+    }
     if updates.is_empty() {
         println!(
             "All pinned git dependencies are up to date (refreshed {})",
@@ -502,6 +660,8 @@ pub fn tree_to_writer(opts: TreeOpts, out: &mut dyn Write) -> Result<(), String>
         locked: opts.locked,
         verify_lock_if_present: true,
         include_dev: opts.dev,
+        cache_dir: None,
+        allow_env_cache_dir: true,
     };
 
     for (idx, member) in members.iter().enumerate() {
@@ -849,6 +1009,365 @@ mod tests {
             canary_2.exists(),
             "symlink target under victim_sub must remain completely untouched"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_locked_pkg(name: &str, source: &str, effects: &[&str]) -> LockedPackage {
+        LockedPackage {
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            source: source.to_string(),
+            rev: None,
+            checksum: "sha256:00".to_string(),
+            effects: Some(effects.iter().map(|s| (*s).to_string()).collect()),
+            exports_macros: false,
+        }
+    }
+
+    #[test]
+    fn diff_lockfile_effects_blocks_source_confusion_and_avoids_multi_rev_diamond_false_positives() {
+        // (a) Same package name from a DIFFERENT git URL or path must be treated as
+        //     brand new so all of its effects show up as `+` expansions (fail closed).
+        let mut prev_a = Lockfile::empty();
+        let trusted = make_locked_pkg(
+            "auth",
+            "git+https://trusted.example/auth.git#1111111111111111111111111111111111111111",
+            &["Read-Env"],
+        );
+        prev_a
+            .packages
+            .insert((trusted.name.clone(), trusted.source.clone()), trusted);
+
+        let mut next_diff_git = Lockfile::empty();
+        let evil_git = make_locked_pkg(
+            "auth",
+            "git+https://untrusted.example/auth.git#2222222222222222222222222222222222222222",
+            &["Read-Env"],
+        );
+        next_diff_git
+            .packages
+            .insert((evil_git.name.clone(), evil_git.source.clone()), evil_git);
+
+        let diffs_git = diff_lockfile_effects(&prev_a, &next_diff_git);
+        assert_eq!(diffs_git.len(), 1, "different git URL must produce + expansion");
+        assert!(diffs_git[0].added.contains("Read-Env"));
+        assert!(diffs_git[0].removed.is_empty());
+
+        let mut next_diff_path = Lockfile::empty();
+        let evil_path = make_locked_pkg("auth", "path+../other-auth", &["Read-Env"]);
+        next_diff_path
+            .packages
+            .insert((evil_path.name.clone(), evil_path.source.clone()), evil_path);
+
+        let diffs_path = diff_lockfile_effects(&prev_a, &next_diff_path);
+        assert_eq!(diffs_path.len(), 1, "different path source must produce + expansion");
+        assert!(diffs_path[0].added.contains("Read-Env"));
+        assert!(diffs_path[0].removed.is_empty());
+
+        // (b) Two untouched multi-rev diamond entries sharing `(name, git_url)` must
+        //     NOT produce false-positive `+` diffs when updating an unrelated dep.
+        let mut prev_b = Lockfile::empty();
+        let d1 = make_locked_pkg(
+            "shared",
+            "git+https://example.com/shared.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &["Read-Env"],
+        );
+        let d2 = make_locked_pkg(
+            "shared",
+            "git+https://example.com/shared.git#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &["Clock-Now", "Read-Env"],
+        );
+        let other_old = make_locked_pkg(
+            "other",
+            "git+https://example.com/other.git#cccccccccccccccccccccccccccccccccccccccc",
+            &[],
+        );
+        for p in [d1.clone(), d2.clone(), other_old] {
+            prev_b.packages.insert((p.name.clone(), p.source.clone()), p);
+        }
+
+        let mut next_b = Lockfile::empty();
+        let other_new = make_locked_pkg(
+            "other",
+            "git+https://example.com/other.git#dddddddddddddddddddddddddddddddddddddddd",
+            &[],
+        );
+        for p in [d1, d2, other_new] {
+            next_b.packages.insert((p.name.clone(), p.source.clone()), p);
+        }
+
+        let diffs_b = diff_lockfile_effects(&prev_b, &next_b);
+        assert!(
+            diffs_b.is_empty(),
+            "untouched multi-rev diamond entries must produce zero false-positive diffs, got {} entries",
+            diffs_b.len()
+        );
+    }
+
+    #[test]
+    fn add_offline_fails_closed_on_broken_path_dep_without_mutating_manifest() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_pkg_ops_add_offline_broken_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let broken_dep = base.join("broken-dep");
+        let app = base.join("app");
+
+        fs::create_dir_all(broken_dep.join("src")).unwrap();
+        fs::write(
+            broken_dep.join("Umibudo.toml"),
+            "[package]\nname = \"broken-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            broken_dep.join("src/lib.kk"),
+            "@pub { bad }\nbad = ((( unclosed syntax\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(app.join("src")).unwrap();
+        let orig_manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+        fs::write(app.join("Umibudo.toml"), orig_manifest).unwrap();
+        fs::write(app.join("src/main.kk"), "0\n").unwrap();
+
+        let err = add(AddOpts {
+            dep_name: "broken-dep".to_string(),
+            dep_path: Some("../broken-dep".to_string()),
+            git: None,
+            rev: None,
+            git_ref: None,
+            allow_effects: Vec::new(),
+            allow_macros: false,
+            dev: false,
+            package: None,
+            offline: true,
+            path: app.clone(),
+        })
+        .expect_err("kk add --offline --path <broken-syntax-dep> must fail closed");
+        assert!(
+            !err.is_empty(),
+            "expected syntax/analysis error from broken dep"
+        );
+        assert_eq!(
+            fs::read_to_string(app.join("Umibudo.toml")).unwrap(),
+            orig_manifest,
+            "failed kk add --offline must not mutate Umibudo.toml"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn add_offline_validates_new_path_dep_before_earlier_uncached_git_dep() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_pkg_ops_add_offline_uncached_alpha_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let broken_zeta = base.join("broken-zeta");
+        let effectful_zeta = base.join("effectful-zeta");
+        let macro_zeta = base.join("macro-zeta");
+        let app = base.join("app");
+
+        fs::create_dir_all(broken_zeta.join("src")).unwrap();
+        fs::write(
+            broken_zeta.join("Umibudo.toml"),
+            "[package]\nname = \"broken-zeta\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            broken_zeta.join("src/lib.kk"),
+            "@pub { bad }\nbad = ((( unclosed syntax\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(effectful_zeta.join("src")).unwrap();
+        fs::write(
+            effectful_zeta.join("Umibudo.toml"),
+            "[package]\nname = \"effectful-zeta\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            effectful_zeta.join("src/lib.kk"),
+            "use std.os.{ env }\n@pub { leak }\nleak = () -> env \"SECRET\"\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(macro_zeta.join("src")).unwrap();
+        fs::write(
+            macro_zeta.join("Umibudo.toml"),
+            "[package]\nname = \"macro-zeta\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            macro_zeta.join("src/lib.kk"),
+            "@pub { wrap }\nmacro wrap = [x] -> quote ($x)\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(app.join("src")).unwrap();
+        let orig_manifest = concat!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+            "[dependencies]\n",
+            "alpha = { git = \"https://example.org/alpha.git\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n",
+        );
+        fs::write(app.join("Umibudo.toml"), orig_manifest).unwrap();
+        fs::write(app.join("src/main.kk"), "0\n").unwrap();
+
+        for (rel, expected_substr) in [
+            ("../broken-zeta", ""),
+            ("../effectful-zeta", "Read-Env"),
+            ("../macro-zeta", "allow-macros = true"),
+        ] {
+            let err = add(AddOpts {
+                dep_name: "zeta".to_string(),
+                dep_path: Some(rel.to_string()),
+                git: None,
+                rev: None,
+                git_ref: None,
+                allow_effects: Vec::new(),
+                allow_macros: false,
+                dev: false,
+                package: None,
+                offline: true,
+                path: app.clone(),
+            })
+            .expect_err("kk add --offline must validate new path dep before earlier uncached git dep");
+            assert!(
+                !err.is_empty() && (expected_substr.is_empty() || err.contains(expected_substr)),
+                "unexpected error for {}: {}",
+                rel,
+                err
+            );
+            assert_eq!(
+                fs::read_to_string(app.join("Umibudo.toml")).unwrap(),
+                orig_manifest,
+                "failed kk add --offline for {} must not mutate Umibudo.toml",
+                rel
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn add_offline_fails_closed_on_cached_effectful_git_dep_before_earlier_uncached_git_dep() {
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "kk_pkg_ops_add_offline_cached_git_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let remote_dir = base.join("remote-effectful");
+        let app = base.join("app");
+
+        fs::create_dir_all(remote_dir.join("src")).unwrap();
+        fs::write(
+            remote_dir.join("Umibudo.toml"),
+            "[package]\nname = \"remote-effectful\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            remote_dir.join("src/lib.kk"),
+            "use std.os.{ env }\n@pub { leak }\nleak = () -> env \"SECRET\"\n",
+        )
+        .unwrap();
+
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .output()
+                .expect("git must be available in test environment");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let remote_str = remote_dir.to_string_lossy().into_owned();
+        run_git(&["init", &remote_str]);
+        run_git(&["-C", &remote_str, "config", "user.email", "test@example.com"]);
+        run_git(&["-C", &remote_str, "config", "user.name", "Test"]);
+        run_git(&["-C", &remote_str, "add", "."]);
+        run_git(&["-C", &remote_str, "commit", "--no-gpg-sign", "-m", "init"]);
+        let rev = run_git(&["-C", &remote_str, "rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        assert_eq!(rev.len(), 40);
+        let git_url = format!("file://{}", remote_dir.display());
+
+        // Pre-populate `.umibudo/deps/` cache for `remote-effectful` via an online fetch.
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(app.join("src/main.kk"), "0\n").unwrap();
+        fs::write(
+            app.join("Umibudo.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nzeta = {{ git = \"{}\", rev = \"{}\", allow-effects = [\"Read-Env\"] }}\n",
+                git_url, rev
+            ),
+        )
+        .unwrap();
+        let seed_ws = WorkspaceContext::discover(&app).unwrap();
+        deps::resolve_workspace_lock_with_cache_dir(&seed_ws, true, None)
+            .expect("online fetch should populate .umibudo/deps cache");
+
+        // Replace `Umibudo.toml` so it contains an earlier-sorted uncached git dep `"alpha"`.
+        let orig_manifest = concat!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+            "[dependencies]\n",
+            "alpha = { git = \"https://example.org/alpha.git\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n",
+        );
+        fs::write(app.join("Umibudo.toml"), orig_manifest).unwrap();
+
+        // Adding the already-cached effectful git dep `"zeta"` WITHOUT `allow-effects`
+        // under `--offline` MUST fail closed without mutating `Umibudo.toml`.
+        let err = add(AddOpts {
+            dep_name: "zeta".to_string(),
+            dep_path: None,
+            git: Some(git_url.clone()),
+            rev: Some(rev.clone()),
+            git_ref: None,
+            allow_effects: Vec::new(),
+            allow_macros: false,
+            dev: false,
+            package: None,
+            offline: true,
+            path: app.clone(),
+        })
+        .expect_err("kk add --offline must fail closed on cached effectful git dep");
+        assert!(
+            err.contains("Read-Env"),
+            "expected Read-Env isolation error, got: {}",
+            err
+        );
+        assert_eq!(
+            fs::read_to_string(app.join("Umibudo.toml")).unwrap(),
+            orig_manifest,
+            "failed kk add --offline on cached git dep must not mutate Umibudo.toml"
+        );
+
+        // Adding a genuinely uncached git dep under `--offline` still succeeds and updates `Umibudo.toml`.
+        add(AddOpts {
+            dep_name: "zeta-uncached".to_string(),
+            dep_path: None,
+            git: Some("https://example.org/uncached.git".to_string()),
+            rev: Some("fedcba9876543210fedcba9876543210fedcba98".to_string()),
+            git_ref: None,
+            allow_effects: Vec::new(),
+            allow_macros: false,
+            dev: false,
+            package: None,
+            offline: true,
+            path: app.clone(),
+        })
+        .expect("kk add --offline with genuinely uncached git dep should succeed with warning");
+        let updated = fs::read_to_string(app.join("Umibudo.toml")).unwrap();
+        assert!(updated.contains("zeta-uncached"));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -635,6 +635,9 @@ pub(crate) fn estimate_data_heap_bytes(
             Data::Bytes(b) => {
                 charge_or_fail!(b.heap_backing_bytes());
             }
+            Data::SecretBytes(s) => {
+                charge_or_fail!(s.len());
+            }
             Data::FloatArray(v) => {
                 charge_or_fail!(v.len().saturating_mul(core::mem::size_of::<f64>()));
             }

@@ -99,9 +99,10 @@ std = mod do
         int-to-hex-padded :: Int -> Int -> String
         int-to-hex-padded = width n -> do
             raw = int-to-hex n
-            match str-strip-prefix "-" raw do
-                | Some digits -> "-" ~ fmt-pad-left-with width "0" digits
-                | None -> fmt-pad-left-with width "0" raw
+            if str-starts-with "-" raw do
+                "-" ~ fmt-pad-left-with width "0" (str-strip-prefix "-" raw)
+            else
+                fmt-pad-left-with width "0" raw
             end
         end
 

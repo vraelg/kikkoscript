@@ -18,7 +18,8 @@ use crate::{
         Data,
         lambda::Lambda,
         opcode::Opcode,
-        InferredType, Ty,
+        EffectRow, EffectTag, FieldRow, InferredType, RecordConstraint, RowVarId, Scheme, Ty,
+        TyVarId,
         Module, Source, Span, Spanned,
     },
     compat::*,
@@ -27,7 +28,8 @@ use crate::{
         interface::{
             grammar_rules_cost_capped, grammar_str_cost, CompiledModule,
             ExternalModuleGrammars, ModuleCache, ModuleGrammarSchemas, ModuleId, ModuleInterface,
-            PortableModuleShape, DEP_PARAM_PREFIX, MAX_GRAMMAR_SCHEMA_BUDGET,
+            PortableModuleShape, PortableTypeDef, PortableTypeExpr, DEP_PARAM_PREFIX,
+            MAX_GRAMMAR_SCHEMA_BUDGET,
         },
         sst_contains_decimal, sst_contains_trait_or_impl,
         unify::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec, TypedSideTable},
@@ -39,6 +41,7 @@ use crate::{
         token::TokenTree,
         tree::{Base, Lambda as AstLambda, Pattern, AST, SST},
     },
+    host::Edition,
     prelude::{prelude_source, tokens_std_needs, HOST_GLOBAL_PARAM_PREFIX},
 };
 
@@ -697,10 +700,12 @@ fn unwrap_compiled_closure_lambda(root: &Arc<Lambda>, span: &Span) -> Result<Arc
 }
 
 /// Front-end output of [`compile_module_unit_front`] holding the extracted
-/// [`ModuleInterface`] plus everything needed by [`finish_compiled_module_codegen`]
-/// to lazily elaborate and compile `init_lambda` only when linked at runtime.
+/// [`ModuleInterface`], top-level initialization effects, plus everything needed
+/// by [`finish_compiled_module_codegen`] to lazily elaborate and compile
+/// `init_lambda` only when linked at runtime.
 pub(crate) struct CompiledModuleFront {
     pub interface: ModuleInterface,
+    pub init_effects: BTreeSet<EffectTag>,
     pub codegen: CompiledModuleCodegen,
 }
 
@@ -713,6 +718,66 @@ pub(crate) struct CompiledModuleCodegen {
     float_spans: HashSet<crate::common::SpanKey>,
     next_sym: usize,
     parsed_span: Span,
+    external_adt_ctors: Option<crate::compiler::compile::ExternalAdtCtorMap>,
+}
+
+fn collect_iface_adt_ctors(
+    iface: &ModuleInterface,
+    root_sym: crate::construct::symbol::UniqueSymbol,
+    path: &mut Vec<String>,
+    out: &mut crate::compiler::compile::ExternalAdtCtorMap,
+) {
+    let mut meta = crate::compiler::compile::ModuleTypeMeta::default();
+    for (type_name, (td, ctors)) in &iface.type_exports {
+        meta.exported_types.insert(type_name.clone());
+        if let PortableTypeDef::Adt(adt) = td {
+            if adt.sealed || adt.is_opaque {
+                continue;
+            }
+            let mut names: Vec<String> = adt.constructors.keys().cloned().collect();
+            for (ctor, _) in ctors {
+                if !names.contains(ctor) {
+                    names.push(ctor.clone());
+                }
+            }
+            if !names.is_empty() {
+                meta.unsealed_adt_ctors.insert(type_name.clone(), names);
+            }
+        }
+    }
+    out.insert((root_sym, path.clone()), meta);
+    for (sub_name, sub_iface) in &iface.nested {
+        path.push(sub_name.clone());
+        collect_iface_adt_ctors(sub_iface, root_sym, path, out);
+        path.pop();
+    }
+}
+
+fn collect_external_adt_ctors(
+    sst: &SST,
+    external_deps: &[ExternalDep<'_>],
+    symbol_names: &HashMap<crate::construct::symbol::UniqueSymbol, String>,
+) -> Option<crate::compiler::compile::ExternalAdtCtorMap> {
+    if !crate::compiler::compile::sst_has_opaque_type_decl(sst) || external_deps.is_empty() {
+        return None;
+    }
+    let mut by_param: HashMap<&str, &ModuleInterface> = HashMap::new();
+    for dep in external_deps {
+        by_param.insert(dep.param_name.as_str(), dep.interface);
+    }
+    let mut out = crate::compiler::compile::ExternalAdtCtorMap::new();
+    let mut path = Vec::new();
+    for (&sym, name) in symbol_names {
+        if let Some(&iface) = by_param.get(name.as_str()) {
+            path.clear();
+            collect_iface_adt_ctors(iface, sym, &mut path, &mut out);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Collects pre-compiled external grammar schemas from `deps` for [`Parser`]
@@ -892,6 +957,9 @@ pub(crate) fn compile_module_unit_front(
     let mut shape = shape_opt.unwrap_or_default();
     shape.qualify_local_origins(&mod_id.to_hex());
 
+    let external_adt_ctors =
+        collect_external_adt_ctors(&sst.item, &external_deps, &meta.symbol_names);
+
     let check_out = Unifier::check_with_external_deps(
         &sst,
         &meta,
@@ -924,6 +992,7 @@ pub(crate) fn compile_module_unit_front(
 
     Ok(CompiledModuleFront {
         interface,
+        init_effects: check_out.inferred.effects,
         codegen: CompiledModuleCodegen {
             sst,
             scope,
@@ -931,6 +1000,7 @@ pub(crate) fn compile_module_unit_front(
             float_spans: check_out.float_spans,
             next_sym: check_out.next_synthetic_sym,
             parsed_span,
+            external_adt_ctors,
         },
     })
 }
@@ -948,6 +1018,7 @@ pub(crate) fn finish_compiled_module_codegen(
         float_spans,
         mut next_sym,
         parsed_span,
+        external_adt_ctors,
     } = codegen;
     let (sst, scope) = if !trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
         elaborate::elaborate_traits(sst, scope, &mut trait_plan, &mut next_sym)
@@ -956,11 +1027,12 @@ pub(crate) fn finish_compiled_module_codegen(
     };
     let field_slots = Arc::new(trait_plan.field_slots);
 
-    let compiled_root = Compiler::compile_with_hints(
+    let compiled_root = Compiler::compile_with_hints_and_ext_adts(
         sst,
         scope,
         Arc::new(float_spans),
         field_slots,
+        external_adt_ctors.as_ref(),
     )?;
     let init_lambda = unwrap_compiled_closure_lambda(&compiled_root, &parsed_span)?;
     if let Err(msg) = init_lambda.verify_callable_detailed(0) {
@@ -1001,6 +1073,7 @@ pub(crate) fn compile_module_unit(
     Ok(CompiledModule {
         interface: front.interface,
         init_lambda,
+        init_effects: front.init_effects,
     })
 }
 
@@ -1493,7 +1566,9 @@ fn intern_const_u16(lam: &mut Lambda, data: Data, span: &Span) -> Result<u16, Sy
         .map_err(|_| Syntax::error("Linked lambda constant pool exceeds u16::MAX", span))
 }
 
-type DepLinkBuilder<'a> = &'a dyn Fn(&[usize]) -> Result<(Vec<LinkNode>, Vec<u16>), Syntax>;
+pub(crate) type DepLinkOutput = (Vec<LinkNode>, Vec<u16>, BTreeSet<EffectTag>);
+
+type DepLinkBuilder<'a> = &'a dyn Fn(&[usize]) -> Result<DepLinkOutput, Syntax>;
 
 fn collect_pat_unique_syms(pat: &Pattern<UniqueSymbol>, out: &mut HashSet<UniqueSymbol>) {
     match pat {
@@ -1774,6 +1849,9 @@ pub(crate) fn compile_unit_with_deps<'a>(
         prune_unused_pure_deps(sst, scope, active, deps, has_outer, has_globals)
     };
 
+    let external_adt_ctors =
+        collect_external_adt_ctors(&sst.item, &external_deps, &meta.symbol_names);
+
     let (entry_lambda, inferred) =
         if run_typecheck || sst_contains_trait_or_impl(&sst.item) || ext_needs_traits {
             let mut out = Unifier::check_with_external_deps(&sst, &meta, check_opts())?;
@@ -1785,22 +1863,49 @@ pub(crate) fn compile_unit_with_deps<'a>(
             };
             let field_slots = Arc::new(out.trait_plan.field_slots);
             let (sst, scope) = prune(sst, scope, &mut active_dep_indices);
-            let lam =
-                Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
+            let lam = Compiler::compile_with_hints_and_ext_adts(
+                sst,
+                scope,
+                Arc::new(out.float_spans),
+                field_slots,
+                external_adt_ctors.as_ref(),
+            )?;
             (lam, run_typecheck.then_some(out.inferred))
         } else if sst_contains_decimal(&sst.item) {
             let float_spans = Unifier::check_with_external_deps(&sst, &meta, check_opts())
                 .map(|o| o.float_spans)
                 .unwrap_or_default();
             let (sst, scope) = prune(sst, scope, &mut active_dep_indices);
-            let lam = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
+            let lam = Compiler::compile_with_float_spans_and_ext_adts(
+                sst,
+                scope,
+                Arc::new(float_spans),
+                external_adt_ctors.as_ref(),
+            )?;
             (lam, None)
         } else {
             let (sst, scope) = prune(sst, scope, &mut active_dep_indices);
-            (compile_sst(sst, scope)?, None)
+            let lam = if external_adt_ctors.is_some() {
+                Compiler::compile_with_float_spans_and_ext_adts(
+                    sst,
+                    scope,
+                    Arc::new(HashSet::new()),
+                    external_adt_ctors.as_ref(),
+                )?
+            } else {
+                compile_sst(sst, scope)?
+            };
+            (lam, None)
         };
 
-    let (nodes, entry_dep_locals) = dep_link_builder(&active_dep_indices)?;
+    let (nodes, entry_dep_locals, linked_init_effects) = dep_link_builder(&active_dep_indices)?;
+    let inferred = inferred.map(|mut inf| {
+        if !linked_init_effects.is_empty() {
+            inf.effects.extend(linked_init_effects);
+            EffectTag::normalize_set(&mut inf.effects);
+        }
+        inf
+    });
     let linked = link_module_graph(
         &nodes,
         entry_lambda,
@@ -2135,6 +2240,10 @@ impl LinkGraphBuilder {
         Ok(slot)
     }
 
+    pub(crate) fn linked_module_ids(&self) -> impl Iterator<Item = &ModuleId> {
+        self.module_slots.keys()
+    }
+
     pub(crate) fn finish(self) -> Vec<LinkNode> {
         self.nodes
     }
@@ -2233,8 +2342,7 @@ pub(crate) fn compile_module_tree_separate(
     )?;
 
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
-    let dep_link_builder =
-        |active_indices: &[usize]| -> Result<(Vec<LinkNode>, Vec<u16>), Syntax> {
+    let dep_link_builder = |active_indices: &[usize]| -> Result<DepLinkOutput, Syntax> {
             let mut builder = LinkGraphBuilder::with_verified_ptrs(verified_ptrs.clone());
             let mut entry_locals = Vec::with_capacity(active_indices.len());
             for &idx in active_indices {
@@ -2251,7 +2359,15 @@ pub(crate) fn compile_module_tree_separate(
                 };
                 entry_locals.push(slot);
             }
-            Ok((builder.finish(), entry_locals))
+            let mut linked_init_effects = BTreeSet::new();
+            for id in builder.linked_module_ids() {
+                if let Some(cm) = all_by_id.get(id) {
+                    if !cm.interface.is_builtin_std {
+                        linked_init_effects.extend(cm.init_effects.iter().cloned());
+                    }
+                }
+            }
+            Ok((builder.finish(), entry_locals, linked_init_effects))
         };
 
     compile_unit_with_deps(
@@ -2547,6 +2663,1598 @@ pub(crate) fn build_dep_inputs<'a>(
     )
 }
 
+/// Static capability and effect footprint extracted for a KikkoScript package
+/// via polarity-aware inspection of its compiled module interfaces and
+/// transitive initialization effects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageEffectReport {
+    /// Concrete non-condition effects performed during top-level
+    /// initialization of the package root or any transitive non-builtin child
+    /// module.
+    pub init_effects: BTreeSet<EffectTag>,
+    /// Concrete non-condition effects reachable in positive positions of
+    /// exported value schemes, closures, effect handles, or exported trait
+    /// implementations.
+    pub exported_effects: BTreeSet<EffectTag>,
+    /// Sorted union of canonical effect names across `init_effects` and
+    /// `exported_effects` (excluding built-in `Condition` and `Warning`).
+    pub effect_names: BTreeSet<String>,
+    /// `true` when the package root or any exported nested submodule exports
+    /// at least one compile-time hygienic macro (which can expand to arbitrary
+    /// effects inside importing callers).
+    pub exports_macros: bool,
+}
+
+impl PackageEffectReport {
+    /// Returns `true` when this package neither performs nor exposes any
+    /// concrete effects and exports no compile-time macros.
+    pub fn is_pure(&self) -> bool {
+        self.effect_names.is_empty() && !self.exports_macros
+    }
+
+    /// Returns `true` when this package or any exported nested submodule
+    /// exports at least one compile-time hygienic macro.
+    pub fn has_macros(&self) -> bool {
+        self.exports_macros
+    }
+
+    /// Returns the combined set of concrete [`EffectTag`]s from both
+    /// top-level initialization and exported interfaces.
+    pub fn all_effects(&self) -> BTreeSet<EffectTag> {
+        let mut out = self.init_effects.clone();
+        out.extend(self.exported_effects.iter().cloned());
+        out
+    }
+}
+
+const MAX_EFFECT_WALK_DEPTH: usize = 64;
+const MAX_EFFECT_WALK_STEPS: usize = 200_000;
+
+#[inline]
+fn is_condition_or_warning(tag: &EffectTag) -> bool {
+    tag.is_condition() || tag.is_warning()
+}
+
+#[inline]
+fn is_host_matched_effect_name(name: &str) -> bool {
+    matches!(name, "Write" | "Show" | "Choice" | "Random" | "Log")
+        || crate::common::effect::builtin_std_effect_id(name).is_some()
+}
+
+fn debit_effect_walk_steps(steps: &mut usize) -> Result<(), Syntax> {
+    if *steps == 0 {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum type traversal budget",
+        ));
+    }
+    *steps -= 1;
+    Ok(())
+}
+
+fn portable_type_def_short_name(td: &PortableTypeDef) -> &str {
+    match td {
+        PortableTypeDef::Adt(adt) => &adt.name,
+        PortableTypeDef::Record(rec) => &rec.name,
+        PortableTypeDef::Alias { name, .. } | PortableTypeDef::Contract { name, .. } => name,
+    }
+}
+
+fn portable_type_def_param_count(td: &PortableTypeDef) -> usize {
+    match td {
+        PortableTypeDef::Adt(adt) => adt.param_count,
+        PortableTypeDef::Record(rec) => rec.param_count,
+        PortableTypeDef::Alias { param_count, .. }
+        | PortableTypeDef::Contract { param_count, .. } => *param_count,
+    }
+}
+
+fn push_unique_def<'a, T: PartialEq>(
+    map: &mut BTreeMap<String, Vec<&'a T>>,
+    key: String,
+    def: &'a T,
+) {
+    let entry = map.entry(key).or_default();
+    if !entry
+        .iter()
+        .any(|existing| core::ptr::eq(*existing, def) || *existing == def)
+    {
+        entry.push(def);
+    }
+}
+
+fn collect_builtin_effect_tags(
+    iface: &ModuleInterface,
+    out: &mut BTreeSet<EffectTag>,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<(), Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum module nesting depth",
+        ));
+    }
+    for eff_exp in iface.effect_exports.values() {
+        debit_effect_walk_steps(steps)?;
+        out.insert(eff_exp.tag.clone());
+    }
+    for sub in iface.nested.values() {
+        collect_builtin_effect_tags(sub, out, steps, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn collect_local_effect_tags(
+    iface: &ModuleInterface,
+    builtin_tags: &BTreeSet<EffectTag>,
+    out: &mut BTreeSet<EffectTag>,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<(), Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum module nesting depth",
+        ));
+    }
+    for eff_exp in iface.effect_exports.values() {
+        debit_effect_walk_steps(steps)?;
+        if !eff_exp.is_builtin_std
+            && !builtin_tags.contains(&eff_exp.tag)
+            && !is_host_matched_effect_name(&eff_exp.tag.name)
+        {
+            out.insert(eff_exp.tag.clone());
+        }
+    }
+    for sub in iface.nested.values() {
+        collect_local_effect_tags(sub, builtin_tags, out, steps, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn record_nominal_def<'a>(
+    by_qname: &mut BTreeMap<String, Vec<&'a PortableTypeDef>>,
+    by_short: &mut BTreeMap<String, Vec<&'a PortableTypeDef>>,
+    export_short_name: Option<&str>,
+    td: &'a PortableTypeDef,
+) {
+    let qname = td.qualified_name();
+    push_unique_def(by_qname, qname.to_string(), td);
+    let own_short = portable_type_def_short_name(td);
+    push_unique_def(by_short, own_short.to_string(), td);
+    if let Some(sname) = export_short_name {
+        if sname != own_short {
+            push_unique_def(by_short, sname.to_string(), td);
+        }
+    }
+    if !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP) && qname != own_short {
+        push_unique_def(by_short, qname.to_string(), td);
+    }
+}
+
+fn collect_nominal_defs<'a>(
+    iface: &'a ModuleInterface,
+    by_qname: &mut BTreeMap<String, Vec<&'a PortableTypeDef>>,
+    by_short: &mut BTreeMap<String, Vec<&'a PortableTypeDef>>,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<(), Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum module nesting depth",
+        ));
+    }
+    for (short_name, (td, _)) in &iface.type_exports {
+        debit_effect_walk_steps(steps)?;
+        record_nominal_def(by_qname, by_short, Some(short_name.as_str()), td);
+    }
+    for (qname, td) in &iface.internal_nominal_defs {
+        debit_effect_walk_steps(steps)?;
+        push_unique_def(by_qname, qname.clone(), td);
+        record_nominal_def(by_qname, by_short, None, td);
+    }
+    for (qname, td) in &iface.internal_contract_defs {
+        debit_effect_walk_steps(steps)?;
+        push_unique_def(by_qname, qname.clone(), td);
+        record_nominal_def(by_qname, by_short, None, td);
+    }
+    for (short_name, (td, _)) in &iface.trait_exports.types {
+        debit_effect_walk_steps(steps)?;
+        record_nominal_def(by_qname, by_short, Some(short_name.as_str()), td);
+    }
+    for sub in iface.nested.values() {
+        collect_nominal_defs(sub, by_qname, by_short, steps, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn collect_trait_defs<'a>(
+    iface: &'a ModuleInterface,
+    out: &mut BTreeMap<String, Vec<&'a crate::compiler::interface::PortableTraitDef>>,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<(), Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum module nesting depth",
+        ));
+    }
+    for (name, td) in &iface.trait_exports.traits {
+        debit_effect_walk_steps(steps)?;
+        push_unique_def(out, name.clone(), td);
+        if td.name != *name {
+            push_unique_def(out, td.name.clone(), td);
+        }
+    }
+    for (name, td) in &iface.trait_exports.backing_traits {
+        debit_effect_walk_steps(steps)?;
+        push_unique_def(out, name.clone(), td);
+        if td.name != *name {
+            push_unique_def(out, td.name.clone(), td);
+        }
+    }
+    for sub in iface.nested.values() {
+        collect_trait_defs(sub, out, steps, depth + 1)?;
+    }
+    Ok(())
+}
+
+struct ActiveNominal<'a, 'b> {
+    qname: &'a str,
+    positive: bool,
+    prev: Option<&'b ActiveNominal<'a, 'b>>,
+}
+
+impl<'a, 'b> ActiveNominal<'a, 'b> {
+    fn contains(&self, qname: &str, positive: bool) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.positive == positive && node.qname == qname {
+                return true;
+            }
+            cur = node.prev;
+        }
+        false
+    }
+}
+
+struct HasFieldsScope<'b> {
+    id: usize,
+    by_var: BTreeMap<u32, Vec<&'b crate::compiler::interface::PortableHasFieldsConstraint>>,
+    prev: Option<&'b HasFieldsScope<'b>>,
+}
+
+enum PortableArgEnv<'a, 'b> {
+    Tys(&'b [Ty]),
+    Exprs {
+        args: &'b [PortableTypeExpr],
+        parent: &'b PortableArgEnv<'a, 'b>,
+        active: Option<&'b ActiveNominal<'a, 'b>>,
+        hf_scope: Option<&'b HasFieldsScope<'b>>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct PortableWalkFrame<'a, 'b> {
+    env: &'b PortableArgEnv<'a, 'b>,
+    active: Option<&'b ActiveNominal<'a, 'b>>,
+    hf_scope: Option<&'b HasFieldsScope<'b>>,
+}
+
+struct ParamPolarityWalk<'a> {
+    self_short: &'a str,
+    self_qname: &'a str,
+    out: &'a mut [(bool, bool)],
+    visited_hf: BTreeSet<(usize, u32, bool)>,
+    next_scope_id: usize,
+}
+
+impl<'a> ParamPolarityWalk<'a> {
+    fn walk(
+        &mut self,
+        expr: &PortableTypeExpr,
+        positive: bool,
+        hf_scope: Option<&HasFieldsScope<'_>>,
+        depth: usize,
+    ) {
+        if depth > MAX_EFFECT_WALK_DEPTH {
+            for slot in self.out.iter_mut() {
+                *slot = (true, true);
+            }
+            return;
+        }
+        match expr {
+            PortableTypeExpr::Var(idx) => {
+                if let Some(slot) = self.out.get_mut(*idx as usize) {
+                    if positive {
+                        slot.0 = true;
+                    } else {
+                        slot.1 = true;
+                    }
+                }
+                let mut cur = hf_scope;
+                while let Some(scope) = cur {
+                    if let Some(hfs) = scope.by_var.get(idx) {
+                        if self.visited_hf.insert((scope.id, *idx, positive)) {
+                            for hf in hfs {
+                                for (_, fty) in &hf.fields {
+                                    self.walk(fty, positive, hf_scope, depth + 1);
+                                }
+                            }
+                        }
+                    }
+                    cur = scope.prev;
+                }
+            }
+            PortableTypeExpr::Function { arg, ret, .. } => {
+                self.walk(arg, !positive, hf_scope, depth + 1);
+                self.walk(ret, positive, hf_scope, depth + 1);
+            }
+            PortableTypeExpr::Neg(inner) => {
+                self.walk(inner, !positive, hf_scope, depth + 1);
+            }
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    self.walk(x, positive, hf_scope, depth + 1);
+                }
+            }
+            PortableTypeExpr::List(inner) => {
+                self.walk(inner, positive, hf_scope, depth + 1);
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fty) in fields {
+                    self.walk(fty, positive, hf_scope, depth + 1);
+                }
+            }
+            PortableTypeExpr::Named(name, args) => {
+                let is_self = name == self.self_qname
+                    || (!name.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+                        && !name.contains('.')
+                        && name == self.self_short);
+                if is_self {
+                    let is_regular_positive_self = positive
+                        && args.len() <= self.out.len()
+                        && args
+                            .iter()
+                            .enumerate()
+                            .all(|(i, a)| matches!(a, PortableTypeExpr::Var(v) if *v as usize == i));
+                    if is_regular_positive_self {
+                        return;
+                    }
+                    // Non-regular polymorphic recursion (parameter permutation, nested
+                    // transformation, or negative self-application) can transport any
+                    // parameter across polarities; mark all slots invariant `(true, true)`.
+                    for slot in self.out.iter_mut() {
+                        *slot = (true, true);
+                    }
+                    return;
+                }
+                let known_covariant = matches!(name.as_str(), "List" | "Set" | "Map");
+                for a in args {
+                    self.walk(a, positive, hf_scope, depth + 1);
+                    if !known_covariant {
+                        self.walk(a, !positive, hf_scope, depth + 1);
+                    }
+                }
+            }
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                if has_fields.is_empty() {
+                    for c in constraints {
+                        for &v in &c.type_vars {
+                            self.walk(&PortableTypeExpr::Var(v), true, hf_scope, depth + 1);
+                            self.walk(&PortableTypeExpr::Var(v), false, hf_scope, depth + 1);
+                        }
+                    }
+                    self.walk(ty, positive, hf_scope, depth + 1);
+                    return;
+                }
+                let scope_id = self.next_scope_id;
+                self.next_scope_id = self.next_scope_id.saturating_add(1);
+                let mut by_var: BTreeMap<
+                    u32,
+                    Vec<&crate::compiler::interface::PortableHasFieldsConstraint>,
+                > = BTreeMap::new();
+                for hf in has_fields {
+                    by_var.entry(hf.var).or_default().push(hf);
+                }
+                let local_scope = HasFieldsScope {
+                    id: scope_id,
+                    by_var,
+                    prev: hf_scope,
+                };
+                for c in constraints {
+                    for &v in &c.type_vars {
+                        self.walk(
+                            &PortableTypeExpr::Var(v),
+                            true,
+                            Some(&local_scope),
+                            depth + 1,
+                        );
+                        self.walk(
+                            &PortableTypeExpr::Var(v),
+                            false,
+                            Some(&local_scope),
+                            depth + 1,
+                        );
+                    }
+                }
+                self.walk(ty, positive, Some(&local_scope), depth + 1);
+                // Defensive fallback: if a constrained variable never appeared in `ty`,
+                // walk its fields conservatively under both polarities.
+                for (&var, hfs) in &local_scope.by_var {
+                    if !self.visited_hf.contains(&(scope_id, var, true))
+                        && !self.visited_hf.contains(&(scope_id, var, false))
+                    {
+                        for pol in [true, false] {
+                            if self.visited_hf.insert((scope_id, var, pol)) {
+                                for hf in hfs {
+                                    for (_, fty) in &hf.fields {
+                                        self.walk(fty, pol, Some(&local_scope), depth + 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PortableTypeExpr::Unit
+            | PortableTypeExpr::Int
+            | PortableTypeExpr::Float
+            | PortableTypeExpr::Bool
+            | PortableTypeExpr::String
+            | PortableTypeExpr::Wildcard
+            | PortableTypeExpr::Never
+            | PortableTypeExpr::LitBool(_)
+            | PortableTypeExpr::LitInt(_)
+            | PortableTypeExpr::LitString(_)
+            | PortableTypeExpr::LitKeyword(_) => {}
+        }
+    }
+}
+
+fn portable_type_def_param_polarities(td: &PortableTypeDef, arg_count: usize) -> Vec<(bool, bool)> {
+    let n = portable_type_def_param_count(td).max(arg_count);
+    let mut out = vec![(false, false); n];
+    let short = portable_type_def_short_name(td);
+    let qname = td.qualified_name();
+    let mut walker = ParamPolarityWalk {
+        self_short: short,
+        self_qname: qname,
+        out: &mut out,
+        visited_hf: BTreeSet::new(),
+        next_scope_id: 0,
+    };
+    match td {
+        PortableTypeDef::Adt(adt) => {
+            for payload in adt.constructors.values().flatten() {
+                walker.walk(payload, true, None, 0);
+            }
+        }
+        PortableTypeDef::Record(rec) => {
+            for (_, fty) in &rec.fields {
+                walker.walk(fty, true, None, 0);
+            }
+        }
+        PortableTypeDef::Alias { target, .. } => {
+            walker.walk(target, true, None, 0);
+        }
+        PortableTypeDef::Contract { base, .. } => {
+            walker.walk(base, true, None, 0);
+        }
+    }
+    out
+}
+
+struct SchemeConstraintView<'a> {
+    rc_map: BTreeMap<TyVarId, &'a RecordConstraint>,
+    hom_map: BTreeMap<RowVarId, &'a Ty>,
+    visited_ty_vars: BTreeSet<(TyVarId, bool)>,
+    visited_row_vars: BTreeSet<(RowVarId, bool)>,
+    visited_hf: BTreeSet<(usize, u32, bool)>,
+    next_hf_scope_id: usize,
+}
+
+impl<'a> SchemeConstraintView<'a> {
+    fn for_scheme(ifaces: &[&'a ModuleInterface], scheme: &'a Scheme) -> Self {
+        let mut rc_map: BTreeMap<TyVarId, &'a RecordConstraint> = BTreeMap::new();
+        let mut hom_map: BTreeMap<RowVarId, &'a Ty> = BTreeMap::new();
+        for iface in ifaces {
+            for (v, rc) in &iface.free_record_constraints {
+                rc_map.insert(*v, rc);
+            }
+            for (rv, ty) in &iface.free_homogeneous_rows {
+                hom_map.insert(*rv, ty);
+            }
+        }
+        for (v, rc) in &scheme.record_constraints {
+            rc_map.insert(*v, rc);
+        }
+        for (rv, ty) in &scheme.homogeneous_rows {
+            hom_map.insert(*rv, ty);
+        }
+        Self {
+            rc_map,
+            hom_map,
+            visited_ty_vars: BTreeSet::new(),
+            visited_row_vars: BTreeSet::new(),
+            visited_hf: BTreeSet::new(),
+            next_hf_scope_id: 0,
+        }
+    }
+
+    fn empty(ifaces: &[&'a ModuleInterface]) -> Self {
+        let mut rc_map: BTreeMap<TyVarId, &'a RecordConstraint> = BTreeMap::new();
+        let mut hom_map: BTreeMap<RowVarId, &'a Ty> = BTreeMap::new();
+        for iface in ifaces {
+            for (v, rc) in &iface.free_record_constraints {
+                rc_map.insert(*v, rc);
+            }
+            for (rv, ty) in &iface.free_homogeneous_rows {
+                hom_map.insert(*rv, ty);
+            }
+        }
+        Self {
+            rc_map,
+            hom_map,
+            visited_ty_vars: BTreeSet::new(),
+            visited_row_vars: BTreeSet::new(),
+            visited_hf: BTreeSet::new(),
+            next_hf_scope_id: 0,
+        }
+    }
+}
+
+struct EffectWalkCtx<'a> {
+    iface_stack: Vec<&'a ModuleInterface>,
+    builtin_tags: BTreeSet<EffectTag>,
+    local_declared_tags: BTreeSet<EffectTag>,
+    nominal_defs_by_qname: BTreeMap<String, Vec<&'a PortableTypeDef>>,
+    nominal_defs_by_short: BTreeMap<String, Vec<&'a PortableTypeDef>>,
+    trait_defs: BTreeMap<String, Vec<&'a crate::compiler::interface::PortableTraitDef>>,
+    exported_effects: BTreeSet<EffectTag>,
+    steps: usize,
+}
+
+impl<'a> EffectWalkCtx<'a> {
+    fn debit(&mut self) -> Result<(), Syntax> {
+        debit_effect_walk_steps(&mut self.steps)
+    }
+
+    fn charge_tag(&mut self, tag: &EffectTag) {
+        if !is_condition_or_warning(tag) {
+            self.exported_effects.insert(tag.clone());
+        }
+    }
+
+    fn lookup_nominal_defs(&self, name: &str) -> Vec<&'a PortableTypeDef> {
+        if name.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
+            return self
+                .nominal_defs_by_qname
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+        }
+        if let Some(defs) = self.nominal_defs_by_short.get(name) {
+            return defs.clone();
+        }
+        if let Some(defs) = self.nominal_defs_by_qname.get(name) {
+            return defs.clone();
+        }
+        if let Some((_, tail)) = name.rsplit_once('.') {
+            if let Some(defs) = self.nominal_defs_by_short.get(tail) {
+                return defs.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    fn walk_interface(&mut self, iface: &'a ModuleInterface, depth: usize) -> Result<(), Syntax> {
+        self.iface_stack.push(iface);
+        let res = self.walk_interface_inner(iface, depth);
+        self.iface_stack.pop();
+        res
+    }
+
+    fn walk_interface_inner(
+        &mut self,
+        iface: &'a ModuleInterface,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        self.debit()?;
+        if depth > MAX_EFFECT_WALK_DEPTH {
+            return Err(Syntax::error_no_note(
+                "Package effect analysis exceeded maximum module nesting depth",
+            ));
+        }
+        for scheme in iface.value_schemes.values() {
+            let mut sctx = SchemeConstraintView::for_scheme(&self.iface_stack, scheme);
+            self.walk_ty(&scheme.ty, None, true, &mut sctx, 0)?;
+        }
+        for impl_def in &iface.trait_exports.impls {
+            self.debit()?;
+            for tag in &impl_def.effect_tags {
+                self.charge_tag(tag);
+            }
+            let mut sctx = SchemeConstraintView::empty(&self.iface_stack);
+            let matching_traits: Vec<&'a crate::compiler::interface::PortableTraitDef> = self
+                .trait_defs
+                .get(impl_def.trait_name.as_str())
+                .cloned()
+                .unwrap_or_default();
+            if matching_traits.is_empty() {
+                self.walk_ty(&impl_def.target_template, None, true, &mut sctx, 0)?;
+                self.walk_ty(&impl_def.target_template, None, false, &mut sctx, 0)?;
+            }
+            for trait_def in matching_traits {
+                let target_args: &[Ty] = match trait_def.param_count {
+                    0 => &[],
+                    1 => core::slice::from_ref(&impl_def.target_template),
+                    n => match &impl_def.target_template {
+                        Ty::Tuple(elems) if elems.len() == n => elems.as_slice(),
+                        _ => {
+                            self.walk_ty(&impl_def.target_template, None, true, &mut sctx, 0)?;
+                            self.walk_ty(&impl_def.target_template, None, false, &mut sctx, 0)?;
+                            &[]
+                        }
+                    },
+                };
+                let env = PortableArgEnv::Tys(target_args);
+                let frame = PortableWalkFrame {
+                    env: &env,
+                    active: None,
+                    hf_scope: None,
+                };
+                for (_, method_ty) in &trait_def.methods {
+                    self.walk_portable_expr(method_ty, frame, true, &mut sctx, 0)?;
+                }
+            }
+        }
+        for sub in iface.nested.values() {
+            self.walk_interface(sub, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn walk_ty(
+        &mut self,
+        ty: &Ty,
+        active: Option<&ActiveNominal<'a, '_>>,
+        positive: bool,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        self.debit()?;
+        if depth > MAX_EFFECT_WALK_DEPTH {
+            return Err(Syntax::error_no_note(
+                "Package effect analysis exceeded maximum type nesting depth",
+            ));
+        }
+        match ty {
+            Ty::Function { arg, ret, effect } => {
+                if positive {
+                    let mut cur = effect;
+                    loop {
+                        match cur {
+                            EffectRow::Empty | EffectRow::Var(_) => break,
+                            EffectRow::Extend { tag, tail } => {
+                                self.debit()?;
+                                self.charge_tag(tag);
+                                cur = tail;
+                            }
+                        }
+                    }
+                }
+                self.walk_ty(arg, active, !positive, sctx, depth + 1)?;
+                self.walk_ty(ret, active, positive, sctx, depth + 1)?;
+                Ok(())
+            }
+            Ty::Neg(inner) => self.walk_ty(inner, active, !positive, sctx, depth + 1),
+            Ty::EffectHandle { tag, arg, ret } => {
+                if positive && !is_condition_or_warning(tag) {
+                    let should_charge = self.builtin_tags.contains(tag)
+                        || is_host_matched_effect_name(&tag.name)
+                        || !self.local_declared_tags.contains(tag);
+                    if should_charge {
+                        self.charge_tag(tag);
+                    }
+                }
+                self.walk_ty(arg, active, !positive, sctx, depth + 1)?;
+                self.walk_ty(ret, active, positive, sctx, depth + 1)?;
+                Ok(())
+            }
+            Ty::Var(v) => {
+                if sctx.visited_ty_vars.insert((*v, positive)) {
+                    if let Some(&rc) = sctx.rc_map.get(v) {
+                        for fty in rc.fields.values() {
+                            self.walk_ty(fty, active, positive, sctx, depth + 1)?;
+                        }
+                        if let Some(ref hom) = rc.homogeneous {
+                            self.walk_ty(hom, active, positive, sctx, depth + 1)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut cur = row;
+                loop {
+                    match cur {
+                        FieldRow::Empty => break,
+                        FieldRow::Var(rv) => {
+                            if sctx.visited_row_vars.insert((*rv, positive)) {
+                                if let Some(&hom) = sctx.hom_map.get(rv) {
+                                    self.walk_ty(hom, active, positive, sctx, depth + 1)?;
+                                }
+                            }
+                            break;
+                        }
+                        FieldRow::Extend { ty: fty, tail, .. } => {
+                            self.debit()?;
+                            self.walk_ty(fty, active, positive, sctx, depth + 1)?;
+                            cur = tail;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                for x in xs {
+                    self.walk_ty(x, active, positive, sctx, depth + 1)?;
+                }
+                Ok(())
+            }
+            Ty::List(inner) | Ty::Set(inner) => {
+                self.walk_ty(inner, active, positive, sctx, depth + 1)
+            }
+            Ty::Map(k, v) => {
+                self.walk_ty(k, active, positive, sctx, depth + 1)?;
+                self.walk_ty(v, active, positive, sctx, depth + 1)?;
+                Ok(())
+            }
+            Ty::Named(name, args) => {
+                let candidates = self.lookup_nominal_defs(name);
+                if candidates.is_empty() {
+                    for a in args {
+                        self.walk_ty(a, active, positive, sctx, depth + 1)?;
+                        self.walk_ty(a, active, !positive, sctx, depth + 1)?;
+                    }
+                    return Ok(());
+                }
+                let child_env = PortableArgEnv::Tys(args);
+                let ambiguous = candidates.len() > 1;
+                for td in candidates {
+                    let qname = td.qualified_name();
+                    if active.is_some_and(|node| node.contains(qname, positive)) {
+                        let polarities = portable_type_def_param_polarities(td, args.len());
+                        for (idx, a) in args.iter().enumerate() {
+                            let (uses_pos, uses_neg) =
+                                polarities.get(idx).copied().unwrap_or((true, false));
+                            if uses_pos || !uses_neg {
+                                self.walk_ty(a, active, positive, sctx, depth + 1)?;
+                            }
+                            if uses_neg {
+                                self.walk_ty(a, active, !positive, sctx, depth + 1)?;
+                            }
+                        }
+                    } else {
+                        let next_active = ActiveNominal {
+                            qname,
+                            positive,
+                            prev: active,
+                        };
+                        self.walk_portable_type_def(
+                            td,
+                            &child_env,
+                            Some(&next_active),
+                            positive,
+                            sctx,
+                            depth + 1,
+                        )?;
+                    }
+                }
+                if ambiguous {
+                    for a in args {
+                        self.walk_ty(a, active, positive, sctx, depth + 1)?;
+                    }
+                }
+                Ok(())
+            }
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Singleton(_)
+            | Ty::Skolem(_, _) => Ok(()),
+            _ => Ok(()),
+        }
+    }
+
+    fn walk_portable_type_def(
+        &mut self,
+        td: &'a PortableTypeDef,
+        env: &PortableArgEnv<'a, '_>,
+        active: Option<&ActiveNominal<'a, '_>>,
+        positive: bool,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        self.debit()?;
+        if depth > MAX_EFFECT_WALK_DEPTH {
+            return Err(Syntax::error_no_note(
+                "Package effect analysis exceeded maximum nominal type depth",
+            ));
+        }
+        let frame = PortableWalkFrame {
+            env,
+            active,
+            hf_scope: None,
+        };
+        match td {
+            PortableTypeDef::Adt(adt) => {
+                for payload in adt.constructors.values().flatten() {
+                    self.walk_portable_expr(payload, frame, positive, sctx, depth + 1)?;
+                }
+            }
+            PortableTypeDef::Record(rec) => {
+                for (_, fty) in &rec.fields {
+                    self.walk_portable_expr(fty, frame, positive, sctx, depth + 1)?;
+                }
+            }
+            PortableTypeDef::Alias { target, .. } => {
+                self.walk_portable_expr(target, frame, positive, sctx, depth + 1)?;
+            }
+            PortableTypeDef::Contract { base, .. } => {
+                self.walk_portable_expr(base, frame, positive, sctx, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_portable_expr(
+        &mut self,
+        expr: &PortableTypeExpr,
+        frame: PortableWalkFrame<'a, '_>,
+        positive: bool,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        self.debit()?;
+        if depth > MAX_EFFECT_WALK_DEPTH {
+            return Err(Syntax::error_no_note(
+                "Package effect analysis exceeded maximum portable type nesting depth",
+            ));
+        }
+        match expr {
+            PortableTypeExpr::Var(idx) => {
+                match frame.env {
+                    PortableArgEnv::Tys(tys) => {
+                        if let Some(arg_ty) = tys.get(*idx as usize) {
+                            // Stepping out of a nominal body into a strictly smaller
+                            // subterm of the caller's `Ty` resets nominal expansion
+                            // cycle state so nested instantiations like
+                            // `Option[Option[T]]` are never misclassified as cycles.
+                            self.walk_ty(arg_ty, None, positive, sctx, depth + 1)?;
+                        }
+                    }
+                    PortableArgEnv::Exprs {
+                        args,
+                        parent,
+                        active: callsite_active,
+                        hf_scope: callsite_hf,
+                    } => {
+                        if let Some(arg_expr) = args.get(*idx as usize) {
+                            let caller_frame = PortableWalkFrame {
+                                env: parent,
+                                active: *callsite_active,
+                                hf_scope: *callsite_hf,
+                            };
+                            self.walk_portable_expr(
+                                arg_expr,
+                                caller_frame,
+                                positive,
+                                sctx,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+                let mut cur = frame.hf_scope;
+                while let Some(scope) = cur {
+                    if let Some(hfs) = scope.by_var.get(idx) {
+                        if sctx.visited_hf.insert((scope.id, *idx, positive)) {
+                            for hf in hfs {
+                                for (_, fty) in &hf.fields {
+                                    self.walk_portable_expr(
+                                        fty,
+                                        frame,
+                                        positive,
+                                        sctx,
+                                        depth + 1,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    cur = scope.prev;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Function { arg, ret, effects } => {
+                if positive {
+                    if let Some(eff_row) = effects {
+                        if let Some(ref resolved) = eff_row.resolved_tags {
+                            for tag in resolved {
+                                self.charge_tag(tag);
+                            }
+                        } else {
+                            for tag_name in &eff_row.tags {
+                                if tag_name != "Condition" && tag_name != "Warning" {
+                                    self.charge_tag(&EffectTag::user(0, tag_name.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.walk_portable_expr(arg, frame, !positive, sctx, depth + 1)?;
+                self.walk_portable_expr(ret, frame, positive, sctx, depth + 1)?;
+                Ok(())
+            }
+            PortableTypeExpr::Neg(inner) => {
+                self.walk_portable_expr(inner, frame, !positive, sctx, depth + 1)
+            }
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    self.walk_portable_expr(x, frame, positive, sctx, depth + 1)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::List(inner) => {
+                self.walk_portable_expr(inner, frame, positive, sctx, depth + 1)
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fty) in fields {
+                    self.walk_portable_expr(fty, frame, positive, sctx, depth + 1)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Named(name, args) => {
+                let candidates = self.lookup_nominal_defs(name);
+                if candidates.is_empty() {
+                    let builtin_covariant = matches!(name.as_str(), "List" | "Set" | "Map");
+                    for a in args {
+                        self.walk_portable_expr(a, frame, positive, sctx, depth + 1)?;
+                        if !builtin_covariant {
+                            self.walk_portable_expr(a, frame, !positive, sctx, depth + 1)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                let child_env = PortableArgEnv::Exprs {
+                    args,
+                    parent: frame.env,
+                    active: frame.active,
+                    hf_scope: frame.hf_scope,
+                };
+                let ambiguous = candidates.len() > 1;
+                for sub_td in candidates {
+                    let qname = sub_td.qualified_name();
+                    if frame.active.is_some_and(|node| node.contains(qname, positive)) {
+                        let polarities = portable_type_def_param_polarities(sub_td, args.len());
+                        for (idx, a) in args.iter().enumerate() {
+                            let (uses_pos, uses_neg) =
+                                polarities.get(idx).copied().unwrap_or((true, false));
+                            if uses_pos || !uses_neg {
+                                self.walk_portable_expr(a, frame, positive, sctx, depth + 1)?;
+                            }
+                            if uses_neg {
+                                self.walk_portable_expr(a, frame, !positive, sctx, depth + 1)?;
+                            }
+                        }
+                    } else {
+                        let next_active = ActiveNominal {
+                            qname,
+                            positive,
+                            prev: frame.active,
+                        };
+                        self.walk_portable_type_def(
+                            sub_td,
+                            &child_env,
+                            Some(&next_active),
+                            positive,
+                            sctx,
+                            depth + 1,
+                        )?;
+                    }
+                }
+                if ambiguous {
+                    for a in args {
+                        self.walk_portable_expr(a, frame, positive, sctx, depth + 1)?;
+                    }
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                if has_fields.is_empty() {
+                    return self.walk_portable_expr(ty, frame, positive, sctx, depth + 1);
+                }
+                let scope_id = sctx.next_hf_scope_id;
+                sctx.next_hf_scope_id = sctx.next_hf_scope_id.saturating_add(1);
+                let mut by_var: BTreeMap<
+                    u32,
+                    Vec<&crate::compiler::interface::PortableHasFieldsConstraint>,
+                > = BTreeMap::new();
+                for hf in has_fields {
+                    self.debit()?;
+                    by_var.entry(hf.var).or_default().push(hf);
+                }
+                let local_scope = HasFieldsScope {
+                    id: scope_id,
+                    by_var,
+                    prev: frame.hf_scope,
+                };
+                let next_frame = PortableWalkFrame {
+                    env: frame.env,
+                    active: frame.active,
+                    hf_scope: Some(&local_scope),
+                };
+                self.walk_portable_expr(ty, next_frame, positive, sctx, depth + 1)?;
+                // Defensive fallback: if any constrained variable never appeared in `ty`,
+                // walk its fields conservatively under both polarities.
+                for (&var, hfs) in &local_scope.by_var {
+                    if !sctx.visited_hf.contains(&(scope_id, var, true))
+                        && !sctx.visited_hf.contains(&(scope_id, var, false))
+                    {
+                        for pol in [true, false] {
+                            if sctx.visited_hf.insert((scope_id, var, pol)) {
+                                for hf in hfs {
+                                    for (_, fty) in &hf.fields {
+                                        self.walk_portable_expr(
+                                            fty,
+                                            next_frame,
+                                            pol,
+                                            sctx,
+                                            depth + 1,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Unit
+            | PortableTypeExpr::Int
+            | PortableTypeExpr::Float
+            | PortableTypeExpr::Bool
+            | PortableTypeExpr::String
+            | PortableTypeExpr::Wildcard
+            | PortableTypeExpr::Never
+            | PortableTypeExpr::LitBool(_)
+            | PortableTypeExpr::LitInt(_)
+            | PortableTypeExpr::LitString(_)
+            | PortableTypeExpr::LitKeyword(_) => Ok(()),
+        }
+    }
+}
+
+fn macro_module_has_exports(
+    mm: &crate::compiler::expand::MacroModule,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<bool, Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum module nesting depth",
+        ));
+    }
+    if !mm.macros.is_empty() {
+        return Ok(true);
+    }
+    for sub in mm.submodules.values() {
+        if macro_module_has_exports(sub, steps, depth + 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn interface_exports_macros(
+    iface: &ModuleInterface,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<bool, Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum module nesting depth",
+        ));
+    }
+    if macro_module_has_exports(&iface.macros, steps, depth)? {
+        return Ok(true);
+    }
+    for sub in iface.nested.values() {
+        if interface_exports_macros(sub, steps, depth + 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_package_effects_inner(
+    root_interface: &ModuleInterface,
+    init_effects: &BTreeSet<EffectTag>,
+    builtin_interfaces: &[&ModuleInterface],
+    extra_child_interfaces: &[&ModuleInterface],
+) -> Result<PackageEffectReport, Syntax> {
+    let mut steps = MAX_EFFECT_WALK_STEPS;
+
+    let exports_macros = interface_exports_macros(root_interface, &mut steps, 0)?;
+
+    let mut builtin_tags = BTreeSet::new();
+    for iface in builtin_interfaces {
+        collect_builtin_effect_tags(iface, &mut builtin_tags, &mut steps, 0)?;
+    }
+
+    let mut local_declared_tags = BTreeSet::new();
+    collect_local_effect_tags(
+        root_interface,
+        &builtin_tags,
+        &mut local_declared_tags,
+        &mut steps,
+        0,
+    )?;
+
+    let mut nominal_defs_by_qname: BTreeMap<String, Vec<&PortableTypeDef>> = BTreeMap::new();
+    let mut nominal_defs_by_short: BTreeMap<String, Vec<&PortableTypeDef>> = BTreeMap::new();
+    collect_nominal_defs(
+        root_interface,
+        &mut nominal_defs_by_qname,
+        &mut nominal_defs_by_short,
+        &mut steps,
+        0,
+    )?;
+    for iface in extra_child_interfaces {
+        collect_nominal_defs(
+            iface,
+            &mut nominal_defs_by_qname,
+            &mut nominal_defs_by_short,
+            &mut steps,
+            0,
+        )?;
+    }
+    for iface in builtin_interfaces {
+        collect_nominal_defs(
+            iface,
+            &mut nominal_defs_by_qname,
+            &mut nominal_defs_by_short,
+            &mut steps,
+            0,
+        )?;
+    }
+
+    let mut trait_defs: BTreeMap<String, Vec<&crate::compiler::interface::PortableTraitDef>> =
+        BTreeMap::new();
+    collect_trait_defs(root_interface, &mut trait_defs, &mut steps, 0)?;
+    for iface in extra_child_interfaces {
+        collect_trait_defs(iface, &mut trait_defs, &mut steps, 0)?;
+    }
+    for iface in builtin_interfaces {
+        collect_trait_defs(iface, &mut trait_defs, &mut steps, 0)?;
+    }
+
+    let mut ctx = EffectWalkCtx {
+        iface_stack: Vec::new(),
+        builtin_tags,
+        local_declared_tags,
+        nominal_defs_by_qname,
+        nominal_defs_by_short,
+        trait_defs,
+        exported_effects: BTreeSet::new(),
+        steps,
+    };
+    ctx.walk_interface(root_interface, 0)?;
+
+    let filtered_init: BTreeSet<EffectTag> = init_effects
+        .iter()
+        .filter(|t| !is_condition_or_warning(t))
+        .cloned()
+        .collect();
+
+    let mut effect_names = BTreeSet::new();
+    for tag in filtered_init.iter().chain(ctx.exported_effects.iter()) {
+        effect_names.insert(tag.name.clone());
+    }
+
+    Ok(PackageEffectReport {
+        init_effects: filtered_init,
+        exported_effects: ctx.exported_effects,
+        effect_names,
+        exports_macros,
+    })
+}
+
+/// Extracts a polarity-aware [`PackageEffectReport`] from a compiled root
+/// [`ModuleInterface`], its combined initialization effects, and the built-in
+/// prelude / `std.*` interfaces in scope.
+pub fn collect_package_effects(
+    root_interface: &ModuleInterface,
+    init_effects: &BTreeSet<EffectTag>,
+    builtin_interfaces: &[&ModuleInterface],
+) -> Result<PackageEffectReport, Syntax> {
+    collect_package_effects_inner(root_interface, init_effects, builtin_interfaces, &[])
+}
+
+fn build_dep_inputs_from_ifaces<'a>(
+    prelude_iface: Option<&'a ModuleInterface>,
+    std_mods: &'a [(crate::prelude::StdMod, Arc<CompiledModule>)],
+    std_bundle_iface: Option<&'a ModuleInterface>,
+    siblings: &'a [(String, Arc<ModuleInterface>)],
+) -> Vec<DepInput<'a>> {
+    let mut deps = Vec::new();
+    if let Some(p_iface) = prelude_iface {
+        deps.push(DepInput {
+            param_name: format!("{}prelude", DEP_PARAM_PREFIX),
+            interface: p_iface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: prelude_source(),
+                only_fields: None,
+            },
+        });
+    }
+    for (which, m) in std_mods {
+        let top_non_std_fields: Vec<String> = m
+            .interface
+            .value_schemes
+            .keys()
+            .filter(|k| k.as_str() != "std")
+            .cloned()
+            .collect();
+        deps.push(DepInput {
+            param_name: format!("{}std_{}", DEP_PARAM_PREFIX, which.submod_name()),
+            interface: &m.interface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: which.source(),
+                only_fields: Some(top_non_std_fields),
+            },
+        });
+    }
+    if let Some(bundle) = std_bundle_iface {
+        deps.push(DepInput {
+            param_name: format!("{}std", DEP_PARAM_PREFIX),
+            interface: bundle,
+            kind: DepBindingKind::StdRoot {
+                span_source: crate::prelude::empty_std_source(),
+            },
+        });
+    }
+    for (sib_name, sib_iface) in siblings {
+        deps.push(DepInput {
+            param_name: hidden_mod_name(sib_name),
+            interface: sib_iface.as_ref(),
+            kind: DepBindingKind::SiblingMod {
+                sibling_name: sib_name.as_str(),
+            },
+        });
+    }
+    deps
+}
+
+struct FrontAnalysisState {
+    front_cache: HashMap<ModuleId, (Arc<ModuleInterface>, BTreeSet<EffectTag>)>,
+    all_by_id: HashMap<ModuleId, Arc<ModuleInterface>>,
+    collected_init_effects: BTreeSet<EffectTag>,
+    collected_child_ifaces: Vec<Arc<ModuleInterface>>,
+}
+
+#[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
+fn compile_children_front_only(
+    children: &[(String, PreReadModule<'_>)],
+    path_prefix: &str,
+    allow_user_macros: bool,
+    prelude_iface: &ModuleInterface,
+    base_macros: &MacroModule,
+    inherited_macros: &mut MacroModule,
+    visible_siblings: &mut Vec<(String, Arc<ModuleInterface>)>,
+    state: &mut FrontAnalysisState,
+) -> Result<(), Syntax> {
+    if children.is_empty() {
+        return Ok(());
+    }
+    let order = topo_sort_siblings(children)?;
+    let mut root_only_siblings: Vec<(String, Arc<ModuleInterface>)> = Vec::new();
+    let mut root_only_macros: Vec<(String, MacroModule)> = Vec::new();
+
+    let mut phased_order: Vec<usize> = Vec::with_capacity(order.len());
+    phased_order.extend(
+        order
+            .iter()
+            .copied()
+            .filter(|&i| children[i].1.module.is_isolated_scope() && !children[i].1.module.is_root_only()),
+    );
+    phased_order.extend(
+        order
+            .iter()
+            .copied()
+            .filter(|&i| !children[i].1.module.is_isolated_scope() && !children[i].1.module.is_root_only()),
+    );
+    phased_order.extend(
+        order
+            .iter()
+            .copied()
+            .filter(|&i| children[i].1.module.is_root_only()),
+    );
+
+    for idx in phased_order {
+        let (ref name, ref node) = children[idx];
+        let canonical = if path_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}.{}", path_prefix, name)
+        };
+
+        let mut inner_macros = if node.module.is_isolated_scope() {
+            base_macros.clone()
+        } else {
+            inherited_macros.clone()
+        };
+        let mut inner_siblings = if node.module.is_isolated_scope() {
+            Vec::new()
+        } else {
+            visible_siblings.clone()
+        };
+        if !node.children.is_empty() {
+            compile_children_front_only(
+                &node.children,
+                &canonical,
+                allow_user_macros,
+                prelude_iface,
+                base_macros,
+                &mut inner_macros,
+                &mut inner_siblings,
+                state,
+            )?;
+        }
+
+        let mut node_idents = HashSet::new();
+        node.collect_all_idents(&mut node_idents);
+        let mut needed_sib_ids: HashSet<ModuleId> = HashSet::new();
+        for (sib_name, sib_iface) in &inner_siblings {
+            if node_idents.contains(sib_name) {
+                needed_sib_ids.insert(sib_iface.id);
+                let mut stack: Vec<ModuleId> = sib_iface.dep_order.iter().map(|(_, id)| *id).collect();
+                while let Some(dep_id) = stack.pop() {
+                    if needed_sib_ids.insert(dep_id) {
+                        if let Some(dm) = state.all_by_id.get(&dep_id) {
+                            for (_, sub_id) in &dm.dep_order {
+                                stack.push(*sub_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let filtered_siblings: Vec<(String, Arc<ModuleInterface>)> = inner_siblings
+            .iter()
+            .filter(|(sib_name, sib_iface)| {
+                node_idents.contains(sib_name) || needed_sib_ids.contains(&sib_iface.id)
+            })
+            .cloned()
+            .collect();
+
+        let node_std_needs = node.total_std_needs();
+        let filtered_std_mods: Vec<(crate::prelude::StdMod, Arc<CompiledModule>)> =
+            if node_std_needs.any() {
+                let wanted = crate::prelude::cached_std_modules(node_std_needs);
+                for (_, m) in &wanted {
+                    state
+                        .all_by_id
+                        .entry(m.interface.id)
+                        .or_insert_with(|| Arc::new(m.interface.clone()));
+                }
+                wanted
+            } else {
+                Vec::new()
+            };
+        let filtered_std_bundle = if !filtered_std_mods.is_empty() {
+            Some(crate::prelude::build_std_bundle_interface(
+                &filtered_std_mods,
+            ))
+        } else {
+            None
+        };
+
+        let deps = build_dep_inputs_from_ifaces(
+            Some(prelude_iface),
+            &filtered_std_mods,
+            filtered_std_bundle.as_ref(),
+            &filtered_siblings,
+        );
+        let dep_ids: Vec<(&str, ModuleId)> = deps
+            .iter()
+            .map(|d| (d.param_name.as_str(), d.interface.id))
+            .collect();
+        let mod_id = ModuleId::compute(
+            &canonical,
+            node.module.source().contents.as_bytes(),
+            &dep_ids,
+            true,
+            allow_user_macros,
+            false,
+            &[],
+        );
+
+        let (iface, init_effs) = if let Some(hit) = state.front_cache.get(&mod_id) {
+            (Arc::clone(&hit.0), hit.1.clone())
+        } else {
+            let front = compile_module_unit_front(
+                Arc::clone(node.module.source()),
+                &canonical,
+                true,
+                allow_user_macros,
+                false,
+                &inner_macros,
+                &deps,
+                Some(node.tree.clone()),
+            )?;
+            drop(front.codegen);
+            let iface = Arc::new(front.interface);
+            let effs = front.init_effects;
+            state
+                .front_cache
+                .insert(mod_id, (Arc::clone(&iface), effs.clone()));
+            (iface, effs)
+        };
+
+        if !iface.is_builtin_std {
+            state.collected_init_effects.extend(init_effs);
+            state.collected_child_ifaces.push(Arc::clone(&iface));
+        }
+        state.all_by_id.insert(iface.id, Arc::clone(&iface));
+
+        if node.module.is_root_only() {
+            if !iface.macros.is_empty() {
+                root_only_macros.push((name.clone(), iface.macros.clone()));
+            }
+            root_only_siblings.push((name.clone(), iface));
+        } else {
+            if !iface.macros.is_empty() {
+                inherited_macros
+                    .hidden_submodules
+                    .insert(name.clone(), iface.macros.clone());
+            }
+            visible_siblings.push((name.clone(), iface));
+        }
+    }
+    for (name, macs) in root_only_macros {
+        inherited_macros.hidden_submodules.insert(name, macs);
+    }
+    visible_siblings.extend(root_only_siblings);
+    Ok(())
+}
+
+/// Runs front-end-only static type/effect analysis (skipping trait elaboration
+/// and bytecode generation) on a package [`Module`] tree and returns its
+/// polarity-aware [`PackageEffectReport`].
+#[inline(never)]
+pub fn analyze_package_effects(
+    module: &Module,
+    edition: Edition,
+    allow_macros: bool,
+) -> Result<PackageEffectReport, Syntax> {
+    match edition {
+        Edition::E2026 => {}
+    }
+
+    let pre_read = PreReadModule::read_tree(module, true)?;
+    let total_std = pre_read.total_std_needs();
+
+    let prelude_iface = crate::prelude::cached_prelude_interface();
+    let std_mods = if total_std.any() {
+        crate::prelude::cached_std_modules(total_std)
+    } else {
+        Vec::new()
+    };
+    let std_bundle_iface = if !std_mods.is_empty() {
+        Some(crate::prelude::build_std_bundle_interface(&std_mods))
+    } else {
+        None
+    };
+
+    let base_macros =
+        crate::prelude::build_inherited_macros_from_iface(Some(prelude_iface.as_ref()), &std_mods)
+            .into_owned();
+
+    let mut state = FrontAnalysisState {
+        front_cache: HashMap::new(),
+        all_by_id: HashMap::new(),
+        collected_init_effects: BTreeSet::new(),
+        collected_child_ifaces: Vec::new(),
+    };
+    state
+        .all_by_id
+        .insert(prelude_iface.id, Arc::clone(&prelude_iface));
+    for (_, m) in &std_mods {
+        state
+            .all_by_id
+            .insert(m.interface.id, Arc::new(m.interface.clone()));
+    }
+
+    let mut sibling_macros = base_macros.clone();
+    let mut compiled_siblings: Vec<(String, Arc<ModuleInterface>)> = Vec::new();
+    let root_name = module
+        .name()
+        .unwrap_or_else(|| "<package>".to_string());
+
+    compile_children_front_only(
+        &pre_read.children,
+        &root_name,
+        allow_macros,
+        prelude_iface.as_ref(),
+        &base_macros,
+        &mut sibling_macros,
+        &mut compiled_siblings,
+        &mut state,
+    )?;
+
+    let deps = build_dep_inputs_from_ifaces(
+        Some(prelude_iface.as_ref()),
+        &std_mods,
+        std_bundle_iface.as_ref(),
+        &compiled_siblings,
+    );
+    let root_front = compile_module_unit_front(
+        Arc::clone(module.source()),
+        &root_name,
+        true,
+        allow_macros,
+        false,
+        &sibling_macros,
+        &deps,
+        Some(pre_read.tree),
+    )?;
+    drop(root_front.codegen);
+
+    let mut all_init_effects = state.collected_init_effects;
+    all_init_effects.extend(root_front.init_effects);
+
+    let mut builtin_ifaces: Vec<&ModuleInterface> = Vec::with_capacity(1 + std_mods.len());
+    builtin_ifaces.push(prelude_iface.as_ref());
+    for (_, m) in &std_mods {
+        builtin_ifaces.push(&m.interface);
+    }
+    let child_iface_refs: Vec<&ModuleInterface> = state
+        .collected_child_ifaces
+        .iter()
+        .map(|i| i.as_ref())
+        .collect();
+
+    collect_package_effects_inner(
+        &root_front.interface,
+        &all_init_effects,
+        &builtin_ifaces,
+        &child_iface_refs,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2609,7 +4317,7 @@ type Boxed = | Mk-Box Pos
                         });
                         locals.push(0u16);
                     }
-                    Ok((nodes, locals))
+                    Ok((nodes, locals, BTreeSet::new()))
                 },
                 &[],
                 &BTreeMap::new(),
@@ -2828,6 +4536,276 @@ type Boxed = | Mk-Box Pos
         assert!(
             sst_uses_elab_names(&rec_mut_sst, &HashSet::new(), &stream_view),
             "sst_uses_elab_names must walk record pattern on LHS of Base::MutAssign"
+        );
+    }
+
+    #[test]
+    fn collect_package_effects_conservatively_walks_unknown_traits_nominals_and_has_fields_polarity() {
+        use crate::compiler::interface::{
+            PortableEffectRow, PortableEffectTail, PortableHasFieldsConstraint, PortableImplDef,
+            PortableRecordDef, PortableTypeDef, PortableTypeExpr,
+        };
+
+        let read_env_tag = EffectTag::user(0, String::from("Read-Env"));
+        let effectful_thunk = Ty::Function {
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::String),
+            effect: EffectRow::Extend {
+                tag: read_env_tag.clone(),
+                tail: Box::new(EffectRow::Empty),
+            },
+        };
+        let contra_callback = Ty::Function {
+            arg: Box::new(effectful_thunk),
+            ret: Box::new(Ty::Unit),
+            effect: EffectRow::Empty,
+        };
+
+        // 1. [B-L3] Exported impl for an unknown trait (absent from `trait_defs`)
+        //    must walk `target_template` under both polarities so a contravariant
+        //    callback target reports `Read-Env`.
+        let mut unknown_trait_iface =
+            ModuleInterface::empty(ModuleId([1u8; 32]), String::from("unknown_trait"), false);
+        unknown_trait_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Missing-Trait"),
+            param_count: 1,
+            target_template: contra_callback.clone(),
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_missing"),
+            origin: (ModuleId([1u8; 32]), String::from("Missing-Trait")),
+            has_escape_sink: false,
+        });
+        let report_trait =
+            collect_package_effects(&unknown_trait_iface, &BTreeSet::new(), &[])
+                .expect("collect_package_effects on unknown trait");
+        assert!(
+            report_trait.effect_names.contains("Read-Env"),
+            "unknown trait impl must walk target_template under both polarities, got: {:?}",
+            report_trait.effect_names
+        );
+
+        // 2. [B-L3] Unknown `Ty::Named` constructor (direct caller with empty builtins)
+        //    must walk type args under both polarities so `Mystery[(() -> String can Read-Env) -> ()]`
+        //    reports `Read-Env`.
+        let mut unknown_ty_iface =
+            ModuleInterface::empty(ModuleId([2u8; 32]), String::from("unknown_ty"), false);
+        unknown_ty_iface.value_schemes.insert(
+            String::from("v"),
+            Scheme::mono(Ty::Named(
+                String::from("Mystery"),
+                vec![contra_callback],
+            )),
+        );
+        let report_ty = collect_package_effects(&unknown_ty_iface, &BTreeSet::new(), &[])
+            .expect("collect_package_effects on unknown Ty::Named");
+        assert!(
+            report_ty.effect_names.contains("Read-Env"),
+            "unknown Ty::Named must walk args under both polarities, got: {:?}",
+            report_ty.effect_names
+        );
+
+        // 3. [B-L3] Unknown `PortableTypeExpr::Named` inside a record field must also
+        //    walk type args under both polarities.
+        let mut unknown_pte_iface =
+            ModuleInterface::empty(ModuleId([3u8; 32]), String::from("unknown_pte"), false);
+        let pte_thunk = PortableTypeExpr::Function {
+            arg: Box::new(PortableTypeExpr::Unit),
+            ret: Box::new(PortableTypeExpr::String),
+            effects: Some(PortableEffectRow {
+                tags: vec![String::from("Read-Env")],
+                resolved_tags: Some(vec![read_env_tag]),
+                tail: PortableEffectTail::Closed,
+            }),
+        };
+        let pte_contra = PortableTypeExpr::Function {
+            arg: Box::new(pte_thunk),
+            ret: Box::new(PortableTypeExpr::Unit),
+            effects: None,
+        };
+        let rec_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Wrap"),
+            qualified_name: String::from("Wrap@unknown_pte.1"),
+            param_count: 0,
+            fields: vec![(
+                String::from("inner"),
+                PortableTypeExpr::Named(String::from("Unknown-Box"), vec![pte_contra]),
+            )],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        unknown_pte_iface
+            .type_exports
+            .insert(String::from("Wrap"), (rec_td, Vec::new()));
+        unknown_pte_iface.value_schemes.insert(
+            String::from("w"),
+            Scheme::mono(Ty::Named(String::from("Wrap@unknown_pte.1"), Vec::new())),
+        );
+        let report_pte = collect_package_effects(&unknown_pte_iface, &BTreeSet::new(), &[])
+            .expect("collect_package_effects on unknown PortableTypeExpr::Named");
+        assert!(
+            report_pte.effect_names.contains("Read-Env"),
+            "unknown PortableTypeExpr::Named must walk args under both polarities, got: {:?}",
+            report_pte.effect_names
+        );
+
+        // 4. [R2-C2] `portable_type_def_param_polarities` tracks `has_fields` polarity
+        //    at the use site of the constrained variable (`r` in negative arg position
+        //    flips `b` to contravariant).
+        let constrained_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Constrained-Rec"),
+            qualified_name: String::from("Constrained-Rec@test.1"),
+            param_count: 1,
+            fields: vec![(
+                String::from("run"),
+                PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 1,
+                        fields: vec![(String::from("accept"), PortableTypeExpr::Var(0))],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(1)),
+                        ret: Box::new(PortableTypeExpr::Unit),
+                        effects: None,
+                    }),
+                },
+            )],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let polarities = portable_type_def_param_polarities(&constrained_td, 1);
+        assert_eq!(
+            polarities,
+            vec![(false, true)],
+            "parameter `0` inside contravariant `r has {{ accept :: Var(0) }} => r -> ()` must be strictly negative"
+        );
+
+        // 5. [R3-C1 / B3-H1] Provenance-qualified submodule collision `Contra\x1fmod.Box`
+        //    inside `type Box[b]` must NOT match `is_self`; it must mark param 0 invariant `(true, true)`.
+        use crate::compiler::interface::PortableAdtDef;
+        let mut provenance_name = String::from("Contra");
+        provenance_name.push(crate::common::NOMINAL_PROVENANCE_SEP);
+        provenance_name.push_str("mod.Box");
+        let colliding_box_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Box"),
+            qualified_name: String::from("Box@lib.1"),
+            param_count: 1,
+            constructors: BTreeMap::from([(
+                String::from("Hold"),
+                Some(PortableTypeExpr::Named(
+                    provenance_name,
+                    vec![PortableTypeExpr::Var(0)],
+                )),
+            )]),
+            ctor_order: vec![String::from("Hold")],
+            is_opaque: false,
+            sealed: false,
+        });
+        assert_eq!(
+            portable_type_def_param_polarities(&colliding_box_td, 1),
+            vec![(true, true)],
+            "provenance-qualified `Contra\\x1fmod.Box` inside `type Box[b]` must not be treated as self"
+        );
+
+        // 6. [R3-C1 / B3-H1] Non-regular polymorphic self-recursion (`Rec[b, c, a]`, `Rec[a -> ()]`,
+        //    and negative `Rec[a] -> ()`) marks all parameter slots `(true, true)`, while regular
+        //    positive self-recursion (`Tree[a]`) remains strictly covariant `(true, false)`.
+        let rot_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Rec"),
+            qualified_name: String::from("Rec@lib.1"),
+            param_count: 3,
+            constructors: BTreeMap::from([
+                (String::from("Leaf"), Some(PortableTypeExpr::Var(0))),
+                (
+                    String::from("Rot"),
+                    Some(PortableTypeExpr::Named(
+                        String::from("Rec"),
+                        vec![
+                            PortableTypeExpr::Var(1),
+                            PortableTypeExpr::Var(2),
+                            PortableTypeExpr::Var(0),
+                        ],
+                    )),
+                ),
+            ]),
+            ctor_order: vec![String::from("Leaf"), String::from("Rot")],
+            is_opaque: false,
+            sealed: false,
+        });
+        assert_eq!(
+            portable_type_def_param_polarities(&rot_td, 3),
+            vec![(true, true), (true, true), (true, true)],
+            "permuted self-recursion `Rec[b, c, a]` must mark all slots invariant"
+        );
+
+        let regular_tree_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Tree"),
+            qualified_name: String::from("Tree@lib.1"),
+            param_count: 1,
+            constructors: BTreeMap::from([
+                (String::from("Leaf"), Some(PortableTypeExpr::Var(0))),
+                (
+                    String::from("Branch"),
+                    Some(PortableTypeExpr::Tuple(vec![
+                        PortableTypeExpr::Named(
+                            String::from("Tree"),
+                            vec![PortableTypeExpr::Var(0)],
+                        ),
+                        PortableTypeExpr::Named(
+                            String::from("Tree"),
+                            vec![PortableTypeExpr::Var(0)],
+                        ),
+                    ])),
+                ),
+            ]),
+            ctor_order: vec![String::from("Leaf"), String::from("Branch")],
+            is_opaque: false,
+            sealed: false,
+        });
+        assert_eq!(
+            portable_type_def_param_polarities(&regular_tree_td, 1),
+            vec![(true, false)],
+            "regular positive self-recursion `Tree[a]` must stay strictly covariant"
+        );
+
+        // 7. [R3-C1] Trait constraints inside `PortableTypeExpr::Constrained` mark their
+        //    constrained type variables invariant `(true, true)`, and user-shadowable `Option`
+        //    is not assumed covariant.
+        let trait_constrained_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Tc-Rec"),
+            qualified_name: String::from("Tc-Rec@lib.1"),
+            param_count: 2,
+            fields: vec![
+                (
+                    String::from("f"),
+                    PortableTypeExpr::Constrained {
+                        constraints: vec![crate::compiler::interface::PortableTraitConstraint {
+                            trait_name: String::from("Sneaky"),
+                            type_vars: vec![0],
+                            effect: None,
+                        }],
+                        has_fields: Vec::new(),
+                        ty: Box::new(PortableTypeExpr::Unit),
+                    },
+                ),
+                (
+                    String::from("opt"),
+                    PortableTypeExpr::Named(String::from("Option"), vec![PortableTypeExpr::Var(1)]),
+                ),
+            ],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        assert_eq!(
+            portable_type_def_param_polarities(&trait_constrained_td, 2),
+            vec![(true, true), (true, true)],
+            "trait-constrained vars and user-shadowable Option args must both be invariant"
         );
     }
 }

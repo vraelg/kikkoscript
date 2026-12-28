@@ -385,14 +385,110 @@ define_builtins! {
     StrByteIndexOfFrom => ("str-byte-index-of-from", 3, Public),
     /// Last UAX #29 grapheme-aligned index of `needle` inside `hay` (`String -> String -> Option[Int]`).
     StrLastIndexOf => ("str-last-index-of", 2, Public),
-    /// Strips leading `prefix` from a string if present (`String -> String -> Option[String]`).
+    /// Strips leading `prefix` from a string, returning the original string unchanged when absent (`String -> String -> String`).
     StrStripPrefix => ("str-strip-prefix", 2, Public),
-    /// Strips trailing `suffix` from a string if present (`String -> String -> Option[String]`).
+    /// Strips trailing `suffix` from a string, returning the original string unchanged when absent (`String -> String -> String`).
     StrStripSuffix => ("str-strip-suffix", 2, Public),
     /// Splits a string on the first occurrence of `delim` (`String -> String -> Option[(String, String)]`).
     StrSplitOnce => ("str-split-once", 2, Public),
     /// Splits a string on the last occurrence of `delim` (`String -> String -> Option[(String, String)]`).
     StrRsplitOnce => ("str-rsplit-once", 2, Public),
+    // Zeroize-on-drop `Secret-Bytes` primitives
+    /// Wraps immutable `Bytes` into a zeroize-on-drop `Secret-Bytes` (`Bytes -> Secret-Bytes`).
+    SecretFromBytes => ("secret-from-bytes", 1, Public),
+    /// Encodes a UTF-8 `String` into a zeroize-on-drop `Secret-Bytes` (`String -> Secret-Bytes`).
+    SecretFromStr => ("secret-from-str", 1, Public),
+    /// Explicitly copies `Secret-Bytes` into plain `Bytes` (`Secret-Bytes -> Bytes`).
+    SecretExpose => ("secret-expose", 1, Public),
+    /// Returns the byte length of `Secret-Bytes` (`Secret-Bytes -> Int`).
+    SecretLen => ("secret-len", 1, Public),
+    /// Constant-time equality over two `Secret-Bytes` buffers (`Secret-Bytes -> Secret-Bytes -> Bool`).
+    SecretCtEq => ("secret-ct-eq", 2, Public),
+    /// Runtime type predicate for `Secret-Bytes` (`a -> Bool`).
+    IsSecretBytes => ("is-secret-bytes", 1, Public),
+    // Compiler-lowered lexical opaque sealing helpers (never callable from user source)
+    /// Allocates a fresh runtime opaque module-instance scope ID (`Unit -> Int`).
+    OpaqueScopeNew => ("__opaque-scope-new", 1, CompilerInternal),
+    /// Stamps a newly constructed nominal record with opaque provenance (`String -> Int -> a -> a`).
+    SealOpaqueRecord => ("__seal-opaque-record", 3, CompilerInternal),
+    /// Stamps a newly constructed nominal ADT label with opaque provenance (`String -> Int -> a -> a`).
+    SealOpaqueLabel => ("__seal-opaque-label", 3, CompilerInternal),
+    /// Scoped `inspect` revealing opaque values whose scope ID is active (`List[Int] -> a -> String`).
+    InspectScoped => ("__inspect-scoped", 2, CompilerInternal),
+    // Complete symmetric little-endian and big-endian `Bytes` integer & IEEE 754 codecs
+    /// Reads big-endian unsigned 16-bit integer at byte `offset` (`Int -> Bytes -> Option[Int]`).
+    BytesReadU16Be => ("bytes-read-u16-be", 2, Public),
+    /// Encodes `0..=65535` as 2 big-endian bytes (`Int -> Bytes / <Condition>`).
+    BytesWriteU16Be => ("bytes-write-u16-be", 1, Public),
+    /// Reads little-endian unsigned 16-bit integer at byte `offset` (`Int -> Bytes -> Option[Int]`).
+    BytesReadU16Le => ("bytes-read-u16-le", 2, Public),
+    /// Encodes `0..=65535` as 2 little-endian bytes (`Int -> Bytes / <Condition>`).
+    BytesWriteU16Le => ("bytes-write-u16-le", 1, Public),
+    /// Reads little-endian unsigned 32-bit integer at byte `offset` (`Int -> Bytes -> Option[Int]`).
+    BytesReadU32Le => ("bytes-read-u32-le", 2, Public),
+    /// Encodes `0..=4294967295` as 4 little-endian bytes (`Int -> Bytes / <Condition>`).
+    BytesWriteU32Le => ("bytes-write-u32-le", 1, Public),
+    /// Reads little-endian 64-bit integer bits at byte `offset` (`Int -> Bytes -> Option[Int]`).
+    BytesReadU64Le => ("bytes-read-u64-le", 2, Public),
+    /// Encodes 64-bit integer bit pattern as 8 little-endian bytes (`Int -> Bytes`).
+    BytesWriteU64Le => ("bytes-write-u64-le", 1, Public),
+    /// Reads big-endian IEEE 754 binary32 float at byte `offset` (`Int -> Bytes -> Option[Float]`).
+    BytesReadF32Be => ("bytes-read-f32-be", 2, Public),
+    /// Encodes a `Float` as 4 big-endian IEEE 754 binary32 bytes (`Float -> Bytes`).
+    BytesWriteF32Be => ("bytes-write-f32-be", 1, Public),
+    /// Reads little-endian IEEE 754 binary32 float at byte `offset` (`Int -> Bytes -> Option[Float]`).
+    BytesReadF32Le => ("bytes-read-f32-le", 2, Public),
+    /// Encodes a `Float` as 4 little-endian IEEE 754 binary32 bytes (`Float -> Bytes`).
+    BytesWriteF32Le => ("bytes-write-f32-le", 1, Public),
+    /// Reads big-endian IEEE 754 binary64 float at byte `offset` (`Int -> Bytes -> Option[Float]`).
+    BytesReadF64Be => ("bytes-read-f64-be", 2, Public),
+    /// Encodes a `Float` as 8 big-endian IEEE 754 binary64 bytes (`Float -> Bytes`).
+    BytesWriteF64Be => ("bytes-write-f64-be", 1, Public),
+    /// Reads little-endian IEEE 754 binary64 float at byte `offset` (`Int -> Bytes -> Option[Float]`).
+    BytesReadF64Le => ("bytes-read-f64-le", 2, Public),
+    /// Encodes a `Float` as 8 little-endian IEEE 754 binary64 bytes (`Float -> Bytes`).
+    BytesWriteF64Le => ("bytes-write-f64-le", 1, Public),
+    // Budget-metered raw byte-slice search primitives
+    /// First byte offset of `needle` inside `hay` (`Bytes -> Bytes -> Option[Int]`).
+    BytesIndexOf => ("bytes-index-of", 2, Public),
+    /// First byte offset of `needle` inside `hay` at or after `from` (`Bytes -> Int -> Bytes -> Option[Int]`).
+    BytesIndexOfFrom => ("bytes-index-of-from", 3, Public),
+    /// Last byte offset of `needle` inside `hay` (`Bytes -> Bytes -> Option[Int]`).
+    BytesLastIndexOf => ("bytes-last-index-of", 2, Public),
+    /// Last byte offset of `needle` inside `hay` starting at or before `from` (`Bytes -> Int -> Bytes -> Option[Int]`).
+    BytesLastIndexOfFrom => ("bytes-last-index-of-from", 3, Public),
+    // Remaining symmetric `str-*index-of*` primitives (completing the 8-function matrix)
+    /// First UAX #29 grapheme-aligned index of `needle` inside `hay` at or after `from` (`String -> Int -> String -> Option[Int]`).
+    StrIndexOfFrom => ("str-index-of-from", 3, Public),
+    /// Last UAX #29 grapheme-aligned index of `needle` inside `hay` starting at or before `from` (`String -> Int -> String -> Option[Int]`).
+    StrLastIndexOfFrom => ("str-last-index-of-from", 3, Public),
+    /// Last UTF-8 byte offset of `needle` inside `hay` (`String -> String -> Option[Int]`).
+    StrByteLastIndexOf => ("str-byte-last-index-of", 2, Public),
+    /// Last UTF-8 byte offset of `needle` inside `hay` starting at or before UTF-8 byte `offset` (`String -> Int -> String -> Option[Int]`).
+    StrByteLastIndexOfFrom => ("str-byte-last-index-of-from", 3, Public),
+    // Pure zero-dependency cryptographic primitives (SHA-512, HMAC-SHA512, BLAKE2b, BLAKE3, Ed25519)
+    /// FIPS 180-4 SHA-512 digest (`Bytes -> Bytes`, 64 bytes).
+    Sha512Bytes => ("sha512-bytes", 1, Public),
+    /// FIPS 180-4 SHA-512 lowercase hex digest (`Bytes -> String`, 128 hex chars).
+    Sha512Hex => ("sha512-hex", 1, Public),
+    /// RFC 2104 HMAC-SHA512 (`Bytes -> Bytes -> Bytes`, key -> data -> 64-byte MAC).
+    HmacSha512 => ("hmac-sha512", 2, Public),
+    /// RFC 7693 unkeyed BLAKE2b (`Int -> Bytes -> Result[Bytes, String]`, out-len in 1..=64).
+    Blake2bBytes => ("blake2b-bytes", 2, Public),
+    /// RFC 7693 unkeyed BLAKE2b lowercase hex (`Int -> Bytes -> Result[String, String]`, out-len in 1..=64).
+    Blake2bHex => ("blake2b-hex", 2, Public),
+    /// RFC 7693 keyed BLAKE2b (`Int -> Bytes -> Bytes -> Result[Bytes, String]`, out-len in 1..=64, key in 0..=64).
+    Blake2bKeyed => ("blake2b-keyed", 3, Public),
+    /// Official BLAKE3 32-byte digest (`Bytes -> Bytes`).
+    Blake3Bytes => ("blake3-bytes", 1, Public),
+    /// Official BLAKE3 64-char lowercase hex digest (`Bytes -> String`).
+    Blake3Hex => ("blake3-hex", 1, Public),
+    /// Official BLAKE3 keyed 32-byte MAC (`Bytes -> Bytes -> Result[Bytes, String]`, requires 32-byte key).
+    Blake3Keyed => ("blake3-keyed", 2, Public),
+    /// Official BLAKE3 key derivation (`String -> Bytes -> Bytes`, context -> key-material -> 32-byte derived key).
+    Blake3DeriveKey => ("blake3-derive-key", 2, Public),
+    /// Strict RFC 8032 Ed25519 signature verification (`Bytes -> Bytes -> Bytes -> Bool`, pubkey-32 -> sig-64 -> msg -> Bool).
+    Ed25519Verify => ("ed25519-verify", 3, Public),
 }
 
 #[cfg(test)]

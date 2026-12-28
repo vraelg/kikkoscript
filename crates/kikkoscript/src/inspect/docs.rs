@@ -516,6 +516,7 @@ pub(super) fn format_sig_hover(name: &str, detail: &str, doc: Option<&str>) -> S
         || detail.starts_with("record ")
         || detail.starts_with("opaque record ")
         || detail.starts_with("trait ")
+        || detail.starts_with("effect ")
     {
         if detail == "macro" {
             format!("```kk\nmacro {}\n```", name)

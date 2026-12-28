@@ -2,7 +2,7 @@
 ;;;; `defer`-unwinding exit effects (`std.io`).
 ;;;;
 ;;;; Import with `use std.io.{..}` or
-;;;; `use std.io.{ print, println, eprint, eprintln, flush, read-line, read-stdin, read-stdin-bytes, read-password, is-tty, exit, with-io-buffer }`.
+;;;; `use std.io.{ print, println, eprint, eprintln, flush, read-line, read-stdin, read-stdin-bytes, read-password, read-password-secret, is-tty, exit, with-io-buffer }`.
 ;;;; Lazily loaded when a script references `std.io` or its stream/exit effects.
 
 effect Write
@@ -12,6 +12,7 @@ effect Read-Line
 effect Read-Stdin
 effect Read-Stdin-Bytes
 effect Read-Password
+effect Read-Password-Secret
 effect Is-Tty
 effect Exit
 
@@ -20,7 +21,7 @@ std = mod do
     io = mod do
         @pub {
             print, println, eprint, eprintln, flush,
-            read-line, read-stdin, read-stdin-bytes, read-password,
+            read-line, read-stdin, read-stdin-bytes, read-password, read-password-secret,
             is-tty, exit, with-io-buffer,
         }
 
@@ -61,6 +62,13 @@ std = mod do
         ;;; `Err msg` if stdin is not a TTY or exceeds the host byte cap).
         read-password :: String -> Result[Option[String], String] can Read-Password
         read-password = prompt -> Read-Password prompt
+
+        ;;; Reads a password or passphrase from an interactive terminal with echo
+        ;;; disabled directly into a zeroize-on-drop `Secret-Bytes` buffer,
+        ;;; writing `prompt` to standard error (`Ok None` on EOF, `Err msg` if
+        ;;; stdin is not a TTY or exceeds the host byte cap).
+        read-password-secret :: String -> Result[Option[Secret-Bytes], String] can Read-Password-Secret
+        read-password-secret = prompt -> Read-Password-Secret prompt
 
         ;;; Returns `true` if `:stdin`, `:stdout`, or `:stderr` is attached to an interactive TTY.
         is-tty :: Keyword -> Bool can Is-Tty
@@ -107,6 +115,14 @@ std = mod do
                         match lines do
                             | [] -> (k.resume (Ok None)) ([], out, err2)
                             | [head, ..tail] -> (k.resume (Ok (Some head))) (tail, out, err2)
+                        end
+                    end
+                    | Read-Password-Secret prompt -> state -> do
+                        (lines, out, err) = state
+                        err2 = err ~ prompt
+                        match lines do
+                            | [] -> (k.resume (Ok None)) ([], out, err2)
+                            | [head, ..tail] -> (k.resume (Ok (Some (secret-from-str head)))) (tail, out, err2)
                         end
                     end
                     | Is-Tty _ -> state -> (k.resume false) state

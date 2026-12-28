@@ -213,6 +213,8 @@ pub(crate) fn discover_single_file_package_context(
     allow_fetch: bool,
     locked: bool,
     force_include_dev: bool,
+    cache_dir: Option<&Path>,
+    allow_env_cache_dir: bool,
 ) -> Result<Option<SingleFilePackageContext>, String> {
     let clean_file = crate::manifest::strip_trailing_slashes(file_path);
     let ws_ctx = if let Some(pkg_dir) = explicit_pkg_dir {
@@ -263,6 +265,8 @@ pub(crate) fn discover_single_file_package_context(
         locked,
         verify_lock_if_present: true,
         include_dev,
+        cache_dir: cache_dir.map(Path::to_path_buf),
+        allow_env_cache_dir,
     };
 
     let empty = BTreeMap::new();
@@ -379,6 +383,8 @@ pub(crate) fn load_candidate_sibling_modules(
                 locked: false,
                 verify_lock_if_present: true,
                 include_dev: false,
+                cache_dir: None,
+                allow_env_cache_dir: true,
             };
             if let Ok(ws_cands) = load_workspace_member_candidates_with_overrides(
                 &ws_ctx,
@@ -594,6 +600,8 @@ pub fn generate_markdown_with_package(
                 locked: false,
                 verify_lock_if_present: true,
                 include_dev: false,
+                cache_dir: None,
+                allow_env_cache_dir: true,
             };
             let empty_overrides = BTreeMap::new();
             let cands = if path_meta.is_dir() {
@@ -832,8 +840,8 @@ double = n -> n * 2
             md
         );
         assert!(
-            md.contains("opaque record Port = { value :: Int } where"),
-            "missing opaque record signature:\n{}",
+            md.contains("opaque record Port") && !md.contains("value :: Int"),
+            "opaque record must render only its public header without leaking private fields:\n{}",
             md
         );
         assert!(

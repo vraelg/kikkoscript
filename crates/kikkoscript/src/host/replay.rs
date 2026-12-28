@@ -33,6 +33,15 @@ impl<'a> Host<'a> {
                 divergence.get_or_insert_with(|| msg.clone());
                 return Some(Err(msg));
             };
+            if expected.redacted {
+                let msg = format!(
+                    "Cannot replay redacted sensitive effect `{}` at event #{} from a redacted EffectTrace",
+                    expected.name,
+                    cursor
+                );
+                divergence.get_or_insert_with(|| msg.clone());
+                return Some(Err(msg));
+            }
             if expected.name != actual_name
                 || expected.is_condition != effect.is_condition()
                 || expected.is_warning != effect.is_warning()
@@ -401,6 +410,7 @@ pub(super) fn is_primitive_scalar(d: &Data) -> bool {
             | Data::String(_)
             | Data::Keyword(_)
             | Data::Bytes(_)
+            | Data::SecretBytes(_)
             | Data::Rat(_)
             | Data::FloatArray(_)
             | Data::Builtin(_)
@@ -445,6 +455,7 @@ pub(super) fn freeze_replay_data(
         BuildRecord {
             id: Option<(u8, usize, usize)>,
             keys: Vec<String>,
+            opaque: Option<crate::common::OpaqueTag>,
         },
         BuildMap {
             id: Option<(u8, usize, usize)>,
@@ -457,6 +468,7 @@ pub(super) fn freeze_replay_data(
         BuildLabel {
             id: Option<(u8, usize, usize)>,
             tag: String,
+            opaque: Option<crate::common::OpaqueTag>,
         },
         BuildPartialBuiltin {
             id: Option<(u8, usize, usize)>,
@@ -591,13 +603,14 @@ pub(super) fn freeze_replay_data(
                                 }
                             }
                             Data::Record(r) => {
+                                let opaque = r.opaque().cloned();
                                 let mut keys = Vec::with_capacity(r.len());
                                 let mut vals = Vec::with_capacity(r.len());
                                 for (k, v) in r.iter() {
                                     keys.push(k.clone());
                                     vals.push(v.clone());
                                 }
-                                work.push(Frame::BuildRecord { id, keys });
+                                work.push(Frame::BuildRecord { id, keys, opaque });
                                 for v in vals.into_iter().rev() {
                                     work.push(Frame::Visit(v));
                                 }
@@ -621,9 +634,10 @@ pub(super) fn freeze_replay_data(
                                 }
                             }
                             Data::Label(l) => {
+                                let opaque = l.opaque().cloned();
                                 let tag = l.0.clone();
                                 let inner = l.1.clone();
-                                work.push(Frame::BuildLabel { id, tag });
+                                work.push(Frame::BuildLabel { id, tag, opaque });
                                 work.push(Frame::Visit(inner));
                             }
                             Data::PartialBuiltin(pb) => {
@@ -656,10 +670,13 @@ pub(super) fn freeze_replay_data(
                         }
                         results.push(built);
                     }
-                    Frame::BuildRecord { id, keys } => {
+                    Frame::BuildRecord { id, keys, opaque } => {
                         let start = results.len() - keys.len();
                         let vals = results.split_off(start);
-                        let built = Data::record(keys.into_iter().zip(vals).collect());
+                        let mut rec =
+                            crate::common::RecordData::from_btree_map(keys.into_iter().zip(vals).collect());
+                        rec.set_opaque(opaque);
+                        let built = Data::Record(Arc::new(rec));
                         if let Some(key) = id {
                             self.memo.insert(key, built.clone());
                         }
@@ -688,9 +705,12 @@ pub(super) fn freeze_replay_data(
                         }
                         results.push(built);
                     }
-                    Frame::BuildLabel { id, tag } => {
+                    Frame::BuildLabel { id, tag, opaque } => {
                         let inner = results.pop().unwrap_or(Data::Unit);
-                        let built = Data::label(tag, inner);
+                        let built = match opaque {
+                            Some(op) => Data::label_opaque(tag, inner, op),
+                            None => Data::label(tag, inner),
+                        };
                         if let Some(key) = id {
                             self.memo.insert(key, built.clone());
                         }

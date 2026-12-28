@@ -131,6 +131,13 @@ record Dir-Rename-Req = {
     to :: String,
 }
 
+;;; Options record for `exec-proc-batch-opts`
+;;; (override selectively via `Batch-Opts { ..default-batch-opts, fail-fast = true }`).
+record Batch-Opts = {
+    max-concurrency :: Int,
+    fail-fast :: Bool,
+}
+
 ;;; Single entry returned by `dir-walk-entries`, pairing a relative POSIX path
 ;;; with its symlink-safe `Fs-Stat` metadata captured during traversal.
 record Dir-Walk-Entry = {
@@ -140,11 +147,12 @@ record Dir-Walk-Entry = {
 
 effect Exec-Proc
 effect Exec-Proc-Batch
+effect Exec-Proc-Batch-Opts
 effect Exec-Shell
 effect Exec
 effect Exec-Interactive
 effect Read-Env
-effect Read-Environ
+effect Read-All-Env
 effect Clock-Now
 effect Clock-Monotonic
 effect Clock-Sleep
@@ -181,6 +189,7 @@ effect Dir-Downgrade-Ro
 effect Dir-Stat
 effect Dir-Walk-Entries
 effect Dir-Sha256-Hex
+effect Dir-Sha256-Bytes
 effect Dir-Remove-Temp
 
 std = mod do
@@ -188,14 +197,14 @@ std = mod do
     os = mod do
         @pub {
             cmd, cmd-in,
-            default-proc, default-interactive-proc,
-            exec-proc, exec-proc-batch, exec-shell, exec, exec-interactive,
-            env, environ, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
+            default-proc, default-interactive-proc, default-batch-opts,
+            exec-proc, exec-proc-batch, exec-proc-batch-opts, exec-shell, exec, exec-interactive,
+            env, env-all, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
             args, pid, cwd, which,
-            read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir,
+            read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir, with-temp-dir,
             dir-cap, dir-caps, dir-open-sub, dir-downgrade-ro,
             dir-path, dir-read-file, dir-read-bytes,
-            dir-sha256-hex,
+            dir-sha256-hex, dir-sha256-bytes,
             default-write-opts, dir-write-bytes, dir-write-bytes-opts,
             dir-write-file, dir-write-file-opts,
             dir-lstat, dir-stat, dir-list, dir-walk, dir-walk-entries,
@@ -382,6 +391,15 @@ std = mod do
             env = None,
         }
 
+        ;;; Default subprocess batch options (`max-concurrency = 4`,
+        ;;; `fail-fast = false`; override selectively via
+        ;;; `Batch-Opts { ..default-batch-opts, fail-fast = true }`).
+        default-batch-opts :: Batch-Opts
+        default-batch-opts = Batch-Opts {
+            max-concurrency = 4,
+            fail-fast = false,
+        }
+
         ;;; Runs a shell-free subprocess directly via `argv` (zero `/bin/sh -c`),
         ;;; with optional `cwd`, raw binary `stdin`, clean `env_clear()` by
         ;;; default, and optional per-call `timeout-ms`. Non-zero exit codes
@@ -396,6 +414,14 @@ std = mod do
         ;;; as `exec-proc` while preserving exact input order.
         exec-proc-batch :: Int -> List[Proc-Req] -> List[Result[Proc-Output, Proc-Error]] can Exec-Proc-Batch
         exec-proc-batch = max-par reqs -> Exec-Proc-Batch (max-par, reqs)
+
+        ;;; Runs a batch of shell-free subprocesses concurrently honoring
+        ;;; `Batch-Opts` (`max-concurrency` clamped to the host parallel thread
+        ;;; cap, and optional `fail-fast` cancelling in-flight and queued
+        ;;; requests on the first error, non-zero exit code, or signal while
+        ;;; preserving 1-to-1 input order).
+        exec-proc-batch-opts :: Batch-Opts -> List[Proc-Req] -> List[Result[Proc-Output, Proc-Error]] can Exec-Proc-Batch-Opts
+        exec-proc-batch-opts = opts reqs -> Exec-Proc-Batch-Opts (opts, reqs)
 
         ;;; Runs a command via the host's explicit `Exec-Shell` handler (denied by default).
         exec-shell :: String -> String can Exec-Shell
@@ -414,9 +440,9 @@ std = mod do
         env :: String -> Option[String] can Read-Env
         env = key -> Read-Env key
 
-        ;;; Returns the host's allowlisted environment variable map via `Read-Environ`.
-        environ :: () -> Map[String, String] can Read-Environ
-        environ = () -> Read-Environ ()
+        ;;; Returns the host's allowlisted environment variable map via `Read-All-Env`.
+        env-all :: () -> Map[String, String] can Read-All-Env
+        env-all = () -> Read-All-Env ()
 
         ;;; Queries Unix epoch wall-clock time in milliseconds via `Clock-Now`.
         clock-now :: () -> Int can Clock-Now
@@ -619,6 +645,18 @@ std = mod do
         dir-remove-temp :: Dir-Cap -> Result[(), String] can Dir-Remove-Temp
         dir-remove-temp = dir -> Dir-Remove-Temp dir
 
+        ;;; Creates a `0o700` staging directory via `mktemp-dir`, passes
+        ;;; `Mktemp-Dir { path, dir }` to `f`, and unconditionally removes the
+        ;;; directory and revokes its `Dir-Cap` via `defer` on return or unwind.
+        with-temp-dir :: String -> (Mktemp-Dir -> a can e) -> Result[a, String] can (Fs-Mktemp-Dir, Dir-Remove-Temp, ..e)
+        with-temp-dir = prefix f -> match mktemp-dir prefix do
+            | Err msg -> Err msg
+            | Ok tmp -> do
+                defer do _ = dir-remove-temp tmp.dir end
+                Ok (f tmp)
+            end
+        end
+
         ;;; Creates a symbolic link at `link-path` pointing to `target` inside a
         ;;; writable jailed `Dir-Cap`.
         dir-symlink :: Dir-Cap -> String -> String -> Result[(), String] can Dir-Symlink
@@ -674,5 +712,12 @@ std = mod do
         ;;; (rejecting symlinks, FIFOs, devices, and path escapes).
         dir-sha256-hex :: Dir-Cap -> String -> Result[String, String] can Dir-Sha256-Hex
         dir-sha256-hex = dir path -> Dir-Sha256-Hex (Dir-Path { dir = dir, path = path })
+
+        ;;; Computes the raw 32-byte FIPS 180-4 SHA-256 digest of a regular file
+        ;;; inside a jailed `Dir-Cap` by streaming 64 KiB chunks without loading
+        ;;; the file into VM heap memory (rejecting symlinks, FIFOs, devices,
+        ;;; and path escapes).
+        dir-sha256-bytes :: Dir-Cap -> String -> Result[Bytes, String] can Dir-Sha256-Bytes
+        dir-sha256-bytes = dir path -> Dir-Sha256-Bytes (Dir-Path { dir = dir, path = path })
     end
 end

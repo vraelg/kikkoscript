@@ -72,12 +72,25 @@ fn wrap_forward_exported_contracts(
             Base::Block(stmts) => {
                 let mut block_contracts: Vec<(usize, UniqueSymbol, bool)> = Vec::new();
                 for (idx, stmt) in stmts.iter().enumerate() {
-                    if let SST::Base(Base::Assign(pat, _)) = &stmt.item {
-                        if let Pattern::Symbol(sym) = pat.item {
-                            if contract_defs.contains_key(&sym) {
-                                block_contracts.push((idx, sym, false));
+                    let found_sym = match &stmt.item {
+                        SST::Base(Base::Assign(pat, _)) => match pat.item {
+                            Pattern::Symbol(sym) if contract_defs.contains_key(&sym) => Some(sym),
+                            _ => None,
+                        },
+                        SST::Base(Base::Block(inner)) => inner.iter().find_map(|s| {
+                            if let SST::Base(Base::Assign(pat, _)) = &s.item {
+                                if let Pattern::Symbol(sym) = pat.item {
+                                    if contract_defs.contains_key(&sym) {
+                                        return Some(sym);
+                                    }
+                                }
                             }
-                        }
+                            None
+                        }),
+                        _ => None,
+                    };
+                    if let Some(sym) = found_sym {
+                        block_contracts.push((idx, sym, false));
                     }
                 }
                 if block_contracts.is_empty() {
@@ -872,16 +885,30 @@ fn rewrite_type_decl(
             )
         }
         TypeDeclBody::Record {
-            contract: Some(c), ..
+            fields,
+            contract: Some(c),
         } => {
             let pred_rewritten = rewrite_sst(*c.predicate, plan, next_sym);
-            Spanned::new(
+            let assign_stmt = Spanned::new(
                 SST::Base(Base::assign(
                     Spanned::new(Pattern::Symbol(c.check_sym), span.clone()),
                     pred_rewritten,
                 )),
-                span,
-            )
+                span.clone(),
+            );
+            let marker = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(crate::construct::tree::TypeDecl {
+                    name: td.name,
+                    params: td.params,
+                    is_opaque: td.is_opaque,
+                    body: TypeDeclBody::Record {
+                        fields,
+                        contract: None,
+                    },
+                }))),
+                span.clone(),
+            );
+            Spanned::new(SST::Base(Base::Block(vec![marker, assign_stmt])), span)
         }
         other => Spanned::new(
             SST::Base(Base::TypeDecl(Box::new(crate::construct::tree::TypeDecl {
@@ -1475,10 +1502,31 @@ fn rewrite_sst_base(
         Base::Assign(pat, rhs) => rewrite_assign(*pat, *rhs, plan, next_sym, span),
         Base::Symbol(sym) => rewrite_symbol(sym, plan, span),
         Base::Field(rec, field) => rewrite_field(*rec, field, plan, next_sym, span),
-        Base::Block(xs) => Spanned::new(
-            SST::Base(Base::Block(rewrite_vec(xs, plan, next_sym))),
-            span,
-        ),
+        Base::Block(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for stmt in xs {
+                let is_contracted_record = matches!(
+                    &stmt.item,
+                    SST::Base(Base::TypeDecl(td))
+                        if matches!(
+                            &td.body,
+                            TypeDeclBody::Record {
+                                contract: Some(_),
+                                ..
+                            }
+                        )
+                );
+                let mut rewritten = rewrite_sst(stmt, plan, next_sym);
+                if is_contracted_record {
+                    if let SST::Base(Base::Block(ref mut inner)) = rewritten.item {
+                        out.extend(core::mem::take(inner));
+                        continue;
+                    }
+                }
+                out.push(rewritten);
+            }
+            Spanned::new(SST::Base(Base::Block(out)), span)
+        }
         Base::Tuple(xs) => Spanned::new(
             SST::Base(Base::Tuple(rewrite_vec(xs, plan, next_sym))),
             span,

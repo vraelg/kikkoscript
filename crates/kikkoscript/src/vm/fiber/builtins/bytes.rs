@@ -9,14 +9,51 @@ use crate::{
 
 use super::{
     helpers::{
-        expect_bytes, expect_int, expect_str_ref, expect_tuple2, expect_tuple3, simple_condition,
-        type_err,
+        expect_bytes, expect_float, expect_int, expect_secret_bytes, expect_str_ref,
+        expect_tuple2, expect_tuple3, simple_condition, type_err,
     },
     BuiltinOutcome,
 };
 use crate::vm::fiber::Fiber;
 
 impl Fiber {
+    /// Budget-metered O(N + M) forward or reverse byte-slice search using
+    /// Two-Way search from `kikkoscript-common`.
+    fn find_bytes_slice_budgeted(
+        &mut self,
+        hay: &[u8],
+        needle: &[u8],
+        reverse: bool,
+        op: &str,
+        span: &Span,
+    ) -> Result<Option<usize>, Trace> {
+        if self.remaining_step_budget().is_some() {
+            let (_, init_budget) = self.take_op_step_budget(usize::MAX);
+            let mut budget = init_budget;
+            let res = if reverse {
+                crate::common::unicode::grapheme::rfind_bytes_budgeted(hay, needle, &mut budget)
+            } else {
+                crate::common::unicode::grapheme::find_bytes_budgeted(hay, needle, &mut budget)
+            };
+            self.commit_op_step_budget(init_budget, budget);
+            match res {
+                Ok(found) => Ok(found),
+                Err(_) => Err(Trace::error(
+                    "Budget",
+                    &format!("`{}` exceeded VM step budget", op),
+                    vec![span.clone()],
+                )),
+            }
+        } else {
+            let mut unlimited = usize::MAX;
+            let res = if reverse {
+                crate::common::unicode::grapheme::rfind_bytes_budgeted(hay, needle, &mut unlimited)
+            } else {
+                crate::common::unicode::grapheme::find_bytes_budgeted(hay, needle, &mut unlimited)
+            };
+            Ok(res.expect("unlimited byte search cannot exceed budget"))
+        }
+    }
     pub(super) fn call_builtin_bytes(
         &mut self,
         builtin: Builtin,
@@ -205,13 +242,7 @@ impl Fiber {
                 let buf = expect_bytes(span, arg, "bytes-to-hex")?;
                 self.charge_work_steps(buf.len())?;
                 self.charge_bytes(buf.len().saturating_mul(2))?;
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let mut out = String::with_capacity(buf.len().saturating_mul(2));
-                for &b in buf.iter() {
-                    out.push(HEX[(b >> 4) as usize] as char);
-                    out.push(HEX[(b & 0x0f) as usize] as char);
-                }
-                Ok(BuiltinOutcome::Value(Data::string(out)))
+                Ok(BuiltinOutcome::Value(Data::string(encode_hex_lower(&buf))))
             }
             Builtin::Base64Encode => {
                 let buf = expect_bytes(span, arg, "base64-encode")?;
@@ -302,42 +333,92 @@ impl Fiber {
                 }
                 Ok(BuiltinOutcome::Value(Data::label("Ok", Data::bytes(out))))
             }
-            Builtin::BytesReadU32Be => {
-                let (off_data, b_data) = expect_tuple2(span, arg, "bytes-read-u32-be")?;
-                let off = expect_int(span, off_data, "bytes-read-u32-be")?;
-                let buf = expect_bytes(span, b_data, "bytes-read-u32-be")?;
+            Builtin::BytesReadU16Be | Builtin::BytesReadU16Le => {
+                let op = builtin.name();
+                let (off_data, b_data) = expect_tuple2(span, arg, op)?;
+                let off = expect_int(span, off_data, op)?;
+                let buf = expect_bytes(span, b_data, op)?;
                 match usize::try_from(off) {
-                    Ok(o) if o.saturating_add(4) <= buf.len() => {
-                        let v = u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                    Ok(o) if o.checked_add(2).is_some_and(|e| e <= buf.len()) => {
+                        let raw = [buf[o], buf[o + 1]];
+                        let v = if builtin == Builtin::BytesReadU16Be {
+                            u16::from_be_bytes(raw)
+                        } else {
+                            u16::from_le_bytes(raw)
+                        };
                         Ok(BuiltinOutcome::Value(Data::label(
                             "Some",
                             Data::Integer(v as i64),
                         )))
                     }
-                    _ => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
+                    _ => Ok(BuiltinOutcome::Value(Data::none_shared())),
                 }
             }
-            Builtin::BytesWriteU32Be => {
-                let n = expect_int(span, arg, "bytes-write-u32-be")?;
+            Builtin::BytesWriteU16Be | Builtin::BytesWriteU16Le => {
+                let op = builtin.name();
+                let n = expect_int(span, arg, op)?;
+                if !(0..=(u16::MAX as i64)).contains(&n) {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "std/invalid-range",
+                        op,
+                        format!("Value {} is outside unsigned 16-bit range 0..=65535", n),
+                    )));
+                }
+                self.charge_bytes(2)?;
+                let bytes = if builtin == Builtin::BytesWriteU16Be {
+                    (n as u16).to_be_bytes()
+                } else {
+                    (n as u16).to_le_bytes()
+                };
+                Ok(BuiltinOutcome::Value(Data::bytes(bytes.to_vec())))
+            }
+            Builtin::BytesReadU32Be | Builtin::BytesReadU32Le => {
+                let op = builtin.name();
+                let (off_data, b_data) = expect_tuple2(span, arg, op)?;
+                let off = expect_int(span, off_data, op)?;
+                let buf = expect_bytes(span, b_data, op)?;
+                match usize::try_from(off) {
+                    Ok(o) if o.checked_add(4).is_some_and(|e| e <= buf.len()) => {
+                        let raw = [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+                        let v = if builtin == Builtin::BytesReadU32Be {
+                            u32::from_be_bytes(raw)
+                        } else {
+                            u32::from_le_bytes(raw)
+                        };
+                        Ok(BuiltinOutcome::Value(Data::label(
+                            "Some",
+                            Data::Integer(v as i64),
+                        )))
+                    }
+                    _ => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
+            Builtin::BytesWriteU32Be | Builtin::BytesWriteU32Le => {
+                let op = builtin.name();
+                let n = expect_int(span, arg, op)?;
                 if !(0..=(u32::MAX as i64)).contains(&n) {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
                         "std/invalid-range",
-                        "bytes-write-u32-be",
+                        op,
                         format!("Value {} is outside unsigned 32-bit range 0..=4294967295", n),
                     )));
                 }
                 self.charge_bytes(4)?;
-                Ok(BuiltinOutcome::Value(Data::bytes(
-                    (n as u32).to_be_bytes().to_vec(),
-                )))
+                let bytes = if builtin == Builtin::BytesWriteU32Be {
+                    (n as u32).to_be_bytes()
+                } else {
+                    (n as u32).to_le_bytes()
+                };
+                Ok(BuiltinOutcome::Value(Data::bytes(bytes.to_vec())))
             }
-            Builtin::BytesReadU64Be => {
-                let (off_data, b_data) = expect_tuple2(span, arg, "bytes-read-u64-be")?;
-                let off = expect_int(span, off_data, "bytes-read-u64-be")?;
-                let buf = expect_bytes(span, b_data, "bytes-read-u64-be")?;
+            Builtin::BytesReadU64Be | Builtin::BytesReadU64Le => {
+                let op = builtin.name();
+                let (off_data, b_data) = expect_tuple2(span, arg, op)?;
+                let off = expect_int(span, off_data, op)?;
+                let buf = expect_bytes(span, b_data, op)?;
                 match usize::try_from(off) {
-                    Ok(o) if o.saturating_add(8) <= buf.len() => {
-                        let v = i64::from_be_bytes([
+                    Ok(o) if o.checked_add(8).is_some_and(|e| e <= buf.len()) => {
+                        let raw = [
                             buf[o],
                             buf[o + 1],
                             buf[o + 2],
@@ -346,16 +427,383 @@ impl Fiber {
                             buf[o + 5],
                             buf[o + 6],
                             buf[o + 7],
-                        ]);
+                        ];
+                        let v = if builtin == Builtin::BytesReadU64Be {
+                            i64::from_be_bytes(raw)
+                        } else {
+                            i64::from_le_bytes(raw)
+                        };
                         Ok(BuiltinOutcome::Value(Data::label("Some", Data::Integer(v))))
                     }
-                    _ => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
+                    _ => Ok(BuiltinOutcome::Value(Data::none_shared())),
                 }
             }
-            Builtin::BytesWriteU64Be => {
-                let n = expect_int(span, arg, "bytes-write-u64-be")?;
+            Builtin::BytesWriteU64Be | Builtin::BytesWriteU64Le => {
+                let op = builtin.name();
+                let n = expect_int(span, arg, op)?;
                 self.charge_bytes(8)?;
-                Ok(BuiltinOutcome::Value(Data::bytes(n.to_be_bytes().to_vec())))
+                let bytes = if builtin == Builtin::BytesWriteU64Be {
+                    n.to_be_bytes()
+                } else {
+                    n.to_le_bytes()
+                };
+                Ok(BuiltinOutcome::Value(Data::bytes(bytes.to_vec())))
+            }
+            Builtin::BytesReadF32Be | Builtin::BytesReadF32Le => {
+                let op = builtin.name();
+                let (off_data, b_data) = expect_tuple2(span, arg, op)?;
+                let off = expect_int(span, off_data, op)?;
+                let buf = expect_bytes(span, b_data, op)?;
+                match usize::try_from(off) {
+                    Ok(o) if o.checked_add(4).is_some_and(|e| e <= buf.len()) => {
+                        let raw = [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+                        let v = if builtin == Builtin::BytesReadF32Be {
+                            f32::from_be_bytes(raw)
+                        } else {
+                            f32::from_le_bytes(raw)
+                        };
+                        Ok(BuiltinOutcome::Value(Data::label(
+                            "Some",
+                            Data::Float(v as f64),
+                        )))
+                    }
+                    _ => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
+            Builtin::BytesWriteF32Be | Builtin::BytesWriteF32Le => {
+                let op = builtin.name();
+                let f = expect_float(span, arg, op)?;
+                self.charge_bytes(4)?;
+                let bytes = if builtin == Builtin::BytesWriteF32Be {
+                    (f as f32).to_be_bytes()
+                } else {
+                    (f as f32).to_le_bytes()
+                };
+                Ok(BuiltinOutcome::Value(Data::bytes(bytes.to_vec())))
+            }
+            Builtin::BytesReadF64Be | Builtin::BytesReadF64Le => {
+                let op = builtin.name();
+                let (off_data, b_data) = expect_tuple2(span, arg, op)?;
+                let off = expect_int(span, off_data, op)?;
+                let buf = expect_bytes(span, b_data, op)?;
+                match usize::try_from(off) {
+                    Ok(o) if o.checked_add(8).is_some_and(|e| e <= buf.len()) => {
+                        let raw = [
+                            buf[o],
+                            buf[o + 1],
+                            buf[o + 2],
+                            buf[o + 3],
+                            buf[o + 4],
+                            buf[o + 5],
+                            buf[o + 6],
+                            buf[o + 7],
+                        ];
+                        let v = if builtin == Builtin::BytesReadF64Be {
+                            f64::from_be_bytes(raw)
+                        } else {
+                            f64::from_le_bytes(raw)
+                        };
+                        Ok(BuiltinOutcome::Value(Data::label("Some", Data::Float(v))))
+                    }
+                    _ => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
+            Builtin::BytesWriteF64Be | Builtin::BytesWriteF64Le => {
+                let op = builtin.name();
+                let f = expect_float(span, arg, op)?;
+                self.charge_bytes(8)?;
+                let bytes = if builtin == Builtin::BytesWriteF64Be {
+                    f.to_be_bytes()
+                } else {
+                    f.to_le_bytes()
+                };
+                Ok(BuiltinOutcome::Value(Data::bytes(bytes.to_vec())))
+            }
+            Builtin::BytesIndexOf => {
+                let (needle_data, hay_data) = expect_tuple2(span, arg, "bytes-index-of")?;
+                let needle = expect_bytes(span, needle_data, "bytes-index-of")?;
+                let hay = expect_bytes(span, hay_data, "bytes-index-of")?;
+                match self.find_bytes_slice_budgeted(&hay, &needle, false, "bytes-index-of", span)? {
+                    Some(pos) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(pos as i64),
+                    ))),
+                    None => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
+            Builtin::BytesIndexOfFrom => {
+                let (needle_data, off_data, hay_data) =
+                    expect_tuple3(span, arg, "bytes-index-of-from")?;
+                let needle = expect_bytes(span, needle_data, "bytes-index-of-from")?;
+                let off = expect_int(span, off_data, "bytes-index-of-from")?;
+                let hay = expect_bytes(span, hay_data, "bytes-index-of-from")?;
+                let Ok(offset) = usize::try_from(off) else {
+                    return Ok(BuiltinOutcome::Value(Data::none_shared()));
+                };
+                if offset > hay.len() {
+                    return Ok(BuiltinOutcome::Value(Data::none_shared()));
+                }
+                if needle.is_empty() {
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(offset as i64),
+                    )));
+                }
+                match self.find_bytes_slice_budgeted(
+                    &hay[offset..],
+                    &needle,
+                    false,
+                    "bytes-index-of-from",
+                    span,
+                )? {
+                    Some(rel) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer((offset + rel) as i64),
+                    ))),
+                    None => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
+            Builtin::BytesLastIndexOf => {
+                let (needle_data, hay_data) = expect_tuple2(span, arg, "bytes-last-index-of")?;
+                let needle = expect_bytes(span, needle_data, "bytes-last-index-of")?;
+                let hay = expect_bytes(span, hay_data, "bytes-last-index-of")?;
+                match self.find_bytes_slice_budgeted(
+                    &hay,
+                    &needle,
+                    true,
+                    "bytes-last-index-of",
+                    span,
+                )? {
+                    Some(pos) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(pos as i64),
+                    ))),
+                    None => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
+            Builtin::BytesLastIndexOfFrom => {
+                let (needle_data, off_data, hay_data) =
+                    expect_tuple3(span, arg, "bytes-last-index-of-from")?;
+                let needle = expect_bytes(span, needle_data, "bytes-last-index-of-from")?;
+                let off = expect_int(span, off_data, "bytes-last-index-of-from")?;
+                let hay = expect_bytes(span, hay_data, "bytes-last-index-of-from")?;
+                let Ok(offset) = usize::try_from(off) else {
+                    return Ok(BuiltinOutcome::Value(Data::none_shared()));
+                };
+                if offset > hay.len() {
+                    return Ok(BuiltinOutcome::Value(Data::none_shared()));
+                }
+                if needle.is_empty() {
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(offset as i64),
+                    )));
+                }
+                let window_end = hay.len().min(offset.saturating_add(needle.len()));
+                match self.find_bytes_slice_budgeted(
+                    &hay[..window_end],
+                    &needle,
+                    true,
+                    "bytes-last-index-of-from",
+                    span,
+                )? {
+                    Some(pos) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(pos as i64),
+                    ))),
+                    None => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
+            Builtin::SecretFromBytes => {
+                let buf = expect_bytes(span, arg, "secret-from-bytes")?;
+                self.charge_work_steps(buf.len().saturating_add(64))?;
+                self.charge_bytes(buf.len())?;
+                Ok(BuiltinOutcome::Value(Data::SecretBytes(
+                    crate::common::SecretBytes::from_slice(&buf),
+                )))
+            }
+            Builtin::SecretFromStr => {
+                let s = expect_str_ref(span, &arg, "secret-from-str")?;
+                self.charge_work_steps(s.len().saturating_add(64))?;
+                self.charge_bytes(s.len())?;
+                Ok(BuiltinOutcome::Value(Data::SecretBytes(
+                    crate::common::SecretBytes::from_slice(s.as_bytes()),
+                )))
+            }
+            Builtin::SecretExpose => {
+                let sec = expect_secret_bytes(span, arg, "secret-expose")?;
+                self.charge_work_steps(sec.len().saturating_add(64))?;
+                self.charge_bytes(sec.len())?;
+                Ok(BuiltinOutcome::Value(Data::bytes(sec.as_bytes().to_vec())))
+            }
+            Builtin::SecretLen => {
+                let sec = expect_secret_bytes(span, arg, "secret-len")?;
+                Ok(BuiltinOutcome::Value(Data::Integer(sec.len() as i64)))
+            }
+            Builtin::SecretCtEq => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "secret-ct-eq")?;
+                let a = expect_secret_bytes(span, a_data, "secret-ct-eq")?;
+                let b = expect_secret_bytes(span, b_data, "secret-ct-eq")?;
+                self.charge_work_steps(a.len().min(b.len()).saturating_add(64))?;
+                Ok(BuiltinOutcome::Value(Data::Boolean(a.ct_eq(&b))))
+            }
+            Builtin::Sha512Bytes => {
+                let buf = expect_bytes(span, arg, "sha512-bytes")?;
+                self.charge_work_steps(buf.len().saturating_add(128))?;
+                self.charge_bytes(64)?;
+                let digest = crate::common::crypto::sha512_bytes(&buf);
+                Ok(BuiltinOutcome::Value(Data::bytes(digest.to_vec())))
+            }
+            Builtin::Sha512Hex => {
+                let buf = expect_bytes(span, arg, "sha512-hex")?;
+                self.charge_work_steps(buf.len().saturating_add(128))?;
+                self.charge_bytes(128)?;
+                let hex = crate::common::crypto::sha512_hex(&buf);
+                Ok(BuiltinOutcome::Value(Data::string(hex)))
+            }
+            Builtin::HmacSha512 => {
+                let (key_data, msg_data) = expect_tuple2(span, arg, "hmac-sha512")?;
+                let key = expect_bytes(span, key_data, "hmac-sha512")?;
+                let msg = expect_bytes(span, msg_data, "hmac-sha512")?;
+                self.charge_work_steps(key.len().saturating_add(msg.len()).saturating_add(256))?;
+                self.charge_bytes(64)?;
+                let mac = crate::common::crypto::hmac_sha512(&key, &msg);
+                Ok(BuiltinOutcome::Value(Data::bytes(mac.to_vec())))
+            }
+            Builtin::Blake2bBytes => {
+                let (len_data, msg_data) = expect_tuple2(span, arg, "blake2b-bytes")?;
+                let out_len_i = expect_int(span, len_data, "blake2b-bytes")?;
+                let msg = expect_bytes(span, msg_data, "blake2b-bytes")?;
+                if !(1..=64).contains(&out_len_i) {
+                    self.charge_bytes(72)?;
+                    let err_msg = format!(
+                        "BLAKE2b output length must be in 1..=64, got {}",
+                        out_len_i
+                    );
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                }
+                let out_len = out_len_i as usize;
+                self.charge_work_steps(msg.len().saturating_add(128))?;
+                self.charge_bytes(out_len)?;
+                let digest = crate::common::crypto::blake2b_keyed(out_len, &[], &msg)
+                    .expect("validated BLAKE2b output length");
+                Ok(BuiltinOutcome::Value(Data::label("Ok", Data::bytes(digest))))
+            }
+            Builtin::Blake2bHex => {
+                let (len_data, msg_data) = expect_tuple2(span, arg, "blake2b-hex")?;
+                let out_len_i = expect_int(span, len_data, "blake2b-hex")?;
+                let msg = expect_bytes(span, msg_data, "blake2b-hex")?;
+                if !(1..=64).contains(&out_len_i) {
+                    self.charge_bytes(72)?;
+                    let err_msg = format!(
+                        "BLAKE2b output length must be in 1..=64, got {}",
+                        out_len_i
+                    );
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                }
+                let out_len = out_len_i as usize;
+                self.charge_work_steps(msg.len().saturating_add(128))?;
+                self.charge_bytes(out_len.saturating_mul(2))?;
+                let digest = crate::common::crypto::blake2b_keyed(out_len, &[], &msg)
+                    .expect("validated BLAKE2b output length");
+                Ok(BuiltinOutcome::Value(Data::label(
+                    "Ok",
+                    Data::string(encode_hex_lower(&digest)),
+                )))
+            }
+            Builtin::Blake2bKeyed => {
+                let (len_data, key_data, msg_data) = expect_tuple3(span, arg, "blake2b-keyed")?;
+                let out_len_i = expect_int(span, len_data, "blake2b-keyed")?;
+                let key = expect_bytes(span, key_data, "blake2b-keyed")?;
+                let msg = expect_bytes(span, msg_data, "blake2b-keyed")?;
+                if !(1..=64).contains(&out_len_i) {
+                    self.charge_bytes(72)?;
+                    let err_msg = format!(
+                        "BLAKE2b output length must be in 1..=64, got {}",
+                        out_len_i
+                    );
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                }
+                if key.len() > 64 {
+                    self.charge_bytes(72)?;
+                    let err_msg =
+                        format!("BLAKE2b key length must be in 0..=64, got {}", key.len());
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                }
+                let out_len = out_len_i as usize;
+                self.charge_work_steps(msg.len().saturating_add(key.len()).saturating_add(128))?;
+                self.charge_bytes(out_len)?;
+                let mac = crate::common::crypto::blake2b_keyed(out_len, &key, &msg)
+                    .expect("validated BLAKE2b parameters");
+                Ok(BuiltinOutcome::Value(Data::label("Ok", Data::bytes(mac))))
+            }
+            Builtin::Blake3Bytes => {
+                let msg = expect_bytes(span, arg, "blake3-bytes")?;
+                self.charge_work_steps(msg.len().saturating_add(64))?;
+                self.charge_bytes(32)?;
+                let digest = crate::common::crypto::blake3_bytes(&msg);
+                Ok(BuiltinOutcome::Value(Data::bytes(digest.to_vec())))
+            }
+            Builtin::Blake3Hex => {
+                let msg = expect_bytes(span, arg, "blake3-hex")?;
+                self.charge_work_steps(msg.len().saturating_add(64))?;
+                self.charge_bytes(64)?;
+                let hex = crate::common::crypto::blake3_hex(&msg);
+                Ok(BuiltinOutcome::Value(Data::string(hex)))
+            }
+            Builtin::Blake3Keyed => {
+                let (key_data, msg_data) = expect_tuple2(span, arg, "blake3-keyed")?;
+                let key = expect_bytes(span, key_data, "blake3-keyed")?;
+                let msg = expect_bytes(span, msg_data, "blake3-keyed")?;
+                let Ok(key_arr): Result<[u8; 32], _> = key.as_slice().try_into() else {
+                    self.charge_bytes(80)?;
+                    let err_msg = format!(
+                        "BLAKE3 keyed hash requires a 32-byte key, got {} bytes",
+                        key.len()
+                    );
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                };
+                self.charge_work_steps(msg.len().saturating_add(64))?;
+                self.charge_bytes(32)?;
+                let mac = crate::common::crypto::blake3_keyed(&key_arr, &msg);
+                Ok(BuiltinOutcome::Value(Data::label(
+                    "Ok",
+                    Data::bytes(mac.to_vec()),
+                )))
+            }
+            Builtin::Blake3DeriveKey => {
+                let (ctx_data, mat_data) = expect_tuple2(span, arg, "blake3-derive-key")?;
+                let ctx = expect_str_ref(span, &ctx_data, "blake3-derive-key")?;
+                let mat = expect_bytes(span, mat_data, "blake3-derive-key")?;
+                self.charge_work_steps(ctx.len().saturating_add(mat.len()).saturating_add(128))?;
+                self.charge_bytes(32)?;
+                let dk = crate::common::crypto::blake3_derive_key(ctx, &mat);
+                Ok(BuiltinOutcome::Value(Data::bytes(dk.to_vec())))
+            }
+            Builtin::Ed25519Verify => {
+                let (pk_data, sig_data, msg_data) = expect_tuple3(span, arg, "ed25519-verify")?;
+                let pk = expect_bytes(span, pk_data, "ed25519-verify")?;
+                let sig = expect_bytes(span, sig_data, "ed25519-verify")?;
+                let msg = expect_bytes(span, msg_data, "ed25519-verify")?;
+                self.charge_work_steps(msg.len().saturating_add(262_144))?;
+                Ok(BuiltinOutcome::Value(Data::Boolean(
+                    crate::common::crypto::ed25519_verify(&pk, &msg, &sig),
+                )))
             }
 
             _ => unreachable!("non-bytes builtin routed to bytes"),
@@ -365,6 +813,16 @@ impl Fiber {
 
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 
 const BASE64_INVALID: u8 = 0xff;
 

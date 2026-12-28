@@ -4780,6 +4780,8 @@ pub(crate) fn load_debug_grammar_module(path: &Path, grammar_expr: &str) -> Resu
                         locked: false,
                         verify_lock_if_present: true,
                         include_dev: false,
+                        cache_dir: None,
+                        allow_env_cache_dir: true,
                     };
                     let pkg_candidates =
                         load_workspace_member_candidates(&ws_ctx, &member, &resolve_opts)?;

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod build_standalone;
+mod capability_isolation_stress;
 mod cli_security_audit;
 #[cfg(unix)]
 mod wave12b_pass1b_cli_pty_build;

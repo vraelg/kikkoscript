@@ -151,6 +151,28 @@ impl HostBytecode {
     }
 }
 
+/// Redaction policy governing how sensitive host effects are stored inside an
+/// [`EffectTrace`] captured by [`Host::eval_source_recorded`] and friends.
+///
+/// Regardless of policy, `Read-Password`, `Read-Password-Secret`, and any
+/// `Data::SecretBytes` value appearing anywhere inside an effect payload or
+/// response are **always** redacted unconditionally and cannot be replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TraceRedactionPolicy {
+    /// Default fail-closed policy: redacts `Read-Password`,
+    /// `Read-Password-Secret`, `Read-Env`, `Read-All-Env`, `Read-Environ`,
+    /// `Csprng-Bytes`, and any nested `Data::SecretBytes` in payloads or
+    /// responses.
+    #[default]
+    RedactSensitive,
+    /// Explicit opt-in policy for deterministic test harnesses that need to
+    /// record and replay synthetic `Read-Env`, `Read-All-Env`, `Read-Environ`,
+    /// and `Csprng-Bytes` interactions. `Read-Password`, `Read-Password-Secret`,
+    /// and any `Data::SecretBytes` in payloads or responses remain
+    /// unconditionally redacted.
+    AllowEnvAndCsprng,
+}
+
 /// A single recorded host interaction captured by [`Host::eval_source_recorded`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectEvent {
@@ -159,6 +181,9 @@ pub struct EffectEvent {
     pub is_warning: bool,
     pub payload: Data,
     pub response: ResumeSignal,
+    /// `true` when either `payload` or `response` was redacted for sensitivity;
+    /// redacted events always fail closed during [`Host::replay_source`].
+    pub redacted: bool,
 }
 
 /// Deterministic log of every yielded effect/condition/warning and its host

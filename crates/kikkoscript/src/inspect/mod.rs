@@ -778,7 +778,7 @@ pub fn analyze_module_document_with_options(
             side_table,
             result,
             prelude_iface: Some(crate::prelude::cached_prelude_interface()),
-            std_mods: Vec::new(),
+            std_mods: crate::prelude::cached_std_modules(crate::prelude::module_std_needs(module)),
         })
     })();
     let pipeline = match pipeline_res {

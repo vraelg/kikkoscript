@@ -311,6 +311,7 @@ impl Fiber {
             Builtin::IsMap => Ok(Data::Boolean(matches!(arg, Data::Map(_)))),
             Builtin::IsSet => Ok(Data::Boolean(matches!(arg, Data::Set(_)))),
             Builtin::IsBytes => Ok(Data::Boolean(matches!(arg, Data::Bytes(_)))),
+            Builtin::IsSecretBytes => Ok(Data::Boolean(matches!(arg, Data::SecretBytes(_)))),
             Builtin::IsFloatArray => Ok(Data::Boolean(matches!(arg, Data::FloatArray(_)))),
             Builtin::IsRegex => Ok(Data::Boolean(matches!(arg, Data::Regex(_)))),
             Builtin::IsKeyword => Ok(Data::Boolean(matches!(arg, Data::Keyword(_)))),

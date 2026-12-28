@@ -37,6 +37,222 @@ pub struct Bytes(pub Vec<u8>);
 #[derive(Debug, Clone, PartialEq)]
 pub struct FloatArray(pub Vec<f64>);
 
+/// Nominal opaque sealing provenance attached to runtime [`Data::Record`] and
+/// [`Data::Label`] values constructed inside a module declaring an `opaque`
+/// type or record.
+///
+/// Outside the declaring lexical scope (`scope_id` absent from `active_scopes`),
+/// `inspect`, REPL output, `to-string`, and error previews render the value as
+/// `#<Opaque TypeName>` without exposing internal fields or payload.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OpaqueTag {
+    pub type_name: Arc<str>,
+    pub scope_id: u64,
+}
+
+impl OpaqueTag {
+    /// Creates a new [`OpaqueTag`] with the given nominal type display name and
+    /// runtime module-instance scope ID.
+    #[inline]
+    pub fn new(type_name: impl Into<Arc<str>>, scope_id: u64) -> Self {
+        Self {
+            type_name: type_name.into(),
+            scope_id,
+        }
+    }
+}
+
+/// Zeroizes a mutable byte slice without `unsafe` using `core::hint::black_box`
+/// plus a `SeqCst` compiler fence so dead-store elimination cannot elide the wipe.
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = core::hint::black_box(0u8);
+    }
+    core::hint::black_box(&mut *buf);
+    core::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
+}
+
+struct SecretBytesInner {
+    bytes: Box<[u8]>,
+}
+
+impl Drop for SecretBytesInner {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
+/// Zeroize-on-drop immutable secret byte buffer (`8` bytes inline on 64-bit
+/// targets).
+///
+/// - Wipes its heap buffer on final `Drop` (`core::hint::black_box` + `SeqCst`
+///   compiler fence).
+/// - Always formats as `"#<secret-bytes>"` in `Display`, `Debug`, `inspect`,
+///   and error previews without exposing byte contents or length.
+/// - Implements constant-time content comparison in [`Self::ct_eq`],
+///   [`Self::ct_cmp`], [`PartialEq`], [`Eq`], and [`Ord`] so equality or
+///   ordering checks never short-circuit on differing secret bytes.
+#[derive(Clone)]
+pub struct SecretBytes(Arc<SecretBytesInner>);
+
+const _: () = assert!(core::mem::size_of::<SecretBytes>() <= 8);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<SecretBytes>() == 8);
+
+impl SecretBytes {
+    /// Wraps `bytes` in a zeroize-on-drop [`SecretBytes`] without leaving
+    /// unzeroized slack capacity behind when `bytes.len() < bytes.capacity()`.
+    pub fn new(mut bytes: Vec<u8>) -> Self {
+        let boxed = if bytes.len() == bytes.capacity() {
+            bytes.into_boxed_slice()
+        } else {
+            let exact: Box<[u8]> = Box::from(bytes.as_slice());
+            let cap = bytes.capacity();
+            bytes.resize(cap, 0u8);
+            zeroize_bytes(&mut bytes);
+            drop(bytes);
+            exact
+        };
+        SecretBytes(Arc::new(SecretBytesInner { bytes: boxed }))
+    }
+
+    /// Copies `slice` into a freshly allocated exact-size [`SecretBytes`].
+    pub fn from_slice(slice: &[u8]) -> Self {
+        SecretBytes(Arc::new(SecretBytesInner {
+            bytes: Box::from(slice),
+        }))
+    }
+
+    /// Borrows the raw secret bytes explicitly.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0.bytes
+    }
+
+    /// Returns the byte length of the secret buffer.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.bytes.len()
+    }
+
+    /// Returns `true` if the secret buffer has length 0.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.bytes.is_empty()
+    }
+
+    /// Returns the number of live `Arc` handles referencing this secret buffer.
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    /// Returns `true` if `self` and `other` reference the same backing allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Returns `(ptr, len)` for heap accounting and DAG deduplication.
+    #[inline]
+    pub fn heap_identity(&self) -> (usize, usize) {
+        (Arc::as_ptr(&self.0) as usize, self.0.bytes.len())
+    }
+
+    /// Constant-time equality over byte contents (never short-circuits on
+    /// differing bytes). Length inequality returns `false`.
+    #[inline(never)]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        let a = self.as_bytes();
+        let b = other.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= core::hint::black_box(x ^ y);
+        }
+        core::hint::black_box(diff) == 0
+    }
+
+    /// Constant-time shortlex total ordering over equal-length buffers: compares
+    /// length first, then scans every byte branchlessly using bit operations so
+    /// differing content bytes never alter control flow.
+    #[inline(never)]
+    pub fn ct_cmp(&self, other: &Self) -> Ordering {
+        let a = self.as_bytes();
+        let b = other.as_bytes();
+        let len_ord = a.len().cmp(&b.len());
+        if len_ord != Ordering::Equal {
+            return len_ord;
+        }
+        let mut seen_diff = 0u8;
+        let mut is_less = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let x = core::hint::black_box(x);
+            let y = core::hint::black_box(y);
+            let ne = x ^ y;
+            let ne_nonzero = ((ne | ne.wrapping_neg()) >> 7) & 1;
+            let ne_mask = ne_nonzero.wrapping_neg();
+            let first_diff = (!seen_diff) & ne_mask;
+            let lt_bit = (((x as u16).wrapping_sub(y as u16)) >> 8) as u8 & 1;
+            is_less |= first_diff & lt_bit;
+            seen_diff |= ne_mask;
+        }
+        let seen_diff = core::hint::black_box(seen_diff);
+        let is_less = core::hint::black_box(is_less);
+        if seen_diff == 0 {
+            Ordering::Equal
+        } else if is_less != 0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+}
+
+impl PartialEq for SecretBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ct_eq(other)
+    }
+}
+
+impl Eq for SecretBytes {}
+
+impl Ord for SecretBytes {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.ct_cmp(other)
+    }
+}
+
+impl PartialOrd for SecretBytes {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for SecretBytes {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl Display for SecretBytes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        f.write_str("#<secret-bytes>")
+    }
+}
+
+impl Debug for SecretBytes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        f.write_str("#<secret-bytes>")
+    }
+}
+
 pub use crate::builtins::Builtin;
 
 /// Inner storage for a partially applied curried [`Builtin`] (`map-assoc 'k'`).
@@ -363,8 +579,14 @@ impl PartialOrd for HostFnHandle {
 }
 
 /// Maximum number of fields stored in a cache-friendly flat sorted array inside
-/// [`RecordData::Small`] before automatically promoting to a [`BTreeMap`].
+/// [`RecordData`] before automatically promoting to a [`BTreeMap`].
 pub const SMALL_RECORD_LIMIT: usize = 16;
+
+#[derive(Clone)]
+enum RecordEntries {
+    Small(Vec<(String, Data)>),
+    Large(BTreeMap<String, Data>),
+}
 
 /// Copy-on-write storage backing [`Data::Record`].
 ///
@@ -372,26 +594,37 @@ pub const SMALL_RECORD_LIMIT: usize = 16;
 /// records, config entries, and condition payloads) live in a single flat
 /// sorted `Vec<(String, Data)>` with zero B-tree node allocations; wider
 /// records promote transparently to a [`BTreeMap`] while preserving identical
-/// deterministic ordering and structural equality.
+/// deterministic ordering, structural equality, and optional [`OpaqueTag`]
+/// sealing provenance.
 #[derive(Clone)]
-pub enum RecordData {
-    Small(Vec<(String, Data)>),
-    Large(BTreeMap<String, Data>),
+pub struct RecordData {
+    entries: RecordEntries,
+    opaque: Option<Arc<OpaqueTag>>,
 }
+
+const _: () =
+    assert!(core::mem::size_of::<Option<Arc<OpaqueTag>>>() == core::mem::size_of::<usize>());
 
 impl RecordData {
     /// Creates an empty small record.
     pub fn empty() -> Self {
-        RecordData::Small(Vec::new())
+        RecordData {
+            entries: RecordEntries::Small(Vec::new()),
+            opaque: None,
+        }
     }
 
     /// Builds a [`RecordData`] from a [`BTreeMap`], automatically choosing the
     /// flat small-record representation when `map.len() <= SMALL_RECORD_LIMIT`.
     pub fn from_btree_map(map: BTreeMap<String, Data>) -> Self {
-        if map.len() <= SMALL_RECORD_LIMIT {
-            RecordData::Small(map.into_iter().collect())
+        let entries = if map.len() <= SMALL_RECORD_LIMIT {
+            RecordEntries::Small(map.into_iter().collect())
         } else {
-            RecordData::Large(map)
+            RecordEntries::Large(map)
+        };
+        RecordData {
+            entries,
+            opaque: None,
         }
     }
 
@@ -416,7 +649,10 @@ impl RecordData {
     pub fn from_sorted_small(entries: Vec<(String, Data)>) -> Self {
         debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
         if entries.len() <= SMALL_RECORD_LIMIT {
-            RecordData::Small(entries)
+            RecordData {
+                entries: RecordEntries::Small(entries),
+                opaque: None,
+            }
         } else {
             let map: BTreeMap<String, Data> = entries.into_iter().collect();
             RecordData::from_btree_map(map)
@@ -434,7 +670,10 @@ impl RecordData {
                     Err(idx) => entries.insert(idx, (k, v)),
                 }
             }
-            RecordData::Small(entries)
+            RecordData {
+                entries: RecordEntries::Small(entries),
+                opaque: None,
+            }
         } else {
             let mut map = BTreeMap::new();
             for (k, v) in pairs {
@@ -444,12 +683,60 @@ impl RecordData {
         }
     }
 
+    /// Returns the optional opaque sealing provenance of this record.
+    #[inline]
+    pub fn opaque(&self) -> Option<&OpaqueTag> {
+        self.opaque.as_deref()
+    }
+
+    /// Updates the optional opaque sealing provenance of this record in place.
+    #[inline]
+    pub fn set_opaque(&mut self, tag: Option<OpaqueTag>) {
+        self.opaque = tag.map(Arc::new);
+    }
+
+    /// Attaches an [`OpaqueTag`] sealing provenance to this record.
+    #[inline]
+    pub fn with_opaque(mut self, tag: OpaqueTag) -> Self {
+        self.opaque = Some(Arc::new(tag));
+        self
+    }
+
+    /// Returns `true` when this record uses the flat small-record layout.
+    #[inline]
+    pub fn is_small(&self) -> bool {
+        matches!(self.entries, RecordEntries::Small(_))
+    }
+
+    /// Returns `true` when this record uses the promoted `BTreeMap` layout.
+    #[inline]
+    pub fn is_large(&self) -> bool {
+        matches!(self.entries, RecordEntries::Large(_))
+    }
+
+    /// Visits every field value mutably in deterministic key order.
+    #[inline]
+    pub(crate) fn for_each_value_mut(&mut self, mut f: impl FnMut(&mut Data)) {
+        match &mut self.entries {
+            RecordEntries::Small(v) => {
+                for (_, val) in v.iter_mut() {
+                    f(val);
+                }
+            }
+            RecordEntries::Large(m) => {
+                for val in m.values_mut() {
+                    f(val);
+                }
+            }
+        }
+    }
+
     /// Returns the number of fields in this record.
     #[inline]
     pub fn len(&self) -> usize {
-        match self {
-            RecordData::Small(v) => v.len(),
-            RecordData::Large(m) => m.len(),
+        match &self.entries {
+            RecordEntries::Small(v) => v.len(),
+            RecordEntries::Large(m) => m.len(),
         }
     }
 
@@ -462,21 +749,21 @@ impl RecordData {
     /// Looks up a field by key (`O(log n)` binary search on small flat slice).
     #[inline]
     pub fn get(&self, key: &str) -> Option<&Data> {
-        match self {
-            RecordData::Small(v) => v
+        match &self.entries {
+            RecordEntries::Small(v) => v
                 .binary_search_by(|(k, _)| k.as_str().cmp(key))
                 .ok()
                 .map(|i| &v[i].1),
-            RecordData::Large(m) => m.get(key),
+            RecordEntries::Large(m) => m.get(key),
         }
     }
 
     /// Guarded O(1) slot lookup used by `Opcode::FieldAt` and `Opcode::LoadFieldAt`.
     /// Checks `Small[slot].0 == expected_key` first, falling back transparently
-    /// to `self.get(expected_key)` on slot mismatch or `RecordData::Large`.
+    /// to `self.get(expected_key)` on slot mismatch or promoted `Large` storage.
     #[inline]
     pub fn get_at_guarded(&self, slot: usize, expected_key: &str) -> Option<&Data> {
-        if let RecordData::Small(v) = self {
+        if let RecordEntries::Small(v) = &self.entries {
             if let Some((k, val)) = v.get(slot) {
                 if k.as_bytes() == expected_key.as_bytes() {
                     return Some(val);
@@ -489,20 +776,20 @@ impl RecordData {
     /// Looks up a mutable field reference by key (`O(log n)` binary search on small flat slice).
     #[inline]
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Data> {
-        match self {
-            RecordData::Small(v) => v
+        match &mut self.entries {
+            RecordEntries::Small(v) => v
                 .binary_search_by(|(k, _)| k.as_str().cmp(key))
                 .ok()
                 .map(|i| &mut v[i].1),
-            RecordData::Large(m) => m.get_mut(key),
+            RecordEntries::Large(m) => m.get_mut(key),
         }
     }
 
     /// Guarded O(1) mutable slot lookup used by `Opcode::TakeFieldAt`.
     #[inline]
     pub fn get_mut_at_guarded(&mut self, slot: usize, expected_key: &str) -> Option<&mut Data> {
-        match self {
-            RecordData::Small(v) => {
+        match &mut self.entries {
+            RecordEntries::Small(v) => {
                 if v.get(slot)
                     .is_some_and(|(k, _)| k.as_bytes() == expected_key.as_bytes())
                 {
@@ -512,16 +799,17 @@ impl RecordData {
                     .ok()
                     .map(|i| &mut v[i].1)
             }
-            RecordData::Large(m) => m.get_mut(expected_key),
+            RecordEntries::Large(m) => m.get_mut(expected_key),
         }
     }
 
     /// Updates an existing field in place without allocating a `String` key,
-    /// allocating only if inserting a brand-new key.
+    /// allocating only if inserting a brand-new key. Preserves [`Self::opaque`]
+    /// across updates and `Small -> Large` promotion.
     #[inline]
     pub fn insert_str(&mut self, key: &str, value: Data) -> Option<Data> {
-        match self {
-            RecordData::Small(v) => match v.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+        match &mut self.entries {
+            RecordEntries::Small(v) => match v.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
                 Ok(idx) => Some(core::mem::replace(&mut v[idx].1, value)),
                 Err(idx) => {
                     if v.len() < SMALL_RECORD_LIMIT {
@@ -531,12 +819,12 @@ impl RecordData {
                         let mut map: BTreeMap<String, Data> =
                             core::mem::take(v).into_iter().collect();
                         let prev = map.insert(String::from(key), value);
-                        *self = RecordData::Large(map);
+                        self.entries = RecordEntries::Large(map);
                         prev
                     }
                 }
             },
-            RecordData::Large(m) => {
+            RecordEntries::Large(m) => {
                 if let Some(existing) = m.get_mut(key) {
                     Some(core::mem::replace(existing, value))
                 } else {
@@ -552,11 +840,11 @@ impl RecordData {
         self.get(key).is_some()
     }
 
-    /// Inserts or updates a field in place, promoting to [`RecordData::Large`]
-    /// if the record grows past [`SMALL_RECORD_LIMIT`].
+    /// Inserts or updates a field in place, promoting to a `BTreeMap` if the
+    /// record grows past [`SMALL_RECORD_LIMIT`]. Preserves [`Self::opaque`].
     pub fn insert(&mut self, key: String, value: Data) -> Option<Data> {
-        match self {
-            RecordData::Small(v) => {
+        match &mut self.entries {
+            RecordEntries::Small(v) => {
                 match v.binary_search_by(|(k, _)| k.as_str().cmp(key.as_str())) {
                     Ok(idx) => Some(core::mem::replace(&mut v[idx].1, value)),
                     Err(idx) => {
@@ -567,21 +855,21 @@ impl RecordData {
                             let mut map: BTreeMap<String, Data> =
                                 core::mem::take(v).into_iter().collect();
                             let prev = map.insert(key, value);
-                            *self = RecordData::Large(map);
+                            self.entries = RecordEntries::Large(map);
                             prev
                         }
                     }
                 }
             }
-            RecordData::Large(m) => m.insert(key, value),
+            RecordEntries::Large(m) => m.insert(key, value),
         }
     }
 
     /// Returns a sorted iterator over `(&String, &Data)` field entries.
     pub fn iter(&self) -> RecordIter<'_> {
-        match self {
-            RecordData::Small(v) => RecordIter::Small(v.iter()),
-            RecordData::Large(m) => RecordIter::Large(m.iter()),
+        match &self.entries {
+            RecordEntries::Small(v) => RecordIter::Small(v.iter()),
+            RecordEntries::Large(m) => RecordIter::Large(m.iter()),
         }
     }
 
@@ -591,9 +879,8 @@ impl RecordData {
     }
 
     /// Returns a new [`RecordData`] containing every field of `self` whose key
-    /// is not present in `excluded`. Preserves flat [`RecordData::Small`]
-    /// storage whenever the remaining field count fits within
-    /// [`SMALL_RECORD_LIMIT`].
+    /// is not present in `excluded`. Preserves flat small-record storage
+    /// whenever the remaining field count fits within [`SMALL_RECORD_LIMIT`].
     pub fn without_keys(&self, excluded: &[&str]) -> RecordData {
         let mut kept: Vec<(String, Data)> = Vec::with_capacity(self.len());
         for (k, v) in self.iter() {
@@ -601,26 +888,30 @@ impl RecordData {
                 kept.push((k.clone(), v.clone()));
             }
         }
-        if kept.len() <= SMALL_RECORD_LIMIT {
-            RecordData::Small(kept)
+        let entries = if kept.len() <= SMALL_RECORD_LIMIT {
+            RecordEntries::Small(kept)
         } else {
-            RecordData::Large(kept.into_iter().collect())
+            RecordEntries::Large(kept.into_iter().collect())
+        };
+        RecordData {
+            entries,
+            opaque: None,
         }
     }
 
     /// Consumes `self` into a [`BTreeMap<String, Data>`].
     pub fn into_btree_map(mut self) -> BTreeMap<String, Data> {
-        match &mut self {
-            RecordData::Small(v) => core::mem::take(v).into_iter().collect(),
-            RecordData::Large(m) => core::mem::take(m),
+        match &mut self.entries {
+            RecordEntries::Small(v) => core::mem::take(v).into_iter().collect(),
+            RecordEntries::Large(m) => core::mem::take(m),
         }
     }
 
     /// Clones `self` into a [`BTreeMap<String, Data>`].
     pub fn to_btree_map(&self) -> BTreeMap<String, Data> {
-        match self {
-            RecordData::Small(v) => v.iter().cloned().collect(),
-            RecordData::Large(m) => m.clone(),
+        match &self.entries {
+            RecordEntries::Small(v) => v.iter().cloned().collect(),
+            RecordEntries::Large(m) => m.clone(),
         }
     }
 }
@@ -669,6 +960,9 @@ impl PartialOrd for RecordData {
 
 impl Debug for RecordData {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        if let Some(tag) = self.opaque() {
+            return write!(f, "#<Opaque {}>", tag.type_name);
+        }
         f.debug_map().entries(self.iter()).finish()
     }
 }
@@ -682,8 +976,8 @@ impl From<BTreeMap<String, Data>> for RecordData {
 impl Drop for RecordData {
     fn drop(&mut self) {
         let mut stack = Vec::new();
-        match self {
-            RecordData::Small(v) => {
+        match &mut self.entries {
+            RecordEntries::Small(v) => {
                 if v.is_empty() {
                     return;
                 }
@@ -691,7 +985,7 @@ impl Drop for RecordData {
                     stack.push(d);
                 }
             }
-            RecordData::Large(m) => {
+            RecordEntries::Large(m) => {
                 if m.is_empty() {
                     return;
                 }
@@ -2578,11 +2872,18 @@ impl Drop for SharedSet {
     }
 }
 
+#[derive(Clone)]
+struct LabelInner {
+    pair: (String, Data),
+    opaque: Option<Arc<OpaqueTag>>,
+}
+
 /// Shared nominal label `(tag, payload)` (`8` bytes inline on 64-bit targets)
-/// with O(1) cloning and iterative non-recursive `Drop`.
+/// with O(1) cloning, optional [`OpaqueTag`] sealing provenance, and iterative
+/// non-recursive `Drop`.
 #[derive(Clone)]
 pub struct LabelBox {
-    inner: Arc<(String, Data)>,
+    inner: Arc<LabelInner>,
 }
 
 const _: () = assert!(core::mem::size_of::<LabelBox>() <= 8);
@@ -2593,7 +2894,46 @@ impl LabelBox {
     #[inline]
     pub fn new(name: String, payload: Data) -> Self {
         LabelBox {
-            inner: Arc::new((name, payload)),
+            inner: Arc::new(LabelInner {
+                pair: (name, payload),
+                opaque: None,
+            }),
+        }
+    }
+
+    /// Creates a nominal label carrying [`OpaqueTag`] sealing provenance.
+    #[inline]
+    pub fn new_opaque(name: String, payload: Data, tag: OpaqueTag) -> Self {
+        LabelBox {
+            inner: Arc::new(LabelInner {
+                pair: (name, payload),
+                opaque: Some(Arc::new(tag)),
+            }),
+        }
+    }
+
+    /// Returns the optional opaque sealing provenance of this label.
+    #[inline]
+    pub fn opaque(&self) -> Option<&OpaqueTag> {
+        self.inner.opaque.as_deref()
+    }
+
+    /// Returns a copy (or in-place updated value when uniquely owned) of this
+    /// label tagged with `tag`.
+    #[inline]
+    pub fn into_opaque(mut self, tag: OpaqueTag) -> Self {
+        Arc::make_mut(&mut self.inner).opaque = Some(Arc::new(tag));
+        self
+    }
+
+    /// Returns a label with identical `(name, payload)` tagged with `tag`.
+    #[inline]
+    pub fn with_opaque(&self, tag: OpaqueTag) -> Self {
+        LabelBox {
+            inner: Arc::new(LabelInner {
+                pair: self.inner.pair.clone(),
+                opaque: Some(Arc::new(tag)),
+            }),
         }
     }
 
@@ -2627,16 +2967,16 @@ impl LabelBox {
 
     #[inline]
     pub fn payload_mut(&mut self) -> &mut Data {
-        &mut Arc::make_mut(&mut self.inner).1
+        &mut Arc::make_mut(&mut self.inner).pair.1
     }
 
     pub fn into_parts(mut self) -> (String, Data) {
-        if let Some(pair) = Arc::get_mut(&mut self.inner) {
-            let name = core::mem::take(&mut pair.0);
-            let val = core::mem::replace(&mut pair.1, Data::Unit);
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            let name = core::mem::take(&mut inner.pair.0);
+            let val = core::mem::replace(&mut inner.pair.1, Data::Unit);
             (name, val)
         } else {
-            (self.inner.0.clone(), self.inner.1.clone())
+            (self.inner.pair.0.clone(), self.inner.pair.1.clone())
         }
     }
 }
@@ -2645,21 +2985,21 @@ impl Deref for LabelBox {
     type Target = (String, Data);
     #[inline]
     fn deref(&self) -> &(String, Data) {
-        &self.inner
+        &self.inner.pair
     }
 }
 
 impl AsRef<(String, Data)> for LabelBox {
     #[inline]
     fn as_ref(&self) -> &(String, Data) {
-        &self.inner
+        &self.inner.pair
     }
 }
 
 impl PartialEq for LabelBox {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
+        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.pair == other.inner.pair
     }
 }
 
@@ -2672,9 +3012,10 @@ impl Ord for LabelBox {
             Ordering::Equal
         } else {
             self.inner
+                .pair
                 .0
-                .cmp(&other.inner.0)
-                .then_with(|| self.inner.1.cmp(&other.inner.1))
+                .cmp(&other.inner.pair.0)
+                .then_with(|| self.inner.pair.1.cmp(&other.inner.pair.1))
         }
     }
 }
@@ -2688,16 +3029,19 @@ impl PartialOrd for LabelBox {
 
 impl Debug for LabelBox {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        Debug::fmt(&*self.inner, f)
+        if let Some(tag) = self.opaque() {
+            return write!(f, "#<Opaque {}>", tag.type_name);
+        }
+        Debug::fmt(&self.inner.pair, f)
     }
 }
 
 impl Drop for LabelBox {
     fn drop(&mut self) {
-        if let Some(pair) = Arc::get_mut(&mut self.inner) {
-            if pair.1.may_nest_containers() {
-                let inner = core::mem::replace(&mut pair.1, Data::Unit);
-                drain_drop_stack(vec![inner]);
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            if inner.pair.1.may_nest_containers() {
+                let payload = core::mem::replace(&mut inner.pair.1, Data::Unit);
+                drain_drop_stack(vec![payload]);
             }
         }
     }
@@ -2710,9 +3054,9 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
     while let Some(mut node) = stack.pop() {
         match &mut node {
             Data::Label(lbl) => {
-                if let Some(pair) = Arc::get_mut(&mut lbl.inner) {
-                    if pair.1.may_nest_containers() {
-                        stack.push(core::mem::replace(&mut pair.1, Data::Unit));
+                if let Some(inner) = Arc::get_mut(&mut lbl.inner) {
+                    if inner.pair.1.may_nest_containers() {
+                        stack.push(core::mem::replace(&mut inner.pair.1, Data::Unit));
                     }
                 }
             }
@@ -2728,13 +3072,13 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
             }
             Data::Record(rec) => {
                 if Arc::strong_count(rec) == 1 && !rec.is_empty() {
-                    match Arc::make_mut(rec) {
-                        RecordData::Small(v) => {
+                    match &mut Arc::make_mut(rec).entries {
+                        RecordEntries::Small(v) => {
                             for (_, d) in core::mem::take(v) {
                                 stack.push(d);
                             }
                         }
-                        RecordData::Large(m) => {
+                        RecordEntries::Large(m) => {
                             for (_, d) in core::mem::take(m) {
                                 stack.push(d);
                             }
@@ -2812,6 +3156,8 @@ pub enum Data {
     Keyword(SharedString),
     /// Copy-on-write O(1)-sliceable immutable byte buffer `Bytes`.
     Bytes(KkBytes),
+    /// Zeroize-on-drop immutable secret byte buffer `Secret-Bytes`.
+    SecretBytes(SecretBytes),
     /// Copy-on-write dense contiguous `f64` array `F64Array`.
     FloatArray(Arc<Vec<f64>>),
     /// Pre-compiled Raku-style regular expression (`rx{...}`).
@@ -2929,6 +3275,7 @@ impl Data {
             Data::String(_) => "String",
             Data::Keyword(_) => "Keyword",
             Data::Bytes(_) => "Bytes",
+            Data::SecretBytes(_) => "Secret-Bytes",
             Data::FloatArray(_) => "F64Array",
             Data::Regex(_) => "Regex",
             Data::Lambda(_) => "Lambda",
@@ -3096,6 +3443,16 @@ impl Data {
         Data::Bytes(KkBytes::new(buf))
     }
 
+    /// Convenience constructor for a zeroize-on-drop `Data::SecretBytes`.
+    pub fn secret_bytes(buf: Vec<u8>) -> Data {
+        Data::SecretBytes(SecretBytes::new(buf))
+    }
+
+    /// Convenience constructor for a nominal label carrying [`OpaqueTag`] sealing provenance.
+    pub fn label_opaque(name: impl Into<String>, payload: Data, tag: OpaqueTag) -> Data {
+        Data::Label(LabelBox::new_opaque(name.into(), payload, tag))
+    }
+
     /// Convenience constructor for a copy-on-write dense `Data::FloatArray`.
     pub fn float_array(vals: Vec<f64>) -> Data {
         Data::FloatArray(Arc::new(vals))
@@ -3111,6 +3468,7 @@ impl Data {
             Data::String(_) => 5,
             Data::Keyword(_) => 29,
             Data::Bytes(_) => 6,
+            Data::SecretBytes(_) => 30,
             Data::FloatArray(_) => 7,
             Data::Regex(_) => 27,
             Data::Kind(_) => 8,
@@ -3141,18 +3499,31 @@ impl Data {
     #[allow(clippy::result_unit_err)]
     pub fn format_bounded(&self, max_bytes: usize) -> core::result::Result<String, ()> {
         let mut out = String::new();
-        self.write_iterative(&mut out, Some(max_bytes), false)?;
+        self.write_iterative(&mut out, Some(max_bytes), false, &[])?;
         Ok(out)
     }
 
     /// Iterative, streaming, memory-bounded diagnostic formatter used by
     /// `inspect` and REPL output: quotes strings (`"hi"`), displays record
     /// fields (`{ host = "a" }`), maps (`{ :k "v" }`), sets (`#{1, 2}`), and
-    /// opaque callables (`<fn>`).
+    /// opaque callables (`<fn>`). Renders opaque values from foreign scopes as
+    /// `#<Opaque TypeName>`.
     #[allow(clippy::result_unit_err)]
     pub fn format_inspect_bounded(&self, max_bytes: usize) -> core::result::Result<String, ()> {
+        self.format_inspect_bounded_in_scopes(max_bytes, &[])
+    }
+
+    /// Like [`Data::format_inspect_bounded`], revealing internal fields/payloads
+    /// of opaque values whose `scope_id` is listed in `active_scopes` while
+    /// sealing every foreign opaque value as `#<Opaque TypeName>`.
+    #[allow(clippy::result_unit_err)]
+    pub fn format_inspect_bounded_in_scopes(
+        &self,
+        max_bytes: usize,
+        active_scopes: &[u64],
+    ) -> core::result::Result<String, ()> {
         let mut out = String::new();
-        self.write_iterative(&mut out, Some(max_bytes), true)?;
+        self.write_iterative(&mut out, Some(max_bytes), true, active_scopes)?;
         Ok(out)
     }
 
@@ -3160,7 +3531,7 @@ impl Data {
     /// plus `"..."`) for REPL output and debugging.
     pub fn format_inspect_preview(&self, max_bytes: usize) -> String {
         let mut out = String::new();
-        match self.write_iterative(&mut out, Some(max_bytes), true) {
+        match self.write_iterative(&mut out, Some(max_bytes), true, &[]) {
             Ok(()) => out,
             Err(()) => {
                 while out.len() > max_bytes || !out.is_char_boundary(out.len()) {
@@ -3177,7 +3548,7 @@ impl Data {
     /// huge collections can never DoS error formatting.
     pub fn format_preview(&self, max_bytes: usize) -> String {
         let mut out = String::new();
-        match self.write_iterative(&mut out, Some(max_bytes), false) {
+        match self.write_iterative(&mut out, Some(max_bytes), false, &[]) {
             Ok(()) => out,
             Err(()) => {
                 while out.len() > max_bytes || !out.is_char_boundary(out.len()) {
@@ -3194,6 +3565,7 @@ impl Data {
         out: &mut W,
         max_bytes: Option<usize>,
         inspect_mode: bool,
+        active_scopes: &[u64],
     ) -> core::result::Result<(), ()> {
         enum Task<'a> {
             Lit(&'a str),
@@ -3294,6 +3666,9 @@ impl Data {
                         tmp.push('>');
                         push_str(&tmp, out)?;
                     }
+                    Data::SecretBytes(_) => {
+                        push_str("#<secret-bytes>", out)?;
+                    }
                     Data::FloatArray(vals) => {
                         push_str("f64[", out)?;
                         for (idx, v) in vals.iter().enumerate() {
@@ -3379,6 +3754,14 @@ impl Data {
                     }
                     Data::Kind(n) => push_str(n.as_str(), out)?,
                     Data::Label(lbl) => {
+                        if let Some(tag) = lbl.opaque() {
+                            if !active_scopes.contains(&tag.scope_id) {
+                                push_str("#<Opaque ", out)?;
+                                push_str(&tag.type_name, out)?;
+                                push_str(">", out)?;
+                                continue;
+                            }
+                        }
                         if matches!(lbl.1, Data::Unit) {
                             push_str(&lbl.0, out)?;
                         } else {
@@ -3419,6 +3802,14 @@ impl Data {
                         stack.push(Task::Lit("["));
                     }
                     Data::Record(fields) => {
+                        if let Some(tag) = fields.opaque() {
+                            if !active_scopes.contains(&tag.scope_id) {
+                                push_str("#<Opaque ", out)?;
+                                push_str(&tag.type_name, out)?;
+                                push_str(">", out)?;
+                                continue;
+                            }
+                        }
                         if fields.is_empty() {
                             push_str("{}", out)?;
                         } else {
@@ -3689,6 +4080,15 @@ impl Data {
                                 }
                                 a.as_slice().cmp(b.as_slice())
                             }
+                        }
+                        (Data::SecretBytes(a), Data::SecretBytes(b)) => {
+                            work = work.saturating_add(a.len().min(b.len()) / 32);
+                            if let Some(limit) = max_work {
+                                if work > limit {
+                                    return Err(());
+                                }
+                            }
+                            a.ct_cmp(b)
                         }
                         (Data::FloatArray(a), Data::FloatArray(b)) => {
                             if Arc::ptr_eq(a, b) {
@@ -4037,6 +4437,10 @@ impl Data {
                 let w = b.len() / 32;
                 return if w > max_work { Err(()) } else { Ok(w) };
             }
+            Data::SecretBytes(b) => {
+                let w = b.len() / 32;
+                return if w > max_work { Err(()) } else { Ok(w) };
+            }
             Data::FloatArray(v) => {
                 let w = v.len() / 8;
                 return if w > max_work { Err(()) } else { Ok(w) };
@@ -4115,6 +4519,9 @@ impl Data {
                     leaf_and_edge_work = leaf_and_edge_work.saturating_add(s.len() / 32);
                 }
                 Data::Bytes(b) => {
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(b.len() / 32);
+                }
+                Data::SecretBytes(b) => {
                     leaf_and_edge_work = leaf_and_edge_work.saturating_add(b.len() / 32);
                 }
                 Data::FloatArray(v) => {
@@ -4283,6 +4690,10 @@ impl Data {
             Data::Keyword(k) => k.heap_identity().map(|(ptr, len)| (11, ptr, len)),
             Data::Kind(k) => k.heap_identity().map(|(ptr, len)| (12, ptr, len)),
             Data::Bytes(b) => b.heap_identity().map(|(ptr, len)| (9, ptr, len)),
+            Data::SecretBytes(s) => {
+                let (ptr, len) = s.heap_identity();
+                Some((13, ptr, len))
+            }
             Data::FloatArray(v) => Some((10, Arc::as_ptr(v) as usize, v.len())),
             _ => None,
         }
@@ -4350,7 +4761,7 @@ impl PartialOrd for Data {
 impl Display for Data {
     /// Iteratively formats KikkoScript [`Data`] without native stack recursion.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        self.write_iterative(f, None, false)
+        self.write_iterative(f, None, false, &[])
             .map_err(|_| core::fmt::Error)
     }
 }
@@ -4377,6 +4788,7 @@ impl Debug for Data {
                 Data::String(s) => write!(f, "String({:?})", s.as_str()),
                 Data::Keyword(k) => write!(f, "Keyword(:{})", k.as_str()),
                 Data::Bytes(b) => write!(f, "Bytes({:?})", b),
+                Data::SecretBytes(_) => write!(f, "SecretBytes(#<secret-bytes>)"),
                 Data::FloatArray(vals) => write!(f, "FloatArray({:?})", vals),
                 Data::Regex(rx) => write!(f, "Regex({})", rx),
                 Data::Lambda(_) => write!(f, "Function(...)"),
@@ -4403,9 +4815,13 @@ impl Debug for Data {
                 Data::Decliner(_) => write!(f, "Decliner(...)"),
                 Data::Kind(n) => write!(f, "Kind({:?})", n.as_str()),
                 Data::Label(lbl) => {
-                    write!(f, "Label({:?}, ", lbl.0)?;
-                    fmt_depth(&lbl.1, f, depth + 1, budget)?;
-                    write!(f, ")")
+                    if let Some(tag) = lbl.opaque() {
+                        write!(f, "#<Opaque {}>", tag.type_name)
+                    } else {
+                        write!(f, "Label({:?}, ", lbl.0)?;
+                        fmt_depth(&lbl.1, f, depth + 1, budget)?;
+                        write!(f, ")")
+                    }
                 }
                 Data::Unit => write!(f, "Unit"),
                 Data::Tuple(t) => {
@@ -4437,19 +4853,23 @@ impl Debug for Data {
                     write!(f, "])")
                 }
                 Data::Record(fields) => {
-                    write!(f, "Record({{")?;
-                    for (i, (k, v)) in fields.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, ", ")?;
+                    if let Some(tag) = fields.opaque() {
+                        write!(f, "#<Opaque {}>", tag.type_name)
+                    } else {
+                        write!(f, "Record({{")?;
+                        for (i, (k, v)) in fields.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            if *budget == 0 {
+                                write!(f, "...")?;
+                                break;
+                            }
+                            write!(f, "{:?}: ", k)?;
+                            fmt_depth(v, f, depth + 1, budget)?;
                         }
-                        if *budget == 0 {
-                            write!(f, "...")?;
-                            break;
-                        }
-                        write!(f, "{:?}: ", k)?;
-                        fmt_depth(v, f, depth + 1, budget)?;
+                        write!(f, "}})")
                     }
-                    write!(f, "}})")
                 }
                 Data::Map(entries) => {
                     write!(f, "Map({{")?;
@@ -4502,7 +4922,7 @@ mod tests {
             ("b".into(), Data::Integer(2)),
             ("a".into(), Data::Integer(1)),
         ]);
-        assert!(matches!(rec, RecordData::Small(_)));
+        assert!(rec.is_small());
         assert_eq!(rec.get("a"), Some(&Data::Integer(1)));
         assert_eq!(rec.get("b"), Some(&Data::Integer(2)));
 
@@ -4516,12 +4936,12 @@ mod tests {
             rec.insert(k.clone(), Data::Integer(i));
             expected.insert(k, Data::Integer(i));
         }
-        assert!(matches!(rec, RecordData::Large(_)));
+        assert!(rec.is_large());
         assert_eq!(rec.len(), 18);
         let keys: Vec<String> = rec.keys().map(String::from).collect();
         let expected_keys: Vec<String> = expected.keys().cloned().collect();
         assert_eq!(keys, expected_keys);
-        assert_eq!(rec, RecordData::Large(expected));
+        assert_eq!(rec, RecordData::from_btree_map(expected));
     }
 
     #[test]
@@ -5245,7 +5665,7 @@ mod tests {
             ("e".to_string(), Data::Integer(5)),
         ];
         let small_rec = RecordData::from_sorted_small(small_entries.clone());
-        assert!(matches!(small_rec, RecordData::Small(_)));
+        assert!(small_rec.is_small());
         let small_data = Data::record_from_sorted_small(small_entries.clone());
         let expected_small = Data::record(small_entries.into_iter().collect());
         assert_eq!(small_data, expected_small);
@@ -5254,7 +5674,7 @@ mod tests {
             .map(|i| (format!("f{i:02}"), Data::Integer(i as i64)))
             .collect();
         let large_rec = RecordData::from_sorted_small(large_entries.clone());
-        assert!(matches!(large_rec, RecordData::Large(_)));
+        assert!(large_rec.is_large());
         let large_data = Data::record_from_sorted_small(large_entries.clone());
         let expected_large = Data::record(large_entries.into_iter().collect());
         assert_eq!(large_data, expected_large);
@@ -5367,7 +5787,7 @@ mod tests {
         let er2 = Data::empty_record_shared();
         assert_eq!(er1, Data::record(BTreeMap::new()));
         assert_eq!(er1, er2);
-        assert!(matches!(er1, Data::Record(ref r) if matches!(r.as_ref(), RecordData::Small(v) if v.is_empty())));
+        assert!(matches!(er1, Data::Record(ref r) if r.is_small() && r.is_empty()));
         #[cfg(feature = "std")]
         {
             assert_eq!(er1.heap_identity(), er2.heap_identity());
@@ -5569,5 +5989,161 @@ mod tests {
                 .expect("valid regex"),
         ));
         assert_eq!(plain_rx.format_inspect_preview(64), "/a+/");
+    }
+
+    #[test]
+    fn wave13a_secret_bytes_and_opaque_tag_invariants() {
+        // Size invariants remain strictly respected.
+        assert!(core::mem::size_of::<Data>() <= 24);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(core::mem::size_of::<LabelBox>(), 8);
+            assert_eq!(core::mem::size_of::<SecretBytes>(), 8);
+        }
+
+        // SecretBytes formatting never leaks bytes or length.
+        let s1 = SecretBytes::new(b"top-secret-token".to_vec());
+        let mut with_slack = Vec::with_capacity(128);
+        with_slack.extend_from_slice(b"top-secret-token");
+        let s2 = SecretBytes::new(with_slack);
+        let s3 = SecretBytes::from_slice(b"top-secret-tokeo");
+        let s_short = SecretBytes::from_slice(b"top");
+
+        assert_eq!(s1.len(), 16);
+        assert_eq!(s1.as_bytes(), b"top-secret-token");
+        assert!(s1.ct_eq(&s2));
+        assert!(!s1.ct_eq(&s3));
+        assert!(!s1.ct_eq(&s_short));
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+        assert_eq!(s1.cmp(&s2), Ordering::Equal);
+        assert_eq!(s1.cmp(&s3), Ordering::Less);
+        assert_eq!(s3.cmp(&s1), Ordering::Greater);
+        assert_eq!(s_short.cmp(&s1), Ordering::Less);
+
+        // Exhaustive check of ct_cmp against shortlex oracle on small byte vectors.
+        let samples: &[&[u8]] = &[
+            b"",
+            b"\x00",
+            b"\x01",
+            b"\x7f",
+            b"\x80",
+            b"\xff",
+            b"\x00\x00",
+            b"\x00\xff",
+            b"\x7f\x80",
+            b"\x80\x00",
+            b"\xff\x00",
+            b"\xff\xff",
+            b"abc",
+            b"abd",
+            b"bbc",
+        ];
+        for &a in samples {
+            for &b in samples {
+                let sa = SecretBytes::from_slice(a);
+                let sb = SecretBytes::from_slice(b);
+                let expected = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+                assert_eq!(sa.ct_cmp(&sb), expected, "ct_cmp mismatch for {:?} vs {:?}", a, b);
+                assert_eq!(sa.ct_eq(&sb), a == b);
+            }
+        }
+
+        // Display, Debug, inspect, preview, and nested formatting always emit "#<secret-bytes>".
+        let d_sec = Data::SecretBytes(s1.clone());
+        assert_eq!(d_sec.kind_name(), "Secret-Bytes");
+        assert_eq!(format!("{}", s1), "#<secret-bytes>");
+        assert_eq!(format!("{:?}", s1), "#<secret-bytes>");
+        assert_eq!(format!("{}", d_sec), "#<secret-bytes>");
+        assert_eq!(format!("{:?}", d_sec), "SecretBytes(#<secret-bytes>)");
+        assert_eq!(d_sec.format_inspect_bounded(64).unwrap(), "#<secret-bytes>");
+        assert_eq!(d_sec.format_preview(64), "#<secret-bytes>");
+        assert_eq!(
+            Data::list(vec![d_sec.clone()]).format_inspect_bounded(64).unwrap(),
+            "[#<secret-bytes>]"
+        );
+
+        // OpaqueTag sealing for Record and Label (including Record Small->Large promotion).
+        let tag_rec = OpaqueTag::new("Token", 42);
+        let mut op_rec = RecordData::from_pairs(vec![("secret".into(), Data::string("hunter2"))])
+            .with_opaque(tag_rec.clone());
+        assert_eq!(op_rec.opaque(), Some(&tag_rec));
+        for i in 0..20 {
+            op_rec.insert(format!("k{:02}", i), Data::Integer(i));
+        }
+        assert!(op_rec.is_large());
+        assert_eq!(op_rec.opaque(), Some(&tag_rec));
+
+        let sealed_rec = Data::Record(Arc::new(
+            RecordData::from_pairs(vec![("secret".into(), Data::string("hunter2"))])
+                .with_opaque(OpaqueTag::new("Token", 42)),
+        ));
+        assert_eq!(sealed_rec.format_inspect_bounded(256).unwrap(), "#<Opaque Token>");
+        assert_eq!(sealed_rec.format_inspect_preview(256), "#<Opaque Token>");
+        assert_eq!(sealed_rec.format_preview(256), "#<Opaque Token>");
+        assert_eq!(format!("{}", sealed_rec), "#<Opaque Token>");
+        assert_eq!(
+            sealed_rec.format_inspect_bounded_in_scopes(256, &[99]).unwrap(),
+            "#<Opaque Token>"
+        );
+        assert_eq!(
+            sealed_rec.format_inspect_bounded_in_scopes(256, &[42]).unwrap(),
+            "{ secret = \"hunter2\" }"
+        );
+
+        let sealed_lbl = Data::label_opaque(
+            "Wrap",
+            Data::string("hidden"),
+            OpaqueTag::new("SecretBox", 77),
+        );
+        assert_eq!(sealed_lbl.format_inspect_bounded(256).unwrap(), "#<Opaque SecretBox>");
+        assert_eq!(sealed_lbl.format_preview(256), "#<Opaque SecretBox>");
+        assert_eq!(
+            sealed_lbl.format_inspect_bounded_in_scopes(256, &[77]).unwrap(),
+            "Wrap \"hidden\""
+        );
+        // Nested container still seals foreign opaque values and reveals active-scope ones.
+        let nested = Data::list(vec![sealed_rec.clone(), sealed_lbl.clone()]);
+        assert_eq!(
+            nested.format_inspect_bounded_in_scopes(256, &[42]).unwrap(),
+            "[{ secret = \"hunter2\" }, #<Opaque SecretBox>]"
+        );
+        assert_eq!(
+            nested.format_inspect_bounded_in_scopes(256, &[42, 77]).unwrap(),
+            "[{ secret = \"hunter2\" }, Wrap \"hidden\"]"
+        );
+    }
+
+    #[test]
+    fn opaque_debug_seals_record_label_and_data_without_leaking_internals() {
+        let rec = RecordData::from_pairs(vec![("pin".into(), Data::string("super-secret-pin"))])
+            .with_opaque(OpaqueTag::new("Vault", 101));
+        assert_eq!(format!("{:?}", rec), "#<Opaque Vault>");
+        assert!(!format!("{:?}", rec).contains("super-secret-pin"));
+
+        let lbl = LabelBox::new_opaque(
+            "Wrap".into(),
+            Data::string("hidden-payload"),
+            OpaqueTag::new("SecretBox", 202),
+        );
+        assert_eq!(format!("{:?}", lbl), "#<Opaque SecretBox>");
+        assert!(!format!("{:?}", lbl).contains("hidden-payload"));
+
+        let d_rec = Data::Record(Arc::new(rec));
+        let d_lbl = Data::Label(lbl);
+        assert_eq!(format!("{:?}", d_rec), "#<Opaque Vault>");
+        assert_eq!(format!("{:?}", d_lbl), "#<Opaque SecretBox>");
+
+        let nested = Data::tuple(vec![d_rec, d_lbl]);
+        let dbg = format!("{:?}", nested);
+        assert_eq!(dbg, "Tuple([#<Opaque Vault>, #<Opaque SecretBox>])");
+        assert!(!dbg.contains("super-secret-pin"));
+        assert!(!dbg.contains("hidden-payload"));
+
+        // SecretBytes::new with excess spare capacity retains exact bytes cleanly.
+        let mut with_slack = Vec::with_capacity(128);
+        with_slack.extend_from_slice(b"exact-secret");
+        let sec = SecretBytes::new(with_slack);
+        assert_eq!(sec.as_bytes(), b"exact-secret");
     }
 }

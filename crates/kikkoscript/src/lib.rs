@@ -115,8 +115,8 @@ pub use common::{
     },
     BytecodeError, Bytes, Closure, Data, EffectRow, EffectTag, EffectType, FieldRow, FloatArray,
     HostFnHandle, InferredType, Inject, InvalidOpcodeError, KkBytes, KkStr, MacroOrigin, Module,
-    ModuleLoadError, PackageEntry, Rat, RecordData, RegexCompileError, Scheme, Source, Span,
-    SpanKey, Ty, UserDataHandle, VarKind, VerifyError,
+    ModuleLoadError, OpaqueTag, PackageEntry, Rat, RecordData, RegexCompileError, Scheme,
+    SecretBytes, Source, Span, SpanKey, Ty, UserDataHandle, VarKind, VerifyError,
 };
 pub use compiler::{
     compile_module_tree,
@@ -124,6 +124,7 @@ pub use compiler::{
     compile_source,
     compile_source_checked,
     interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface},
+    separate::{analyze_package_effects, collect_package_effects, PackageEffectReport},
     syntax::{Note, Syntax},
     typecheck_module_tree,
     typecheck_source,
@@ -131,8 +132,8 @@ pub use compiler::{
 pub use format::{escape_kk_string, format_kk_string_literal, format_source};
 pub use host::{
     CompileConfig, Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, Host,
-    HostBytecode, HostError, HostModule, SandboxConfig, TypeMismatchError, SANDBOX_MAX_FRAMES,
-    SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+    HostBytecode, HostError, HostModule, SandboxConfig, TraceRedactionPolicy, TypeMismatchError,
+    SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
 #[cfg(feature = "std")]
 pub use host_term::{MockTermDriver, PosixTermDriver, TermDriver, TermError};
@@ -154,15 +155,16 @@ pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_cache,
     compile_module_with_prelude_checked, compile_with_prelude, compile_with_prelude_checked,
-    prelude_source, std_cli_source, std_concurrency_source, std_fmt_source, std_grammar_source,
-    std_ii_source, std_io_source, std_json_source, std_map_source, std_net_source, std_ord_source,
-    std_os_source, std_par_source, std_path_source, std_pred_source, std_spec_source,
-    std_stream_source, std_supervisor_source, std_term_source, typecheck_module_with_prelude,
-    typecheck_module_with_prelude_with_edition, typecheck_with_prelude, PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE,
-    STD_FMT_SOURCE, STD_GRAMMAR_SOURCE, STD_II_SOURCE, STD_IO_SOURCE, STD_JSON_SOURCE,
-    STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE,
-    STD_PATH_SOURCE, STD_PRED_SOURCE, STD_SPEC_SOURCE, STD_STREAM_SOURCE, STD_SUPERVISOR_SOURCE,
-    STD_TERM_SOURCE,
+    prelude_source, std_cli_source, std_concurrency_source, std_crypto_source, std_fmt_source,
+    std_grammar_source, std_ii_source, std_io_source, std_json_source, std_map_source,
+    std_net_source, std_ord_source, std_os_source, std_par_source, std_path_source,
+    std_pred_source, std_spec_source, std_stream_source, std_supervisor_source, std_term_source,
+    typecheck_module_with_prelude, typecheck_module_with_prelude_with_edition,
+    typecheck_with_prelude, PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE,
+    STD_CRYPTO_SOURCE, STD_FMT_SOURCE, STD_GRAMMAR_SOURCE, STD_II_SOURCE, STD_IO_SOURCE,
+    STD_JSON_SOURCE, STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE,
+    STD_PAR_SOURCE, STD_PATH_SOURCE, STD_PRED_SOURCE, STD_SPEC_SOURCE, STD_STREAM_SOURCE,
+    STD_SUPERVISOR_SOURCE, STD_TERM_SOURCE,
 };
 pub use session::{is_balanced_input, Session, SessionError};
 pub use vm::{

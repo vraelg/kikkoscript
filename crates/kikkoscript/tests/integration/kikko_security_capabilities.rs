@@ -507,7 +507,39 @@ end
 ((uid-ok, csprng-bounds-ok, bad-prefix), (rev, str-len host-id, stage-ok))
 "#;
 
+    // 2a. Default policy redacts `Csprng-Bytes` in `EffectTrace` and fails closed on replay.
+    {
+        let mut default_host = Host::new()
+            .with_os_uid()
+            .with_csprng()
+            .with_ro_dir("repo", &repo)
+            .with_mktemp_dir(&base);
+        let (_, redacted_trace) = default_host
+            .eval_str_recorded(script)
+            .expect("live kikko pipeline under default redaction");
+        let csprng_ev = redacted_trace
+            .events
+            .iter()
+            .find(|e| e.name == "Csprng-Bytes")
+            .expect("Csprng-Bytes event recorded");
+        assert!(csprng_ev.redacted);
+        assert_eq!(
+            csprng_ev.response,
+            kikkoscript::ResumeSignal::Value(Data::string("<redacted>"))
+        );
+        let err = default_host
+            .replay_str(script, &redacted_trace)
+            .expect_err("replaying redacted Csprng-Bytes trace must fail closed");
+        assert!(
+            matches!(err, kikkoscript::HostError::ReplayDivergence(ref m) if m.contains("redacted")),
+            "expected redacted ReplayDivergence, got {:?}",
+            err
+        );
+    }
+
+    // 2b. Explicit opt-in allows deterministic replay of synthetic `Csprng-Bytes` traces.
     let mut live_host = Host::new()
+        .with_trace_allow_env_and_csprng(true)
         .with_os_uid()
         .with_csprng()
         .with_ro_dir("repo", &repo)

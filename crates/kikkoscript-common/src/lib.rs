@@ -26,6 +26,7 @@ pub mod __private {
 mod builtins;
 pub mod bytecode;
 mod closure;
+pub mod crypto;
 mod data;
 pub mod effect;
 mod error;
@@ -48,8 +49,9 @@ pub use builtins::{Builtin, BuiltinSpec, BuiltinVisibility};
 pub use closure::{Closure, RecGroup, Upvalue, UpvalueCell};
 pub use data::{
     cmp_f64_canonical, drain_drop_stack, Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle,
-    KkBytes, KkStr, LabelBox, ListSlice, PartialBuiltin, RecordData, RecordIter, SharedMap,
-    SharedSet, SharedString, SharedTuple, UserDataHandle, KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
+    KkBytes, KkStr, LabelBox, ListSlice, OpaqueTag, PartialBuiltin, RecordData, RecordIter,
+    SecretBytes, SharedMap, SharedSet, SharedString, SharedTuple, UserDataHandle,
+    KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
 };
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
 pub use error::{
@@ -88,6 +90,8 @@ const _: () = {
 
     assert_send_sync::<Data>();
     assert_send_sync::<LabelBox>();
+    assert_send_sync::<OpaqueTag>();
+    assert_send_sync::<SecretBytes>();
     assert_send_sync::<Closure>();
     assert_send_sync::<lambda::Lambda>();
     assert_send_sync::<Source>();

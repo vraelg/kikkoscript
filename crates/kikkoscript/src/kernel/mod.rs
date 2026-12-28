@@ -143,12 +143,12 @@ impl_record_effect!(Log, "Log", {
 pub struct ReadEnv(pub String);
 impl_newtype_effect!(ReadEnv, "Read-Env", String);
 
-/// Sandboxed full environment map capability (`effect Read-Environ`).
+/// Sandboxed full environment map capability (`effect Read-All-Env`).
 /// Returns the host's explicit allowlisted environment map; never reads
 /// ambient process environment variables.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ReadEnviron(pub ());
-impl_newtype_effect!(ReadEnviron, "Read-Environ", ());
+pub struct ReadAllEnv(pub ());
+impl_newtype_effect!(ReadAllEnv, "Read-All-Env", ());
 
 /// Sandboxed file read host capability (`effect Read-File`).
 /// Hosts explicitly enforce path allowlists / root jails; the VM itself has
@@ -195,15 +195,15 @@ impl_record_effect!(TcpOpen, "Tcp-Open", {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TcpWrite {
     pub handle: UserDataHandle,
-    pub data: String,
+    pub data: Bytes,
 }
 impl_record_effect!(TcpWrite, "Tcp-Write", {
     handle: UserDataHandle => "handle",
-    data: String => "data",
+    data: Bytes => "data",
 });
 
 /// Capability-gated non-blocking TCP read effect (`effect Tcp-Try-Read`).
-/// Returns `Tcp-Would-Block ()`, `Tcp-Data String`, `Tcp-Eof ()`, or `Tcp-Err String`
+/// Returns `Tcp-Would-Block ()`, `Tcp-Data Bytes`, `Tcp-Eof ()`, or `Tcp-Err String`
 /// so cooperative tasks inside `std.concurrency.scope` can `yield s` on `WouldBlock`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TcpTryRead {
@@ -318,6 +318,29 @@ impl_record_effect!(ExecProc, "Exec-Proc", {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecProcBatch(pub (i64, Vec<ExecProc>));
 impl_newtype_effect!(ExecProcBatch, "Exec-Proc-Batch", (i64, Vec<ExecProc>));
+
+/// Options record for [`ExecProcBatchOpts`] (`std.os.exec-proc-batch-opts`),
+/// matching `record Batch-Opts = { max-concurrency :: Int, fail-fast :: Bool }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchOpts {
+    pub max_concurrency: i64,
+    pub fail_fast: bool,
+}
+impl_record_inject!(BatchOpts, {
+    max_concurrency: i64 => "max-concurrency",
+    fail_fast: bool => "fail-fast",
+});
+
+/// Bounded parallel shell-free subprocess batch invocation with options
+/// (`effect Exec-Proc-Batch-Opts`; takes `(Batch-Opts, [Proc-Req])` and returns
+/// `List[Result[Proc-Output, Proc-Error]]` preserving exact input order).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecProcBatchOpts(pub (BatchOpts, Vec<ExecProc>));
+impl_newtype_effect!(
+    ExecProcBatchOpts,
+    "Exec-Proc-Batch-Opts",
+    (BatchOpts, Vec<ExecProc>)
+);
 
 /// Captured structured output returned as `Ok Proc-Output` by `Exec-Proc`
 /// (including non-zero exit codes and optional Unix termination signal so
@@ -824,6 +847,17 @@ impl_record_effect!(DirSha256Hex, "Dir-Sha256-Hex", {
     path: String => "path",
 });
 
+/// Jailed directory capability (`Dir-Cap`): streaming FIPS 180-4 raw 32-byte SHA-256 digest of a regular file inside `dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirSha256Bytes {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+impl_record_effect!(DirSha256Bytes, "Dir-Sha256-Bytes", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
+
 /// Jailed directory capability (`Dir-Cap`): recursively remove a temporary
 /// directory created via `Fs-Mktemp-Dir`, revoking its capability handle and
 /// releasing its per-host quota slot.
@@ -899,6 +933,13 @@ impl_newtype_effect!(ReadStdinBytes, "Read-Stdin-Bytes", ());
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadPassword(pub String);
 impl_newtype_effect!(ReadPassword, "Read-Password", String);
+
+/// Read a password or passphrase from an interactive terminal with echo disabled
+/// into a zeroize-on-drop `Secret-Bytes` buffer
+/// (`effect Read-Password-Secret`; `String -> Result[Option[Secret-Bytes], String]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadPasswordSecret(pub String);
+impl_newtype_effect!(ReadPasswordSecret, "Read-Password-Secret", String);
 
 /// Inspect whether `:stdin`, `:stdout`, or `:stderr` is attached to a TTY (`effect Is-Tty`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1260,9 +1301,9 @@ fn spawn_bounded_pipe_reader<R: io::Read + Send + 'static>(
 /// Spawns `cmd` with optional deadlock-free `stdin` piping, concurrent bounded
 /// `stdout`/`stderr` reader threads capped at `max_bytes` (and optionally an
 /// atomic shared batch output budget across concurrent workers and streams),
-/// optional wall-clock timeout, RAII child cleanup, and bounded pipe-drain
-/// joins (preventing hangs when a killed subprocess leaves a grandchild holding
-/// stdio open).
+/// optional wall-clock timeout, optional batch fail-fast cancellation flag,
+/// RAII child cleanup, and bounded pipe-drain joins (preventing hangs when a
+/// killed subprocess leaves a grandchild holding stdio open).
 #[cfg(feature = "std")]
 fn run_child_bounded(
     cmd: &mut std::process::Command,
@@ -1271,6 +1312,7 @@ fn run_child_bounded(
     max_bytes: usize,
     timeout: Option<std::time::Duration>,
     shared_budget: Option<&alloc::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus), ProcError> {
     use std::io::Write;
     use std::process::Stdio;
@@ -1281,6 +1323,12 @@ fn run_child_bounded(
     use std::time::{Duration, Instant};
 
     const DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+    if cancel_flag.is_some_and(|cf| cf.load(Ordering::Acquire)) {
+        return Err(ProcError::Denied(String::from(
+            "batch cancelled by fail-fast",
+        )));
+    }
 
     let stdin_bytes = stdin_bytes.filter(|b| !b.is_empty());
     cmd.stdin(if stdin_bytes.is_some() {
@@ -1306,6 +1354,7 @@ fn run_child_bounded(
         .is_some()
         .then(|| Arc::new(AtomicBool::new(false)));
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut exit_status = None;
 
     let in_rx = match (stdin_pipe, stdin_bytes) {
@@ -1370,6 +1419,15 @@ fn run_child_bounded(
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let mut poll_sleep = Duration::from_micros(100);
     loop {
+        if cancel_flag.is_some_and(|cf| cf.load(Ordering::Acquire)) {
+            cancelled = true;
+            if let Some(ref mut ch) = guard.0 {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            guard.0 = None;
+            break;
+        }
         if truncated_flag.load(Ordering::Acquire) {
             if let Some(ref mut ch) = guard.0 {
                 let _ = ch.kill();
@@ -1414,12 +1472,17 @@ fn run_child_bounded(
         }
     }
 
-    if timed_out || truncated_flag.load(Ordering::Acquire) {
+    if cancelled || timed_out || truncated_flag.load(Ordering::Acquire) {
         if let Some(rx) = in_rx {
             let _ = rx.recv_timeout(DRAIN_GRACE);
         }
         let _ = out_rx.recv_timeout(DRAIN_GRACE);
         let _ = err_rx.recv_timeout(DRAIN_GRACE);
+        if cancelled {
+            return Err(ProcError::Denied(String::from(
+                "batch cancelled by fail-fast",
+            )));
+        }
         if timed_out {
             let ms = timeout.map(|d| d.as_millis()).unwrap_or(0);
             return Err(ProcError::Timeout(format!(
@@ -1528,7 +1591,7 @@ pub(crate) fn run_command_bounded_with_timeout(
     timeout: Option<std::time::Duration>,
 ) -> Result<String, String> {
     let (out_buf, err_buf, status) =
-        run_child_bounded(cmd, label, None, max_bytes, timeout, None)
+        run_child_bounded(cmd, label, None, max_bytes, timeout, None, None)
             .map_err(ProcError::into_message)?;
     if status.success() {
         Ok(String::from_utf8_lossy(&out_buf).into_owned())
@@ -1557,14 +1620,22 @@ pub(crate) fn run_proc_bounded_with_timeout(
     max_bytes: usize,
     timeout: Option<std::time::Duration>,
     shared_budget: Option<&alloc::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ProcOutput, ProcError> {
     let stdin_opt = if stdin_bytes.is_empty() {
         None
     } else {
         Some(stdin_bytes)
     };
-    let (out_buf, err_buf, status) =
-        run_child_bounded(cmd, label, stdin_opt, max_bytes, timeout, shared_budget)?;
+    let (out_buf, err_buf, status) = run_child_bounded(
+        cmd,
+        label,
+        stdin_opt,
+        max_bytes,
+        timeout,
+        shared_budget,
+        cancel_flag,
+    )?;
     let exit_code = status.code().unwrap_or(-1) as i64;
     #[cfg(unix)]
     let signal = {
@@ -1952,13 +2023,33 @@ impl From<String> for KernelError {
 ///   terminates only the direct child PID; detached grandchild processes holding
 ///   inherited stdio descriptors are not killed across process groups.
 #[cfg(feature = "std")]
+const DEFAULT_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(feature = "std")]
+const MAX_GUEST_TIMEOUT_MS: u64 = 600_000;
+
+/// Computes the effective timeout for [`handle_shell`]'s `Exec-Proc` handler:
+/// guest-supplied `timeout-ms` clamps to [`MAX_GUEST_TIMEOUT_MS`] (600s) rather
+/// than the 30s default, while `None` retains [`DEFAULT_SHELL_TIMEOUT`].
+#[cfg(feature = "std")]
+fn effective_shell_exec_proc_timeout(
+    timeout_ms: Option<i64>,
+) -> Result<std::time::Duration, ProcError> {
+    match timeout_ms {
+        Some(ms) if ms <= 0 => Err(ProcError::Denied(
+            "Exec-Proc timeout-ms must be positive".to_string(),
+        )),
+        Some(ms) => Ok(std::time::Duration::from_millis(
+            (ms as u64).min(MAX_GUEST_TIMEOUT_MS),
+        )),
+        None => Ok(DEFAULT_SHELL_TIMEOUT),
+    }
+}
+
+#[cfg(feature = "std")]
 pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelError>> {
     use crate::common::effect as eff_ids;
     use crate::common::Inject as _;
-    use std::{process::Command, time::Duration};
-
-    const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
-    const MAX_GUEST_TIMEOUT_MS: u64 = 600_000;
+    use std::process::Command;
 
     if let Some(ExecShell(cmd)) = effect.matches_builtin::<ExecShell>(eff_ids::EXEC_SHELL_EFFECT_ID)
     {
@@ -2045,24 +2136,14 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
                     c.env(k, v);
                 }
             }
-            let effective_timeout = match req.timeout_ms {
-                Some(ms) if ms <= 0 => {
-                    return Err(ProcError::Denied(
-                        "Exec-Proc timeout-ms must be positive".to_string(),
-                    ));
-                }
-                Some(ms) => Some(
-                    Duration::from_millis((ms as u64).min(MAX_GUEST_TIMEOUT_MS))
-                        .min(DEFAULT_SHELL_TIMEOUT),
-                ),
-                None => Some(DEFAULT_SHELL_TIMEOUT),
-            };
+            let effective_timeout = Some(effective_shell_exec_proc_timeout(req.timeout_ms)?);
             run_proc_bounded_with_timeout(
                 &mut c,
                 &format!("Exec-Proc `{}`", prog),
                 &req.stdin.0,
                 MAX_EXEC_OUTPUT_BYTES,
                 effective_timeout,
+                None,
                 None,
             )
         })();
@@ -2351,7 +2432,7 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         // Direct child exits immediately while grandchild holds stdout open for 3s (> 2s drain).
         cmd.args(["-c", "(sleep 3) & exit 0"]);
-        let err = run_child_bounded(&mut cmd, "grandchild-pipe", None, 4096, None, None)
+        let err = run_child_bounded(&mut cmd, "grandchild-pipe", None, 4096, None, None, None)
             .expect_err("grandchild holding stdout open past drain deadline must return Timeout");
         assert!(
             matches!(err, ProcError::Timeout(_)),
@@ -2401,21 +2482,24 @@ mod tests {
         }
         let mut kill9 = Command::new("/bin/sh");
         kill9.args(["-c", "kill -9 $$"]);
-        let out9 = run_proc_bounded_with_timeout(&mut kill9, "sigkill", &[], 4096, None, None)
+        let out9 =
+            run_proc_bounded_with_timeout(&mut kill9, "sigkill", &[], 4096, None, None, None)
             .expect("SIGKILL subprocess returns Ok ProcOutput with signal");
         assert_eq!(out9.exit_code, -1);
         assert_eq!(out9.signal, Some(9));
 
         let mut kill15 = Command::new("/bin/sh");
         kill15.args(["-c", "kill -15 $$"]);
-        let out15 = run_proc_bounded_with_timeout(&mut kill15, "sigterm", &[], 4096, None, None)
+        let out15 =
+            run_proc_bounded_with_timeout(&mut kill15, "sigterm", &[], 4096, None, None, None)
             .expect("SIGTERM subprocess returns Ok ProcOutput with signal");
         assert_eq!(out15.exit_code, -1);
         assert_eq!(out15.signal, Some(15));
 
         let mut normal = Command::new("/bin/sh");
         normal.args(["-c", "exit 7"]);
-        let out_norm = run_proc_bounded_with_timeout(&mut normal, "exit7", &[], 4096, None, None)
+        let out_norm =
+            run_proc_bounded_with_timeout(&mut normal, "exit7", &[], 4096, None, None, None)
             .expect("normal non-zero exit returns Ok ProcOutput without signal");
         assert_eq!(out_norm.exit_code, 7);
         assert_eq!(out_norm.signal, None);
@@ -2430,8 +2514,45 @@ mod tests {
             4096,
             Some(std::time::Duration::MAX),
             None,
+            None,
         )
         .expect("Duration::MAX timeout must not overflow Instant::now");
         assert_eq!(out_max.stdout.0, b"ok");
+    }
+
+    #[test]
+    fn wave13a_handle_shell_exec_proc_timeout_clamps_to_max_guest_not_default() {
+        use std::time::Duration;
+
+        assert_eq!(
+            effective_shell_exec_proc_timeout(None),
+            Ok(DEFAULT_SHELL_TIMEOUT)
+        );
+        assert!(matches!(
+            effective_shell_exec_proc_timeout(Some(0)),
+            Err(ProcError::Denied(_))
+        ));
+        assert!(matches!(
+            effective_shell_exec_proc_timeout(Some(-100)),
+            Err(ProcError::Denied(_))
+        ));
+        assert_eq!(
+            effective_shell_exec_proc_timeout(Some(5_000)),
+            Ok(Duration::from_millis(5_000))
+        );
+        // Must NOT be clamped down to DEFAULT_SHELL_TIMEOUT (30s).
+        assert_eq!(
+            effective_shell_exec_proc_timeout(Some(45_000)),
+            Ok(Duration::from_millis(45_000))
+        );
+        assert_eq!(
+            effective_shell_exec_proc_timeout(Some(600_000)),
+            Ok(Duration::from_millis(600_000))
+        );
+        // Above MAX_GUEST_TIMEOUT_MS (600s) MUST clamp to 600s.
+        assert_eq!(
+            effective_shell_exec_proc_timeout(Some(900_000)),
+            Ok(Duration::from_millis(600_000))
+        );
     }
 }

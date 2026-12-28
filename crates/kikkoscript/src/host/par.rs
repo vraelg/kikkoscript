@@ -1109,7 +1109,10 @@ fn run_par_call_data(
                 }
                 Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
                     debit_one_step(s_steps, cancel_flag, "Label")?;
-                    let res = Data::label(lbl.0.clone(), arg);
+                    let res = match lbl.opaque().cloned() {
+                        Some(tag) => Data::label_opaque(lbl.0.clone(), arg, tag),
+                        None => Data::label(lbl.0.clone(), arg),
+                    };
                     if let Some(sm) = s_mem {
                         if let Err(e) = charge_shared_data_bytes(&res, sm) {
                             cancel_flag.store(true, Ordering::Release);

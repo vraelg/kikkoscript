@@ -101,8 +101,9 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             "Cannot combine `--cache-dir` with `--no-cache` on `kk check`".to_string(),
         ));
     }
-    if let Some(ref cache_dir) = opts.cache_dir {
-        crate::cache::validate_cache_dir_flag(cache_dir).map_err(CheckFailure::Io)?;
+    if !opts.no_cache {
+        crate::cache::resolve_explicit_key_base(opts.cache_dir.as_deref(), true)
+            .map_err(CheckFailure::Io)?;
     }
 
     let path = &opts.path;
@@ -126,6 +127,8 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             !opts.offline,
             opts.locked,
             opts.tests,
+            opts.cache_dir.as_deref(),
+            !opts.no_cache,
         )
         .map_err(CheckFailure::Io)?
         {
@@ -207,6 +210,8 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             locked: opts.locked,
             verify_lock_if_present: true,
             include_dev: false,
+            cache_dir: opts.cache_dir.clone(),
+            allow_env_cache_dir: !opts.no_cache,
         };
 
         let mut targets: Vec<ResolvedTarget> = Vec::new();

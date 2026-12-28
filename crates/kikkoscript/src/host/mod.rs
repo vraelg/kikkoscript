@@ -42,8 +42,8 @@ use crate::{
     compat::*,
     compiler::syntax::Syntax,
     kernel::{
-        ClockMonotonic, ClockNow, IsTty, OsArgs, OsUid, OsUidInfo, OsUmask, Random, ReadEnv,
-        ReadEnviron, ReadPassword,
+        ClockMonotonic, ClockNow, IsTty, OsArgs, OsUid, OsUidInfo, OsUmask, Random, ReadAllEnv,
+        ReadEnv, ReadPassword, ReadPasswordSecret,
     },
     vm::fiber::{ResumeSignal, DEFAULT_MAX_FRAMES},
 };
@@ -85,7 +85,8 @@ mod types;
 pub use module::HostModule;
 pub use types::{
     Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, HostBytecode, HostError,
-    TypeMismatchError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+    TraceRedactionPolicy, TypeMismatchError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES,
+    SANDBOX_MEMORY_BUDGET,
 };
 
 #[cfg(feature = "std")]
@@ -224,6 +225,9 @@ pub struct Host<'a> {
     /// Host-owned bounded weak-keyed LRU cache of compiled grammars shared
     /// across all fibers and parallel workers spawned by this host.
     grammar_cache: Arc<crate::common::sync::Lock<crate::vm::fiber::HostGrammarCache>>,
+    /// Policy governing redaction of sensitive effects inside recorded
+    /// [`EffectTrace`] logs (defaults to [`TraceRedactionPolicy::RedactSensitive`]).
+    trace_redaction: TraceRedactionPolicy,
 }
 
 impl<'a> core::fmt::Debug for Host<'a> {
@@ -277,7 +281,29 @@ impl<'a> Host<'a> {
             handlers: EffectHandlers::default(),
             ii_tags: None,
             grammar_cache,
+            trace_redaction: TraceRedactionPolicy::RedactSensitive,
         }
+    }
+
+    /// Configures whether recorded [`EffectTrace`] logs allow capturing
+    /// unredacted `Read-Env`, `Read-All-Env`, `Read-Environ`, and `Csprng-Bytes`
+    /// responses for deterministic offline replay in test harnesses.
+    ///
+    /// Even when `allow` is `true`, `Read-Password`, `Read-Password-Secret`, and
+    /// any `Data::SecretBytes` value anywhere inside an effect payload or
+    /// response are **always** redacted unconditionally and cannot be replayed.
+    pub fn with_trace_allow_env_and_csprng(mut self, allow: bool) -> Self {
+        self.trace_redaction = if allow {
+            TraceRedactionPolicy::AllowEnvAndCsprng
+        } else {
+            TraceRedactionPolicy::RedactSensitive
+        };
+        self
+    }
+
+    /// Returns this host's current [`TraceRedactionPolicy`].
+    pub fn trace_redaction_policy(&self) -> TraceRedactionPolicy {
+        self.trace_redaction
     }
 
     /// Returns the number of live compiled grammars currently cached on this
@@ -437,6 +463,7 @@ impl<'a> Host<'a> {
         if self.caps.io {
             out.insert("Show".to_string());
             out.insert("Write".to_string());
+            out.insert("Choice".to_string());
             out.insert("Flush".to_string());
         }
         if self.caps.stderr {
@@ -732,7 +759,7 @@ impl<'a> Host<'a> {
         )
     }
 
-    /// Grants sandboxed, read-only `Read-Env` lookups and `Read-Environ` full
+    /// Grants sandboxed, read-only `Read-Env` lookups and `Read-All-Env` full
     /// map inspection backed strictly by the explicit `env` allowlist map
     /// (never reads ambient process environment variables).
     pub fn with_env_map(self, env: BTreeMap<String, String>) -> Self {
@@ -741,9 +768,9 @@ impl<'a> Host<'a> {
             crate::common::effect::READ_ENV_EFFECT_ID,
             move |ReadEnv(key)| Ok(env.get(&key).cloned()),
         )
-        .on_builtin_effect::<ReadEnviron, BTreeMap<String, String>, _>(
-            crate::common::effect::READ_ENVIRON_EFFECT_ID,
-            move |ReadEnviron(())| Ok(env_all.clone()),
+        .on_builtin_effect::<ReadAllEnv, BTreeMap<String, String>, _>(
+            crate::common::effect::READ_ALL_ENV_EFFECT_ID,
+            move |ReadAllEnv(())| Ok(env_all.clone()),
         )
     }
 
@@ -791,6 +818,20 @@ impl<'a> Host<'a> {
         self.on_builtin_effect::<ReadPassword, Result<Option<String>, String>, _>(
             crate::common::effect::READ_PASSWORD_EFFECT_ID,
             move |ReadPassword(prompt)| Ok(f(&prompt)),
+        )
+    }
+
+    /// Registers a custom `Read-Password-Secret` handler
+    /// (`String -> Result[Option[Secret-Bytes], String]`), enabling
+    /// deterministic offline testing and custom zeroize-on-drop prompt backends
+    /// in both `std` and `#![no_std]` hosts.
+    pub fn with_read_password_secret<F>(self, f: F) -> Self
+    where
+        F: Fn(&str) -> Result<Option<crate::common::SecretBytes>, String> + Send + Sync + 'static,
+    {
+        self.on_builtin_effect::<ReadPasswordSecret, Result<Option<crate::common::SecretBytes>, String>, _>(
+            crate::common::effect::READ_PASSWORD_SECRET_EFFECT_ID,
+            move |ReadPasswordSecret(prompt)| Ok(f(&prompt)),
         )
     }
 

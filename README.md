@@ -34,7 +34,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
   has intentionally departed well past Passerine's original ~8k LOC minimalist
   core — adding Hybrid B + Castagna set-theoretic types, zero-dep Raku S05
   regexes and grammars, multi-parameter static traits, `where` contracts,
-  Lisp-grade conditions and restarts, and 18 on-demand `std.*` modules. Anyone
+  Lisp-grade conditions and restarts, and 19 on-demand `std.*` modules. Anyone
   looking for Isaac Clayton's minimalist Passerine vision should inspect
   `passerine-base` directly; see [`ATTRIBUTION.md`](./ATTRIBUTION.md) for full
   upstream credit to Isaac Clayton and the Passerine community.
@@ -64,15 +64,16 @@ patterns, and discarding whatever doesn't survive scrutiny.
 > strict non-automagic operators (`+`/`-` numeric, `~` strings, `++` sequences) with language-wide whitespace-sensitive spacing and tight prefix unary `+x`/`-x`/`.field`,
 > postfix `pat as whole` aliases, point-free `match do | ... end`, multi-clause function equations,
 > private-by-default `@pub` modules with Rust-native `src/lib.kk` layout and zero ambient siblings,
-> `#!` executable script shebangs, trait-extensible `~~` smartmatch (`Accepts`), prelude static `To-String` (`to-string`, powering `"${expr}"` interpolation and `std.io`) + universal bounded DAG-safe `inspect` + `std.fmt` builders, Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `${= ... =}`), Unicode 15.1 graphemes & display width,
+> `#!` executable script shebangs, trait-extensible `~~` smartmatch (`Accepts`), prelude static `To-String` (`to-string`, powering `"${expr}"` interpolation and `std.io`) + universal bounded DAG-safe `inspect` + `std.fmt` builders, Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `${= ... =}`), Unicode 17.0 graphemes & display width,
 > callable zero-dep Raku S05 regexes (`/regex/`, `;` comments, `Regex <: String -> Bool`) & composable `grammar Name do ... end` (`proto`/`multi` `:sym<...>`, lookbehind, inline adverbs),
 > shell-free subprocesses (hygienic `std.os.cmd [...]` / `std.os.cmd-in dir [...]` macros and `std.os.exec-proc` via `Exec-Proc`),
 > hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade `:keyword` conditions & restarts,
-> 18 on-demand `std` modules (`std.ii`, `std.spec`, `std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
-> compact 16-byte SSO `KkStr`, exact `Rat` / `Bytes` / `F64Array`, separate compilation with cached `PreludeSnapshot`,
+> 19 on-demand `std` modules (`std.ii`, `std.spec`, `std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`, `std.crypto`),
+> compact 16-byte SSO `KkStr`, exact `Rat` / `Bytes` / zeroize-on-drop `Secret-Bytes` / `F64Array`, separate compilation with cached `PreludeSnapshot`,
 > static last-use Vaporization, fixed-width `.kkb` v2 verified bytecode serialization with SHA-256 integrity,
+> per-package `allow-effects` dependency isolation, `Umibudo.lock` effect capability diffing, static `kk build` effect-to-capability cross-checking,
 > shared `#![no_std]` `kikkoscript::json` codec, unused-variable linting, and the `kk` CLI
-> (`new`, `run`, `build`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
+> (`new`, `init`, `add`, `update`, `tree`, `clean`, `run`, `build`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
 
 ## Core Design Pillars
 
@@ -111,7 +112,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
 crates/
 ├── kikkoscript-common/   # Shared IR, compact 16B KkStr / 24B Data, Rat/Bytes/FloatArray, Effect/Inject, .kkb v2, Raku regex
 ├── kikkoscript-derive/   # Zero-dep hygienic #[derive(Effect)] and #[derive(Inject)] proc-macros (optional `derive` feature)
-├── kikkoscript/          # Core compiler pipeline, separate compilation, bytecode VM, prelude + 18 std modules, Host, ii & json API
+├── kikkoscript/          # Core compiler pipeline, separate compilation, bytecode VM, prelude + 19 std modules, Host, ii & json API
 └── kikkoscript-cli/      # `kk` CLI, LSP, formatter, docgen, debug-grammar, umibudo resolver
 docs/
 ├── adr/                  # Architecture Decision Records

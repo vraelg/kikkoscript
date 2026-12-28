@@ -1539,6 +1539,10 @@ impl To-String for Bytes do
     to-string = b -> __prim-to-string b
 end
 
+impl To-String for Secret-Bytes do
+    to-string = s -> __prim-to-string s
+end
+
 impl To-String for List[a] where To-String[a] do
     to-string = xs -> "[" ~ str-join ", " (map to-string xs) ~ "]"
 end

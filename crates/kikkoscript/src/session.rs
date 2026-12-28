@@ -1652,6 +1652,7 @@ impl Session {
                 pred: rec.contains_key("pred"),
                 spec: rec.contains_key("spec"),
                 ii: rec.contains_key("ii"),
+                crypto: rec.contains_key("crypto"),
             },
             _ => StdNeeds::default(),
         }

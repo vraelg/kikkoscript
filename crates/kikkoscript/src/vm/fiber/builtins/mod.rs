@@ -69,13 +69,49 @@ impl Fiber {
             | Builtin::Sha256Bytes
             | Builtin::Sha256Hex
             | Builtin::HmacSha256
+            | Builtin::Sha512Bytes
+            | Builtin::Sha512Hex
+            | Builtin::HmacSha512
+            | Builtin::Blake2bBytes
+            | Builtin::Blake2bHex
+            | Builtin::Blake2bKeyed
+            | Builtin::Blake3Bytes
+            | Builtin::Blake3Hex
+            | Builtin::Blake3Keyed
+            | Builtin::Blake3DeriveKey
+            | Builtin::Ed25519Verify
             | Builtin::BytesFromHex
             | Builtin::Base64Encode
             | Builtin::Base64Decode
+            | Builtin::BytesReadU16Be
+            | Builtin::BytesWriteU16Be
+            | Builtin::BytesReadU16Le
+            | Builtin::BytesWriteU16Le
             | Builtin::BytesReadU32Be
             | Builtin::BytesWriteU32Be
+            | Builtin::BytesReadU32Le
+            | Builtin::BytesWriteU32Le
             | Builtin::BytesReadU64Be
-            | Builtin::BytesWriteU64Be => self.call_builtin_bytes(builtin, arg, &span),
+            | Builtin::BytesWriteU64Be
+            | Builtin::BytesReadU64Le
+            | Builtin::BytesWriteU64Le
+            | Builtin::BytesReadF32Be
+            | Builtin::BytesWriteF32Be
+            | Builtin::BytesReadF32Le
+            | Builtin::BytesWriteF32Le
+            | Builtin::BytesReadF64Be
+            | Builtin::BytesWriteF64Be
+            | Builtin::BytesReadF64Le
+            | Builtin::BytesWriteF64Le
+            | Builtin::BytesIndexOf
+            | Builtin::BytesIndexOfFrom
+            | Builtin::BytesLastIndexOf
+            | Builtin::BytesLastIndexOfFrom
+            | Builtin::SecretFromBytes
+            | Builtin::SecretFromStr
+            | Builtin::SecretExpose
+            | Builtin::SecretLen
+            | Builtin::SecretCtEq => self.call_builtin_bytes(builtin, arg, &span),
 
             Builtin::F64Zeros
             | Builtin::F64FromList
@@ -163,9 +199,13 @@ impl Fiber {
             | Builtin::StrGraphemeAt
             | Builtin::StrDisplayWidth
             | Builtin::StrIndexOf
+            | Builtin::StrIndexOfFrom
             | Builtin::StrByteIndexOf
             | Builtin::StrByteIndexOfFrom
             | Builtin::StrLastIndexOf
+            | Builtin::StrLastIndexOfFrom
+            | Builtin::StrByteLastIndexOf
+            | Builtin::StrByteLastIndexOfFrom
             | Builtin::StrStripPrefix
             | Builtin::StrStripSuffix
             | Builtin::StrSplitOnce
@@ -186,6 +226,10 @@ impl Fiber {
             | Builtin::ParseIntRadix
             | Builtin::StrConcat
             | Builtin::Inspect
+            | Builtin::InspectScoped
+            | Builtin::OpaqueScopeNew
+            | Builtin::SealOpaqueRecord
+            | Builtin::SealOpaqueLabel
             | Builtin::PrimToString => self
                 .call_builtin_strings(builtin, arg, &span)
                 .map(BuiltinOutcome::Value),
@@ -250,6 +294,7 @@ impl Fiber {
             | Builtin::IsMap
             | Builtin::IsSet
             | Builtin::IsBytes
+            | Builtin::IsSecretBytes
             | Builtin::IsFloatArray
             | Builtin::IsRegex
             | Builtin::IsKeyword

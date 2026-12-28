@@ -158,6 +158,7 @@ impl Compiler {
             Arc::new(HashSet::new()),
             Arc::new(HashMap::new()),
             false,
+            None,
         )
     }
 
@@ -172,6 +173,23 @@ impl Compiler {
             decimal_float_spans,
             Arc::new(HashMap::new()),
             false,
+            None,
+        )
+    }
+
+    pub(crate) fn compile_with_float_spans_and_ext_adts(
+        tree: Spanned<SST>,
+        scope: Scope,
+        decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
+        external_adt_ctors: Option<&ExternalAdtCtorMap>,
+    ) -> Result<Arc<Lambda>, Syntax> {
+        Self::compile_with_hints_inner(
+            tree,
+            scope,
+            decimal_float_spans,
+            Arc::new(HashMap::new()),
+            false,
+            external_adt_ctors,
         )
     }
 
@@ -181,16 +199,42 @@ impl Compiler {
         decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
         field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
     ) -> Result<Arc<Lambda>, Syntax> {
-        Self::compile_with_hints_inner(tree, scope, decimal_float_spans, field_slots, true)
+        Self::compile_with_hints_inner(
+            tree,
+            scope,
+            decimal_float_spans,
+            field_slots,
+            true,
+            None,
+        )
+    }
+
+    pub(crate) fn compile_with_hints_and_ext_adts(
+        tree: Spanned<SST>,
+        scope: Scope,
+        decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
+        field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
+        external_adt_ctors: Option<&ExternalAdtCtorMap>,
+    ) -> Result<Arc<Lambda>, Syntax> {
+        Self::compile_with_hints_inner(
+            tree,
+            scope,
+            decimal_float_spans,
+            field_slots,
+            true,
+            external_adt_ctors,
+        )
     }
 
     fn compile_with_hints_inner(
         mut tree: Spanned<SST>,
-        scope: Scope,
+        mut scope: Scope,
         decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
         field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
         allow_take_cap: bool,
+        external_adt_ctors: Option<&ExternalAdtCtorMap>,
     ) -> Result<Arc<Lambda>, Syntax> {
+        lower_opaque_sealing(&mut tree, &mut scope, external_adt_ctors);
         uncurry_sst(&mut tree);
         let mut compiler =
             Compiler::base_with_hints(scope, decimal_float_spans, field_slots, allow_take_cap)?;
@@ -2675,6 +2719,1292 @@ fn sst_has_direct_defer(sst: &SST) -> bool {
             | Base::TypeDecl(_)
             | Base::Trait(_)
             | Base::Impl(_) => false,
+        },
+    }
+}
+
+/// Per-module exported type metadata for lexical opaque shadowing:
+/// - `exported_types`: exported type names (`record`, `type` ADT, alias,
+///   `contract`), strictly excluding traits and effect aliases.
+/// - `unsealed_adt_ctors`: exported non-opaque, non-sealed ADT names mapped to
+///   their variant constructor names.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModuleTypeMeta {
+    pub(crate) exported_types: BTreeSet<String>,
+    pub(crate) unsealed_adt_ctors: BTreeMap<String, Vec<String>>,
+}
+
+/// Maps `(module_root_sym, nested_field_path)` to each module's exported type
+/// metadata so inner `use` imports shadow enclosing `opaque` record and ADT
+/// constructor names identically to `Unifier::infer_type_use`.
+pub(crate) type ExternalAdtCtorMap = HashMap<(UniqueSymbol, Vec<String>), ModuleTypeMeta>;
+
+/// Compile-time SST pre-pass lowering lexical `opaque record` and `opaque type`
+/// sealing before uncurrying, recursion analysis, and Vaporization move analysis:
+///
+/// - Each lexical scope declaring at least one `opaque` record or ADT mints a
+///   fresh local `scope_sym = __opaque-scope-new ()` initialized at scope entry.
+/// - Nominal record constructions (`NominalRecord` / `NominalRecordUpdate`) and
+///   ADT constructors (`Label`) belonging to an active lexical opaque type are
+///   wrapped in `__seal-opaque-record` / `__seal-opaque-label` with
+///   `(type_name, scope_sym)`.
+/// - Any `inspect` (`Builtin::Inspect`) inside one or more active opaque scopes
+///   is rewritten to `__inspect-scoped [s0, ..., sk]`, automatically capturing
+///   enclosing `scope_sym`s into nested closures (`Scope::nonlocals`) so
+///   `inspect` stays transparent inside the defining module (and submodules)
+///   while rendering `#<Opaque TypeName>` everywhere outside.
+fn lower_opaque_sealing(
+    tree: &mut Spanned<SST>,
+    root_scope: &mut Scope,
+    external_adt_ctors: Option<&ExternalAdtCtorMap>,
+) {
+    if !sst_has_opaque_type_decl(&tree.item) {
+        return;
+    }
+    let mut adt_ctors = external_adt_ctors.cloned().unwrap_or_default();
+    collect_local_mod_adt_ctors(&tree.item, &mut adt_ctors);
+    let mut next_sym = max_unique_symbol_in_sst(&tree.item, root_scope) + 1;
+    let mut stack: Vec<ActiveOpaqueScope> = Vec::new();
+    let _ = rewrite_opaque_scope_body(tree, root_scope, &adt_ctors, &mut stack, &mut next_sym);
+}
+
+fn extract_mod_path_from_sst(sst: &SST) -> Option<(UniqueSymbol, Vec<String>)> {
+    let mut segs = Vec::new();
+    let mut cur = sst;
+    loop {
+        match cur {
+            SST::Base(Base::Symbol(sym)) => {
+                segs.reverse();
+                return Some((*sym, segs));
+            }
+            SST::Base(Base::Field(base, field)) => {
+                segs.push(field.clone());
+                cur = &base.item;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn record_reexported_type_use_adts(
+    module_expr: &Spanned<SST>,
+    imports: &[(String, String)],
+    out: &ExternalAdtCtorMap,
+    local_types: &mut BTreeSet<String>,
+    local_adts: &mut BTreeMap<String, Vec<String>>,
+) {
+    let mod_meta = extract_mod_path_from_sst(&module_expr.item).and_then(|k| out.get(&k));
+    for (orig_name, local_name) in imports {
+        if let Some(meta) = mod_meta {
+            if meta.exported_types.contains(orig_name) {
+                local_types.insert(local_name.clone());
+                if let Some(ctors) = meta.unsealed_adt_ctors.get(orig_name) {
+                    local_adts.insert(local_name.clone(), ctors.clone());
+                } else {
+                    local_adts.remove(local_name);
+                }
+            }
+        } else {
+            local_adts.remove(local_name);
+        }
+    }
+}
+
+fn collect_scoped_module_adts(
+    sm: &crate::construct::tree::ScopedModule<Spanned<SST>>,
+    root_sym: UniqueSymbol,
+    out: &mut ExternalAdtCtorMap,
+) {
+    let SST::Base(Base::Block(stmts)) = &sm.body.item else {
+        collect_local_mod_adt_ctors(&sm.body.item, out);
+        out.insert((root_sym, Vec::new()), ModuleTypeMeta::default());
+        return;
+    };
+    let mut local_types: BTreeSet<String> = BTreeSet::new();
+    let mut local_adts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for stmt in stmts {
+        collect_local_mod_adt_ctors(&stmt.item, out);
+        match &stmt.item {
+            SST::Base(Base::TypeDecl(td)) => {
+                local_types.insert(td.name.clone());
+                if !td.is_opaque {
+                    if let crate::construct::tree::TypeDeclBody::Adt(variants) = &td.body {
+                        local_adts.insert(
+                            td.name.clone(),
+                            variants.iter().map(|v| v.name.clone()).collect(),
+                        );
+                    } else {
+                        local_adts.remove(&td.name);
+                    }
+                } else {
+                    local_adts.remove(&td.name);
+                }
+            }
+            SST::Base(Base::TypeUse(tu)) => {
+                record_reexported_type_use_adts(
+                    &tu.0,
+                    &tu.1,
+                    out,
+                    &mut local_types,
+                    &mut local_adts,
+                );
+            }
+            // `Hoister::finish_use_destructure` lowers mixed/wildcard `use` statements
+            // into a 2-statement `Base::Block([Base::TypeUse(..), Base::Assign(..)])`.
+            SST::Base(Base::Block(inner))
+                if inner.len() == 2 && matches!(inner[1].item, SST::Base(Base::Assign(_, _))) =>
+            {
+                if let SST::Base(Base::TypeUse(tu)) = &inner[0].item {
+                    record_reexported_type_use_adts(
+                        &tu.0,
+                        &tu.1,
+                        out,
+                        &mut local_types,
+                        &mut local_adts,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut own_meta = ModuleTypeMeta::default();
+    match &sm.type_exports {
+        Some(type_exports) => {
+            for (exported_name, local_name) in type_exports.iter() {
+                if local_types.contains(local_name) {
+                    own_meta.exported_types.insert(exported_name.clone());
+                }
+                if let Some(ctors) = local_adts.get(local_name) {
+                    own_meta
+                        .unsealed_adt_ctors
+                        .insert(exported_name.clone(), ctors.clone());
+                }
+            }
+        }
+        None => {
+            own_meta.exported_types = local_types;
+            own_meta.unsealed_adt_ctors = local_adts;
+        }
+    }
+    out.insert((root_sym, Vec::new()), own_meta);
+    for (export_name, export_sym) in &sm.exports {
+        copy_mod_adt_subtree_at(
+            *export_sym,
+            &[],
+            root_sym,
+            core::slice::from_ref(export_name),
+            out,
+        );
+    }
+}
+
+fn copy_mod_adt_subtree_at(
+    src_root: UniqueSymbol,
+    src_prefix: &[String],
+    dst_root: UniqueSymbol,
+    dst_prefix: &[String],
+    out: &mut ExternalAdtCtorMap,
+) {
+    let additions: Vec<(Vec<String>, ModuleTypeMeta)> = out
+        .iter()
+        .filter_map(|((sym, path), meta)| {
+            if *sym == src_root && path.starts_with(src_prefix) {
+                let mut dst_path =
+                    Vec::with_capacity(dst_prefix.len() + (path.len() - src_prefix.len()));
+                dst_path.extend_from_slice(dst_prefix);
+                dst_path.extend_from_slice(&path[src_prefix.len()..]);
+                Some((dst_path, meta.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (dst_path, meta) in additions {
+        out.insert((dst_root, dst_path), meta);
+    }
+}
+
+fn collect_local_mod_adt_ctors(sst: &SST, out: &mut ExternalAdtCtorMap) {
+    match sst {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+            collect_local_mod_adt_ctors(&sl.body.item, out);
+        }
+        SST::ScopedModule(sm) => {
+            collect_local_mod_adt_ctors(&sm.body.item, out);
+        }
+        SST::ScopedHandle(sh) => {
+            collect_local_mod_adt_ctors(&sh.body.item, out);
+            for arm in &sh.arms {
+                if let HandleArmMatch::Effect(e) = &arm.matcher {
+                    collect_local_mod_adt_ctors(&e.item, out);
+                }
+                if let Some(g) = &arm.guard {
+                    collect_local_mod_adt_ctors(&g.item, out);
+                }
+                collect_local_mod_adt_ctors(&arm.body.item, out);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            collect_local_mod_adt_ctors(&sr.body.item, out);
+            for arm in &sr.arms {
+                collect_local_mod_adt_ctors(&arm.body.item, out);
+            }
+        }
+        SST::Base(base) => match base {
+            Base::Assign(pat, rhs) => {
+                if let Pattern::Symbol(sym) = &pat.item {
+                    if let SST::ScopedModule(sm) = &rhs.item {
+                        collect_scoped_module_adts(sm, *sym, out);
+                        return;
+                    } else if let Some((src_root, src_prefix)) =
+                        extract_mod_path_from_sst(&rhs.item)
+                    {
+                        copy_mod_adt_subtree_at(src_root, &src_prefix, *sym, &[], out);
+                    }
+                } else if let (
+                    Pattern::Record { fields, .. },
+                    Some((src_root, src_prefix)),
+                ) = (&pat.item, extract_mod_path_from_sst(&rhs.item))
+                {
+                    for (field_name, field_pat) in fields {
+                        if let Pattern::Symbol(sym) = &field_pat.item {
+                            let mut sub_prefix = src_prefix.clone();
+                            sub_prefix.push(field_name.clone());
+                            copy_mod_adt_subtree_at(src_root, &sub_prefix, *sym, &[], out);
+                        }
+                    }
+                }
+                collect_local_mod_adt_ctors(&rhs.item, out);
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    collect_local_mod_adt_ctors(&x.item, out);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    collect_local_mod_adt_ctors(&v.item, out);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                collect_local_mod_adt_ctors(&b.item, out);
+                for (_, v) in fs {
+                    collect_local_mod_adt_ctors(&v.item, out);
+                }
+            }
+            Base::DeclareMut(_, e)
+            | Base::MutAssign(_, e)
+            | Base::Field(e, _)
+            | Base::Module(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e) => collect_local_mod_adt_ctors(&e.item, out),
+            Base::TypeUse(tu) => collect_local_mod_adt_ctors(&tu.0.item, out),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                collect_local_mod_adt_ctors(&a.item, out);
+                collect_local_mod_adt_ctors(&b.item, out);
+            }
+            Base::If(c, t, e) => {
+                collect_local_mod_adt_ctors(&c.item, out);
+                collect_local_mod_adt_ctors(&t.item, out);
+                collect_local_mod_adt_ctors(&e.item, out);
+            }
+            Base::Match(s, arms) => {
+                collect_local_mod_adt_ctors(&s.item, out);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        collect_local_mod_adt_ctors(&g.item, out);
+                    }
+                    collect_local_mod_adt_ctors(&a.body.item, out);
+                }
+            }
+            Base::Impl(imp) => {
+                for (_, _, m) in &imp.methods {
+                    collect_local_mod_adt_ctors(&m.item, out);
+                }
+            }
+            Base::Restart { body, arms } => {
+                collect_local_mod_adt_ctors(&body.item, out);
+                for a in arms {
+                    collect_local_mod_adt_ctors(&a.body.item, out);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                collect_local_mod_adt_ctors(&body.item, out);
+                for a in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(e) = &a.kind {
+                        collect_local_mod_adt_ctors(&e.item, out);
+                    }
+                    if let Some(g) = &a.guard {
+                        collect_local_mod_adt_ctors(&g.item, out);
+                    }
+                    collect_local_mod_adt_ctors(&a.body.item, out);
+                }
+            }
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                    collect_local_mod_adt_ctors(&predicate.item, out);
+                }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    collect_local_mod_adt_ctors(&c.predicate.item, out);
+                }
+                _ => {}
+            },
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::Trait(_) => {}
+        },
+    }
+}
+
+#[derive(Default)]
+struct BlockOpaqueSeed {
+    records: BTreeMap<String, Option<String>>,
+    ctors: BTreeMap<String, Option<String>>,
+    has_any_opaque: bool,
+    has_any_type_or_use: bool,
+}
+
+struct ActiveOpaqueScope {
+    scope_sym: Option<UniqueSymbol>,
+    records: BTreeMap<String, Option<String>>,
+    ctors: BTreeMap<String, Option<String>>,
+}
+
+pub(crate) fn sst_has_opaque_type_decl(sst: &SST) -> bool {
+    match sst {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => sst_has_opaque_type_decl(&sl.body.item),
+        SST::ScopedModule(sm) => sst_has_opaque_type_decl(&sm.body.item),
+        SST::ScopedHandle(sh) => {
+            sst_has_opaque_type_decl(&sh.body.item)
+                || sh.arms.iter().any(|arm| {
+                    matches!(&arm.matcher, HandleArmMatch::Effect(e) if sst_has_opaque_type_decl(&e.item))
+                        || arm.guard.as_ref().is_some_and(|g| sst_has_opaque_type_decl(&g.item))
+                        || sst_has_opaque_type_decl(&arm.body.item)
+                })
+        }
+        SST::ScopedRestart(sr) => {
+            sst_has_opaque_type_decl(&sr.body.item)
+                || sr.arms.iter().any(|arm| sst_has_opaque_type_decl(&arm.body.item))
+        }
+        SST::Base(base) => match base {
+            Base::TypeDecl(td) => {
+                (td.is_opaque
+                    && matches!(
+                        td.body,
+                        crate::construct::tree::TypeDeclBody::Record { .. }
+                            | crate::construct::tree::TypeDeclBody::Adt(_)
+                    ))
+                    || match &td.body {
+                        crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                            sst_has_opaque_type_decl(&predicate.item)
+                        }
+                        crate::construct::tree::TypeDeclBody::Record {
+                            contract: Some(c), ..
+                        } => sst_has_opaque_type_decl(&c.predicate.item),
+                        _ => false,
+                    }
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                xs.iter().any(|x| sst_has_opaque_type_decl(&x.item))
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                fs.iter().any(|(_, v)| sst_has_opaque_type_decl(&v.item))
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                sst_has_opaque_type_decl(&b.item)
+                    || fs.iter().any(|(_, v)| sst_has_opaque_type_decl(&v.item))
+            }
+            Base::Assign(_, e)
+            | Base::DeclareMut(_, e)
+            | Base::MutAssign(_, e)
+            | Base::Field(e, _)
+            | Base::Module(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e) => sst_has_opaque_type_decl(&e.item),
+            Base::TypeUse(tu) => sst_has_opaque_type_decl(&tu.0.item),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                sst_has_opaque_type_decl(&a.item) || sst_has_opaque_type_decl(&b.item)
+            }
+            Base::If(c, t, e) => {
+                sst_has_opaque_type_decl(&c.item)
+                    || sst_has_opaque_type_decl(&t.item)
+                    || sst_has_opaque_type_decl(&e.item)
+            }
+            Base::Match(s, arms) => {
+                sst_has_opaque_type_decl(&s.item)
+                    || arms.iter().any(|a| {
+                        a.guard
+                            .as_ref()
+                            .is_some_and(|g| sst_has_opaque_type_decl(&g.item))
+                            || sst_has_opaque_type_decl(&a.body.item)
+                    })
+            }
+            Base::Impl(imp) => imp
+                .methods
+                .iter()
+                .any(|(_, _, m)| sst_has_opaque_type_decl(&m.item)),
+            Base::Restart { body, arms } => {
+                sst_has_opaque_type_decl(&body.item)
+                    || arms.iter().any(|a| sst_has_opaque_type_decl(&a.body.item))
+            }
+            Base::Handle { body, arms, .. } => {
+                sst_has_opaque_type_decl(&body.item)
+                    || arms.iter().any(|a| {
+                        matches!(&a.kind, crate::construct::tree::HandleArmKind::Effect(e) if sst_has_opaque_type_decl(&e.item))
+                            || a.guard.as_ref().is_some_and(|g| sst_has_opaque_type_decl(&g.item))
+                            || sst_has_opaque_type_decl(&a.body.item)
+                    })
+            }
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::Trait(_) => false,
+        },
+    }
+}
+
+fn max_sym_in_scope(scope: &Scope, max_id: &mut usize) {
+    for &s in scope.locals.as_slice() {
+        *max_id = (*max_id).max(s.0);
+    }
+    for &s in scope.nonlocals.as_slice() {
+        *max_id = (*max_id).max(s.0);
+    }
+}
+
+fn max_sym_in_pattern(pat: &Pattern<UniqueSymbol>, max_id: &mut usize) {
+    match pat {
+        Pattern::Symbol(s) => *max_id = (*max_id).max(s.0),
+        Pattern::As(a, inner) => {
+            *max_id = (*max_id).max(a.item.0);
+            max_sym_in_pattern(&inner.item, max_id);
+        }
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+            max_sym_in_pattern(&inner.item, max_id);
+        }
+        Pattern::Tuple(xs) | Pattern::Or(xs) => {
+            for x in xs {
+                max_sym_in_pattern(&x.item, max_id);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for x in head {
+                max_sym_in_pattern(&x.item, max_id);
+            }
+            if let Some(r) = rest {
+                max_sym_in_pattern(&r.item, max_id);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for (_, p) in fields {
+                max_sym_in_pattern(&p.item, max_id);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn max_sym_in_sst_rec(sst: &SST, max_id: &mut usize) {
+    match sst {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+            max_sym_in_scope(&sl.scope, max_id);
+            max_sym_in_pattern(&sl.arg.item, max_id);
+            for extra in &sl.extra_args {
+                max_sym_in_pattern(&extra.item, max_id);
+            }
+            max_sym_in_sst_rec(&sl.body.item, max_id);
+        }
+        SST::ScopedModule(sm) => {
+            max_sym_in_scope(&sm.scope, max_id);
+            for &(_, s) in &sm.exports {
+                *max_id = (*max_id).max(s.0);
+            }
+            max_sym_in_sst_rec(&sm.body.item, max_id);
+        }
+        SST::ScopedHandle(sh) => {
+            max_sym_in_scope(&sh.body_scope, max_id);
+            max_sym_in_scope(&sh.dispatch_scope, max_id);
+            *max_id = (*max_id)
+                .max(sh.raised_eff_sym.0)
+                .max(sh.payload_sym.0)
+                .max(sh.decline_sym.0);
+            if let Some(c) = sh.cap_sym {
+                *max_id = (*max_id).max(c.0);
+            }
+            max_sym_in_sst_rec(&sh.body.item, max_id);
+            for arm in &sh.arms {
+                if let HandleArmMatch::Effect(e) = &arm.matcher {
+                    max_sym_in_sst_rec(&e.item, max_id);
+                }
+                max_sym_in_pattern(&arm.pattern.item, max_id);
+                if let Some(g) = &arm.guard {
+                    max_sym_in_sst_rec(&g.item, max_id);
+                }
+                max_sym_in_sst_rec(&arm.body.item, max_id);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            max_sym_in_scope(&sr.body_scope, max_id);
+            max_sym_in_scope(&sr.dispatch_scope, max_id);
+            *max_id = (*max_id).max(sr.name_sym.0).max(sr.arg_sym.0);
+            max_sym_in_sst_rec(&sr.body.item, max_id);
+            for arm in &sr.arms {
+                max_sym_in_pattern(&arm.pattern.item, max_id);
+                max_sym_in_sst_rec(&arm.body.item, max_id);
+            }
+        }
+        SST::Base(base) => match base {
+            Base::Symbol(s) | Base::Label(s, _) | Base::Effect(s, _) => {
+                *max_id = (*max_id).max(s.0);
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    max_sym_in_sst_rec(&x.item, max_id);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    max_sym_in_sst_rec(&v.item, max_id);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                max_sym_in_sst_rec(&b.item, max_id);
+                for (_, v) in fs {
+                    max_sym_in_sst_rec(&v.item, max_id);
+                }
+            }
+            Base::Assign(pat, e) => {
+                max_sym_in_pattern(&pat.item, max_id);
+                max_sym_in_sst_rec(&e.item, max_id);
+            }
+            Base::DeclareMut(pat, e) | Base::MutAssign(pat, e) => {
+                max_sym_in_pattern(&pat.item, max_id);
+                max_sym_in_sst_rec(&e.item, max_id);
+            }
+            Base::Field(e, _)
+            | Base::Module(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e) => max_sym_in_sst_rec(&e.item, max_id),
+            Base::TypeUse(tu) => max_sym_in_sst_rec(&tu.0.item, max_id),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                max_sym_in_sst_rec(&a.item, max_id);
+                max_sym_in_sst_rec(&b.item, max_id);
+            }
+            Base::If(c, t, e) => {
+                max_sym_in_sst_rec(&c.item, max_id);
+                max_sym_in_sst_rec(&t.item, max_id);
+                max_sym_in_sst_rec(&e.item, max_id);
+            }
+            Base::Match(s, arms) => {
+                max_sym_in_sst_rec(&s.item, max_id);
+                for a in arms {
+                    max_sym_in_pattern(&a.pattern.item, max_id);
+                    if let Some(g) = &a.guard {
+                        max_sym_in_sst_rec(&g.item, max_id);
+                    }
+                    max_sym_in_sst_rec(&a.body.item, max_id);
+                }
+            }
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract {
+                    predicate,
+                    check_sym,
+                    ..
+                } => {
+                    *max_id = (*max_id).max(check_sym.0);
+                    max_sym_in_sst_rec(&predicate.item, max_id);
+                }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    *max_id = (*max_id).max(c.check_sym.0);
+                    max_sym_in_sst_rec(&c.predicate.item, max_id);
+                }
+                _ => {}
+            },
+            Base::Impl(imp) => {
+                for (_, _, m) in &imp.methods {
+                    max_sym_in_sst_rec(&m.item, max_id);
+                }
+            }
+            Base::Restart { body, arms } => {
+                max_sym_in_sst_rec(&body.item, max_id);
+                for a in arms {
+                    max_sym_in_pattern(&a.pattern.item, max_id);
+                    max_sym_in_sst_rec(&a.body.item, max_id);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                max_sym_in_sst_rec(&body.item, max_id);
+                for a in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(e) = &a.kind {
+                        max_sym_in_sst_rec(&e.item, max_id);
+                    }
+                    max_sym_in_pattern(&a.pattern.item, max_id);
+                    if let Some(g) = &a.guard {
+                        max_sym_in_sst_rec(&g.item, max_id);
+                    }
+                    max_sym_in_sst_rec(&a.body.item, max_id);
+                }
+            }
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::Trait(_) => {}
+        },
+    }
+}
+
+fn max_unique_symbol_in_sst(sst: &SST, root_scope: &Scope) -> usize {
+    let mut max_id = 0usize;
+    max_sym_in_scope(root_scope, &mut max_id);
+    max_sym_in_sst_rec(sst, &mut max_id);
+    max_id
+}
+
+fn seed_block_initial_opaque_decls(stmts: &[Spanned<SST>]) -> BlockOpaqueSeed {
+    let mut seed = BlockOpaqueSeed::default();
+    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+    for stmt in stmts {
+        match &stmt.item {
+            SST::Base(Base::TypeDecl(td)) => {
+                seed.has_any_type_or_use = true;
+                if td.is_opaque
+                    && matches!(
+                        td.body,
+                        crate::construct::tree::TypeDeclBody::Record { .. }
+                            | crate::construct::tree::TypeDeclBody::Adt(_)
+                    )
+                {
+                    seed.has_any_opaque = true;
+                }
+                // Match `Unifier` Pass 1b: only the first declaration for each
+                // type name in a block is pre-seeded at block entry; later
+                // duplicates take effect sequentially when reached in Pass 2.
+                if !seen_names.insert(td.name.as_str()) {
+                    continue;
+                }
+                match &td.body {
+                    crate::construct::tree::TypeDeclBody::Record { .. } => {
+                        if td.is_opaque {
+                            seed.records
+                                .entry(td.name.clone())
+                                .or_insert_with(|| Some(td.name.clone()));
+                        } else {
+                            seed.records.entry(td.name.clone()).or_insert(None);
+                        }
+                    }
+                    crate::construct::tree::TypeDeclBody::Adt(variants) => {
+                        seed.records.entry(td.name.clone()).or_insert(None);
+                        for v in variants {
+                            if td.is_opaque {
+                                seed.ctors
+                                    .entry(v.name.clone())
+                                    .or_insert_with(|| Some(td.name.clone()));
+                            } else {
+                                seed.ctors.entry(v.name.clone()).or_insert(None);
+                            }
+                        }
+                    }
+                    _ => {
+                        seed.records.entry(td.name.clone()).or_insert(None);
+                    }
+                }
+            }
+            SST::Base(Base::TypeUse(_)) => {
+                seed.has_any_type_or_use = true;
+            }
+            // `Hoister::finish_use_destructure` lowers mixed/wildcard `use` statements
+            // into a 2-statement `Base::Block([Base::TypeUse(..), Base::Assign(..)])`.
+            SST::Base(Base::Block(inner))
+                if inner.len() == 2
+                    && matches!(inner[0].item, SST::Base(Base::TypeUse(_)))
+                    && matches!(inner[1].item, SST::Base(Base::Assign(_, _))) =>
+            {
+                seed.has_any_type_or_use = true;
+            }
+            // `Base::Use` is always lowered by `Hoister` into `Base::TypeUse` /
+            // `[Base::TypeUse, Base::Assign]` with resolved `(orig_name, local_name)`
+            // pairs before bytecode compilation.
+            _ => {}
+        }
+    }
+    seed
+}
+
+fn apply_type_use_shadows_to_scope(
+    module_expr: &Spanned<SST>,
+    imports: &[(String, String)],
+    adt_ctors: &ExternalAdtCtorMap,
+    scope: &mut ActiveOpaqueScope,
+) {
+    let mod_meta = extract_mod_path_from_sst(&module_expr.item).and_then(|k| adt_ctors.get(&k));
+    for (orig_name, local_name) in imports {
+        if let Some(meta) = mod_meta {
+            if meta.exported_types.contains(orig_name) {
+                scope.records.insert(local_name.clone(), None);
+            }
+            if let Some(ctors) = meta.unsealed_adt_ctors.get(orig_name) {
+                for ctor in ctors {
+                    scope.ctors.insert(ctor.clone(), None);
+                }
+            }
+        }
+    }
+}
+
+fn apply_stmt_opaque_update(
+    stmt: &SST,
+    adt_ctors: &ExternalAdtCtorMap,
+    scope: &mut ActiveOpaqueScope,
+) {
+    match stmt {
+        SST::Base(Base::TypeDecl(td)) => match &td.body {
+            crate::construct::tree::TypeDeclBody::Record { .. } => {
+                if td.is_opaque {
+                    scope.records.insert(td.name.clone(), Some(td.name.clone()));
+                } else {
+                    scope.records.insert(td.name.clone(), None);
+                }
+            }
+            crate::construct::tree::TypeDeclBody::Adt(variants) => {
+                scope.records.insert(td.name.clone(), None);
+                for v in variants {
+                    if td.is_opaque {
+                        scope.ctors.insert(v.name.clone(), Some(td.name.clone()));
+                    } else {
+                        scope.ctors.insert(v.name.clone(), None);
+                    }
+                }
+            }
+            _ => {
+                scope.records.insert(td.name.clone(), None);
+            }
+        },
+        SST::Base(Base::TypeUse(tu)) => {
+            apply_type_use_shadows_to_scope(&tu.0, &tu.1, adt_ctors, scope);
+        }
+        // `Hoister::finish_use_destructure` lowers mixed/wildcard `use` statements
+        // into a 2-statement `Base::Block([Base::TypeUse(..), Base::Assign(..)])`.
+        SST::Base(Base::Block(inner))
+            if inner.len() == 2 && matches!(inner[1].item, SST::Base(Base::Assign(_, _))) =>
+        {
+            if let SST::Base(Base::TypeUse(tu)) = &inner[0].item {
+                apply_type_use_shadows_to_scope(&tu.0, &tu.1, adt_ctors, scope);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lookup_opaque_record(
+    stack: &[ActiveOpaqueScope],
+    name: &str,
+) -> Option<(String, UniqueSymbol)> {
+    for entry in stack.iter().rev() {
+        if let Some(opt_ty) = entry.records.get(name) {
+            return opt_ty
+                .as_ref()
+                .and_then(|ty| entry.scope_sym.map(|sym| (ty.clone(), sym)));
+        }
+    }
+    None
+}
+
+fn lookup_opaque_ctor(stack: &[ActiveOpaqueScope], ctor: &str) -> Option<(String, UniqueSymbol)> {
+    for entry in stack.iter().rev() {
+        if let Some(opt_ty) = entry.ctors.get(ctor) {
+            return opt_ty
+                .as_ref()
+                .and_then(|ty| entry.scope_sym.map(|sym| (ty.clone(), sym)));
+        }
+    }
+    None
+}
+
+fn active_opaque_scope_syms(stack: &[ActiveOpaqueScope]) -> Vec<UniqueSymbol> {
+    stack.iter().filter_map(|e| e.scope_sym).collect()
+}
+
+fn wrap_seal_call(
+    builtin: Builtin,
+    type_name: String,
+    scope_sym: UniqueSymbol,
+    inner: Spanned<SST>,
+) -> Spanned<SST> {
+    let span = inner.span.clone();
+    let c1 = Spanned::new(
+        SST::Base(Base::call(
+            Spanned::new(SST::Base(Base::Builtin(builtin)), span.clone()),
+            Spanned::new(SST::Base(Base::Lit(Lit::String(type_name))), span.clone()),
+        )),
+        span.clone(),
+    );
+    let c2 = Spanned::new(
+        SST::Base(Base::call(
+            c1,
+            Spanned::new(SST::Base(Base::Symbol(scope_sym)), span.clone()),
+        )),
+        span.clone(),
+    );
+    Spanned::new(SST::Base(Base::call(c2, inner)), span)
+}
+
+fn make_opaque_scope_init_stmt(sym: UniqueSymbol, span: &Span) -> Spanned<SST> {
+    let init_rhs = Spanned::new(
+        SST::Base(Base::call(
+            Spanned::new(
+                SST::Base(Base::Builtin(Builtin::OpaqueScopeNew)),
+                span.clone(),
+            ),
+            Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+        )),
+        span.clone(),
+    );
+    Spanned::new(
+        SST::Base(Base::assign(
+            Spanned::new(Pattern::Symbol(sym), span.clone()),
+            init_rhs,
+        )),
+        span.clone(),
+    )
+}
+
+fn rewrite_opaque_block(
+    stmts: &mut Vec<Spanned<SST>>,
+    span: &Span,
+    current_scope: &mut Scope,
+    adt_ctors: &ExternalAdtCtorMap,
+    stack: &mut Vec<ActiveOpaqueScope>,
+    next_sym: &mut usize,
+    used_syms: &mut BTreeSet<UniqueSymbol>,
+) {
+    let seed = seed_block_initial_opaque_decls(stmts);
+
+    let own_scope_sym = if seed.has_any_opaque {
+        let sym = UniqueSymbol(*next_sym);
+        *next_sym += 1;
+        current_scope.locals.push(sym);
+        Some(sym)
+    } else {
+        None
+    };
+
+    let pushed = seed.has_any_opaque
+        || seed.has_any_type_or_use
+        || !seed.records.is_empty()
+        || !seed.ctors.is_empty();
+    if pushed {
+        stack.push(ActiveOpaqueScope {
+            scope_sym: own_scope_sym,
+            records: seed.records,
+            ctors: seed.ctors,
+        });
+    }
+
+    for stmt in stmts.iter_mut() {
+        if pushed {
+            if let Some(top) = stack.last_mut() {
+                apply_stmt_opaque_update(&stmt.item, adt_ctors, top);
+            }
+        }
+        rewrite_opaque_expr(stmt, current_scope, adt_ctors, stack, next_sym, used_syms);
+    }
+
+    if pushed {
+        stack.pop();
+    }
+
+    if let Some(sym) = own_scope_sym {
+        stmts.insert(0, make_opaque_scope_init_stmt(sym, span));
+        used_syms.remove(&sym);
+    }
+}
+
+fn rewrite_opaque_scope_body(
+    body: &mut Spanned<SST>,
+    scope: &mut Scope,
+    adt_ctors: &ExternalAdtCtorMap,
+    stack: &mut Vec<ActiveOpaqueScope>,
+    next_sym: &mut usize,
+) -> BTreeSet<UniqueSymbol> {
+    let mut used_syms: BTreeSet<UniqueSymbol> = BTreeSet::new();
+    rewrite_opaque_expr(body, scope, adt_ctors, stack, next_sym, &mut used_syms);
+    used_syms
+}
+
+fn rewrite_opaque_expr(
+    sst: &mut Spanned<SST>,
+    current_scope: &mut Scope,
+    adt_ctors: &ExternalAdtCtorMap,
+    stack: &mut Vec<ActiveOpaqueScope>,
+    next_sym: &mut usize,
+    used_syms: &mut BTreeSet<UniqueSymbol>,
+) {
+    let span = sst.span.clone();
+    match &mut sst.item {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+            let child_used = rewrite_opaque_scope_body(
+                &mut sl.body,
+                &mut sl.scope,
+                adt_ctors,
+                stack,
+                next_sym,
+            );
+            for sym in child_used {
+                sl.scope.nonlocals.push(sym);
+                used_syms.insert(sym);
+            }
+        }
+        SST::ScopedModule(sm) => {
+            let child_used = rewrite_opaque_scope_body(
+                &mut sm.body,
+                &mut sm.scope,
+                adt_ctors,
+                stack,
+                next_sym,
+            );
+            for sym in child_used {
+                sm.scope.nonlocals.push(sym);
+                used_syms.insert(sym);
+            }
+        }
+        SST::ScopedHandle(sh) => {
+            let body_used = rewrite_opaque_scope_body(
+                &mut sh.body,
+                &mut sh.body_scope,
+                adt_ctors,
+                stack,
+                next_sym,
+            );
+            for sym in body_used {
+                sh.body_scope.nonlocals.push(sym);
+                used_syms.insert(sym);
+            }
+            let mut disp_used: BTreeSet<UniqueSymbol> = BTreeSet::new();
+            for arm in &mut sh.arms {
+                if let HandleArmMatch::Effect(eff) = &mut arm.matcher {
+                    rewrite_opaque_expr(
+                        eff,
+                        &mut sh.dispatch_scope,
+                        adt_ctors,
+                        stack,
+                        next_sym,
+                        &mut disp_used,
+                    );
+                }
+                if let Some(g) = &mut arm.guard {
+                    rewrite_opaque_expr(
+                        g,
+                        &mut sh.dispatch_scope,
+                        adt_ctors,
+                        stack,
+                        next_sym,
+                        &mut disp_used,
+                    );
+                }
+                rewrite_opaque_expr(
+                    &mut arm.body,
+                    &mut sh.dispatch_scope,
+                    adt_ctors,
+                    stack,
+                    next_sym,
+                    &mut disp_used,
+                );
+            }
+            for sym in disp_used {
+                sh.dispatch_scope.nonlocals.push(sym);
+                used_syms.insert(sym);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            let body_used = rewrite_opaque_scope_body(
+                &mut sr.body,
+                &mut sr.body_scope,
+                adt_ctors,
+                stack,
+                next_sym,
+            );
+            for sym in body_used {
+                sr.body_scope.nonlocals.push(sym);
+                used_syms.insert(sym);
+            }
+            let mut disp_used: BTreeSet<UniqueSymbol> = BTreeSet::new();
+            for arm in &mut sr.arms {
+                rewrite_opaque_expr(
+                    &mut arm.body,
+                    &mut sr.dispatch_scope,
+                    adt_ctors,
+                    stack,
+                    next_sym,
+                    &mut disp_used,
+                );
+            }
+            for sym in disp_used {
+                sr.dispatch_scope.nonlocals.push(sym);
+                used_syms.insert(sym);
+            }
+        }
+        SST::Base(base) => match base {
+            Base::Builtin(Builtin::Inspect) => {
+                let active = active_opaque_scope_syms(stack);
+                if !active.is_empty() {
+                    let list_items: Vec<Spanned<SST>> = active
+                        .into_iter()
+                        .map(|sym| {
+                            used_syms.insert(sym);
+                            Spanned::new(SST::Base(Base::Symbol(sym)), span.clone())
+                        })
+                        .collect();
+                    *sst = Spanned::new(
+                        SST::Base(Base::call(
+                            Spanned::new(
+                                SST::Base(Base::Builtin(Builtin::InspectScoped)),
+                                span.clone(),
+                            ),
+                            Spanned::new(SST::Base(Base::List(list_items)), span.clone()),
+                        )),
+                        span,
+                    );
+                }
+            }
+            Base::Label(_, ctor) => {
+                if let Some((type_name, scope_sym)) = lookup_opaque_ctor(stack, ctor) {
+                    used_syms.insert(scope_sym);
+                    let orig = mem::replace(
+                        sst,
+                        Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                    );
+                    *sst = wrap_seal_call(Builtin::SealOpaqueLabel, type_name, scope_sym, orig);
+                }
+            }
+            Base::NominalRecord(name, fields) => {
+                for (_, v) in fields.iter_mut() {
+                    rewrite_opaque_expr(v, current_scope, adt_ctors, stack, next_sym, used_syms);
+                }
+                if let Some((type_name, scope_sym)) = lookup_opaque_record(stack, name) {
+                    used_syms.insert(scope_sym);
+                    let orig = mem::replace(
+                        sst,
+                        Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                    );
+                    *sst = wrap_seal_call(Builtin::SealOpaqueRecord, type_name, scope_sym, orig);
+                }
+            }
+            Base::NominalRecordUpdate(name, base_expr, fields) => {
+                rewrite_opaque_expr(
+                    base_expr,
+                    current_scope,
+                    adt_ctors,
+                    stack,
+                    next_sym,
+                    used_syms,
+                );
+                for (_, v) in fields.iter_mut() {
+                    rewrite_opaque_expr(v, current_scope, adt_ctors, stack, next_sym, used_syms);
+                }
+                if let Some((type_name, scope_sym)) = lookup_opaque_record(stack, name) {
+                    used_syms.insert(scope_sym);
+                    let orig = mem::replace(
+                        sst,
+                        Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                    );
+                    *sst = wrap_seal_call(Builtin::SealOpaqueRecord, type_name, scope_sym, orig);
+                }
+            }
+            Base::Block(xs) => {
+                rewrite_opaque_block(
+                    xs,
+                    &span,
+                    current_scope,
+                    adt_ctors,
+                    stack,
+                    next_sym,
+                    used_syms,
+                );
+            }
+            Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    rewrite_opaque_expr(x, current_scope, adt_ctors, stack, next_sym, used_syms);
+                }
+            }
+            Base::Record(fs) => {
+                for (_, v) in fs {
+                    rewrite_opaque_expr(v, current_scope, adt_ctors, stack, next_sym, used_syms);
+                }
+            }
+            Base::RecordUpdate(b, fs) => {
+                rewrite_opaque_expr(b, current_scope, adt_ctors, stack, next_sym, used_syms);
+                for (_, v) in fs {
+                    rewrite_opaque_expr(v, current_scope, adt_ctors, stack, next_sym, used_syms);
+                }
+            }
+            Base::Assign(_, e)
+            | Base::DeclareMut(_, e)
+            | Base::MutAssign(_, e)
+            | Base::Field(e, _)
+            | Base::Module(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e) => {
+                rewrite_opaque_expr(e, current_scope, adt_ctors, stack, next_sym, used_syms);
+            }
+            Base::TypeUse(tu) => {
+                rewrite_opaque_expr(
+                    &mut tu.0,
+                    current_scope,
+                    adt_ctors,
+                    stack,
+                    next_sym,
+                    used_syms,
+                );
+            }
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                rewrite_opaque_expr(a, current_scope, adt_ctors, stack, next_sym, used_syms);
+                rewrite_opaque_expr(b, current_scope, adt_ctors, stack, next_sym, used_syms);
+            }
+            Base::If(c, t, e) => {
+                rewrite_opaque_expr(c, current_scope, adt_ctors, stack, next_sym, used_syms);
+                rewrite_opaque_expr(t, current_scope, adt_ctors, stack, next_sym, used_syms);
+                rewrite_opaque_expr(e, current_scope, adt_ctors, stack, next_sym, used_syms);
+            }
+            Base::Match(s, arms) => {
+                rewrite_opaque_expr(s, current_scope, adt_ctors, stack, next_sym, used_syms);
+                for a in arms {
+                    if let Some(g) = &mut a.guard {
+                        rewrite_opaque_expr(
+                            g,
+                            current_scope,
+                            adt_ctors,
+                            stack,
+                            next_sym,
+                            used_syms,
+                        );
+                    }
+                    rewrite_opaque_expr(
+                        &mut a.body,
+                        current_scope,
+                        adt_ctors,
+                        stack,
+                        next_sym,
+                        used_syms,
+                    );
+                }
+            }
+            Base::Impl(imp) => {
+                for (_, _, m) in &mut imp.methods {
+                    rewrite_opaque_expr(m, current_scope, adt_ctors, stack, next_sym, used_syms);
+                }
+            }
+            Base::Restart { body, arms } => {
+                rewrite_opaque_expr(body, current_scope, adt_ctors, stack, next_sym, used_syms);
+                for a in arms {
+                    rewrite_opaque_expr(
+                        &mut a.body,
+                        current_scope,
+                        adt_ctors,
+                        stack,
+                        next_sym,
+                        used_syms,
+                    );
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                rewrite_opaque_expr(body, current_scope, adt_ctors, stack, next_sym, used_syms);
+                for a in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(e) = &mut a.kind {
+                        rewrite_opaque_expr(
+                            e,
+                            current_scope,
+                            adt_ctors,
+                            stack,
+                            next_sym,
+                            used_syms,
+                        );
+                    }
+                    if let Some(g) = &mut a.guard {
+                        rewrite_opaque_expr(
+                            g,
+                            current_scope,
+                            adt_ctors,
+                            stack,
+                            next_sym,
+                            used_syms,
+                        );
+                    }
+                    rewrite_opaque_expr(
+                        &mut a.body,
+                        current_scope,
+                        adt_ctors,
+                        stack,
+                        next_sym,
+                        used_syms,
+                    );
+                }
+            }
+            Base::TypeDecl(td) => match &mut td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                    rewrite_opaque_expr(
+                        predicate,
+                        current_scope,
+                        adt_ctors,
+                        stack,
+                        next_sym,
+                        used_syms,
+                    );
+                }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    rewrite_opaque_expr(
+                        &mut c.predicate,
+                        current_scope,
+                        adt_ctors,
+                        stack,
+                        next_sym,
+                        used_syms,
+                    );
+                }
+                _ => {}
+            },
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Symbol(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::Trait(_) => {}
         },
     }
 }

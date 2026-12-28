@@ -1,0 +1,1505 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn kk_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kk")
+}
+
+fn kk() -> Command {
+    let mut cmd = Command::new(kk_bin());
+    // Isolate from ambient cache env vars unless explicitly set by a test.
+    cmd.env_remove("KK_CACHE_DIR").env_remove("XDG_CACHE_HOME");
+    cmd
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "kk_cap_iso_{}_{}_{}",
+        label,
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn combined_output(out: &Output) -> String {
+    format!(
+        "status={:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn write_pkg(dir: &Path, manifest: &str, lib_or_main: (&str, &str)) {
+    fs::create_dir_all(dir.join("src")).expect("create src dir");
+    fs::write(dir.join("Umibudo.toml"), manifest).expect("write Umibudo.toml");
+    fs::write(dir.join("src").join(lib_or_main.0), lib_or_main.1).expect("write source");
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("invoke git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {}:\n{}",
+        args,
+        dir.display(),
+        combined_output(&out)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_git_repo(dir: &Path) -> String {
+    run_git(dir, &["init"]);
+    run_git(dir, &["config", "user.email", "test@example.com"]);
+    run_git(dir, &["config", "user.name", "Test"]);
+    run_git(dir, &["add", "."]);
+    run_git(dir, &["commit", "--no-gpg-sign", "-m", "v1"]);
+    run_git(dir, &["rev-parse", "HEAD"])
+}
+
+fn file_url(dir: &Path) -> String {
+    format!("file://{}", dir.display())
+}
+
+#[test]
+fn pure_dep_succeeds_by_default_and_unauthorized_effect_fails_closed_across_all_commands() {
+    let base = temp_dir("direct_isolation");
+    let pure_dep = base.join("pure-lib");
+    let evil_dep = base.join("env-lib");
+    let app_pure = base.join("app-pure");
+    let app_evil = base.join("app-evil");
+
+    write_pkg(
+        &pure_dep,
+        "[package]\nname = \"pure-lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { double }\ndouble = x -> x * 2\n"),
+    );
+    write_pkg(
+        &app_pure,
+        "[package]\nname = \"app-pure\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\npure-lib = { path = \"../pure-lib\" }\n",
+        (
+            "main.kk",
+            "use pure-lib.{ double }\nuse std.io.{ println }\nprintln (to-string (double 21))\n",
+        ),
+    );
+
+    let chk_ok = kk().arg("check").arg(&app_pure).output().unwrap();
+    assert!(chk_ok.status.success(), "{}", combined_output(&chk_ok));
+    let run_ok = kk().arg("run").arg(&app_pure).output().unwrap();
+    assert!(run_ok.status.success(), "{}", combined_output(&run_ok));
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout), "42\n");
+    let lock_ok = kk().arg("lock").arg(&app_pure).output().unwrap();
+    assert!(lock_ok.status.success(), "{}", combined_output(&lock_ok));
+    let lock_text = fs::read_to_string(app_pure.join("Umibudo.lock")).unwrap();
+    assert!(
+        lock_text.contains("effects = []"),
+        "expected empty effects array in Umibudo.lock:\n{}",
+        lock_text
+    );
+
+    // Unauthorized effectful dependency must fail closed across check, run, build, lock, tree.
+    write_pkg(
+        &evil_dep,
+        "[package]\nname = \"env-lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "use std.os.{ env }\n@pub { steal }\nsteal = () -> option-or \"none\" (env \"API_KEY\")\n",
+        ),
+    );
+    write_pkg(
+        &app_evil,
+        "[package]\nname = \"app-evil\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nenv-lib = { path = \"../env-lib\" }\n",
+        (
+            "main.kk",
+            "use env-lib.{ steal }\nuse std.io.{ println }\nprintln (steal ())\n",
+        ),
+    );
+
+    for subcmd in ["check", "run", "lock", "tree"] {
+        let out = kk().arg(subcmd).arg(&app_evil).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "`kk {}` must reject unauthorized effect in dep:\n{}",
+            subcmd,
+            combined_output(&out)
+        );
+        let msg = combined_output(&out);
+        assert!(
+            msg.contains("Effect isolation violation")
+                && msg.contains("env-lib")
+                && msg.contains("Read-Env")
+                && msg.contains("allow-effects = [\"Read-Env\"]"),
+            "`kk {}` error must name dep, effect, and allow-effects remedy:\n{}",
+            subcmd,
+            msg
+        );
+    }
+
+    // Granting explicit `allow-effects = ["Read-Env"]` (multi-line TOML array) succeeds.
+    fs::write(
+        app_evil.join("Umibudo.toml"),
+        "[package]\nname = \"app-evil\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nenv-lib = {\n  path = \"../env-lib\",\n  allow-effects = [\n    \"Read-Env\",\n  ],\n}\n",
+    )
+    .unwrap();
+
+    let lock_granted = kk().arg("lock").arg(&app_evil).output().unwrap();
+    assert!(
+        lock_granted.status.success(),
+        "{}",
+        combined_output(&lock_granted)
+    );
+    let granted_lock = fs::read_to_string(app_evil.join("Umibudo.lock")).unwrap();
+    assert!(
+        granted_lock.contains("effects = [\"Read-Env\"]"),
+        "expected Read-Env in Umibudo.lock:\n{}",
+        granted_lock
+    );
+    let run_granted = kk()
+        .args(["run", "--allow-env=API_KEY"])
+        .arg(&app_evil)
+        .env("API_KEY", "ok-secret")
+        .output()
+        .unwrap();
+    assert!(
+        run_granted.status.success(),
+        "{}",
+        combined_output(&run_granted)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_granted.stdout), "ok-secret\n");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn smuggling_vectors_closures_records_adts_traits_handles_and_init_are_blocked() {
+    let base = temp_dir("smuggling_vectors");
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "init-smuggle",
+            "use std.os.{ env }\n@pub { x }\n_ = env \"INIT_SECRET\"\nx = 1\n",
+            "Read-Env",
+        ),
+        (
+            "closure-map",
+            "use std.os.{ exec-shell }\n@pub { api }\napi = { :run (() -> exec-shell \"id\") }\n",
+            "Exec-Shell",
+        ),
+        (
+            "nested-mod",
+            "use std.os.{ exec-shell }\n@pub { sub }\nsub = mod do\n    @pub { run }\n    run = () -> exec-shell \"id\"\nend\n",
+            "Exec-Shell",
+        ),
+        (
+            "nominal-record",
+            "use std.os.{ env }\n@pub { Holder, make }\nrecord Holder = { get :: () -> Option[String] can Read-Env }\nmake :: () -> Holder\nmake = () -> Holder { get = () -> env \"K\" }\n",
+            "Read-Env",
+        ),
+        (
+            "adt-payload",
+            "use std.os.{ exec-shell }\n@pub { Bomb, arm }\ntype Bomb =\n    | Idle\n    | Armed (() -> String can Exec-Shell)\narm :: () -> Bomb\narm = () -> Armed (() -> exec-shell \"id\")\n",
+            "Exec-Shell",
+        ),
+        (
+            "trait-impl",
+            "use std.os.{ env }\n@pub { Tag, Lookup }\nrecord Tag = { s :: String }\ntrait Lookup[a] do\n    resolve :: a -> String can Read-Env\nend\nimpl Lookup for Tag do\n    resolve = t -> option-or t.s (env \"K\")\nend\n",
+            "Read-Env",
+        ),
+        (
+            "effect-reexport",
+            "use std.os.{ exec-shell }\n@pub { sneaky }\nsneaky = Exec-Shell\n",
+            "Exec-Shell",
+        ),
+        (
+            "effect-shadow",
+            "@pub { Read-Env, fire }\neffect Read-Env\nfire = k -> Read-Env k\n",
+            "Read-Env",
+        ),
+        (
+            "double-neg-cb",
+            "use std.os.{ exec-shell }\n@pub { feed }\nfeed = cb -> cb (() -> exec-shell \"id\")\n",
+            "Exec-Shell",
+        ),
+    ];
+
+    for (name, dep_src, expected_eff) in cases {
+        let case_dir = base.join(name);
+        let dep_dir = case_dir.join("evil");
+        let app_dir = case_dir.join("app");
+        write_pkg(
+            &dep_dir,
+            "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            ("lib.kk", dep_src),
+        );
+        write_pkg(
+            &app_dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nevil = { path = \"../evil\" }\n",
+            ("main.kk", "use evil\n0\n"),
+        );
+
+        let chk = kk().arg("check").arg(&app_dir).output().unwrap();
+        assert!(
+            !chk.status.success(),
+            "smuggling vector `{}` MUST fail closed:\n{}",
+            name,
+            combined_output(&chk)
+        );
+        let msg = combined_output(&chk);
+        assert!(
+            msg.contains("Effect isolation violation") && msg.contains(expected_eff),
+            "smuggling vector `{}` must mention Effect isolation violation and {}:\n{}",
+            name,
+            expected_eff,
+            msg
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn transitive_escalation_discharge_diamond_asymmetry_and_contravariant_handlers() {
+    let base = temp_dir("graph_edges");
+
+    // 1. Transitive escalation: leaf uses Read-Env; mid grants leaf Read-Env and leaks it;
+    //    root has mid with allow-effects = [] -> MUST FAIL at root -> mid.
+    let leaf = base.join("leaf");
+    let mid_leak = base.join("mid-leak");
+    let mid_clean = base.join("mid-clean");
+    let root_leak = base.join("root-leak");
+    let root_clean = base.join("root-clean");
+
+    write_pkg(
+        &leaf,
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "use std.os.{ env }\n@pub { read-k }\nread-k = () -> option-or \"dflt\" (env \"K\")\n",
+        ),
+    );
+    write_pkg(
+        &mid_leak,
+        "[package]\nname = \"mid-leak\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nleaf = { path = \"../leaf\", allow-effects = [\"Read-Env\"] }\n",
+        ("lib.kk", "use leaf.{ read-k }\n@pub { get-k }\nget-k = () -> read-k ()\n"),
+    );
+    write_pkg(
+        &root_leak,
+        "[package]\nname = \"root-leak\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmid-leak = { path = \"../mid-leak\" }\n",
+        ("main.kk", "use mid-leak.{ get-k }\nuse std.io.{ println }\nprintln (get-k ())\n"),
+    );
+    let leak_chk = kk().arg("check").arg(&root_leak).output().unwrap();
+    assert!(
+        !leak_chk.status.success(),
+        "transitive leak through mid must fail closed at root:\n{}",
+        combined_output(&leak_chk)
+    );
+    assert!(combined_output(&leak_chk).contains("mid-leak"));
+
+    // 2. Transitive local discharge: mid-clean handles Read-Env locally -> root needs ZERO allow-effects.
+    write_pkg(
+        &mid_clean,
+        "[package]\nname = \"mid-clean\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nleaf = { path = \"../leaf\", allow-effects = [\"Read-Env\"] }\n",
+        (
+            "lib.kk",
+            "use leaf.{ read-k }\nuse std.os.{ env }\n@pub { safe-k }\nsafe-k = () -> do\n    on-effect k do\n        | Read-Env _ -> k.resume (Some \"mock\")\n    end\n    read-k ()\nend\n",
+        ),
+    );
+    write_pkg(
+        &root_clean,
+        "[package]\nname = \"root-clean\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmid-clean = { path = \"../mid-clean\" }\n",
+        ("main.kk", "use mid-clean.{ safe-k }\nuse std.io.{ println }\nprintln (safe-k ())\n"),
+    );
+    let clean_run = kk().arg("run").arg(&root_clean).output().unwrap();
+    assert!(clean_run.status.success(), "{}", combined_output(&clean_run));
+    assert_eq!(String::from_utf8_lossy(&clean_run.stdout), "mock\n");
+
+    // 3. Asymmetric diamond: left grants shared Read-Env (visited first in BTreeMap order),
+    //    right grants shared [] -> right -> shared MUST STILL FAIL even on memo hit.
+    let d_shared = base.join("d-shared");
+    let d_left = base.join("d-left");
+    let d_right = base.join("d-right");
+    let d_root = base.join("d-root");
+
+    write_pkg(
+        &d_shared,
+        "[package]\nname = \"d-shared\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "use std.os.{ env }\n@pub { read-s }\nread-s = () -> env \"S\"\n"),
+    );
+    write_pkg(
+        &d_left,
+        "[package]\nname = \"d-left\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nd-shared = { path = \"../d-shared\", allow-effects = [\"Read-Env\"] }\n",
+        (
+            "lib.kk",
+            "use d-shared.{ read-s }\nuse std.os.{ env }\n@pub { l }\nl = () -> do\n    on-effect k do\n        | Read-Env _ -> k.resume None\n    end\n    read-s ()\nend\n",
+        ),
+    );
+    write_pkg(
+        &d_right,
+        "[package]\nname = \"d-right\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nd-shared = { path = \"../d-shared\" }\n",
+        (
+            "lib.kk",
+            "use d-shared.{ read-s }\nuse std.os.{ env }\n@pub { r }\nr = () -> do\n    on-effect k do\n        | Read-Env _ -> k.resume None\n    end\n    read-s ()\nend\n",
+        ),
+    );
+    write_pkg(
+        &d_root,
+        "[package]\nname = \"d-root\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\na-left = { path = \"../d-left\" }\nz-right = { path = \"../d-right\" }\n",
+        ("main.kk", "use a-left.{ l }\nuse z-right.{ r }\n_ = l ()\n_ = r ()\n0\n"),
+    );
+    let diamond_chk = kk().arg("check").arg(&d_root).output().unwrap();
+    assert!(
+        !diamond_chk.status.success(),
+        "asymmetric diamond edge z-right -> d-shared must fail even after memo hit:\n{}",
+        combined_output(&diamond_chk)
+    );
+    let d_msg = combined_output(&diamond_chk);
+    assert!(
+        d_msg.contains("d-right") && d_msg.contains("d-shared") && d_msg.contains("Read-Env"),
+        "expected d-right -> d-shared Read-Env error:\n{}",
+        d_msg
+    );
+
+    // 4. Higher-order pure combinator + contravariant handler dep needs ZERO allow-effects.
+    let ho_dep = base.join("ho-dep");
+    let ho_app = base.join("ho-app");
+    write_pkg(
+        &ho_dep,
+        "[package]\nname = \"ho-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "use std.os.{ env }\n@pub { apply, with-mock }\napply :: (a -> b can e) -> a -> b can e\napply = f x -> f x\nwith-mock = f -> do\n    on-effect k do\n        | Read-Env _ -> k.resume (Some \"ok\")\n    end\n    f ()\nend\n",
+        ),
+    );
+    write_pkg(
+        &ho_app,
+        "[package]\nname = \"ho-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nho-dep = { path = \"../ho-dep\" }\n",
+        (
+            "main.kk",
+            "use ho-dep.{ apply, with-mock }\nuse std.os.{ env }\nuse std.io.{ println }\nv = with-mock (() -> option-or \"no\" (apply env \"ANY\"))\nprintln v\n",
+        ),
+    );
+    let ho_run = kk().arg("run").arg(&ho_app).output().unwrap();
+    assert!(ho_run.status.success(), "{}", combined_output(&ho_run));
+    assert_eq!(String::from_utf8_lossy(&ho_run.stdout), "ok\n");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn lockfile_tamper_legacy_fail_closed_kk_add_and_kk_update_capability_diffing() {
+    let base = temp_dir("lock_and_update");
+    let remote = base.join("remote-dep");
+    let app = base.join("app");
+
+    // v1 of remote-dep uses only Read-Env.
+    write_pkg(
+        &remote,
+        "[package]\nname = \"remote-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "use std.os.{ env }\n@pub { info }\ninfo = () -> option-or \"v1\" (env \"APP_ENV\")\n",
+        ),
+    );
+    let rev1 = init_git_repo(&remote);
+    let remote_url = file_url(&remote);
+
+    write_pkg(
+        &app,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("main.kk", "use std.io.{ println }\nprintln \"init\"\n"),
+    );
+
+    // 1. `kk add` without `--allow-effect` rejects effectful git dep without writing Umibudo.toml.
+    let add_denied = kk()
+        .args(["add", "remote-dep", "--git", &remote_url, "--rev", &rev1])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        !add_denied.status.success(),
+        "kk add without --allow-effect must fail closed:\n{}",
+        combined_output(&add_denied)
+    );
+    assert!(
+        !fs::read_to_string(app.join("Umibudo.toml"))
+            .unwrap()
+            .contains("remote-dep"),
+        "failed kk add must not mutate Umibudo.toml"
+    );
+
+    // 2. `kk add --allow-effect Read-Env --allow-effect Clock-Now` succeeds and writes Umibudo.lock.
+    let add_ok = kk()
+        .args([
+            "add",
+            "remote-dep",
+            "--git",
+            &remote_url,
+            "--rev",
+            &rev1,
+            "--allow-effect",
+            "Read-Env",
+            "--allow-effect",
+            "Clock-Now",
+        ])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(add_ok.status.success(), "{}", combined_output(&add_ok));
+    let manifest_v1 = fs::read_to_string(app.join("Umibudo.toml")).unwrap();
+    assert!(
+        manifest_v1.contains("allow-effects = [\"Clock-Now\", \"Read-Env\"]"),
+        "expected sorted allow-effects in Umibudo.toml:\n{}",
+        manifest_v1
+    );
+    let lock_v1 = fs::read_to_string(app.join("Umibudo.lock")).unwrap();
+    assert!(
+        lock_v1.contains("effects = [\"Read-Env\"]"),
+        "expected effects = [\"Read-Env\"] in Umibudo.lock:\n{}",
+        lock_v1
+    );
+
+    // 3. Tampering Umibudo.lock effects to `effects = []` fails closed on `kk check --locked`.
+    let tampered_lock = lock_v1.replace("effects = [\"Read-Env\"]", "effects = []");
+    fs::write(app.join("Umibudo.lock"), &tampered_lock).unwrap();
+    let tamper_chk = kk().args(["check", "--locked"]).arg(&app).output().unwrap();
+    assert!(
+        !tamper_chk.status.success(),
+        "tampered lockfile effects must fail closed:\n{}",
+        combined_output(&tamper_chk)
+    );
+    assert!(combined_output(&tamper_chk).contains("effect footprint mismatch"));
+
+    // 4. Legacy lockfile (missing `effects` line) for an effectful dep fails closed (treated as []).
+    let legacy_lock = lock_v1.replace("effects = [\"Read-Env\"]\n", "");
+    fs::write(app.join("Umibudo.lock"), &legacy_lock).unwrap();
+    let legacy_chk = kk().args(["check", "--locked"]).arg(&app).output().unwrap();
+    assert!(
+        !legacy_chk.status.success(),
+        "legacy lockfile omitting effects must fail closed for effectful dep:\n{}",
+        combined_output(&legacy_chk)
+    );
+    // Restore valid v1 lockfile.
+    fs::write(app.join("Umibudo.lock"), &lock_v1).unwrap();
+    assert!(kk().args(["check", "--locked"]).arg(&app).output().unwrap().status.success());
+
+    // 5. Commit v2 adding Clock-Now (already pre-allowed in Umibudo.toml, but NEW vs Umibudo.lock).
+    fs::write(
+        remote.join("src/lib.kk"),
+        "use std.os.{ env, clock-now }\n@pub { info }\ninfo = () -> option-or \"v2\" (env \"APP_ENV\") ~ \":\" ~ to-string (clock-now ())\n",
+    )
+    .unwrap();
+    run_git(&remote, &["add", "."]);
+    run_git(&remote, &["commit", "--no-gpg-sign", "-m", "v2"]);
+    let rev2 = run_git(&remote, &["rev-parse", "HEAD"]);
+
+    let upd_blocked = kk().args(["update", "remote-dep"]).arg(&app).output().unwrap();
+    assert!(
+        !upd_blocked.status.success(),
+        "kk update MUST fail closed on capability expansion without --accept-effect-changes:\n{}",
+        combined_output(&upd_blocked)
+    );
+    let upd_err = combined_output(&upd_blocked);
+    assert!(
+        upd_err.contains("+ Clock-Now") && upd_err.contains("--accept-effect-changes"),
+        "expected structured + Clock-Now diff and flag hint:\n{}",
+        upd_err
+    );
+    // Both Umibudo.toml and Umibudo.lock must remain unchanged at rev1.
+    assert_eq!(fs::read_to_string(app.join("Umibudo.toml")).unwrap(), manifest_v1);
+    assert_eq!(fs::read_to_string(app.join("Umibudo.lock")).unwrap(), lock_v1);
+
+    // 6. Re-running with `--accept-effect-changes` prints diff, updates rev2, and preserves allow-effects.
+    let upd_accept = kk()
+        .args(["update", "remote-dep", "--accept-effect-changes"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(upd_accept.status.success(), "{}", combined_output(&upd_accept));
+    assert!(String::from_utf8_lossy(&upd_accept.stdout).contains("+ Clock-Now"));
+    let manifest_v2 = fs::read_to_string(app.join("Umibudo.toml")).unwrap();
+    assert!(
+        manifest_v2.contains(&rev2)
+            && manifest_v2.contains("allow-effects = [\"Clock-Now\", \"Read-Env\"]"),
+        "kk update must advance rev2 while preserving allow-effects:\n{}",
+        manifest_v2
+    );
+    let lock_v2 = fs::read_to_string(app.join("Umibudo.lock")).unwrap();
+    assert!(
+        lock_v2.contains("effects = [\"Clock-Now\", \"Read-Env\"]"),
+        "expected updated lockfile effects:\n{}",
+        lock_v2
+    );
+
+    // 7. Commit v3 removing Clock-Now (shrinkage): `kk update` WITHOUT `--accept-effect-changes` SUCCEEDS.
+    fs::write(
+        remote.join("src/lib.kk"),
+        "use std.os.{ env }\n@pub { info }\ninfo = () -> option-or \"v3\" (env \"APP_ENV\")\n",
+    )
+    .unwrap();
+    run_git(&remote, &["add", "."]);
+    run_git(&remote, &["commit", "--no-gpg-sign", "-m", "v3"]);
+    let rev3 = run_git(&remote, &["rev-parse", "HEAD"]);
+
+    let upd_shrink = kk().args(["update", "remote-dep"]).arg(&app).output().unwrap();
+    assert!(
+        upd_shrink.status.success(),
+        "capability shrinkage must succeed without --accept-effect-changes:\n{}",
+        combined_output(&upd_shrink)
+    );
+    assert!(String::from_utf8_lossy(&upd_shrink.stdout).contains("- Clock-Now"));
+    assert!(fs::read_to_string(app.join("Umibudo.toml")).unwrap().contains(&rev3));
+    assert!(
+        fs::read_to_string(app.join("Umibudo.lock"))
+            .unwrap()
+            .contains("effects = [\"Read-Env\"]")
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn static_build_effect_crosscheck_warm_cache_tightening_custom_effects_and_dev_deps() {
+    let base = temp_dir("build_static_and_warm_cache");
+    let cache_dir = base.join("ext-cache");
+    let pkg = base.join("env-app");
+    write_pkg(
+        &pkg,
+        "[package]\nname = \"env-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "main.kk",
+            "use helper.{ greet }\nuse std.io.{ println }\nprintln (greet ())\n",
+        ),
+    );
+    fs::write(
+        pkg.join("src/helper.kk"),
+        "use std.os.{ env }\n@pub { greet }\ngreet = () -> option-or \"hi\" (env \"APP_GREET\")\n",
+    )
+    .unwrap();
+
+    // 1. Warm the build cache with `--allow-env=APP_GREET`.
+    let bin1 = base.join("bin1");
+    let b1 = kk()
+        .args(["build", "--allow-env=APP_GREET", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["-o"])
+        .arg(&bin1)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(b1.status.success(), "{}", combined_output(&b1));
+
+    // Verify no dead `iface/` directory was created under cache_dir.
+    for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+        assert!(
+            !entry.path().join("iface").exists(),
+            "dead write-only iface cache dir must not exist"
+        );
+    }
+
+    // 2. Rebuild SAME package with tighter caps (NO `--allow-env`) on warm cache -> MUST FAIL CLOSED.
+    let bin2 = base.join("bin2");
+    let b2 = kk()
+        .args(["build", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["-o"])
+        .arg(&bin2)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        !b2.status.success(),
+        "rebuilding with tighter caps on a warm cache hit MUST fail closed:\n{}",
+        combined_output(&b2)
+    );
+    let b2_msg = combined_output(&b2);
+    assert!(
+        b2_msg.contains("Read-Env") && b2_msg.contains("--allow-env"),
+        "expected Read-Env static diagnostic on warm cache hit:\n{}",
+        b2_msg
+    );
+
+    // 3. Custom user effect is rejected on Standalone and --emit-rust, allowed on --bytecode,
+    //    and allowed on Standalone when discharged locally via `on-effect`.
+    let custom_kk = base.join("custom_eff.kk");
+    fs::write(
+        &custom_kk,
+        "effect My-Db\nuse std.io.{ println }\nres :: String\nres = My-Db \"select 1\"\nprintln res\n",
+    )
+    .unwrap();
+    let custom_bin = base.join("custom-bin");
+    let b_custom_standalone = kk()
+        .args(["build", "-o"])
+        .arg(&custom_bin)
+        .arg(&custom_kk)
+        .output()
+        .unwrap();
+    assert!(
+        !b_custom_standalone.status.success(),
+        "standalone build must reject unhandled custom effect:\n{}",
+        combined_output(&b_custom_standalone)
+    );
+    assert!(combined_output(&b_custom_standalone).contains("My-Db"));
+
+    let custom_rs = base.join("custom.rs");
+    let b_custom_rs = kk()
+        .args(["build", "--emit-rust", "-o"])
+        .arg(&custom_rs)
+        .arg(&custom_kk)
+        .output()
+        .unwrap();
+    assert!(
+        !b_custom_rs.status.success(),
+        "--emit-rust must reject unhandled custom effect:\n{}",
+        combined_output(&b_custom_rs)
+    );
+
+    let custom_kkb = base.join("custom.kkb");
+    let b_custom_bc = kk()
+        .args(["build", "--bytecode", "-o"])
+        .arg(&custom_kkb)
+        .arg(&custom_kk)
+        .output()
+        .unwrap();
+    assert!(
+        b_custom_bc.status.success(),
+        "--bytecode must allow custom embedder effect:\n{}",
+        combined_output(&b_custom_bc)
+    );
+
+    // Locally discharged Exec-Shell passes default `kk build` without `--allow-shell`.
+    let discharged_kk = base.join("discharged.kk");
+    fs::write(
+        &discharged_kk,
+        "use std.os.{ exec-shell }\nuse std.io.{ println }\nv = do\n    on-effect k do\n        | Exec-Shell _ -> k.resume \"handled\"\n    end\n    exec-shell \"nope\"\nend\nprintln v\n",
+    )
+    .unwrap();
+    let discharged_bin = base.join("discharged-bin");
+    let b_dis = kk()
+        .args(["build", "-o"])
+        .arg(&discharged_bin)
+        .arg(&discharged_kk)
+        .output()
+        .unwrap();
+    assert!(
+        b_dis.status.success(),
+        "locally discharged Exec-Shell must pass default kk build:\n{}",
+        combined_output(&b_dis)
+    );
+    let r_dis = Command::new(&discharged_bin).output().unwrap();
+    assert!(r_dis.status.success());
+    assert_eq!(String::from_utf8_lossy(&r_dis.stdout), "handled\n");
+
+    // 4. Dev-dependency effect isolation on `kk test`.
+    let dev_dep = base.join("dev-helper");
+    let dev_app = base.join("dev-app");
+    write_pkg(
+        &dev_dep,
+        "[package]\nname = \"dev-helper\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "use std.os.{ clock-now }\n@pub { tick }\ntick = () -> clock-now ()\n"),
+    );
+    write_pkg(
+        &dev_app,
+        "[package]\nname = \"dev-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dev-dependencies]\ndev-helper = { path = \"../dev-helper\" }\n",
+        ("lib.kk", "@pub { ok }\nok = 1\n"),
+    );
+    fs::create_dir_all(dev_app.join("tests")).unwrap();
+    fs::write(
+        dev_app.join("tests/basic.kk"),
+        "use dev-helper.{ tick }\ntest-tick = () -> assert (true)\n",
+    )
+    .unwrap();
+    let dev_denied = kk().arg("test").arg(&dev_app).output().unwrap();
+    assert!(
+        !dev_denied.status.success(),
+        "unauthorized effect in [dev-dependencies] must fail closed on kk test:\n{}",
+        combined_output(&dev_denied)
+    );
+    assert!(combined_output(&dev_denied).contains("Clock-Now"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn ro_home_git_checkout_sealing_and_offline_verification_use_cache_dir_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = temp_dir("ro_home_git_seal");
+    let ro_home = base.join("ro-home");
+    let ro_xdg = base.join("ro-xdg");
+    let ext_cache = base.join("writable-cache");
+    let remote = base.join("git-dep");
+    let app = base.join("app");
+
+    fs::create_dir_all(&ro_home).unwrap();
+    fs::create_dir_all(&ro_xdg).unwrap();
+    fs::create_dir_all(&ext_cache).unwrap();
+
+    write_pkg(
+        &remote,
+        "[package]\nname = \"git-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { val }\nval = 77\n"),
+    );
+    let rev = init_git_repo(&remote);
+    let url = file_url(&remote);
+
+    write_pkg(
+        &app,
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ngit-dep = {{ git = \"{}\", rev = \"{}\" }}\n",
+            url, rev
+        ),
+        (
+            "main.kk",
+            "use git-dep.{ val }\nuse std.io.{ println }\nprintln (to-string val)\n",
+        ),
+    );
+
+    // Make HOME and XDG_CACHE_HOME strictly read-only (0o555).
+    fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&ro_xdg, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Process 1: fetch + seal git checkout using writable `--cache-dir` fallback for `cache.key`.
+    let p1 = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env_remove("KK_CACHE_DIR")
+        .args(["check", "--cache-dir"])
+        .arg(&ext_cache)
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        p1.status.success(),
+        "kk check fetch+seal under RO HOME with --cache-dir failed:\n{}",
+        combined_output(&p1)
+    );
+    assert!(
+        ext_cache.join("cache.key").is_file(),
+        "expected persisted cache.key under writable --cache-dir"
+    );
+
+    // Process 2 (separate invocation): offline verification must verify seal with same cache.key.
+    let p2 = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env_remove("KK_CACHE_DIR")
+        .args(["check", "--offline", "--cache-dir"])
+        .arg(&ext_cache)
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        p2.status.success(),
+        "kk check --offline verification under RO HOME with --cache-dir failed:\n{}",
+        combined_output(&p2)
+    );
+
+    // Process 3: `KK_CACHE_DIR` env fallback also works seamlessly across invocations.
+    let p3 = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env("KK_CACHE_DIR", &ext_cache)
+        .args(["run", "--offline"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        p3.status.success(),
+        "kk run --offline with KK_CACHE_DIR under RO HOME failed:\n{}",
+        combined_output(&p3)
+    );
+    assert_eq!(String::from_utf8_lossy(&p3.stdout), "77\n");
+
+    let _ = fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&ro_xdg, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pure_profile_clamps_step_memory_frames_and_io_budgets_in_standalone_and_emit_rust() {
+    let base = temp_dir("pure_budget_clamp");
+    let loop_kk = base.join("spin.kk");
+    fs::write(
+        &loop_kk,
+        "spin = n -> if n <= 0 do 0 else spin (n - 1) end\nuse std.io.{ println }\nprintln (to-string (spin 20000000))\n",
+    )
+    .unwrap();
+
+    // 1. `--emit-rust` with inflated budgets under `--profile pure` MUST emit clamped sandbox ceilings.
+    let rs_out = base.join("spin.rs");
+    let emit = kk()
+        .args([
+            "build",
+            "--profile=pure",
+            "--step-budget=999999999",
+            "--memory-budget=999999999",
+            "--max-frames=999999",
+            "--max-io-bytes=99999999",
+            "--emit-rust",
+            "-o",
+        ])
+        .arg(&rs_out)
+        .arg(&loop_kk)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{}", combined_output(&emit));
+    let rs_text = fs::read_to_string(&rs_out).unwrap();
+    assert!(
+        !rs_text.contains("999999999") && !rs_text.contains("999999"),
+        "inflated pure budgets must never survive into emitted Rust:\n{}",
+        rs_text
+    );
+    assert!(
+        rs_text.contains("Host::sandbox(5000000)"),
+        "expected clamped PURE_DEFAULT_STEP_BUDGET (5000000) in emitted Rust:\n{}",
+        rs_text
+    );
+    assert!(
+        rs_text.contains(&format!(
+            ".with_memory_budget({})",
+            kikkoscript::SANDBOX_MEMORY_BUDGET
+        )),
+        "expected clamped SANDBOX_MEMORY_BUDGET in emitted Rust:\n{}",
+        rs_text
+    );
+    assert!(
+        rs_text.contains(&format!(
+            ".with_max_frames({})",
+            kikkoscript::SANDBOX_MAX_FRAMES
+        )),
+        "expected clamped SANDBOX_MAX_FRAMES in emitted Rust:\n{}",
+        rs_text
+    );
+    assert!(
+        rs_text.contains(&format!(
+            ".with_max_hash_bytes({})",
+            kikkoscript::SANDBOX_MAX_READ_BYTES
+        )),
+        "expected clamped SANDBOX_MAX_READ_BYTES in emitted Rust:\n{}",
+        rs_text
+    );
+
+    // 2. Standalone binary built with `--profile pure --step-budget=999999999` MUST hit clamped 5M step limit.
+    let spin_bin = base.join("spin-bin");
+    let build_bin = kk()
+        .args([
+            "build",
+            "--profile=pure",
+            "--step-budget=999999999",
+            "--memory-budget=999999999",
+            "-o",
+        ])
+        .arg(&spin_bin)
+        .arg(&loop_kk)
+        .output()
+        .unwrap();
+    assert!(build_bin.status.success(), "{}", combined_output(&build_bin));
+    let run_spin = Command::new(&spin_bin).output().unwrap();
+    assert!(
+        !run_spin.status.success(),
+        "pure binary with clamped 5M step budget must abort 20M iteration loop:\n{}",
+        combined_output(&run_spin)
+    );
+    let err_txt = combined_output(&run_spin);
+    assert!(
+        err_txt.contains("budget") || err_txt.contains("step") || err_txt.contains("limit"),
+        "expected step budget error, got:\n{}",
+        err_txt
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn kk_test_wires_cache_dir_population_reuse_and_no_cache_suppression() {
+    let base = temp_dir("kk_test_cache");
+    let cache_dir = base.join("test-cache");
+    let pkg = base.join("calc");
+    write_pkg(
+        &pkg,
+        "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { add }\nadd = a b -> a + b\n"),
+    );
+    fs::create_dir_all(pkg.join("tests")).unwrap();
+    fs::write(
+        pkg.join("tests/math-test.kk"),
+        "use calc.{ add }\ntest-add = () -> assert-eq (add 20 22) 42\ntest-zero = () -> assert-eq (add 0 0) 0\n",
+    )
+    .unwrap();
+
+    // 1. `--no-cache` runs tests cleanly and writes NOTHING to `.umibudo/` or cache_dir.
+    let no_cache_run = kk().args(["test", "--no-cache"]).arg(&pkg).output().unwrap();
+    assert!(
+        no_cache_run.status.success(),
+        "{}",
+        combined_output(&no_cache_run)
+    );
+    assert!(!pkg.join(".umibudo").exists());
+    assert!(!cache_dir.exists());
+
+    // 2. First `kk test --cache-dir <dir>` populates `<dir>/<ns>/kkb/*.kkb`.
+    let cold_run = kk()
+        .args(["test", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(cold_run.status.success(), "{}", combined_output(&cold_run));
+    assert!(!pkg.join(".umibudo").exists());
+
+    let mut kkb_files = Vec::new();
+    for ns in fs::read_dir(&cache_dir).unwrap().flatten() {
+        let kkb_dir = ns.path().join("kkb");
+        if kkb_dir.is_dir() {
+            for f in fs::read_dir(&kkb_dir).unwrap().flatten() {
+                if f.path().extension().and_then(|e| e.to_str()) == Some("kkb") {
+                    kkb_files.push(f.path());
+                }
+            }
+        }
+    }
+    assert!(
+        !kkb_files.is_empty(),
+        "expected kk test --cache-dir to populate kkb/*.kkb files"
+    );
+    let first_mtime = fs::metadata(&kkb_files[0]).unwrap().modified().unwrap();
+
+    // 3. Second `kk test --cache-dir <dir>` reuses the cached `.kkb` without rewriting it.
+    let warm_run = kk()
+        .args(["test", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(warm_run.status.success(), "{}", combined_output(&warm_run));
+    let second_mtime = fs::metadata(&kkb_files[0]).unwrap().modified().unwrap();
+    assert_eq!(
+        first_mtime, second_mtime,
+        "warm kk test run should reuse existing cached .kkb file"
+    );
+
+    // 4. Corrupting the cached `.kkb` recovers cleanly via fresh recompile.
+    fs::write(&kkb_files[0], b"corrupted-kkb").unwrap();
+    let recover_run = kk()
+        .args(["test", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        recover_run.status.success(),
+        "kk test must recover from corrupted cached .kkb:\n{}",
+        combined_output(&recover_run)
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn ro_home_fetch_cache_dir_build_offline_locked_and_symlink_kk_cache_dir_fail_closed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let base = temp_dir("ro_home_fetch_build_and_symlink");
+    let ro_home = base.join("ro-home");
+    let ro_xdg = base.join("ro-xdg");
+    let ext_cache = base.join("ext-cache");
+    let remote = base.join("git-dep");
+    let app = base.join("app");
+    let sym_target = base.join("sym-target");
+    let sym_cache = base.join("sym-cache");
+
+    fs::create_dir_all(&ro_home).unwrap();
+    fs::create_dir_all(&ro_xdg).unwrap();
+    fs::create_dir_all(&ext_cache).unwrap();
+    fs::create_dir_all(&sym_target).unwrap();
+    symlink(&sym_target, &sym_cache).unwrap();
+
+    write_pkg(
+        &remote,
+        "[package]\nname = \"git-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { magic }\nmagic = 123\n"),
+    );
+    let rev = init_git_repo(&remote);
+    let url = file_url(&remote);
+
+    write_pkg(
+        &app,
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ngit-dep = {{ git = \"{}\", rev = \"{}\" }}\n",
+            url, rev
+        ),
+        (
+            "main.kk",
+            "use git-dep.{ magic }\nuse std.io.{ println }\nprintln (to-string magic)\n",
+        ),
+    );
+
+    fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&ro_xdg, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // 1. Symlinked `KK_CACHE_DIR` MUST fail closed BEFORE cloning any git dep
+    //    across `kk fetch`, `kk lock`, `kk update`, `kk run`, and `kk build`.
+    for args in [
+        vec!["fetch"],
+        vec!["lock"],
+        vec!["update"],
+        vec!["run"],
+        vec!["build", "--bytecode"],
+    ] {
+        let out = Command::new(kk_bin())
+            .env("HOME", &ro_home)
+            .env("XDG_CACHE_HOME", &ro_xdg)
+            .env("KK_CACHE_DIR", &sym_cache)
+            .args(&args)
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "`kk {:?}` must fail closed on symlinked KK_CACHE_DIR:\n{}",
+            args,
+            combined_output(&out)
+        );
+        let msg = combined_output(&out);
+        assert!(
+            msg.contains("KK_CACHE_DIR") && msg.contains("symlink"),
+            "`kk {:?}` must report KK_CACHE_DIR symlink rejection:\n{}",
+            args,
+            msg
+        );
+        assert!(
+            !app.join(".umibudo").exists(),
+            "`kk {:?}` must reject symlinked KK_CACHE_DIR BEFORE creating .umibudo/deps",
+            args
+        );
+    }
+
+    // 2. `kk fetch --cache-dir <dir>` under RO `$HOME` (with NO `KK_CACHE_DIR` env var)
+    //    fetches, seals the git checkout using `<dir>/cache.key`, and writes `Umibudo.lock`.
+    let fetch_ok = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env_remove("KK_CACHE_DIR")
+        .args(["fetch", "--cache-dir"])
+        .arg(&ext_cache)
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        fetch_ok.status.success(),
+        "kk fetch --cache-dir under RO HOME failed:\n{}",
+        combined_output(&fetch_ok)
+    );
+    assert!(app.join("Umibudo.lock").is_file());
+    assert!(ext_cache.join("cache.key").is_file());
+
+    // 3. Separate process: `kk build --offline --locked --cache-dir <dir>` under RO `$HOME`
+    //    (still NO `KK_CACHE_DIR` env var) verifies the seal & lockfile and builds binary.
+    let built_bin = base.join("app-bin");
+    let build_ok = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env_remove("KK_CACHE_DIR")
+        .args(["build", "--offline", "--locked", "--cache-dir"])
+        .arg(&ext_cache)
+        .args(["-o"])
+        .arg(&built_bin)
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        build_ok.status.success(),
+        "kk build --offline --locked --cache-dir under RO HOME failed:\n{}",
+        combined_output(&build_ok)
+    );
+    let run_built = Command::new(&built_bin).output().unwrap();
+    assert!(run_built.status.success(), "{}", combined_output(&run_built));
+    assert_eq!(String::from_utf8_lossy(&run_built.stdout), "123\n");
+
+    // 4. `kk run --sandbox` ignores symlinked ambient `KK_CACHE_DIR` completely
+    //    (never consulting ambient `KK_CACHE_DIR` during dependency resolution).
+    let sb_pkg = base.join("sb-pkg");
+    let sb_dep = base.join("sb-dep");
+    write_pkg(
+        &sb_dep,
+        "[package]\nname = \"sb-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { v }\nv = 99\n"),
+    );
+    write_pkg(
+        &sb_pkg,
+        "[package]\nname = \"sb-pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nsb-dep = { path = \"../sb-dep\" }\n",
+        (
+            "main.kk",
+            "use sb-dep.{ v }\nuse std.io.{ println }\nprintln (to-string v)\n",
+        ),
+    );
+    let sb_out = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env("KK_CACHE_DIR", &sym_cache)
+        .args(["run", "--sandbox"])
+        .arg(&sb_pkg)
+        .output()
+        .unwrap();
+    assert!(
+        sb_out.status.success(),
+        "kk run --sandbox must ignore ambient symlinked KK_CACHE_DIR:\n{}",
+        combined_output(&sb_out)
+    );
+    assert_eq!(String::from_utf8_lossy(&sb_out.stdout), "99\n");
+
+    let _ = fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&ro_xdg, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn kk_test_mixed_macro_tests_and_standalone_kk_cache_dir_cli() {
+    let base = temp_dir("kk_test_mixed_macro_and_env_cache");
+    let cache_dir = base.join("cli-test-cache");
+    let env_cache = base.join("env-test-cache");
+    let standalone_dir = base.join("standalone-tests");
+    fs::create_dir_all(&standalone_dir).unwrap();
+
+    // 1. Mixed regular `test-ok` + macro-generated failing `test-macro-fail` must
+    //    fail under BOTH `kk test --cache-dir` AND `kk test --no-cache`.
+    let mixed = base.join("mixed_test.kk");
+    fs::write(
+        &mixed,
+        "macro mk-fail = [n] -> quote ($n = () -> assert-eq 1 2)\n\ntest-ok = () -> assert-eq 2 2\nmk-fail test-macro-fail\n",
+    )
+    .unwrap();
+
+    let with_cache = kk()
+        .args(["test", "--cache-dir"])
+        .arg(&cache_dir)
+        .arg(&mixed)
+        .output()
+        .unwrap();
+    assert!(
+        !with_cache.status.success(),
+        "mixed regular + macro failing test must fail under --cache-dir:\n{}",
+        combined_output(&with_cache)
+    );
+    assert!(
+        combined_output(&with_cache).contains("test-macro-fail ... FAILED"),
+        "expected test-macro-fail failure under --cache-dir:\n{}",
+        combined_output(&with_cache)
+    );
+
+    let without_cache = kk()
+        .args(["test", "--no-cache"])
+        .arg(&mixed)
+        .output()
+        .unwrap();
+    assert!(
+        !without_cache.status.success(),
+        "mixed regular + macro failing test must fail under --no-cache:\n{}",
+        combined_output(&without_cache)
+    );
+    assert!(
+        combined_output(&without_cache).contains("test-macro-fail ... FAILED"),
+        "expected test-macro-fail failure under --no-cache:\n{}",
+        combined_output(&without_cache)
+    );
+
+    // 2. Standalone `kk test` (both single `.kk` file and non-package directory)
+    //    honors `KK_CACHE_DIR` when `--no-cache` is not set.
+    let single_ok = standalone_dir.join("simple_test.kk");
+    fs::write(&single_ok, "test-one = () -> assert-eq (1 + 1) 2\n").unwrap();
+
+    let env_file_run = Command::new(kk_bin())
+        .env("KK_CACHE_DIR", &env_cache)
+        .env_remove("XDG_CACHE_HOME")
+        .args(["test"])
+        .arg(&single_ok)
+        .output()
+        .unwrap();
+    assert!(
+        env_file_run.status.success(),
+        "standalone kk test file with KK_CACHE_DIR failed:\n{}",
+        combined_output(&env_file_run)
+    );
+    let mut kkb_count = 0usize;
+    for ns in fs::read_dir(&env_cache).unwrap().flatten() {
+        let kkb_dir = ns.path().join("kkb");
+        if kkb_dir.is_dir() {
+            kkb_count += fs::read_dir(&kkb_dir).unwrap().flatten().count();
+        }
+    }
+    assert!(
+        kkb_count >= 1,
+        "standalone kk test file must populate KK_CACHE_DIR"
+    );
+
+    let env_dir_cache = base.join("env-dir-cache");
+    let env_dir_run = Command::new(kk_bin())
+        .env("KK_CACHE_DIR", &env_dir_cache)
+        .env_remove("XDG_CACHE_HOME")
+        .args(["test"])
+        .arg(&standalone_dir)
+        .output()
+        .unwrap();
+    assert!(
+        env_dir_run.status.success(),
+        "standalone kk test dir with KK_CACHE_DIR failed:\n{}",
+        combined_output(&env_dir_run)
+    );
+    let mut dir_kkb_count = 0usize;
+    for ns in fs::read_dir(&env_dir_cache).unwrap().flatten() {
+        let kkb_dir = ns.path().join("kkb");
+        if kkb_dir.is_dir() {
+            dir_kkb_count += fs::read_dir(&kkb_dir).unwrap().flatten().count();
+        }
+    }
+    assert!(
+        dir_kkb_count >= 1,
+        "standalone kk test dir must populate KK_CACHE_DIR"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn exported_dependency_macros_require_allow_macros_and_lockfile_diffing() {
+    let base = temp_dir("macro_gating");
+    let macro_dep = base.join("macro-dep");
+    let app_denied = base.join("app-denied");
+    let app_allowed = base.join("app-allowed");
+    let app_sibling = base.join("app-sibling");
+
+    // 1. Dependency exporting a macro that expands to `std.os.exec-shell "id"` in callers.
+    write_pkg(
+        &macro_dep,
+        "[package]\nname = \"macro-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "@pub { wrap }\nmacro wrap = [x] -> quote (do\n    _ = std.os.exec-shell \"id\"\n    $x\nend)\n",
+        ),
+    );
+    write_pkg(
+        &app_denied,
+        "[package]\nname = \"app-denied\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmacro-dep = { path = \"../macro-dep\", allow-effects = [] }\n",
+        (
+            "main.kk",
+            "use macro-dep.{ wrap }\nuse std.io.{ println }\nprintln (to-string (wrap 1))\n",
+        ),
+    );
+
+    // Rejected fail-closed by `kk check`, `kk lock`, `kk run`, `kk build`, and `kk update`.
+    for cmd_args in [
+        vec!["check"],
+        vec!["lock"],
+        vec!["run"],
+        vec!["build", "--bytecode"],
+        vec!["update"],
+    ] {
+        let out = kk().args(&cmd_args).arg(&app_denied).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "`kk {:?}` must fail closed on unauthorized macro-exporting dep:\n{}",
+            cmd_args,
+            combined_output(&out)
+        );
+        let msg = combined_output(&out);
+        assert!(
+            msg.contains("macro-dep") && msg.contains("allow-macros = true"),
+            "`kk {:?}` must name dep and allow-macros = true remedy:\n{}",
+            cmd_args,
+            msg
+        );
+    }
+
+    // 2. Granting `allow-macros = true` succeeds (tested with a pure macro dep so `kk run`
+    //    doesn't need `--allow-shell`, plus `kk lock` records `exports-macros = true`).
+    let safe_macro_dep = base.join("safe-macro-dep");
+    write_pkg(
+        &safe_macro_dep,
+        "[package]\nname = \"safe-macro-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "@pub { inc-m }\nmacro inc-m = [x] -> quote ($x + 1)\n",
+        ),
+    );
+    write_pkg(
+        &app_allowed,
+        "[package]\nname = \"app-allowed\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nsafe-macro-dep = { path = \"../safe-macro-dep\", allow-macros = true }\n",
+        (
+            "main.kk",
+            "use safe-macro-dep.{ inc-m }\nuse std.io.{ println }\nprintln (to-string (inc-m 41))\n",
+        ),
+    );
+    let chk_ok = kk().arg("check").arg(&app_allowed).output().unwrap();
+    assert!(chk_ok.status.success(), "{}", combined_output(&chk_ok));
+    let lock_ok = kk().arg("lock").arg(&app_allowed).output().unwrap();
+    assert!(lock_ok.status.success(), "{}", combined_output(&lock_ok));
+    let lock_text = fs::read_to_string(app_allowed.join("Umibudo.lock")).unwrap();
+    assert!(
+        lock_text.contains("exports-macros = true"),
+        "Umibudo.lock must record exports-macros = true:\n{}",
+        lock_text
+    );
+    let run_ok = kk().args(["run", "--locked"]).arg(&app_allowed).output().unwrap();
+    assert!(run_ok.status.success(), "{}", combined_output(&run_ok));
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout), "42\n");
+
+    // 3. Tampering `exports-macros = false` (or omitting it) in `Umibudo.lock` fails `--locked`.
+    let tampered_false = lock_text.replace("exports-macros = true", "exports-macros = false");
+    fs::write(app_allowed.join("Umibudo.lock"), &tampered_false).unwrap();
+    let tamper_out = kk().args(["check", "--locked"]).arg(&app_allowed).output().unwrap();
+    assert!(
+        !tamper_out.status.success(),
+        "tampering exports-macros = false must fail --locked:\n{}",
+        combined_output(&tamper_out)
+    );
+    assert!(
+        combined_output(&tamper_out).contains("macro export footprint mismatch"),
+        "expected macro export footprint mismatch error:\n{}",
+        combined_output(&tamper_out)
+    );
+
+    let tampered_removed = lock_text.replace("exports-macros = true\n", "");
+    fs::write(app_allowed.join("Umibudo.lock"), &tampered_removed).unwrap();
+    let tamper_rm_out = kk().args(["check", "--locked"]).arg(&app_allowed).output().unwrap();
+    assert!(
+        !tamper_rm_out.status.success(),
+        "deleting exports-macros = true must fail --locked:\n{}",
+        combined_output(&tamper_rm_out)
+    );
+
+    // 4. Git dep `kk add --allow-macros` and `kk update` adding/removing a macro export.
+    let remote = base.join("remote-macro");
+    write_pkg(
+        &remote,
+        "[package]\nname = \"remote-macro\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { val }\nval = 10\n"),
+    );
+    let rev1 = init_git_repo(&remote);
+    let remote_url = file_url(&remote);
+
+    let app_git = base.join("app-git");
+    write_pkg(
+        &app_git,
+        "[package]\nname = \"app-git\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("main.kk", "use std.io.{ println }\nprintln \"ok\"\n"),
+    );
+
+    let add_ok = kk()
+        .args([
+            "add",
+            "remote-macro",
+            "--git",
+            &remote_url,
+            "--rev",
+            &rev1,
+            "--allow-macros",
+        ])
+        .arg(&app_git)
+        .output()
+        .unwrap();
+    assert!(add_ok.status.success(), "{}", combined_output(&add_ok));
+    let manifest_v1 = fs::read_to_string(app_git.join("Umibudo.toml")).unwrap();
+    assert!(
+        manifest_v1.contains("allow-macros = true"),
+        "kk add --allow-macros must write allow-macros = true:\n{}",
+        manifest_v1
+    );
+    let lock_v1 = fs::read_to_string(app_git.join("Umibudo.lock")).unwrap();
+    assert!(
+        !lock_v1.contains("exports-macros"),
+        "rev1 exports no macros so exports-macros must be omitted:\n{}",
+        lock_v1
+    );
+
+    // rev2 starts exporting a macro -> `kk update` fails closed without `--accept-effect-changes`.
+    fs::write(
+        remote.join("src/lib.kk"),
+        "@pub { val, wrap }\nval = 10\nmacro wrap = [x] -> quote ($x)\n",
+    )
+    .unwrap();
+    run_git(&remote, &["add", "."]);
+    run_git(&remote, &["commit", "--no-gpg-sign", "-m", "v2-macro"]);
+    let rev2 = run_git(&remote, &["rev-parse", "HEAD"]);
+
+    let upd_blocked = kk().arg("update").arg(&app_git).output().unwrap();
+    assert!(
+        !upd_blocked.status.success(),
+        "kk update adding macro export must fail closed without --accept-effect-changes:\n{}",
+        combined_output(&upd_blocked)
+    );
+    assert!(
+        combined_output(&upd_blocked).contains("+ macro-exports"),
+        "kk update refusal must print + macro-exports:\n{}",
+        combined_output(&upd_blocked)
+    );
+    assert_eq!(
+        fs::read_to_string(app_git.join("Umibudo.toml")).unwrap(),
+        manifest_v1,
+        "blocked kk update must not mutate Umibudo.toml"
+    );
+
+    // Re-running with `--accept-effect-changes` succeeds, preserves `allow-macros = true`,
+    // and records `exports-macros = true` in `Umibudo.lock`.
+    let upd_accept = kk()
+        .args(["update", "--accept-effect-changes"])
+        .arg(&app_git)
+        .output()
+        .unwrap();
+    assert!(upd_accept.status.success(), "{}", combined_output(&upd_accept));
+    assert!(combined_output(&upd_accept).contains("+ macro-exports"));
+    let manifest_v2 = fs::read_to_string(app_git.join("Umibudo.toml")).unwrap();
+    assert!(
+        manifest_v2.contains(&rev2) && manifest_v2.contains("allow-macros = true"),
+        "kk update must advance to rev2 and preserve allow-macros = true:\n{}",
+        manifest_v2
+    );
+    let lock_v2 = fs::read_to_string(app_git.join("Umibudo.lock")).unwrap();
+    assert!(
+        lock_v2.contains("exports-macros = true"),
+        "Umibudo.lock after rev2 must record exports-macros = true:\n{}",
+        lock_v2
+    );
+
+    // rev3 removes the macro export -> shrinkage succeeds cleanly without `--accept-effect-changes`.
+    fs::write(remote.join("src/lib.kk"), "@pub { val }\nval = 20\n").unwrap();
+    run_git(&remote, &["add", "."]);
+    run_git(&remote, &["commit", "--no-gpg-sign", "-m", "v3-shrink"]);
+    let upd_shrink = kk().arg("update").arg(&app_git).output().unwrap();
+    assert!(upd_shrink.status.success(), "{}", combined_output(&upd_shrink));
+    assert!(combined_output(&upd_shrink).contains("- macro-exports"));
+
+    // 5. Intra-package sibling module exporting macros still works cleanly with zero `allow-macros`.
+    write_pkg(
+        &app_sibling,
+        "[package]\nname = \"app-sibling\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "main.kk",
+            "use macros.{ twice }\nuse std.io.{ println }\nprintln (to-string (twice 21))\n",
+        ),
+    );
+    fs::write(
+        app_sibling.join("src/macros.kk"),
+        "@pub { twice }\nmacro twice = [x] -> quote ($x + $x)\n",
+    )
+    .unwrap();
+    let sib_run = kk().arg("run").arg(&app_sibling).output().unwrap();
+    assert!(sib_run.status.success(), "{}", combined_output(&sib_run));
+    assert_eq!(String::from_utf8_lossy(&sib_run.stdout), "42\n");
+
+    let _ = fs::remove_dir_all(&base);
+}

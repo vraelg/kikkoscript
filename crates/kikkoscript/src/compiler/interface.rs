@@ -911,7 +911,8 @@ impl ModuleInterface {
 }
 
 /// Separately compiled module artifact pairing its static [`ModuleInterface`]
-/// with its parameterized, verifier-checked initializer bytecode.
+/// with its parameterized, verifier-checked initializer bytecode and static
+/// top-level initialization effects.
 #[derive(Debug, Clone)]
 pub struct CompiledModule {
     pub interface: ModuleInterface,
@@ -920,6 +921,10 @@ pub struct CompiledModule {
     /// - 1 dep: takes `dep_0`
     /// - N deps: takes `(dep_0, ..., dep_{N-1})` in `interface.dep_order` order
     pub init_lambda: Arc<Lambda>,
+    /// Concrete effects inferred for this module's top-level initialization
+    /// (populated directly from `Unifier` check output without modifying
+    /// [`ModuleInterface`]).
+    pub init_effects: BTreeSet<EffectTag>,
 }
 
 /// Content-addressed in-memory cache of separately compiled [`CompiledModule`]s

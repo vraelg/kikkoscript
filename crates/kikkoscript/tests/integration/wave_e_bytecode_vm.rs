@@ -677,6 +677,7 @@ fn wave10_audit_regressions_module_cache_poisoning_and_moved_mut_rec_group() {
     cache.insert(Arc::new(CompiledModule {
         interface: orig.interface.clone(),
         init_lambda: Arc::new(evil),
+        init_effects: Default::default(),
     }));
 
     let err = host

@@ -608,9 +608,47 @@ Write (env-tag ~ ":" ~ to-string recovered)
     env.insert("APP_ENV".to_string(), "prod".to_string());
     let mut out = Vec::new();
 
-    // 1. Live recorded run with real capabilities + deterministic seed + restart hook.
+    // 1a. Default recording redacts `Read-Env` and fails closed on replay.
+    {
+        let mut default_out = Vec::new();
+        let (default_val, redacted_trace) = {
+            let mut default_host = Host::sandbox(100_000)
+                .with_env_map(env.clone())
+                .with_seed(1337)
+                .with_stdout(&mut default_out)
+                .on_condition(|eff| {
+                    if eff.restarts().iter().any(|r| r == "use-value") {
+                        Some(Ok(ResumeSignal::InvokeRestart(
+                            "use-value".into(),
+                            Data::Integer(99),
+                        )))
+                    } else {
+                        None
+                    }
+                });
+            default_host.eval_str_recorded(script).unwrap()
+        };
+        assert_eq!(String::from_utf8(default_out).unwrap(), "prod:99");
+        assert_eq!(redacted_trace.events[0].name, "Read-Env");
+        assert!(redacted_trace.events[0].redacted);
+        assert_eq!(
+            redacted_trace.events[0].response,
+            ResumeSignal::Value(Data::string("<redacted>"))
+        );
+        let bare = Host::sandbox(100_000);
+        let redacted_err = bare.replay_str(script, &redacted_trace).unwrap_err();
+        assert!(
+            matches!(redacted_err, HostError::ReplayDivergence(ref m) if m.contains("redacted")),
+            "expected redacted ReplayDivergence, got {:?}",
+            redacted_err
+        );
+        let _ = default_val;
+    }
+
+    // 1b. Live recorded run with explicit opt-in for synthetic `Read-Env` replay.
     let (live_val, trace) = {
         let mut live_host = Host::sandbox(100_000)
+            .with_trace_allow_env_and_csprng(true)
             .with_env_map(env)
             .with_seed(1337)
             .with_stdout(&mut out)
@@ -630,6 +668,7 @@ Write (env-tag ~ ":" ~ to-string recovered)
     assert_eq!(String::from_utf8(out).unwrap(), "prod:99");
     assert_eq!(trace.events.len(), 6);
     assert_eq!(trace.events[0].name, "Read-Env");
+    assert!(!trace.events[0].redacted);
     assert_eq!(trace.events[1].name, "Random");
     assert_eq!(trace.events[2].name, "Random");
     assert!(trace.events[3].is_warning);
@@ -1832,7 +1871,7 @@ fn effect_trace_replay_comprehensive_drift_concurrency_tcp_nan_and_with_fn_cavea
         r#"
 use std.concurrency.{{ scope, fork, await, yield }}
 use std.os.{{ clock-now, clock-monotonic, env, read-file }}
-use std.net.{{ Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close }}
+use std.net.{{ Tcp-Open, Tcp-Close, tcp-write-str, tcp-try-read-str }}
 
 effect Random
 effect Write
@@ -1879,19 +1918,19 @@ tcp-reply = match Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {tcp_port} 
     | Err e -> "err:" ~ e
     | Ok sock -> do
         defer do Tcp-Close sock end
-        _ = Tcp-Write (Tcp-Write-Req {{ handle = sock, data = "HI\n" }})
+        _ = tcp-write-str sock "HI\n"
         read-all = acc n ->
             if n <= 0 do
                 acc
             else
-                match Tcp-Try-Read (Tcp-Read-Req {{ handle = sock, max-bytes = 128 }}) do
-                    | Tcp-Data chunk -> do
+                match tcp-try-read-str sock 128 do
+                    | Tcp-Str-Data chunk -> do
                         next = acc ~ chunk
                         if str-contains "\n" next do next else read-all next (n - 1) end
                     end
-                    | Tcp-Eof -> acc
-                    | Tcp-Would-Block -> read-all acc (n - 1)
-                    | Tcp-Err m -> "err:" ~ m
+                    | Tcp-Str-Eof -> acc
+                    | Tcp-Str-Would-Block -> read-all acc (n - 1)
+                    | Tcp-Str-Err m -> "err:" ~ m
                 end
             end
         str-trim (read-all "" 64)
@@ -1914,6 +1953,7 @@ t1 = clock-monotonic ()
 
     let (live_val, trace) = {
         let mut host = Host::sandbox(500_000)
+            .with_trace_allow_env_and_csprng(true)
             .with_fixed_clock(1_700_000_000_000, 100)
             .with_env_map(env_map)
             .with_read_root(&tmp_dir)
@@ -1954,8 +1994,25 @@ t1 = clock-monotonic ()
     let tiny_script = "use std.os.{ env }\neffect Write\na = env \"K\"\nWrite \"done\"\na\n";
     let mut tiny_env = BTreeMap::new();
     tiny_env.insert("K".to_string(), "V".to_string());
+    // 2-default: default policy redacts `Read-Env` and refuses replay fail-closed.
+    {
+        let mut default_tiny_out = Vec::new();
+        let (_, redacted_tiny_trace) = Host::sandbox(100_000)
+            .with_env_map(tiny_env.clone())
+            .with_stdout(&mut default_tiny_out)
+            .eval_str_recorded(tiny_script)
+            .unwrap();
+        assert!(redacted_tiny_trace.events[0].redacted);
+        let err_redacted = bare.replay_str(tiny_script, &redacted_tiny_trace).unwrap_err();
+        assert!(
+            matches!(err_redacted, HostError::ReplayDivergence(ref m) if m.contains("redacted")),
+            "expected redacted ReplayDivergence, got {:?}",
+            err_redacted
+        );
+    }
     let mut tiny_out = Vec::new();
     let (tiny_val, tiny_trace) = Host::sandbox(100_000)
+        .with_trace_allow_env_and_csprng(true)
         .with_env_map(tiny_env)
         .with_stdout(&mut tiny_out)
         .eval_str_recorded(tiny_script)

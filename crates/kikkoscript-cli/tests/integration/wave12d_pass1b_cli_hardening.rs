@@ -1156,7 +1156,8 @@ end
         "--,-file|2,4,6|no-stage|true\n"
     );
 
-    // 2. `--no-mktemp` disables mktemp even on `--profile=script`.
+    // 2. `--no-mktemp` disables mktemp even on `--profile=script`, catching
+    //    `Fs-Mktemp-Dir` statically at build time and denying it at runtime under `--no-typecheck`.
     let no_mk_bin = dir.join("worker-no-mktemp");
     let b_no_mk = kk()
         .args([
@@ -1172,9 +1173,33 @@ end
         .output()
         .unwrap();
     assert!(
-        b_no_mk.status.success(),
-        "build worker --no-mktemp failed:\n{}",
+        !b_no_mk.status.success(),
+        "build worker --no-mktemp must statically reject Fs-Mktemp-Dir:\n{}",
         combined_output(&b_no_mk)
+    );
+    assert!(
+        combined_output(&b_no_mk).contains("Fs-Mktemp-Dir"),
+        "expected static Fs-Mktemp-Dir diagnostic, got:\n{}",
+        combined_output(&b_no_mk)
+    );
+    let b_no_mk_unchecked = kk()
+        .args([
+            "build",
+            "--no-typecheck",
+            "--bin",
+            "worker",
+            "--trust-manifest-caps",
+            "--no-mktemp",
+            "-o",
+        ])
+        .arg(&no_mk_bin)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        b_no_mk_unchecked.status.success(),
+        "build worker --no-mktemp --no-typecheck failed:\n{}",
+        combined_output(&b_no_mk_unchecked)
     );
     let run_no_mk = Command::new(&no_mk_bin).output().unwrap();
     assert!(
@@ -1981,15 +2006,36 @@ println "${str-join "," (dir-caps ())}|${str-join "," (args ())}"
     .unwrap();
 
     let exec_bin = dir.join("exec-only-bin");
-    let build_exec = kk()
+    let build_exec_static = kk()
         .args(["build", &format!("--allow-exec={}", env_bin), "-o"])
         .arg(&exec_bin)
         .arg(&shell_script)
         .output()
         .unwrap();
     assert!(
+        !build_exec_static.status.success(),
+        "build --allow-exec must statically reject Exec-Shell:\n{}",
+        combined_output(&build_exec_static)
+    );
+    assert!(
+        combined_output(&build_exec_static).contains("Exec-Shell"),
+        "expected static Exec-Shell diagnostic, got:\n{}",
+        combined_output(&build_exec_static)
+    );
+    let build_exec = kk()
+        .args([
+            "build",
+            "--no-typecheck",
+            &format!("--allow-exec={}", env_bin),
+            "-o",
+        ])
+        .arg(&exec_bin)
+        .arg(&shell_script)
+        .output()
+        .unwrap();
+    assert!(
         build_exec.status.success(),
-        "build --allow-exec failed:\n{}",
+        "build --no-typecheck --allow-exec failed:\n{}",
         combined_output(&build_exec)
     );
     let run_exec_bin = Command::new(&exec_bin).output().unwrap();

@@ -1038,18 +1038,26 @@ pub(crate) fn read_jailed_bytes_pinned(
     Ok(buf)
 }
 
-/// Computes the lowercase 64-character hex FIPS 180-4 SHA-256 digest of a
-/// regular file strictly inside `root` by streaming 64 KiB chunks bounded by
+/// Computes the raw 32-byte FIPS 180-4 SHA-256 digest of a regular file
+/// strictly inside `root` by streaming 64 KiB chunks bounded by
 /// `max_hash_bytes` without loading the entire file into memory. Records bytes
 /// hashed into `bytes_out` (even on early limit rejection) so callers can debit
-/// proportional VM step budgets.
-pub(crate) fn sha256_hex_jailed_pinned_counted(
+/// proportional VM step budgets, and zeroizes the internal hasher state and
+/// chunk buffer on all exit paths.
+pub(crate) fn sha256_bytes_jailed_pinned_counted(
     root: &Path,
     pinned_dev_ino: Option<(u64, u64)>,
     rel: &str,
     max_hash_bytes: usize,
     bytes_out: Option<&AtomicU64>,
-) -> Result<String, String> {
+) -> Result<[u8; 32], String> {
+    struct ZeroizeVecOnDrop(Vec<u8>);
+    impl Drop for ZeroizeVecOnDrop {
+        fn drop(&mut self) {
+            zeroize_bytes(&mut self.0);
+        }
+    }
+
     let (file, meta) = open_jailed_regular_file_pinned(root, pinned_dev_ino, rel)?;
     let max_hash_bytes = clamp_safe_io_bytes(max_hash_bytes);
     let limit = max_hash_bytes as u64;
@@ -1063,10 +1071,10 @@ pub(crate) fn sha256_hex_jailed_pinned_counted(
     }
     let mut limited = file.take(limit.saturating_add(1));
     let mut hasher = crate::common::sha256::Sha256::new();
-    let mut chunk = vec![0u8; 64 * 1024];
+    let mut chunk = ZeroizeVecOnDrop(vec![0u8; 64 * 1024]);
     let mut total_read: u64 = 0;
     loop {
-        match limited.read(&mut chunk) {
+        match limited.read(&mut chunk.0) {
             Ok(0) => break,
             Ok(n) => {
                 total_read = total_read.saturating_add(n as u64);
@@ -1074,18 +1082,50 @@ pub(crate) fn sha256_hex_jailed_pinned_counted(
                     counter.store(total_read, Ordering::Release);
                 }
                 if total_read > limit {
+                    let _ = hasher.finalize_bytes_zeroizing();
                     return Err(format!(
                         "Access denied: '{}' exceeds maximum hash byte limit ({} bytes)",
                         rel, max_hash_bytes
                     ));
                 }
-                hasher.update(&chunk[..n]);
+                hasher.update(&chunk.0[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("Unable to read '{}': {}", rel, err)),
+            Err(err) => {
+                let _ = hasher.finalize_bytes_zeroizing();
+                return Err(format!("Unable to read '{}': {}", rel, err));
+            }
         }
     }
-    Ok(hasher.finalize_hex())
+    Ok(hasher.finalize_bytes_zeroizing())
+}
+
+/// Computes the lowercase 64-character hex FIPS 180-4 SHA-256 digest of a
+/// regular file strictly inside `root` by streaming 64 KiB chunks bounded by
+/// `max_hash_bytes` without loading the entire file into memory. Records bytes
+/// hashed into `bytes_out` (even on early limit rejection) so callers can debit
+/// proportional VM step budgets.
+pub(crate) fn sha256_hex_jailed_pinned_counted(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+    max_hash_bytes: usize,
+    bytes_out: Option<&AtomicU64>,
+) -> Result<String, String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256_bytes_jailed_pinned_counted(
+        root,
+        pinned_dev_ino,
+        rel,
+        max_hash_bytes,
+        bytes_out,
+    )?;
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
 }
 
 /// Convenience wrapper over [`sha256_hex_jailed_pinned_counted`] without a
@@ -2610,26 +2650,59 @@ pub fn is_stream_tty(stream: &str) -> Result<bool, String> {
     }
 }
 
-/// Zeroizes a temporary byte buffer before dropping it on error paths.
-#[cfg_attr(not(unix), allow(dead_code))]
+/// Zeroizes a temporary byte buffer before dropping it.
+#[inline(never)]
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
-        *b = 0;
+        *b = core::hint::black_box(0u8);
     }
-    core::hint::black_box(buf);
+    core::hint::black_box(&mut *buf);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-/// Reads a single bounded line byte-by-byte (1 byte per `read`) up to
+/// Zeroizes every byte across a `Vec<u8>`'s entire allocated capacity
+/// (including any spare tail bytes) before clearing it without `unsafe`.
+#[inline(never)]
+fn zeroize_vec_full_capacity(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0u8);
+        zeroize_bytes(buf.as_mut_slice());
+    }
+    buf.clear();
+}
+
+/// Pushes a single secret byte onto `buf` without ever allowing `Vec::push` to
+/// implicitly reallocate and drop an unzeroized backing buffer.
+fn push_secret_byte_zeroizing(buf: &mut Vec<u8>, b: u8, max_cap: usize) {
+    if buf.len() == buf.capacity() {
+        let next_cap = buf
+            .capacity()
+            .max(64)
+            .saturating_mul(2)
+            .min(max_cap)
+            .max(buf.len().saturating_add(1));
+        let mut next = Vec::with_capacity(next_cap);
+        next.extend_from_slice(buf.as_slice());
+        zeroize_vec_full_capacity(buf);
+        *buf = next;
+    }
+    buf.push(b);
+}
+
+/// Reads a single bounded password line byte-by-byte (1 byte per `read`) up to
 /// `max_bytes`, trimming a trailing `\r` before `\n` (or EOF), returning
 /// `Ok(None)` on immediate EOF, and draining any remaining bytes of an
 /// oversized line up to `\n` (bounded) before returning `Err`.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn read_password_line_from_reader<R: Read>(
+fn read_password_bytes_from_reader<R: Read>(
     reader: &mut R,
     max_bytes: usize,
-) -> Result<Option<String>, String> {
+    effect_name: &str,
+) -> Result<Option<Vec<u8>>, String> {
     const MAX_OVERSIZE_DRAIN: usize = 64 * 1024;
     let limit = clamp_safe_io_bytes(max_bytes);
+    let max_cap = limit.saturating_add(1);
     let mut buf: Vec<u8> = Vec::with_capacity(limit.min(MAX_PASSWORD_BYTES).saturating_add(1));
     let mut byte = [0u8; 1];
     let mut saw_newline = false;
@@ -2645,7 +2718,7 @@ fn read_password_line_from_reader<R: Read>(
                 }
                 // Allow at most one trailing `\r` past `limit` in case CRLF arrives.
                 if buf.len() < limit || (buf.len() == limit && byte[0] == b'\r') {
-                    buf.push(byte[0]);
+                    push_secret_byte_zeroizing(&mut buf, byte[0], max_cap);
                 } else {
                     oversized = true;
                     break;
@@ -2654,14 +2727,14 @@ fn read_password_line_from_reader<R: Read>(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 zeroize_bytes(&mut byte);
-                zeroize_bytes(&mut buf);
-                return Err(format!("Read-Password IO error: {}", err));
+                zeroize_vec_full_capacity(&mut buf);
+                return Err(format!("{} IO error: {}", effect_name, err));
             }
         }
     }
 
     if oversized {
-        zeroize_bytes(&mut buf);
+        zeroize_vec_full_capacity(&mut buf);
         // Drain the rest of the oversized canonical line so trailing password
         // bytes do not leak into subsequent stdin reads.
         for _ in 0..MAX_OVERSIZE_DRAIN {
@@ -2675,34 +2748,69 @@ fn read_password_line_from_reader<R: Read>(
         }
         zeroize_bytes(&mut byte);
         return Err(format!(
-            "Read-Password exceeded maximum limit of {} bytes",
-            limit
+            "{} exceeded maximum limit of {} bytes",
+            effect_name, limit
         ));
     }
 
     zeroize_bytes(&mut byte);
 
     if buf.is_empty() && !saw_newline {
+        zeroize_vec_full_capacity(&mut buf);
         return Ok(None);
     }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    if buf.len() > limit {
-        zeroize_bytes(&mut buf);
-        return Err(format!(
-            "Read-Password exceeded maximum limit of {} bytes",
-            limit
-        ));
-    }
-    match String::from_utf8(buf) {
-        Ok(line) => Ok(Some(line)),
-        Err(err) => {
-            let mut raw = err.into_bytes();
-            zeroize_bytes(&mut raw);
-            Err("Read-Password input was not valid UTF-8".to_string())
+    if let Some(last) = buf.last_mut() {
+        if *last == b'\r' {
+            *last = core::hint::black_box(0u8);
+            buf.pop();
         }
     }
+    if buf.len() > limit {
+        zeroize_vec_full_capacity(&mut buf);
+        return Err(format!(
+            "{} exceeded maximum limit of {} bytes",
+            effect_name, limit
+        ));
+    }
+    Ok(Some(buf))
+}
+
+/// Reads a single bounded UTF-8 password line from `reader`, zeroizing its
+/// temporary staging buffer across its full capacity on both `Ok` and `Err`
+/// paths.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn read_password_line_from_reader<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let Some(mut buf) = read_password_bytes_from_reader(reader, max_bytes, "Read-Password")? else {
+        return Ok(None);
+    };
+    let result = match core::str::from_utf8(&buf) {
+        Ok(text) => Ok(Some(String::from(text))),
+        Err(_) => Err("Read-Password input was not valid UTF-8".to_string()),
+    };
+    zeroize_vec_full_capacity(&mut buf);
+    result
+}
+
+/// Reads a single bounded raw password line from `reader` directly into a
+/// zeroize-on-drop [`SecretBytes`](crate::common::SecretBytes) without any
+/// intermediate `String` allocation, zeroizing the temporary staging buffer
+/// across its full capacity on all exit paths.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn read_password_secret_from_reader<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<crate::common::SecretBytes>, String> {
+    let Some(mut buf) =
+        read_password_bytes_from_reader(reader, max_bytes, "Read-Password-Secret")?
+    else {
+        return Ok(None);
+    };
+    let secret = crate::common::SecretBytes::from_slice(&buf);
+    zeroize_vec_full_capacity(&mut buf);
+    Ok(Some(secret))
 }
 
 /// Resolves the POSIX `stty` executable from fixed standard system paths,
@@ -2741,21 +2849,23 @@ pub(crate) fn run_stty(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Reads a single password line from an interactive terminal with echo
-/// disabled, writing `prompt` to stderr and unconditionally restoring saved
-/// `stty` settings via an RAII drop guard. Fails closed when stdin is not a
-/// TTY so piped or redirected input never silently echoes or misreads.
-pub fn read_password_tty(prompt: &str, max_bytes: usize) -> Result<Option<String>, String> {
+fn with_echo_off_tty<T, F>(prompt: &str, effect_name: &str, read_fn: F) -> Result<T, String>
+where
+    F: FnOnce(&mut io::StdinLock<'_>) -> Result<T, String>,
+{
     use std::io::IsTerminal;
 
     const MAX_PROMPT_BYTES: usize = 64 * 1024;
     if !io::stdin().is_terminal() {
-        return Err("Read-Password requires an interactive terminal (TTY)".to_string());
+        return Err(format!(
+            "{} requires an interactive terminal (TTY)",
+            effect_name
+        ));
     }
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(format!(
-            "Read-Password prompt exceeds maximum length ({} bytes)",
-            MAX_PROMPT_BYTES
+            "{} prompt exceeds maximum length ({} bytes)",
+            effect_name, MAX_PROMPT_BYTES
         ));
     }
 
@@ -2782,12 +2892,12 @@ pub fn read_password_tty(prompt: &str, max_bytes: usize) -> Result<Option<String
             let mut err = io::stderr().lock();
             err.write_all(prompt.as_bytes())
                 .and_then(|()| err.flush())
-                .map_err(|e| format!("Read-Password prompt write error: {}", e))?;
+                .map_err(|e| format!("{} prompt write error: {}", effect_name, e))?;
         }
 
         let res = {
             let mut stdin = io::stdin().lock();
-            read_password_line_from_reader(&mut stdin, max_bytes)
+            read_fn(&mut stdin)
         };
 
         {
@@ -2801,12 +2911,35 @@ pub fn read_password_tty(prompt: &str, max_bytes: usize) -> Result<Option<String
 
     #[cfg(not(unix))]
     {
-        let _ = max_bytes;
-        Err(
-            "Read-Password requires a Unix interactive terminal or a custom Host::with_read_password handler"
-                .to_string(),
-        )
+        let _ = read_fn;
+        Err(format!(
+            "{} requires a Unix interactive terminal or a custom Host password handler",
+            effect_name
+        ))
     }
+}
+
+/// Reads a single password line from an interactive terminal with echo
+/// disabled, writing `prompt` to stderr and unconditionally restoring saved
+/// `stty` settings via an RAII drop guard. Fails closed when stdin is not a
+/// TTY so piped or redirected input never silently echoes or misreads.
+pub fn read_password_tty(prompt: &str, max_bytes: usize) -> Result<Option<String>, String> {
+    with_echo_off_tty(prompt, "Read-Password", |stdin| {
+        read_password_line_from_reader(stdin, max_bytes)
+    })
+}
+
+/// Reads a single raw password line from an interactive terminal with echo
+/// disabled directly into a zeroize-on-drop
+/// [`SecretBytes`](crate::common::SecretBytes) buffer without allocating a
+/// `String`. Fails closed when stdin is not a TTY.
+pub fn read_password_secret_tty(
+    prompt: &str,
+    max_bytes: usize,
+) -> Result<Option<crate::common::SecretBytes>, String> {
+    with_echo_off_tty(prompt, "Read-Password-Secret", |stdin| {
+        read_password_secret_from_reader(stdin, max_bytes)
+    })
 }
 
 /// Atomically creates a `0o700` temporary directory under `base_dir` (verifying
@@ -3919,6 +4052,7 @@ mod tests {
         let big_payload = vec![0x5au8; 140_000];
         fs::write(base.join("big.bin"), &big_payload).unwrap();
         let expected_hex = crate::common::sha256::Sha256::digest_hex(&big_payload);
+        let expected_bytes = crate::common::sha256::Sha256::digest_bytes(&big_payload);
         assert_eq!(
             sha256_hex_jailed_pinned(
                 &cap.root,
@@ -3929,6 +4063,19 @@ mod tests {
             .unwrap(),
             expected_hex
         );
+        let counted = AtomicU64::new(0);
+        assert_eq!(
+            sha256_bytes_jailed_pinned_counted(
+                &cap.root,
+                cap.root_dev_ino,
+                "big.bin",
+                DEFAULT_MAX_HASH_BYTES,
+                Some(&counted),
+            )
+            .unwrap(),
+            expected_bytes
+        );
+        assert_eq!(counted.load(Ordering::Acquire), big_payload.len() as u64);
         // Rejects symlinks and directories.
         assert!(sha256_hex_jailed_pinned(
             &cap.root,
@@ -3982,9 +4129,33 @@ mod tests {
             Some(String::from("nextline"))
         );
 
-        // Invalid UTF-8 rejected cleanly.
+        // Invalid UTF-8 rejected cleanly for String password reader.
         let mut bad_utf8 = io::Cursor::new([0xffu8, 0xfe, b'\n']);
         assert!(read_password_line_from_reader(&mut bad_utf8, 16).is_err());
+
+        // `read_password_secret_from_reader` preserves arbitrary raw bytes,
+        // trims trailing CRLF `\r`, handles EOF, and enforces limits.
+        let mut raw_secret = io::Cursor::new(b"\xff\x00\xfeok\r\n");
+        let got = read_password_secret_from_reader(&mut raw_secret, 16)
+            .unwrap()
+            .expect("raw secret line");
+        assert_eq!(got.as_bytes(), b"\xff\x00\xfeok");
+        assert_eq!(
+            read_password_secret_from_reader(&mut raw_secret, 16).unwrap(),
+            None
+        );
+
+        let mut over_secret = io::Cursor::new(b"toolongsecret\nsecond\n");
+        let err_sec = read_password_secret_from_reader(&mut over_secret, 4).unwrap_err();
+        assert!(
+            err_sec.contains("Read-Password-Secret") && err_sec.contains("exceeded maximum limit"),
+            "unexpected secret limit error: {}",
+            err_sec
+        );
+        let second = read_password_secret_from_reader(&mut over_secret, 16)
+            .unwrap()
+            .expect("line after drained oversize secret");
+        assert_eq!(second.as_bytes(), b"second");
     }
 
     #[cfg(unix)]
@@ -4239,5 +4410,31 @@ mod tests {
             "non-Linux Unix current_os_uid must return fsuid == None, got {:?}",
             info.fsuid
         );
+    }
+
+    #[test]
+    fn read_password_secret_grows_beyond_default_capacity_and_strips_crlf() {
+        // Trigger manual zeroizing reallocation past MAX_PASSWORD_BYTES + 1.
+        let pw_len = MAX_PASSWORD_BYTES + 512;
+        let mut raw = vec![b'x'; pw_len];
+        raw.extend_from_slice(b"\r\nnext-line");
+        let mut cursor = io::Cursor::new(raw);
+        let sec = read_password_secret_from_reader(&mut cursor, MAX_PASSWORD_BYTES + 1024)
+            .expect("password within configured max_bytes must succeed")
+            .expect("non-empty password must return Some");
+        assert_eq!(sec.len(), pw_len);
+        assert!(sec.as_bytes().iter().all(|&b| b == b'x'));
+
+        // Oversized line beyond configured limit returns Err and drains up to newline.
+        let mut over = vec![b'y'; 64];
+        over.push(b'\n');
+        over.extend_from_slice(b"after");
+        let mut over_cursor = io::Cursor::new(over);
+        let err = read_password_secret_from_reader(&mut over_cursor, 16)
+            .expect_err("oversized password must fail");
+        assert!(err.contains("exceeded maximum limit of 16 bytes"));
+        let mut rem = String::new();
+        over_cursor.read_to_string(&mut rem).unwrap();
+        assert_eq!(rem, "after");
     }
 }

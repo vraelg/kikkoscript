@@ -503,6 +503,8 @@ impl LspServer {
                     locked: false,
                     verify_lock_if_present: true,
                     include_dev,
+                    cache_dir: None,
+                    allow_env_cache_dir: true,
                 };
                 if let Ok(ws_cands) = crate::doc::load_workspace_member_candidates_with_overrides(
                     ws_ctx,

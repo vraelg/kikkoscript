@@ -1669,25 +1669,25 @@ fn experiment_10_nonblocking_tcp_health_checker_with_std_concurrency() {
     let src = format!(
         r#"
 use std.concurrency.{{ scope, fork, await, yield }}
-use std.net.{{ Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close }}
+use std.net.{{ Tcp-Open, Tcp-Close, tcp-write-str, tcp-try-read-str }}
 
 probe = (s, host, port) -> match (Tcp-Open (Tcp-Target {{ host = host, port = port }})) do
     | Err reason -> Err reason
     | Ok fd -> do
         defer (Tcp-Close fd)
-        _ = Tcp-Write (Tcp-Write-Req {{ handle = fd, data = "PING\n" }})
+        _ = tcp-write-str fd "PING\n"
         mut acc = ""
-        read-loop = () -> match (Tcp-Try-Read (Tcp-Read-Req {{ handle = fd, max-bytes = 256 }})) do
-            | Tcp-Would-Block () -> do
+        read-loop = () -> match (tcp-try-read-str fd 256) do
+            | Tcp-Str-Would-Block () -> do
                 yield s
                 read-loop ()
             end
-            | Tcp-Data chunk -> do
+            | Tcp-Str-Data chunk -> do
                 acc := acc ~ chunk
                 read-loop ()
             end
-            | Tcp-Eof () -> Ok acc
-            | Tcp-Err msg -> Err msg
+            | Tcp-Str-Eof () -> Ok acc
+            | Tcp-Str-Err msg -> Err msg
         end
         read-loop ()
     end
@@ -1803,7 +1803,7 @@ end
     let forged_src = r#"
 use std.net.{ Tcp-Write, Tcp-Try-Read }
 
-w = Tcp-Write (Tcp-Write-Req { handle = not-a-socket, data = "hi" })
+w = Tcp-Write (Tcp-Write-Req { handle = not-a-socket, data = bytes-from-str "hi" })
 r = Tcp-Try-Read (Tcp-Read-Req { handle = not-a-socket, max-bytes = 16 })
 (w, r)
 "#;

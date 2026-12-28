@@ -21,7 +21,7 @@ use crate::{
             build_dep_inputs_with_prelude_iface, compile_module_tree_separate, compile_module_unit,
             compile_module_unit_front, compile_unit_with_deps, external_grammars_from_deps,
             finish_compiled_module_codegen, inspect_unit_with_deps, typecheck_unit_with_deps,
-            CompiledModuleFront, DepBindingKind, DepInput, LinkGraphBuilder, LinkNode,
+            CompiledModuleFront, DepBindingKind, DepInput, LinkGraphBuilder,
         },
         Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
@@ -115,6 +115,11 @@ pub const STD_SPEC_SOURCE: &str = include_str!("std-spec.kk");
 /// Source code of KikkoScript's built-in inert `.ii` data format module
 /// (`std.ii`), lazily loaded when a script references `std.ii` or `II` types.
 pub const STD_II_SOURCE: &str = include_str!("std-ii.kk");
+
+/// Source code of KikkoScript's built-in pure `#![no_std]` cryptographic
+/// primitives module (`std.crypto`), lazily loaded when a script references
+/// `std.crypto`.
+pub const STD_CRYPTO_SOURCE: &str = include_str!("std-crypto.kk");
 
 #[cfg(feature = "std")]
 macro_rules! cached_builtin_source {
@@ -235,13 +240,18 @@ pub fn std_ii_source() -> Arc<Source> {
     cached_builtin_source!(STD_II_SOURCE, "<std.ii>")
 }
 
+/// Returns a [`Source`] pointing to `<std.crypto>` containing [`STD_CRYPTO_SOURCE`].
+pub fn std_crypto_source() -> Arc<Source> {
+    cached_builtin_source!(STD_CRYPTO_SOURCE, "<std.crypto>")
+}
+
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
 }
 
 /// Individual built-in `std.*` modules, each compiled independently once and
-/// cached in its own slot (18 modules total instead of up to `2^18` combined
+/// cached in its own slot (19 modules total instead of up to `2^19` combined
 /// source strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -264,10 +274,11 @@ pub(crate) enum StdMod {
     Pred = 15,
     Spec = 16,
     II = 17,
+    Crypto = 18,
 }
 
 impl StdMod {
-    pub(crate) const ALL: [StdMod; 18] = [
+    pub(crate) const ALL: [StdMod; 19] = [
         StdMod::Concurrency,
         StdMod::Json,
         StdMod::Par,
@@ -286,6 +297,7 @@ impl StdMod {
         StdMod::Pred,
         StdMod::Spec,
         StdMod::II,
+        StdMod::Crypto,
     ];
 
     pub(crate) fn raw_source(self) -> &'static str {
@@ -308,6 +320,7 @@ impl StdMod {
             StdMod::Pred => STD_PRED_SOURCE,
             StdMod::Spec => STD_SPEC_SOURCE,
             StdMod::II => STD_II_SOURCE,
+            StdMod::Crypto => STD_CRYPTO_SOURCE,
         }
     }
 
@@ -331,6 +344,7 @@ impl StdMod {
             StdMod::Pred => "pred",
             StdMod::Spec => "spec",
             StdMod::II => "ii",
+            StdMod::Crypto => "crypto",
         }
     }
 
@@ -354,6 +368,7 @@ impl StdMod {
             StdMod::Pred => "std.pred",
             StdMod::Spec => "std.spec",
             StdMod::II => "std.ii",
+            StdMod::Crypto => "std.crypto",
         }
     }
 
@@ -377,6 +392,7 @@ impl StdMod {
             StdMod::Pred => std_pred_source(),
             StdMod::Spec => std_spec_source(),
             StdMod::II => std_ii_source(),
+            StdMod::Crypto => std_crypto_source(),
         }
     }
 
@@ -440,6 +456,9 @@ impl StdMod {
         if needs.ii {
             out.push(StdMod::II);
         }
+        if needs.crypto {
+            out.push(StdMod::Crypto);
+        }
         out
     }
 }
@@ -465,6 +484,7 @@ pub(crate) struct StdNeeds {
     pub pred: bool,
     pub spec: bool,
     pub ii: bool,
+    pub crypto: bool,
 }
 
 impl StdNeeds {
@@ -507,6 +527,7 @@ impl StdNeeds {
             || self.pred
             || self.spec
             || self.ii
+            || self.crypto
     }
 
     pub(crate) fn difference(self, loaded: Self) -> Self {
@@ -529,6 +550,7 @@ impl StdNeeds {
             pred: self.pred && !loaded.pred,
             spec: self.spec && !loaded.spec,
             ii: self.ii && !loaded.ii,
+            crypto: self.crypto && !loaded.crypto,
         }
     }
 
@@ -552,10 +574,11 @@ impl StdNeeds {
             pred: self.pred || other.pred,
             spec: self.spec || other.spec,
             ii: self.ii || other.ii,
+            crypto: self.crypto || other.crypto,
         }
     }
 
-    pub(crate) fn singles(self) -> [(bool, Self); 18] {
+    pub(crate) fn singles(self) -> [(bool, Self); 19] {
         [
             (self.concurrency, Self { concurrency: true, ..Self::default() }),
             (self.json, Self { json: true, ..Self::default() }),
@@ -603,6 +626,7 @@ impl StdNeeds {
                     ..Self::default()
                 },
             ),
+            (self.crypto, Self { crypto: true, ..Self::default() }),
         ]
     }
 
@@ -626,6 +650,7 @@ impl StdNeeds {
             | (u32::from(self.pred) << 15)
             | (u32::from(self.spec) << 16)
             | (u32::from(self.ii) << 17)
+            | (u32::from(self.crypto) << 18)
     }
 }
 
@@ -661,6 +686,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                                         "pred" => needs.pred = true,
                                         "spec" => needs.spec = true,
                                         "ii" => needs.ii = true,
+                                        "crypto" => needs.crypto = true,
                                         _ => {}
                                     }
                                 }
@@ -730,9 +756,11 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 }
                 "Exec-Proc"
                 | "Exec-Proc-Batch"
+                | "Exec-Proc-Batch-Opts"
                 | "Exec-Shell"
                 | "Exec"
                 | "Exec-Interactive"
+                | "Batch-Opts"
                 | "Proc-Cwd"
                 | "Cwd-Path"
                 | "Cwd-Dir"
@@ -764,9 +792,10 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Dir-Stat"
                 | "Dir-Walk-Entry"
                 | "Dir-Walk-Entries"
-                | "Read-Environ"
+                | "Read-All-Env"
                 | "Dir-Readlink"
                 | "Dir-Sha256-Hex"
+                | "Dir-Sha256-Bytes"
                 | "Dir-Remove-Temp"
                 | "Mktemp-Dir"
                 | "Dir-Path"
@@ -778,11 +807,20 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Dir-Rename-Req" => {
                     needs.os = true;
                 }
-                "Tcp-Read"
+                "Tcp-Open"
+                | "Tcp-Write"
+                | "Tcp-Try-Read"
+                | "Tcp-Close"
+                | "Tcp-Read"
                 | "Tcp-Data"
                 | "Tcp-Eof"
                 | "Tcp-Would-Block"
                 | "Tcp-Err"
+                | "Tcp-Read-Str"
+                | "Tcp-Str-Data"
+                | "Tcp-Str-Eof"
+                | "Tcp-Str-Would-Block"
+                | "Tcp-Str-Err"
                 | "Tcp-Target"
                 | "Tcp-Write-Req"
                 | "Tcp-Read-Req" => {
@@ -795,6 +833,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 | "Line-Index"
                 | "Source-Loc"
                 | "Scan-Span"
+                | "Span-Diagnostic"
                 | "Action-Ctx"
                 | "Span-Action-Ctx"
                 | "Action-Env-Ctx" => {
@@ -876,7 +915,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 "Spec" | "Spec-Problem" | "Spec-Report" | "Keys-Spec" => {
                     needs.spec = true;
                 }
-                "Read-Password" => {
+                "Read-Password" | "Read-Password-Secret" => {
                     needs.io = true;
                 }
                 _ => {}
@@ -887,7 +926,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
     needs.with_transitive()
 }
 
-fn module_std_needs(module: &Module) -> StdNeeds {
+pub(crate) fn module_std_needs(module: &Module) -> StdNeeds {
     let mut needs = match Lexer::lex(Arc::clone(module.source())) {
         Ok(tokens) => tokens_std_needs(&tokens),
         Err(_) => StdNeeds::default(),
@@ -1235,6 +1274,7 @@ fn build_prelude_front() -> CompiledModuleFront {
 #[cfg(feature = "std")]
 struct LazyPreludeState {
     interface: Arc<ModuleInterface>,
+    init_effects: BTreeSet<crate::common::EffectTag>,
     pending_codegen: std::sync::Mutex<Option<crate::compiler::separate::CompiledModuleCodegen>>,
     compiled: std::sync::OnceLock<Arc<CompiledModule>>,
 }
@@ -1247,6 +1287,7 @@ fn prelude_lazy_state() -> &'static LazyPreludeState {
         let front = build_prelude_front();
         LazyPreludeState {
             interface: Arc::new(front.interface),
+            init_effects: front.init_effects,
             pending_codegen: Mutex::new(Some(front.codegen)),
             compiled: OnceLock::new(),
         }
@@ -1291,6 +1332,7 @@ pub(crate) fn cached_prelude_module() -> Arc<CompiledModule> {
             Arc::new(CompiledModule {
                 interface: (*state.interface).clone(),
                 init_lambda,
+                init_effects: state.init_effects.clone(),
             })
         }))
     }
@@ -1302,6 +1344,7 @@ pub(crate) fn cached_prelude_module() -> Arc<CompiledModule> {
         Arc::new(CompiledModule {
             interface: front.interface,
             init_lambda,
+            init_effects: front.init_effects,
         })
     }
 }
@@ -1427,13 +1470,13 @@ fn build_std_module(which: StdMod) -> CompiledModule {
 
 /// Returns the individually cached [`CompiledModule`] for built-in `which`.
 ///
-/// Under `feature = "std"`, each of the 18 `std.*` modules is compiled at most
+/// Under `feature = "std"`, each of the 19 `std.*` modules is compiled at most
 /// once per process inside its own [`std::sync::OnceLock`].
 pub(crate) fn cached_std_module(which: StdMod) -> Arc<CompiledModule> {
     #[cfg(feature = "std")]
     {
         use std::sync::OnceLock;
-        static STD_CACHE: [OnceLock<Arc<CompiledModule>>; 18] = [const { OnceLock::new() }; 18];
+        static STD_CACHE: [OnceLock<Arc<CompiledModule>>; 19] = [const { OnceLock::new() }; 19];
         Arc::clone(STD_CACHE[which as usize].get_or_init(|| Arc::new(build_std_module(which))))
     }
     #[cfg(not(feature = "std"))]
@@ -1601,9 +1644,9 @@ pub(crate) fn compile_source_with_full_options(
     )?;
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
     let dep_link_builder =
-        |active_indices: &[usize]| -> Result<(Vec<LinkNode>, Vec<u16>), Syntax> {
+        |active_indices: &[usize]| -> Result<crate::compiler::separate::DepLinkOutput, Syntax> {
             if active_indices.is_empty() {
-                return Ok((Vec::new(), Vec::new()));
+                return Ok((Vec::new(), Vec::new(), BTreeSet::new()));
             }
             let mut local_by_id = all_by_id.clone();
             if let Some(pid) = prelude_id {
@@ -1631,7 +1674,7 @@ pub(crate) fn compile_source_with_full_options(
                 };
                 entry_locals.push(slot);
             }
-            Ok((builder.finish(), entry_locals))
+            Ok((builder.finish(), entry_locals, BTreeSet::new()))
         };
 
     compile_unit_with_deps(

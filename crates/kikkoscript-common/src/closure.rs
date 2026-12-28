@@ -182,18 +182,9 @@ impl RecGroup {
                     .iter()
                     .any(|(_, v)| Self::contains_closure(v, depth + 1, &mut scan))
                 {
-                    match Arc::make_mut(rec) {
-                        crate::data::RecordData::Small(v) => {
-                            for (_, val) in v {
-                                Self::strip_rec_group(val, self_arc, depth + 1, budget);
-                            }
-                        }
-                        crate::data::RecordData::Large(m) => {
-                            for val in m.values_mut() {
-                                Self::strip_rec_group(val, self_arc, depth + 1, budget);
-                            }
-                        }
-                    }
+                    Arc::make_mut(rec).for_each_value_mut(|val| {
+                        Self::strip_rec_group(val, self_arc, depth + 1, budget);
+                    });
                 }
             }
             Data::Map(entries) => {
@@ -328,18 +319,9 @@ impl RecGroup {
                     .iter()
                     .any(|(_, v)| Self::contains_closure(v, depth + 1, &mut scan))
                 {
-                    match Arc::make_mut(rec) {
-                        crate::data::RecordData::Small(v) => {
-                            for (_, val) in v {
-                                Self::retain_rec_group_in_data(val, self_arc, depth + 1, budget);
-                            }
-                        }
-                        crate::data::RecordData::Large(m) => {
-                            for val in m.values_mut() {
-                                Self::retain_rec_group_in_data(val, self_arc, depth + 1, budget);
-                            }
-                        }
-                    }
+                    Arc::make_mut(rec).for_each_value_mut(|val| {
+                        Self::retain_rec_group_in_data(val, self_arc, depth + 1, budget);
+                    });
                 }
             }
             Data::Map(entries) => {

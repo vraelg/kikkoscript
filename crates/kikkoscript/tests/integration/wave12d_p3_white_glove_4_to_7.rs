@@ -262,7 +262,7 @@ fn wave12d_p3_wg4_walk_entries_write_mode_sri_hex_uid_and_environ() {
 use std.os.{
     dir-cap, dir-mkdir, default-write-opts, dir-write-file-opts, dir-write-bytes-opts,
     dir-lstat, dir-walk-entries, dir-symlink, dir-sha256-hex,
-    uid, env, environ,
+    uid, env, env-all,
 }
 
 work = unwrap (dir-cap "work")
@@ -343,7 +343,7 @@ hex-strict-rejects-ws =
 u = unwrap (uid ())
 uid-sv-none = u.uid == 1000 and u.euid == 1000 and u.svuid == None and u.fsuid == None
 
-em = environ ()
+em = env-all ()
 env-all-ok =
     map-count em == 2
     and map-get "APP_MODE" em == Some "staging"
@@ -415,19 +415,25 @@ env-all-ok =
         .expect("bare Write-Opts must lazily load std.os");
     assert!(lazy_wo_ok);
 
-    // `Read-Environ` stays sealed by default on `Host::sandbox()`.
+    // `Read-All-Env` stays sealed by default on `Host::sandbox()`.
     let mut sealed = Host::sandbox(500_000);
     let err = sealed
-        .eval_str("use std.os.{ environ }\nenviron ()")
-        .expect_err("Read-Environ must fail unhandled by default");
-    assert!(err.to_string().contains("Read-Environ"), "got: {}", err);
+        .eval_str("use std.os.{ env-all }\nenv-all ()")
+        .expect_err("Read-All-Env must fail unhandled by default");
+    assert!(err.to_string().contains("Read-All-Env"), "got: {}", err);
 
-    // Lazy loading of `std.os` when mentioning `Read-Environ` or `Dir-Walk-Entry` directly.
+    // Lazy loading of `std.os` when mentioning `Read-All-Env` or `Dir-Walk-Entry` directly.
     let mut lazy_host = Host::sandbox(500_000).with_env_map(BTreeMap::new());
     let empty_count: i64 = lazy_host
-        .eval_str_as("map-count (Read-Environ ())")
-        .expect("bare Read-Environ must lazily load std.os");
+        .eval_str_as("map-count (Read-All-Env ())")
+        .expect("bare Read-All-Env must lazily load std.os");
     assert_eq!(empty_count, 0);
+
+    // Retired `std.os.environ` name no longer resolves.
+    assert!(
+        compile_with_prelude_checked(Source::source("use std.os.{ environ }\nenviron ()")).is_err(),
+        "retired std.os.environ must not resolve"
+    );
 
     // Real Linux OS UID inspection populates `svuid = Some _` and `fsuid = Some _`.
     #[cfg(target_os = "linux")]
@@ -607,7 +613,7 @@ fn wave12d_p3_wg5_grammar_line_index_diagnostic_scan_spans_and_find_all() {
             r#"
 use std.grammar.{
     default-opts, make-line-index, offset-to-line-col, span-to-loc,
-    format-span-diagnostic, scan-spans, scan-spans-opts, find-all, find-all-opts,
+    format-span-diagnostic, make-span-formatter, scan-spans, scan-spans-opts, find-all, find-all-opts,
 }
 
 ;; 1. Line-Index + UTF-8 + CRLF + clamping
@@ -632,17 +638,27 @@ locs-ok =
 (s1, s2) = span-to-loc idx 6 10
 span-pair-ok = s1.line == 2 and s1.col == 1 and s2.line == 2 and s2.col == 3
 
-;; 2. format-span-diagnostic exact layout
+;; 2. format-span-diagnostic (record form) and make-span-formatter (curried form) exact layout
 code = "let x = 1\nlet y = bad + 2\n"
 cidx = make-line-index code
-diag-exact = format-span-diagnostic "app.kk" cidx 18 21 "unknown identifier"
+cspan = Scan-Span { rule = "ident", depth = 0, start = 18, end = 21 }
+diag-exact = format-span-diagnostic (Span-Diagnostic {
+    file = "app.kk",
+    index = cidx,
+    span = cspan,
+    message = "unknown identifier",
+})
+curried-fmt = make-span-formatter "app.kk" cidx
+diag-curried-matches = curried-fmt cspan "unknown identifier" == diag-exact
 
 ;; 3. CRLF, tabs, ESC, BiDi override, and Unicode line separator sanitization
 tricky = "\tfoo\u{001b}[31m\u{202e}bar\u{2028}baz\u{2029}qux\r\nnext"
 tidx = make-line-index tricky
-tdiag = format-span-diagnostic "t.kk" tidx 1 4 "bad token"
+tspan = Scan-Span { rule = "tok", depth = 0, start = 1, end = 4 }
+tdiag = (make-span-formatter "t.kk" tidx) tspan "bad token"
 diag-crlf-tab-bidi-ok =
-    not (str-contains "\r" tdiag)
+    diag-curried-matches
+    and not (str-contains "\r" tdiag)
     and not (str-contains "\t" tdiag)
     and not (str-contains "\u{001b}" tdiag)
     and not (str-contains "\u{202e}" tdiag)
@@ -654,7 +670,12 @@ diag-crlf-tab-bidi-ok =
     and str-contains " |  ^^^" tdiag
 
 ;; 3b. Header file and message also sanitize ANSI escapes, BiDi controls, and raw newlines
-hdr-diag = format-span-diagnostic "evil\u{001b}[31m\n\r\u{202e}.kk" cidx 18 21 "bad\u{001b}[0m\nmsg\u{202e}\r"
+hdr-diag = format-span-diagnostic (Span-Diagnostic {
+    file = "evil\u{001b}[31m\n\r\u{202e}.kk",
+    index = cidx,
+    span = cspan,
+    message = "bad\u{001b}[0m\nmsg\u{202e}\r",
+})
 diag-header-sanitized-ok =
     not (str-contains "\u{001b}" hdr-diag)
     and not (str-contains "\u{202e}" hdr-diag)
@@ -665,7 +686,8 @@ diag-header-sanitized-ok =
 ;; 4. Huge single line bounded cleanly around error span
 huge = str-repeat 5000 "a" ~ "BOOM" ~ str-repeat 5000 "b"
 hidx = make-line-index huge
-hdiag = format-span-diagnostic "min.js" hidx 5000 5004 "syntax error"
+hspan = Scan-Span { rule = "err", depth = 0, start = 5000, end = 5004 }
+hdiag = (make-span-formatter "min.js" hidx) hspan "syntax error"
 diag-huge-bounded =
     str-byte-len hdiag < 450
     and str-contains "..." hdiag
@@ -1101,21 +1123,21 @@ last-idx-ok =
     and str-last-index-of "🇺🇸" "🇺🇸x🇺🇸" == Some 2
     and str-last-index-of "missing" "🇺🇸x🇺🇸" == None
 
-;; 4. str-strip-prefix
+;; 4. str-strip-prefix (DWIM: returns original string unchanged when absent)
 strip-prefix-ok =
-    str-strip-prefix "sha256-" "sha256-abc" == Some "abc"
-    and str-strip-prefix "sha256-" "md5-abc" == None
-    and str-strip-prefix "" "abc" == Some "abc"
-    and str-strip-prefix "αβ" "αβγ" == Some "γ"
-    and str-strip-prefix "abc" "abc" == Some ""
+    str-strip-prefix "sha256-" "sha256-abc" == "abc"
+    and str-strip-prefix "sha256-" "md5-abc" == "md5-abc"
+    and str-strip-prefix "" "abc" == "abc"
+    and str-strip-prefix "αβ" "αβγ" == "γ"
+    and str-strip-prefix "abc" "abc" == ""
 
-;; 5. str-strip-suffix
+;; 5. str-strip-suffix (DWIM: returns original string unchanged when absent)
 strip-suffix-ok =
-    str-strip-suffix ".kk" "main.kk" == Some "main"
-    and str-strip-suffix ".rs" "main.kk" == None
-    and str-strip-suffix "" "abc" == Some "abc"
-    and str-strip-suffix "βγ" "αβγ" == Some "α"
-    and str-strip-suffix "abc" "abc" == Some ""
+    str-strip-suffix ".kk" "main.kk" == "main"
+    and str-strip-suffix ".rs" "main.kk" == "main.kk"
+    and str-strip-suffix "" "abc" == "abc"
+    and str-strip-suffix "βγ" "αβγ" == "α"
+    and str-strip-suffix "abc" "abc" == ""
 
 ;; 6. str-split-once
 split-once-ok =

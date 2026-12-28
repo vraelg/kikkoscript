@@ -473,6 +473,7 @@ fn format_symbol_code_block(sym: &DocumentSymbolInfo, display_name: &str) -> Str
             .unwrap_or_else(|| format!("{} {}", kind_label(sym.kind).to_ascii_lowercase(), display_name)),
         DocumentSymbolKind::Macro => format!("macro {}", display_name),
         DocumentSymbolKind::Effect => match &sym.detail {
+            Some(sig) if sig.starts_with("effect ") => sig.clone(),
             Some(sig) => format!("effect {}\n{} :: {}", display_name, display_name, sig),
             None => format!("effect {}", display_name),
         },
@@ -521,24 +522,600 @@ fn derive_module_title(path: &str) -> String {
     }
 }
 
-/// Extracts module names referenced by `source` via `use <mod>...` or
-/// `<mod>.<member>` (excluding built-in `std`).
+fn is_docgen_reserved_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "use"
+            | "mod"
+            | "do"
+            | "end"
+            | "if"
+            | "else"
+            | "match"
+            | "for"
+            | "in"
+            | "while"
+            | "type"
+            | "record"
+            | "opaque"
+            | "trait"
+            | "impl"
+            | "effect"
+            | "macro"
+            | "mut"
+            | "and"
+            | "or"
+            | "not"
+            | "is"
+            | "as"
+            | "can"
+            | "where"
+            | "true"
+            | "false"
+            | "defer"
+            | "raise"
+            | "warn"
+            | "with"
+            | "on-effect"
+            | "on-raise"
+            | "on-restart"
+            | "on-warn"
+            | "handle"
+            | "restart"
+            | "quote"
+            | "grammar"
+            | "actions"
+            | "rule"
+            | "token"
+            | "regex"
+            | "std"
+            | "_"
+    )
+}
+
+fn scope_contains(scopes: &[BTreeSet<String>], name: &str) -> bool {
+    scopes.iter().rev().any(|s| s.contains(name))
+}
+
+fn tt_is_op(tt: &crate::common::Spanned<crate::construct::token::TokenTree>, target: &str) -> bool {
+    matches!(&tt.item, crate::construct::token::TokenTree::Op(op, _) if op == target)
+}
+
+fn tt_is_iden(
+    tt: &crate::common::Spanned<crate::construct::token::TokenTree>,
+    target: &str,
+) -> bool {
+    matches!(&tt.item, crate::construct::token::TokenTree::Iden(s) if s == target)
+}
+
+/// Extracts bound variable names from a pattern token-tree slice (LHS of `=`,
+/// lambda parameters before `->`, `match`/`on-effect` patterns, or `for ... in`),
+/// while recording any free qualified module references such as `sibling.Ctor`.
+fn collect_pattern_bindings(
+    seq: &[crate::common::Spanned<crate::construct::token::TokenTree>],
+    scopes: &mut Vec<BTreeSet<String>>,
+    out_bound: &mut BTreeSet<String>,
+    referenced_mods: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    use crate::construct::token::TokenTree;
+    if depth > 64 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < seq.len() {
+        // Stop before `::` type annotation inside `(x :: Type)` pattern.
+        if tt_is_op(&seq[i], "::") {
+            scan_expr_seq(&seq[i + 1..], scopes, referenced_mods, depth + 1, true);
+            break;
+        }
+        match &seq[i].item {
+            TokenTree::Iden(name) => {
+                // Qualified constructor/type pattern (`sibling.Some x`) references
+                // a module rather than binding `sibling` as a local variable.
+                if matches!(seq.get(i + 1), Some(t) if tt_is_op(t, "."))
+                    && matches!(
+                        seq.get(i + 2).map(|t| &t.item),
+                        Some(TokenTree::Iden(_) | TokenTree::Label(_))
+                    )
+                {
+                    if !is_docgen_reserved_keyword(name) && !scope_contains(scopes, name) {
+                        referenced_mods.insert(name.clone());
+                    }
+                    // Skip the entire dotted chain (`a.b.Ctor`).
+                    i += 3;
+                    while matches!(seq.get(i), Some(t) if tt_is_op(t, ".")) {
+                        i += 2;
+                    }
+                    continue;
+                }
+                if !is_docgen_reserved_keyword(name) {
+                    out_bound.insert(name.clone());
+                }
+            }
+            TokenTree::Form(inner) | TokenTree::List(inner) | TokenTree::Set(inner) => {
+                collect_pattern_bindings(inner, scopes, out_bound, referenced_mods, depth + 1);
+            }
+            TokenTree::Brace(lines) => {
+                // Record destructuring pattern: `{ a, b = c, ..rest }`.
+                for line in lines {
+                    for entry in line.item.split(|t| tt_is_op(t, ",")) {
+                        if entry.is_empty() {
+                            continue;
+                        }
+                        if let Some(eq_idx) = entry.iter().position(|t| tt_is_op(t, "=")) {
+                            collect_pattern_bindings(
+                                &entry[eq_idx + 1..],
+                                scopes,
+                                out_bound,
+                                referenced_mods,
+                                depth + 1,
+                            );
+                        } else {
+                            collect_pattern_bindings(
+                                entry,
+                                scopes,
+                                out_bound,
+                                referenced_mods,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Processes a `use <mod>...` (or `@pub use <mod>...`) statement, recording its
+/// root external module (when not `"std"`) and adding imported local bindings
+/// to `current_scope`.
+fn process_use_stmt(
+    seq: &[crate::common::Spanned<crate::construct::token::TokenTree>],
+    current_scope: &mut BTreeSet<String>,
+    referenced_mods: &mut BTreeSet<String>,
+) -> bool {
+    use crate::construct::token::TokenTree;
+    let start = if matches!(seq.first(), Some(t) if tt_is_op(t, "@"))
+        && matches!(seq.get(1), Some(t) if tt_is_iden(t, "pub"))
+        && matches!(seq.get(2), Some(t) if tt_is_iden(t, "use"))
+    {
+        3
+    } else if matches!(seq.first(), Some(t) if tt_is_iden(t, "use")) {
+        1
+    } else {
+        return false;
+    };
+    let rest = &seq[start..];
+    if let Some(TokenTree::Iden(root_mod)) = rest.first().map(|t| &t.item) {
+        if root_mod != "std" && !is_docgen_reserved_keyword(root_mod) {
+            referenced_mods.insert(root_mod.clone());
+        }
+    }
+    // Check if there is a trailing `{ a, b as c, .. }` import list.
+    if let Some(TokenTree::Brace(lines)) = rest.last().map(|t| &t.item) {
+        for line in lines {
+            for entry in line.item.split(|t| tt_is_op(t, ",")) {
+                if entry.is_empty() {
+                    continue;
+                }
+                if let Some(as_pos) = entry.iter().position(|t| tt_is_iden(t, "as")) {
+                    if let Some(TokenTree::Iden(alias)) = entry.get(as_pos + 1).map(|t| &t.item) {
+                        if !is_docgen_reserved_keyword(alias) {
+                            current_scope.insert(alias.clone());
+                        }
+                    }
+                } else if let Some(TokenTree::Iden(item)) = entry.first().map(|t| &t.item) {
+                    if !is_docgen_reserved_keyword(item) {
+                        current_scope.insert(item.clone());
+                    }
+                }
+            }
+        }
+    } else {
+        // Bare `use foo` or `use a.b` binds the final identifier locally.
+        if let Some(TokenTree::Iden(last_seg)) = rest.last().map(|t| &t.item) {
+            if !is_docgen_reserved_keyword(last_seg) {
+                current_scope.insert(last_seg.clone());
+            }
+        }
+    }
+    true
+}
+
+fn is_type_or_decl_stmt(seq: &[crate::common::Spanned<crate::construct::token::TokenTree>]) -> bool {
+    matches!(
+        seq.first().map(|t| &t.item),
+        Some(crate::construct::token::TokenTree::Iden(kw))
+            if matches!(kw.as_str(), "type" | "record" | "opaque" | "trait" | "effect")
+    )
+}
+
+fn prebind_block_stmt(
+    seq: &[crate::common::Spanned<crate::construct::token::TokenTree>],
+    scopes: &mut Vec<BTreeSet<String>>,
+    block_scope: &mut BTreeSet<String>,
+    referenced_mods: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if seq.is_empty() || depth > 64 {
+        return;
+    }
+    if process_use_stmt(seq, block_scope, referenced_mods) {
+        return;
+    }
+    if is_type_or_decl_stmt(seq) {
+        return;
+    }
+    // Check for top-level `=` binding (`x = ...`, `mut x = ...`, `macro x = ...`,
+    // `x :: Ty = ...`, `(a, b) = ...`).
+    if let Some(eq_idx) = seq.iter().position(|t| tt_is_op(t, "=")) {
+        let mut lhs = &seq[..eq_idx];
+        if matches!(lhs.first(), Some(t) if tt_is_iden(t, "mut") || tt_is_iden(t, "macro")) {
+            lhs = &lhs[1..];
+        }
+        let pat_part = match lhs.iter().position(|t| tt_is_op(t, "::")) {
+            Some(col_idx) => &lhs[..col_idx],
+            None => lhs,
+        };
+        collect_pattern_bindings(pat_part, scopes, block_scope, referenced_mods, depth + 1);
+    }
+}
+
+fn scan_block_lines(
+    lines: &[crate::common::Spanned<crate::construct::token::TokenTrees>],
+    scopes: &mut Vec<BTreeSet<String>>,
+    extra_bindings: Option<BTreeSet<String>>,
+    referenced_mods: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    let mut block_scope = extra_bindings.unwrap_or_default();
+    // Pass 1: pre-bind all block-level declarations (`=`, `use`) so mutual
+    // recursion and local submodules are recognized before scanning bodies.
+    for line in lines {
+        prebind_block_stmt(&line.item, scopes, &mut block_scope, referenced_mods, depth + 1);
+    }
+    scopes.push(block_scope);
+    // Pass 2: scan every statement expression/body with block bindings in scope.
+    for line in lines {
+        scan_stmt(&line.item, scopes, referenced_mods, depth + 1);
+    }
+    scopes.pop();
+}
+
+fn scan_stmt(
+    seq: &[crate::common::Spanned<crate::construct::token::TokenTree>],
+    scopes: &mut Vec<BTreeSet<String>>,
+    referenced_mods: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    use crate::construct::token::TokenTree;
+    if seq.is_empty() || depth > 64 {
+        return;
+    }
+    // Skip `use` and `@pub` statements (already processed in Pass 1).
+    if matches!(seq.first(), Some(t) if tt_is_iden(t, "use"))
+        || (matches!(seq.first(), Some(t) if tt_is_op(t, "@"))
+            && matches!(seq.get(1), Some(t) if tt_is_iden(t, "pub")))
+    {
+        return;
+    }
+    // Match / handler arm starting with `|`: `| pat [if guard] -> body`.
+    if matches!(seq.first(), Some(t) if tt_is_op(t, "|")) {
+        scan_arm_or_expr(&seq[1..], scopes, referenced_mods, depth + 1);
+        return;
+    }
+    // Type/record/trait/effect declarations: only scan type annotations (no value
+    // `->` lambda binding) except after `where` which introduces a predicate lambda.
+    if is_type_or_decl_stmt(seq) {
+        if let Some(where_idx) = seq.iter().position(|t| tt_is_iden(t, "where")) {
+            scan_expr_seq(&seq[..where_idx], scopes, referenced_mods, depth + 1, true);
+            scan_expr_seq(&seq[where_idx + 1..], scopes, referenced_mods, depth + 1, false);
+        } else {
+            scan_expr_seq(seq, scopes, referenced_mods, depth + 1, true);
+        }
+        return;
+    }
+    // Pure type signature (`f :: A -> B`) without `=`: scan in type mode.
+    let eq_idx = seq.iter().position(|t| tt_is_op(t, "="));
+    let colon_idx = seq.iter().position(|t| tt_is_op(t, "::"));
+    if let Some(eq_i) = eq_idx {
+        if let Some(col_i) = colon_idx {
+            if col_i < eq_i {
+                scan_expr_seq(&seq[col_i + 1..eq_i], scopes, referenced_mods, depth + 1, true);
+            }
+        }
+        scan_expr_seq(&seq[eq_i + 1..], scopes, referenced_mods, depth + 1, false);
+        return;
+    }
+    if let Some(col_i) = colon_idx {
+        scan_expr_seq(&seq[col_i + 1..], scopes, referenced_mods, depth + 1, true);
+        return;
+    }
+    // Handle `for pat in iter do ... end` or general expression statement.
+    if matches!(seq.first(), Some(t) if tt_is_iden(t, "for")) {
+        if let Some(in_idx) = seq.iter().position(|t| tt_is_iden(t, "in")) {
+            let mut pat_scope = BTreeSet::new();
+            collect_pattern_bindings(
+                &seq[1..in_idx],
+                scopes,
+                &mut pat_scope,
+                referenced_mods,
+                depth + 1,
+            );
+            let after_in = &seq[in_idx + 1..];
+            if let Some(TokenTree::Block(lines)) = after_in.last().map(|t| &t.item) {
+                scan_expr_seq(
+                    &after_in[..after_in.len() - 1],
+                    scopes,
+                    referenced_mods,
+                    depth + 1,
+                    false,
+                );
+                scan_block_lines(lines, scopes, Some(pat_scope), referenced_mods, depth + 1);
+            } else {
+                scopes.push(pat_scope);
+                scan_expr_seq(after_in, scopes, referenced_mods, depth + 1, false);
+                scopes.pop();
+            }
+            return;
+        }
+    }
+    scan_expr_seq(seq, scopes, referenced_mods, depth + 1, false);
+}
+
+fn scan_arm_or_expr(
+    seq: &[crate::common::Spanned<crate::construct::token::TokenTree>],
+    scopes: &mut Vec<BTreeSet<String>>,
+    referenced_mods: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(arrow_idx) = seq.iter().position(|t| tt_is_op(t, "->")) {
+        let lhs = &seq[..arrow_idx];
+        let rhs = &seq[arrow_idx + 1..];
+        let mut arm_scope = BTreeSet::new();
+        if let Some(if_idx) = lhs.iter().position(|t| tt_is_iden(t, "if")) {
+            collect_pattern_bindings(&lhs[..if_idx], scopes, &mut arm_scope, referenced_mods, depth + 1);
+            scopes.push(arm_scope);
+            scan_expr_seq(&lhs[if_idx + 1..], scopes, referenced_mods, depth + 1, false);
+        } else {
+            collect_pattern_bindings(lhs, scopes, &mut arm_scope, referenced_mods, depth + 1);
+            scopes.push(arm_scope);
+        }
+        scan_expr_seq(rhs, scopes, referenced_mods, depth + 1, false);
+        scopes.pop();
+    } else {
+        scan_expr_seq(seq, scopes, referenced_mods, depth + 1, false);
+    }
+}
+
+fn scan_expr_seq(
+    seq: &[crate::common::Spanned<crate::construct::token::TokenTree>],
+    scopes: &mut Vec<BTreeSet<String>>,
+    referenced_mods: &mut BTreeSet<String>,
+    depth: usize,
+    in_type_expr: bool,
+) {
+    use crate::construct::token::TokenTree;
+    if seq.is_empty() || depth > 64 {
+        return;
+    }
+
+    // Inline match arms written on a single line (`| a -> ... | b -> ...`).
+    if !in_type_expr && matches!(seq.first(), Some(t) if tt_is_op(t, "|")) {
+        for part in seq.split(|t| tt_is_op(t, "|")) {
+            if !part.is_empty() {
+                scan_arm_or_expr(part, scopes, referenced_mods, depth + 1);
+            }
+        }
+        return;
+    }
+
+    // Comprehension syntax `[body for pat in iter ...]` inside List/Set/Brace.
+    if !in_type_expr {
+        if let Some(for_idx) = seq.iter().position(|t| tt_is_iden(t, "for")) {
+            if let Some(rel_in) = seq[for_idx + 1..].iter().position(|t| tt_is_iden(t, "in")) {
+                let in_idx = for_idx + 1 + rel_in;
+                let mut comp_scope = BTreeSet::new();
+                collect_pattern_bindings(
+                    &seq[for_idx + 1..in_idx],
+                    scopes,
+                    &mut comp_scope,
+                    referenced_mods,
+                    depth + 1,
+                );
+                scan_expr_seq(&seq[in_idx + 1..], scopes, referenced_mods, depth + 1, false);
+                scopes.push(comp_scope);
+                scan_expr_seq(&seq[..for_idx], scopes, referenced_mods, depth + 1, false);
+                scopes.pop();
+                return;
+            }
+        }
+    }
+
+    // Lambda expression `params -> body` in value context.
+    if !in_type_expr {
+        if let Some(arrow_idx) = seq.iter().position(|t| tt_is_op(t, "->")) {
+            // Only treat as a lambda when no control keyword (`if`, `match`, `else`)
+            // precedes `->` at this level.
+            let has_ctrl_before = seq[..arrow_idx]
+                .iter()
+                .any(|t| tt_is_iden(t, "if") || tt_is_iden(t, "match") || tt_is_iden(t, "else"));
+            if !has_ctrl_before {
+                let mut param_scope = BTreeSet::new();
+                collect_pattern_bindings(
+                    &seq[..arrow_idx],
+                    scopes,
+                    &mut param_scope,
+                    referenced_mods,
+                    depth + 1,
+                );
+                scopes.push(param_scope);
+                scan_expr_seq(&seq[arrow_idx + 1..], scopes, referenced_mods, depth + 1, false);
+                scopes.pop();
+                return;
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    while i < seq.len() {
+        // `on-effect k do ... end` / `on-raise k do ... end` / `on-warn k do ... end` /
+        // `handle k do ... end`: bind continuation `k` inside the handler block so
+        // `k.resume` is not flagged as a sibling module.
+        if !in_type_expr
+            && (tt_is_iden(&seq[i], "on-effect")
+                || tt_is_iden(&seq[i], "on-raise")
+                || tt_is_iden(&seq[i], "on-warn")
+                || tt_is_iden(&seq[i], "handle"))
+        {
+            if let (Some(TokenTree::Iden(cont)), Some(TokenTree::Block(lines))) = (
+                seq.get(i + 1).map(|t| &t.item),
+                seq.get(i + 2).map(|t| &t.item),
+            ) {
+                let mut extra = BTreeSet::new();
+                if !is_docgen_reserved_keyword(cont) {
+                    extra.insert(cont.clone());
+                }
+                scan_block_lines(lines, scopes, Some(extra), referenced_mods, depth + 1);
+                i += 3;
+                continue;
+            }
+        }
+
+        match &seq[i].item {
+            TokenTree::Iden(mod_name) => {
+                let preceded_by_dot = i > 0 && tt_is_op(&seq[i - 1], ".");
+                if !preceded_by_dot
+                    && !is_docgen_reserved_keyword(mod_name)
+                    && !scope_contains(scopes, mod_name)
+                    && matches!(seq.get(i + 1), Some(t) if tt_is_op(t, "."))
+                    && matches!(
+                        seq.get(i + 2).map(|t| &t.item),
+                        Some(TokenTree::Iden(_) | TokenTree::Label(_))
+                    )
+                {
+                    referenced_mods.insert(mod_name.clone());
+                }
+            }
+            TokenTree::Block(lines) => {
+                scan_block_lines(lines, scopes, None, referenced_mods, depth + 1);
+            }
+            TokenTree::Form(inner) => {
+                for part in inner.split(|t| tt_is_op(t, ",")) {
+                    scan_expr_seq(part, scopes, referenced_mods, depth + 1, in_type_expr);
+                }
+            }
+            TokenTree::List(inner) | TokenTree::Set(inner) => {
+                // Keep whole list intact if it's a comprehension (`for ... in`),
+                // otherwise split elements by `,`.
+                let is_comp = inner.iter().any(|t| tt_is_iden(t, "for"))
+                    && inner.iter().any(|t| tt_is_iden(t, "in"));
+                if is_comp {
+                    scan_expr_seq(inner, scopes, referenced_mods, depth + 1, in_type_expr);
+                } else {
+                    for part in inner.split(|t| tt_is_op(t, ",")) {
+                        scan_expr_seq(part, scopes, referenced_mods, depth + 1, in_type_expr);
+                    }
+                }
+            }
+            TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                for line in lines {
+                    for entry in line.item.split(|t| tt_is_op(t, ",")) {
+                        if entry.is_empty() {
+                            continue;
+                        }
+                        if in_type_expr {
+                            if let Some(col_i) = entry.iter().position(|t| tt_is_op(t, "::")) {
+                                scan_expr_seq(&entry[col_i + 1..], scopes, referenced_mods, depth + 1, true);
+                            } else {
+                                scan_expr_seq(entry, scopes, referenced_mods, depth + 1, true);
+                            }
+                        } else if let Some(eq_i) = entry.iter().position(|t| tt_is_op(t, "=")) {
+                            // Record literal `{ field = expr }`: scan RHS only.
+                            scan_expr_seq(&entry[eq_i + 1..], scopes, referenced_mods, depth + 1, false);
+                        } else {
+                            scan_expr_seq(entry, scopes, referenced_mods, depth + 1, false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Extracts sibling module names referenced by `source` via `use <mod>...` or
+/// free qualified `<mod>.<member>` references (excluding built-in `std`,
+/// dotted chained segments after `.`, and locally bound variables/parameters).
 pub fn extract_referenced_modules(source: &Arc<Source>) -> BTreeSet<String> {
-    use crate::{compiler::Lexer, construct::token::Token};
+    use crate::{
+        compiler::{Lexer, Reader},
+        construct::token::{Token, TokenTree},
+    };
     let mut names = BTreeSet::new();
     let Ok(tokens) = Lexer::lex(Arc::clone(source)) else {
         return names;
     };
+
+    if let Ok(tree) = Reader::read(tokens.clone()) {
+        if let TokenTree::Block(lines) = &tree.item {
+            let mut scopes: Vec<BTreeSet<String>> = Vec::new();
+            scan_block_lines(lines, &mut scopes, None, &mut names, 0);
+            return names;
+        }
+    }
+
+    // Best-effort token-level fallback for incomplete buffers that fail Reader::read:
+    // still excludes chained `.member` tokens and obvious local bindings.
     let toks = &tokens.item;
+    let mut local_bound: BTreeSet<String> = BTreeSet::new();
+    for i in 0..toks.len() {
+        if let Token::Iden(name) = &toks[i].item {
+            if matches!(name.as_str(), "on-effect" | "on-raise" | "on-warn" | "handle") {
+                if let Some(Token::Iden(cont)) = toks.get(i + 1).map(|t| &t.item) {
+                    if !is_docgen_reserved_keyword(cont) {
+                        local_bound.insert(cont.clone());
+                    }
+                }
+            }
+            if !is_docgen_reserved_keyword(name)
+                && matches!(
+                    toks.get(i + 1).map(|t| &t.item),
+                    Some(Token::Op(op, _)) if op == "=" || op == "->"
+                )
+            {
+                let prev_is_dot = i > 0
+                    && matches!(&toks[i - 1].item, Token::Op(op, _) if op == ".");
+                if !prev_is_dot {
+                    local_bound.insert(name.clone());
+                }
+            }
+        }
+    }
     for i in 0..toks.len() {
         if matches!(&toks[i].item, Token::Iden(kw) if kw == "use") {
             if let Some(Token::Iden(mod_name)) = toks.get(i + 1).map(|t| &t.item) {
-                if mod_name != "std" {
+                if mod_name != "std" && !is_docgen_reserved_keyword(mod_name) {
                     names.insert(mod_name.clone());
                 }
             }
         } else if let Token::Iden(mod_name) = &toks[i].item {
-            if mod_name != "std"
+            let prev_is_dot = i > 0
+                && matches!(&toks[i - 1].item, Token::Op(op, _) if op == ".");
+            if !prev_is_dot
+                && mod_name != "std"
+                && !is_docgen_reserved_keyword(mod_name)
+                && !local_bound.contains(mod_name)
                 && matches!(toks.get(i + 1).map(|t| &t.item), Some(Token::Op(op, _)) if op == ".")
                 && matches!(
                     toks.get(i + 2).map(|t| &t.item),
@@ -715,6 +1292,127 @@ mod tests {
             tail_block.contains("\\x1B]52;c;cHdu\\x07"),
             "tail block must escape raw OSC 52: {:?}",
             tail_block
+        );
+    }
+
+    #[test]
+    fn extract_referenced_modules_ignores_local_record_fields_and_keeps_real_modules() {
+        let src = Source::source(
+            r#"
+use std.json.{ parse }
+use sibling
+use alpha.beta.{ item as renamed }
+
+record Cfg = { host :: String, port :: Int }
+
+local-mod = mod do
+    @pub { run }
+    run = x -> x + 1
+end
+
+rec = Cfg { host = "localhost", port = 8080 }
+a = { b = { c = 42 } }
+
+f = param -> do
+    direct = rec.host
+    chained = a.b.c
+    param-field = param.name
+    from-local = local-mod.run 1
+    from-sibling = sibling.helper 2
+    from-free = ext-mod.sub.call 3
+    from-renamed = renamed.field
+    from-match = match Some rec do
+        | Some r if r.port > 0 -> r.host
+        | None -> ""
+    end
+    from-eff = do
+        on-effect k do
+            | Ask req -> k.resume req.key
+        end
+        Ask { key = "k", extra = other-mod.val }
+    end
+    (direct, chained, param-field, from-local, from-sibling, from-free, from-renamed, from-match, from-eff)
+end
+"#,
+        );
+        let mods = extract_referenced_modules(&src);
+        let expected: BTreeSet<String> = ["sibling", "alpha", "ext-mod", "other-mod"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            mods, expected,
+            "must include only external modules (not local bindings, chained `.member`, or `std`)"
+        );
+    }
+
+    #[test]
+    fn extract_referenced_modules_binds_on_raise_and_on_warn_continuations() {
+        let src = Source::source(
+            r#"
+f = () -> do
+    on-raise r do
+        | (:std/invalid-arg, info) -> r.resume (helper-mod.recover info.message)
+        | _ -> r.decline ()
+    end
+    on-warn w do
+        | (:std/deprecated, _) -> w.resume (warn-mod.fallback ())
+    end
+    1
+end
+"#,
+        );
+        let mods = extract_referenced_modules(&src);
+        let expected: BTreeSet<String> = ["helper-mod", "warn-mod"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            mods, expected,
+            "on-raise / on-warn continuation binders (`r`, `w`) must not be treated as sibling modules"
+        );
+    }
+
+    #[test]
+    fn docgen_and_hover_render_effect_alias_without_duplication() {
+        let src = Source::source(
+            r#"
+effect Tcp-Open
+effect Tcp-Write
+;;; Combined network IO effect alias.
+effect Net-IO = (Tcp-Open, Tcp-Write)
+"#,
+        );
+        let doc = extract_module_doc(Arc::clone(&src));
+        let md = render_module_markdown(&doc);
+        assert!(
+            md.contains("```kk,ignore\neffect Net-IO = (Tcp-Open, Tcp-Write)\n```"),
+            "docgen must render effect alias directly: {}",
+            md
+        );
+        assert!(
+            !md.contains("Net-IO :: effect Net-IO"),
+            "docgen must not duplicate effect alias header: {}",
+            md
+        );
+
+        let analysis = crate::inspect::analyze_document(src);
+        let alias_hover = analysis
+            .hovers
+            .iter()
+            .find(|h| h.contents.contains("effect Net-IO"))
+            .expect("hover entry for Net-IO effect alias");
+        assert!(
+            alias_hover
+                .contents
+                .contains("```kk\neffect Net-IO = (Tcp-Open, Tcp-Write)\n```"),
+            "hover must render effect alias directly: {}",
+            alias_hover.contents
+        );
+        assert!(
+            !alias_hover.contents.contains("Net-IO :: effect Net-IO"),
+            "hover must not duplicate effect alias header: {}",
+            alias_hover.contents
         );
     }
 }

@@ -294,10 +294,9 @@ impl<'a> Host<'a> {
                         )));
                     }
                 }
-                let addr = addrs[0];
-                let stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                let stream = match connect_any_with_deadline(&addrs, CONNECT_TIMEOUT) {
                     Ok(s) => s,
-                    Err(err) => return Ok(Err(format!("TCP connect failed: {}", err))),
+                    Err(err) => return Ok(Err(err)),
                 };
                 if let Err(err) = stream.set_nonblocking(true) {
                     return Ok(Err(format!("Failed to set non-blocking mode: {}", err)));
@@ -316,7 +315,7 @@ impl<'a> Host<'a> {
                 let Some(stream) = guard.as_mut() else {
                     return Ok(Err(String::from("TCP handle is already closed")));
                 };
-                match stream.write(data.as_bytes()) {
+                match stream.write(data.0.as_slice()) {
                     Ok(n) => Ok(Ok(n as i64)),
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(Ok(0)),
                     Err(err) => Ok(Err(format!("TCP write error: {}", err))),
@@ -345,8 +344,13 @@ impl<'a> Host<'a> {
                     Ok(0) => Ok(Data::label("Tcp-Eof", Data::Unit)),
                     Ok(n) => {
                         buf.truncate(n);
-                        let text = String::from_utf8_lossy(&buf).into_owned();
-                        Ok(Data::label("Tcp-Data", Data::string(text)))
+                        if buf.capacity() > n.saturating_mul(2) {
+                            buf.shrink_to_fit();
+                        }
+                        Ok(Data::label(
+                            "Tcp-Data",
+                            Data::Bytes(crate::common::KkBytes::new(buf)),
+                        ))
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         Ok(Data::label("Tcp-Would-Block", Data::Unit))
@@ -426,6 +430,52 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
 }
 
 
+/// Maximum number of resolved `SocketAddr` candidates attempted by a single
+/// `Tcp-Open` call under the shared overall connect deadline.
+const MAX_CONNECT_ADDRS: usize = 16;
+
+/// Attempts to connect sequentially to up to [`MAX_CONNECT_ADDRS`] resolved
+/// candidate addresses under a single shared overall deadline so multi-record
+/// DNS responses cannot multiply connection latency by `N`.
+fn connect_any_with_deadline(
+    addrs: &[std::net::SocketAddr],
+    overall_timeout: std::time::Duration,
+) -> Result<std::net::TcpStream, String> {
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    let deadline = Instant::now() + overall_timeout;
+    let limit = addrs.len().min(MAX_CONNECT_ADDRS);
+    let mut attempted = 0usize;
+    let mut last_err: Option<io::Error> = None;
+
+    for addr in &addrs[..limit] {
+        let now = Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        attempted += 1;
+        match TcpStream::connect_timeout(addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    match last_err {
+        Some(err) => Err(format!(
+            "TCP connect failed after trying {} address(es): {}",
+            attempted, err
+        )),
+        None => Err(format!(
+            "TCP connect timed out after trying {} address(es)",
+            attempted
+        )),
+    }
+}
+
 /// Validates that a resolved `SocketAddr` IP is permitted for `requested_host`:
 /// literal IPs must match the allowlisted literal; `"localhost"` may resolve
 /// only to loopback; domain names may resolve only to globally routable IPs
@@ -483,5 +533,42 @@ mod tcp_ssrf_tests {
         assert!(tcp_resolved_ip_permitted("localhost", parse("127.0.0.1")));
         assert!(tcp_resolved_ip_permitted("localhost", parse("::1")));
         assert!(!tcp_resolved_ip_permitted("localhost", parse("169.254.169.254")));
+    }
+
+    #[test]
+    fn connect_any_with_deadline_falls_back_to_live_addr_and_caps_attempts() {
+        use std::net::{SocketAddr, TcpListener};
+        use std::time::Duration;
+
+        // Use a non-ephemeral closed loopback port (outside OS ephemeral port
+        // ranges so Linux TCP simultaneous-open self-connect and parallel test
+        // port reuse are impossible).
+        let closed_addr: SocketAddr = (1u16..=64)
+            .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+            .find(|a| std::net::TcpStream::connect_timeout(a, Duration::from_millis(50)).is_err())
+            .expect("find closed low loopback port");
+        let live_listener = TcpListener::bind("127.0.0.1:0").expect("bind live loopback listener");
+        let live_addr = live_listener.local_addr().unwrap();
+
+        let accept_thread = std::thread::spawn(move || {
+            let (_stream, _peer) = live_listener.accept().expect("accept fallback connection");
+        });
+
+        // Unreachable address first, live listener second -> connects cleanly via fallback.
+        let stream = connect_any_with_deadline(&[closed_addr, live_addr], Duration::from_secs(2))
+            .expect("multi-addr connect must fall back from closed address to live listener");
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        drop(stream);
+        accept_thread.join().unwrap();
+
+        // More than MAX_CONNECT_ADDRS unreachable addresses -> caps at 16 attempts.
+        let many_closed = vec![closed_addr; MAX_CONNECT_ADDRS + 5];
+        let err = connect_any_with_deadline(&many_closed, Duration::from_secs(2))
+            .expect_err("all closed addresses must fail");
+        assert!(
+            err.contains("trying 16 address(es)"),
+            "expected cap at 16 attempts, got: {}",
+            err
+        );
     }
 }

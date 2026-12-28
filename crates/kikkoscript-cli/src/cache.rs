@@ -9,8 +9,6 @@
 //! - `<cache_root>/kkb/<module_tree_id>.kkb` — cached verified `.kkb` v2
 //!   bytecode artifacts (`HostBytecode::to_bytes` / `from_bytes` with SHA-256
 //!   integrity and `Lambda::verify_detailed`).
-//! - `<cache_root>/iface/<module_id>.ii` — persisted [`ModuleInterface`]
-//!   summaries exported from [`ModuleCache`].
 //!
 //! Security and fail-closed guarantees:
 //! - Refuses any symlink component under the validated cache root (including
@@ -38,7 +36,7 @@ use kikkoscript::{
     },
     ii::{self, IIValue},
     inspect::{DiagnosticInfo, TextRange},
-    Edition, HostBytecode, Module, ModuleCache, ModuleId, ModuleInterface,
+    Edition, HostBytecode, Module, ModuleId,
 };
 
 use crate::manifest::{
@@ -51,7 +49,6 @@ const XDG_APP_DIR: &str = "kikkoscript";
 const XDG_CACHE_SUBDIR: &str = "umibudo-cache";
 const CHECK_DIR: &str = "check";
 const KKB_DIR: &str = "kkb";
-const IFACE_DIR: &str = "iface";
 
 const CACHE_SCHEMA_VERSION: i64 = 3;
 const MAX_CHECK_CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -424,6 +421,7 @@ pub(crate) fn local_cache_auth_key_with_fallback(explicit_cache_base: Option<&Pa
 }
 
 /// Convenience wrapper without an explicit external cache base fallback.
+#[cfg(test)]
 pub(crate) fn local_cache_auth_key() -> [u8; 32] {
     local_cache_auth_key_with_fallback(None)
 }
@@ -704,6 +702,40 @@ fn validate_xdg_cache_base(dir: &Path) -> Option<PathBuf> {
 /// executing a standalone `.kk` script) so invalid paths fail immediately.
 pub(crate) fn validate_cache_dir_flag(dir: &Path) -> Result<PathBuf, String> {
     validate_cache_base_dir("--cache-dir", dir, None)
+}
+
+/// Resolves an optional explicit external cache base directory (`--cache-dir`
+/// or, when `allow_env` is `true`, validated `KK_CACHE_DIR`) used as a
+/// fallback location for `cache.key` when `$HOME` and `$XDG_CACHE_HOME` are
+/// read-only or unavailable. Fails closed if an explicit `--cache-dir` or
+/// `KK_CACHE_DIR` path is invalid or symlinked.
+pub(crate) fn resolve_explicit_key_base(
+    cli_cache_dir: Option<&Path>,
+    allow_env: bool,
+) -> Result<Option<PathBuf>, String> {
+    let kk_cache_dir = if allow_env {
+        std::env::var_os("KK_CACHE_DIR")
+    } else {
+        None
+    };
+    resolve_explicit_key_base_with_env(cli_cache_dir, allow_env, kk_cache_dir.as_deref())
+}
+
+fn resolve_explicit_key_base_with_env(
+    cli_cache_dir: Option<&Path>,
+    allow_env: bool,
+    kk_cache_dir: Option<&OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = cli_cache_dir {
+        return validate_cache_dir_flag(dir).map(Some);
+    }
+    if !allow_env {
+        return Ok(None);
+    }
+    let Some(raw) = kk_cache_dir.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    validate_cache_base_dir("KK_CACHE_DIR", Path::new(raw), None).map(Some)
 }
 
 /// Resolved cache directory, its validated base anchor, and optional explicit
@@ -1176,38 +1208,6 @@ impl PersistentCache {
         out.extend_from_slice(&bytes);
         write_atomic_no_symlink(&file_path, &out)
     }
-
-    /// Persists portable [`ModuleInterface`] summaries from a [`ModuleCache`]
-    /// into `<cache_root>/iface/<module_id>.ii`.
-    pub fn store_module_interfaces(&self, cache: &ModuleCache) -> Result<usize, String> {
-        if cache.is_empty() {
-            return Ok(0);
-        }
-        let sub = self.ensure_safe_subdir(IFACE_DIR)?;
-        let mut written = 0usize;
-        for compiled in cache.values() {
-            let iface = &compiled.interface;
-            let key_hex = Self::id_hex(iface.id);
-            let file_path = sub.join(format!("{}.ii", key_hex));
-            if fs::symlink_metadata(&file_path).is_ok() {
-                continue;
-            }
-            let val = encode_interface_summary(iface);
-            let rendered = ii::stringify_pretty(&val);
-            let mac = hmac_sha256(
-                &self.auth_key,
-                &[b"umibudo-iface-v1\0", key_hex.as_bytes(), b"\0", rendered.as_bytes()],
-            );
-            let mut out = String::with_capacity(CHECK_MAC_PREFIX.len() + 65 + rendered.len());
-            out.push_str(CHECK_MAC_PREFIX);
-            out.push_str(&hex_encode_32(&mac));
-            out.push('\n');
-            out.push_str(&rendered);
-            write_atomic_no_symlink(&file_path, out.as_bytes())?;
-            written += 1;
-        }
-        Ok(written)
-    }
 }
 
 fn compute_module_node_id(
@@ -1413,36 +1413,10 @@ fn decode_check_entry(val: &IIValue) -> Option<CheckCacheEntry> {
     })
 }
 
-fn encode_interface_summary(iface: &ModuleInterface) -> IIValue {
-    let mut root = BTreeMap::new();
-    root.insert(kw("schema"), IIValue::Int(CACHE_SCHEMA_VERSION));
-    root.insert(kw("id"), IIValue::Str(PersistentCache::id_hex(iface.id)));
-    root.insert(kw("name"), IIValue::Str(iface.canonical_name.clone()));
-    root.insert(kw("pure-init"), IIValue::Bool(iface.is_pure_init));
-    let mut exports = BTreeMap::new();
-    for (name, scheme) in &iface.value_schemes {
-        exports.insert(IIValue::Str(name.clone()), IIValue::Str(scheme.to_string()));
-    }
-    root.insert(kw("exports"), IIValue::Map(exports));
-    let nested: Vec<IIValue> = iface
-        .nested
-        .keys()
-        .map(|k| IIValue::Str(k.clone()))
-        .collect();
-    root.insert(kw("nested"), IIValue::List(nested));
-    let grammars: Vec<IIValue> = iface
-        .exported_grammar_names()
-        .into_iter()
-        .map(|g| IIValue::Str(g.to_string()))
-        .collect();
-    root.insert(kw("grammars"), IIValue::List(grammars));
-    IIValue::Map(root)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kikkoscript::{Host, Source};
+    use kikkoscript::{Host, ModuleCache, Source};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1461,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn check_bytecode_and_interface_cache_round_trip_and_invalidate() {
+    fn check_and_bytecode_cache_round_trip_and_invalidate() {
         let root = temp_root("roundtrip");
         let cache = PersistentCache::new(root.clone());
 
@@ -1509,17 +1483,13 @@ mod tests {
         assert_ne!(key1, key2);
         assert!(cache.load_check(key2).is_none());
 
-        // Compile via ModuleCache, persist `.kkb` + `ModuleInterface` `.ii` summaries.
+        // Compile via ModuleCache and persist verified `.kkb` bytecode.
         let mut mod_cache = ModuleCache::new();
         let host = Host::new();
         let bc = host
             .compile_module_bytecode_with_cache(&main_mod, &mut mod_cache)
             .expect("compile with ModuleCache");
         cache.store_bytecode(key1, &bc).expect("store kkb");
-        let iface_count = cache
-            .store_module_interfaces(&mod_cache)
-            .expect("store module interfaces");
-        assert!(iface_count >= 1, "expected persisted module interface summary");
 
         let loaded_bc = cache
             .load_bytecode(key1, false)
@@ -1892,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn interface_summary_records_schema_v3_and_exported_grammars() {
+    fn module_cache_records_exported_grammar_names() {
         let calc = Module::from_parts(
             Source::named(
                 "@pub { Calc }\ngrammar Calc do\n    flags #{:a}\n    token num { \\d+ }\nend\n",
@@ -1919,16 +1889,6 @@ mod tests {
             .find(|iface| iface.canonical_name == "calc")
             .expect("calc interface must be cached");
         assert_eq!(calc_iface.exported_grammar_names(), vec!["Calc"]);
-
-        let summary = encode_interface_summary(calc_iface);
-        let IIValue::Map(root) = summary else {
-            panic!("expected IIValue::Map interface summary");
-        };
-        assert_eq!(root.get(&kw("schema")), Some(&IIValue::Int(3)));
-        assert_eq!(
-            root.get(&kw("grammars")),
-            Some(&IIValue::List(vec![IIValue::Str("Calc".to_string())]))
-        );
     }
 
     #[cfg(unix)]
@@ -2007,6 +1967,52 @@ mod tests {
         )
         .expect_err("non-directory <xdg>/kikkoscript must fail closed");
         assert!(err_4.contains("Security error"), "got: {}", err_4);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_explicit_key_base_fails_closed_and_honors_allow_env() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_root("explicit_key_base");
+        let real_dir = base.join("real");
+        let sym_dir = base.join("sym");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &sym_dir).unwrap();
+
+        // Valid explicit `--cache-dir` succeeds.
+        let ok_cli = resolve_explicit_key_base_with_env(Some(&real_dir), false, None)
+            .expect("valid --cache-dir must succeed");
+        assert_eq!(ok_cli, Some(fs::canonicalize(&real_dir).unwrap()));
+
+        // Symlinked `--cache-dir` fails closed.
+        let bad_cli = resolve_explicit_key_base_with_env(Some(&sym_dir), true, None)
+            .expect_err("symlinked --cache-dir must fail closed");
+        assert!(bad_cli.contains("symlink"), "got: {}", bad_cli);
+
+        // Symlinked `KK_CACHE_DIR` fails closed when `allow_env` is true.
+        let bad_env = resolve_explicit_key_base_with_env(None, true, Some(sym_dir.as_os_str()))
+            .expect_err("symlinked KK_CACHE_DIR must fail closed");
+        assert!(bad_env.contains("KK_CACHE_DIR") && bad_env.contains("symlink"), "got: {}", bad_env);
+
+        // `..` traversal in `KK_CACHE_DIR` fails closed when `allow_env` is true.
+        let trav_env =
+            resolve_explicit_key_base_with_env(None, true, Some(OsStr::new("../escape")))
+                .expect_err("parent traversal in KK_CACHE_DIR must fail closed");
+        assert!(trav_env.contains(".."), "got: {}", trav_env);
+
+        // Ambient `KK_CACHE_DIR` is ignored when `allow_env` is false (e.g. `--sandbox`).
+        let ignored_env =
+            resolve_explicit_key_base_with_env(None, false, Some(sym_dir.as_os_str()))
+                .expect("disallowed env cache dir must be ignored cleanly");
+        assert_eq!(ignored_env, None);
+
+        // Empty `KK_CACHE_DIR` returns `Ok(None)`.
+        let empty_env = resolve_explicit_key_base_with_env(None, true, Some(OsStr::new("")))
+            .expect("empty KK_CACHE_DIR should return Ok(None)");
+        assert_eq!(empty_env, None);
 
         let _ = fs::remove_dir_all(&base);
     }

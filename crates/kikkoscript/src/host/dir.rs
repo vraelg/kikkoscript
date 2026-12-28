@@ -7,9 +7,9 @@ use crate::{
     kernel::{
         DirCaps, DirChmod, DirDowngradeRo, DirList, DirLookup, DirLstat, DirMkdir, DirMkdirAll,
         DirOpenSub, DirPathQuery, DirReadBytes, DirReadFile, DirReadlink, DirRemove, DirRemoveAll,
-        DirRemoveTemp, DirRename, DirSha256Hex, DirStat, DirSymlink, DirWalk, DirWalkEntries,
-        DirWalkEntry, DirWriteBytes, DirWriteBytesSync, FsLstat, FsMktempDir, FsStat,
-        MktempDirResult, ReadBytes, ReadFile,
+        DirRemoveTemp, DirRename, DirSha256Bytes, DirSha256Hex, DirStat, DirSymlink, DirWalk,
+        DirWalkEntries, DirWalkEntry, DirWriteBytes, DirWriteBytesSync, FsLstat, FsMktempDir,
+        FsStat, MktempDirResult, ReadBytes, ReadFile,
     },
 };
 
@@ -17,7 +17,7 @@ use super::{Host, SANDBOX_MAX_READ_BYTES};
 
 impl<'a> Host<'a> {
     /// Sets the maximum file size (in bytes) hashed by a single
-    /// `Dir-Sha256-Hex` invocation (defaults to
+    /// `Dir-Sha256-Hex` or `Dir-Sha256-Bytes` invocation (defaults to
     /// [`DEFAULT_MAX_HASH_BYTES`](crate::host::DEFAULT_MAX_HASH_BYTES) on
     /// `Host::new()` and [`SANDBOX_MAX_READ_BYTES`] on `Host::sandbox()`).
     pub fn with_max_hash_bytes(self, max_bytes: usize) -> Self {
@@ -87,7 +87,7 @@ impl<'a> Host<'a> {
     /// `Dir-Walk-Entries`, `Dir-Mkdir`, `Dir-Mkdir-All`, `Dir-Chmod`, `Dir-Remove`,
     /// `Dir-Remove-All`, `Dir-Remove-Temp`, `Dir-Path-Query`, `Dir-Symlink`,
     /// `Dir-Readlink`, `Dir-Rename`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`,
-    /// `Dir-Sha256-Hex`, and reserved `Dir-Walk` (slot 63) for `.kkb` v2
+    /// `Dir-Sha256-Hex`, `Dir-Sha256-Bytes`, and reserved `Dir-Walk` (slot 63) for `.kkb` v2
     /// compatibility; `std.os.dir-walk` delegates to `Dir-Walk-Entries` (slot 68)).
     /// Called automatically by [`Host::with_ro_dir`], [`Host::with_rw_dir`],
     /// [`Host::with_dir_cap_handle`], and [`Host::with_mktemp_dir`].
@@ -96,6 +96,7 @@ impl<'a> Host<'a> {
         let lookup_caps = Arc::clone(&self.dir_caps);
         let list_caps = Arc::clone(&self.dir_caps);
         let hash_budget = Arc::clone(&self.hash_budget);
+        let hash_budget_bytes = Arc::clone(&self.hash_budget);
         self.on_builtin_effect::<DirLookup, Result<UserDataHandle, String>, _>(
             eff_ids::DIR_LOOKUP_EFFECT_ID,
             move |DirLookup(name)| {
@@ -404,6 +405,30 @@ impl<'a> Host<'a> {
                     limit,
                     Some(&hash_budget.last_bytes),
                 ))
+            },
+        )
+        .on_builtin_effect::<DirSha256Bytes, Result<crate::common::Bytes, String>, _>(
+            eff_ids::DIR_SHA256_BYTES_EFFECT_ID,
+            move |DirSha256Bytes { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let configured_limit = hash_budget_bytes
+                    .max_bytes
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let step_cap = hash_budget_bytes
+                    .active_budget_bytes
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let limit = configured_limit.min(step_cap);
+                Ok(host_os::sha256_bytes_jailed_pinned_counted(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                    limit,
+                    Some(&hash_budget_bytes.last_bytes),
+                )
+                .map(|digest| crate::common::Bytes(digest.to_vec())))
             },
         )
         .on_builtin_effect::<DirRemoveTemp, Result<(), String>, _>(

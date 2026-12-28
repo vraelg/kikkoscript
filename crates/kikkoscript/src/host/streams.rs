@@ -13,7 +13,8 @@ use crate::{
     kernel::{
         self,
         ClockMonotonic, ClockNow, ClockSleep, CsprngBytes, Flush, IsTty, OsCwd, OsPid, OsUid,
-        OsUidInfo, OsUmask, OsWhich, ReadLine, ReadPassword, ReadStdin, ReadStdinBytes,
+        OsUidInfo, OsUmask, OsWhich, ReadLine, ReadPassword, ReadPasswordSecret, ReadStdin,
+        ReadStdinBytes,
         TermEnterAlt, TermEnterRaw, TermEvent, TermExitAlt, TermExitRaw, TermHideCursor,
         TermReadEvent, TermShowCursor, TermSize, TermWrite, WriteErr,
     },
@@ -58,7 +59,7 @@ impl<'a> Host<'a> {
         self.effect_sigs
             .insert(String::from("Write"), (Data::ty(), Ty::Unit));
         self.effect_sigs
-            .insert(String::from("Show"), (Data::ty(), Ty::Unit));
+            .insert(String::from("Show"), (Data::ty(), Ty::String));
         self.effect_sigs.insert(
             String::from("Choice"),
             (crate::kernel::Choice::ty(), Data::ty()),
@@ -99,8 +100,9 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Grants echo-off interactive TTY password reading (`Read-Password`,
-    /// backing `std.io.read-password`), bounded to [`host_os::MAX_PASSWORD_BYTES`]
+    /// Grants echo-off interactive TTY password reading (`Read-Password` and
+    /// `Read-Password-Secret`, backing `std.io.read-password` and
+    /// `std.io.read-password-secret`), bounded to [`host_os::MAX_PASSWORD_BYTES`]
     /// bytes per prompt and failing closed when stdin is not a TTY.
     pub fn with_posix_read_password(self) -> Self {
         self.with_posix_read_password_max_bytes(host_os::MAX_PASSWORD_BYTES)
@@ -119,6 +121,10 @@ impl<'a> Host<'a> {
         self.on_builtin_effect::<ReadPassword, Result<Option<String>, String>, _>(
             crate::common::effect::READ_PASSWORD_EFFECT_ID,
             move |ReadPassword(prompt)| Ok(host_os::read_password_tty(&prompt, limit)),
+        )
+        .on_builtin_effect::<ReadPasswordSecret, Result<Option<crate::common::SecretBytes>, String>, _>(
+            crate::common::effect::READ_PASSWORD_SECRET_EFFECT_ID,
+            move |ReadPasswordSecret(prompt)| Ok(host_os::read_password_secret_tty(&prompt, limit)),
         )
     }
 

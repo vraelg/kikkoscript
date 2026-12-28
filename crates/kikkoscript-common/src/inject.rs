@@ -8,7 +8,7 @@ use alloc::{
 };
 
 use crate::{
-    data::{Bytes, Data, FloatArray, HostFnHandle, UserDataHandle},
+    data::{Bytes, Data, FloatArray, HostFnHandle, SecretBytes, UserDataHandle},
     rat::Rat,
     ty::{EffectRow, RowVarId, Ty, TyVarId},
 };
@@ -383,6 +383,23 @@ impl Inject for Bytes {
 
     fn ty() -> Ty {
         Ty::Bytes
+    }
+}
+
+impl Inject for SecretBytes {
+    fn serialize(item: Self) -> Data {
+        Data::SecretBytes(item)
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::SecretBytes(secret) => Some(secret),
+            _ => None,
+        }
+    }
+
+    fn ty() -> Ty {
+        Ty::Named(String::from("Secret-Bytes"), Vec::new())
     }
 }
 

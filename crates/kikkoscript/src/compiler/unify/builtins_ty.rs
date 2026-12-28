@@ -202,17 +202,22 @@ impl Unifier {
             Builtin::StrCompare | Builtin::StrCanonCmp => {
                 curried_fn(self, vec![Ty::String, Ty::String], Ty::Int, None)
             }
-            Builtin::StrIndexOf | Builtin::StrByteIndexOf | Builtin::StrLastIndexOf => {
+            Builtin::StrIndexOf
+            | Builtin::StrByteIndexOf
+            | Builtin::StrLastIndexOf
+            | Builtin::StrByteLastIndexOf => {
                 let opt = self.option_ty(Ty::Int);
                 curried_fn(self, vec![Ty::String, Ty::String], opt, None)
             }
-            Builtin::StrByteIndexOfFrom => {
+            Builtin::StrIndexOfFrom
+            | Builtin::StrByteIndexOfFrom
+            | Builtin::StrLastIndexOfFrom
+            | Builtin::StrByteLastIndexOfFrom => {
                 let opt = self.option_ty(Ty::Int);
                 curried_fn(self, vec![Ty::String, Ty::Int, Ty::String], opt, None)
             }
             Builtin::StrStripPrefix | Builtin::StrStripSuffix => {
-                let opt = self.option_ty(Ty::String);
-                curried_fn(self, vec![Ty::String, Ty::String], opt, None)
+                curried_fn(self, vec![Ty::String, Ty::String], Ty::String, None)
             }
             Builtin::StrSplitOnce | Builtin::StrRsplitOnce => {
                 let opt = self.option_ty(Ty::Tuple(vec![Ty::String, Ty::String]));
@@ -272,6 +277,20 @@ impl Unifier {
             Builtin::Inspect | Builtin::PrimToString => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::String)
+            }
+            Builtin::OpaqueScopeNew => pure_fn(self, Ty::Unit, Ty::Int),
+            Builtin::SealOpaqueRecord | Builtin::SealOpaqueLabel => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                curried_fn(self, vec![Ty::String, Ty::Int, a.clone()], a, None)
+            }
+            Builtin::InspectScoped => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                curried_fn(
+                    self,
+                    vec![Ty::List(Box::new(Ty::Int)), a],
+                    Ty::String,
+                    None,
+                )
             }
             Builtin::Abs => {
                 let n = self.fresh_ty_var(VarKind::Numeric);
@@ -429,11 +448,19 @@ impl Unifier {
                 let res = self.result_ty(Ty::Bytes, Ty::String);
                 pure_fn(self, Ty::String, res)
             }
-            Builtin::BytesReadU32Be | Builtin::BytesReadU64Be => {
+            Builtin::BytesReadU16Be
+            | Builtin::BytesReadU16Le
+            | Builtin::BytesReadU32Be
+            | Builtin::BytesReadU32Le
+            | Builtin::BytesReadU64Be
+            | Builtin::BytesReadU64Le => {
                 let opt = self.option_ty(Ty::Int);
                 curried_fn(self, vec![Ty::Int, Ty::Bytes], opt, None)
             }
-            Builtin::BytesWriteU32Be => {
+            Builtin::BytesWriteU16Be
+            | Builtin::BytesWriteU16Le
+            | Builtin::BytesWriteU32Be
+            | Builtin::BytesWriteU32Le => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
@@ -444,11 +471,78 @@ impl Unifier {
                     effect: eff,
                 }
             }
-            Builtin::BytesWriteU64Be => pure_fn(self, Ty::Int, Ty::Bytes),
-            Builtin::Sha256Bytes => pure_fn(self, Ty::Bytes, Ty::Bytes),
-            Builtin::Sha256Hex => pure_fn(self, Ty::Bytes, Ty::String),
-            Builtin::HmacSha256 => {
+            Builtin::BytesWriteU64Be | Builtin::BytesWriteU64Le => {
+                pure_fn(self, Ty::Int, Ty::Bytes)
+            }
+            Builtin::BytesReadF32Be
+            | Builtin::BytesReadF32Le
+            | Builtin::BytesReadF64Be
+            | Builtin::BytesReadF64Le => {
+                let opt = self.option_ty(Ty::Float);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], opt, None)
+            }
+            Builtin::BytesWriteF32Be
+            | Builtin::BytesWriteF32Le
+            | Builtin::BytesWriteF64Be
+            | Builtin::BytesWriteF64Le => pure_fn(self, Ty::Float, Ty::Bytes),
+            Builtin::BytesIndexOf | Builtin::BytesLastIndexOf => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::Bytes, Ty::Bytes], opt, None)
+            }
+            Builtin::BytesIndexOfFrom | Builtin::BytesLastIndexOfFrom => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::Bytes, Ty::Int, Ty::Bytes], opt, None)
+            }
+            Builtin::SecretFromBytes => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                pure_fn(self, Ty::Bytes, sec)
+            }
+            Builtin::SecretFromStr => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                pure_fn(self, Ty::String, sec)
+            }
+            Builtin::SecretExpose => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                pure_fn(self, sec, Ty::Bytes)
+            }
+            Builtin::SecretLen => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                pure_fn(self, sec, Ty::Int)
+            }
+            Builtin::SecretCtEq => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                curried_fn(self, vec![sec.clone(), sec], Ty::Bool, None)
+            }
+            Builtin::Sha256Bytes | Builtin::Sha512Bytes | Builtin::Blake3Bytes => {
+                pure_fn(self, Ty::Bytes, Ty::Bytes)
+            }
+            Builtin::Sha256Hex | Builtin::Sha512Hex | Builtin::Blake3Hex => {
+                pure_fn(self, Ty::Bytes, Ty::String)
+            }
+            Builtin::HmacSha256 | Builtin::HmacSha512 => {
                 curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bytes, None)
+            }
+            Builtin::Blake2bBytes => {
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], res, None)
+            }
+            Builtin::Blake2bHex => {
+                let res = self.result_ty(Ty::String, Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], res, None)
+            }
+            Builtin::Blake2bKeyed => {
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes, Ty::Bytes], res, None)
+            }
+            Builtin::Blake3Keyed => {
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                curried_fn(self, vec![Ty::Bytes, Ty::Bytes], res, None)
+            }
+            Builtin::Blake3DeriveKey => {
+                curried_fn(self, vec![Ty::String, Ty::Bytes], Ty::Bytes, None)
+            }
+            Builtin::Ed25519Verify => {
+                curried_fn(self, vec![Ty::Bytes, Ty::Bytes, Ty::Bytes], Ty::Bool, None)
             }
             Builtin::F64Zeros => {
                 let eff = EffectRow::Extend {
@@ -833,6 +927,7 @@ impl Unifier {
             | Builtin::IsMap
             | Builtin::IsSet
             | Builtin::IsBytes
+            | Builtin::IsSecretBytes
             | Builtin::IsFloatArray
             | Builtin::IsRegex => {
                 let a = self.fresh_ty_var(VarKind::Any);

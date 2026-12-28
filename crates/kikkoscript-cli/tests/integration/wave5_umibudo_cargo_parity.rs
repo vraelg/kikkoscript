@@ -405,7 +405,7 @@ fn wave5_persistent_cache_invalidation_tamper_recovery_and_clean() {
         cmd
     };
 
-    // 1. Cold `kk check` and `kk run` populate `.umibudo/cache/{check,kkb,iface}`.
+    // 1. Cold `kk check` and `kk run` populate `.umibudo/cache/{check,kkb}` (no dead `iface/` dir).
     assert!(kk_local().arg("check").arg(&pkg).output().unwrap().status.success());
     let run1 = kk_local().arg("run").arg(&pkg).output().unwrap();
     assert!(run1.status.success());
@@ -416,7 +416,7 @@ fn wave5_persistent_cache_invalidation_tamper_recovery_and_clean() {
     let iface_dir = pkg.join(".umibudo/cache/iface");
     assert!(fs::read_dir(&check_dir).unwrap().count() >= 1);
     assert!(fs::read_dir(&kkb_dir).unwrap().count() >= 1);
-    assert!(fs::read_dir(&iface_dir).unwrap().count() >= 1);
+    assert!(!iface_dir.exists(), "dead write-only iface cache dir must not be created");
 
     // 2. Warm `kk check` and `kk run` succeed using cached artifacts.
     assert!(kk_local().arg("check").arg(&pkg).output().unwrap().status.success());
@@ -686,7 +686,8 @@ provides = ["Secret-Read"]
     assert!(md.contains("Declared Effects (`[effects]`)"), "got:\n{}", md);
     assert!(md.contains("`Vault-Fetch`") && md.contains("`Secret-Read`"), "got:\n{}", md);
 
-    // 2. Standalone binary built with default `cli` profile MUST block `Exec-Shell`.
+    // 2. Standalone binary built with default `cli` profile MUST block `Exec-Shell`
+    //    statically at build time, and at runtime under `--no-typecheck`.
     let shell_script = dir.join("try_shell.kk");
     fs::write(
         &shell_script,
@@ -694,8 +695,23 @@ provides = ["Secret-Read"]
     )
     .unwrap();
     let default_bin = dir.join("default-shell-bin");
-    assert!(kk()
+    let static_reject = kk()
         .args(["build", "-o"])
+        .arg(&default_bin)
+        .arg(&shell_script)
+        .output()
+        .unwrap();
+    assert!(
+        !static_reject.status.success(),
+        "default `kk build` must statically reject `Exec-Shell`"
+    );
+    assert!(
+        String::from_utf8_lossy(&static_reject.stderr).contains("Exec-Shell"),
+        "got: {}",
+        String::from_utf8_lossy(&static_reject.stderr)
+    );
+    assert!(kk()
+        .args(["build", "--no-typecheck", "-o"])
         .arg(&default_bin)
         .arg(&shell_script)
         .output()
@@ -755,7 +771,7 @@ provides = ["Secret-Read"]
     assert!(run_env.status.success());
     assert_eq!(String::from_utf8_lossy(&run_env.stdout), "visible:NONE\n");
 
-    // 4. `--profile pure` denies clock access that `cli` allows.
+    // 4. `--profile pure` denies clock access that `cli` allows (statically and at runtime).
     let clock_script = dir.join("clock.kk");
     fs::write(
         &clock_script,
@@ -763,8 +779,23 @@ provides = ["Secret-Read"]
     )
     .unwrap();
     let pure_bin = dir.join("pure-clock-bin");
-    assert!(kk()
+    let pure_static = kk()
         .args(["build", "--profile=pure", "-o"])
+        .arg(&pure_bin)
+        .arg(&clock_script)
+        .output()
+        .unwrap();
+    assert!(
+        !pure_static.status.success(),
+        "`--profile pure` must statically reject Clock-Now"
+    );
+    assert!(
+        String::from_utf8_lossy(&pure_static.stderr).contains("Clock-Now"),
+        "got: {}",
+        String::from_utf8_lossy(&pure_static.stderr)
+    );
+    assert!(kk()
+        .args(["build", "--no-typecheck", "--profile=pure", "-o"])
         .arg(&pure_bin)
         .arg(&clock_script)
         .output()
@@ -1116,15 +1147,30 @@ allow-clock = true
     )
     .unwrap();
     let overridden_bin = dir.join("overridden-pure-bin");
-    let build_overridden = kk()
+    let build_overridden_static = kk()
         .args(["build", "--profile=pure", "-o"])
         .arg(&overridden_bin)
         .arg(&pkg)
         .output()
         .unwrap();
     assert!(
+        !build_overridden_static.status.success(),
+        "CLI `--profile=pure` must statically reject Clock-Now despite manifest `[build]` grants"
+    );
+    assert!(
+        String::from_utf8_lossy(&build_overridden_static.stderr).contains("Clock-Now"),
+        "got: {}",
+        String::from_utf8_lossy(&build_overridden_static.stderr)
+    );
+    let build_overridden = kk()
+        .args(["build", "--no-typecheck", "--profile=pure", "-o"])
+        .arg(&overridden_bin)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
         build_overridden.status.success(),
-        "CLI `--profile=pure` should override manifest `[build]` grants: {}",
+        "CLI `--profile=pure --no-typecheck` should override manifest `[build]` grants: {}",
         String::from_utf8_lossy(&build_overridden.stderr)
     );
     let run_overridden = Command::new(&overridden_bin).output().unwrap();

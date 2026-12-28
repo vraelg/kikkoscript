@@ -495,20 +495,16 @@ fn collect_sibling_body_spans(
             }
             SST::Base(Base::TypeDecl(td)) => {
                 let sel = find_ident_subrange(&stmt.span, &td.name);
-                let snippet = compact_source_snippet(&stmt.span, 140);
                 let is_record = matches!(td.body, TypeDeclBody::Record { .. });
-                let detail = if snippet.is_empty() {
-                    if td.is_opaque {
-                        format!(
-                            "opaque {} {}",
-                            if is_record { "record" } else { "type" },
-                            td.name
-                        )
-                    } else {
-                        format!("{} {}", if is_record { "record" } else { "type" }, td.name)
-                    }
+                let detail = if td.is_opaque {
+                    format_opaque_type_header(&stmt.span, &td.name, td.params.len(), is_record)
                 } else {
-                    snippet
+                    let snippet = compact_source_snippet(&stmt.span, 140);
+                    if snippet.is_empty() {
+                        format!("{} {}", if is_record { "record" } else { "type" }, td.name)
+                    } else {
+                        snippet
+                    }
                 };
                 out.type_defs
                     .entry(td.name.clone())
@@ -563,6 +559,73 @@ pub(super) fn find_ident_subrange(span: &Span, ident: &str) -> TextRange {
         }
     }
     span_to_text_range(span)
+}
+
+/// Formats only the public header of an `opaque type` or `opaque record`
+/// declaration (e.g. `opaque type Name[a]` / `opaque record Name[a]`), never
+/// exposing private constructors, fields, or `where` predicates after `=`.
+fn format_opaque_type_header(
+    span: &Span,
+    name: &str,
+    param_count: usize,
+    is_record: bool,
+) -> String {
+    let kind = if is_record { "record" } else { "type" };
+    let contents = &span.source().contents;
+    let start = span.start().min(contents.len());
+    let end = span.end().min(contents.len());
+    if let Some(raw) = contents.get(start..end) {
+        let mut collapsed = String::new();
+        let mut in_comment = false;
+        let mut prev_ws = true;
+        let mut found_eq = false;
+        for ch in raw.chars() {
+            if in_comment {
+                if ch == '\n' {
+                    in_comment = false;
+                    if !prev_ws {
+                        collapsed.push(' ');
+                        prev_ws = true;
+                    }
+                }
+            } else if ch == ';' {
+                in_comment = true;
+            } else if ch == '=' {
+                found_eq = true;
+                break;
+            } else if ch.is_whitespace() {
+                if !prev_ws {
+                    collapsed.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                collapsed.push(ch);
+                prev_ws = false;
+            }
+        }
+        if found_eq {
+            if collapsed.ends_with(' ') {
+                collapsed.pop();
+            }
+            if collapsed.starts_with("opaque ") && collapsed.contains(name) {
+                return collapsed;
+            }
+        }
+    }
+    if param_count == 0 {
+        format!("opaque {} {}", kind, name)
+    } else {
+        let params: Vec<String> = (0..param_count)
+            .map(|idx| {
+                if idx < 26 {
+                    String::from((b'a' + idx as u8) as char)
+                } else {
+                    format!("t{}", idx)
+                }
+            })
+            .collect();
+        format!("opaque {} {}[{}]", kind, name, params.join(", "))
+    }
 }
 
 pub(super) fn compact_source_snippet(span: &Span, max_chars: usize) -> String {
@@ -2879,24 +2942,25 @@ pub(super) fn collect_defs_and_symbols(
                                 let range = span_to_text_range(&node.span);
                                 let sel = find_ident_subrange(&node.span, &td.name);
                                 let doc = index.doc_by_target_line.get(&range.start_line).cloned();
-                                let snippet = compact_source_snippet(&node.span, 140);
                                 let is_record = matches!(td.body, TypeDeclBody::Record { .. });
-                                let detail = if snippet.is_empty() {
-                                    if td.is_opaque {
-                                        format!(
-                                            "opaque {} {}",
-                                            if is_record { "record" } else { "type" },
-                                            td.name
-                                        )
-                                    } else {
+                                let detail = if td.is_opaque {
+                                    format_opaque_type_header(
+                                        &node.span,
+                                        &td.name,
+                                        td.params.len(),
+                                        is_record,
+                                    )
+                                } else {
+                                    let snippet = compact_source_snippet(&node.span, 140);
+                                    if snippet.is_empty() {
                                         format!(
                                             "{} {}",
                                             if is_record { "record" } else { "type" },
                                             td.name
                                         )
+                                    } else {
+                                        snippet
                                     }
-                                } else {
-                                    snippet
                                 };
                                 let kind_tag = if is_record {
                                     SymbolKindTag::Record

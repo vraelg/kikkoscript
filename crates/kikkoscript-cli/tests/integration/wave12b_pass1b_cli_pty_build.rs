@@ -307,7 +307,8 @@ println ("LINE:" ~ line)
         assert!(pty_text.contains("LINE:clean-post-raw-line\r\n"));
     }
 
-    // 3. Default `kk build` (WITHOUT `--allow-term`) must NOT attach `PosixTermDriver`.
+    // 3. Default `kk build` (WITHOUT `--allow-term`) catches `Term-*` statically
+    //    at build time, and `--no-typecheck` still enforces runtime denial.
     let no_term_bin = dir.join("no-term-bin");
     let build_default = Command::new(kk_bin())
         .args(["build", "-o"])
@@ -316,9 +317,25 @@ println ("LINE:" ~ line)
         .output()
         .expect("build default cli profile");
     assert!(
-        build_default.status.success(),
-        "default kk build failed:\n{}",
+        !build_default.status.success(),
+        "default `kk build` must statically reject `Term-*` effects without `--allow-term`:\n{}",
         combined_output(&build_default)
+    );
+    assert!(
+        combined_output(&build_default).contains("Term-Enter-Raw"),
+        "expected static Term-Enter-Raw diagnostic, got:\n{}",
+        combined_output(&build_default)
+    );
+    let build_default_unchecked = Command::new(kk_bin())
+        .args(["build", "--no-typecheck", "-o"])
+        .arg(&no_term_bin)
+        .arg(&script)
+        .output()
+        .expect("build default cli profile with --no-typecheck");
+    assert!(
+        build_default_unchecked.status.success(),
+        "default kk build --no-typecheck failed:\n{}",
+        combined_output(&build_default_unchecked)
     );
     let run_no_term = Command::new(&no_term_bin)
         .output()
@@ -786,7 +803,8 @@ assert-eq mocked (["out", "repo"], Err "mock-denied-repo", Err "missing:other")
     }
 
     // 5. Building WITHOUT `--trust-manifest-caps` ignores manifest `allow-ro-dir`/`allow-rw-dir`
-    //    and `allow-exec`, while still honoring `forbid-root = true` and `max-io-bytes = 65536`.
+    //    and `allow-exec`, catching disallowed dir/exec effects statically at build time, while
+    //    `--no-typecheck` still enforces runtime denial.
     let untrusted_bin = base.join("kikko-mini-untrusted");
     let build_untrusted = Command::new(kk_bin())
         .args(["build", "-o"])
@@ -795,9 +813,26 @@ assert-eq mocked (["out", "repo"], Err "mock-denied-repo", Err "missing:other")
         .output()
         .expect("kk build without --trust-manifest-caps");
     assert!(
-        build_untrusted.status.success(),
-        "untrusted kk build failed:\n{}",
+        !build_untrusted.status.success(),
+        "untrusted kk build must statically reject manifest-only dir-cap / exec grants:\n{}",
         combined_output(&build_untrusted)
+    );
+    assert!(
+        combined_output(&build_untrusted).contains("Dir-Lookup")
+            || combined_output(&build_untrusted).contains("Dir-Caps"),
+        "expected static Dir-* diagnostic, got:\n{}",
+        combined_output(&build_untrusted)
+    );
+    let build_untrusted_unchecked = Command::new(kk_bin())
+        .args(["build", "--no-typecheck", "-o"])
+        .arg(&untrusted_bin)
+        .arg(&pkg)
+        .output()
+        .expect("kk build --no-typecheck without --trust-manifest-caps");
+    assert!(
+        build_untrusted_unchecked.status.success(),
+        "untrusted kk build --no-typecheck failed:\n{}",
+        combined_output(&build_untrusted_unchecked)
     );
     let run_untrusted = Command::new(&untrusted_bin)
         .args([&format!("--ro-dir=repo={}", repo.display())])

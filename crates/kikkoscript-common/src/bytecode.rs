@@ -634,6 +634,9 @@ fn encode_data(
             write_str(out, k.as_str())?;
         }
         Data::Label(lbl) => {
+            if lbl.opaque().is_some() {
+                return Err("Cannot serialize opaque `Label` into .kkb bytecode".to_string());
+            }
             out.push(TAG_LABEL);
             write_str(out, &lbl.0)?;
             encode_data(&lbl.1, source_index, out, depth + 1)?;
@@ -659,6 +662,9 @@ fn encode_data(
             }
         }
         Data::Record(rec) => {
+            if rec.opaque().is_some() {
+                return Err("Cannot serialize opaque `Record` into .kkb bytecode".to_string());
+            }
             if rec.len() > MAX_COLLECTION_ELEMS {
                 return Err("Bytecode Record constant exceeds limit".to_string());
             }
@@ -693,6 +699,9 @@ fn encode_data(
             for x in s.iter() {
                 encode_data(x, source_index, out, depth + 1)?;
             }
+        }
+        Data::SecretBytes(_) => {
+            return Err("Cannot serialize `Secret-Bytes` into .kkb bytecode".to_string());
         }
         other => {
             return Err(format!(
@@ -1464,6 +1473,58 @@ mod tests {
         assert_eq!(
             round_tripped.constants,
             alloc::vec![Data::Builtin(Builtin::BytesFromHex)]
+        );
+    }
+
+    #[test]
+    fn secret_bytes_refused_in_kkb_constant_pool() {
+        let mut lam = Lambda::empty();
+        lam.constants
+            .push(Data::secret_bytes(b"never-write-to-disk".to_vec()));
+        lam.code = alloc::vec![Opcode::Con as u8, 0, 0];
+        let err = encode_lambda(&lam).expect_err(".kkb v2 must refuse Secret-Bytes constants");
+        assert!(
+            err.message().contains("Secret-Bytes"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn opaque_record_and_label_refused_in_kkb_constant_pool() {
+        use crate::data::{OpaqueTag, RecordData};
+        use alloc::sync::Arc;
+
+        let sealed_rec = Data::Record(Arc::new(
+            RecordData::from_pairs(alloc::vec![(
+                String::from("pin"),
+                Data::Integer(1234),
+            )])
+            .with_opaque(OpaqueTag::new("Token", 7)),
+        ));
+        let mut lam_rec = Lambda::empty();
+        lam_rec.constants.push(sealed_rec);
+        lam_rec.code = alloc::vec![Opcode::Con as u8, 0, 0];
+        let rec_err = encode_lambda(&lam_rec).expect_err(".kkb v2 must refuse opaque Record");
+        assert!(
+            rec_err.message().contains("opaque"),
+            "unexpected error: {}",
+            rec_err
+        );
+
+        let sealed_lbl = Data::label_opaque(
+            "Wrap",
+            Data::string("secret"),
+            OpaqueTag::new("SecretBox", 9),
+        );
+        let mut lam_lbl = Lambda::empty();
+        lam_lbl.constants.push(Data::list(alloc::vec![sealed_lbl]));
+        lam_lbl.code = alloc::vec![Opcode::Con as u8, 0, 0];
+        let lbl_err = encode_lambda(&lam_lbl).expect_err(".kkb v2 must refuse opaque Label");
+        assert!(
+            lbl_err.message().contains("opaque"),
+            "unexpected error: {}",
+            lbl_err
         );
     }
 }

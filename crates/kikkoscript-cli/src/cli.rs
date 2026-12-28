@@ -58,12 +58,14 @@ pub struct FetchOpts {
     pub path: PathBuf,
     pub locked: bool,
     pub offline: bool,
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockOpts {
     pub path: PathBuf,
     pub offline: bool,
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +93,8 @@ pub struct AddOpts {
     pub git: Option<String>,
     pub rev: Option<String>,
     pub git_ref: Option<String>,
+    pub allow_effects: Vec<String>,
+    pub allow_macros: bool,
     pub dev: bool,
     pub package: Option<String>,
     pub offline: bool,
@@ -103,6 +107,8 @@ pub struct UpdateOpts {
     pub git_ref: Option<String>,
     pub package: Option<String>,
     pub offline: bool,
+    pub accept_effect_changes: bool,
+    pub cache_dir: Option<PathBuf>,
     pub path: PathBuf,
 }
 
@@ -560,15 +566,18 @@ USAGE:
 SUBCOMMANDS:
     new [--lib] [--name NAME] [PATH]         Creates a new KikkoScript package
     init [--lib] [--name NAME] [PATH]        Initializes an existing directory as a package
-    add NAME (--path DIR | --git URL [--rev SHA | --ref REF]) [--dev] [-p PKG] [--offline] [PATH]
-                                             Adds a local or commit-pinned git dependency
-    update [DEP] [--ref REF] [-p PKG] [PATH] Resolves git refs to pinned 40-hex SHAs & refreshes Umibudo.lock
+    add NAME (--path DIR | --git URL [--rev SHA | --ref REF]) [--allow-effect NAME]... [--allow-macros] [--dev] [-p PKG] [--offline] [PATH]
+                                             Adds a local or commit-pinned git dependency (pure and macro-free by default unless granted)
+    update [DEP] [--ref REF] [--accept-effect-changes] [-p PKG] [--cache-dir DIR] [PATH]
+                                             Resolves git refs to pinned 40-hex SHAs, diffs dep effects, & refreshes Umibudo.lock
     tree [-p PKG] [--dev] [--locked] [--offline] [PATH]
                                              Prints the resolved dependency tree
     clean [--deps | --all] [--cache-dir DIR | --no-cache] [PATH]
                                              Removes persistent cache (and optionally `.umibudo/deps/`)
-    fetch [--locked] [--offline] [PATH]      Fetches pinned dependencies and verifies/writes Umibudo.lock
-    lock [--offline] [PATH]                  Resolves workspace dependencies and writes Umibudo.lock
+    fetch [--locked] [--offline] [--cache-dir DIR] [PATH]
+                                             Fetches pinned dependencies and verifies/writes Umibudo.lock
+    lock [--offline] [--cache-dir DIR] [PATH]
+                                             Resolves workspace dependencies and writes Umibudo.lock
     check [-p PKG] [--in-package DIR] [--tests] [--json] [--strict-effects] [--locked] [--offline] [--cache-dir DIR | --no-cache] [PATH]
                                              Statically type-checks a `.kk` file, package, or workspace
     fmt [--check] [PATH]                     Formats `.kk` and `.ii` files in canonical style
@@ -639,7 +648,7 @@ RUN OPTIONS (`kk run`):
     --allow-env KEY[,KEY...]         Allowlist environment variable names for `Read-Env`
     --allow-clock                    Grant `Clock-Now`, `Clock-Monotonic`, and bounded `Clock-Sleep`
     --allow-tcp HOST:PORT[,...]      Allowlist outbound TCP `(host, port)` endpoints
-    --allow-stdin                    Grant bounded stdin (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`, `Read-Password`)
+    --allow-stdin                    Grant bounded stdin (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`, `Read-Password`, `Read-Password-Secret`)
     --allow-term                     Grant POSIX terminal/TUI driver (`Term-*`)
     --allow-pid                      Grant process ID inspection (`Os-Pid`)
     --allow-cwd                      Grant current working directory lookup (`Os-Cwd`)
@@ -1270,6 +1279,8 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
     let mut git: Option<String> = None;
     let mut rev: Option<String> = None;
     let mut git_ref: Option<String> = None;
+    let mut allow_effects: Vec<String> = Vec::new();
+    let mut allow_macros = false;
     let mut dev = false;
     let mut package: Option<String> = None;
     let mut offline = false;
@@ -1280,6 +1291,23 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
             ("-h" | "--help", None) => return Ok(Cli::Help),
             ("--dev", None) => dev = true,
             ("--offline", None) => offline = true,
+            ("--allow-macros", None) => allow_macros = true,
+            ("--allow-effect", v) => {
+                let eff = p.nonempty(
+                    v,
+                    "--allow-effect",
+                    "Expected effect name after `--allow-effect` for `kk add`",
+                )?;
+                if !crate::manifest::is_valid_effect_name(&eff) {
+                    return Err(format!(
+                        "Invalid effect name `{}` for `--allow-effect` on `kk add`",
+                        eff
+                    ));
+                }
+                if !allow_effects.iter().any(|e| e == &eff) {
+                    allow_effects.push(eff);
+                }
+            }
             ("--path", v) => {
                 dep_path = Some(p.nonempty(
                     v,
@@ -1326,7 +1354,7 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
     }
 
     let dep_name = dep_name.ok_or_else(|| {
-        "Usage: `kk add <name> (--path <dir> | --git <url> [--rev <sha> | --ref <ref>]) [--dev] [-p <pkg>] [PATH]`"
+        "Usage: `kk add <name> (--path <dir> | --git <url> [--rev <sha> | --ref <ref>]) [--allow-effect <NAME>]... [--allow-macros] [--dev] [-p <pkg>] [PATH]`"
             .to_string()
     })?;
     if dep_path.is_some() && git.is_some() {
@@ -1341,12 +1369,15 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
     if dep_path.is_some() && (rev.is_some() || git_ref.is_some()) {
         return Err("`--rev` and `--ref` are only valid with `--git` on `kk add`".to_string());
     }
+    allow_effects.sort();
     Ok(Cli::Add(AddOpts {
         dep_name,
         dep_path,
         git,
         rev,
         git_ref,
+        allow_effects,
+        allow_macros,
         dev,
         package,
         offline,
@@ -1370,12 +1401,16 @@ fn parse_update(args: &[String]) -> Result<Cli, String> {
     let mut git_ref: Option<String> = None;
     let mut package: Option<String> = None;
     let mut offline = false;
+    let mut accept_effect_changes = false;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut p = ArgParser::new("update", args);
     while let Some(arg) = p.next() {
         match split_long_flag(arg) {
             ("-h" | "--help", None) => return Ok(Cli::Help),
             ("--offline", None) => offline = true,
+            ("--accept-effect-changes", None) => accept_effect_changes = true,
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut cache_dir)?,
             ("--dep", v) => {
                 dep = Some(p.nonempty(
                     v,
@@ -1423,6 +1458,8 @@ fn parse_update(args: &[String]) -> Result<Cli, String> {
         git_ref,
         package,
         offline,
+        accept_effect_changes,
+        cache_dir,
         path: resolve_default_path(path_str)?,
     }))
 }
@@ -1489,41 +1526,47 @@ fn parse_clean(args: &[String]) -> Result<Cli, String> {
 fn parse_fetch(args: &[String]) -> Result<Cli, String> {
     let mut locked = false;
     let mut offline = false;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut path: Option<String> = None;
     let mut p = ArgParser::new("fetch", args);
     while let Some(arg) = p.next() {
-        match arg {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--locked" => locked = true,
-            "--offline" => offline = true,
-            "--" => p.take_single_rest(&mut path, true)?,
-            s if s.starts_with('-') => return p.unknown(s),
-            pos => p.set_path(&mut path, pos, true)?,
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--locked", None) => locked = true,
+            ("--offline", None) => offline = true,
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut cache_dir)?,
+            ("--", None) => p.take_single_rest(&mut path, true)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, true)?,
         }
     }
     Ok(Cli::Fetch(FetchOpts {
         path: resolve_default_path(path)?,
         locked,
         offline,
+        cache_dir,
     }))
 }
 
 fn parse_lock(args: &[String]) -> Result<Cli, String> {
     let mut offline = false;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut path: Option<String> = None;
     let mut p = ArgParser::new("lock", args);
     while let Some(arg) = p.next() {
-        match arg {
-            "-h" | "--help" => return Ok(Cli::Help),
-            "--offline" => offline = true,
-            "--" => p.take_single_rest(&mut path, true)?,
-            s if s.starts_with('-') => return p.unknown(s),
-            pos => p.set_path(&mut path, pos, true)?,
+        match split_long_flag(arg) {
+            ("-h" | "--help", None) => return Ok(Cli::Help),
+            ("--offline", None) => offline = true,
+            ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut cache_dir)?,
+            ("--", None) => p.take_single_rest(&mut path, true)?,
+            _ if arg.starts_with('-') => return p.unknown(arg),
+            _ => p.set_path(&mut path, arg, true)?,
         }
     }
     Ok(Cli::Lock(LockOpts {
         path: resolve_default_path(path)?,
         offline,
+        cache_dir,
     }))
 }
 
@@ -2257,6 +2300,7 @@ mod tests {
                 path: PathBuf::from("pkg"),
                 locked: true,
                 offline: true,
+                cache_dir: None,
             })
         );
         assert_eq!(
@@ -2264,6 +2308,7 @@ mod tests {
             Cli::Lock(LockOpts {
                 path: PathBuf::from("pkg"),
                 offline: true,
+                cache_dir: None,
             })
         );
         assert_eq!(
@@ -2275,13 +2320,29 @@ mod tests {
             })
         );
         assert_eq!(
-            Cli::parse_args(&s(&["add", "util", "--path", "../util", "--dev", "-p", "app", "ws"])).unwrap(),
+            Cli::parse_args(&s(&[
+                "add",
+                "util",
+                "--path",
+                "../util",
+                "--allow-effect",
+                "Read-Env",
+                "--allow-effect=Clock-Now",
+                "--allow-macros",
+                "--dev",
+                "-p",
+                "app",
+                "ws"
+            ]))
+            .unwrap(),
             Cli::Add(AddOpts {
                 dep_name: "util".to_string(),
                 dep_path: Some("../util".to_string()),
                 git: None,
                 rev: None,
                 git_ref: None,
+                allow_effects: vec!["Clock-Now".to_string(), "Read-Env".to_string()],
+                allow_macros: true,
                 dev: true,
                 package: Some("app".to_string()),
                 offline: false,
@@ -2303,21 +2364,35 @@ mod tests {
                 git: Some("https://example.org/net.git".to_string()),
                 rev: None,
                 git_ref: Some("main".to_string()),
+                allow_effects: Vec::new(),
+                allow_macros: false,
                 dev: false,
                 package: None,
                 offline: false,
                 path: package_dir(OsStr::new(".")).unwrap(),
             })
         );
+        assert!(Cli::parse_args(&s(&["add", "x", "--path", "a", "--allow-effect", "bad_name"])).is_err());
         assert!(Cli::parse_args(&s(&["add", "x", "--path", "a", "--git", "https://e.org/a.git"])).is_err());
         assert!(Cli::parse_args(&s(&["add", "x", "--git", "https://e.org/a.git", "--rev", "abc", "--ref", "main"])).is_err());
         assert_eq!(
-            Cli::parse_args(&s(&["update", "util", "--ref=v2", "-p", "app", "./ws"])).unwrap(),
+            Cli::parse_args(&s(&[
+                "update",
+                "util",
+                "--ref=v2",
+                "--accept-effect-changes",
+                "-p",
+                "app",
+                "./ws"
+            ]))
+            .unwrap(),
             Cli::Update(UpdateOpts {
                 dep: Some("util".to_string()),
                 git_ref: Some("v2".to_string()),
                 package: Some("app".to_string()),
                 offline: false,
+                accept_effect_changes: true,
+                cache_dir: None,
                 path: PathBuf::from("./ws"),
             })
         );
@@ -2602,6 +2677,8 @@ mod tests {
                 git_ref: None,
                 package: None,
                 offline: false,
+                accept_effect_changes: false,
+                cache_dir: None,
                 path: PathBuf::from("./ws"),
             })
         );
@@ -3130,5 +3207,80 @@ mod tests {
             "unexpected error: {}",
             sb_cache
         );
+    }
+
+    #[test]
+    fn parse_fetch_lock_and_update_cache_dir_flags() {
+        assert_eq!(
+            Cli::parse_args(&s(&[
+                "fetch",
+                "--locked",
+                "--cache-dir",
+                "/tmp/kk-fetch-cache",
+                "pkg"
+            ]))
+            .unwrap(),
+            Cli::Fetch(FetchOpts {
+                path: PathBuf::from("pkg"),
+                locked: true,
+                offline: false,
+                cache_dir: Some(PathBuf::from("/tmp/kk-fetch-cache")),
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["fetch", "--cache-dir=/tmp/kk-fetch-eq", "pkg"])).unwrap(),
+            Cli::Fetch(FetchOpts {
+                path: PathBuf::from("pkg"),
+                locked: false,
+                offline: false,
+                cache_dir: Some(PathBuf::from("/tmp/kk-fetch-eq")),
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["lock", "--offline", "--cache-dir=/tmp/kk-lock", "pkg"]))
+                .unwrap(),
+            Cli::Lock(LockOpts {
+                path: PathBuf::from("pkg"),
+                offline: true,
+                cache_dir: Some(PathBuf::from("/tmp/kk-lock")),
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&[
+                "update",
+                "util",
+                "--cache-dir",
+                "/tmp/kk-update",
+                "./ws"
+            ]))
+            .unwrap(),
+            Cli::Update(UpdateOpts {
+                dep: Some("util".to_string()),
+                git_ref: None,
+                package: None,
+                offline: false,
+                accept_effect_changes: false,
+                cache_dir: Some(PathBuf::from("/tmp/kk-update")),
+                path: PathBuf::from("./ws"),
+            })
+        );
+        for cmd in ["fetch", "lock", "update"] {
+            assert!(
+                Cli::parse_args(&s(&[cmd, "--cache-dir", "../escape"])).is_err(),
+                "`kk {} --cache-dir ../escape` must fail",
+                cmd
+            );
+            assert!(
+                Cli::parse_args(&s(&[cmd, "--cache-dir="])).is_err(),
+                "`kk {} --cache-dir=` must fail",
+                cmd
+            );
+            assert!(
+                Cli::parse_args(&s(&[cmd, "--cache-dir", "/tmp/a", "--cache-dir", "/tmp/b"]))
+                    .is_err(),
+                "duplicate `--cache-dir` on `kk {}` must fail",
+                cmd
+            );
+        }
     }
 }

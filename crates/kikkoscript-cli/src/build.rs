@@ -10,6 +10,7 @@ use kikkoscript::{
     common::{
         bytecode::MAX_BYTECODE_BYTES,
         sha256::{ct_eq, Sha256},
+        EffectTag,
     },
     host::validate_temp_base_dir,
     ii::{self, IIValue},
@@ -18,7 +19,7 @@ use kikkoscript::{
 };
 
 use crate::{
-    cache::PersistentCache,
+    cache::{CheckCacheEntry, PersistentCache},
     cli::{
         parse_named_dir, validate_cli_exec_program, validate_exec_env_key, BuildMode, BuildOpts,
         BuildProfile, MAX_CLI_IO_BYTES,
@@ -587,6 +588,28 @@ impl BuildCapabilities {
                     "`--exec-timeout-ms` must be between 1 and {}",
                     i64::MAX
                 ));
+            }
+        }
+        // `--profile pure` / `--profile sandbox` strictly clamps all resource
+        // ceilings to the sandbox maxima, matching `kk run --sandbox`.
+        if self.profile == BuildProfile::Pure {
+            self.step_budget = Some(
+                self.step_budget
+                    .unwrap_or(PURE_DEFAULT_STEP_BUDGET)
+                    .min(PURE_DEFAULT_STEP_BUDGET),
+            );
+            self.memory_budget = Some(
+                self.memory_budget
+                    .unwrap_or(kikkoscript::SANDBOX_MEMORY_BUDGET)
+                    .min(kikkoscript::SANDBOX_MEMORY_BUDGET),
+            );
+            self.max_frames = Some(
+                self.max_frames
+                    .unwrap_or(SANDBOX_MAX_FRAMES)
+                    .min(SANDBOX_MAX_FRAMES),
+            );
+            if let Some(bytes) = self.max_io_bytes {
+                self.max_io_bytes = Some(bytes.min(SANDBOX_MAX_READ_BYTES));
             }
         }
         Ok(())
@@ -1177,18 +1200,38 @@ fn configure_host_for_caps<'a>(
     stderr: &'a mut dyn io::Write,
     stdin_reader: &'a mut dyn io::BufRead,
 ) -> Result<Host<'a>, String> {
-    let max_io = caps.max_io_bytes.unwrap_or(SANDBOX_MAX_READ_BYTES);
+    let max_io = if caps.profile == BuildProfile::Pure {
+        caps.max_io_bytes
+            .unwrap_or(SANDBOX_MAX_READ_BYTES)
+            .min(SANDBOX_MAX_READ_BYTES)
+    } else {
+        caps.max_io_bytes.unwrap_or(SANDBOX_MAX_READ_BYTES)
+    };
     let mut host = if caps.profile == BuildProfile::Pure {
-        Host::sandbox(caps.step_budget.unwrap_or(PURE_DEFAULT_STEP_BUDGET)).with_macros(false)
+        let steps = caps
+            .step_budget
+            .unwrap_or(PURE_DEFAULT_STEP_BUDGET)
+            .min(PURE_DEFAULT_STEP_BUDGET);
+        Host::sandbox(steps).with_macros(false)
     } else {
         Host::new()
     };
 
     if let Some(steps) = caps.step_budget {
-        host = host.with_step_budget(steps);
+        let effective = if caps.profile == BuildProfile::Pure {
+            steps.min(PURE_DEFAULT_STEP_BUDGET)
+        } else {
+            steps
+        };
+        host = host.with_step_budget(effective);
     }
     if let Some(mem) = caps.memory_budget {
-        host = host.with_memory_budget(mem);
+        let effective = if caps.profile == BuildProfile::Pure {
+            mem.min(kikkoscript::SANDBOX_MEMORY_BUDGET)
+        } else {
+            mem
+        };
+        host = host.with_memory_budget(effective);
     }
     if let Some(frames) = caps.max_frames {
         let effective = if caps.profile == BuildProfile::Pure {
@@ -1482,6 +1525,259 @@ fn effective_manifest_build_cfg(
     }
 }
 
+fn check_single_effect_against_caps(
+    name: &str,
+    caps: &BuildCapabilities,
+    mode: BuildMode,
+) -> Option<String> {
+    match name {
+        // Always installed by `configure_host_for_caps` across all profiles
+        // (`with_stdout`, `with_stderr`, `with_exit`, `with_args`).
+        "Write" | "Show" | "Choice" | "Flush" | "Write-Err" | "Exit" | "Os-Args" => None,
+
+        // Enabled on `cli` and `script`, disabled on `pure`.
+        "Read-Line"
+        | "Read-Stdin"
+        | "Read-Stdin-Bytes"
+        | "Read-Password"
+        | "Read-Password-Secret"
+        | "Is-Tty"
+        | "Os-Pid"
+        | "Os-Cwd"
+        | "Os-Which"
+        | "Os-Uid"
+        | "Os-Umask"
+        | "Csprng-Bytes" => {
+            if caps.profile != BuildProfile::Pure {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is forbidden by `--profile pure` (rebuild with `--profile cli` or `--profile script`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // POSIX terminal/TUI driver.
+        "Term-Enter-Raw"
+        | "Term-Exit-Raw"
+        | "Term-Enter-Alt"
+        | "Term-Exit-Alt"
+        | "Term-Hide-Cursor"
+        | "Term-Show-Cursor"
+        | "Term-Size"
+        | "Term-Write"
+        | "Term-Read-Event" => {
+            if caps.allow_term {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-term` or `[build].allow-term = true` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Wall/monotonic clock & sleep.
+        "Clock-Now" | "Clock-Monotonic" | "Clock-Sleep" => {
+            if caps.allow_clock {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-clock` or `--profile cli`/`script`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Multi-core pure data parallelism (`std.par`).
+        "Par-Map" => {
+            if caps.allow_par {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-par` or `[build].allow-par = true` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Environment variable inspection.
+        "Read-Env" | "Read-All-Env" => {
+            if !caps.allow_env.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-env=KEY` or `[build].allow-env = [\"KEY\"]` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Temporary directory creation & cleanup.
+        "Fs-Mktemp-Dir" | "Dir-Remove-Temp" => {
+            if caps.allow_mktemp {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-mktemp` or `--profile script`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Named directory capability lookup & enumeration.
+        "Dir-Lookup" | "Dir-Caps" => {
+            if caps.allow_ro_dir || caps.allow_rw_dir {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-ro-dir` or `--allow-rw-dir`, or `[build].allow-ro-dir`/`allow-rw-dir` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Read-only jailed directory operations (available via ro-dir, rw-dir, or mktemp).
+        "Dir-Read-File"
+        | "Dir-Read-Bytes"
+        | "Dir-Lstat"
+        | "Dir-List"
+        | "Dir-Path-Query"
+        | "Dir-Readlink"
+        | "Dir-Open-Sub"
+        | "Dir-Downgrade-Ro"
+        | "Dir-Stat"
+        | "Dir-Walk-Entries"
+        | "Dir-Sha256-Hex"
+        | "Dir-Sha256-Bytes" => {
+            if caps.allow_ro_dir || caps.allow_rw_dir || caps.allow_mktemp {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-ro-dir`, `--allow-rw-dir`, or `--allow-mktemp`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Mutating jailed directory operations (available via rw-dir or mktemp).
+        "Dir-Write-Bytes"
+        | "Dir-Write-Bytes-Sync"
+        | "Dir-Mkdir"
+        | "Dir-Mkdir-All"
+        | "Dir-Chmod"
+        | "Dir-Remove"
+        | "Dir-Remove-All"
+        | "Dir-Symlink"
+        | "Dir-Rename" => {
+            if caps.allow_rw_dir || caps.allow_mktemp {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-rw-dir` or `--allow-mktemp`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Subprocess execution effects.
+        "Exec-Shell" => {
+            if caps.allow_shell {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-shell` or `[build].allow-shell = true` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+        "Exec" | "Exec-Proc" | "Exec-Proc-Batch" | "Exec-Proc-Batch-Opts" => {
+            if caps.allow_shell || !caps.allow_exec.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-exec=PROG` or `--allow-shell`, or `[build].allow-exec` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+        "Exec-Interactive" => {
+            if caps.allow_shell || !caps.allow_exec_interactive.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-exec-interactive=PROG` or `--allow-shell`, or `[build].allow-exec-interactive` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Outbound TCP networking.
+        "Tcp-Open" | "Tcp-Write" | "Tcp-Try-Read" | "Tcp-Close" => {
+            if !caps.allow_tcp.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "`{}` is disabled by this build profile (rebuild with `--allow-tcp=HOST:PORT` or `[build].allow-tcp` + `--trust-manifest-caps`, or handle `{}` locally with `on-effect`)",
+                    name, name
+                ))
+            }
+        }
+
+        // Embedder-only (`Read-File`, `Read-Bytes`, `Fs-Lstat`, `Random`, `Log`)
+        // or user-defined custom effects: permitted when building a `.kkb`
+        // bytecode artifact for an external Rust embedder, but rejected when
+        // building a standalone binary or `--emit-rust` wrapper.
+        _ => match mode {
+            BuildMode::Bytecode => None,
+            BuildMode::Standalone | BuildMode::EmitRust => Some(format!(
+                "`{}` has no handler in a standalone binary (handle `{}` locally with `on-effect`, or build with `--bytecode` for a custom Rust Host embedder)",
+                name, name
+            )),
+        },
+    }
+}
+
+fn validate_entry_effect_names_against_caps(
+    effect_names: &[String],
+    caps: &BuildCapabilities,
+    mode: BuildMode,
+) -> Result<(), String> {
+    let mut violations: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for name in effect_names {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        if let Some(msg) = check_single_effect_against_caps(name, caps, mode) {
+            violations.push(msg);
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Static build capability check failed for profile `{}`:\n  - {}",
+            caps.profile_str(),
+            violations.join("\n  - ")
+        ))
+    }
+}
+
+fn validate_entry_effects_against_caps(
+    effects: &BTreeSet<EffectTag>,
+    caps: &BuildCapabilities,
+    mode: BuildMode,
+) -> Result<(), String> {
+    let names: Vec<String> = effects
+        .iter()
+        .filter(|t| !t.is_condition() && !t.is_warning())
+        .map(|t| t.name.clone())
+        .collect();
+    validate_entry_effect_names_against_caps(&names, caps, mode)
+}
+
 fn compile_module_with_optional_cache(
     module: &Module,
     edition: Edition,
@@ -1489,17 +1785,26 @@ fn compile_module_with_optional_cache(
     allow_macros: bool,
     caps: &BuildCapabilities,
     opts: &BuildOpts,
-    lock_root: &Path,
+    cache: Option<&PersistentCache>,
 ) -> Result<HostBytecode, String> {
-    let cache = if caps.profile == BuildProfile::Pure {
-        None
-    } else {
-        crate::cache::resolve_persistent_cache(opts.cache_dir.as_deref(), opts.no_cache, lock_root)?
-    };
     let fp = format!("build:typecheck={};macros={}", typecheck, allow_macros);
     let key = PersistentCache::compute_module_tree_key(module, edition, allow_macros, fp.as_bytes());
-    if let Some(ref cache) = cache {
-        if let Some(cached_bc) = cache.load_bytecode(key, false) {
+    if let Some(cache) = cache {
+        if typecheck {
+            // Require BOTH the cached `.kkb` and the HMAC-authenticated
+            // residual-effects entry so rebuilding with tighter capabilities
+            // always fails closed on a warm cache hit.
+            if let (Some(cached_bc), Some(cached_check)) =
+                (cache.load_bytecode(key, false), cache.load_check(key))
+            {
+                validate_entry_effect_names_against_caps(
+                    &cached_check.unhandled_effects,
+                    caps,
+                    opts.mode,
+                )?;
+                return Ok(cached_bc);
+            }
+        } else if let Some(cached_bc) = cache.load_bytecode(key, false) {
             return Ok(cached_bc);
         }
     }
@@ -1509,13 +1814,37 @@ fn compile_module_with_optional_cache(
         .with_macros(allow_macros)
         .with_edition(edition);
     let mut mod_cache = ModuleCache::new();
-    let bc = host
-        .compile_module_bytecode_with_cache(module, &mut mod_cache)
-        .map_err(|e| e.to_string())?;
-    if let Some(ref cache) = cache {
-        let _ = cache.store_bytecode(key, &bc);
-        let _ = cache.store_module_interfaces(&mod_cache);
-    }
+    let bc = if typecheck {
+        let (bc, effects) = host
+            .compile_module_bytecode_with_cache_and_effects(module, &mut mod_cache)
+            .map_err(|e| e.to_string())?;
+        validate_entry_effects_against_caps(&effects, caps, opts.mode)?;
+        if let Some(cache) = cache {
+            let unhandled_effects: Vec<String> = effects
+                .iter()
+                .filter(|t| !t.is_condition() && !t.is_warning())
+                .map(|t| t.name.clone())
+                .collect();
+            let _ = cache.store_bytecode(key, &bc);
+            let _ = cache.store_check(
+                key,
+                &CheckCacheEntry {
+                    rendered_type: String::new(),
+                    unhandled_effects,
+                    warnings: Vec::new(),
+                },
+            );
+        }
+        bc
+    } else {
+        let bc = host
+            .compile_module_bytecode_with_cache(module, &mut mod_cache)
+            .map_err(|e| e.to_string())?;
+        if let Some(cache) = cache {
+            let _ = cache.store_bytecode(key, &bc);
+        }
+        bc
+    };
     Ok(bc)
 }
 
@@ -1523,8 +1852,8 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
     if opts.no_cache && opts.cache_dir.is_some() {
         return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk build`".to_string());
     }
-    if let Some(ref cache_dir) = opts.cache_dir {
-        crate::cache::validate_cache_dir_flag(cache_dir)?;
+    if !opts.no_cache {
+        crate::cache::resolve_explicit_key_base(opts.cache_dir.as_deref(), true)?;
     }
 
     let is_file = crate::manifest::classify_cli_target_path(&opts.path)?;
@@ -1554,6 +1883,8 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
                 !opts.offline,
                 opts.locked,
                 false,
+                opts.cache_dir.as_deref(),
+                !opts.no_cache,
             )? {
                 let matched_bin_name = {
                     let canon_file = std::fs::canonicalize(&opts.path).ok();
@@ -1572,6 +1903,15 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
                 let caps = BuildCapabilities::resolve(manifest_cfg.as_ref(), opts)?;
                 let allow_macros = caps.profile != BuildProfile::Pure;
                 let bc = if !pkg_ctx.siblings.is_empty() {
+                    let cache = if caps.profile == BuildProfile::Pure {
+                        None
+                    } else {
+                        crate::cache::resolve_persistent_cache(
+                            opts.cache_dir.as_deref(),
+                            opts.no_cache,
+                            &pkg_ctx.ws_ctx.lock_root,
+                        )?
+                    };
                     let module = Module::from_parts(source, pkg_ctx.siblings);
                     compile_module_with_optional_cache(
                         &module,
@@ -1580,14 +1920,22 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
                         allow_macros,
                         &caps,
                         opts,
-                        &pkg_ctx.ws_ctx.lock_root,
+                        cache.as_ref(),
                     )?
                 } else {
                     let host = Host::new()
                         .with_typecheck(typecheck)
                         .with_macros(allow_macros)
                         .with_edition(pkg_ctx.edition);
-                    host.compile_bytecode(source).map_err(|e| e.to_string())?
+                    if typecheck {
+                        let (bc, effects) = host
+                            .compile_bytecode_with_effects(source)
+                            .map_err(|e| e.to_string())?;
+                        validate_entry_effects_against_caps(&effects, &caps, opts.mode)?;
+                        bc
+                    } else {
+                        host.compile_bytecode(source).map_err(|e| e.to_string())?
+                    }
                 };
                 let out_name = matched_bin_name.map(str::to_string).unwrap_or(stem);
                 return Ok((bc, out_name, caps));
@@ -1599,7 +1947,15 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
         let host = Host::new()
             .with_typecheck(typecheck)
             .with_macros(allow_macros);
-        let bc = host.compile_bytecode(source).map_err(|e| e.to_string())?;
+        let bc = if typecheck {
+            let (bc, effects) = host
+                .compile_bytecode_with_effects(source)
+                .map_err(|e| e.to_string())?;
+            validate_entry_effects_against_caps(&effects, &caps, opts.mode)?;
+            bc
+        } else {
+            host.compile_bytecode(source).map_err(|e| e.to_string())?
+        };
         Ok((bc, stem, caps))
     } else {
         let ws_ctx = WorkspaceContext::discover(&opts.path)?;
@@ -1618,12 +1974,23 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
             Some(ed) => Edition::parse(ed).map_err(|e| e.to_string())?,
             None => Edition::default(),
         };
+        let cache = if caps.profile == BuildProfile::Pure {
+            None
+        } else {
+            crate::cache::resolve_persistent_cache(
+                opts.cache_dir.as_deref(),
+                opts.no_cache,
+                &ws_ctx.lock_root,
+            )?
+        };
         let resolve_opts = ResolveOptions {
             lock_root: ws_ctx.lock_root.clone(),
             allow_fetch: !opts.offline,
             locked: opts.locked,
             verify_lock_if_present: true,
             include_dev: target.kind == TargetKind::Example,
+            cache_dir: opts.cache_dir.clone(),
+            allow_env_cache_dir: !opts.no_cache,
         };
         let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
         let bc = compile_module_with_optional_cache(
@@ -1633,7 +2000,7 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
             allow_macros,
             &caps,
             opts,
-            &ws_ctx.lock_root,
+            cache.as_ref(),
         )?;
 
         let name = if target.name.is_empty() {
@@ -1671,7 +2038,13 @@ fn rust_string_literal(s: &str) -> String {
 
 fn render_rust_wrapper(kkb_bytes: &[u8], caps: &BuildCapabilities) -> String {
     let mut out = String::with_capacity(kkb_bytes.len() * 5 + 4096);
-    let max_io = caps.max_io_bytes.unwrap_or(SANDBOX_MAX_READ_BYTES);
+    let max_io = if caps.profile == BuildProfile::Pure {
+        caps.max_io_bytes
+            .unwrap_or(SANDBOX_MAX_READ_BYTES)
+            .min(SANDBOX_MAX_READ_BYTES)
+    } else {
+        caps.max_io_bytes.unwrap_or(SANDBOX_MAX_READ_BYTES)
+    };
     let has_dir_caps = caps.allow_ro_dir || caps.allow_rw_dir;
     let has_exec = !caps.allow_exec.is_empty() || !caps.allow_exec_interactive.is_empty();
     let needs_stdin = caps.profile != BuildProfile::Pure;
@@ -2008,7 +2381,10 @@ fn peel_dir_caps(
         out.push_str("    let mut stdin_reader = PerCallStdin::new();\n");
     }
     if caps.profile == BuildProfile::Pure {
-        let steps = caps.step_budget.unwrap_or(PURE_DEFAULT_STEP_BUDGET);
+        let steps = caps
+            .step_budget
+            .unwrap_or(PURE_DEFAULT_STEP_BUDGET)
+            .min(PURE_DEFAULT_STEP_BUDGET);
         out.push_str(&format!(
             "    let mut host = Host::sandbox({}).with_macros(false)\n",
             steps
@@ -2020,7 +2396,12 @@ fn peel_dir_caps(
         }
     }
     if let Some(mem) = caps.memory_budget {
-        out.push_str(&format!("        .with_memory_budget({})\n", mem));
+        let effective = if caps.profile == BuildProfile::Pure {
+            mem.min(kikkoscript::SANDBOX_MEMORY_BUDGET)
+        } else {
+            mem
+        };
+        out.push_str(&format!("        .with_memory_budget({})\n", effective));
     }
     if let Some(frames) = caps.max_frames {
         let effective = if caps.profile == BuildProfile::Pure {
@@ -2988,5 +3369,116 @@ path = "src/bin/defaulted.kk"
             "forbid_shell_with_message must be emitted AFTER with_exec_proc_allowlist:\n{}",
             rendered
         );
+    }
+
+    #[test]
+    fn pure_profile_clamps_cli_and_trailer_budgets_and_static_effect_crosscheck_matches_host() {
+        // 1. CLI flags attempting to raise pure budgets above sandbox ceilings are clamped.
+        let opts = BuildOpts {
+            profile: Some(BuildProfile::Pure),
+            step_budget: Some(999_999_999),
+            memory_budget: Some(999_999_999),
+            max_frames: Some(999_999),
+            max_io_bytes: Some(99_999_999),
+            ..BuildOpts::default()
+        };
+        let caps = BuildCapabilities::resolve(None, &opts).expect("resolve pure caps");
+        assert_eq!(caps.step_budget, Some(PURE_DEFAULT_STEP_BUDGET));
+        assert_eq!(caps.memory_budget, Some(kikkoscript::SANDBOX_MEMORY_BUDGET));
+        assert_eq!(caps.max_frames, Some(SANDBOX_MAX_FRAMES));
+        assert_eq!(caps.max_io_bytes, Some(SANDBOX_MAX_READ_BYTES));
+
+        // Lowering budgets below sandbox ceilings is preserved.
+        let lower_opts = BuildOpts {
+            profile: Some(BuildProfile::Pure),
+            step_budget: Some(500),
+            memory_budget: Some(65_536),
+            max_frames: Some(16),
+            max_io_bytes: Some(1024),
+            ..BuildOpts::default()
+        };
+        let lower_caps = BuildCapabilities::resolve(None, &lower_opts).expect("resolve lower pure");
+        assert_eq!(lower_caps.step_budget, Some(500));
+        assert_eq!(lower_caps.memory_budget, Some(65_536));
+        assert_eq!(lower_caps.max_frames, Some(16));
+        assert_eq!(lower_caps.max_io_bytes, Some(1024));
+
+        // 2. Static effect cross-check matches profile grants across modes.
+        let cli_caps = BuildCapabilities::for_profile(BuildProfile::Cli);
+        assert!(validate_entry_effect_names_against_caps(
+            &["Write".into(), "Os-Args".into(), "Clock-Now".into(), "Csprng-Bytes".into()],
+            &cli_caps,
+            BuildMode::Standalone,
+        )
+        .is_ok());
+        assert!(validate_entry_effect_names_against_caps(
+            &["Exec-Shell".into()],
+            &cli_caps,
+            BuildMode::Standalone,
+        )
+        .is_err());
+        assert!(validate_entry_effect_names_against_caps(
+            &["Read-Env".into()],
+            &cli_caps,
+            BuildMode::Standalone,
+        )
+        .is_err());
+        assert!(validate_entry_effect_names_against_caps(
+            &["My-Custom-Effect".into()],
+            &cli_caps,
+            BuildMode::Standalone,
+        )
+        .is_err());
+        assert!(validate_entry_effect_names_against_caps(
+            &["My-Custom-Effect".into()],
+            &cli_caps,
+            BuildMode::Bytecode,
+        )
+        .is_ok());
+
+        let pure_caps = BuildCapabilities::for_profile(BuildProfile::Pure);
+        for forbidden in ["Read-Line", "Os-Pid", "Csprng-Bytes", "Clock-Now", "Exec-Shell"] {
+            assert!(
+                validate_entry_effect_names_against_caps(
+                    &[forbidden.to_string()],
+                    &pure_caps,
+                    BuildMode::Standalone,
+                )
+                .is_err(),
+                "pure profile must statically reject {}",
+                forbidden
+            );
+        }
+
+        // Retired effect aliases (`Read-Environ`, `Dir-Walk`) are not handled at
+        // runtime by standalone binaries even when env/dir caps are granted, so
+        // user-declared effects with those names must fail static validation.
+        let mut granted_caps = BuildCapabilities::for_profile(BuildProfile::Cli);
+        granted_caps.allow_env = vec!["APP_KEY".to_string()];
+        granted_caps.allow_ro_dir = true;
+        granted_caps.allow_rw_dir = true;
+        for stale in ["Read-Environ", "Dir-Walk"] {
+            for mode in [BuildMode::Standalone, BuildMode::EmitRust] {
+                let err = validate_entry_effect_names_against_caps(
+                    &[stale.to_string()],
+                    &granted_caps,
+                    mode,
+                )
+                .expect_err("stale alias must be rejected as unhandled effect");
+                assert!(
+                    err.contains("has no handler in a standalone binary"),
+                    "unexpected error for {}: {}",
+                    stale,
+                    err
+                );
+            }
+        }
+        // Current canonical names still pass when granted.
+        assert!(validate_entry_effect_names_against_caps(
+            &["Read-All-Env".into(), "Dir-Walk-Entries".into()],
+            &granted_caps,
+            BuildMode::Standalone,
+        )
+        .is_ok());
     }
 }

@@ -8,7 +8,7 @@
 
 use std.concurrency.{ scope, fork, await, yield }
 use std.json.{ stringify }
-use std.net.{ Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close }
+use std.net.{ Tcp-Open, Tcp-Close, tcp-write-str, tcp-try-read-str }
 use std.os.{ clock-monotonic }
 
 record Health-Result = {
@@ -22,8 +22,8 @@ read-response = s sock acc attempts ->
     if attempts <= 0 do
         if str-len acc > 0 do acc else "timeout" end
     else
-        match Tcp-Try-Read (Tcp-Read-Req { handle = sock, max-bytes = 512 }) do
-            | Tcp-Data chunk -> do
+        match tcp-try-read-str sock 512 do
+            | Tcp-Str-Data chunk -> do
                 next = acc ~ chunk
                 if str-contains "\n" next do
                     next
@@ -31,9 +31,9 @@ read-response = s sock acc attempts ->
                     read-response s sock next (attempts - 1)
                 end
             end
-            | Tcp-Eof -> acc
-            | Tcp-Err msg -> "err:" ~ msg
-            | Tcp-Would-Block -> do
+            | Tcp-Str-Eof -> acc
+            | Tcp-Str-Err msg -> "err:" ~ msg
+            | Tcp-Str-Would-Block -> do
                 yield s
                 read-response s sock acc (attempts - 1)
             end
@@ -51,7 +51,7 @@ probe-endpoint = s target -> do
         }
         | Ok sock -> do
             defer do Tcp-Close sock end
-            _ = Tcp-Write (Tcp-Write-Req { handle = sock, data = "PING ${target.name}\n" })
+            _ = tcp-write-str sock "PING ${target.name}\n"
             body = read-response s sock "" 64
             Health-Result {
                 name = target.name,

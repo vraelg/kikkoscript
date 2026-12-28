@@ -320,13 +320,52 @@ pub fn verify_relative_path_no_symlinks(anchor: &Path, rel_path: &Path) -> Resul
 pub enum DependencySpec {
     /// Local path dependency relative to the package directory:
     /// `math-lib = { path = "../math-lib" }`
-    Path { path: String },
+    /// `net-lib = { path = "../net-lib", allow-effects = ["Tcp-Open"] }`
+    /// `dsl-lib = { path = "../dsl-lib", allow-macros = true }`
+    Path {
+        path: String,
+        allow_effects: Vec<String>,
+        allow_macros: bool,
+    },
     /// Commit-pinned Git repository dependency (exact 40-hex commit SHA
     /// required for Nix-flake reproducibility):
     /// `util = { git = "https://example.org/util.git", rev = "0123..." }`
-    Git { git: String, rev: String },
+    Git {
+        git: String,
+        rev: String,
+        allow_effects: Vec<String>,
+        allow_macros: bool,
+    },
     /// Unsupported bare registry/version specification (rejected by `validate`).
     Unsupported(String),
+}
+
+impl DependencySpec {
+    /// Returns the explicit effect allowlist granted to this dependency
+    /// (empty slice means strictly pure).
+    pub fn allow_effects(&self) -> &[String] {
+        match self {
+            DependencySpec::Path { allow_effects, .. }
+            | DependencySpec::Git { allow_effects, .. } => allow_effects.as_slice(),
+            DependencySpec::Unsupported(_) => &[],
+        }
+    }
+
+    /// Returns the explicit effect allowlist granted to this dependency as a
+    /// deterministic sorted set.
+    pub fn allow_effects_set(&self) -> BTreeSet<String> {
+        self.allow_effects().iter().cloned().collect()
+    }
+
+    /// Returns `true` when this dependency is explicitly permitted to export
+    /// compile-time hygienic macros (`allow-macros = true`).
+    pub fn allow_macros(&self) -> bool {
+        match self {
+            DependencySpec::Path { allow_macros, .. }
+            | DependencySpec::Git { allow_macros, .. } => *allow_macros,
+            DependencySpec::Unsupported(_) => false,
+        }
+    }
 }
 
 /// Optional `[workspace]` table in `Umibudo.toml`.
@@ -1364,13 +1403,17 @@ impl Manifest {
             };
             let key = raw_key.trim();
             let mut val_owned = raw_val.trim().to_string();
-            if val_owned.starts_with('[') && !has_balanced_toml_brackets(&val_owned) {
-                while idx < raw_lines.len() && !has_balanced_toml_brackets(&val_owned) {
+            if val_owned.starts_with('[') || val_owned.starts_with('{') {
+                let mut delim_state = TomlDelimiterState::default();
+                delim_state.feed(&val_owned);
+                while idx < raw_lines.len() && !delim_state.is_balanced() {
                     let cont = strip_toml_comment(raw_lines[idx]).trim();
                     idx += 1;
                     if !cont.is_empty() {
                         val_owned.push(' ');
                         val_owned.push_str(cont);
+                        delim_state.feed(" ");
+                        delim_state.feed(cont);
                     }
                 }
             }
@@ -2307,18 +2350,47 @@ pub fn select_run_target(
     ))
 }
 
+fn format_dep_caps_suffix(allow_effects: &[String], allow_macros: bool) -> String {
+    let mut suffix = String::new();
+    if !allow_effects.is_empty() {
+        let mut sorted = allow_effects.to_vec();
+        sorted.sort();
+        let items: Vec<String> = sorted.iter().map(|e| toml_quote(e)).collect();
+        suffix.push_str(&format!(", allow-effects = [{}]", items.join(", ")));
+    }
+    if allow_macros {
+        suffix.push_str(", allow-macros = true");
+    }
+    suffix
+}
+
 fn render_dep_table(out: &mut String, deps: &BTreeMap<String, DependencySpec>) {
     for (k, spec) in deps {
         match spec {
-            DependencySpec::Path { path } => {
-                out.push_str(&format!("{} = {{ path = {} }}\n", k, toml_quote(path)));
-            }
-            DependencySpec::Git { git, rev } => {
+            DependencySpec::Path {
+                path,
+                allow_effects,
+                allow_macros,
+            } => {
                 out.push_str(&format!(
-                    "{} = {{ git = {}, rev = {} }}\n",
+                    "{} = {{ path = {}{} }}\n",
+                    k,
+                    toml_quote(path),
+                    format_dep_caps_suffix(allow_effects, *allow_macros)
+                ));
+            }
+            DependencySpec::Git {
+                git,
+                rev,
+                allow_effects,
+                allow_macros,
+            } => {
+                out.push_str(&format!(
+                    "{} = {{ git = {}, rev = {}{} }}\n",
                     k,
                     toml_quote(git),
-                    toml_quote(rev)
+                    toml_quote(rev),
+                    format_dep_caps_suffix(allow_effects, *allow_macros)
                 ));
             }
             DependencySpec::Unsupported(raw) => {
@@ -2341,15 +2413,25 @@ fn validate_dep_map(
             ));
         }
         match spec {
-            DependencySpec::Path { path } => {
+            DependencySpec::Path {
+                path,
+                allow_effects,
+                ..
+            } => {
                 if path.trim().is_empty() || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
                     return Err(format!(
                         "Dependency `{}` has an empty or control-character `path` in manifest",
                         dep_name
                     ));
                 }
+                validate_allow_effects(pkg_name, dep_name, allow_effects)?;
             }
-            DependencySpec::Git { git, rev } => {
+            DependencySpec::Git {
+                git,
+                rev,
+                allow_effects,
+                ..
+            } => {
                 validate_git_url(git, true).map_err(|reason| {
                     format!(
                         "Dependency `{}` has an invalid `git` URL `{}`: {}",
@@ -2362,6 +2444,7 @@ fn validate_dep_map(
                         dep_name, rev
                     ));
                 }
+                validate_allow_effects(pkg_name, dep_name, allow_effects)?;
             }
             DependencySpec::Unsupported(raw) => {
                 return Err(format!(
@@ -2369,6 +2452,29 @@ fn validate_dep_map(
                     dep_name, raw
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_allow_effects(
+    pkg_name: &str,
+    dep_name: &str,
+    allow_effects: &[String],
+) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for eff in allow_effects {
+        if !is_valid_effect_name(eff) {
+            return Err(format!(
+                "Invalid effect name `{}` in `allow-effects` for dependency `{}` of `{}` (expected uppercase Title-Kebab e.g. `Clock-Now`)",
+                eff, dep_name, pkg_name
+            ));
+        }
+        if !seen.insert(eff.as_str()) {
+            return Err(format!(
+                "Duplicate effect name `{}` in `allow-effects` for dependency `{}` of `{}`",
+                eff, dep_name, pkg_name
+            ));
         }
     }
     Ok(())
@@ -2451,7 +2557,7 @@ fn is_valid_rust_crate_name(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn is_valid_effect_name(s: &str) -> bool {
+pub fn is_valid_effect_name(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -2489,35 +2595,47 @@ pub fn verify_no_symlink_components_under(base: &Path, target: &Path) -> Result<
     Ok(())
 }
 
-fn has_balanced_toml_brackets(s: &str) -> bool {
-    let mut depth = 0i32;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in s.chars() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '[' => depth += 1,
-                ']' => depth -= 1,
-                _ => {}
+#[derive(Default)]
+struct TomlDelimiterState {
+    bracket_depth: i32,
+    brace_depth: i32,
+    in_double: bool,
+    in_single: bool,
+    escaped: bool,
+}
+
+impl TomlDelimiterState {
+    fn feed(&mut self, s: &str) {
+        for ch in s.chars() {
+            if self.in_double {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == '"' {
+                    self.in_double = false;
+                }
+            } else if self.in_single {
+                if ch == '\'' {
+                    self.in_single = false;
+                }
+            } else {
+                match ch {
+                    '"' => self.in_double = true,
+                    '\'' => self.in_single = true,
+                    '[' => self.bracket_depth += 1,
+                    ']' => self.bracket_depth -= 1,
+                    '{' => self.brace_depth += 1,
+                    '}' => self.brace_depth -= 1,
+                    _ => {}
+                }
             }
         }
     }
-    !in_double && !in_single && depth <= 0
+
+    fn is_balanced(&self) -> bool {
+        !self.in_double && !self.in_single && self.bracket_depth <= 0 && self.brace_depth <= 0
+    }
 }
 
 pub fn validate_host_port_entry(raw: &str) -> Result<(String, u16), String> {
@@ -2729,13 +2847,23 @@ fn parse_toml_string_array(val: &str, line_no: usize) -> Result<Vec<String>, Str
             cur.push(ch);
         } else if ch == ',' {
             let trimmed = cur.trim();
-            if !trimmed.is_empty() {
-                items.push(parse_toml_string(trimmed, line_no)?);
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "Could not parse manifest file: empty array element on line {}",
+                    line_no
+                ));
             }
+            items.push(parse_toml_string(trimmed, line_no)?);
             cur.clear();
         } else {
             cur.push(ch);
         }
+    }
+    if in_double || in_single {
+        return Err(format!(
+            "Could not parse manifest file: unterminated string in array on line {}",
+            line_no
+        ));
     }
     let trimmed = cur.trim();
     if !trimmed.is_empty() {
@@ -2870,10 +2998,15 @@ fn parse_dependency_spec(name: &str, val: &str, line_no: usize) -> Result<Depend
     }
     let inner = val[1..val.len() - 1].trim();
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut allow_effects: Option<Vec<String>> = None;
+    let mut allow_macros: Option<bool> = None;
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut cur = String::new();
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut parts: Vec<String> = Vec::new();
     for ch in inner.chars() {
         if in_double {
@@ -2896,7 +3029,19 @@ fn parse_dependency_spec(name: &str, val: &str, line_no: usize) -> Result<Depend
         } else if ch == '\'' {
             in_single = true;
             cur.push(ch);
-        } else if ch == ',' {
+        } else if ch == '[' {
+            bracket_depth += 1;
+            cur.push(ch);
+        } else if ch == ']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            cur.push(ch);
+        } else if ch == '{' {
+            brace_depth += 1;
+            cur.push(ch);
+        } else if ch == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            cur.push(ch);
+        } else if ch == ',' && bracket_depth == 0 && brace_depth == 0 {
             let trimmed = cur.trim();
             if !trimmed.is_empty() {
                 parts.push(trimmed.to_string());
@@ -2906,6 +3051,12 @@ fn parse_dependency_spec(name: &str, val: &str, line_no: usize) -> Result<Depend
             cur.push(ch);
         }
     }
+    if in_double || in_single || bracket_depth != 0 || brace_depth != 0 {
+        return Err(format!(
+            "Could not parse dependency `{}` on line {}: unclosed string, array, or inline table",
+            name, line_no
+        ));
+    }
     let trimmed = cur.trim();
     if !trimmed.is_empty() {
         parts.push(trimmed.to_string());
@@ -2914,42 +3065,61 @@ fn parse_dependency_spec(name: &str, val: &str, line_no: usize) -> Result<Depend
     for part in parts {
         let Some((k, v)) = part.split_once('=') else {
             return Err(format!(
-                "Could not parse dependency `{}` on line {}: expected `key = \"value\"` inside inline table",
+                "Could not parse dependency `{}` on line {}: expected `key = value` inside inline table",
                 name, line_no
             ));
         };
         let key = k.trim();
-        let sval = parse_toml_string(v.trim(), line_no)?;
-        if fields.insert(key.to_string(), sval).is_some() {
+        if !seen_keys.insert(key.to_string()) {
             return Err(format!(
                 "Duplicate key `{}` in dependency `{}` on line {}",
                 key, name, line_no
             ));
         }
-    }
-
-    for key in fields.keys() {
-        if matches!(key.as_str(), "branch" | "tag") {
+        if matches!(key, "branch" | "tag") {
             return Err(format!(
                 "Dependency `{}` on line {} uses floating git ref `{}`; Umibudo requires an exact 40-character commit SHA `rev` for reproducibility",
                 name, line_no, key
             ));
         }
-        if !matches!(key.as_str(), "path" | "git" | "rev") {
-            return Err(format!(
-                "Unknown dependency key `{}` in `{}` on line {}",
-                key, name, line_no
-            ));
+        match key {
+            "path" | "git" | "rev" => {
+                let sval = parse_toml_string(v.trim(), line_no)?;
+                fields.insert(key.to_string(), sval);
+            }
+            "allow-effects" => {
+                allow_effects = Some(parse_toml_string_array(v.trim(), line_no)?);
+            }
+            "allow-macros" => {
+                allow_macros = Some(parse_toml_bool(v.trim(), line_no)?);
+            }
+            other => {
+                return Err(format!(
+                    "Unknown dependency key `{}` in `{}` on line {}",
+                    other, name, line_no
+                ));
+            }
         }
     }
 
     let path = fields.remove("path");
     let git = fields.remove("git");
     let rev = fields.remove("rev");
+    let allow_effects = allow_effects.unwrap_or_default();
+    let allow_macros = allow_macros.unwrap_or(false);
 
     match (path, git, rev) {
-        (Some(p), None, None) => Ok(DependencySpec::Path { path: p }),
-        (None, Some(g), Some(r)) => Ok(DependencySpec::Git { git: g, rev: r }),
+        (Some(p), None, None) => Ok(DependencySpec::Path {
+            path: p,
+            allow_effects,
+            allow_macros,
+        }),
+        (None, Some(g), Some(r)) => Ok(DependencySpec::Git {
+            git: g,
+            rev: r,
+            allow_effects,
+            allow_macros,
+        }),
         (None, Some(_), None) => Err(format!(
             "Git dependency `{}` on line {} is missing required 40-character commit SHA `rev`",
             name, line_no
@@ -3024,6 +3194,8 @@ mod tests {
             "local-math".to_string(),
             DependencySpec::Path {
                 path: "../local-math".to_string(),
+                allow_effects: Vec::new(),
+                allow_macros: false,
             },
         );
         m.dependencies.insert(
@@ -3031,18 +3203,110 @@ mod tests {
             DependencySpec::Git {
                 git: "https://example.org/util.git".to_string(),
                 rev: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                allow_effects: vec!["Clock-Now".to_string(), "Write".to_string()],
+                allow_macros: true,
             },
         );
         m.dev_dependencies.insert(
             "test-helpers".to_string(),
             DependencySpec::Path {
                 path: "../test-helpers".to_string(),
+                allow_effects: Vec::new(),
+                allow_macros: false,
             },
         );
         let rendered = m.to_toml_string();
+        assert!(
+            rendered.contains("local-math = { path = \"../local-math\" }\n"),
+            "empty allow-effects and allow-macros = false must be omitted to stay byte-identical:\n{}",
+            rendered
+        );
+        assert!(
+            rendered.contains("allow-effects = [\"Clock-Now\", \"Write\"], allow-macros = true"),
+            "non-empty allow-effects and allow-macros = true must render deterministically:\n{}",
+            rendered
+        );
         let parsed = Manifest::parse(&rendered).expect("manifest should round-trip");
         assert_eq!(parsed, m);
         parsed.validate().expect("valid manifest");
+    }
+
+    #[test]
+    fn parses_multiline_and_validates_dep_allow_effects() {
+        let src = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+net = {
+    path = "../net",
+    allow-effects = [
+        "Tcp-Open",
+        "Write",
+    ]
+}
+"#;
+        let m = Manifest::parse(src).expect("multiline dependency inline table must parse");
+        m.validate().expect("valid allow-effects must validate");
+        assert_eq!(
+            m.dependencies.get("net").unwrap().allow_effects(),
+            &["Tcp-Open".to_string(), "Write".to_string()]
+        );
+
+        let bad_name = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+net = { path = "../net", allow-effects = ["lowercase-bad"] }
+"#;
+        let err = Manifest::parse(bad_name)
+            .unwrap()
+            .validate()
+            .expect_err("lowercase effect name must fail validation");
+        assert!(err.contains("Invalid effect name"), "got: {}", err);
+
+        let dup = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+net = { path = "../net", allow-effects = ["Write", "Write"] }
+"#;
+        let dup_err = Manifest::parse(dup)
+            .unwrap()
+            .validate()
+            .expect_err("duplicate effect name must fail validation");
+        assert!(dup_err.contains("Duplicate effect name"), "got: {}", dup_err);
+
+        let with_macros = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+dsl = { path = "../dsl", allow-macros = true }
+pure = { path = "../pure", allow-macros = false }
+"#;
+        let parsed_m = Manifest::parse(with_macros).expect("allow-macros booleans must parse");
+        assert!(parsed_m.dependencies.get("dsl").unwrap().allow_macros());
+        assert!(!parsed_m.dependencies.get("pure").unwrap().allow_macros());
+
+        let bad_macros = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+dsl = { path = "../dsl", allow-macros = "yes" }
+"#;
+        assert!(
+            Manifest::parse(bad_macros).is_err(),
+            "non-boolean allow-macros must be rejected"
+        );
     }
 
     #[test]
@@ -3302,6 +3566,46 @@ allow-clock = false
         assert_eq!(
             super::strip_trailing_slashes(Path::new("/tmp/foo///")),
             PathBuf::from("/tmp/foo")
+        );
+    }
+
+    #[test]
+    fn multiline_arrays_with_inline_comments_scale_linearly_and_reject_empty_elements() {
+        let mut src = String::from(
+            "[package]\nname = \"big-arr\"\nversion = \"0.1.0\"\n\n[effects]\nrequires = [ # open\n",
+        );
+        let count = 3_000usize;
+        for i in 0..count {
+            src.push_str(&format!("  \"Eff-{}\", # inline comment {}\n", i, i));
+        }
+        src.push_str("] # close\n");
+
+        let parsed = Manifest::parse(&src).expect("3000-line array with comments must parse");
+        let reqs = &parsed.effects.as_ref().unwrap().requires;
+        assert_eq!(reqs.len(), count);
+        assert_eq!(reqs[0], "Eff-0");
+        assert_eq!(reqs[count - 1], format!("Eff-{}", count - 1));
+
+        // Empty comma-separated elements must be rejected cleanly.
+        for bad in [
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[effects]\nrequires = [\"Read-Env\",, \"Write\"]\n",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[effects]\nrequires = [,]\n",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[effects]\nrequires = [,\"Read-Env\"]\n",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[effects]\nrequires = [\"Read-Env\",,]\n",
+        ] {
+            let err = Manifest::parse(bad)
+                .expect_err("empty comma-separated array element must fail");
+            assert!(err.contains("empty array element"), "got: {}", err);
+        }
+
+        // Valid single trailing comma continues to parse cleanly.
+        let trailing_ok = Manifest::parse(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[effects]\nrequires = [\"Read-Env\",]\n",
+        )
+        .expect("trailing comma must succeed");
+        assert_eq!(
+            trailing_ok.effects.unwrap().requires,
+            vec!["Read-Env".to_string()]
         );
     }
 }

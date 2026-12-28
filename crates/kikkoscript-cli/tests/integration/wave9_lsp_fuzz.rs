@@ -541,17 +541,34 @@ println (option-or "NO-ENV" (env "KK_S6_SECRET"))
     )
     .unwrap();
 
-    // 1. Default `kk build` must NOT inherit `[build]` escalations from `Umibudo.toml`.
+    // 1. Default `kk build` must NOT inherit `[build]` escalations from `Umibudo.toml`,
+    //    failing statically at build time and denying at runtime under `--no-typecheck`.
     let default_bin = dir.join("default-bin");
-    let b_def = r1_kk()
+    let b_def_static = r1_kk()
         .args(["build", "-o"])
         .arg(&default_bin)
         .arg(&pkg)
         .output()
         .unwrap();
     assert!(
+        !b_def_static.status.success(),
+        "S6 default kk build must statically reject manifest-only Exec-Shell / Read-Env"
+    );
+    let b_def_err = String::from_utf8_lossy(&b_def_static.stderr);
+    assert!(
+        b_def_err.contains("Exec-Shell") && b_def_err.contains("Read-Env"),
+        "expected Exec-Shell and Read-Env static diagnostics, got: {}",
+        b_def_err
+    );
+    let b_def = r1_kk()
+        .args(["build", "--no-typecheck", "-o"])
+        .arg(&default_bin)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
         b_def.status.success(),
-        "default build failed: {}",
+        "default --no-typecheck build failed: {}",
         String::from_utf8_lossy(&b_def.stderr)
     );
     let r_def = std::process::Command::new(&default_bin)
@@ -565,8 +582,18 @@ println (option-or "NO-ENV" (env "KK_S6_SECRET"))
 
     // 2. Explicit `--profile=cli` must ALSO ignore manifest `[build]` escalations.
     let cli_bin = dir.join("cli-bin");
-    let b_cli = r1_kk()
+    let b_cli_static = r1_kk()
         .args(["build", "--profile=cli", "-o"])
+        .arg(&cli_bin)
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        !b_cli_static.status.success(),
+        "S6 --profile=cli build must statically reject manifest-only Exec-Shell / Read-Env"
+    );
+    let b_cli = r1_kk()
+        .args(["build", "--no-typecheck", "--profile=cli", "-o"])
         .arg(&cli_bin)
         .arg(&pkg)
         .output()

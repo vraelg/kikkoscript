@@ -6,17 +6,17 @@ use std::{
 
 use kikkoscript::{
     common::effect::{FLUSH_EFFECT_ID, WRITE_ERR_EFFECT_ID},
-    compile_module_with_prelude,
     doctest::{
         format_condition_failure, run_kk_doctests, run_markdown_doctests,
         try_discover_test_functions, DocTestOutcome, DocTestResult,
     },
     json::escape_string as json_escape,
-    kernel, typecheck_module_with_prelude_with_edition, typecheck_with_prelude, Closure, Data,
-    Edition, Fiber, Module, RaisedEffect, ResumeSignal, Session, Source, Step,
+    kernel, typecheck_with_prelude, Closure, Data,
+    Edition, Fiber, Host, Module, RaisedEffect, ResumeSignal, Session, Source, Step,
 };
 
 use crate::{
+    cache::PersistentCache,
     cli::TestOpts,
     deps::ResolveOptions,
     doc::{
@@ -226,7 +226,10 @@ fn run_test_source_filtered(
             }];
         }
     };
-    let any_fn_matches = if discovered_names.is_empty() {
+    let may_have_macro_tests = source.contents.contains("macro");
+    let any_fn_matches = if may_have_macro_tests {
+        true
+    } else if discovered_names.is_empty() {
         matches_filter(label, filter)
     } else {
         discovered_names
@@ -389,6 +392,32 @@ fn run_test_closure(
     outcome_to_case(case_name, outcome)
 }
 
+fn compile_test_module_with_cache(
+    target_mod: &Module,
+    edition: Edition,
+    harness_fp: &str,
+    cache: Option<&PersistentCache>,
+) -> Result<Closure, String> {
+    let key = cache.map(|_| {
+        PersistentCache::compute_module_tree_key(target_mod, edition, true, harness_fp.as_bytes())
+    });
+    if let (Some(c), Some(k)) = (cache, key) {
+        if let Some(bc) = c.load_bytecode(k, false) {
+            return Ok(Closure::wrap(Arc::clone(bc.lambda())));
+        }
+    }
+    let bc = Host::new()
+        .with_typecheck(true)
+        .with_edition(edition)
+        .compile_module_bytecode(target_mod)
+        .map_err(|e| e.to_string())?;
+    if let (Some(c), Some(k)) = (cache, key) {
+        let _ = c.store_bytecode(k, &bc);
+    }
+    Ok(Closure::wrap(Arc::clone(bc.lambda())))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_test_source_with_siblings(
     label: &str,
     source: Arc<Source>,
@@ -396,12 +425,9 @@ fn run_test_source_with_siblings(
     edition: Edition,
     filter: Option<&str>,
     limits: TestLimits,
+    cache: Option<&PersistentCache>,
     filtered_out: &mut usize,
 ) -> Vec<TestCaseResult> {
-    if siblings.is_empty() {
-        return run_test_source_filtered(label, source, filter, limits, filtered_out);
-    }
-
     let test_names = match try_discover_test_functions(&source) {
         Ok(names) => names,
         Err(syntax) => {
@@ -413,6 +439,15 @@ fn run_test_source_with_siblings(
             }];
         }
     };
+
+    // Preserve `Session` evaluation for sibling-free test files that may
+    // synthesize `test-*` functions via user macros (even when regular `test-*`
+    // functions are also present), or when caching is off and there are no siblings.
+    let may_have_macro_tests = source.contents.contains("macro");
+    if siblings.is_empty() && (cache.is_none() || may_have_macro_tests) {
+        return run_test_source_filtered(label, source, filter, limits, filtered_out);
+    }
+
     let any_fn_matches = if test_names.is_empty() {
         matches_filter(label, filter)
     } else {
@@ -425,27 +460,23 @@ fn run_test_source_with_siblings(
     if !any_fn_matches {
         *filtered_out += test_names.len().max(1);
     } else {
-        let test_mod = Module::from_parts(Arc::clone(&source), siblings.clone());
-        if let Err(syntax) = typecheck_module_with_prelude_with_edition(&test_mod, edition) {
-            return vec![TestCaseResult {
-                name: label.to_string(),
-                passed: false,
-                ignored: false,
-                detail: Some(syntax.to_string()),
-            }];
-        }
-
         let span = kikkoscript::Span::point(&source, 0);
 
         if test_names.is_empty() {
-            let closure = match compile_module_with_prelude(&test_mod) {
+            let test_mod = Module::from_parts(Arc::clone(&source), siblings);
+            let closure = match compile_test_module_with_cache(
+                &test_mod,
+                edition,
+                "test:v1;harness=",
+                cache,
+            ) {
                 Ok(c) => c,
-                Err(syntax) => {
+                Err(detail) => {
                     return vec![TestCaseResult {
                         name: label.to_string(),
                         passed: false,
                         ignored: false,
-                        detail: Some(syntax.to_string()),
+                        detail: Some(detail),
                     }]
                 }
             };
@@ -460,14 +491,20 @@ fn run_test_source_with_siblings(
             let wrapped_contents = format!("{}\n{}\n", source.contents, tail);
             let wrapped_src = Source::named(&wrapped_contents, &source.path_display());
             let wrapped_mod = Module::from_parts(wrapped_src, siblings);
-            let init_closure = match compile_module_with_prelude(&wrapped_mod) {
+            let harness_fp = format!("test:v1;harness={}", test_names.join(","));
+            let init_closure = match compile_test_module_with_cache(
+                &wrapped_mod,
+                edition,
+                &harness_fp,
+                cache,
+            ) {
                 Ok(c) => c,
-                Err(syntax) => {
+                Err(detail) => {
                     return vec![TestCaseResult {
                         name: label.to_string(),
                         passed: false,
                         ignored: false,
-                        detail: Some(syntax.to_string()),
+                        detail: Some(detail),
                     }]
                 }
             };
@@ -620,8 +657,8 @@ pub fn run_tests_with_opts(
     if opts.no_cache && opts.cache_dir.is_some() {
         return Err("Cannot combine `--cache-dir` with `--no-cache` on `kk test`".to_string());
     }
-    if let Some(ref cache_dir) = opts.cache_dir {
-        crate::cache::validate_cache_dir_flag(cache_dir)?;
+    if !opts.no_cache {
+        crate::cache::resolve_explicit_key_base(opts.cache_dir.as_deref(), true)?;
     }
     let limits = TestLimits::from_opts(opts)?;
 
@@ -661,7 +698,7 @@ pub fn run_tests_with_opts(
             }
         } else {
             let source = crate::manifest::read_source_nofollow_bounded(&clean_path)?;
-            let (edition, siblings) = match discover_single_file_package_context(
+            let (edition, siblings, cache) = match discover_single_file_package_context(
                 &clean_path,
                 &source,
                 None,
@@ -670,9 +707,35 @@ pub fn run_tests_with_opts(
                 !opts.offline,
                 opts.locked,
                 true,
+                opts.cache_dir.as_deref(),
+                !opts.no_cache,
             )? {
-                Some(pkg_ctx) => (pkg_ctx.edition, pkg_ctx.siblings),
-                None => (Edition::default(), Vec::new()),
+                Some(pkg_ctx) => {
+                    let cache = crate::cache::resolve_persistent_cache(
+                        opts.cache_dir.as_deref(),
+                        opts.no_cache,
+                        &pkg_ctx.ws_ctx.lock_root,
+                    )?;
+                    (pkg_ctx.edition, pkg_ctx.siblings, cache)
+                }
+                None => {
+                    let has_explicit_cache = opts.cache_dir.is_some()
+                        || std::env::var_os("KK_CACHE_DIR").is_some_and(|v| !v.is_empty());
+                    let cache = if !opts.no_cache && has_explicit_cache {
+                        let base = clean_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        crate::cache::resolve_persistent_cache(
+                            opts.cache_dir.as_deref(),
+                            false,
+                            base,
+                        )?
+                    } else {
+                        None
+                    };
+                    (Edition::default(), Vec::new(), cache)
+                }
             };
             all_cases.extend(run_test_source_with_siblings(
                 &label,
@@ -681,6 +744,7 @@ pub fn run_tests_with_opts(
                 edition,
                 filter,
                 limits,
+                cache.as_ref(),
                 &mut filtered_out,
             ));
         }
@@ -688,12 +752,19 @@ pub fn run_tests_with_opts(
         match WorkspaceContext::discover(&clean_path) {
             Ok(ws_ctx) => {
                 let members = ws_ctx.select_packages(opts.package.as_deref())?;
+                let cache = crate::cache::resolve_persistent_cache(
+                    opts.cache_dir.as_deref(),
+                    opts.no_cache,
+                    &ws_ctx.lock_root,
+                )?;
                 let resolve_opts = ResolveOptions {
                     lock_root: ws_ctx.lock_root.clone(),
                     allow_fetch: !opts.offline,
                     locked: opts.locked,
                     verify_lock_if_present: true,
                     include_dev: true,
+                    cache_dir: opts.cache_dir.clone(),
+                    allow_env_cache_dir: !opts.no_cache,
                 };
                 let prefix_pkg_name = ws_ctx.is_workspace && members.len() > 1;
 
@@ -762,6 +833,7 @@ pub fn run_tests_with_opts(
                             edition,
                             filter,
                             limits,
+                            cache.as_ref(),
                             &mut filtered_out,
                         ));
                     }
@@ -812,6 +884,17 @@ pub fn run_tests_with_opts(
                 if !test_kk_files.is_empty() || !md_files.is_empty() {
                     found_any_files = true;
                 }
+                let has_explicit_cache = opts.cache_dir.is_some()
+                    || std::env::var_os("KK_CACHE_DIR").is_some_and(|v| !v.is_empty());
+                let dir_cache = if !opts.no_cache && has_explicit_cache {
+                    crate::cache::resolve_persistent_cache(
+                        opts.cache_dir.as_deref(),
+                        false,
+                        &clean_path,
+                    )?
+                } else {
+                    None
+                };
                 for file in test_kk_files {
                     let source = crate::manifest::read_source_nofollow_bounded(&file)?;
                     let label = file
@@ -819,11 +902,14 @@ pub fn run_tests_with_opts(
                         .unwrap_or(&file)
                         .display()
                         .to_string();
-                    all_cases.extend(run_test_source_filtered(
+                    all_cases.extend(run_test_source_with_siblings(
                         &label,
                         source,
+                        Vec::new(),
+                        Edition::default(),
                         filter,
                         limits,
+                        dir_cache.as_ref(),
                         &mut filtered_out,
                     ));
                 }
@@ -1136,6 +1222,117 @@ test-add-ten = () -> assert-eq (add-ten 0) 10
         let missing_err = run_tests(&missing, &mut out)
             .expect_err("nonexistent explicit path must error cleanly");
         assert!(missing_err.contains("does not exist"), "got: {}", missing_err);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mixed_regular_and_macro_synthesized_tests_fail_with_cache_dir_and_no_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_test_mixed_macro_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let cache_dir = base.join("cache");
+        let test_file = base.join("mixed_macro_test.kk");
+        fs::write(
+            &test_file,
+            r#"
+macro def-failing-test = [name] -> quote ($name = () -> assert-eq 1 2)
+
+test-ok = () -> assert-eq 2 2
+def-failing-test test-macro-fail
+"#,
+        )
+        .unwrap();
+
+        // 1. With `--cache-dir` enabled (default caching path), macro-generated
+        //    `test-macro-fail` must NOT be silently skipped even though `test-ok` exists.
+        let mut out_cached = Vec::new();
+        let cached_summary = run_tests_with_opts(
+            &TestOpts {
+                path: test_file.clone(),
+                cache_dir: Some(cache_dir.clone()),
+                no_cache: false,
+                ..TestOpts::default()
+            },
+            &mut out_cached,
+        )
+        .expect("runner should return summary");
+        assert_eq!(
+            cached_summary.passed(),
+            1,
+            "expected test-ok to pass under --cache-dir: {:?}",
+            cached_summary.cases
+        );
+        assert_eq!(
+            cached_summary.failed(),
+            1,
+            "expected macro-generated test-macro-fail to fail under --cache-dir: {:?}",
+            cached_summary.cases
+        );
+        assert!(
+            cached_summary
+                .cases
+                .iter()
+                .any(|c| c.name.ends_with("::test-macro-fail") && !c.passed),
+            "missing failing test-macro-fail case: {:?}",
+            cached_summary.cases
+        );
+
+        // 2. With `--no-cache`, identical result: 1 passed, 1 failed.
+        let mut out_nocache = Vec::new();
+        let nocache_summary = run_tests_with_opts(
+            &TestOpts {
+                path: test_file.clone(),
+                cache_dir: None,
+                no_cache: true,
+                ..TestOpts::default()
+            },
+            &mut out_nocache,
+        )
+        .expect("runner should return summary");
+        assert_eq!(nocache_summary.passed(), 1, "cases: {:?}", nocache_summary.cases);
+        assert_eq!(nocache_summary.failed(), 1, "cases: {:?}", nocache_summary.cases);
+        assert!(
+            nocache_summary
+                .cases
+                .iter()
+                .any(|c| c.name.ends_with("::test-macro-fail") && !c.passed),
+            "missing failing test-macro-fail case under --no-cache: {:?}",
+            nocache_summary.cases
+        );
+
+        // 3. Cached single-pass typecheck still catches type errors in wrapped multi-test files.
+        let bad_file = base.join("bad_cached_test.kk");
+        fs::write(
+            &bad_file,
+            "test-good = () -> assert-eq 1 1\ntest-bad = () -> 1 + \"oops\"\n",
+        )
+        .unwrap();
+        let mut out_bad = Vec::new();
+        let bad_summary = run_tests_with_opts(
+            &TestOpts {
+                path: bad_file,
+                cache_dir: Some(cache_dir),
+                no_cache: false,
+                ..TestOpts::default()
+            },
+            &mut out_bad,
+        )
+        .expect("runner should report type error case");
+        assert_eq!(bad_summary.failed(), 1, "cases: {:?}", bad_summary.cases);
+        assert!(
+            bad_summary.cases[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("Type mismatch"),
+            "expected Type mismatch detail, got: {:?}",
+            bad_summary.cases
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
