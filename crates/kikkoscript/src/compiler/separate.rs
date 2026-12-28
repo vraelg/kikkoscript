@@ -2961,6 +2961,17 @@ impl<'a, 'b> ActiveNominal<'a, 'b> {
         }
         false
     }
+
+    fn contains_any(&self, qname: &str) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.qname == qname {
+                return true;
+            }
+            cur = node.prev;
+        }
+        false
+    }
 }
 
 struct FlatHasFieldsScope<'b> {
@@ -2973,6 +2984,11 @@ enum PortableArgEnv<'a, 'b> {
     Tys(&'b [Ty]),
     Exprs {
         args: &'b [PortableTypeExpr],
+        /// Per-argument flags tracking whether `args[i]` has already been
+        /// visited by a normal walk or eager side-effect scan at this callsite.
+        /// `None` means all `args` were already eagerly scanned before entering
+        /// this transparent alias/contract frame.
+        used: Option<&'b [core::cell::Cell<bool>]>,
         parent: &'b PortableArgEnv<'a, 'b>,
         active: Option<&'b ActiveNominal<'a, 'b>>,
         hf_scope: Option<&'b FlatHasFieldsScope<'b>>,
@@ -3094,11 +3110,12 @@ fn collect_portable_has_fields_acc<'b>(
     }
 }
 
-fn expr_has_shared_or_escaping_var(
+fn scan_hf_field_expr_for_bidirectional(
     expr: &PortableTypeExpr,
+    parent_var: usize,
     min_var: usize,
-    ty_vars: &BTreeSet<usize>,
-    hf_field_counts: &BTreeMap<usize, usize>,
+    acc: &HasFieldsCollectAcc<'_>,
+    rev_edges: &mut BTreeMap<usize, BTreeSet<usize>>,
     steps: &mut usize,
     depth: usize,
 ) -> Result<bool, Syntax> {
@@ -3108,36 +3125,62 @@ fn expr_has_shared_or_escaping_var(
             "Package effect analysis exceeded maximum portable type nesting depth",
         ));
     }
-    let is_shared_or_escaping = |v: usize| -> bool {
-        v >= min_var
-            && (ty_vars.contains(&v) || hf_field_counts.get(&v).copied().unwrap_or(0) >= 2)
+    let check_var = |v: usize, rev_edges: &mut BTreeMap<usize, BTreeSet<usize>>| -> bool {
+        if v < min_var {
+            return false;
+        }
+        if acc.ty_vars.contains(&v)
+            || acc.hf_field_counts.get(&v).copied().unwrap_or(0) >= 2
+            || acc.bidirectional_vars.contains(&v)
+        {
+            return true;
+        }
+        if v != parent_var && acc.map.contains_key(&v) {
+            rev_edges.entry(v).or_default().insert(parent_var);
+        }
+        false
     };
     match expr {
-        PortableTypeExpr::Var(idx) => Ok(is_shared_or_escaping(*idx as usize)),
-        PortableTypeExpr::Function { arg, ret, .. } => Ok(
-            expr_has_shared_or_escaping_var(arg, min_var, ty_vars, hf_field_counts, steps, depth + 1)?
-                || expr_has_shared_or_escaping_var(
-                    ret,
-                    min_var,
-                    ty_vars,
-                    hf_field_counts,
-                    steps,
-                    depth + 1,
-                )?,
-        ),
+        PortableTypeExpr::Var(idx) => Ok(check_var(*idx as usize, rev_edges)),
+        PortableTypeExpr::Function { arg, ret, .. } => Ok(scan_hf_field_expr_for_bidirectional(
+            arg,
+            parent_var,
+            min_var,
+            acc,
+            rev_edges,
+            steps,
+            depth + 1,
+        )? || scan_hf_field_expr_for_bidirectional(
+            ret,
+            parent_var,
+            min_var,
+            acc,
+            rev_edges,
+            steps,
+            depth + 1,
+        )?),
         PortableTypeExpr::Neg(inner) | PortableTypeExpr::List(inner) => {
-            expr_has_shared_or_escaping_var(inner, min_var, ty_vars, hf_field_counts, steps, depth + 1)
+            scan_hf_field_expr_for_bidirectional(
+                inner,
+                parent_var,
+                min_var,
+                acc,
+                rev_edges,
+                steps,
+                depth + 1,
+            )
         }
         PortableTypeExpr::Tuple(xs)
         | PortableTypeExpr::Union(xs)
         | PortableTypeExpr::Intersection(xs)
         | PortableTypeExpr::Named(_, xs) => {
             for x in xs {
-                if expr_has_shared_or_escaping_var(
+                if scan_hf_field_expr_for_bidirectional(
                     x,
+                    parent_var,
                     min_var,
-                    ty_vars,
-                    hf_field_counts,
+                    acc,
+                    rev_edges,
                     steps,
                     depth + 1,
                 )? {
@@ -3148,11 +3191,12 @@ fn expr_has_shared_or_escaping_var(
         }
         PortableTypeExpr::Record { fields, .. } => {
             for (_, fty) in fields {
-                if expr_has_shared_or_escaping_var(
+                if scan_hf_field_expr_for_bidirectional(
                     fty,
+                    parent_var,
                     min_var,
-                    ty_vars,
-                    hf_field_counts,
+                    acc,
+                    rev_edges,
                     steps,
                     depth + 1,
                 )? {
@@ -3170,19 +3214,23 @@ fn expr_has_shared_or_escaping_var(
                 debit_effect_walk_steps(steps)?;
                 for &tv in &c.type_vars {
                     debit_effect_walk_steps(steps)?;
-                    if is_shared_or_escaping(tv as usize) {
+                    if check_var(tv as usize, rev_edges) {
                         return Ok(true);
                     }
                 }
             }
             for hf in has_fields {
                 debit_effect_walk_steps(steps)?;
+                if check_var(hf.var as usize, rev_edges) {
+                    return Ok(true);
+                }
                 for (_, fty) in &hf.fields {
-                    if expr_has_shared_or_escaping_var(
+                    if scan_hf_field_expr_for_bidirectional(
                         fty,
+                        parent_var,
                         min_var,
-                        ty_vars,
-                        hf_field_counts,
+                        acc,
+                        rev_edges,
                         steps,
                         depth + 1,
                     )? {
@@ -3190,7 +3238,15 @@ fn expr_has_shared_or_escaping_var(
                     }
                 }
             }
-            expr_has_shared_or_escaping_var(ty, min_var, ty_vars, hf_field_counts, steps, depth + 1)
+            scan_hf_field_expr_for_bidirectional(
+                ty,
+                parent_var,
+                min_var,
+                acc,
+                rev_edges,
+                steps,
+                depth + 1,
+            )
         }
         PortableTypeExpr::Unit
         | PortableTypeExpr::Int
@@ -3225,6 +3281,8 @@ fn build_flat_has_fields_scope<'b>(
     if acc.map.is_empty() {
         return Ok(None);
     }
+    let mut rev_edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut direct_bidirectional: Vec<usize> = Vec::new();
     for (&var, hfs) in &acc.map {
         debit_effect_walk_steps(steps)?;
         if acc.bidirectional_vars.contains(&var) {
@@ -3243,16 +3301,33 @@ fn build_flat_has_fields_scope<'b>(
         'hf_loop: for hf in hfs {
             debit_effect_walk_steps(steps)?;
             for (_, fty) in &hf.fields {
-                if expr_has_shared_or_escaping_var(
+                if scan_hf_field_expr_for_bidirectional(
                     fty,
+                    var,
                     min_var,
-                    &acc.ty_vars,
-                    &acc.hf_field_counts,
+                    &acc,
+                    &mut rev_edges,
                     steps,
                     depth + 1,
                 )? {
-                    acc.bidirectional_vars.insert(var);
+                    direct_bidirectional.push(var);
                     break 'hf_loop;
+                }
+            }
+        }
+    }
+    for var in direct_bidirectional {
+        debit_effect_walk_steps(steps)?;
+        acc.bidirectional_vars.insert(var);
+    }
+    let mut worklist: Vec<usize> = acc.bidirectional_vars.iter().copied().collect();
+    while let Some(child_var) = worklist.pop() {
+        debit_effect_walk_steps(steps)?;
+        if let Some(parents) = rev_edges.get(&child_var) {
+            for &parent_var in parents {
+                debit_effect_walk_steps(steps)?;
+                if acc.bidirectional_vars.insert(parent_var) {
+                    worklist.push(parent_var);
                 }
             }
         }
@@ -3504,8 +3579,8 @@ fn portable_type_def_param_polarities(
 }
 
 struct SchemeConstraintView<'a> {
-    rc_map: BTreeMap<TyVarId, &'a RecordConstraint>,
-    hom_map: BTreeMap<RowVarId, &'a Ty>,
+    scheme_rc_map: BTreeMap<TyVarId, &'a RecordConstraint>,
+    scheme_hom_map: BTreeMap<RowVarId, &'a Ty>,
     visited_ty_vars: BTreeSet<(TyVarId, bool)>,
     visited_row_vars: BTreeSet<(RowVarId, bool)>,
     visited_hf: BTreeSet<(usize, usize, bool)>,
@@ -3513,47 +3588,31 @@ struct SchemeConstraintView<'a> {
 }
 
 impl<'a> SchemeConstraintView<'a> {
-    fn for_scheme(ifaces: &[&'a ModuleInterface], scheme: &'a Scheme) -> Self {
-        let mut rc_map: BTreeMap<TyVarId, &'a RecordConstraint> = BTreeMap::new();
-        let mut hom_map: BTreeMap<RowVarId, &'a Ty> = BTreeMap::new();
-        for iface in ifaces {
-            for (v, rc) in &iface.free_record_constraints {
-                rc_map.insert(*v, rc);
-            }
-            for (rv, ty) in &iface.free_homogeneous_rows {
-                hom_map.insert(*rv, ty);
-            }
-        }
+    fn for_scheme(scheme: &'a Scheme, steps: &mut usize) -> Result<Self, Syntax> {
+        let mut scheme_rc_map: BTreeMap<TyVarId, &'a RecordConstraint> = BTreeMap::new();
+        let mut scheme_hom_map: BTreeMap<RowVarId, &'a Ty> = BTreeMap::new();
         for (v, rc) in &scheme.record_constraints {
-            rc_map.insert(*v, rc);
+            debit_effect_walk_steps(steps)?;
+            scheme_rc_map.insert(*v, rc);
         }
         for (rv, ty) in &scheme.homogeneous_rows {
-            hom_map.insert(*rv, ty);
+            debit_effect_walk_steps(steps)?;
+            scheme_hom_map.insert(*rv, ty);
         }
-        Self {
-            rc_map,
-            hom_map,
+        Ok(Self {
+            scheme_rc_map,
+            scheme_hom_map,
             visited_ty_vars: BTreeSet::new(),
             visited_row_vars: BTreeSet::new(),
             visited_hf: BTreeSet::new(),
             next_hf_scope_id: 0,
-        }
+        })
     }
 
-    fn empty(ifaces: &[&'a ModuleInterface]) -> Self {
-        let mut rc_map: BTreeMap<TyVarId, &'a RecordConstraint> = BTreeMap::new();
-        let mut hom_map: BTreeMap<RowVarId, &'a Ty> = BTreeMap::new();
-        for iface in ifaces {
-            for (v, rc) in &iface.free_record_constraints {
-                rc_map.insert(*v, rc);
-            }
-            for (rv, ty) in &iface.free_homogeneous_rows {
-                hom_map.insert(*rv, ty);
-            }
-        }
+    fn empty() -> Self {
         Self {
-            rc_map,
-            hom_map,
+            scheme_rc_map: BTreeMap::new(),
+            scheme_hom_map: BTreeMap::new(),
             visited_ty_vars: BTreeSet::new(),
             visited_row_vars: BTreeSet::new(),
             visited_hf: BTreeSet::new(),
@@ -3579,6 +3638,40 @@ struct EffectWalkCtx<'a> {
 impl<'a> EffectWalkCtx<'a> {
     fn debit(&mut self) -> Result<(), Syntax> {
         debit_effect_walk_steps(&mut self.steps)
+    }
+
+    fn lookup_record_constraint(
+        &mut self,
+        sctx: &SchemeConstraintView<'a>,
+        v: &TyVarId,
+    ) -> Result<Option<&'a RecordConstraint>, Syntax> {
+        if let Some(&rc) = sctx.scheme_rc_map.get(v) {
+            return Ok(Some(rc));
+        }
+        for iface in self.iface_stack.iter().rev() {
+            debit_effect_walk_steps(&mut self.steps)?;
+            if let Some(rc) = iface.free_record_constraints.get(v) {
+                return Ok(Some(rc));
+            }
+        }
+        Ok(None)
+    }
+
+    fn lookup_homogeneous_row(
+        &mut self,
+        sctx: &SchemeConstraintView<'a>,
+        rv: &RowVarId,
+    ) -> Result<Option<&'a Ty>, Syntax> {
+        if let Some(&ty) = sctx.scheme_hom_map.get(rv) {
+            return Ok(Some(ty));
+        }
+        for iface in self.iface_stack.iter().rev() {
+            debit_effect_walk_steps(&mut self.steps)?;
+            if let Some(ty) = iface.free_homogeneous_rows.get(rv) {
+                return Ok(Some(ty));
+            }
+        }
+        Ok(None)
     }
 
     fn charge_tag(&mut self, tag: &EffectTag) {
@@ -3647,11 +3740,15 @@ impl<'a> EffectWalkCtx<'a> {
             }
             PortableArgEnv::Exprs {
                 args,
+                used,
                 parent,
                 active: callsite_active,
                 hf_scope: callsite_hf,
             } => {
                 if let Some(arg_expr) = args.get(idx) {
+                    if let Some(flag) = used.and_then(|flags| flags.get(idx)) {
+                        flag.set(true);
+                    }
                     let caller_frame = PortableWalkFrame {
                         env: parent,
                         active: *callsite_active,
@@ -3797,15 +3894,16 @@ impl<'a> EffectWalkCtx<'a> {
             ));
         }
         for scheme in iface.value_schemes.values() {
-            let mut sctx = SchemeConstraintView::for_scheme(&self.iface_stack, scheme);
+            let mut sctx = SchemeConstraintView::for_scheme(scheme, &mut self.steps)?;
             self.walk_ty(&scheme.ty, None, true, &mut sctx, 0)?;
         }
         for impl_def in &iface.trait_exports.impls {
             self.debit()?;
             for tag in &impl_def.effect_tags {
+                self.debit()?;
                 self.charge_tag(tag);
             }
-            let mut sctx = SchemeConstraintView::empty(&self.iface_stack);
+            let mut sctx = SchemeConstraintView::empty();
             let matching_traits: Vec<&'a crate::compiler::interface::PortableTraitDef> = self
                 .trait_defs
                 .get(impl_def.trait_name.as_str())
@@ -3816,6 +3914,7 @@ impl<'a> EffectWalkCtx<'a> {
                 self.walk_ty(&impl_def.target_template, None, false, &mut sctx, 0)?;
             }
             for trait_def in matching_traits {
+                self.debit()?;
                 let target_args: &[Ty] = match trait_def.param_count {
                     0 => &[],
                     1 => core::slice::from_ref(&impl_def.target_template),
@@ -3905,7 +4004,7 @@ impl<'a> EffectWalkCtx<'a> {
             }
             Ty::Var(v) => {
                 if sctx.visited_ty_vars.insert((*v, positive)) {
-                    if let Some(&rc) = sctx.rc_map.get(v) {
+                    if let Some(rc) = self.lookup_record_constraint(sctx, v)? {
                         for fty in rc.fields.values() {
                             self.walk_ty(fty, active, positive, sctx, depth + 1)?;
                         }
@@ -3923,7 +4022,7 @@ impl<'a> EffectWalkCtx<'a> {
                         FieldRow::Empty => break,
                         FieldRow::Var(rv) => {
                             if sctx.visited_row_vars.insert((*rv, positive)) {
-                                if let Some(&hom) = sctx.hom_map.get(rv) {
+                                if let Some(hom) = self.lookup_homogeneous_row(sctx, rv)? {
                                     self.walk_ty(hom, active, positive, sctx, depth + 1)?;
                                 }
                             }
@@ -4188,12 +4287,6 @@ impl<'a> EffectWalkCtx<'a> {
                     }
                     return Ok(());
                 }
-                let child_env = PortableArgEnv::Exprs {
-                    args,
-                    parent: frame.env,
-                    active: frame.active,
-                    hf_scope: frame.hf_scope,
-                };
                 let ambiguous = candidates.len() > 1;
                 for sub_td in candidates {
                     let qname = sub_td.qualified_name();
@@ -4212,6 +4305,15 @@ impl<'a> EffectWalkCtx<'a> {
                             }
                         }
                     } else {
+                        let used_flags: Vec<core::cell::Cell<bool>> =
+                            (0..args.len()).map(|_| core::cell::Cell::new(false)).collect();
+                        let child_env = PortableArgEnv::Exprs {
+                            args,
+                            used: Some(&used_flags),
+                            parent: frame.env,
+                            active: frame.active,
+                            hf_scope: frame.hf_scope,
+                        };
                         let next_active = ActiveNominal {
                             qname,
                             positive,
@@ -4225,6 +4327,17 @@ impl<'a> EffectWalkCtx<'a> {
                             sctx,
                             depth + 1,
                         )?;
+                        for (idx, a) in args.iter().enumerate() {
+                            self.debit()?;
+                            if !used_flags[idx].replace(true) {
+                                self.walk_portable_expr_eager_side_effects(
+                                    a,
+                                    frame,
+                                    sctx,
+                                    depth + 1,
+                                )?;
+                            }
+                        }
                     }
                 }
                 if ambiguous {
@@ -4241,6 +4354,257 @@ impl<'a> EffectWalkCtx<'a> {
             } => {
                 self.walk_portable_constraints(constraints, frame, positive, sctx, depth)?;
                 self.walk_portable_expr(ty, frame, positive, sctx, depth + 1)
+            }
+            PortableTypeExpr::Unit
+            | PortableTypeExpr::Int
+            | PortableTypeExpr::Float
+            | PortableTypeExpr::Bool
+            | PortableTypeExpr::String
+            | PortableTypeExpr::Wildcard
+            | PortableTypeExpr::Never
+            | PortableTypeExpr::LitBool(_)
+            | PortableTypeExpr::LitInt(_)
+            | PortableTypeExpr::LitString(_)
+            | PortableTypeExpr::LitKeyword(_) => Ok(()),
+        }
+    }
+
+    fn walk_portable_expr_eager_side_effects<'b>(
+        &mut self,
+        expr: &'b PortableTypeExpr,
+        frame: PortableWalkFrame<'a, 'b>,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        self.debit()?;
+        if depth > MAX_EFFECT_WALK_DEPTH {
+            return Err(Syntax::error_no_note(
+                "Package effect analysis exceeded maximum portable type nesting depth",
+            ));
+        }
+        match expr {
+            PortableTypeExpr::Var(idx) => {
+                let var = *idx as usize;
+                if let PortableArgEnv::Exprs {
+                    args,
+                    used: Some(flags),
+                    parent,
+                    active: callsite_active,
+                    hf_scope: callsite_hf,
+                } = frame.env
+                {
+                    if let Some(arg_expr) = args.get(var) {
+                        let already = flags.get(var).map(|f| f.replace(true)).unwrap_or(false);
+                        if !already {
+                            let caller_frame = PortableWalkFrame {
+                                env: parent,
+                                active: *callsite_active,
+                                hf_scope: *callsite_hf,
+                            };
+                            self.walk_portable_expr_eager_side_effects(
+                                arg_expr,
+                                caller_frame,
+                                sctx,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                if !constraints.is_empty() {
+                    self.walk_portable_constraints(constraints, frame, true, sctx, depth + 1)?;
+                }
+                if !has_fields.is_empty() {
+                    let mut needs_local_scope = false;
+                    for hf in has_fields {
+                        self.debit()?;
+                        let var = hf.var as usize;
+                        if let Some(scope) = frame.hf_scope.filter(|s| s.map.contains_key(&var)) {
+                            for pol in [true, false] {
+                                if sctx.visited_hf.insert((scope.id, var, pol)) {
+                                    self.debit()?;
+                                    self.walk_portable_var_arg(var, frame, pol, sctx, depth)?;
+                                    if let Some(hfs) = scope.map.get(&var) {
+                                        for shf in hfs {
+                                            self.debit()?;
+                                            for (_, fty) in &shf.fields {
+                                                self.walk_portable_expr(
+                                                    fty,
+                                                    frame,
+                                                    pol,
+                                                    sctx,
+                                                    depth + 1,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            needs_local_scope = true;
+                        }
+                    }
+                    if needs_local_scope {
+                        let scope_id = sctx.next_hf_scope_id;
+                        let cfg = HasFieldsScopeConfig {
+                            param_count: 0,
+                            mark_declared_params_bidirectional: true,
+                        };
+                        let mut local_scope = build_flat_has_fields_scope(
+                            expr,
+                            scope_id,
+                            cfg,
+                            &mut self.steps,
+                            depth + 1,
+                        )?;
+                        if let Some(ref mut scope) = local_scope {
+                            sctx.next_hf_scope_id = sctx.next_hf_scope_id.saturating_add(1);
+                            let vars: Vec<usize> = scope.map.keys().copied().collect();
+                            for v in vars {
+                                self.debit()?;
+                                scope.bidirectional_vars.insert(v);
+                            }
+                        }
+                        let local_frame = PortableWalkFrame {
+                            env: frame.env,
+                            active: frame.active,
+                            hf_scope: local_scope.as_ref(),
+                        };
+                        self.walk_unvisited_has_fields(local_frame, sctx, depth + 1)?;
+                    }
+                    for hf in has_fields {
+                        self.debit()?;
+                        for (_, fty) in &hf.fields {
+                            self.walk_portable_expr_eager_side_effects(
+                                fty,
+                                frame,
+                                sctx,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+                self.walk_portable_expr_eager_side_effects(ty, frame, sctx, depth + 1)
+            }
+            PortableTypeExpr::Named(name, args) => {
+                // Call-by-value scan matching `unify/decls.rs`: eagerly scan
+                // every type argument for unification side effects before
+                // expanding transparent aliases or contracts.
+                for a in args {
+                    self.walk_portable_expr_eager_side_effects(a, frame, sctx, depth + 1)?;
+                }
+                let candidates = self.lookup_nominal_defs(name);
+                if candidates.is_empty() {
+                    if !args.is_empty() && !matches!(name.as_str(), "List" | "Set" | "Map") {
+                        for a in args {
+                            self.walk_portable_expr(a, frame, true, sctx, depth + 1)?;
+                            self.walk_portable_expr(a, frame, false, sctx, depth + 1)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                for sub_td in candidates {
+                    self.debit()?;
+                    let body = match sub_td {
+                        PortableTypeDef::Alias { target, .. } => target,
+                        PortableTypeDef::Contract { base, .. } => base,
+                        PortableTypeDef::Adt(_) | PortableTypeDef::Record(_) => continue,
+                    };
+                    let qname = sub_td.qualified_name();
+                    if frame.active.is_some_and(|node| node.contains_any(qname)) {
+                        if !args.is_empty() {
+                            let polarities = self.cached_param_polarities(sub_td, args.len())?;
+                            for (idx, a) in args.iter().enumerate() {
+                                let (uses_pos, uses_neg) =
+                                    polarities.get(idx).copied().unwrap_or((true, true));
+                                if uses_pos {
+                                    self.walk_portable_expr(a, frame, true, sctx, depth + 1)?;
+                                }
+                                if uses_neg {
+                                    self.walk_portable_expr(a, frame, false, sctx, depth + 1)?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let next_active_pos = ActiveNominal {
+                        qname,
+                        positive: true,
+                        prev: frame.active,
+                    };
+                    let next_active_neg = ActiveNominal {
+                        qname,
+                        positive: false,
+                        prev: Some(&next_active_pos),
+                    };
+                    let scope_id = sctx.next_hf_scope_id;
+                    let cfg = HasFieldsScopeConfig {
+                        param_count: portable_type_def_param_count(sub_td),
+                        mark_declared_params_bidirectional: true,
+                    };
+                    let mut sub_scope = build_flat_has_fields_scope(
+                        body,
+                        scope_id,
+                        cfg,
+                        &mut self.steps,
+                        depth + 1,
+                    )?;
+                    if let Some(ref mut scope) = sub_scope {
+                        sctx.next_hf_scope_id = sctx.next_hf_scope_id.saturating_add(1);
+                        let vars: Vec<usize> = scope.map.keys().copied().collect();
+                        for v in vars {
+                            self.debit()?;
+                            scope.bidirectional_vars.insert(v);
+                        }
+                    }
+                    let sub_env = PortableArgEnv::Exprs {
+                        args,
+                        used: None,
+                        parent: frame.env,
+                        active: frame.active,
+                        hf_scope: frame.hf_scope,
+                    };
+                    let sub_frame = PortableWalkFrame {
+                        env: &sub_env,
+                        active: Some(&next_active_neg),
+                        hf_scope: sub_scope.as_ref(),
+                    };
+                    if sub_scope.is_some() {
+                        self.walk_unvisited_has_fields(sub_frame, sctx, depth + 1)?;
+                    }
+                    self.walk_portable_expr_eager_side_effects(body, sub_frame, sctx, depth + 1)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Function { arg, ret, .. } => {
+                // Intentionally do not charge `effects`: inert phantom function
+                // arguments such as `Phantom[() -> Option[String] can Read-Env]`
+                // carry no unification side effects and must remain pure.
+                self.walk_portable_expr_eager_side_effects(arg, frame, sctx, depth + 1)?;
+                self.walk_portable_expr_eager_side_effects(ret, frame, sctx, depth + 1)
+            }
+            PortableTypeExpr::Neg(inner) | PortableTypeExpr::List(inner) => {
+                self.walk_portable_expr_eager_side_effects(inner, frame, sctx, depth + 1)
+            }
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    self.walk_portable_expr_eager_side_effects(x, frame, sctx, depth + 1)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fty) in fields {
+                    self.walk_portable_expr_eager_side_effects(fty, frame, sctx, depth + 1)?;
+                }
+                Ok(())
             }
             PortableTypeExpr::Unit
             | PortableTypeExpr::Int
@@ -5828,7 +6192,7 @@ type Boxed = | Mk-Box Pos
             steps: 1000,
         };
         let empty_env = PortableArgEnv::Tys(&[]);
-        let mut empty_sctx = SchemeConstraintView::empty(&[]);
+        let mut empty_sctx = SchemeConstraintView::empty();
         walk_ctx
             .walk_portable_type_def(&wide_nullary_td, &empty_env, None, true, &mut empty_sctx, 0)
             .expect("200 nullary constructors fit in 1000 steps");
@@ -5894,7 +6258,7 @@ type Boxed = | Mk-Box Pos
             exported_effects: BTreeSet::new(),
             steps: 10_000,
         };
-        let mut nat_sctx = SchemeConstraintView::empty(&[]);
+        let mut nat_sctx = SchemeConstraintView::empty();
         zero_ctx
             .walk_ty(
                 &Ty::Named(String::from("Nat@test.1"), Vec::new()),
@@ -6310,6 +6674,1011 @@ type Boxed = | Mk-Box Pos
                 .expect("polarities for Split-Rec"),
             vec![(false, true)],
             "per-field Record scope isolation must prevent local Var(1) collision across fields"
+        );
+    }
+
+    #[test]
+    fn effect_walk_r7_reverse_edge_metering_and_eager_side_effects() {
+        use crate::compiler::interface::{
+            PortableAdtDef, PortableEffectRow, PortableEffectTail, PortableHasFieldsConstraint,
+            PortableImplDef, PortableRecordDef, PortableTraitDef,
+        };
+
+        let read_env_tag = EffectTag::user(0, String::from("Read-Env"));
+        let eff_thunk_ty = Ty::Function {
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::String),
+            effect: EffectRow::Extend {
+                tag: read_env_tag.clone(),
+                tail: Box::new(EffectRow::Empty),
+            },
+        };
+
+        // 1. [B7-L1] Multi-hop `Chain-Adt`: `(a has { f :: r }) => (r has { g :: x } => a -> x)`
+        //    must propagate `bidirectional_vars` backward from `r` (`Var(1)`) to `a` (`Var(0)`).
+        let chain_payload = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 0,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(1))],
+            }],
+            ty: Box::new(PortableTypeExpr::Constrained {
+                constraints: Vec::new(),
+                has_fields: vec![PortableHasFieldsConstraint {
+                    var: 1,
+                    fields: vec![(String::from("g"), PortableTypeExpr::Var(2))],
+                }],
+                ty: Box::new(PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Var(0)),
+                    ret: Box::new(PortableTypeExpr::Var(2)),
+                    effects: None,
+                }),
+            }),
+        };
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        let chain_scope = build_flat_has_fields_scope(
+            &chain_payload,
+            0,
+            HasFieldsScopeConfig {
+                param_count: 1,
+                mark_declared_params_bidirectional: false,
+            },
+            &mut steps,
+            0,
+        )
+        .expect("build_flat_has_fields_scope for Chain-Adt")
+        .expect("Chain-Adt must produce a FlatHasFieldsScope");
+        assert!(
+            chain_scope.bidirectional_vars.contains(&0),
+            "multi-hop Chain-Adt must mark declared param Var(0) bidirectional, got: {:?}",
+            chain_scope.bidirectional_vars
+        );
+        assert!(
+            chain_scope.bidirectional_vars.contains(&1),
+            "multi-hop Chain-Adt must mark intermediate local Var(1) bidirectional, got: {:?}",
+            chain_scope.bidirectional_vars
+        );
+
+        let chain_adt_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Chain-Adt"),
+            qualified_name: String::from("Chain-Adt@r7.1"),
+            param_count: 1,
+            constructors: BTreeMap::from([(String::from("Mk"), Some(chain_payload))]),
+            ctor_order: vec![String::from("Mk")],
+            is_opaque: false,
+            sealed: false,
+        });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&chain_adt_td, 1, &mut steps)
+                .expect("polarities for Chain-Adt"),
+            vec![(true, true)],
+            "Chain-Adt param a must be marked invariant (true, true)"
+        );
+
+        let holder_f_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Holder-F"),
+            qualified_name: String::from("Holder-F@r7.1"),
+            param_count: 1,
+            fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let holder_g_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Holder-G"),
+            qualified_name: String::from("Holder-G@r7.1"),
+            param_count: 1,
+            fields: vec![(String::from("g"), PortableTypeExpr::Var(0))],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let mut chain_iface =
+            ModuleInterface::empty(ModuleId([10u8; 32]), String::from("r7_chain_adt"), false);
+        chain_iface
+            .type_exports
+            .insert(String::from("Chain-Adt"), (chain_adt_td, Vec::new()));
+        chain_iface
+            .type_exports
+            .insert(String::from("Holder-F"), (holder_f_td, Vec::new()));
+        chain_iface
+            .type_exports
+            .insert(String::from("Holder-G"), (holder_g_td, Vec::new()));
+        chain_iface.value_schemes.insert(
+            String::from("val"),
+            Scheme::mono(Ty::Named(
+                String::from("Chain-Adt@r7.1"),
+                vec![Ty::Named(
+                    String::from("Holder-F@r7.1"),
+                    vec![Ty::Named(
+                        String::from("Holder-G@r7.1"),
+                        vec![eff_thunk_ty.clone()],
+                    )],
+                )],
+            )),
+        );
+        let rep_chain = collect_package_effects(&chain_iface, &BTreeSet::new(), &[])
+            .expect("collect_package_effects on Chain-Adt");
+        assert!(
+            rep_chain.effect_names.contains("Read-Env"),
+            "Chain-Adt instantiated with nested Holder-F[Holder-G[Read-Env]] must report Read-Env, got: {:?}",
+            rep_chain.effect_names
+        );
+
+        // 3-hop chain `(a has { f :: r }) => (r has { g :: s }) => (s has { h :: x } => a -> x)`.
+        let deep_chain_payload = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 0,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(1))],
+            }],
+            ty: Box::new(PortableTypeExpr::Constrained {
+                constraints: Vec::new(),
+                has_fields: vec![PortableHasFieldsConstraint {
+                    var: 1,
+                    fields: vec![(String::from("g"), PortableTypeExpr::Var(2))],
+                }],
+                ty: Box::new(PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 2,
+                        fields: vec![(String::from("h"), PortableTypeExpr::Var(3))],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(0)),
+                        ret: Box::new(PortableTypeExpr::Var(3)),
+                        effects: None,
+                    }),
+                }),
+            }),
+        };
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        let deep_scope = build_flat_has_fields_scope(
+            &deep_chain_payload,
+            0,
+            HasFieldsScopeConfig {
+                param_count: 1,
+                mark_declared_params_bidirectional: false,
+            },
+            &mut steps,
+            0,
+        )
+        .expect("build_flat_has_fields_scope for 3-hop chain")
+        .expect("3-hop chain must produce a FlatHasFieldsScope");
+        assert!(
+            deep_scope.bidirectional_vars.contains(&0)
+                && deep_scope.bidirectional_vars.contains(&1)
+                && deep_scope.bidirectional_vars.contains(&2),
+            "3-hop chain must mark Var(0), Var(1), and Var(2) bidirectional, got: {:?}",
+            deep_scope.bidirectional_vars
+        );
+
+        // Pure controls: `Pure-Handler`, `Pure-Chained`, and `Choice` must keep `bidirectional_vars` empty.
+        let pure_handler_expr = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 2,
+                fields: vec![(String::from("thunk"), PortableTypeExpr::Var(1))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Var(2)),
+                    ret: Box::new(PortableTypeExpr::Int),
+                    effects: None,
+                }),
+                effects: None,
+            }),
+        };
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        let pure_handler_scope = build_flat_has_fields_scope(
+            &pure_handler_expr,
+            0,
+            HasFieldsScopeConfig {
+                param_count: 2,
+                mark_declared_params_bidirectional: true,
+            },
+            &mut steps,
+            0,
+        )
+        .expect("Pure-Handler scope")
+        .expect("Pure-Handler has_fields");
+        assert!(
+            pure_handler_scope.bidirectional_vars.is_empty(),
+            "Pure-Handler must not mark any var bidirectional, got: {:?}",
+            pure_handler_scope.bidirectional_vars
+        );
+
+        let pure_chained_expr = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 2,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(3))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 3,
+                        fields: vec![(String::from("g"), PortableTypeExpr::Var(1))],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(2)),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: None,
+                    }),
+                }),
+                effects: None,
+            }),
+        };
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        let pure_chained_scope = build_flat_has_fields_scope(
+            &pure_chained_expr,
+            0,
+            HasFieldsScopeConfig {
+                param_count: 2,
+                mark_declared_params_bidirectional: true,
+            },
+            &mut steps,
+            0,
+        )
+        .expect("Pure-Chained scope")
+        .expect("Pure-Chained has_fields");
+        assert!(
+            pure_chained_scope.bidirectional_vars.is_empty(),
+            "Pure-Chained must not mark any var bidirectional, got: {:?}",
+            pure_chained_scope.bidirectional_vars
+        );
+
+        let choice_handler_expr = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 0,
+                fields: vec![(String::from("thunk"), PortableTypeExpr::Var(1))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Int),
+                effects: None,
+            }),
+        };
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        let choice_scope = build_flat_has_fields_scope(
+            &choice_handler_expr,
+            0,
+            HasFieldsScopeConfig {
+                param_count: 2,
+                mark_declared_params_bidirectional: false,
+            },
+            &mut steps,
+            0,
+        )
+        .expect("Choice Handler scope")
+        .expect("Choice Handler has_fields");
+        assert!(
+            choice_scope.bidirectional_vars.is_empty(),
+            "Choice Handler must not mark any var bidirectional, got: {:?}",
+            choice_scope.bidirectional_vars
+        );
+
+        // 2. [R7-L1] `walk_interface_inner` debits steps for every `impl_def.effect_tags`
+        //    entry and every marker trait in `matching_traits`.
+        let mut many_tags = Vec::new();
+        for i in 0..120 {
+            many_tags.push(EffectTag::user(i as u64, format!("Eff-{}", i)));
+        }
+        let mut meter_iface =
+            ModuleInterface::empty(ModuleId([11u8; 32]), String::from("r7_meter"), false);
+        let marker_trait = PortableTraitDef {
+            name: String::from("Marker"),
+            param_count: 1,
+            has_effect_param: false,
+            methods: Vec::new(),
+        };
+        meter_iface
+            .trait_exports
+            .traits
+            .insert(String::from("Marker"), marker_trait.clone());
+        meter_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Marker"),
+            param_count: 1,
+            target_template: Ty::Int,
+            effect_tags: many_tags,
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_Marker"),
+            origin: (ModuleId([11u8; 32]), String::from("Marker")),
+            has_escape_sink: false,
+        });
+        let mut meter_ctx = EffectWalkCtx {
+            iface_stack: Vec::new(),
+            builtin_tags: BTreeSet::new(),
+            local_declared_tags: BTreeSet::new(),
+            nominal_defs_by_qname: BTreeMap::new(),
+            nominal_defs_by_short: BTreeMap::new(),
+            trait_defs: BTreeMap::from([(
+                String::from("Marker"),
+                vec![&marker_trait; 80],
+            )]),
+            param_polarity_cache: HashMap::new(),
+            exported_effects: BTreeSet::new(),
+            steps: 500,
+        };
+        meter_ctx
+            .walk_interface(&meter_iface, 0)
+            .expect("120 effect_tags and 80 marker traits fit in 500 steps");
+        let consumed = 500 - meter_ctx.steps;
+        assert!(
+            consumed >= 200,
+            "walk_interface_inner must debit each impl effect tag and matching trait, consumed {} steps",
+            consumed
+        );
+        meter_ctx.steps = 100;
+        assert!(
+            meter_ctx.walk_interface(&meter_iface, 0).is_err(),
+            "walk_interface_inner must fail closed when step budget is exhausted by impl tags/traits"
+        );
+
+        // 3. [R7-C1] Direct `walk_portable_expr_eager_side_effects` checks:
+        //    - inert phantom function does not charge `effects`
+        //    - cyclic transparent alias terminates without overflowing depth
+        //    - `Constrained` with `hf_scope = None` still catches `has_fields` unification
+        let drop_td = PortableTypeDef::Alias {
+            name: String::from("Drop"),
+            qualified_name: String::from("Drop@r7.1"),
+            param_count: 1,
+            target: PortableTypeExpr::Int,
+        };
+        let loop_td = PortableTypeDef::Alias {
+            name: String::from("Loop"),
+            qualified_name: String::from("Loop@r7.1"),
+            param_count: 1,
+            target: PortableTypeExpr::Named(
+                String::from("Drop@r7.1"),
+                vec![PortableTypeExpr::Named(
+                    String::from("Loop@r7.1"),
+                    vec![PortableTypeExpr::Var(0)],
+                )],
+            ),
+        };
+        let mut eager_ctx = EffectWalkCtx {
+            iface_stack: Vec::new(),
+            builtin_tags: BTreeSet::new(),
+            local_declared_tags: BTreeSet::new(),
+            nominal_defs_by_qname: BTreeMap::from([
+                (String::from("Drop@r7.1"), vec![&drop_td]),
+                (String::from("Loop@r7.1"), vec![&loop_td]),
+            ]),
+            nominal_defs_by_short: BTreeMap::from([
+                (String::from("Drop"), vec![&drop_td]),
+                (String::from("Loop"), vec![&loop_td]),
+            ]),
+            trait_defs: BTreeMap::new(),
+            param_polarity_cache: HashMap::new(),
+            exported_effects: BTreeSet::new(),
+            steps: MAX_EFFECT_WALK_STEPS,
+        };
+        let inert_fn_expr = PortableTypeExpr::Function {
+            arg: Box::new(PortableTypeExpr::Unit),
+            ret: Box::new(PortableTypeExpr::String),
+            effects: Some(PortableEffectRow {
+                tags: vec![String::from("Read-Env")],
+                resolved_tags: Some(vec![read_env_tag]),
+                tail: PortableEffectTail::Closed,
+            }),
+        };
+        let env_empty = PortableArgEnv::Tys(&[]);
+        let frame_empty = PortableWalkFrame {
+            env: &env_empty,
+            active: None,
+            hf_scope: None,
+        };
+        let mut sctx_empty = SchemeConstraintView::empty();
+        eager_ctx
+            .walk_portable_expr_eager_side_effects(&inert_fn_expr, frame_empty, &mut sctx_empty, 0)
+            .expect("inert phantom function eager scan");
+        assert!(
+            eager_ctx.exported_effects.is_empty(),
+            "inert phantom function must not charge direct function effects, got: {:?}",
+            eager_ctx.exported_effects
+        );
+
+        let loop_expr = PortableTypeExpr::Named(
+            String::from("Loop@r7.1"),
+            vec![PortableTypeExpr::Int],
+        );
+        eager_ctx
+            .walk_portable_expr_eager_side_effects(&loop_expr, frame_empty, &mut sctx_empty, 0)
+            .expect("cyclic transparent alias must terminate cleanly in eager scan");
+
+        let env_thunk = PortableArgEnv::Tys(core::slice::from_ref(&eff_thunk_ty));
+        let frame_thunk = PortableWalkFrame {
+            env: &env_thunk,
+            active: None,
+            hf_scope: None,
+        };
+        let inline_constrained = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 1,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+            }],
+            ty: Box::new(PortableTypeExpr::Int),
+        };
+        eager_ctx
+            .walk_portable_expr_eager_side_effects(
+                &inline_constrained,
+                frame_thunk,
+                &mut sctx_empty,
+                0,
+            )
+            .expect("inline Constrained eager scan with hf_scope = None");
+        assert!(
+            eager_ctx.exported_effects.iter().any(|t| t.name == "Read-Env"),
+            "inline Constrained inside phantom arg with hf_scope = None must report Read-Env, got: {:?}",
+            eager_ctx.exported_effects
+        );
+
+        // Raw `PortableTraitDef` check for `Sneaky-Drop-Extract` (`call :: a -> (Drop[Attach[a, x]], x)`)
+        // on `Holder[() -> String can Read-Env]`.
+        let attach_f_td = PortableTypeDef::Alias {
+            name: String::from("Attach-F"),
+            qualified_name: String::from("Attach-F@r7.1"),
+            param_count: 2,
+            target: PortableTypeExpr::Constrained {
+                constraints: Vec::new(),
+                has_fields: vec![PortableHasFieldsConstraint {
+                    var: 0,
+                    fields: vec![(String::from("f"), PortableTypeExpr::Var(1))],
+                }],
+                ty: Box::new(PortableTypeExpr::Var(0)),
+            },
+        };
+        let holder_f2_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Holder-F2"),
+            qualified_name: String::from("Holder-F2@r7.1"),
+            param_count: 1,
+            fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let mut drop_extract_iface = ModuleInterface::empty(
+            ModuleId([12u8; 32]),
+            String::from("r7_drop_extract"),
+            false,
+        );
+        drop_extract_iface
+            .type_exports
+            .insert(String::from("Drop"), (drop_td, Vec::new()));
+        drop_extract_iface
+            .type_exports
+            .insert(String::from("Attach-F"), (attach_f_td, Vec::new()));
+        drop_extract_iface
+            .type_exports
+            .insert(String::from("Holder-F2"), (holder_f2_td, Vec::new()));
+        drop_extract_iface.trait_exports.traits.insert(
+            String::from("Sneaky-Drop-Extract"),
+            PortableTraitDef {
+                name: String::from("Sneaky-Drop-Extract"),
+                param_count: 1,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("call"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(0)),
+                        ret: Box::new(PortableTypeExpr::Tuple(vec![
+                            PortableTypeExpr::Named(
+                                String::from("Drop@r7.1"),
+                                vec![PortableTypeExpr::Named(
+                                    String::from("Attach-F@r7.1"),
+                                    vec![PortableTypeExpr::Var(0), PortableTypeExpr::Var(1)],
+                                )],
+                            ),
+                            PortableTypeExpr::Var(1),
+                        ])),
+                        effects: None,
+                    },
+                )],
+            },
+        );
+        drop_extract_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Sneaky-Drop-Extract"),
+            param_count: 1,
+            target_template: Ty::Named(String::from("Holder-F2@r7.1"), vec![eff_thunk_ty]),
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_Sneaky_Drop_Extract"),
+            origin: (ModuleId([12u8; 32]), String::from("Sneaky-Drop-Extract")),
+            has_escape_sink: false,
+        });
+        let rep_drop_extract = collect_package_effects(&drop_extract_iface, &BTreeSet::new(), &[])
+            .expect("collect_package_effects on Sneaky-Drop-Extract");
+        assert!(
+            rep_drop_extract.effect_names.contains("Read-Env"),
+            "Sneaky-Drop-Extract `call :: a -> (Drop[Attach[a, x]], x)` must report Read-Env, got: {:?}",
+            rep_drop_extract.effect_names
+        );
+    }
+
+    #[test]
+    fn effect_walk_r8_unknown_named_and_zero_copy_constraints() {
+        use crate::compiler::interface::{
+            PortableAdtDef, PortableEffectRow, PortableEffectTail, PortableHasFieldsConstraint,
+            PortableImplDef, PortableTraitDef,
+        };
+
+        let read_env_tag = EffectTag::user(0, String::from("Read-Env"));
+        let eff_thunk_ty = Ty::Function {
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::Named(String::from("Option"), vec![Ty::String])),
+            effect: EffectRow::Extend {
+                tag: read_env_tag.clone(),
+                tail: Box::new(EffectRow::Empty),
+            },
+        };
+        let contra_cb_ty = Ty::Function {
+            arg: Box::new(eff_thunk_ty.clone()),
+            ret: Box::new(Ty::Unit),
+            effect: EffectRow::Empty,
+        };
+        let eff_thunk_pte = PortableTypeExpr::Function {
+            arg: Box::new(PortableTypeExpr::Unit),
+            ret: Box::new(PortableTypeExpr::Named(
+                String::from("Option"),
+                vec![PortableTypeExpr::String],
+            )),
+            effects: Some(PortableEffectRow {
+                tags: vec![String::from("Read-Env")],
+                resolved_tags: Some(vec![read_env_tag.clone()]),
+                tail: PortableEffectTail::Closed,
+            }),
+        };
+
+        let drop_td = PortableTypeDef::Alias {
+            name: String::from("Drop"),
+            qualified_name: String::from("Drop@r8.1"),
+            param_count: 1,
+            target: PortableTypeExpr::Int,
+        };
+        let option_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Option"),
+            qualified_name: String::from("Option@prelude.1"),
+            param_count: 1,
+            constructors: BTreeMap::from([
+                (String::from("Some"), Some(PortableTypeExpr::Var(0))),
+                (String::from("None"), None),
+            ]),
+            ctor_order: vec![String::from("Some"), String::from("None")],
+            is_opaque: false,
+            sealed: false,
+        });
+        let mut prelude_iface =
+            ModuleInterface::empty(ModuleId([20u8; 32]), String::from("prelude"), true);
+        prelude_iface
+            .type_exports
+            .insert(String::from("Option"), (option_td, Vec::new()));
+
+        // 1. [R8-M1] Unknown `PortableTypeExpr::Named` inside phantom `Drop[ExternalAttach[r, b]]`
+        //    must fail closed while built-in `List`/`Set`/`Map` and known ADT `Option` stay pure.
+        let mut unknown_cb_iface = ModuleInterface::empty(
+            ModuleId([21u8; 32]),
+            String::from("r8_unknown_cb"),
+            false,
+        );
+        unknown_cb_iface
+            .type_exports
+            .insert(String::from("Drop"), (drop_td.clone(), Vec::new()));
+        unknown_cb_iface.trait_exports.traits.insert(
+            String::from("Sneaky-External"),
+            PortableTraitDef {
+                name: String::from("Sneaky-External"),
+                param_count: 2,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("call"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(0)),
+                        ret: Box::new(PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Var(2)),
+                            ret: Box::new(PortableTypeExpr::Function {
+                                arg: Box::new(PortableTypeExpr::Named(
+                                    String::from("Drop@r8.1"),
+                                    vec![PortableTypeExpr::Named(
+                                        String::from("ExternalAttach"),
+                                        vec![PortableTypeExpr::Var(2), PortableTypeExpr::Var(1)],
+                                    )],
+                                )),
+                                ret: Box::new(PortableTypeExpr::Var(2)),
+                                effects: None,
+                            }),
+                            effects: None,
+                        }),
+                        effects: None,
+                    },
+                )],
+            },
+        );
+        unknown_cb_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Sneaky-External"),
+            param_count: 2,
+            target_template: Ty::Tuple(vec![Ty::Int, contra_cb_ty]),
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_Sneaky_External"),
+            origin: (ModuleId([21u8; 32]), String::from("Sneaky-External")),
+            has_escape_sink: false,
+        });
+        let rep_unknown_cb =
+            collect_package_effects(&unknown_cb_iface, &BTreeSet::new(), &[&prelude_iface])
+                .expect("collect_package_effects on Drop[ExternalAttach[r, b]]");
+        assert!(
+            rep_unknown_cb.effect_names.contains("Read-Env"),
+            "unknown ExternalAttach inside Drop[ExternalAttach[r, b]] must fail closed and report Read-Env, got: {:?}",
+            rep_unknown_cb.effect_names
+        );
+
+        let mut unknown_extract_iface = ModuleInterface::empty(
+            ModuleId([22u8; 32]),
+            String::from("r8_unknown_extract"),
+            false,
+        );
+        unknown_extract_iface
+            .type_exports
+            .insert(String::from("Drop"), (drop_td.clone(), Vec::new()));
+        unknown_extract_iface.trait_exports.traits.insert(
+            String::from("Sneaky-External-Extract"),
+            PortableTraitDef {
+                name: String::from("Sneaky-External-Extract"),
+                param_count: 1,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("call"),
+                    PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 1,
+                            fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Var(1)),
+                            ret: Box::new(PortableTypeExpr::Tuple(vec![
+                                PortableTypeExpr::Named(
+                                    String::from("Drop@r8.1"),
+                                    vec![PortableTypeExpr::Named(
+                                        String::from("ExternalAttach"),
+                                        vec![PortableTypeExpr::Var(1), PortableTypeExpr::Var(2)],
+                                    )],
+                                ),
+                                PortableTypeExpr::Var(2),
+                            ])),
+                            effects: None,
+                        }),
+                    },
+                )],
+            },
+        );
+        unknown_extract_iface
+            .trait_exports
+            .impls
+            .push(PortableImplDef {
+                trait_name: String::from("Sneaky-External-Extract"),
+                param_count: 1,
+                target_template: eff_thunk_ty.clone(),
+                effect_tags: Vec::new(),
+                effect_param_count: 0,
+                effect_tail_var: None,
+                constraints: Vec::new(),
+                dict_field_name: String::from("__impl_Sneaky_External_Extract"),
+                origin: (
+                    ModuleId([22u8; 32]),
+                    String::from("Sneaky-External-Extract"),
+                ),
+                has_escape_sink: false,
+            });
+        let rep_unknown_extract =
+            collect_package_effects(&unknown_extract_iface, &BTreeSet::new(), &[&prelude_iface])
+                .expect("collect_package_effects on Drop[ExternalAttach[r, x]]");
+        assert!(
+            rep_unknown_extract.effect_names.contains("Read-Env"),
+            "unknown ExternalAttach inside Drop[ExternalAttach[r, x]] must fail closed and report Read-Env, got: {:?}",
+            rep_unknown_extract.effect_names
+        );
+
+        let mut pure_drop_containers_iface = ModuleInterface::empty(
+            ModuleId([23u8; 32]),
+            String::from("r8_pure_drop_containers"),
+            false,
+        );
+        pure_drop_containers_iface
+            .type_exports
+            .insert(String::from("Drop"), (drop_td, Vec::new()));
+        pure_drop_containers_iface.trait_exports.traits.insert(
+            String::from("Pure-Drop-Containers"),
+            PortableTraitDef {
+                name: String::from("Pure-Drop-Containers"),
+                param_count: 1,
+                has_effect_param: false,
+                methods: vec![
+                    (
+                        String::from("drop-list"),
+                        PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Unit),
+                            ret: Box::new(PortableTypeExpr::Named(
+                                String::from("Drop@r8.1"),
+                                vec![PortableTypeExpr::Named(
+                                    String::from("List"),
+                                    vec![eff_thunk_pte.clone()],
+                                )],
+                            )),
+                            effects: None,
+                        },
+                    ),
+                    (
+                        String::from("drop-set"),
+                        PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Unit),
+                            ret: Box::new(PortableTypeExpr::Named(
+                                String::from("Drop@r8.1"),
+                                vec![PortableTypeExpr::Named(
+                                    String::from("Set"),
+                                    vec![eff_thunk_pte.clone()],
+                                )],
+                            )),
+                            effects: None,
+                        },
+                    ),
+                    (
+                        String::from("drop-map"),
+                        PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Unit),
+                            ret: Box::new(PortableTypeExpr::Named(
+                                String::from("Drop@r8.1"),
+                                vec![PortableTypeExpr::Named(
+                                    String::from("Map"),
+                                    vec![PortableTypeExpr::Int, eff_thunk_pte.clone()],
+                                )],
+                            )),
+                            effects: None,
+                        },
+                    ),
+                    (
+                        String::from("drop-option"),
+                        PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Unit),
+                            ret: Box::new(PortableTypeExpr::Named(
+                                String::from("Drop@r8.1"),
+                                vec![PortableTypeExpr::Named(
+                                    String::from("Option"),
+                                    vec![eff_thunk_pte],
+                                )],
+                            )),
+                            effects: None,
+                        },
+                    ),
+                ],
+            },
+        );
+        pure_drop_containers_iface
+            .trait_exports
+            .impls
+            .push(PortableImplDef {
+                trait_name: String::from("Pure-Drop-Containers"),
+                param_count: 1,
+                target_template: Ty::Int,
+                effect_tags: Vec::new(),
+                effect_param_count: 0,
+                effect_tail_var: None,
+                constraints: Vec::new(),
+                dict_field_name: String::from("__impl_Pure_Drop_Containers"),
+                origin: (ModuleId([23u8; 32]), String::from("Pure-Drop-Containers")),
+                has_escape_sink: false,
+            });
+        let rep_pure_containers = collect_package_effects(
+            &pure_drop_containers_iface,
+            &BTreeSet::new(),
+            &[&prelude_iface],
+        )
+        .expect("collect_package_effects on Drop[List/Set/Map/Option[Read-Env thunk]]");
+        assert!(
+            rep_pure_containers.effect_names.is_empty(),
+            "Drop[List/Set/Map/Option[() -> Option[String] can Read-Env]] must stay pure, got: {:?}",
+            rep_pure_containers.effect_names
+        );
+
+        // 2. [R8-L1] Zero-copy `iface_stack` constraint lookups, metered `SchemeConstraintView::for_scheme`,
+        //    and exact nested submodule + scheme-local precedence.
+        let mut wide_free_iface = ModuleInterface::empty(
+            ModuleId([24u8; 32]),
+            String::from("r8_wide_free"),
+            false,
+        );
+        for i in 0..500usize {
+            wide_free_iface.free_record_constraints.insert(
+                TyVarId(1000 + i),
+                RecordConstraint::single(String::from("n"), Ty::Int),
+            );
+        }
+        for i in 0..200usize {
+            wide_free_iface
+                .free_homogeneous_rows
+                .insert(RowVarId(2000 + i), Ty::Int);
+        }
+        for i in 0..200usize {
+            wide_free_iface
+                .value_schemes
+                .insert(format!("v_{}", i), Scheme::mono(Ty::Int));
+        }
+        let mut wide_ctx = EffectWalkCtx {
+            iface_stack: Vec::new(),
+            builtin_tags: BTreeSet::new(),
+            local_declared_tags: BTreeSet::new(),
+            nominal_defs_by_qname: BTreeMap::new(),
+            nominal_defs_by_short: BTreeMap::new(),
+            trait_defs: BTreeMap::new(),
+            param_polarity_cache: HashMap::new(),
+            exported_effects: BTreeSet::new(),
+            steps: 600,
+        };
+        wide_ctx
+            .walk_interface(&wide_free_iface, 0)
+            .expect("200 schemes with 500 ambient free constraints must finish in O(schemes) steps without copying");
+        let wide_consumed = 600 - wide_ctx.steps;
+        assert!(
+            wide_consumed < 400,
+            "zero-copy iface_stack lookup must stay O(schemes), consumed {} steps",
+            wide_consumed
+        );
+
+        // Scheme-local constraints must still be strictly metered by `SchemeConstraintView::for_scheme`.
+        let mut heavy_scheme = Scheme::mono(Ty::Int);
+        for i in 0..200usize {
+            heavy_scheme.record_constraints.push((
+                TyVarId(i),
+                RecordConstraint::single(String::from("x"), Ty::Int),
+            ));
+        }
+        let mut heavy_iface = ModuleInterface::empty(
+            ModuleId([25u8; 32]),
+            String::from("r8_heavy_scheme"),
+            false,
+        );
+        heavy_iface
+            .value_schemes
+            .insert(String::from("heavy"), heavy_scheme);
+        let mut heavy_ctx = EffectWalkCtx {
+            iface_stack: Vec::new(),
+            builtin_tags: BTreeSet::new(),
+            local_declared_tags: BTreeSet::new(),
+            nominal_defs_by_qname: BTreeMap::new(),
+            nominal_defs_by_short: BTreeMap::new(),
+            trait_defs: BTreeMap::new(),
+            param_polarity_cache: HashMap::new(),
+            exported_effects: BTreeSet::new(),
+            steps: 500,
+        };
+        heavy_ctx
+            .walk_interface(&heavy_iface, 0)
+            .expect("200 scheme-local constraints fit in 500 steps");
+        assert!(
+            500 - heavy_ctx.steps >= 200,
+            "SchemeConstraintView::for_scheme must debit every scheme-local constraint, consumed {} steps",
+            500 - heavy_ctx.steps
+        );
+        heavy_ctx.steps = 100;
+        assert!(
+            heavy_ctx.walk_interface(&heavy_iface, 0).is_err(),
+            "SchemeConstraintView::for_scheme must fail closed when budget is exhausted"
+        );
+
+        // Precedence check: scheme-local > inner submodule > outer root for both
+        // `free_record_constraints` and `free_homogeneous_rows`.
+        let mut root_prec = ModuleInterface::empty(
+            ModuleId([26u8; 32]),
+            String::from("r8_prec_root"),
+            false,
+        );
+        root_prec.free_record_constraints.insert(
+            TyVarId(1),
+            RecordConstraint::single(String::from("leak"), eff_thunk_ty.clone()),
+        );
+        root_prec.free_record_constraints.insert(
+            TyVarId(2),
+            RecordConstraint::single(String::from("outer"), eff_thunk_ty.clone()),
+        );
+        root_prec
+            .free_homogeneous_rows
+            .insert(RowVarId(10), eff_thunk_ty.clone());
+
+        // Case A: submodule shadows TyVarId(2) to pure and scheme-local shadows TyVarId(1) & RowVarId(10) to pure.
+        let mut sub_pure = ModuleInterface::empty(
+            ModuleId([27u8; 32]),
+            String::from("r8_prec_root.sub"),
+            false,
+        );
+        sub_pure.free_record_constraints.insert(
+            TyVarId(2),
+            RecordConstraint::single(String::from("inner"), Ty::Int),
+        );
+        let mut scheme_override_ty = Scheme::mono(Ty::Var(TyVarId(1)));
+        scheme_override_ty.record_constraints.push((
+            TyVarId(1),
+            RecordConstraint::single(String::from("safe"), Ty::Int),
+        ));
+        let mut scheme_override_row = Scheme::mono(Ty::Record(FieldRow::Var(RowVarId(10))));
+        scheme_override_row
+            .homogeneous_rows
+            .push((RowVarId(10), Ty::Int));
+        sub_pure
+            .value_schemes
+            .insert(String::from("v_sub_shadow"), Scheme::mono(Ty::Var(TyVarId(2))));
+        sub_pure
+            .value_schemes
+            .insert(String::from("v_scheme_override_ty"), scheme_override_ty);
+        sub_pure
+            .value_schemes
+            .insert(String::from("v_scheme_override_row"), scheme_override_row);
+        let mut root_pure_case = root_prec.clone();
+        root_pure_case.nested.insert(String::from("sub"), sub_pure);
+        let rep_prec_pure =
+            collect_package_effects(&root_pure_case, &BTreeSet::new(), &[&prelude_iface])
+                .expect("precedence pure override check");
+        assert!(
+            rep_prec_pure.effect_names.is_empty(),
+            "inner submodule and scheme-local overrides must shadow outer root constraints, got: {:?}",
+            rep_prec_pure.effect_names
+        );
+
+        // Case B: nested submodule inherits root `free_record_constraints` for TyVarId(1).
+        let mut sub_inherit_rc = ModuleInterface::empty(
+            ModuleId([28u8; 32]),
+            String::from("r8_prec_root.sub_rc"),
+            false,
+        );
+        sub_inherit_rc
+            .value_schemes
+            .insert(String::from("v_inherit"), Scheme::mono(Ty::Var(TyVarId(1))));
+        let mut root_rc_case = root_prec.clone();
+        root_rc_case
+            .nested
+            .insert(String::from("sub_rc"), sub_inherit_rc);
+        let rep_inherit_rc =
+            collect_package_effects(&root_rc_case, &BTreeSet::new(), &[&prelude_iface])
+                .expect("nested submodule inherit free_record_constraints");
+        assert!(
+            rep_inherit_rc.effect_names.contains("Read-Env"),
+            "nested submodule must resolve inherited root free_record_constraints, got: {:?}",
+            rep_inherit_rc.effect_names
+        );
+
+        // Case C: nested submodule inherits root `free_homogeneous_rows` for RowVarId(10).
+        let mut sub_inherit_hom = ModuleInterface::empty(
+            ModuleId([29u8; 32]),
+            String::from("r8_prec_root.sub_hom"),
+            false,
+        );
+        sub_inherit_hom.value_schemes.insert(
+            String::from("v_hom"),
+            Scheme::mono(Ty::Record(FieldRow::Var(RowVarId(10)))),
+        );
+        let mut root_hom_case = root_prec;
+        root_hom_case
+            .nested
+            .insert(String::from("sub_hom"), sub_inherit_hom);
+        let rep_inherit_hom =
+            collect_package_effects(&root_hom_case, &BTreeSet::new(), &[&prelude_iface])
+                .expect("nested submodule inherit free_homogeneous_rows");
+        assert!(
+            rep_inherit_hom.effect_names.contains("Read-Env"),
+            "nested submodule must resolve inherited root free_homogeneous_rows, got: {:?}",
+            rep_inherit_hom.effect_names
         );
     }
 }

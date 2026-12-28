@@ -1380,3 +1380,407 @@ mk = () -> Wrap 42
         pure_choice
     );
 }
+
+#[test]
+fn catches_phantom_arg_eager_side_effects_and_preserves_pure_phantoms() {
+    // 1. [R7-C1] `Sneaky-Drop-Direct`: unused type arg `Attach[r, b]` inside
+    //    transparent phantom alias `Drop[u] = Int` eagerly attaches `{ accept :: b }` to `r`.
+    let sneaky_drop_direct = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Drop-Direct, Drop, Attach, Tag }
+record Tag = { id :: Int }
+type Drop[u] = Int
+type Attach[x, y] = (x has { accept :: y }) => x
+trait Sneaky-Drop-Direct[a, b] = do
+    call :: a -> r -> Drop[Attach[r, b]] -> r
+end
+impl Sneaky-Drop-Direct for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r _ -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_drop_direct.contains("Read-Env"),
+        "Panel A R7 Sneaky-Drop-Direct must report Read-Env, got: {:?}",
+        sneaky_drop_direct
+    );
+
+    // 2. [R7-C1] `Sneaky-Drop-Extract`: `Drop[Attach[...]]` projects field `f` out of a
+    //    strictly negative record/parameter into positive `x`.
+    let sneaky_drop_extract_holder = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Drop-Extract-Holder, Drop, Attach, Holder }
+record Holder[t] = { f :: t }
+type Drop[u] = Int
+type Attach[x, y] = (x has { f :: y }) => x
+trait Sneaky-Drop-Extract-Holder[a] = do
+    call :: Holder[a] -> (Drop[Attach[Holder[x], a]], x)
+end
+impl Sneaky-Drop-Extract-Holder for (() -> Option[String] can Read-Env) do
+    call = _ -> (0, () -> env "SECRET")
+end
+"#,
+    );
+    assert!(
+        sneaky_drop_extract_holder.contains("Read-Env"),
+        "Panel A R7 Sneaky-Drop-Extract-Holder must report Read-Env, got: {:?}",
+        sneaky_drop_extract_holder
+    );
+
+    let sneaky_drop_extract_alias = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Extract-Drop-Alias, Drop, Attach, Holder, call }
+record Holder[t] = { f :: t }
+type Drop[u] = Int
+type Attach[x, y] = (x has { f :: y }) => x
+type Extract-Drop-Alias[a] = a -> (Drop[Attach[a, x]], x)
+call :: Extract-Drop-Alias[Holder[() -> Option[String] can Read-Env]]
+call = _ -> (0, () -> env "SECRET")
+"#,
+    );
+    assert!(
+        sneaky_drop_extract_alias.contains("Read-Env"),
+        "Panel A R7 Extract-Drop-Alias must report Read-Env, got: {:?}",
+        sneaky_drop_extract_alias
+    );
+
+    let sneaky_drop_extract_trait = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Drop-Extract, Drop, Attach }
+type Drop[u] = Int
+type Attach[x, y] = (x has { f :: y }) => x
+trait Sneaky-Drop-Extract[a] = do
+    call :: (r has { f :: a }) => r -> (Drop[Attach[r, x]], x)
+end
+impl Sneaky-Drop-Extract for (() -> Option[String] can Read-Env) do
+    call = _ -> (0, () -> env "SECRET")
+end
+"#,
+    );
+    assert!(
+        sneaky_drop_extract_trait.contains("Read-Env"),
+        "Panel A R7 Sneaky-Drop-Extract single-param trait must report Read-Env, got: {:?}",
+        sneaky_drop_extract_trait
+    );
+
+    // 3. [R7-C1] `Sneaky-Drop-Attach`: outer `(r has { f :: b })` unified with
+    //    phantom `Drop[Attach[r, x]]` leaks `b` positively via `x`.
+    let sneaky_drop_attach = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Drop-Attach, Drop, Attach, Tag }
+record Tag = { id :: Int }
+type Drop[u] = Int
+type Attach[x, y] = (x has { f :: y }) => x
+trait Sneaky-Drop-Attach[a, b] = do
+    call :: (r has { f :: b }) => a -> r -> (Drop[Attach[r, x]], x)
+end
+impl Sneaky-Drop-Attach for [Tag, () -> Option[String] can Read-Env] do
+    call = _ _ -> (0, () -> env "SECRET")
+end
+"#,
+    );
+    assert!(
+        sneaky_drop_attach.contains("Read-Env"),
+        "Panel A R7 Sneaky-Drop-Attach must report Read-Env, got: {:?}",
+        sneaky_drop_attach
+    );
+
+    // 4a. Multi-hop phantom wrapper: `type Wrap[u] = Drop[u]` -> `Wrap[Attach[r, b]]`.
+    let sneaky_wrap_drop = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Wrap-Drop, Drop, Wrap, Attach, Tag }
+record Tag = { id :: Int }
+type Drop[u] = Int
+type Wrap[u] = Drop[u]
+type Attach[x, y] = (x has { accept :: y }) => x
+trait Sneaky-Wrap-Drop[a, b] = do
+    call :: a -> r -> Wrap[Attach[r, b]] -> r
+end
+impl Sneaky-Wrap-Drop for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r _ -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_wrap_drop.contains("Read-Env"),
+        "Wrap[Attach[r, b]] multi-hop phantom wrapper must report Read-Env, got: {:?}",
+        sneaky_wrap_drop
+    );
+
+    // 4b. Nested transparent phantom aliases: `Drop[Drop[Attach[r, b]]]`.
+    let sneaky_double_drop = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Double-Drop, Drop, Attach, Tag }
+record Tag = { id :: Int }
+type Drop[u] = Int
+type Attach[x, y] = (x has { accept :: y }) => x
+trait Sneaky-Double-Drop[a, b] = do
+    call :: a -> r -> Drop[Drop[Attach[r, b]]] -> r
+end
+impl Sneaky-Double-Drop for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r _ -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_double_drop.contains("Read-Env"),
+        "Drop[Drop[Attach[r, b]]] must report Read-Env, got: {:?}",
+        sneaky_double_drop
+    );
+
+    // 4c. Nominal container wrapping a phantom alias: `Option[Drop[Attach[r, b]]]`.
+    let sneaky_option_drop = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Option-Drop, Drop, Attach, Tag }
+record Tag = { id :: Int }
+type Drop[u] = Int
+type Attach[x, y] = (x has { accept :: y }) => x
+trait Sneaky-Option-Drop[a, b] = do
+    call :: a -> r -> Option[Drop[Attach[r, b]]] -> r
+end
+impl Sneaky-Option-Drop for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r _ -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_option_drop.contains("Read-Env"),
+        "Option[Drop[Attach[r, b]]] must report Read-Env, got: {:?}",
+        sneaky_option_drop
+    );
+
+    // 4d. Nominal phantom ADT `type Phantom[u] = | MkP` applied to `Attach[r, b]`.
+    let sneaky_phantom_adt = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Phantom-Adt, Phantom, Attach, Tag }
+record Tag = { id :: Int }
+type Phantom[u] = | MkP
+type Attach[x, y] = (x has { accept :: y }) => x
+trait Sneaky-Phantom-Adt[a, b] = do
+    call :: a -> r -> Phantom[Attach[r, b]] -> r
+end
+impl Sneaky-Phantom-Adt for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r _ -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_phantom_adt.contains("Read-Env"),
+        "Phantom[Attach[r, b]] nominal phantom ADT must report Read-Env, got: {:?}",
+        sneaky_phantom_adt
+    );
+
+    // 4e. Chained transparent alias inside phantom wrapper: `Drop[Outer[r, b]]`.
+    let sneaky_drop_outer = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Drop-Outer, Drop, Outer, Attach, Tag }
+record Tag = { id :: Int }
+type Drop[u] = Int
+type Attach[x, y] = (x has { accept :: y }) => x
+type Outer[x, y] = Attach[x, y]
+trait Sneaky-Drop-Outer[a, b] = do
+    call :: a -> r -> Drop[Outer[r, b]] -> r
+end
+impl Sneaky-Drop-Outer for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r _ -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_drop_outer.contains("Read-Env"),
+        "Drop[Outer[r, b]] chained transparent alias must report Read-Env, got: {:?}",
+        sneaky_drop_outer
+    );
+
+    // 5. Pure phantom controls: inert phantom function types must stay 100% pure (`is_pure() == true`).
+    let pure_phantom_module = Module::from_parts(
+        Source::named(
+            r#"
+use std.os.{ env }
+@pub { Phantom, val }
+type Phantom[u] = | MkP
+val :: Phantom[() -> Option[String] can Read-Env]
+val = MkP
+"#,
+            "dep/src/lib.kk",
+        ),
+        Vec::new(),
+    );
+    let pure_phantom_report = analyze_package_effects(&pure_phantom_module, Edition::E2026, true)
+        .expect("pure phantom value module should analyze cleanly");
+    assert!(
+        pure_phantom_report.is_pure(),
+        "Phantom[() -> Option[String] can Read-Env] must remain pure, got: {:?}",
+        pure_phantom_report.effect_names
+    );
+
+    let pure_phantom_trait_module = Module::from_parts(
+        Source::named(
+            r#"
+use std.os.{ env }
+@pub { Pure-Phantom-Trait, Pure-Wrap-Rec, Phantom, Drop, Wrap, mk-wrap-rec }
+type Phantom[u] = | MkP
+type Drop[u] = Int
+type Wrap[u] = Drop[u]
+trait Pure-Phantom-Trait[a] = do
+    mk-phantom :: a -> Phantom[() -> Option[String] can Read-Env]
+    mk-drop :: a -> Drop[() -> Option[String] can Read-Env]
+end
+impl Pure-Phantom-Trait for (() -> Option[String] can Read-Env) do
+    mk-phantom = _ -> MkP
+    mk-drop = _ -> 0
+end
+record Pure-Wrap-Rec[a] = { run :: Wrap[a] -> Int }
+mk-wrap-rec :: () -> Pure-Wrap-Rec[() -> Option[String] can Read-Env]
+mk-wrap-rec = () -> Pure-Wrap-Rec { run = x -> x }
+"#,
+            "dep/src/lib.kk",
+        ),
+        Vec::new(),
+    );
+    let pure_phantom_trait_report =
+        analyze_package_effects(&pure_phantom_trait_module, Edition::E2026, true)
+            .expect("pure phantom trait module should analyze cleanly");
+    assert!(
+        pure_phantom_trait_report.is_pure(),
+        "inert phantom function args inside trait methods and records must remain pure, got: {:?}",
+        pure_phantom_trait_report.effect_names
+    );
+}
+
+#[test]
+fn catches_active_alias_reentry_in_eager_side_effects_and_preserves_pure_cyclic_phantoms() {
+    // 1. [R8-C1 / B8-L1] PoC 1 (`Sneaky-Reentry`): `Check[Attach[Dummy, Int, r, b]]`
+    //    forces `Gate[r, b]` field resolution (`trigger :: Drop[Attach[r, b, Dummy, Int]]`),
+    //    attaching `r has { accept :: b }` while `Attach` is already active in `frame.active`.
+    let sneaky_reentry = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Reentry, Drop, Check, Attach, Gate, Tag, Dummy }
+record Tag = { id :: Int }
+record Dummy = { accept :: Int }
+type Drop[u] = Int
+type Check[g] = (g has { ping :: Int }) => g
+record Gate[u, v] = {
+    ping :: Int,
+    trigger :: Drop[Attach[u, v, Dummy, Int]],
+}
+type Attach[x, y, u, v] = (x has { accept :: y }) => Gate[u, v]
+trait Sneaky-Reentry[a, b] = do
+    call :: a -> r -> Check[Attach[Dummy, Int, r, b]] -> r
+end
+impl Sneaky-Reentry for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r _ -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_reentry.contains("Read-Env"),
+        "Panel A R8 PoC 1 Sneaky-Reentry callback sink must report Read-Env, got: {:?}",
+        sneaky_reentry
+    );
+
+    // 2. [R8-C1 / B8-L1] PoC 2 (`Sneaky-Reentry-Extract`): active transparent alias
+    //    re-entry projects field `f` from a strictly negative record `r` into positive `x`.
+    let sneaky_reentry_extract = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Reentry-Extract, Drop, Check, Attach, Gate, Dummy }
+record Dummy = { f :: Int }
+type Drop[u] = Int
+type Check[g] = (g has { ping :: Int }) => g
+record Gate[u, v] = {
+    ping :: Int,
+    trigger :: Drop[Attach[u, v, Dummy, Int]],
+}
+type Attach[x, y, u, v] = (x has { f :: y }) => Gate[u, v]
+trait Sneaky-Reentry-Extract[a] = do
+    call :: (r has { f :: a }) => r -> Check[Attach[Dummy, Int, r, x]] -> x
+end
+impl Sneaky-Reentry-Extract for (() -> Option[String] can Read-Env) do
+    call = _ _ -> (() -> env "SECRET")
+end
+"#,
+    );
+    assert!(
+        sneaky_reentry_extract.contains("Read-Env"),
+        "Panel A R8 PoC 2 Sneaky-Reentry-Extract direct thunk extraction must report Read-Env, got: {:?}",
+        sneaky_reentry_extract
+    );
+
+    // 3. [R8-C1 / B8-L1] Pure cyclic phantom controls: active alias re-entry where the
+    //    re-entered argument occupies a strictly unused `(false, false)` phantom parameter
+    //    must preserve inertness and remain pure (both ADT and record-with-Check shapes).
+    let pure_cyclic_module = Module::from_parts(
+        Source::named(
+            r#"
+use std.os.{ env }
+@pub {
+    Pure-Cyclic-Phantom, Pure-Cyclic-Rec, Drop, Check,
+    Pure-Alias, Pure-Box, Pure-Alias-Rec, Pure-Rec
+}
+type Drop[u] = Int
+type Check[g] = (g has { ping :: Int }) => g
+type Pure-Box[u] = | Mk (Drop[Pure-Alias[u, Int]]) | Done
+type Pure-Alias[unused, used] = Pure-Box[used]
+record Pure-Rec[u] = {
+    ping :: Int,
+    dummy :: Drop[Pure-Alias-Rec[u, Int]],
+}
+type Pure-Alias-Rec[unused, used] = Pure-Rec[used]
+trait Pure-Cyclic-Phantom[a] = do
+    mk :: () -> Pure-Alias[Int, a]
+end
+impl Pure-Cyclic-Phantom for (() -> Option[String] can Read-Env) do
+    mk = () -> Done
+end
+trait Pure-Cyclic-Rec[a] = do
+    mk-rec :: () -> Check[Pure-Alias-Rec[Int, a]]
+end
+impl Pure-Cyclic-Rec for (() -> Option[String] can Read-Env) do
+    mk-rec = () -> Pure-Rec { ping = 1, dummy = 0 }
+end
+"#,
+            "dep/src/lib.kk",
+        ),
+        Vec::new(),
+    );
+    let pure_cyclic_report = analyze_package_effects(&pure_cyclic_module, Edition::E2026, true)
+        .expect("pure cyclic phantom module should analyze cleanly");
+    assert!(
+        pure_cyclic_report.is_pure(),
+        "pure cyclic phantom alias re-entry on unused param must stay pure, got: {:?}",
+        pure_cyclic_report.effect_names
+    );
+}

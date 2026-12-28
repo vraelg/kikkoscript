@@ -667,27 +667,40 @@ res = exec-proc-batch-opts opts [
     );
 
     // 2. Multi-worker `fail-fast = true`: kills in-flight slow child promptly when
-    //    another worker fails with non-zero exit code.
+    //    another worker fails with non-zero exit code. Resolve `sleep` from PATH
+    //    (with a pure POSIX shell fallback) because `Host::with_shell()` clears PATH
+    //    and `/bin/sleep` does not exist inside minimal Nix build sandboxes.
+    let sleep_cmd = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("sleep"))
+                .find(|p| p.is_file())
+        })
+        .map(|p| format!("exec '{}' 30", p.display()))
+        .unwrap_or_else(|| String::from("while :; do :; done"));
     let start = Instant::now();
-    let script_par = r#"
-use std.os.{ default-proc, default-batch-opts, exec-proc-batch-opts }
+    let script_par = format!(
+        r#"
+use std.os.{{ default-proc, default-batch-opts, exec-proc-batch-opts }}
 
-mk = cmd -> Proc-Req { ..default-proc, argv = ["/bin/sh", "-c", cmd] }
-opts = Batch-Opts { ..default-batch-opts, max-concurrency = 4, fail-fast = true }
+mk = cmd -> Proc-Req {{ ..default-proc, argv = ["/bin/sh", "-c", cmd] }}
+opts = Batch-Opts {{ ..default-batch-opts, max-concurrency = 4, fail-fast = true }}
 res = exec-proc-batch-opts opts [
-    mk "sleep 30",
+    mk "{sleep_cmd}",
     mk "exit 7",
-    mk "sleep 30",
-    mk "sleep 30",
+    mk "{sleep_cmd}",
+    mk "{sleep_cmd}",
 ]
 (
     list-len res,
     match list-get 1 res do | Some (Ok o) -> o.exit-code | _ -> -99 end,
     match list-get 0 res do | Some (Err (Proc-Denied m)) -> str-contains "fail-fast" m | _ -> false end,
 )
-"#;
+"#,
+        sleep_cmd = sleep_cmd
+    );
     let (plen, p1_code, p0_cancelled): (i64, i64, bool) = host
-        .eval_str_as(script_par)
+        .eval_str_as(&script_par)
         .expect("parallel fail-fast batch must terminate promptly");
     let elapsed = start.elapsed();
     assert_eq!(plen, 4);
