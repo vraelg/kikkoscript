@@ -2748,18 +2748,59 @@ fn portable_type_def_param_count(td: &PortableTypeDef) -> usize {
     }
 }
 
+fn portable_type_def_effect_equiv(a: &PortableTypeDef, b: &PortableTypeDef) -> bool {
+    if core::ptr::eq(a, b) {
+        return true;
+    }
+    if a.qualified_name() != b.qualified_name()
+        || portable_type_def_short_name(a) != portable_type_def_short_name(b)
+        || portable_type_def_param_count(a) != portable_type_def_param_count(b)
+    {
+        return false;
+    }
+    match (a, b) {
+        (PortableTypeDef::Adt(x), PortableTypeDef::Adt(y)) => x.constructors == y.constructors,
+        (PortableTypeDef::Record(x), PortableTypeDef::Record(y)) => x.fields == y.fields,
+        (
+            PortableTypeDef::Alias { target: x, .. } | PortableTypeDef::Contract { base: x, .. },
+            PortableTypeDef::Alias { target: y, .. } | PortableTypeDef::Contract { base: y, .. },
+        ) => x == y,
+        _ => false,
+    }
+}
+
+fn push_unique_nominal_def<'a>(
+    map: &mut BTreeMap<String, Vec<&'a PortableTypeDef>>,
+    key: String,
+    def: &'a PortableTypeDef,
+    steps: &mut usize,
+) -> Result<(), Syntax> {
+    let entry = map.entry(key).or_default();
+    for existing in entry.iter() {
+        debit_effect_walk_steps(steps)?;
+        if portable_type_def_effect_equiv(existing, def) {
+            return Ok(());
+        }
+    }
+    entry.push(def);
+    Ok(())
+}
+
 fn push_unique_def<'a, T: PartialEq>(
     map: &mut BTreeMap<String, Vec<&'a T>>,
     key: String,
     def: &'a T,
-) {
+    steps: &mut usize,
+) -> Result<(), Syntax> {
     let entry = map.entry(key).or_default();
-    if !entry
-        .iter()
-        .any(|existing| core::ptr::eq(*existing, def) || *existing == def)
-    {
-        entry.push(def);
+    for existing in entry.iter() {
+        debit_effect_walk_steps(steps)?;
+        if core::ptr::eq(*existing, def) || *existing == def {
+            return Ok(());
+        }
     }
+    entry.push(def);
+    Ok(())
 }
 
 fn collect_builtin_effect_tags(
@@ -2817,19 +2858,21 @@ fn record_nominal_def<'a>(
     by_short: &mut BTreeMap<String, Vec<&'a PortableTypeDef>>,
     export_short_name: Option<&str>,
     td: &'a PortableTypeDef,
-) {
+    steps: &mut usize,
+) -> Result<(), Syntax> {
     let qname = td.qualified_name();
-    push_unique_def(by_qname, qname.to_string(), td);
+    push_unique_nominal_def(by_qname, qname.to_string(), td, steps)?;
     let own_short = portable_type_def_short_name(td);
-    push_unique_def(by_short, own_short.to_string(), td);
+    push_unique_nominal_def(by_short, own_short.to_string(), td, steps)?;
     if let Some(sname) = export_short_name {
         if sname != own_short {
-            push_unique_def(by_short, sname.to_string(), td);
+            push_unique_nominal_def(by_short, sname.to_string(), td, steps)?;
         }
     }
     if !qname.contains(crate::common::NOMINAL_PROVENANCE_SEP) && qname != own_short {
-        push_unique_def(by_short, qname.to_string(), td);
+        push_unique_nominal_def(by_short, qname.to_string(), td, steps)?;
     }
+    Ok(())
 }
 
 fn collect_nominal_defs<'a>(
@@ -2847,21 +2890,21 @@ fn collect_nominal_defs<'a>(
     }
     for (short_name, (td, _)) in &iface.type_exports {
         debit_effect_walk_steps(steps)?;
-        record_nominal_def(by_qname, by_short, Some(short_name.as_str()), td);
+        record_nominal_def(by_qname, by_short, Some(short_name.as_str()), td, steps)?;
     }
     for (qname, td) in &iface.internal_nominal_defs {
         debit_effect_walk_steps(steps)?;
-        push_unique_def(by_qname, qname.clone(), td);
-        record_nominal_def(by_qname, by_short, None, td);
+        push_unique_nominal_def(by_qname, qname.clone(), td, steps)?;
+        record_nominal_def(by_qname, by_short, None, td, steps)?;
     }
     for (qname, td) in &iface.internal_contract_defs {
         debit_effect_walk_steps(steps)?;
-        push_unique_def(by_qname, qname.clone(), td);
-        record_nominal_def(by_qname, by_short, None, td);
+        push_unique_nominal_def(by_qname, qname.clone(), td, steps)?;
+        record_nominal_def(by_qname, by_short, None, td, steps)?;
     }
     for (short_name, (td, _)) in &iface.trait_exports.types {
         debit_effect_walk_steps(steps)?;
-        record_nominal_def(by_qname, by_short, Some(short_name.as_str()), td);
+        record_nominal_def(by_qname, by_short, Some(short_name.as_str()), td, steps)?;
     }
     for sub in iface.nested.values() {
         collect_nominal_defs(sub, by_qname, by_short, steps, depth + 1)?;
@@ -2883,16 +2926,16 @@ fn collect_trait_defs<'a>(
     }
     for (name, td) in &iface.trait_exports.traits {
         debit_effect_walk_steps(steps)?;
-        push_unique_def(out, name.clone(), td);
+        push_unique_def(out, name.clone(), td, steps)?;
         if td.name != *name {
-            push_unique_def(out, td.name.clone(), td);
+            push_unique_def(out, td.name.clone(), td, steps)?;
         }
     }
     for (name, td) in &iface.trait_exports.backing_traits {
         debit_effect_walk_steps(steps)?;
-        push_unique_def(out, name.clone(), td);
+        push_unique_def(out, name.clone(), td, steps)?;
         if td.name != *name {
-            push_unique_def(out, td.name.clone(), td);
+            push_unique_def(out, td.name.clone(), td, steps)?;
         }
     }
     for sub in iface.nested.values() {
@@ -2920,10 +2963,10 @@ impl<'a, 'b> ActiveNominal<'a, 'b> {
     }
 }
 
-struct HasFieldsScope<'b> {
+struct FlatHasFieldsScope<'b> {
     id: usize,
-    by_var: BTreeMap<u32, Vec<&'b crate::compiler::interface::PortableHasFieldsConstraint>>,
-    prev: Option<&'b HasFieldsScope<'b>>,
+    map: BTreeMap<usize, Vec<&'b crate::compiler::interface::PortableHasFieldsConstraint>>,
+    bidirectional_vars: BTreeSet<usize>,
 }
 
 enum PortableArgEnv<'a, 'b> {
@@ -2932,7 +2975,7 @@ enum PortableArgEnv<'a, 'b> {
         args: &'b [PortableTypeExpr],
         parent: &'b PortableArgEnv<'a, 'b>,
         active: Option<&'b ActiveNominal<'a, 'b>>,
-        hf_scope: Option<&'b HasFieldsScope<'b>>,
+        hf_scope: Option<&'b FlatHasFieldsScope<'b>>,
     },
 }
 
@@ -2940,170 +2983,437 @@ enum PortableArgEnv<'a, 'b> {
 struct PortableWalkFrame<'a, 'b> {
     env: &'b PortableArgEnv<'a, 'b>,
     active: Option<&'b ActiveNominal<'a, 'b>>,
-    hf_scope: Option<&'b HasFieldsScope<'b>>,
+    hf_scope: Option<&'b FlatHasFieldsScope<'b>>,
 }
 
-struct ParamPolarityWalk<'a> {
+#[derive(Clone, Copy)]
+struct HasFieldsScopeConfig {
+    param_count: usize,
+    mark_declared_params_bidirectional: bool,
+}
+
+struct HasFieldsCollectAcc<'b> {
+    map: BTreeMap<usize, Vec<&'b crate::compiler::interface::PortableHasFieldsConstraint>>,
+    bidirectional_vars: BTreeSet<usize>,
+    seen_fields: BTreeSet<(usize, &'b str)>,
+    ty_vars: BTreeSet<usize>,
+    hf_field_counts: BTreeMap<usize, usize>,
+    cfg: HasFieldsScopeConfig,
+}
+
+fn collect_portable_has_fields_acc<'b>(
+    expr: &'b PortableTypeExpr,
+    in_hf_field: bool,
+    acc: &mut HasFieldsCollectAcc<'b>,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<(), Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum portable type nesting depth",
+        ));
+    }
+    match expr {
+        PortableTypeExpr::Var(idx) => {
+            let v = *idx as usize;
+            if in_hf_field {
+                *acc.hf_field_counts.entry(v).or_insert(0) += 1;
+            } else {
+                acc.ty_vars.insert(v);
+            }
+            Ok(())
+        }
+        PortableTypeExpr::Function { arg, ret, .. } => {
+            collect_portable_has_fields_acc(arg, in_hf_field, acc, steps, depth + 1)?;
+            collect_portable_has_fields_acc(ret, in_hf_field, acc, steps, depth + 1)
+        }
+        PortableTypeExpr::Neg(inner) | PortableTypeExpr::List(inner) => {
+            collect_portable_has_fields_acc(inner, in_hf_field, acc, steps, depth + 1)
+        }
+        PortableTypeExpr::Tuple(xs)
+        | PortableTypeExpr::Union(xs)
+        | PortableTypeExpr::Intersection(xs)
+        | PortableTypeExpr::Named(_, xs) => {
+            for x in xs {
+                collect_portable_has_fields_acc(x, in_hf_field, acc, steps, depth + 1)?;
+            }
+            Ok(())
+        }
+        PortableTypeExpr::Record { fields, .. } => {
+            for (_, fty) in fields {
+                collect_portable_has_fields_acc(fty, in_hf_field, acc, steps, depth + 1)?;
+            }
+            Ok(())
+        }
+        PortableTypeExpr::Constrained {
+            constraints,
+            has_fields,
+            ty,
+        } => {
+            for c in constraints {
+                debit_effect_walk_steps(steps)?;
+                for &tv in &c.type_vars {
+                    debit_effect_walk_steps(steps)?;
+                    let v = tv as usize;
+                    if in_hf_field {
+                        *acc.hf_field_counts.entry(v).or_insert(0) += 1;
+                    } else {
+                        acc.ty_vars.insert(v);
+                    }
+                }
+            }
+            for hf in has_fields {
+                debit_effect_walk_steps(steps)?;
+                let var = hf.var as usize;
+                acc.map.entry(var).or_default().push(hf);
+                if acc.cfg.mark_declared_params_bidirectional && var < acc.cfg.param_count {
+                    acc.bidirectional_vars.insert(var);
+                }
+                for (fname, fty) in &hf.fields {
+                    debit_effect_walk_steps(steps)?;
+                    if !acc.seen_fields.insert((var, fname.as_str())) {
+                        acc.bidirectional_vars.insert(var);
+                    }
+                    collect_portable_has_fields_acc(fty, true, acc, steps, depth + 1)?;
+                }
+            }
+            collect_portable_has_fields_acc(ty, in_hf_field, acc, steps, depth + 1)
+        }
+        PortableTypeExpr::Unit
+        | PortableTypeExpr::Int
+        | PortableTypeExpr::Float
+        | PortableTypeExpr::Bool
+        | PortableTypeExpr::String
+        | PortableTypeExpr::Wildcard
+        | PortableTypeExpr::Never
+        | PortableTypeExpr::LitBool(_)
+        | PortableTypeExpr::LitInt(_)
+        | PortableTypeExpr::LitString(_)
+        | PortableTypeExpr::LitKeyword(_) => Ok(()),
+    }
+}
+
+fn expr_has_shared_or_escaping_var(
+    expr: &PortableTypeExpr,
+    min_var: usize,
+    ty_vars: &BTreeSet<usize>,
+    hf_field_counts: &BTreeMap<usize, usize>,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<bool, Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum portable type nesting depth",
+        ));
+    }
+    let is_shared_or_escaping = |v: usize| -> bool {
+        v >= min_var
+            && (ty_vars.contains(&v) || hf_field_counts.get(&v).copied().unwrap_or(0) >= 2)
+    };
+    match expr {
+        PortableTypeExpr::Var(idx) => Ok(is_shared_or_escaping(*idx as usize)),
+        PortableTypeExpr::Function { arg, ret, .. } => Ok(
+            expr_has_shared_or_escaping_var(arg, min_var, ty_vars, hf_field_counts, steps, depth + 1)?
+                || expr_has_shared_or_escaping_var(
+                    ret,
+                    min_var,
+                    ty_vars,
+                    hf_field_counts,
+                    steps,
+                    depth + 1,
+                )?,
+        ),
+        PortableTypeExpr::Neg(inner) | PortableTypeExpr::List(inner) => {
+            expr_has_shared_or_escaping_var(inner, min_var, ty_vars, hf_field_counts, steps, depth + 1)
+        }
+        PortableTypeExpr::Tuple(xs)
+        | PortableTypeExpr::Union(xs)
+        | PortableTypeExpr::Intersection(xs)
+        | PortableTypeExpr::Named(_, xs) => {
+            for x in xs {
+                if expr_has_shared_or_escaping_var(
+                    x,
+                    min_var,
+                    ty_vars,
+                    hf_field_counts,
+                    steps,
+                    depth + 1,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        PortableTypeExpr::Record { fields, .. } => {
+            for (_, fty) in fields {
+                if expr_has_shared_or_escaping_var(
+                    fty,
+                    min_var,
+                    ty_vars,
+                    hf_field_counts,
+                    steps,
+                    depth + 1,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        PortableTypeExpr::Constrained {
+            constraints,
+            has_fields,
+            ty,
+        } => {
+            for c in constraints {
+                debit_effect_walk_steps(steps)?;
+                for &tv in &c.type_vars {
+                    debit_effect_walk_steps(steps)?;
+                    if is_shared_or_escaping(tv as usize) {
+                        return Ok(true);
+                    }
+                }
+            }
+            for hf in has_fields {
+                debit_effect_walk_steps(steps)?;
+                for (_, fty) in &hf.fields {
+                    if expr_has_shared_or_escaping_var(
+                        fty,
+                        min_var,
+                        ty_vars,
+                        hf_field_counts,
+                        steps,
+                        depth + 1,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+            }
+            expr_has_shared_or_escaping_var(ty, min_var, ty_vars, hf_field_counts, steps, depth + 1)
+        }
+        PortableTypeExpr::Unit
+        | PortableTypeExpr::Int
+        | PortableTypeExpr::Float
+        | PortableTypeExpr::Bool
+        | PortableTypeExpr::String
+        | PortableTypeExpr::Wildcard
+        | PortableTypeExpr::Never
+        | PortableTypeExpr::LitBool(_)
+        | PortableTypeExpr::LitInt(_)
+        | PortableTypeExpr::LitString(_)
+        | PortableTypeExpr::LitKeyword(_) => Ok(false),
+    }
+}
+
+fn build_flat_has_fields_scope<'b>(
+    expr: &'b PortableTypeExpr,
+    id: usize,
+    cfg: HasFieldsScopeConfig,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<Option<FlatHasFieldsScope<'b>>, Syntax> {
+    let mut acc = HasFieldsCollectAcc {
+        map: BTreeMap::new(),
+        bidirectional_vars: BTreeSet::new(),
+        seen_fields: BTreeSet::new(),
+        ty_vars: BTreeSet::new(),
+        hf_field_counts: BTreeMap::new(),
+        cfg,
+    };
+    collect_portable_has_fields_acc(expr, false, &mut acc, steps, depth)?;
+    if acc.map.is_empty() {
+        return Ok(None);
+    }
+    for (&var, hfs) in &acc.map {
+        debit_effect_walk_steps(steps)?;
+        if acc.bidirectional_vars.contains(&var) {
+            continue;
+        }
+        // For local constrained variables (`var >= param_count`), only shared or
+        // escaping local variables (`v >= param_count`) induce cross-position
+        // unification; for declared parameters (`var < param_count`, reachable in
+        // ADT constructor scopes), any variable appearing in `ty` or across
+        // multiple `has_fields` entries induces bidirectional flow.
+        let min_var = if var >= cfg.param_count {
+            cfg.param_count
+        } else {
+            0
+        };
+        'hf_loop: for hf in hfs {
+            debit_effect_walk_steps(steps)?;
+            for (_, fty) in &hf.fields {
+                if expr_has_shared_or_escaping_var(
+                    fty,
+                    min_var,
+                    &acc.ty_vars,
+                    &acc.hf_field_counts,
+                    steps,
+                    depth + 1,
+                )? {
+                    acc.bidirectional_vars.insert(var);
+                    break 'hf_loop;
+                }
+            }
+        }
+    }
+    Ok(Some(FlatHasFieldsScope {
+        id,
+        map: acc.map,
+        bidirectional_vars: acc.bidirectional_vars,
+    }))
+}
+
+const POL_POS: u8 = 1;
+const POL_NEG: u8 = 2;
+const POL_BOTH: u8 = 3;
+
+#[inline]
+fn flip_pol_mask(m: u8) -> u8 {
+    ((m & POL_POS) << 1) | ((m & POL_NEG) >> 1)
+}
+
+struct ParamPolarityWalk<'a, 'b> {
     self_short: &'a str,
     self_qname: &'a str,
     out: &'a mut [(bool, bool)],
-    visited_hf: BTreeSet<(usize, u32, bool)>,
-    next_scope_id: usize,
+    hf_scope: Option<&'b FlatHasFieldsScope<'b>>,
+    visited_hf: BTreeMap<usize, u8>,
+    steps: &'a mut usize,
 }
 
-impl<'a> ParamPolarityWalk<'a> {
-    fn walk(
-        &mut self,
-        expr: &PortableTypeExpr,
-        positive: bool,
-        hf_scope: Option<&HasFieldsScope<'_>>,
-        depth: usize,
-    ) {
+impl<'a, 'b> ParamPolarityWalk<'a, 'b> {
+    fn record_var_polarity(&mut self, var: usize, mask: u8) {
+        if let Some(slot) = self.out.get_mut(var) {
+            if (mask & POL_POS) != 0 {
+                slot.0 = true;
+            }
+            if (mask & POL_NEG) != 0 {
+                slot.1 = true;
+            }
+        }
+    }
+
+    fn finish_has_fields_scope(&mut self) -> Result<(), Syntax> {
+        let Some(scope) = self.hf_scope else {
+            return Ok(());
+        };
+        for (&var, hfs) in &scope.map {
+            debit_effect_walk_steps(self.steps)?;
+            let prev = self.visited_hf.get(&var).copied().unwrap_or(0);
+            let is_bidirectional = scope.bidirectional_vars.contains(&var);
+            if is_bidirectional || prev == 0 {
+                let new_bits = POL_BOTH & !prev;
+                if new_bits != 0 {
+                    debit_effect_walk_steps(self.steps)?;
+                    self.record_var_polarity(var, new_bits);
+                    self.visited_hf.insert(var, prev | new_bits);
+                    for hf in hfs {
+                        debit_effect_walk_steps(self.steps)?;
+                        for (_, fty) in &hf.fields {
+                            self.walk(fty, new_bits, 0)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn walk(&mut self, expr: &PortableTypeExpr, mask: u8, depth: usize) -> Result<(), Syntax> {
+        debit_effect_walk_steps(self.steps)?;
+        if mask == 0 {
+            return Ok(());
+        }
         if depth > MAX_EFFECT_WALK_DEPTH {
             for slot in self.out.iter_mut() {
                 *slot = (true, true);
             }
-            return;
+            return Ok(());
         }
         match expr {
             PortableTypeExpr::Var(idx) => {
-                if let Some(slot) = self.out.get_mut(*idx as usize) {
-                    if positive {
-                        slot.0 = true;
-                    } else {
-                        slot.1 = true;
-                    }
-                }
-                let mut cur = hf_scope;
-                while let Some(scope) = cur {
-                    if let Some(hfs) = scope.by_var.get(idx) {
-                        if self.visited_hf.insert((scope.id, *idx, positive)) {
-                            for hf in hfs {
-                                for (_, fty) in &hf.fields {
-                                    self.walk(fty, positive, hf_scope, depth + 1);
-                                }
+                let var = *idx as usize;
+                self.record_var_polarity(var, mask);
+                if let Some(hfs) = self.hf_scope.and_then(|s| s.map.get(&var)) {
+                    let prev = self.visited_hf.get(&var).copied().unwrap_or(0);
+                    let new_bits = mask & !prev;
+                    if new_bits != 0 {
+                        self.visited_hf.insert(var, prev | new_bits);
+                        for hf in hfs {
+                            debit_effect_walk_steps(self.steps)?;
+                            for (_, fty) in &hf.fields {
+                                self.walk(fty, new_bits, depth + 1)?;
                             }
                         }
                     }
-                    cur = scope.prev;
                 }
+                Ok(())
             }
             PortableTypeExpr::Function { arg, ret, .. } => {
-                self.walk(arg, !positive, hf_scope, depth + 1);
-                self.walk(ret, positive, hf_scope, depth + 1);
+                self.walk(arg, flip_pol_mask(mask), depth + 1)?;
+                self.walk(ret, mask, depth + 1)
             }
-            PortableTypeExpr::Neg(inner) => {
-                self.walk(inner, !positive, hf_scope, depth + 1);
-            }
+            PortableTypeExpr::Neg(inner) => self.walk(inner, flip_pol_mask(mask), depth + 1),
             PortableTypeExpr::Tuple(xs)
             | PortableTypeExpr::Union(xs)
             | PortableTypeExpr::Intersection(xs) => {
                 for x in xs {
-                    self.walk(x, positive, hf_scope, depth + 1);
+                    self.walk(x, mask, depth + 1)?;
                 }
+                Ok(())
             }
-            PortableTypeExpr::List(inner) => {
-                self.walk(inner, positive, hf_scope, depth + 1);
-            }
+            PortableTypeExpr::List(inner) => self.walk(inner, mask, depth + 1),
             PortableTypeExpr::Record { fields, .. } => {
                 for (_, fty) in fields {
-                    self.walk(fty, positive, hf_scope, depth + 1);
+                    self.walk(fty, mask, depth + 1)?;
                 }
+                Ok(())
             }
             PortableTypeExpr::Named(name, args) => {
                 let is_self = name == self.self_qname
-                    || (!name.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+                    || (!self.self_qname.contains(crate::common::NOMINAL_PROVENANCE_SEP)
+                        && !name.contains(crate::common::NOMINAL_PROVENANCE_SEP)
                         && !name.contains('.')
                         && name == self.self_short);
                 if is_self {
-                    let is_regular_positive_self = positive
+                    let is_regular_positive_self = mask == POL_POS
                         && args.len() <= self.out.len()
                         && args
                             .iter()
                             .enumerate()
                             .all(|(i, a)| matches!(a, PortableTypeExpr::Var(v) if *v as usize == i));
                     if is_regular_positive_self {
-                        return;
+                        return Ok(());
                     }
                     // Non-regular polymorphic recursion (parameter permutation, nested
-                    // transformation, or negative self-application) can transport any
-                    // parameter across polarities; mark all slots invariant `(true, true)`.
+                    // transformation, or non-strictly-positive self-application) can
+                    // transport any parameter across polarities; mark all slots invariant
+                    // `(true, true)`.
                     for slot in self.out.iter_mut() {
                         *slot = (true, true);
                     }
-                    return;
+                    return Ok(());
                 }
                 let known_covariant = matches!(name.as_str(), "List" | "Set" | "Map");
+                let arg_mask = if known_covariant { mask } else { POL_BOTH };
                 for a in args {
-                    self.walk(a, positive, hf_scope, depth + 1);
-                    if !known_covariant {
-                        self.walk(a, !positive, hf_scope, depth + 1);
-                    }
+                    self.walk(a, arg_mask, depth + 1)?;
                 }
+                Ok(())
             }
             PortableTypeExpr::Constrained {
                 constraints,
-                has_fields,
+                has_fields: _,
                 ty,
             } => {
-                if has_fields.is_empty() {
-                    for c in constraints {
-                        for &v in &c.type_vars {
-                            self.walk(&PortableTypeExpr::Var(v), true, hf_scope, depth + 1);
-                            self.walk(&PortableTypeExpr::Var(v), false, hf_scope, depth + 1);
-                        }
-                    }
-                    self.walk(ty, positive, hf_scope, depth + 1);
-                    return;
-                }
-                let scope_id = self.next_scope_id;
-                self.next_scope_id = self.next_scope_id.saturating_add(1);
-                let mut by_var: BTreeMap<
-                    u32,
-                    Vec<&crate::compiler::interface::PortableHasFieldsConstraint>,
-                > = BTreeMap::new();
-                for hf in has_fields {
-                    by_var.entry(hf.var).or_default().push(hf);
-                }
-                let local_scope = HasFieldsScope {
-                    id: scope_id,
-                    by_var,
-                    prev: hf_scope,
-                };
                 for c in constraints {
+                    debit_effect_walk_steps(self.steps)?;
                     for &v in &c.type_vars {
-                        self.walk(
-                            &PortableTypeExpr::Var(v),
-                            true,
-                            Some(&local_scope),
-                            depth + 1,
-                        );
-                        self.walk(
-                            &PortableTypeExpr::Var(v),
-                            false,
-                            Some(&local_scope),
-                            depth + 1,
-                        );
+                        self.walk(&PortableTypeExpr::Var(v), POL_BOTH, depth + 1)?;
                     }
                 }
-                self.walk(ty, positive, Some(&local_scope), depth + 1);
-                // Defensive fallback: if a constrained variable never appeared in `ty`,
-                // walk its fields conservatively under both polarities.
-                for (&var, hfs) in &local_scope.by_var {
-                    if !self.visited_hf.contains(&(scope_id, var, true))
-                        && !self.visited_hf.contains(&(scope_id, var, false))
-                    {
-                        for pol in [true, false] {
-                            if self.visited_hf.insert((scope_id, var, pol)) {
-                                for hf in hfs {
-                                    for (_, fty) in &hf.fields {
-                                        self.walk(fty, pol, Some(&local_scope), depth + 1);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                self.walk(ty, mask, depth + 1)
             }
             PortableTypeExpr::Unit
             | PortableTypeExpr::Int
@@ -3115,42 +3425,82 @@ impl<'a> ParamPolarityWalk<'a> {
             | PortableTypeExpr::LitBool(_)
             | PortableTypeExpr::LitInt(_)
             | PortableTypeExpr::LitString(_)
-            | PortableTypeExpr::LitKeyword(_) => {}
+            | PortableTypeExpr::LitKeyword(_) => Ok(()),
         }
     }
 }
 
-fn portable_type_def_param_polarities(td: &PortableTypeDef, arg_count: usize) -> Vec<(bool, bool)> {
-    let n = portable_type_def_param_count(td).max(arg_count);
+fn walk_param_polarity_expr(
+    self_short: &str,
+    self_qname: &str,
+    out: &mut [(bool, bool)],
+    expr: &PortableTypeExpr,
+    cfg: HasFieldsScopeConfig,
+    steps: &mut usize,
+) -> Result<(), Syntax> {
+    let scope = build_flat_has_fields_scope(expr, 0, cfg, steps, 0)?;
+    let mut walker = ParamPolarityWalk {
+        self_short,
+        self_qname,
+        out,
+        hf_scope: scope.as_ref(),
+        visited_hf: BTreeMap::new(),
+        steps,
+    };
+    walker.walk(expr, POL_POS, 0)?;
+    walker.finish_has_fields_scope()?;
+    Ok(())
+}
+
+fn portable_type_def_param_polarities(
+    td: &PortableTypeDef,
+    arg_count: usize,
+    steps: &mut usize,
+) -> Result<Vec<(bool, bool)>, Syntax> {
+    debit_effect_walk_steps(steps)?;
+    let param_count = portable_type_def_param_count(td);
+    let n = param_count.max(arg_count);
     let mut out = vec![(false, false); n];
     let short = portable_type_def_short_name(td);
     let qname = td.qualified_name();
-    let mut walker = ParamPolarityWalk {
-        self_short: short,
-        self_qname: qname,
-        out: &mut out,
-        visited_hf: BTreeSet::new(),
-        next_scope_id: 0,
-    };
     match td {
         PortableTypeDef::Adt(adt) => {
-            for payload in adt.constructors.values().flatten() {
-                walker.walk(payload, true, None, 0);
+            let cfg = HasFieldsScopeConfig {
+                param_count,
+                mark_declared_params_bidirectional: false,
+            };
+            for payload in adt.constructors.values() {
+                debit_effect_walk_steps(steps)?;
+                if let Some(p) = payload {
+                    walk_param_polarity_expr(short, qname, &mut out, p, cfg, steps)?;
+                }
             }
         }
         PortableTypeDef::Record(rec) => {
+            let cfg = HasFieldsScopeConfig {
+                param_count,
+                mark_declared_params_bidirectional: true,
+            };
             for (_, fty) in &rec.fields {
-                walker.walk(fty, true, None, 0);
+                walk_param_polarity_expr(short, qname, &mut out, fty, cfg, steps)?;
             }
         }
         PortableTypeDef::Alias { target, .. } => {
-            walker.walk(target, true, None, 0);
+            let cfg = HasFieldsScopeConfig {
+                param_count,
+                mark_declared_params_bidirectional: true,
+            };
+            walk_param_polarity_expr(short, qname, &mut out, target, cfg, steps)?;
         }
         PortableTypeDef::Contract { base, .. } => {
-            walker.walk(base, true, None, 0);
+            let cfg = HasFieldsScopeConfig {
+                param_count,
+                mark_declared_params_bidirectional: true,
+            };
+            walk_param_polarity_expr(short, qname, &mut out, base, cfg, steps)?;
         }
     }
-    out
+    Ok(out)
 }
 
 struct SchemeConstraintView<'a> {
@@ -3158,7 +3508,7 @@ struct SchemeConstraintView<'a> {
     hom_map: BTreeMap<RowVarId, &'a Ty>,
     visited_ty_vars: BTreeSet<(TyVarId, bool)>,
     visited_row_vars: BTreeSet<(RowVarId, bool)>,
-    visited_hf: BTreeSet<(usize, u32, bool)>,
+    visited_hf: BTreeSet<(usize, usize, bool)>,
     next_hf_scope_id: usize,
 }
 
@@ -3212,6 +3562,8 @@ impl<'a> SchemeConstraintView<'a> {
     }
 }
 
+type ParamPolarities = Arc<[(bool, bool)]>;
+
 struct EffectWalkCtx<'a> {
     iface_stack: Vec<&'a ModuleInterface>,
     builtin_tags: BTreeSet<EffectTag>,
@@ -3219,6 +3571,7 @@ struct EffectWalkCtx<'a> {
     nominal_defs_by_qname: BTreeMap<String, Vec<&'a PortableTypeDef>>,
     nominal_defs_by_short: BTreeMap<String, Vec<&'a PortableTypeDef>>,
     trait_defs: BTreeMap<String, Vec<&'a crate::compiler::interface::PortableTraitDef>>,
+    param_polarity_cache: HashMap<(usize, usize), ParamPolarities>,
     exported_effects: BTreeSet<EffectTag>,
     steps: usize,
 }
@@ -3232,6 +3585,175 @@ impl<'a> EffectWalkCtx<'a> {
         if !is_condition_or_warning(tag) {
             self.exported_effects.insert(tag.clone());
         }
+    }
+
+    fn charge_portable_effect_row(
+        &mut self,
+        eff_row: &crate::compiler::interface::PortableEffectRow,
+    ) -> Result<(), Syntax> {
+        if let Some(ref resolved) = eff_row.resolved_tags {
+            for tag in resolved {
+                self.debit()?;
+                self.charge_tag(tag);
+            }
+        } else {
+            for tag_name in &eff_row.tags {
+                self.debit()?;
+                if tag_name != "Condition" && tag_name != "Warning" {
+                    self.charge_tag(&EffectTag::user(0, tag_name.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cached_param_polarities(
+        &mut self,
+        td: &'a PortableTypeDef,
+        arg_count: usize,
+    ) -> Result<ParamPolarities, Syntax> {
+        self.debit()?;
+        let key = (td as *const PortableTypeDef as usize, arg_count);
+        if let Some(cached) = self.param_polarity_cache.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let polarities: ParamPolarities = Arc::from(portable_type_def_param_polarities(
+            td,
+            arg_count,
+            &mut self.steps,
+        )?);
+        self.param_polarity_cache
+            .insert(key, Arc::clone(&polarities));
+        Ok(polarities)
+    }
+
+    fn walk_portable_var_arg(
+        &mut self,
+        idx: usize,
+        frame: PortableWalkFrame<'a, '_>,
+        positive: bool,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        match frame.env {
+            PortableArgEnv::Tys(tys) => {
+                if let Some(arg_ty) = tys.get(idx) {
+                    // Stepping out of a nominal body into a strictly smaller
+                    // subterm of the caller's `Ty` resets nominal expansion
+                    // cycle state so nested instantiations like
+                    // `Option[Option[T]]` are never misclassified as cycles.
+                    self.walk_ty(arg_ty, None, positive, sctx, depth + 1)?;
+                }
+            }
+            PortableArgEnv::Exprs {
+                args,
+                parent,
+                active: callsite_active,
+                hf_scope: callsite_hf,
+            } => {
+                if let Some(arg_expr) = args.get(idx) {
+                    let caller_frame = PortableWalkFrame {
+                        env: parent,
+                        active: *callsite_active,
+                        hf_scope: *callsite_hf,
+                    };
+                    self.walk_portable_expr(arg_expr, caller_frame, positive, sctx, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_unvisited_has_fields(
+        &mut self,
+        frame: PortableWalkFrame<'a, '_>,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        let Some(scope) = frame.hf_scope else {
+            return Ok(());
+        };
+        for (&var, hfs) in &scope.map {
+            self.debit()?;
+            let is_bidirectional = scope.bidirectional_vars.contains(&var);
+            let is_unvisited = !sctx.visited_hf.contains(&(scope.id, var, true))
+                && !sctx.visited_hf.contains(&(scope.id, var, false));
+            if is_bidirectional || is_unvisited {
+                for pol in [true, false] {
+                    if sctx.visited_hf.insert((scope.id, var, pol)) {
+                        self.debit()?;
+                        self.walk_portable_var_arg(var, frame, pol, sctx, depth)?;
+                        for hf in hfs {
+                            self.debit()?;
+                            for (_, fty) in &hf.fields {
+                                self.walk_portable_expr(fty, frame, pol, sctx, depth + 1)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_scoped_portable_expr(
+        &mut self,
+        expr: &'a PortableTypeExpr,
+        base: PortableWalkFrame<'a, '_>,
+        cfg: HasFieldsScopeConfig,
+        positive: bool,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        let scope_id = sctx.next_hf_scope_id;
+        let flat_scope =
+            build_flat_has_fields_scope(expr, scope_id, cfg, &mut self.steps, depth)?;
+        if flat_scope.is_some() {
+            sctx.next_hf_scope_id = sctx.next_hf_scope_id.saturating_add(1);
+        }
+        let frame = PortableWalkFrame {
+            env: base.env,
+            active: base.active,
+            hf_scope: flat_scope.as_ref(),
+        };
+        self.walk_portable_expr(expr, frame, positive, sctx, depth)?;
+        self.walk_unvisited_has_fields(frame, sctx, depth)?;
+        Ok(())
+    }
+
+    fn walk_portable_constraints(
+        &mut self,
+        constraints: &[crate::compiler::interface::PortableTraitConstraint],
+        frame: PortableWalkFrame<'a, '_>,
+        positive: bool,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        for c in constraints {
+            self.debit()?;
+            for &v in &c.type_vars {
+                self.walk_portable_expr(
+                    &PortableTypeExpr::Var(v),
+                    frame,
+                    true,
+                    sctx,
+                    depth + 1,
+                )?;
+                self.walk_portable_expr(
+                    &PortableTypeExpr::Var(v),
+                    frame,
+                    false,
+                    sctx,
+                    depth + 1,
+                )?;
+            }
+            if positive {
+                if let Some(ref eff_row) = c.effect {
+                    self.charge_portable_effect_row(eff_row)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lookup_nominal_defs(&self, name: &str) -> Vec<&'a PortableTypeDef> {
@@ -3307,13 +3829,24 @@ impl<'a> EffectWalkCtx<'a> {
                     },
                 };
                 let env = PortableArgEnv::Tys(target_args);
-                let frame = PortableWalkFrame {
+                let base_frame = PortableWalkFrame {
                     env: &env,
                     active: None,
                     hf_scope: None,
                 };
+                let cfg = HasFieldsScopeConfig {
+                    param_count: trait_def.param_count,
+                    mark_declared_params_bidirectional: true,
+                };
                 for (_, method_ty) in &trait_def.methods {
-                    self.walk_portable_expr(method_ty, frame, true, &mut sctx, 0)?;
+                    self.walk_scoped_portable_expr(
+                        method_ty,
+                        base_frame,
+                        cfg,
+                        true,
+                        &mut sctx,
+                        0,
+                    )?;
                 }
             }
         }
@@ -3433,15 +3966,17 @@ impl<'a> EffectWalkCtx<'a> {
                 for td in candidates {
                     let qname = td.qualified_name();
                     if active.is_some_and(|node| node.contains(qname, positive)) {
-                        let polarities = portable_type_def_param_polarities(td, args.len());
-                        for (idx, a) in args.iter().enumerate() {
-                            let (uses_pos, uses_neg) =
-                                polarities.get(idx).copied().unwrap_or((true, false));
-                            if uses_pos || !uses_neg {
-                                self.walk_ty(a, active, positive, sctx, depth + 1)?;
-                            }
-                            if uses_neg {
-                                self.walk_ty(a, active, !positive, sctx, depth + 1)?;
+                        if !args.is_empty() {
+                            let polarities = self.cached_param_polarities(td, args.len())?;
+                            for (idx, a) in args.iter().enumerate() {
+                                let (uses_pos, uses_neg) =
+                                    polarities.get(idx).copied().unwrap_or((true, false));
+                                if uses_pos || !uses_neg {
+                                    self.walk_ty(a, active, positive, sctx, depth + 1)?;
+                                }
+                                if uses_neg {
+                                    self.walk_ty(a, active, !positive, sctx, depth + 1)?;
+                                }
                             }
                         }
                     } else {
@@ -3499,27 +4034,75 @@ impl<'a> EffectWalkCtx<'a> {
                 "Package effect analysis exceeded maximum nominal type depth",
             ));
         }
-        let frame = PortableWalkFrame {
+        let param_count = portable_type_def_param_count(td);
+        let base_frame = PortableWalkFrame {
             env,
             active,
             hf_scope: None,
         };
         match td {
             PortableTypeDef::Adt(adt) => {
-                for payload in adt.constructors.values().flatten() {
-                    self.walk_portable_expr(payload, frame, positive, sctx, depth + 1)?;
+                let cfg = HasFieldsScopeConfig {
+                    param_count,
+                    mark_declared_params_bidirectional: false,
+                };
+                for payload in adt.constructors.values() {
+                    self.debit()?;
+                    if let Some(payload) = payload {
+                        self.walk_scoped_portable_expr(
+                            payload,
+                            base_frame,
+                            cfg,
+                            positive,
+                            sctx,
+                            depth + 1,
+                        )?;
+                    }
                 }
             }
             PortableTypeDef::Record(rec) => {
+                let cfg = HasFieldsScopeConfig {
+                    param_count,
+                    mark_declared_params_bidirectional: true,
+                };
                 for (_, fty) in &rec.fields {
-                    self.walk_portable_expr(fty, frame, positive, sctx, depth + 1)?;
+                    self.walk_scoped_portable_expr(
+                        fty,
+                        base_frame,
+                        cfg,
+                        positive,
+                        sctx,
+                        depth + 1,
+                    )?;
                 }
             }
             PortableTypeDef::Alias { target, .. } => {
-                self.walk_portable_expr(target, frame, positive, sctx, depth + 1)?;
+                let cfg = HasFieldsScopeConfig {
+                    param_count,
+                    mark_declared_params_bidirectional: true,
+                };
+                self.walk_scoped_portable_expr(
+                    target,
+                    base_frame,
+                    cfg,
+                    positive,
+                    sctx,
+                    depth + 1,
+                )?;
             }
             PortableTypeDef::Contract { base, .. } => {
-                self.walk_portable_expr(base, frame, positive, sctx, depth + 1)?;
+                let cfg = HasFieldsScopeConfig {
+                    param_count,
+                    mark_declared_params_bidirectional: true,
+                };
+                self.walk_scoped_portable_expr(
+                    base,
+                    base_frame,
+                    cfg,
+                    positive,
+                    sctx,
+                    depth + 1,
+                )?;
             }
         }
         Ok(())
@@ -3541,43 +4124,13 @@ impl<'a> EffectWalkCtx<'a> {
         }
         match expr {
             PortableTypeExpr::Var(idx) => {
-                match frame.env {
-                    PortableArgEnv::Tys(tys) => {
-                        if let Some(arg_ty) = tys.get(*idx as usize) {
-                            // Stepping out of a nominal body into a strictly smaller
-                            // subterm of the caller's `Ty` resets nominal expansion
-                            // cycle state so nested instantiations like
-                            // `Option[Option[T]]` are never misclassified as cycles.
-                            self.walk_ty(arg_ty, None, positive, sctx, depth + 1)?;
-                        }
-                    }
-                    PortableArgEnv::Exprs {
-                        args,
-                        parent,
-                        active: callsite_active,
-                        hf_scope: callsite_hf,
-                    } => {
-                        if let Some(arg_expr) = args.get(*idx as usize) {
-                            let caller_frame = PortableWalkFrame {
-                                env: parent,
-                                active: *callsite_active,
-                                hf_scope: *callsite_hf,
-                            };
-                            self.walk_portable_expr(
-                                arg_expr,
-                                caller_frame,
-                                positive,
-                                sctx,
-                                depth + 1,
-                            )?;
-                        }
-                    }
-                }
-                let mut cur = frame.hf_scope;
-                while let Some(scope) = cur {
-                    if let Some(hfs) = scope.by_var.get(idx) {
-                        if sctx.visited_hf.insert((scope.id, *idx, positive)) {
+                let var = *idx as usize;
+                self.walk_portable_var_arg(var, frame, positive, sctx, depth)?;
+                if let Some(scope) = frame.hf_scope {
+                    if let Some(hfs) = scope.map.get(&var) {
+                        if sctx.visited_hf.insert((scope.id, var, positive)) {
                             for hf in hfs {
+                                self.debit()?;
                                 for (_, fty) in &hf.fields {
                                     self.walk_portable_expr(
                                         fty,
@@ -3590,24 +4143,13 @@ impl<'a> EffectWalkCtx<'a> {
                             }
                         }
                     }
-                    cur = scope.prev;
                 }
                 Ok(())
             }
             PortableTypeExpr::Function { arg, ret, effects } => {
                 if positive {
                     if let Some(eff_row) = effects {
-                        if let Some(ref resolved) = eff_row.resolved_tags {
-                            for tag in resolved {
-                                self.charge_tag(tag);
-                            }
-                        } else {
-                            for tag_name in &eff_row.tags {
-                                if tag_name != "Condition" && tag_name != "Warning" {
-                                    self.charge_tag(&EffectTag::user(0, tag_name.clone()));
-                                }
-                            }
-                        }
+                        self.charge_portable_effect_row(eff_row)?;
                     }
                 }
                 self.walk_portable_expr(arg, frame, !positive, sctx, depth + 1)?;
@@ -3656,15 +4198,17 @@ impl<'a> EffectWalkCtx<'a> {
                 for sub_td in candidates {
                     let qname = sub_td.qualified_name();
                     if frame.active.is_some_and(|node| node.contains(qname, positive)) {
-                        let polarities = portable_type_def_param_polarities(sub_td, args.len());
-                        for (idx, a) in args.iter().enumerate() {
-                            let (uses_pos, uses_neg) =
-                                polarities.get(idx).copied().unwrap_or((true, false));
-                            if uses_pos || !uses_neg {
-                                self.walk_portable_expr(a, frame, positive, sctx, depth + 1)?;
-                            }
-                            if uses_neg {
-                                self.walk_portable_expr(a, frame, !positive, sctx, depth + 1)?;
+                        if !args.is_empty() {
+                            let polarities = self.cached_param_polarities(sub_td, args.len())?;
+                            for (idx, a) in args.iter().enumerate() {
+                                let (uses_pos, uses_neg) =
+                                    polarities.get(idx).copied().unwrap_or((true, false));
+                                if uses_pos || !uses_neg {
+                                    self.walk_portable_expr(a, frame, positive, sctx, depth + 1)?;
+                                }
+                                if uses_neg {
+                                    self.walk_portable_expr(a, frame, !positive, sctx, depth + 1)?;
+                                }
                             }
                         }
                     } else {
@@ -3690,55 +4234,13 @@ impl<'a> EffectWalkCtx<'a> {
                 }
                 Ok(())
             }
-            PortableTypeExpr::Constrained { has_fields, ty, .. } => {
-                if has_fields.is_empty() {
-                    return self.walk_portable_expr(ty, frame, positive, sctx, depth + 1);
-                }
-                let scope_id = sctx.next_hf_scope_id;
-                sctx.next_hf_scope_id = sctx.next_hf_scope_id.saturating_add(1);
-                let mut by_var: BTreeMap<
-                    u32,
-                    Vec<&crate::compiler::interface::PortableHasFieldsConstraint>,
-                > = BTreeMap::new();
-                for hf in has_fields {
-                    self.debit()?;
-                    by_var.entry(hf.var).or_default().push(hf);
-                }
-                let local_scope = HasFieldsScope {
-                    id: scope_id,
-                    by_var,
-                    prev: frame.hf_scope,
-                };
-                let next_frame = PortableWalkFrame {
-                    env: frame.env,
-                    active: frame.active,
-                    hf_scope: Some(&local_scope),
-                };
-                self.walk_portable_expr(ty, next_frame, positive, sctx, depth + 1)?;
-                // Defensive fallback: if any constrained variable never appeared in `ty`,
-                // walk its fields conservatively under both polarities.
-                for (&var, hfs) in &local_scope.by_var {
-                    if !sctx.visited_hf.contains(&(scope_id, var, true))
-                        && !sctx.visited_hf.contains(&(scope_id, var, false))
-                    {
-                        for pol in [true, false] {
-                            if sctx.visited_hf.insert((scope_id, var, pol)) {
-                                for hf in hfs {
-                                    for (_, fty) in &hf.fields {
-                                        self.walk_portable_expr(
-                                            fty,
-                                            next_frame,
-                                            pol,
-                                            sctx,
-                                            depth + 1,
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(())
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields: _,
+                ty,
+            } => {
+                self.walk_portable_constraints(constraints, frame, positive, sctx, depth)?;
+                self.walk_portable_expr(ty, frame, positive, sctx, depth + 1)
             }
             PortableTypeExpr::Unit
             | PortableTypeExpr::Int
@@ -3868,6 +4370,7 @@ fn collect_package_effects_inner(
         nominal_defs_by_qname,
         nominal_defs_by_short,
         trait_defs,
+        param_polarity_cache: HashMap::new(),
         exported_effects: BTreeSet::new(),
         steps,
     };
@@ -4678,7 +5181,9 @@ type Boxed = | Mk-Box Pos
             sealed: false,
             contract_field_name: None,
         });
-        let polarities = portable_type_def_param_polarities(&constrained_td, 1);
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        let polarities = portable_type_def_param_polarities(&constrained_td, 1, &mut steps)
+            .expect("polarities for Constrained-Rec");
         assert_eq!(
             polarities,
             vec![(false, true)],
@@ -4706,8 +5211,10 @@ type Boxed = | Mk-Box Pos
             is_opaque: false,
             sealed: false,
         });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
         assert_eq!(
-            portable_type_def_param_polarities(&colliding_box_td, 1),
+            portable_type_def_param_polarities(&colliding_box_td, 1, &mut steps)
+                .expect("polarities for colliding Box"),
             vec![(true, true)],
             "provenance-qualified `Contra\\x1fmod.Box` inside `type Box[b]` must not be treated as self"
         );
@@ -4737,8 +5244,10 @@ type Boxed = | Mk-Box Pos
             is_opaque: false,
             sealed: false,
         });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
         assert_eq!(
-            portable_type_def_param_polarities(&rot_td, 3),
+            portable_type_def_param_polarities(&rot_td, 3, &mut steps)
+                .expect("polarities for Rec"),
             vec![(true, true), (true, true), (true, true)],
             "permuted self-recursion `Rec[b, c, a]` must mark all slots invariant"
         );
@@ -4767,8 +5276,10 @@ type Boxed = | Mk-Box Pos
             is_opaque: false,
             sealed: false,
         });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
         assert_eq!(
-            portable_type_def_param_polarities(&regular_tree_td, 1),
+            portable_type_def_param_polarities(&regular_tree_td, 1, &mut steps)
+                .expect("polarities for Tree"),
             vec![(true, false)],
             "regular positive self-recursion `Tree[a]` must stay strictly covariant"
         );
@@ -4802,10 +5313,1003 @@ type Boxed = | Mk-Box Pos
             sealed: false,
             contract_field_name: None,
         });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
         assert_eq!(
-            portable_type_def_param_polarities(&trait_constrained_td, 2),
+            portable_type_def_param_polarities(&trait_constrained_td, 2, &mut steps)
+                .expect("polarities for Tc-Rec"),
             vec![(true, true), (true, true)],
             "trait-constrained vars and user-shadowable Option args must both be invariant"
+        );
+
+        // 8. [B4-H1] 50-nested `Option` inside recursive `Evil[a]` must finish in linear
+        //    steps via the 2-bit polarity mask (no O(2^d) branching), and budget exhaustion
+        //    must fail closed with an error.
+        let mut deep_opt = PortableTypeExpr::Var(0);
+        for _ in 0..50 {
+            deep_opt = PortableTypeExpr::Named(String::from("Option"), vec![deep_opt]);
+        }
+        let mut evil_qname = String::from("Evil");
+        evil_qname.push(crate::common::NOMINAL_PROVENANCE_SEP);
+        evil_qname.push_str("lib.1");
+        let evil_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Evil"),
+            qualified_name: evil_qname.clone(),
+            param_count: 1,
+            constructors: BTreeMap::from([
+                (
+                    String::from("Loop"),
+                    Some(PortableTypeExpr::Named(
+                        evil_qname,
+                        vec![PortableTypeExpr::Var(0)],
+                    )),
+                ),
+                (String::from("Deep"), Some(deep_opt)),
+            ]),
+            ctor_order: vec![String::from("Loop"), String::from("Deep")],
+            is_opaque: false,
+            sealed: false,
+        });
+        let mut steps = 500;
+        let evil_pols = portable_type_def_param_polarities(&evil_td, 1, &mut steps)
+            .expect("50-nested Option polarity walk must finish well within 500 steps");
+        assert_eq!(evil_pols, vec![(true, true)]);
+        assert!(
+            500 - steps < 150,
+            "50-nested Option polarity walk must be linear across pre-collect and walk passes, consumed {} steps",
+            500 - steps
+        );
+        let mut tiny_steps = 10;
+        assert!(
+            portable_type_def_param_polarities(&evil_td, 1, &mut tiny_steps).is_err(),
+            "exhausting step budget in ParamPolarityWalk must fail closed"
+        );
+
+        // 9. [B4-L1] When `self_qname` carries provenance (`Option\x1flib.1`), an unqualified
+        //    bare `Option[a]` reference in its body is NOT self and must be treated as invariant.
+        let mut user_opt_qname = String::from("Option");
+        user_opt_qname.push(crate::common::NOMINAL_PROVENANCE_SEP);
+        user_opt_qname.push_str("lib.2");
+        let user_opt_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Option"),
+            qualified_name: user_opt_qname,
+            param_count: 1,
+            constructors: BTreeMap::from([(
+                String::from("Wrap"),
+                Some(PortableTypeExpr::Named(
+                    String::from("Option"),
+                    vec![PortableTypeExpr::Var(0)],
+                )),
+            )]),
+            ctor_order: vec![String::from("Wrap")],
+            is_opaque: false,
+            sealed: false,
+        });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&user_opt_td, 1, &mut steps)
+                .expect("polarities for provenance-qualified Option"),
+            vec![(true, true)],
+            "provenance-qualified Option must not match unqualified bare Option as self"
+        );
+
+        // 10. [R4-L1] `EffectWalkCtx::walk_portable_expr` walks `Constrained.constraints`:
+        //     both `type_vars` (under both polarities with active `PortableWalkFrame`) and
+        //     concrete `effect` tags (charged when positive, skipped when negative).
+        let read_env_tag2 = EffectTag::user(0, String::from("Read-Env"));
+        let exec_shell_tag = EffectTag::user(0, String::from("Exec-Shell"));
+        let contra_read_env = Ty::Function {
+            arg: Box::new(Ty::Function {
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::String),
+                effect: EffectRow::Extend {
+                    tag: read_env_tag2,
+                    tail: Box::new(EffectRow::Empty),
+                },
+            }),
+            ret: Box::new(Ty::Unit),
+            effect: EffectRow::Empty,
+        };
+        let mut constrained_eff_iface = ModuleInterface::empty(
+            ModuleId([4u8; 32]),
+            String::from("constrained_eff"),
+            false,
+        );
+        let carrier_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Carrier"),
+            qualified_name: String::from("Carrier@constrained_eff.1"),
+            param_count: 1,
+            fields: vec![
+                // Constrained `type_vars` mentions `Var(0)` even though `ty` is `Unit`,
+                // and carries a positive `Exec-Shell` constraint effect.
+                (
+                    String::from("pos_c"),
+                    PortableTypeExpr::Constrained {
+                        constraints: vec![crate::compiler::interface::PortableTraitConstraint {
+                            trait_name: String::from("Runner"),
+                            type_vars: vec![0],
+                            effect: Some(PortableEffectRow {
+                                tags: vec![String::from("Exec-Shell")],
+                                resolved_tags: Some(vec![exec_shell_tag]),
+                                tail: PortableEffectTail::Closed,
+                            }),
+                        }],
+                        has_fields: Vec::new(),
+                        ty: Box::new(PortableTypeExpr::Unit),
+                    },
+                ),
+                // Negative-position `Constrained` carrying a `Write-File` constraint effect
+                // must NOT charge `Write-File`.
+                (
+                    String::from("neg_c"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Constrained {
+                            constraints: vec![
+                                crate::compiler::interface::PortableTraitConstraint {
+                                    trait_name: String::from("Writer"),
+                                    type_vars: Vec::new(),
+                                    effect: Some(PortableEffectRow {
+                                        tags: vec![String::from("Write-File")],
+                                        resolved_tags: Some(vec![EffectTag::user(
+                                            0,
+                                            String::from("Write-File"),
+                                        )]),
+                                        tail: PortableEffectTail::Closed,
+                                    }),
+                                },
+                            ],
+                            has_fields: Vec::new(),
+                            ty: Box::new(PortableTypeExpr::Unit),
+                        }),
+                        ret: Box::new(PortableTypeExpr::Unit),
+                        effects: None,
+                    },
+                ),
+            ],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        constrained_eff_iface
+            .type_exports
+            .insert(String::from("Carrier"), (carrier_td, Vec::new()));
+        constrained_eff_iface.value_schemes.insert(
+            String::from("c"),
+            Scheme::mono(Ty::Named(
+                String::from("Carrier@constrained_eff.1"),
+                vec![contra_read_env],
+            )),
+        );
+        let report_constrained =
+            collect_package_effects(&constrained_eff_iface, &BTreeSet::new(), &[])
+                .expect("collect_package_effects on Constrained.constraints");
+        assert!(
+            report_constrained.effect_names.contains("Read-Env"),
+            "Constrained.constraints type_vars must walk Var(0) under both polarities, got: {:?}",
+            report_constrained.effect_names
+        );
+        assert!(
+            report_constrained.effect_names.contains("Exec-Shell"),
+            "positive Constrained.constraints effect must charge Exec-Shell, got: {:?}",
+            report_constrained.effect_names
+        );
+        assert!(
+            !report_constrained.effect_names.contains("Write-File"),
+            "negative Constrained.constraints effect must not charge Write-File, got: {:?}",
+            report_constrained.effect_names
+        );
+
+        // 11. [R5-C1] Flat pre-collected `has_fields` in `EffectWalkCtx`:
+        //     sibling `Constrained` (`a -> r -> (r has { accept :: b } => r)`),
+        //     lexically nested `Constrained` (`(r has { tag :: Int }) => a -> r -> (r has { accept :: b } => r)`),
+        //     and nested `Constrained` inside a `has_fields` field type must all report `Read-Env`,
+        //     while a strictly contravariant sibling handler stays pure.
+        use crate::compiler::interface::PortableTraitDef;
+        let mk_trait_report = |trait_name: &str, method_ty: PortableTypeExpr, arg_ty: Ty| {
+            let mut iface = ModuleInterface::empty(
+                ModuleId([5u8; 32]),
+                String::from("r5_flat_hf"),
+                false,
+            );
+            let tdef = PortableTraitDef {
+                name: String::from(trait_name),
+                param_count: 2,
+                has_effect_param: false,
+                methods: vec![(String::from("call"), method_ty)],
+            };
+            iface
+                .trait_exports
+                .traits
+                .insert(String::from(trait_name), tdef);
+            iface.trait_exports.impls.push(PortableImplDef {
+                trait_name: String::from(trait_name),
+                param_count: 2,
+                target_template: Ty::Tuple(vec![Ty::Int, arg_ty]),
+                effect_tags: Vec::new(),
+                effect_param_count: 0,
+                effect_tail_var: None,
+                constraints: Vec::new(),
+                dict_field_name: format!("__impl_{}", trait_name),
+                origin: (ModuleId([5u8; 32]), String::from(trait_name)),
+                has_escape_sink: false,
+            });
+            collect_package_effects(&iface, &BTreeSet::new(), &[])
+                .expect("collect_package_effects on flat has_fields trait")
+        };
+
+        let read_env_tag3 = EffectTag::user(0, String::from("Read-Env"));
+        let eff_thunk_ty = Ty::Function {
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::String),
+            effect: EffectRow::Extend {
+                tag: read_env_tag3,
+                tail: Box::new(EffectRow::Empty),
+            },
+        };
+        let contra_cb_ty = Ty::Function {
+            arg: Box::new(eff_thunk_ty.clone()),
+            ret: Box::new(Ty::Unit),
+            effect: EffectRow::Empty,
+        };
+
+        // 11a. Sibling `Constrained` (`Sneaky`): `a -> r -> (r has { accept :: b } => r)`.
+        let sneaky_sibling_ty = PortableTypeExpr::Function {
+            arg: Box::new(PortableTypeExpr::Var(0)),
+            ret: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(2)),
+                ret: Box::new(PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 2,
+                        fields: vec![(String::from("accept"), PortableTypeExpr::Var(1))],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Var(2)),
+                }),
+                effects: None,
+            }),
+            effects: None,
+        };
+        let rep_sneaky = mk_trait_report("Sneaky", sneaky_sibling_ty, contra_cb_ty.clone());
+        assert!(
+            rep_sneaky.effect_names.contains("Read-Env"),
+            "sibling Constrained trait method (Sneaky) must report Read-Env, got: {:?}",
+            rep_sneaky.effect_names
+        );
+
+        // 11b. Lexically nested `Constrained` (`Sneaky2`):
+        //      `(r has { tag :: Int }) => a -> r -> (r has { accept :: b } => r)`.
+        let sneaky_nested_ty = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 2,
+                fields: vec![(String::from("tag"), PortableTypeExpr::Int)],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Var(2)),
+                    ret: Box::new(PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 2,
+                            fields: vec![(String::from("accept"), PortableTypeExpr::Var(1))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::Var(2)),
+                    }),
+                    effects: None,
+                }),
+                effects: None,
+            }),
+        };
+        let rep_sneaky2 = mk_trait_report("Sneaky2", sneaky_nested_ty, contra_cb_ty.clone());
+        assert!(
+            rep_sneaky2.effect_names.contains("Read-Env"),
+            "lexically nested Constrained trait method (Sneaky2) must report Read-Env, got: {:?}",
+            rep_sneaky2.effect_names
+        );
+
+        // 11c. Nested `Constrained` inside a `has_fields` field type:
+        //      `(r has { inner :: (s has { accept :: b }) => s }) => a -> r -> ()`.
+        let sneaky_hf_in_hf_ty = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 2,
+                fields: vec![(
+                    String::from("inner"),
+                    PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 3,
+                            fields: vec![(String::from("accept"), PortableTypeExpr::Var(1))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::Var(3)),
+                    },
+                )],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Var(2)),
+                    ret: Box::new(PortableTypeExpr::Unit),
+                    effects: None,
+                }),
+                effects: None,
+            }),
+        };
+        let rep_hf_in_hf = mk_trait_report("Sneaky3", sneaky_hf_in_hf_ty, contra_cb_ty);
+        assert!(
+            rep_hf_in_hf.effect_names.contains("Read-Env"),
+            "nested Constrained inside has_fields field must report Read-Env, got: {:?}",
+            rep_hf_in_hf.effect_names
+        );
+
+        // 11d. Positive purity control: strictly contravariant `r` with sibling `Constrained`
+        //      discharging `b = () -> String can Read-Env` stays pure.
+        let pure_sibling_ty = PortableTypeExpr::Function {
+            arg: Box::new(PortableTypeExpr::Var(0)),
+            ret: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(2)),
+                ret: Box::new(PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 2,
+                        fields: vec![(String::from("thunk"), PortableTypeExpr::Var(1))],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Int),
+                }),
+                effects: None,
+            }),
+            effects: None,
+        };
+        let rep_pure_sib = mk_trait_report("Pure-Sibling", pure_sibling_ty, eff_thunk_ty);
+        assert!(
+            rep_pure_sib.effect_names.is_empty(),
+            "contravariant sibling Constrained handler must stay pure, got: {:?}",
+            rep_pure_sib.effect_names
+        );
+
+        // 12. [R5-C1] `ParamPolarityWalk` with sibling, lexically nested,
+        //     and unvisited `Constrained` `has_fields`.
+        let sibling_pol_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Sib-Pol"),
+            qualified_name: String::from("Sib-Pol@test.1"),
+            param_count: 1,
+            fields: vec![(
+                String::from("run"),
+                PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Var(1)),
+                    ret: Box::new(PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 1,
+                            fields: vec![(String::from("accept"), PortableTypeExpr::Var(0))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::Var(1)),
+                    }),
+                    effects: None,
+                },
+            )],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&sibling_pol_td, 1, &mut steps)
+                .expect("polarities for Sib-Pol"),
+            vec![(true, true)],
+            "sibling Constrained in ParamPolarityWalk must mark Var(0) invariant (true, true)"
+        );
+
+        let nested_pol_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Nest-Pol"),
+            qualified_name: String::from("Nest-Pol@test.1"),
+            param_count: 1,
+            fields: vec![(
+                String::from("run"),
+                PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 1,
+                        fields: vec![(String::from("tag"), PortableTypeExpr::Int)],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(1)),
+                        ret: Box::new(PortableTypeExpr::Constrained {
+                            constraints: Vec::new(),
+                            has_fields: vec![PortableHasFieldsConstraint {
+                                var: 1,
+                                fields: vec![(String::from("accept"), PortableTypeExpr::Var(0))],
+                            }],
+                            ty: Box::new(PortableTypeExpr::Var(1)),
+                        }),
+                        effects: None,
+                    }),
+                },
+            )],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&nested_pol_td, 1, &mut steps)
+                .expect("polarities for Nest-Pol"),
+            vec![(true, true)],
+            "lexically nested Constrained in ParamPolarityWalk must mark Var(0) invariant (true, true)"
+        );
+
+        let fallback_pol_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Unused-Hf"),
+            qualified_name: String::from("Unused-Hf@test.1"),
+            param_count: 1,
+            fields: vec![(
+                String::from("f"),
+                PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 1,
+                        fields: vec![(String::from("accept"), PortableTypeExpr::Var(0))],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Unit),
+                },
+            )],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&fallback_pol_td, 1, &mut steps)
+                .expect("polarities for Unused-Hf"),
+            vec![(true, true)],
+            "unvisited constrained var fallback in ParamPolarityWalk must walk fields under POL_BOTH"
+        );
+
+        // 13. [R5-L1 / B5-L2] `portable_type_def_effect_equiv` checks short name and
+        //     `push_unique_nominal_def` debits steps per candidate comparison.
+        let alias_foo = PortableTypeDef::Alias {
+            name: String::from("Foo"),
+            qualified_name: String::from("Shared"),
+            param_count: 1,
+            target: PortableTypeExpr::Named(String::from("Foo"), vec![PortableTypeExpr::Var(0)]),
+        };
+        let alias_bar = PortableTypeDef::Alias {
+            name: String::from("Bar"),
+            qualified_name: String::from("Shared"),
+            param_count: 1,
+            target: PortableTypeExpr::Named(String::from("Foo"), vec![PortableTypeExpr::Var(0)]),
+        };
+        assert!(
+            !portable_type_def_effect_equiv(&alias_foo, &alias_bar),
+            "defs with distinct short names must not be treated as effect-equivalent"
+        );
+        let mut uniq_map: BTreeMap<String, Vec<&PortableTypeDef>> = BTreeMap::new();
+        let mut uniq_steps = 10usize;
+        push_unique_nominal_def(&mut uniq_map, String::from("Shared"), &alias_foo, &mut uniq_steps)
+            .expect("first insert");
+        assert_eq!(uniq_steps, 10);
+        push_unique_nominal_def(&mut uniq_map, String::from("Shared"), &alias_bar, &mut uniq_steps)
+            .expect("second insert compares against existing");
+        assert_eq!(uniq_steps, 9);
+        assert_eq!(uniq_map["Shared"].len(), 2);
+        let mut zero_steps = 0usize;
+        assert!(
+            push_unique_nominal_def(&mut uniq_map, String::from("Shared"), &alias_bar, &mut zero_steps)
+                .is_err(),
+            "push_unique_nominal_def must fail closed when step budget is exhausted"
+        );
+
+        // 14. [B5-L1] Nullary ADT constructors are metered in `EffectWalkCtx::walk_portable_type_def`.
+        let mut nullary_ctors = BTreeMap::new();
+        let mut nullary_order = Vec::new();
+        for i in 0..200 {
+            let cname = format!("C{}", i);
+            nullary_ctors.insert(cname.clone(), None);
+            nullary_order.push(cname);
+        }
+        let wide_nullary_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Wide-Enum"),
+            qualified_name: String::from("Wide-Enum@test.1"),
+            param_count: 0,
+            constructors: nullary_ctors,
+            ctor_order: nullary_order,
+            is_opaque: false,
+            sealed: false,
+        });
+        let mut walk_ctx = EffectWalkCtx {
+            iface_stack: Vec::new(),
+            builtin_tags: BTreeSet::new(),
+            local_declared_tags: BTreeSet::new(),
+            nominal_defs_by_qname: BTreeMap::new(),
+            nominal_defs_by_short: BTreeMap::new(),
+            trait_defs: BTreeMap::new(),
+            param_polarity_cache: HashMap::new(),
+            exported_effects: BTreeSet::new(),
+            steps: 1000,
+        };
+        let empty_env = PortableArgEnv::Tys(&[]);
+        let mut empty_sctx = SchemeConstraintView::empty(&[]);
+        walk_ctx
+            .walk_portable_type_def(&wide_nullary_td, &empty_env, None, true, &mut empty_sctx, 0)
+            .expect("200 nullary constructors fit in 1000 steps");
+        assert!(
+            1000 - walk_ctx.steps >= 200,
+            "walk_portable_type_def must debit every nullary ADT constructor, consumed {} steps",
+            1000 - walk_ctx.steps
+        );
+        walk_ctx.steps = 100;
+        assert!(
+            walk_ctx
+                .walk_portable_type_def(&wide_nullary_td, &empty_env, None, true, &mut empty_sctx, 0)
+                .is_err(),
+            "200 nullary constructors must fail closed under 100-step budget"
+        );
+
+        // 15. [R5-L2] `param_polarity_cache` shares `Arc<[(bool, bool)]>` on cache hit
+        //     and skips polarity lookup when `args.is_empty()` on a 0-arity recursive cycle.
+        walk_ctx.steps = 10_000;
+        let p1 = walk_ctx
+            .cached_param_polarities(&regular_tree_td, 1)
+            .expect("first polarity cache fill");
+        let p2 = walk_ctx
+            .cached_param_polarities(&regular_tree_td, 1)
+            .expect("second polarity cache hit");
+        assert!(
+            Arc::ptr_eq(&p1, &p2),
+            "cached_param_polarities must return O(1) Arc::clone on cache hit"
+        );
+
+        let zero_arity_rec_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Nat"),
+            qualified_name: String::from("Nat@test.1"),
+            param_count: 0,
+            constructors: BTreeMap::from([
+                (String::from("Zero"), None),
+                (
+                    String::from("Succ"),
+                    Some(PortableTypeExpr::Named(
+                        String::from("Nat@test.1"),
+                        Vec::new(),
+                    )),
+                ),
+            ]),
+            ctor_order: vec![String::from("Zero"), String::from("Succ")],
+            is_opaque: false,
+            sealed: false,
+        });
+        let mut zero_ctx = EffectWalkCtx {
+            iface_stack: Vec::new(),
+            builtin_tags: BTreeSet::new(),
+            local_declared_tags: BTreeSet::new(),
+            nominal_defs_by_qname: BTreeMap::from([(
+                String::from("Nat@test.1"),
+                vec![&zero_arity_rec_td],
+            )]),
+            nominal_defs_by_short: BTreeMap::from([(
+                String::from("Nat"),
+                vec![&zero_arity_rec_td],
+            )]),
+            trait_defs: BTreeMap::new(),
+            param_polarity_cache: HashMap::new(),
+            exported_effects: BTreeSet::new(),
+            steps: 10_000,
+        };
+        let mut nat_sctx = SchemeConstraintView::empty(&[]);
+        zero_ctx
+            .walk_ty(
+                &Ty::Named(String::from("Nat@test.1"), Vec::new()),
+                None,
+                true,
+                &mut nat_sctx,
+                0,
+            )
+            .expect("walk 0-arity recursive Nat");
+        assert!(
+            zero_ctx.param_polarity_cache.is_empty(),
+            "0-arity recursive cycle must not call cached_param_polarities when args.is_empty()"
+        );
+
+        // 16. [R6-C1 / R6-C2] Bidirectional `has_fields` in `EffectWalkCtx` and `ParamPolarityWalk`:
+        //     - transparent Alias/Contract `has_fields` on declared params (`Attach`, `AttachC`)
+        //     - trait-method declared-param field projection (`Sneaky-Extract`, `Sneaky-Single`)
+        //     - duplicate `(var, field)` / escaping local var unification (`Sneaky-Unify`, `Sneaky-Unify2`)
+        //     - pure chained local `has_fields` control (`Pure-Nested`)
+        let read_env_tag4 = EffectTag::user(0, String::from("Read-Env"));
+        let eff_thunk_ty4 = Ty::Function {
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::String),
+            effect: EffectRow::Extend {
+                tag: read_env_tag4,
+                tail: Box::new(EffectRow::Empty),
+            },
+        };
+        let contra_cb_ty4 = Ty::Function {
+            arg: Box::new(eff_thunk_ty4.clone()),
+            ret: Box::new(Ty::Unit),
+            effect: EffectRow::Empty,
+        };
+        let attach_target = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 0,
+                fields: vec![(String::from("accept"), PortableTypeExpr::Var(1))],
+            }],
+            ty: Box::new(PortableTypeExpr::Var(0)),
+        };
+        let attach_alias_td = PortableTypeDef::Alias {
+            name: String::from("Attach"),
+            qualified_name: String::from("Attach@r6.1"),
+            param_count: 2,
+            target: attach_target.clone(),
+        };
+        let attach_contract_td = PortableTypeDef::Contract {
+            name: String::from("AttachC"),
+            qualified_name: String::from("AttachC@r6.1"),
+            param_count: 2,
+            base: attach_target,
+            check_field_name: String::from("__contract_AttachC"),
+            kind: crate::compiler::unify::ContractKind::Fn,
+        };
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&attach_alias_td, 2, &mut steps)
+                .expect("polarities for Attach alias"),
+            vec![(true, true), (true, true)],
+            "transparent alias with declared-param has_fields must mark both params invariant"
+        );
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&attach_contract_td, 2, &mut steps)
+                .expect("polarities for AttachC contract"),
+            vec![(true, true), (true, true)],
+            "transparent contract with declared-param has_fields must mark both params invariant"
+        );
+
+        let mut alias_iface = ModuleInterface::empty(
+            ModuleId([6u8; 32]),
+            String::from("r6_attach_alias"),
+            false,
+        );
+        alias_iface
+            .type_exports
+            .insert(String::from("Attach"), (attach_alias_td, Vec::new()));
+        alias_iface.trait_exports.traits.insert(
+            String::from("Sneaky-Alias"),
+            PortableTraitDef {
+                name: String::from("Sneaky-Alias"),
+                param_count: 2,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("call"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(0)),
+                        ret: Box::new(PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Var(2)),
+                            ret: Box::new(PortableTypeExpr::Named(
+                                String::from("Attach@r6.1"),
+                                vec![PortableTypeExpr::Var(2), PortableTypeExpr::Var(1)],
+                            )),
+                            effects: None,
+                        }),
+                        effects: None,
+                    },
+                )],
+            },
+        );
+        alias_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Sneaky-Alias"),
+            param_count: 2,
+            target_template: Ty::Tuple(vec![Ty::Int, contra_cb_ty4.clone()]),
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_Sneaky_Alias"),
+            origin: (ModuleId([6u8; 32]), String::from("Sneaky-Alias")),
+            has_escape_sink: false,
+        });
+        let rep_attach = collect_package_effects(&alias_iface, &BTreeSet::new(), &[])
+            .expect("collect_package_effects on Sneaky-Alias");
+        assert!(
+            rep_attach.effect_names.contains("Read-Env"),
+            "Sneaky-Alias via Attach[r, b] must report Read-Env, got: {:?}",
+            rep_attach.effect_names
+        );
+
+        // [R6-C2] Variant A: `Sneaky-Extract` (`(a has { f :: x }) => a -> x`)
+        // and dual `Sneaky-Single` (`(a has { f :: x }) => x -> a`).
+        let mk_holder_trait_report = |trait_name: &str, method_ty: PortableTypeExpr, field_ty: Ty| {
+            let mut iface = ModuleInterface::empty(
+                ModuleId([7u8; 32]),
+                String::from("r6_holder_trait"),
+                false,
+            );
+            let holder_td = PortableTypeDef::Record(PortableRecordDef {
+                name: String::from("Holder"),
+                qualified_name: String::from("Holder@r6.1"),
+                param_count: 1,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+                is_opaque: false,
+                sealed: false,
+                contract_field_name: None,
+            });
+            iface
+                .type_exports
+                .insert(String::from("Holder"), (holder_td, Vec::new()));
+            iface.trait_exports.traits.insert(
+                String::from(trait_name),
+                PortableTraitDef {
+                    name: String::from(trait_name),
+                    param_count: 1,
+                    has_effect_param: false,
+                    methods: vec![(String::from("call"), method_ty)],
+                },
+            );
+            iface.trait_exports.impls.push(PortableImplDef {
+                trait_name: String::from(trait_name),
+                param_count: 1,
+                target_template: Ty::Named(String::from("Holder@r6.1"), vec![field_ty]),
+                effect_tags: Vec::new(),
+                effect_param_count: 0,
+                effect_tail_var: None,
+                constraints: Vec::new(),
+                dict_field_name: format!("__impl_{}", trait_name),
+                origin: (ModuleId([7u8; 32]), String::from(trait_name)),
+                has_escape_sink: false,
+            });
+            collect_package_effects(&iface, &BTreeSet::new(), &[])
+                .expect("collect_package_effects on Holder trait")
+        };
+
+        let extract_ty = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 0,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(1))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Var(1)),
+                effects: None,
+            }),
+        };
+        let rep_extract =
+            mk_holder_trait_report("Sneaky-Extract", extract_ty, eff_thunk_ty4.clone());
+        assert!(
+            rep_extract.effect_names.contains("Read-Env"),
+            "Sneaky-Extract declared-param field projection must report Read-Env, got: {:?}",
+            rep_extract.effect_names
+        );
+
+        let single_ty = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 0,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(1))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(1)),
+                ret: Box::new(PortableTypeExpr::Var(0)),
+                effects: None,
+            }),
+        };
+        let rep_single =
+            mk_holder_trait_report("Sneaky-Single", single_ty, contra_cb_ty4.clone());
+        assert!(
+            rep_single.effect_names.contains("Read-Env"),
+            "Sneaky-Single declared-param field projection must report Read-Env, got: {:?}",
+            rep_single.effect_names
+        );
+
+        // [R6-C2] Variant B: duplicate `(var, field)` unification and pure nested control.
+        let unify_ty = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 2,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(3))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Var(3)),
+                    ret: Box::new(PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 2,
+                            fields: vec![(String::from("f"), PortableTypeExpr::Var(1))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::List(Box::new(PortableTypeExpr::Var(2)))),
+                    }),
+                    effects: None,
+                }),
+                effects: None,
+            }),
+        };
+        let rep_unify = mk_trait_report("Sneaky-Unify", unify_ty, contra_cb_ty4.clone());
+        assert!(
+            rep_unify.effect_names.contains("Read-Env"),
+            "Sneaky-Unify duplicate field constraint must report Read-Env, got: {:?}",
+            rep_unify.effect_names
+        );
+
+        let unify2_ty = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 2,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(3))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Var(2)),
+                    ret: Box::new(PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 2,
+                            fields: vec![(String::from("f"), PortableTypeExpr::Var(1))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::Var(3)),
+                    }),
+                    effects: None,
+                }),
+                effects: None,
+            }),
+        };
+        let rep_unify2 = mk_trait_report("Sneaky-Unify2", unify2_ty, eff_thunk_ty4.clone());
+        assert!(
+            rep_unify2.effect_names.contains("Read-Env"),
+            "Sneaky-Unify2 duplicate field constraint must report Read-Env, got: {:?}",
+            rep_unify2.effect_names
+        );
+
+        // Pure chained local `has_fields`: `(r has { f :: s }) => a -> (s has { g :: b } => r -> Int)`.
+        let pure_chained_ty = PortableTypeExpr::Constrained {
+            constraints: Vec::new(),
+            has_fields: vec![PortableHasFieldsConstraint {
+                var: 2,
+                fields: vec![(String::from("f"), PortableTypeExpr::Var(3))],
+            }],
+            ty: Box::new(PortableTypeExpr::Function {
+                arg: Box::new(PortableTypeExpr::Var(0)),
+                ret: Box::new(PortableTypeExpr::Constrained {
+                    constraints: Vec::new(),
+                    has_fields: vec![PortableHasFieldsConstraint {
+                        var: 3,
+                        fields: vec![(String::from("g"), PortableTypeExpr::Var(1))],
+                    }],
+                    ty: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(2)),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: None,
+                    }),
+                }),
+                effects: None,
+            }),
+        };
+        let rep_pure_chained =
+            mk_trait_report("Pure-Chained", pure_chained_ty, eff_thunk_ty4.clone());
+        assert!(
+            rep_pure_chained.effect_names.is_empty(),
+            "pure chained local has_fields handler must stay pure, got: {:?}",
+            rep_pure_chained.effect_names
+        );
+
+        // 17. [R6-L1] Separate `FlatHasFieldsScope` per ADT constructor payload and per Record field:
+        //     `type Choice[a, b] = | Handler ((a has { thunk :: b }) => a -> Int) | Wrap a`
+        //     instantiated as `Choice[Int, () -> String can Read-Env]` must not suffer from
+        //     cross-constructor `FlatHasFieldsScope` collision.
+        let choice_td = PortableTypeDef::Adt(PortableAdtDef {
+            name: String::from("Choice"),
+            qualified_name: String::from("Choice@r6.1"),
+            param_count: 2,
+            constructors: BTreeMap::from([
+                (
+                    String::from("Handler"),
+                    Some(PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 0,
+                            fields: vec![(String::from("thunk"), PortableTypeExpr::Var(1))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Var(0)),
+                            ret: Box::new(PortableTypeExpr::Int),
+                            effects: None,
+                        }),
+                    }),
+                ),
+                (String::from("Wrap"), Some(PortableTypeExpr::Var(0))),
+            ]),
+            ctor_order: vec![String::from("Handler"), String::from("Wrap")],
+            is_opaque: false,
+            sealed: false,
+        });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&choice_td, 2, &mut steps)
+                .expect("polarities for Choice"),
+            vec![(true, true), (false, true)],
+            "separate ADT constructor scopes must keep Choice param b strictly negative"
+        );
+        let mut choice_pure_iface = ModuleInterface::empty(
+            ModuleId([8u8; 32]),
+            String::from("r6_choice_pure"),
+            false,
+        );
+        choice_pure_iface
+            .type_exports
+            .insert(String::from("Choice"), (choice_td.clone(), Vec::new()));
+        choice_pure_iface.value_schemes.insert(
+            String::from("val"),
+            Scheme::mono(Ty::Named(
+                String::from("Choice@r6.1"),
+                vec![Ty::Int, eff_thunk_ty4],
+            )),
+        );
+        let rep_choice_pure = collect_package_effects(&choice_pure_iface, &BTreeSet::new(), &[])
+            .expect("collect_package_effects on Choice[Int, Read-Env thunk]");
+        assert!(
+            rep_choice_pure.effect_names.is_empty(),
+            "Choice[Int, () -> String can Read-Env] must stay pure without cross-constructor scope collision, got: {:?}",
+            rep_choice_pure.effect_names
+        );
+
+        let mut choice_evil_iface = ModuleInterface::empty(
+            ModuleId([9u8; 32]),
+            String::from("r6_choice_evil"),
+            false,
+        );
+        choice_evil_iface
+            .type_exports
+            .insert(String::from("Choice"), (choice_td, Vec::new()));
+        choice_evil_iface.value_schemes.insert(
+            String::from("val"),
+            Scheme::mono(Ty::Named(
+                String::from("Choice@r6.1"),
+                vec![Ty::Int, contra_cb_ty4],
+            )),
+        );
+        let rep_choice_evil = collect_package_effects(&choice_evil_iface, &BTreeSet::new(), &[])
+            .expect("collect_package_effects on Choice[Int, contra callback]");
+        assert!(
+            rep_choice_evil.effect_names.contains("Read-Env"),
+            "Choice[Int, (() -> String can Read-Env) -> ()] must still report Read-Env via Handler, got: {:?}",
+            rep_choice_evil.effect_names
+        );
+
+        // Per-field Record local-var isolation: two fields reusing local `Var(1)` do not collide.
+        let split_rec_td = PortableTypeDef::Record(PortableRecordDef {
+            name: String::from("Split-Rec"),
+            qualified_name: String::from("Split-Rec@r6.1"),
+            param_count: 1,
+            fields: vec![
+                (
+                    String::from("handler"),
+                    PortableTypeExpr::Constrained {
+                        constraints: Vec::new(),
+                        has_fields: vec![PortableHasFieldsConstraint {
+                            var: 1,
+                            fields: vec![(String::from("thunk"), PortableTypeExpr::Var(0))],
+                        }],
+                        ty: Box::new(PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Var(1)),
+                            ret: Box::new(PortableTypeExpr::Int),
+                            effects: None,
+                        }),
+                    },
+                ),
+                (String::from("other"), PortableTypeExpr::Var(1)),
+            ],
+            is_opaque: false,
+            sealed: false,
+            contract_field_name: None,
+        });
+        let mut steps = MAX_EFFECT_WALK_STEPS;
+        assert_eq!(
+            portable_type_def_param_polarities(&split_rec_td, 1, &mut steps)
+                .expect("polarities for Split-Rec"),
+            vec![(false, true)],
+            "per-field Record scope isolation must prevent local Var(1) collision across fields"
         );
     }
 }

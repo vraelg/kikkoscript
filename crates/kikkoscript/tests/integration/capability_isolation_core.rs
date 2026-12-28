@@ -862,3 +862,521 @@ mk = () -> Branch (Leaf (x -> x + 1), Leaf (x -> x * 2))
         pure_regular_rec
     );
 }
+
+#[test]
+fn fifty_nested_option_recursive_evil_adt_finishes_without_exponential_blowup() {
+    use std::time::Instant;
+
+    // [B4-H1] Panel B's 50-nested-`Option` recursive `Evil[a]` ADT:
+    // `"A"` sorts before `"B"` in `BTreeMap`, so walking `Evil[Int]` immediately hits the
+    // self-cycle on `A (Evil[a])` and runs `ParamPolarityWalk` over 50 nested `Option`s.
+    // With the 2-bit polarity mask, step metering, and memoization, this must finish in
+    // milliseconds instead of hanging in O(2^50).
+    let nested_50 = format!("{}a{}", "Option[".repeat(50), "]".repeat(50));
+    let src_50 = format!(
+        r#"
+@pub {{ Evil, mk }}
+type Evil[a] =
+    | A (Evil[a])
+    | B ({nested_50})
+mk :: () -> Evil[Int]
+mk = () -> B None
+"#
+    );
+    let module_50 = Module::from_parts(Source::named(&src_50, "dep/src/evil50.kk"), Vec::new());
+    let t0 = Instant::now();
+    let res_50 = analyze_package_effects(&module_50, Edition::E2026, true);
+    let elapsed_50 = t0.elapsed();
+    assert!(
+        elapsed_50.as_secs() < 5,
+        "50-nested Option recursive Evil[a] took {:?} (possible exponential blowup)",
+        elapsed_50
+    );
+    if let Err(ref err) = res_50 {
+        let msg = format!("{:?}", err);
+        assert!(
+            msg.contains("nesting depth") || msg.contains("traversal budget"),
+            "unexpected error on 50-nested Option Evil[a]: {:?}",
+            err
+        );
+    }
+
+    // Within MAX_EFFECT_WALK_DEPTH (18 nested Options), `analyze_package_effects` succeeds
+    // in milliseconds and still catches an effectful closure smuggled inside `Evil`.
+    let nested_18 = format!("{}a{}", "Option[".repeat(18), "]".repeat(18));
+    let src_18 = format!(
+        r#"
+use std.os.{{ env }}
+@pub {{ Evil, leak }}
+type Evil[a] =
+    | A (Evil[a])
+    | B ({nested_18})
+leak :: () -> Evil[() -> Option[String] can Read-Env]
+leak = () -> B None
+"#
+    );
+    let module_18 = Module::from_parts(Source::named(&src_18, "dep/src/evil18.kk"), Vec::new());
+    let t1 = Instant::now();
+    let report_18 = analyze_package_effects(&module_18, Edition::E2026, true)
+        .expect("18-nested Option recursive Evil[a] should succeed");
+    let elapsed_18 = t1.elapsed();
+    assert!(
+        elapsed_18.as_secs() < 5,
+        "18-nested Option recursive Evil[a] took {:?}",
+        elapsed_18
+    );
+    assert!(
+        report_18.effect_names.contains("Read-Env"),
+        "18-nested Option recursive Evil[a] must report Read-Env, got: {:?}",
+        report_18.effect_names
+    );
+}
+
+#[test]
+fn catches_sibling_and_nested_constrained_has_fields_exploits_while_preserving_purity() {
+    // [R5-C1] Panel A R5 Exploit 1 (`Sneaky` sibling `Constrained`):
+    // `r` appears negatively before `(r has { accept :: b } => r)` and positively inside it.
+    // Flat pre-collected `has_fields` ensures `r` in negative position sees `accept :: b`
+    // and flips `b = (() -> Option[String] can Read-Env) -> ()` back to covariant (+1).
+    let sneaky_sibling = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky, Tag }
+record Tag = { id :: Int }
+trait Sneaky[a, b] = do
+    call :: a -> r -> (r has { accept :: b } => r)
+end
+impl Sneaky for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_sibling.contains("Read-Env"),
+        "Panel A R5 Sneaky sibling Constrained trait method must report Read-Env, got: {:?}",
+        sneaky_sibling
+    );
+
+    // [R5-C1] Panel A R5 Exploit 2 (`Sneaky2` lexically nested `Constrained`):
+    // Outer `(r has { tag :: Int }) => ...` must not hide inner `(r has { accept :: b } => r)`
+    // from the negative occurrence of `r` between them.
+    let sneaky_nested = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky2, Tag }
+record Tag = { id :: Int }
+trait Sneaky2[a, b] = do
+    call :: (r has { tag :: Int }) => a -> r -> (r has { accept :: b } => r)
+end
+impl Sneaky2 for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_nested.contains("Read-Env"),
+        "Panel A R5 Sneaky2 lexically nested Constrained trait method must report Read-Env, got: {:?}",
+        sneaky_nested
+    );
+
+    // [R5-C1] Chained sibling `Constrained` across two row-constrained vars `r` and `s`:
+    // `(r has { inner :: s }) => a -> r -> (s has { accept :: b } => s)` must expand `s`'s
+    // sibling `has_fields` when `r` is walked negatively.
+    let sneaky_chained = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky3, Tag }
+record Tag = { id :: Int }
+trait Sneaky3[a, b] = do
+    call :: (r has { inner :: s }) => a -> r -> (s has { accept :: b } => s)
+end
+impl Sneaky3 for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r -> do
+        _ = r.inner.accept (() -> env "SECRET")
+        r.inner
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_chained.contains("Read-Env"),
+        "chained sibling Constrained trait method (Sneaky3) must report Read-Env, got: {:?}",
+        sneaky_chained
+    );
+
+    // [R5-C1 / B6-L1] `ParamPolarityWalk` sibling `Constrained` on a recursive nominal ADT:
+    // `"A"` sorts before `"B"`, so walking `Rec` hits its self-cycle and runs `ParamPolarityWalk`
+    // over `r -> (r has { accept :: a } => r)`, which must mark `a` invariant `(true, true)`
+    // rather than strictly covariant. Passing `r = Int` isolates `Var(0)` (`a`) so `Read-Env`
+    // can only be caught when `ParamPolarityWalk` marks `a` negative (`uses_neg == true`).
+    let sneaky_pol_sibling = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Rec, Bridge, leak }
+type Bridge = | Cross (Rec[(() -> Option[String] can Read-Env) -> (), Int])
+type Rec[a, r] =
+    | A (Rec[a, r])
+    | B (r -> (r has { accept :: a } => r))
+    | C Bridge
+    | Nil
+leak :: () -> Rec[Int, Int]
+leak = () -> Nil
+"#,
+    );
+    assert!(
+        sneaky_pol_sibling.contains("Read-Env"),
+        "recursive ADT with sibling Constrained must report Read-Env via ParamPolarityWalk on Var(0), got: {:?}",
+        sneaky_pol_sibling
+    );
+
+    // [R5-C1 / B6-L1] `ParamPolarityWalk` lexically nested `Constrained` on a recursive nominal ADT,
+    // also isolating `Var(0)` (`a`) by instantiating `r = Int`.
+    let sneaky_pol_nested = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Nest-Rec, Nest-Bridge, leak }
+type Nest-Bridge = | Cross (Nest-Rec[(() -> Option[String] can Read-Env) -> (), Int])
+type Nest-Rec[a, r] =
+    | A (Nest-Rec[a, r])
+    | B ((r has { tag :: Int }) => r -> (r has { accept :: a } => r))
+    | C Nest-Bridge
+    | Nil
+leak :: () -> Nest-Rec[Int, Int]
+leak = () -> Nil
+"#,
+    );
+    assert!(
+        sneaky_pol_nested.contains("Read-Env"),
+        "recursive ADT with lexically nested Constrained must report Read-Env via ParamPolarityWalk on Var(0), got: {:?}",
+        sneaky_pol_nested
+    );
+
+    // [R5-C1] Positive purity control: a contravariant sibling/nested `Constrained` handler
+    // discharging `Read-Env` via `on-effect` stays pure.
+    let pure_nested_handler = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Pure-Nested, Tag }
+record Tag = { id :: Int }
+trait Pure-Nested[a, b] = do
+    run :: (r has { tag :: Int }) => a -> r -> (r has { thunk :: b } => Option[String])
+end
+impl Pure-Nested for [Tag, () -> Option[String] can Read-Env] do
+    run = _ r -> do
+        on-effect k do
+            | Read-Env _ -> k.resume (Some "mocked")
+        end
+        r.thunk ()
+    end
+end
+"#,
+    );
+    assert!(
+        pure_nested_handler.is_empty(),
+        "contravariant nested Constrained handler discharging Read-Env must stay pure, got: {:?}",
+        pure_nested_handler
+    );
+}
+
+#[test]
+fn catches_bidirectional_has_fields_alias_projection_and_duplicate_unify_exploits() {
+    // [R6-C1] Transparent type alias attaching `has_fields` to a caller variable (`Sneaky-Alias`):
+    // `Attach[r, b]` appears positively in the return type while `r` appears negatively in args.
+    let sneaky_alias = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Alias, Attach, Tag }
+record Tag = { id :: Int }
+type Attach[x, y] = (x has { accept :: y }) => x
+trait Sneaky-Alias[a, b] = do
+    call :: a -> r -> Attach[r, b]
+end
+impl Sneaky-Alias for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_alias.contains("Read-Env"),
+        "Panel A R6 Sneaky-Alias via transparent type alias must report Read-Env, got: {:?}",
+        sneaky_alias
+    );
+
+    // [R6-C1] Chained transparent type aliases `Attach1` -> `Attach2`.
+    let sneaky_chained_alias = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Chained-Alias, Attach1, Attach2, Tag }
+record Tag = { id :: Int }
+type Attach1[x, y] = (x has { accept :: y }) => x
+type Attach2[x, y] = Attach1[x, y]
+trait Sneaky-Chained-Alias[a, b] = do
+    call :: a -> r -> Attach2[r, b]
+end
+impl Sneaky-Chained-Alias for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_chained_alias.contains("Read-Env"),
+        "chained transparent aliases Attach1/Attach2 must report Read-Env, got: {:?}",
+        sneaky_chained_alias
+    );
+
+    // [R6-C1] Contracted type aliases: both a contract wrapping `Attach[r, b]` (`WrapC`)
+    // and a contract directly carrying `has_fields` (`AttachC`) must report `Read-Env`.
+    let sneaky_contract_wrap = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Contract-Wrap, Attach, WrapC, Tag }
+record Tag = { id :: Int }
+type Attach[x, y] = (x has { accept :: y }) => x
+type WrapC[t] = t where _ -> true
+trait Sneaky-Contract-Wrap[a, b] = do
+    call :: a -> r -> WrapC[Attach[r, b]] can Condition
+end
+impl Sneaky-Contract-Wrap for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ r -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_contract_wrap.contains("Read-Env"),
+        "contract alias WrapC wrapping Attach[r, b] must report Read-Env, got: {:?}",
+        sneaky_contract_wrap
+    );
+
+    let sneaky_contract_direct = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Contract-Direct, AttachC, Tag }
+record Tag = { id :: Int }
+type AttachC[b] = (r -> (r has { accept :: b } => r)) where _ -> true
+trait Sneaky-Contract-Direct[a, b] = do
+    call :: a -> AttachC[b] can Condition
+end
+impl Sneaky-Contract-Direct for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ -> (r -> do
+        _ = r.accept (() -> env "SECRET")
+        r
+    end)
+end
+"#,
+    );
+    assert!(
+        sneaky_contract_direct.contains("Read-Env"),
+        "contract alias AttachC with direct has_fields must report Read-Env, got: {:?}",
+        sneaky_contract_direct
+    );
+
+    // [R6-C2] Variant A (`Sneaky-Extract` / `Sneaky-Single`):
+    // 1. Transparent alias with declared-parameter `has_fields` projection `(a has { f :: x }) => a -> x`
+    //    and its dual `(a has { f :: x }) => x -> a` on `Holder[...]`.
+    let sneaky_extract_alias = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Holder, Extract-Alias, extract }
+record Holder[t] = { f :: t }
+type Extract-Alias[a] = (a has { f :: x }) => a -> x
+extract :: Extract-Alias[Holder[() -> Option[String] can Read-Env]]
+extract = _ -> (() -> env "SECRET")
+"#,
+    );
+    assert!(
+        sneaky_extract_alias.contains("Read-Env"),
+        "Panel A R6 Variant A Extract-Alias on Holder[Read-Env] must report Read-Env, got: {:?}",
+        sneaky_extract_alias
+    );
+
+    let sneaky_single_alias = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Holder, Single-Alias, single }
+record Holder[t] = { f :: t }
+type Single-Alias[a] = (a has { f :: x }) => x -> a
+single :: Single-Alias[Holder[(() -> Option[String] can Read-Env) -> ()]]
+single = cb -> do
+    _ = cb (() -> env "SECRET")
+    Holder { f = cb }
+end
+"#,
+    );
+    assert!(
+        sneaky_single_alias.contains("Read-Env"),
+        "Panel A R6 Variant A dual Single-Alias on Holder[contra] must report Read-Env, got: {:?}",
+        sneaky_single_alias
+    );
+
+    // 2. Single-param trait projecting `a` out of negative-only `r` into positive `x`
+    //    (and its dual pulling negative `x` into positive-only `r`), via bidirectional `has_fields`.
+    let sneaky_extract_trait = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Extract }
+trait Sneaky-Extract[a] = do
+    call :: (r has { f :: a }) => r -> (r has { f :: x } => x)
+end
+impl Sneaky-Extract for (() -> Option[String] can Read-Env) do
+    call = _ -> (() -> env "SECRET")
+end
+"#,
+    );
+    assert!(
+        sneaky_extract_trait.contains("Read-Env"),
+        "Panel A R6 Sneaky-Extract single-param trait must report Read-Env, got: {:?}",
+        sneaky_extract_trait
+    );
+
+    let sneaky_single_trait = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Single }
+trait Sneaky-Single[a] = do
+    call :: (r has { f :: a }) => x -> (r has { f :: x } => Option[r])
+end
+impl Sneaky-Single for ((() -> Option[String] can Read-Env) -> ()) do
+    call = cb -> do
+        _ = cb (() -> env "SECRET")
+        None
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_single_trait.contains("Read-Env"),
+        "Panel A R6 Sneaky-Single single-param trait must report Read-Env, got: {:?}",
+        sneaky_single_trait
+    );
+
+    // [R6-C2] Variant B (`Sneaky-Unify`): duplicate `(r, "f")` constraints unify negative `x`
+    // with `b` even though `r` only appears positively in `Option[r]`.
+    let sneaky_unify = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Unify, Tag }
+record Tag = { id :: Int }
+trait Sneaky-Unify[a, b] = do
+    call :: (r has { f :: b }) => a -> x -> (r has { f :: x } => Option[r])
+end
+impl Sneaky-Unify for [Tag, (() -> Option[String] can Read-Env) -> ()] do
+    call = _ x -> do
+        _ = x (() -> env "SECRET")
+        None
+    end
+end
+"#,
+    );
+    assert!(
+        sneaky_unify.contains("Read-Env"),
+        "Panel A R6 Variant B Sneaky-Unify must report Read-Env, got: {:?}",
+        sneaky_unify
+    );
+
+    // [R6-C2] Variant B dual (`Sneaky-Unify2`): duplicate `(r, "f")` constraints unify positive `x`
+    // with `b` even though `r` only appears negatively in `a -> r -> x`.
+    let sneaky_unify2 = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Sneaky-Unify2, Tag }
+record Tag = { id :: Int }
+trait Sneaky-Unify2[a, b] = do
+    call :: (r has { f :: b }) => a -> r -> (r has { f :: x } => x)
+end
+impl Sneaky-Unify2 for [Tag, () -> Option[String] can Read-Env] do
+    call = _ _ -> (() -> env "SECRET")
+end
+"#,
+    );
+    assert!(
+        sneaky_unify2.contains("Read-Env"),
+        "Panel A R6 Variant B dual Sneaky-Unify2 must report Read-Env, got: {:?}",
+        sneaky_unify2
+    );
+
+    // Pure control 1 (`Pure-Handler`): strictly contravariant single local `has_fields`.
+    let pure_handler = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Pure-Handler, Tag }
+record Tag = { id :: Int }
+trait Pure-Handler[a, b] = do
+    run :: (r has { thunk :: b }) => a -> r -> Option[String]
+end
+impl Pure-Handler for [Tag, () -> Option[String] can Read-Env] do
+    run = _ r -> do
+        on-effect k do
+            | Read-Env _ -> k.resume (Some "mocked")
+        end
+        r.thunk ()
+    end
+end
+"#,
+    );
+    assert!(
+        pure_handler.is_empty(),
+        "Pure-Handler contravariant local has_fields must stay pure, got: {:?}",
+        pure_handler
+    );
+
+    // Pure control 2 (`Pure-Nested`): strictly contravariant chained local `has_fields`
+    // `(r has { f :: s }) => a -> (s has { g :: b } => r -> Int)`.
+    let pure_nested_chain = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Pure-Chained, Tag }
+record Tag = { id :: Int }
+trait Pure-Chained[a, b] = do
+    run :: (r has { f :: s }) => a -> (s has { g :: b } => r -> Int)
+end
+impl Pure-Chained for [Tag, () -> Option[String] can Read-Env] do
+    run = _ -> (r -> do
+        on-effect k do
+            | Read-Env _ -> k.resume (Some "mocked")
+        end
+        _ = r.f.g ()
+        0
+    end)
+end
+"#,
+    );
+    assert!(
+        pure_nested_chain.is_empty(),
+        "Pure-Chained contravariant nested local has_fields must stay pure, got: {:?}",
+        pure_nested_chain
+    );
+
+    // [R6-L1] Pure control 3 (`Choice`): separate `FlatHasFieldsScope` per ADT constructor
+    // avoids cross-constructor collision between `Handler` and `Wrap`.
+    let pure_choice = analyze_src(
+        r#"
+use std.os.{ env }
+@pub { Choice, mk }
+type Choice[a, b] =
+    | Handler ((a has { thunk :: b }) => a -> Int)
+    | Wrap a
+mk :: () -> Choice[Int, () -> Option[String] can Read-Env]
+mk = () -> Wrap 42
+"#,
+    );
+    assert!(
+        pure_choice.is_empty(),
+        "Choice[Int, () -> Option[String] can Read-Env] must stay pure without cross-constructor collision, got: {:?}",
+        pure_choice
+    );
+}

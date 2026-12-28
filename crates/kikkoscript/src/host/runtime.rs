@@ -560,6 +560,19 @@ fn verify_unmemoized_node_bound(data: &Data, remaining_budget: &mut usize) -> bo
             Data::Closure(c) => (c.lambda.code.len() / 32)
                 .saturating_add(c.lambda.captures.len())
                 .saturating_add(c.captures.len()),
+            Data::RestartChecker(a) => {
+                let mut cost = a.len();
+                if cost <= *remaining_budget {
+                    for s in a.iter() {
+                        cost = cost.saturating_add(s.len() / 32);
+                        if cost > *remaining_budget {
+                            break;
+                        }
+                    }
+                }
+                cost
+            }
+            Data::Effect(e) => e.1.len() / 32,
             _ => 0,
         };
         if extra_leaf_cost > *remaining_budget {
@@ -3118,5 +3131,33 @@ end
             "scrub_secret_bytes on distinct dirty upvalues took {:?}",
             elapsed_d
         );
+    }
+
+    #[test]
+    fn verify_unmemoized_node_bound_debits_restart_checker_and_effect_leaf_costs() {
+        use crate::common::EffectId;
+
+        // [R4-L2] `Data::RestartChecker` debits `a.len() + sum(s.len() / 32)`.
+        let names: Arc<[String]> = vec!["a".repeat(64), "b".repeat(96), String::from("c")].into();
+        let rc = Data::RestartChecker(names);
+        // Node cost (1) + len (3) + (64/32 + 96/32 + 1/32 = 2 + 3 + 0 = 5) = 9.
+        let mut exact_budget = 9;
+        assert!(verify_unmemoized_node_bound(&rc, &mut exact_budget));
+        assert_eq!(exact_budget, 0);
+
+        let mut short_budget = 8;
+        assert!(!verify_unmemoized_node_bound(&rc, &mut short_budget));
+        assert_eq!(short_budget, 0);
+
+        // [R4-L2] `Data::Effect` debits `e.1.len() / 32`.
+        let eff = Data::Effect(Box::new((EffectId::fresh(), "E".repeat(128))));
+        // Node cost (1) + (128/32 = 4) = 5.
+        let mut eff_exact = 5;
+        assert!(verify_unmemoized_node_bound(&eff, &mut eff_exact));
+        assert_eq!(eff_exact, 0);
+
+        let mut eff_short = 4;
+        assert!(!verify_unmemoized_node_bound(&eff, &mut eff_short));
+        assert_eq!(eff_short, 0);
     }
 }
