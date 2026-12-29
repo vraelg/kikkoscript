@@ -15,17 +15,15 @@ pub mod blake3;
 pub mod ed25519;
 pub mod sha512;
 
-pub use blake2b::{blake2b_bytes, blake2b_hex, blake2b_keyed, Blake2b};
-pub use blake3::{
-    blake3_bytes, blake3_derive_key, blake3_hex, blake3_keyed, Blake3,
-};
+pub use blake2b::blake2b_keyed;
+pub use blake3::{blake3_bytes, blake3_derive_key, blake3_hex, blake3_keyed};
 pub use ed25519::ed25519_verify;
-pub use sha512::{hmac_sha512, sha512_bytes, sha512_hex, Sha512};
+pub use sha512::{hmac_sha512, sha512_bytes, sha512_hex};
 
 /// Overwrites every byte in `buf` with `0` behind `black_box` and a `SeqCst`
 /// compiler fence to resist dead-store elimination.
 #[inline]
-pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+pub fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         *b = 0;
     }
@@ -56,7 +54,7 @@ pub(crate) fn zeroize_u64s(words: &mut [u64]) {
 }
 
 /// Encodes `bytes` as lowercase hexadecimal ASCII.
-pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {

@@ -15,6 +15,15 @@ pub(crate) fn validate_exec_env_key(key: &str) -> Result<(), String> {
     kikkoscript::host::validate_exec_env_allowlist_key(key)
 }
 
+/// Validates a host environment variable allowlist entry for `--allow-env` and
+/// `[build].allow-env`, rejecting empty keys as well as `=`, NUL, CR, and LF.
+pub(crate) fn validate_env_key(key: &str) -> Result<(), String> {
+    if key.trim().is_empty() || key.contains(['=', '\0', '\n', '\r']) {
+        return Err(format!("Invalid env allowlist entry `{}`", key));
+    }
+    Ok(())
+}
+
 /// Validates a CLI or manifest executable allowlist entry (`--allow-exec` /
 /// `--allow-exec-interactive`), rejecting whitespace-only entries in addition to
 /// the core `validate_exec_program_spec` rules.
@@ -65,6 +74,7 @@ pub struct FetchOpts {
 pub struct LockOpts {
     pub path: PathBuf,
     pub offline: bool,
+    pub accept_effect_changes: bool,
     pub cache_dir: Option<PathBuf>,
 }
 
@@ -95,6 +105,7 @@ pub struct AddOpts {
     pub git_ref: Option<String>,
     pub allow_effects: Vec<String>,
     pub allow_macros: bool,
+    pub accept_effect_changes: bool,
     pub dev: bool,
     pub package: Option<String>,
     pub offline: bool,
@@ -566,7 +577,7 @@ USAGE:
 SUBCOMMANDS:
     new [--lib] [--name NAME] [PATH]         Creates a new KikkoScript package
     init [--lib] [--name NAME] [PATH]        Initializes an existing directory as a package
-    add NAME (--path DIR | --git URL [--rev SHA | --ref REF]) [--allow-effect NAME]... [--allow-macros] [--dev] [-p PKG] [--offline] [PATH]
+    add NAME (--path DIR | --git URL [--rev SHA | --ref REF]) [--allow-effect NAME]... [--allow-macros] [--accept-effect-changes] [--dev] [-p PKG] [--offline] [PATH]
                                              Adds a local or commit-pinned git dependency (pure and macro-free by default unless granted)
     update [DEP] [--ref REF] [--accept-effect-changes] [-p PKG] [--cache-dir DIR] [PATH]
                                              Resolves git refs to pinned 40-hex SHAs, diffs dep effects, & refreshes Umibudo.lock
@@ -576,8 +587,8 @@ SUBCOMMANDS:
                                              Removes persistent cache (and optionally `.umibudo/deps/`)
     fetch [--locked] [--offline] [--cache-dir DIR] [PATH]
                                              Fetches pinned dependencies and verifies/writes Umibudo.lock
-    lock [--offline] [--cache-dir DIR] [PATH]
-                                             Resolves workspace dependencies and writes Umibudo.lock
+    lock [--accept-effect-changes] [--offline] [--cache-dir DIR] [PATH]
+                                             Resolves workspace dependencies, diffs dep effects, & writes Umibudo.lock
     check [-p PKG] [--in-package DIR] [--tests] [--json] [--strict-effects] [--locked] [--offline] [--cache-dir DIR | --no-cache] [PATH]
                                              Statically type-checks a `.kk` file, package, or workspace
     fmt [--check] [PATH]                     Formats `.kk` and `.ii` files in canonical style
@@ -606,13 +617,14 @@ BUILD PROFILE OPTIONS (`kk build`):
                                      Select standalone runtime capability profile (default: `cli`, no ambient shell or term)
     --no-typecheck                   Skip static type checking when compiling bytecode
     --forbid-root                    Refuse execution in built binary when real, effective, saved, or fs UID is 0
-    --allow-exec PROG[,PROG...]      Allowlist shell-free executables for built binary
-    --allow-exec-interactive PROG    Allowlist stdio-inheriting executables for built binary
+    --allow-exec PROG[,PROG...]      Allowlist shell-free executables (`Exec-Proc`, `Exec-Proc-Batch[-Opts]`, `Exec`) for built binary
+    --allow-exec-interactive PROG[,PROG...]
+                                     Allowlist stdio-inheriting executables for built binary
     --allow-exec-env KEY[,KEY...]    Forward allowlisted host env vars read-only to built binary subprocesses
     --allow-exec-env-override KEY[,KEY...]
                                      Allow explicit guest `Proc-Req.env` overrides for operational vars (e.g. `CARGO_TARGET_DIR`, `RUSTC`, `RUSTFLAGS`, `PATH`) in built binary
     --exec-timeout-ms MS             Set wall-clock subprocess timeout in milliseconds for built binary
-    --allow-env KEY[,KEY...]         Allowlist environment variables for built binary
+    --allow-env KEY[,KEY...]         Allowlist environment variables (`Read-Env`, `Read-All-Env`) for built binary
     --allow-tcp HOST:PORT[,...]      Allowlist outbound TCP endpoints for built binary
     --allow-clock / --no-clock       Enable or disable wall/monotonic clock in built binary
     --allow-mktemp / --no-mktemp     Enable or disable temp dir creation in built binary
@@ -634,8 +646,9 @@ RUN OPTIONS (`kk run`):
     --forbid-root                    Refuse execution when real, effective, saved, or fs UID is 0
     --forbid-shell                   Explicitly forbid `Exec-Shell`
     --forbid-net                     Explicitly forbid TCP network effects and git fetches
-    --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec`
-    --allow-exec-interactive PROG    Allowlist executables for stdio-inheriting `Exec-Interactive`
+    --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec-Proc-Batch[-Opts]` / `Exec`
+    --allow-exec-interactive PROG[,PROG...]
+                                     Allowlist executables for stdio-inheriting `Exec-Interactive`
     --allow-exec-env KEY[,KEY...]    Forward allowlisted host env vars read-only to `Exec-Proc` / `Exec-Interactive`
     --allow-exec-env-override KEY[,KEY...]
                                      Allow explicit guest `Proc-Req.env` overrides for operational vars (e.g. `CARGO_TARGET_DIR`, `RUSTC`, `RUSTFLAGS`, `PATH`)
@@ -645,7 +658,7 @@ RUN OPTIONS (`kk run`):
     --allow-csprng                   Grant OS CSPRNG (`Csprng-Bytes`)
     --allow-uid                      Grant `Os-Uid` and `Os-Umask` (procfs on Linux, shell-free `ps`/`id` on other Unix)
     --allow-mktemp DIR               Grant atomic `0o700` `Fs-Mktemp-Dir` under `DIR`
-    --allow-env KEY[,KEY...]         Allowlist environment variable names for `Read-Env`
+    --allow-env KEY[,KEY...]         Allowlist environment variable names for `Read-Env` / `Read-All-Env`
     --allow-clock                    Grant `Clock-Now`, `Clock-Monotonic`, and bounded `Clock-Sleep`
     --allow-tcp HOST:PORT[,...]      Allowlist outbound TCP `(host, port)` endpoints
     --allow-stdin                    Grant bounded stdin (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`, `Read-Password`, `Read-Password-Secret`)
@@ -945,8 +958,7 @@ impl SharedExecCaps<'_> {
                     "Expected environment variable key(s) after `--allow-exec-env-override`",
                 )?,
             )?,
-            ("--allow-env", v) => push_csv_nonempty(
-                "--allow-env",
+            ("--allow-env", v) => push_allow_env(
                 self.allow_env,
                 p.val(
                     v,
@@ -1281,6 +1293,7 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
     let mut git_ref: Option<String> = None;
     let mut allow_effects: Vec<String> = Vec::new();
     let mut allow_macros = false;
+    let mut accept_effect_changes = false;
     let mut dev = false;
     let mut package: Option<String> = None;
     let mut offline = false;
@@ -1292,6 +1305,7 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
             ("--dev", None) => dev = true,
             ("--offline", None) => offline = true,
             ("--allow-macros", None) => allow_macros = true,
+            ("--accept-effect-changes", None) => accept_effect_changes = true,
             ("--allow-effect", v) => {
                 let eff = p.nonempty(
                     v,
@@ -1354,7 +1368,7 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
     }
 
     let dep_name = dep_name.ok_or_else(|| {
-        "Usage: `kk add <name> (--path <dir> | --git <url> [--rev <sha> | --ref <ref>]) [--allow-effect <NAME>]... [--allow-macros] [--dev] [-p <pkg>] [PATH]`"
+        "Usage: `kk add <name> (--path <dir> | --git <url> [--rev <sha> | --ref <ref>]) [--allow-effect <NAME>]... [--allow-macros] [--accept-effect-changes] [--dev] [-p <pkg>] [PATH]`"
             .to_string()
     })?;
     if dep_path.is_some() && git.is_some() {
@@ -1378,6 +1392,7 @@ fn parse_add(args: &[String]) -> Result<Cli, String> {
         git_ref,
         allow_effects,
         allow_macros,
+        accept_effect_changes,
         dev,
         package,
         offline,
@@ -1550,6 +1565,7 @@ fn parse_fetch(args: &[String]) -> Result<Cli, String> {
 
 fn parse_lock(args: &[String]) -> Result<Cli, String> {
     let mut offline = false;
+    let mut accept_effect_changes = false;
     let mut cache_dir: Option<PathBuf> = None;
     let mut path: Option<String> = None;
     let mut p = ArgParser::new("lock", args);
@@ -1557,6 +1573,7 @@ fn parse_lock(args: &[String]) -> Result<Cli, String> {
         match split_long_flag(arg) {
             ("-h" | "--help", None) => return Ok(Cli::Help),
             ("--offline", None) => offline = true,
+            ("--accept-effect-changes", None) => accept_effect_changes = true,
             ("--cache-dir", v) => p.parse_dir_no_parent(v, "--cache-dir", &mut cache_dir)?,
             ("--", None) => p.take_single_rest(&mut path, true)?,
             _ if arg.starts_with('-') => return p.unknown(arg),
@@ -1566,6 +1583,7 @@ fn parse_lock(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Lock(LockOpts {
         path: resolve_default_path(path)?,
         offline,
+        accept_effect_changes,
         cache_dir,
     }))
 }
@@ -1748,18 +1766,19 @@ fn push_allow_exec_env_with_flag(
     Ok(())
 }
 
-fn push_csv_nonempty(flag: &str, dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
+fn push_allow_env(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
     if raw.is_empty() {
-        return Err(format!("Expected at least one value for `{}`", flag));
+        return Err("Expected at least one value for `--allow-env`".to_string());
     }
     if raw.bytes().any(|b| b == 0) {
-        return Err(format!("Entry in `{}` contains NUL byte", flag));
+        return Err("Entry in `--allow-env` contains NUL byte".to_string());
     }
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
-            return Err(format!("Empty entry in `{}`", flag));
+            return Err("Empty entry in `--allow-env`".to_string());
         }
+        validate_env_key(trimmed)?;
         dst.push(trimmed.to_string());
     }
     Ok(())
@@ -2308,6 +2327,16 @@ mod tests {
             Cli::Lock(LockOpts {
                 path: PathBuf::from("pkg"),
                 offline: true,
+                accept_effect_changes: false,
+                cache_dir: None,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["lock", "--accept-effect-changes", "pkg"])).unwrap(),
+            Cli::Lock(LockOpts {
+                path: PathBuf::from("pkg"),
+                offline: false,
+                accept_effect_changes: true,
                 cache_dir: None,
             })
         );
@@ -2329,6 +2358,7 @@ mod tests {
                 "Read-Env",
                 "--allow-effect=Clock-Now",
                 "--allow-macros",
+                "--accept-effect-changes",
                 "--dev",
                 "-p",
                 "app",
@@ -2343,6 +2373,7 @@ mod tests {
                 git_ref: None,
                 allow_effects: vec!["Clock-Now".to_string(), "Read-Env".to_string()],
                 allow_macros: true,
+                accept_effect_changes: true,
                 dev: true,
                 package: Some("app".to_string()),
                 offline: false,
@@ -2366,6 +2397,7 @@ mod tests {
                 git_ref: Some("main".to_string()),
                 allow_effects: Vec::new(),
                 allow_macros: false,
+                accept_effect_changes: false,
                 dev: false,
                 package: None,
                 offline: false,
@@ -3242,6 +3274,7 @@ mod tests {
             Cli::Lock(LockOpts {
                 path: PathBuf::from("pkg"),
                 offline: true,
+                accept_effect_changes: false,
                 cache_dir: Some(PathBuf::from("/tmp/kk-lock")),
             })
         );
@@ -3281,6 +3314,16 @@ mod tests {
                 "duplicate `--cache-dir` on `kk {}` must fail",
                 cmd
             );
+        }
+        for cmd in ["run", "build"] {
+            for bad in ["FOO=BAR", "A\nB", "A\rB", "A\0B"] {
+                assert!(
+                    Cli::parse_args(&s(&[cmd, "--allow-env", bad, "app.kk"])).is_err(),
+                    "`kk {} --allow-env {:?}` must be rejected at parse time",
+                    cmd,
+                    bad
+                );
+            }
         }
     }
 }

@@ -61,7 +61,7 @@ fn exec_proc_shell_free_argv_stdin_stderr_clean_env_cwd_timeout_and_forbid_shell
 use std.os.{ exec-proc, default-proc }
 
 raw = bytes-from-list [255, 0, 254, 1, 65]
-cat-res = match (exec-proc (Proc-Req { ..default-proc, argv = [cat-bin], stdin = raw })) do
+cat-res = match (exec-proc (Proc-Req { ..default-proc, argv = [cat-bin], stdin = Stdin-Bytes raw })) do
     Ok out -> (out.exit-code, sha256-hex out.stdout, bytes-len out.stdout)
     Err _ -> (-1, "", 0)
 end

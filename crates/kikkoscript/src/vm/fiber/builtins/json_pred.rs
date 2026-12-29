@@ -1,13 +1,12 @@
 use crate::{
     common::{
-        Builtin, Data,
-        Span,
+        is_valid_keyword, is_valid_keyword_dotted, is_valid_keyword_segment, Builtin, Data, Span,
     },
     compat::*,
     vm::trace::Trace,
 };
 
-use super::helpers::{expect_str_ref, type_err};
+use super::helpers::{expect_str_ref, expect_tuple2, type_err};
 use crate::vm::fiber::Fiber;
 
 enum CodecError {
@@ -307,7 +306,9 @@ impl Fiber {
             Builtin::IsBool => Ok(Data::Boolean(matches!(arg, Data::Boolean(_)))),
             Builtin::IsString => Ok(Data::Boolean(matches!(arg, Data::String(_)))),
             Builtin::IsList => Ok(Data::Boolean(matches!(arg, Data::List(_)))),
-            Builtin::IsRecord => Ok(Data::Boolean(matches!(arg, Data::Record(_)))),
+            Builtin::IsRecord => {
+                Ok(Data::Boolean(matches!(arg, Data::Record(r) if r.opaque().is_none())))
+            }
             Builtin::IsMap => Ok(Data::Boolean(matches!(arg, Data::Map(_)))),
             Builtin::IsSet => Ok(Data::Boolean(matches!(arg, Data::Set(_)))),
             Builtin::IsBytes => Ok(Data::Boolean(matches!(arg, Data::Bytes(_)))),
@@ -360,6 +361,138 @@ impl Fiber {
                     vec![self.current_span()],
                 )),
             },
+            Builtin::KeywordFrom => {
+                let (ns_data, name_data) = expect_tuple2(span, arg, "keyword-from")?;
+                let ns_opt: Option<&str> = match &ns_data {
+                    Data::Label(lbl)
+                        if lbl.opaque().is_none()
+                            && lbl.0.as_str() == "None"
+                            && matches!(lbl.1, Data::Unit) =>
+                    {
+                        None
+                    }
+                    Data::Label(lbl) if lbl.opaque().is_none() && lbl.0.as_str() == "Some" => {
+                        match &lbl.1 {
+                            Data::String(s) => Some(s.as_str()),
+                            other => {
+                                return Err(type_err(
+                                    span,
+                                    &format!(
+                                        "`keyword-from` expects Option[String] as its first argument, found 'Some {}'",
+                                        other.format_preview(256)
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(type_err(
+                            span,
+                            &format!(
+                                "`keyword-from` expects Option[String] as its first argument, found '{}'",
+                                other.format_preview(256)
+                            ),
+                        ));
+                    }
+                };
+                let name = expect_str_ref(span, &name_data, "keyword-from")?;
+                match ns_opt {
+                    None => {
+                        self.charge_work_steps(name.len())?;
+                        if !is_valid_keyword_dotted(name) {
+                            let msg = "Invalid keyword name: expected dot-separated identifier segments without leading `:` or `/`";
+                            self.charge_bytes(msg.len())?;
+                            return Ok(Data::label("Err", Data::string(msg)));
+                        }
+                        self.charge_bytes(name.len())?;
+                        Ok(Data::label("Ok", Data::keyword(name)))
+                    }
+                    Some(ns) => {
+                        self.charge_work_steps(ns.len().saturating_add(name.len()))?;
+                        if !is_valid_keyword_dotted(ns) {
+                            let msg = "Invalid keyword namespace: expected dot-separated identifier segments";
+                            self.charge_bytes(msg.len())?;
+                            return Ok(Data::label("Err", Data::string(msg)));
+                        }
+                        if !is_valid_keyword_segment(name) {
+                            let msg = "Invalid qualified keyword local name: expected a single identifier segment without `.` or `/`";
+                            self.charge_bytes(msg.len())?;
+                            return Ok(Data::label("Err", Data::string(msg)));
+                        }
+                        let total = ns.len().saturating_add(1).saturating_add(name.len());
+                        self.charge_bytes(total)?;
+                        let mut out = String::with_capacity(total);
+                        out.push_str(ns);
+                        out.push('/');
+                        out.push_str(name);
+                        Ok(Data::label("Ok", Data::keyword(out)))
+                    }
+                }
+            }
+            Builtin::KeywordQualify => {
+                let (prefix_data, key_data) = expect_tuple2(span, arg, "keyword-qualify")?;
+                let prefix = match &prefix_data {
+                    Data::Keyword(k) => k.as_str(),
+                    other => {
+                        return Err(type_err(
+                            span,
+                            &format!(
+                                "`keyword-qualify` expects a Keyword prefix, found '{}'",
+                                other.format_preview(256)
+                            ),
+                        ));
+                    }
+                };
+                let key = match &key_data {
+                    Data::Keyword(k) => k.as_str(),
+                    other => {
+                        return Err(type_err(
+                            span,
+                            &format!(
+                                "`keyword-qualify` expects a Keyword key, found '{}'",
+                                other.format_preview(256)
+                            ),
+                        ));
+                    }
+                };
+                self.charge_work_steps(prefix.len().saturating_add(key.len()))?;
+                if prefix.contains('/') || !is_valid_keyword_dotted(prefix) {
+                    let msg = "`keyword-qualify` requires an unqualified prefix keyword without `/`";
+                    self.charge_bytes(msg.len())?;
+                    return Ok(Data::label("Err", Data::string(msg)));
+                }
+                let total = prefix.len().saturating_add(1).saturating_add(key.len());
+                if key.contains('/') {
+                    if !is_valid_keyword(key) {
+                        let msg = "`keyword-qualify` produced an invalid keyword";
+                        self.charge_bytes(msg.len())?;
+                        return Ok(Data::label("Err", Data::string(msg)));
+                    }
+                    self.charge_bytes(total)?;
+                    let mut out = String::with_capacity(total);
+                    out.push_str(prefix);
+                    out.push('.');
+                    out.push_str(key);
+                    Ok(Data::label("Ok", Data::keyword(out)))
+                } else {
+                    if key.contains('.') {
+                        let msg = "`keyword-qualify` cannot qualify bare dotted keyword directly because keywords cannot contain `.` after `/`";
+                        self.charge_bytes(msg.len())?;
+                        return Ok(Data::label("Err", Data::string(msg)));
+                    }
+                    if !is_valid_keyword(key) {
+                        let msg = "`keyword-qualify` produced an invalid keyword";
+                        self.charge_bytes(msg.len())?;
+                        return Ok(Data::label("Err", Data::string(msg)));
+                    }
+                    self.charge_bytes(total)?;
+                    let mut out = String::with_capacity(total);
+                    out.push_str(prefix);
+                    out.push('/');
+                    out.push_str(key);
+                    Ok(Data::label("Ok", Data::keyword(out)))
+                }
+            }
             Builtin::InvokeRestart => Err(Trace::error(
                 "Restart",
                 "`restart` may only be invoked via a handler capability record",

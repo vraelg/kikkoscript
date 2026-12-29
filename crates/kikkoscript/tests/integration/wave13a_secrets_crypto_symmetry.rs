@@ -1521,15 +1521,15 @@ end
 
 #[test]
 fn first_class_opaque_constructor_preserves_tag_in_par_map_and_host_call_fn() {
-    // [B3-M1] `std.par.par-map Seal xs` on an `opaque type Vault = | Seal String`
+    // [B3-M1] `std.par.map Seal xs` on an `opaque type Vault = | Seal String`
     // must preserve the `OpaqueTag` across both inline (1-item) and multi-worker paths.
     let par_map_script = r#"
-use std.par.{ par-map }
+use std.par as par
 vault-mod = mod do
     @pub { Vault, mk-one, mk-many, peek-inside }
     opaque type Vault = | Seal String
-    mk-one = xs -> par-map Seal xs
-    mk-many = xs -> par-map Seal xs
+    mk-one = xs -> par.map Seal xs
+    mk-many = xs -> par.map Seal xs
     peek-inside = v -> inspect v
 end
 one = vault-mod.mk-one ["s0"]
@@ -1600,4 +1600,558 @@ vault-mod
         .call_fn(&peek_inside, sealed)
         .expect("defining module inspect must remain transparent for Host::call_fn sealed value");
     assert_eq!(inside_view, Data::string("Seal \"host-secret\""));
+}
+
+#[test]
+fn wave13a1_high01_opaque_sealing_eq_ord_reflection_serialization_and_is_record() {
+    // 1. Union-widening `==` oracle blocked, `set-from` ordering oracle blocked,
+    //    distinct generative `scope_id` inequality, and `is-record` returns false on sealed records
+    //    (all under full static typechecking).
+    let oracle_script = r#"
+record Plain-Rec = { pin :: Int }
+type Plain-Tag = | Json-Str String
+
+m = mod do
+    @pub { Vault, Secret-Tag, mk-rec, mk-tag }
+    opaque record Vault = { pin :: Int }
+    opaque type Secret-Tag = | Json-Str String
+    mk-rec = n -> Vault { pin = n }
+    mk-tag = s -> Json-Str s
+end
+use m.{ Vault, Secret-Tag }
+
+make-vault-mod = () -> mod do
+    @pub { Gen-Vault, Gen-Tag, mk-rec, mk-tag }
+    opaque record Gen-Vault = { pin :: Int }
+    opaque type Gen-Tag = | Gen-Wrap String
+    mk-rec = n -> Gen-Vault { pin = n }
+    mk-tag = s -> Gen-Wrap s
+end
+
+m1 = make-vault-mod ()
+m2 = make-vault-mod ()
+
+v-low = m.mk-rec 1
+v-high = m.mk-rec 999999
+v-same = m.mk-rec 1
+
+;; Same module instance with equal fields compares equal; distinct module
+;; instances with identical fields MUST NOT compare equal.
+same-scope-eq = v-low == v-same
+diff-scope-neq = (m1.mk-rec 1) != (m2.mk-rec 1)
+
+;; Union widening against structurally identical unsealed record must be false.
+plain-rec = Plain-Rec { pin = 1 }
+u-sealed :: Vault | Plain-Rec
+u-sealed = v-low
+u-plain :: Vault | Plain-Rec
+u-plain = plain-rec
+rec-vs-plain-neq = u-sealed != u-plain
+
+;; Ordering oracle via `set-from` with union-widened elements: unsealed records
+;; always sort strictly before sealed opaque records regardless of hidden field values.
+p-zero :: Vault | Plain-Rec
+p-zero = Plain-Rec { pin = 0 }
+p-million :: Vault | Plain-Rec
+p-million = Plain-Rec { pin = 1000000 }
+s-low :: Vault | Plain-Rec
+s-low = v-low
+s-high :: Vault | Plain-Rec
+s-high = v-high
+
+set-low = set-to-list (set-from [p-zero, s-low, p-million])
+set-high = set-to-list (set-from [p-zero, s-high, p-million])
+ord-oracle-blocked =
+    match (set-low, set-high) do
+        | ([a0, a1, a2], [b0, b1, b2]) ->
+            is-record a0 and is-record a1 and (not (is-record a2))
+            and is-record b0 and is-record b1 and (not (is-record b2))
+        | _ -> false
+    end
+
+;; `is-record` returns false for sealed opaque records and true for plain records.
+is-rec-sealed-false = not (is-record v-low)
+is-rec-plain-true = is-record plain-rec
+
+;; Same-scope opaque label equality vs distinct-scope and unsealed inequality.
+t1 = m.mk-tag "secret"
+t1-same = m.mk-tag "secret"
+ut1 :: Secret-Tag | Plain-Tag
+ut1 = t1
+ut-plain :: Secret-Tag | Plain-Tag
+ut-plain = Json-Str "secret"
+lbl-scope-ok = (t1 == t1-same) and ((m1.mk-tag "secret") != (m2.mk-tag "secret")) and (ut1 != ut-plain)
+
+(same-scope-eq, diff-scope-neq, rec-vs-plain-neq, ord-oracle-blocked, is-rec-sealed-false, is-rec-plain-true, lbl-scope-ok)
+"#;
+    assert_eq!(
+        run_checked(oracle_script),
+        Data::tuple(vec![Data::Boolean(true); 7])
+    );
+
+    // 2. Runtime `record-keys`, `record-has`, `record-to-map`, `record-merge`
+    //    (both base and overlay) MUST fail closed at runtime on opaque records under `with_typecheck(false)`.
+    for (label, expr) in [
+        ("record-keys", "record-keys v"),
+        ("record-has", "record-has \"pin\" v"),
+        ("record-to-map", "record-to-map v"),
+        ("record-merge-base", "rm (Extra { extra = 1 }) v"),
+        ("record-merge-overlay", "rm v (Extra { extra = 1 })"),
+    ] {
+        let src = format!(
+            r#"
+record Extra = {{ extra :: Int }}
+m = mod do
+    @pub {{ Vault, mk }}
+    opaque record Vault = {{ pin :: Int }}
+    mk = n -> Vault {{ pin = n }}
+end
+v = m.mk (7000 + 777)
+{expr}
+"#,
+            expr = expr
+        );
+        let err = Host::new()
+            .with_typecheck(false)
+            .with_value("rm", Data::Builtin(kikkoscript::common::Builtin::RecordMerge))
+            .eval_str(&src)
+            .expect_err(&format!("{} must fail closed on opaque record", label));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("opaque"),
+            "{} must fail with runtime opaque guard, got: {}",
+            label,
+            msg
+        );
+        assert!(
+            !msg.contains("7777"),
+            "{} error must never leak hidden field values: {}",
+            label,
+            msg
+        );
+    }
+
+    // 3. `json-stringify` and `ii-stringify` MUST reject opaque labels at runtime even when
+    //    their constructor names mimic `Json-Str` or `II-Str`.
+    let mut ser_host = Host::new();
+    let opaque_json_lbl = ser_host
+        .eval_str(
+            r#"
+m = mod do
+    @pub { Trap, mk }
+    opaque type Trap = | Json-Str String
+    mk = s -> Json-Str s
+end
+m.mk ("leaked-" ~ "json-secret")
+"#,
+        )
+        .expect("construct opaque Json-Str label");
+    let json_opaque_err = ser_host
+        .call_fn(
+            &Data::Builtin(kikkoscript::common::Builtin::JsonStringify),
+            opaque_json_lbl,
+        )
+        .expect_err("json-stringify must reject opaque label mimicking Json-Str");
+    let json_err_msg = json_opaque_err.to_string();
+    assert!(
+        json_err_msg.contains("opaque"),
+        "json-stringify must hit runtime opaque guard, got: {}",
+        json_err_msg
+    );
+    assert!(
+        !json_err_msg.contains("leaked-json-secret"),
+        "json-stringify error must not leak payload: {}",
+        json_err_msg
+    );
+
+    let opaque_ii_lbl = ser_host
+        .eval_str(
+            r#"
+m = mod do
+    @pub { Trap, mk }
+    opaque type Trap = | II-Str String
+    mk = s -> II-Str s
+end
+m.mk ("leaked-" ~ "ii-secret")
+"#,
+        )
+        .expect("construct opaque II-Str label");
+    let ii_opaque_err = ser_host
+        .call_fn(
+            &Data::Builtin(kikkoscript::common::Builtin::IIStringify),
+            opaque_ii_lbl,
+        )
+        .expect_err("ii-stringify must reject opaque label mimicking II-Str");
+    let ii_err_msg = ii_opaque_err.to_string();
+    assert!(
+        ii_err_msg.contains("opaque"),
+        "ii-stringify must hit runtime opaque guard, got: {}",
+        ii_err_msg
+    );
+    assert!(
+        !ii_err_msg.contains("leaked-ii-secret"),
+        "ii-stringify error must not leak payload: {}",
+        ii_err_msg
+    );
+
+    // 4. Replay comparison distinguishes opaque vs unsealed records and labels.
+    #[derive(Effect)]
+    #[effect(name = "Sink-Val")]
+    struct SinkVal(Data);
+
+    let record_src = r#"
+effect Sink-Val
+m = mod do
+    @pub { Vault, mk }
+    opaque record Vault = { pin :: Int }
+    mk = n -> Vault { pin = n }
+end
+Sink-Val (m.mk 123)
+"#;
+    let forge_replay_src = r#"
+effect Sink-Val
+record Plain = { pin :: Int }
+Sink-Val (Plain { pin = 123 })
+"#;
+    let mut rec_host = Host::new()
+        .with_typecheck(false)
+        .on_effect_signal::<SinkVal, _>(|SinkVal(_), _| Ok(ResumeSignal::Value(Data::Integer(1))));
+    let (_, trace) = rec_host
+        .eval_str_recorded(record_src)
+        .expect("record opaque Sink-Val");
+    let replay_mismatch = Host::new()
+        .with_typecheck(false)
+        .replay_str(forge_replay_src, &trace);
+    assert!(
+        replay_mismatch.is_err(),
+        "replaying an unsealed record against a recorded opaque record must fail"
+    );
+}
+
+#[test]
+fn wave13a1_high02_and_high03_secret_sinks_crypto_metering_and_trace_redaction() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. `Host::with_posix_read_password_secret` and
+    //    `Host::with_posix_read_password_secret_max_bytes` register ONLY
+    //    `Read-Password-Secret`, leaving legacy plaintext `Read-Password` disabled.
+    let mut secret_pw_host = Host::sandbox(200_000).with_posix_read_password_secret();
+    let legacy_err = secret_pw_host
+        .eval_str(
+            r#"
+use std.io.{ read-password }
+read-password "Legacy: "
+"#,
+        )
+        .expect_err("with_posix_read_password_secret must leave legacy Read-Password disabled");
+    assert!(
+        legacy_err.to_string().contains("Read-Password"),
+        "expected unhandled Read-Password error, got: {}",
+        legacy_err
+    );
+    // Verify `Read-Password-Secret` IS handled without blocking even when the
+    // test runner attaches a PTY to stdin (oversized prompt fails closed before reading).
+    let mut secret_pw_capped = Host::sandbox(200_000).with_posix_read_password_secret_max_bytes(64);
+    let handled_err: Result<Option<kikkoscript::SecretBytes>, String> = secret_pw_capped
+        .eval_str_as(
+            r#"
+use std.io.{ read-password-secret }
+read-password-secret (str-repeat 70000 "p")
+"#,
+        )
+        .expect("Read-Password-Secret handler must be registered and return typed Err");
+    let err_text = handled_err.expect_err("oversized or non-TTY prompt must return Err");
+    assert!(
+        err_text.contains("Read-Password-Secret"),
+        "expected Read-Password-Secret handler error, got: {}",
+        err_text
+    );
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let non_tty: Result<Option<kikkoscript::SecretBytes>, String> = secret_pw_host
+            .eval_str_as(
+                r#"
+use std.io.{ read-password-secret }
+read-password-secret "Token: "
+"#,
+            )
+            .expect("non-TTY Read-Password-Secret must return typed Err");
+        assert!(
+            non_tty
+                .expect_err("non-TTY stdin must fail closed")
+                .contains("interactive terminal (TTY)")
+        );
+    }
+
+    // 2. `std.crypto` `*-secret` keyed MAC and KDF builtins match plain outputs,
+    //    preserve `Secret-Bytes` on derivation, and reject invalid parameters.
+    let crypto_secret_script = r##"
+use std.crypto.{
+    hmac-sha256, hmac-sha256-secret,
+    hmac-sha512, hmac-sha512-secret,
+    blake2b-keyed, blake2b-keyed-secret,
+    blake3-keyed, blake3-keyed-secret,
+    blake3-derive-key, blake3-derive-key-secret,
+    secret-from-bytes, secret-from-str, secret-expose,
+}
+
+k-raw = bytes-from-str "0123456789abcdef0123456789abcdef"
+k-sec = secret-from-bytes k-raw
+msg = bytes-from-str "wave-13a-1-message"
+
+h256-ok = hmac-sha256-secret k-sec msg == hmac-sha256 k-raw msg
+h512-ok = hmac-sha512-secret k-sec msg == hmac-sha512 k-raw msg
+b2b-ok = blake2b-keyed-secret 32 k-sec msg == blake2b-keyed 32 k-raw msg
+b2b-bad-len = is-err (blake2b-keyed-secret 0 k-sec msg)
+b2b-bad-key = is-err (blake2b-keyed-secret 32 (secret-from-str (str-repeat 65 "k")) msg)
+b3-ok = blake3-keyed-secret k-sec msg == blake3-keyed k-raw msg
+b3-bad-key = is-err (blake3-keyed-secret (secret-from-str "short") msg)
+
+dk-res = blake3-derive-key-secret "kikko 2026-12-29 wave13a1" k-sec
+dk-ok = match dk-res do
+    | Ok dk ->
+        is-secret-bytes dk
+        and inspect dk == "#<secret-bytes>"
+        and secret-expose dk == blake3-derive-key "kikko 2026-12-29 wave13a1" k-raw
+    | Err _ -> false
+end
+dk-empty-ctx-err = is-err (blake3-derive-key-secret "" k-sec)
+
+(h256-ok, h512-ok, b2b-ok, b2b-bad-len, b2b-bad-key, b3-ok, b3-bad-key, dk-ok, dk-empty-ctx-err)
+"##;
+    assert_eq!(
+        run_checked(crypto_secret_script),
+        Data::tuple(vec![Data::Boolean(true); 9])
+    );
+
+    // 3. `sha256-bytes` / `sha256-hex` step-budget symmetry (no double-division by 64):
+    //    hashing 64 KiB takes ~1024 steps, exceeding a 400-step budget cleanly.
+    let sha256_budget_err = Host::sandbox(400)
+        .eval_str(
+            r#"
+buf = bytes-from-str (str-repeat 16384 "abcd")
+sha256-hex buf
+"#,
+        )
+        .expect_err("64 KiB sha256-hex must exhaust 400-step budget without double-division");
+    assert!(
+        sha256_budget_err.to_string().contains("Budget")
+            || sha256_budget_err.to_string().contains("step budget"),
+        "expected step budget error, got: {}",
+        sha256_budget_err
+    );
+
+    // 4. `Dir-Write-Data` (`dir-write-secret`, `dir-write-secret-opts`) + automatic `EffectTrace` redaction.
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir_root = std::env::temp_dir().join(format!(
+        "kk_w13a1_secret_sinks_{}_{}",
+        std::process::id(),
+        nonce
+    ));
+    std::fs::create_dir_all(&dir_root).unwrap();
+
+    let dir_script = r#"
+use std.os.{
+    dir-cap, dir-lstat, dir-read-bytes,
+    default-secret-write-opts, dir-write-secret, dir-write-secret-opts,
+}
+w = unwrap (dir-cap "w")
+sec = secret-from-str "top-secret-key-material-98765"
+ok-sync = is-ok (dir-write-secret w "sync.key" sec)
+st-sync = unwrap (dir-lstat w "sync.key")
+ok-opts = is-ok (dir-write-secret-opts (Write-Opts { ..default-secret-write-opts, mode = Some 0o400, sync = false }) w "ro.key" sec)
+st-opts = unwrap (dir-lstat w "ro.key")
+bad-group = is-err (dir-write-secret-opts (Write-Opts { mode = Some 0o640, sync = true }) w "bad1.key" sec)
+bad-world = is-err (dir-write-secret-opts (Write-Opts { mode = Some 0o644, sync = true }) w "bad2.key" sec)
+bad-raw = is-err (Dir-Write-Bytes (Dir-Write-Req { dir = w, path = "bad3.key", data = Write-Secret sec, mode = Some 0o644 }))
+raw-bytes = unwrap (dir-read-bytes w "sync.key")
+(ok-sync, st-sync.mode == 0o600, ok-opts, st-opts.mode == 0o400, bad-group, bad-world, bad-raw, raw-bytes == bytes-from-str "top-secret-key-material-98765")
+"#;
+    let mut dir_host = Host::sandbox(500_000).with_rw_dir("w", &dir_root);
+    let (dir_val, dir_trace) = dir_host
+        .eval_str_recorded(dir_script)
+        .expect("dir-write-secret script must succeed");
+    assert_eq!(dir_val, Data::tuple(vec![Data::Boolean(true); 8]));
+    assert!(
+        dir_trace
+            .events
+            .iter()
+            .any(|e| (e.name == "Dir-Write-Bytes-Sync" || e.name == "Dir-Write-Bytes") && e.redacted),
+        "Dir-Write-Bytes[-Sync] with Write-Secret must be marked redacted in EffectTrace"
+    );
+    let dir_trace_dbg = format!("{:?}", dir_trace.events);
+    assert!(
+        !dir_trace_dbg.contains("top-secret-key-material-98765"),
+        "EffectTrace must never retain secret bytes written via Write-Secret"
+    );
+    let _ = std::fs::remove_dir_all(&dir_root);
+
+    // 5. `Proc-Stdin` (`Stdin-Secret`) + automatic `EffectTrace` redaction.
+    if let Some(cat_bin) = ["/bin/cat", "/usr/bin/cat"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .map(String::from)
+        .or_else(|| kikkoscript::host::os_which("cat"))
+    {
+        let proc_script = r#"
+use std.os.{ exec-proc, default-proc }
+sec = secret-from-str "super-secret-stdin-payload"
+res = unwrap (exec-proc (Proc-Req { ..default-proc, argv = [cat-bin], stdin = Stdin-Secret sec }))
+res.exit-code == 0 and res.stdout == bytes-from-str "super-secret-stdin-payload"
+"#;
+        let mut proc_host = Host::sandbox(500_000)
+            .with_exec_allowlist([cat_bin.as_str()])
+            .with_value("cat-bin", cat_bin);
+        let (proc_val, proc_trace) = proc_host
+            .eval_str_recorded(proc_script)
+            .expect("exec-proc with Stdin-Secret must succeed");
+        assert_eq!(proc_val, Data::Boolean(true));
+        assert!(
+            proc_trace
+                .events
+                .iter()
+                .any(|e| e.name == "Exec-Proc" && e.redacted),
+            "Exec-Proc with Stdin-Secret must be redacted in EffectTrace"
+        );
+        let proc_trace_dbg = format!("{:?}", proc_trace.events);
+        assert!(
+            !proc_trace_dbg.contains("super-secret-stdin-payload"),
+            "EffectTrace must never retain secret stdin payload"
+        );
+    }
+
+    // 6. `Tcp-Write-Data` (`tcp-write-secret`) + automatic `EffectTrace` redaction.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept tcp-write-secret client");
+        let mut buf = Vec::new();
+        let _ = sock.read_to_end(&mut buf);
+        buf
+    });
+    let tcp_script = format!(
+        r#"
+use std.net.{{ tcp-open, tcp-write-secret, tcp-close }}
+conn = unwrap (tcp-open "127.0.0.1" {port})
+defer do tcp-close conn end
+sec = secret-from-str "tcp-secret-auth-token-42"
+n = unwrap (tcp-write-secret conn sec)
+n == 24
+"#,
+        port = port
+    );
+    let mut tcp_host = Host::sandbox(500_000).with_tcp_allowlist(["127.0.0.1"]);
+    let (tcp_val, tcp_trace) = tcp_host
+        .eval_str_recorded(&tcp_script)
+        .expect("tcp-write-secret script must succeed");
+    assert_eq!(tcp_val, Data::Boolean(true));
+    let received = server.join().expect("server thread must join");
+    assert_eq!(received, b"tcp-secret-auth-token-42");
+    assert!(
+        tcp_trace
+            .events
+            .iter()
+            .any(|e| e.name == "Tcp-Write" && e.redacted),
+        "Tcp-Write with Tcp-Secret must be redacted in EffectTrace"
+    );
+    let tcp_trace_dbg = format!("{:?}", tcp_trace.events);
+    assert!(
+        !tcp_trace_dbg.contains("tcp-secret-auth-token-42"),
+        "EffectTrace must never retain secret bytes written via Tcp-Secret"
+    );
+}
+
+#[test]
+fn ii_stringify_rejects_opaque_ii_str_inside_inst_and_uuid_tags_without_oracle() {
+    use kikkoscript::common::OpaqueTag;
+
+    let opaque_inst_valid = Data::label(
+        "II-Tag",
+        Data::tuple(vec![
+            Data::string("inst"),
+            Data::label_opaque(
+                "II-Str",
+                Data::string("2026-12-29T12:34:56Z"),
+                OpaqueTag::new("Sealed-Ts", 1),
+            ),
+        ]),
+    );
+    let opaque_inst_invalid = Data::label(
+        "II-Tag",
+        Data::tuple(vec![
+            Data::string("inst"),
+            Data::label_opaque(
+                "II-Str",
+                Data::string("not-a-valid-timestamp"),
+                OpaqueTag::new("Sealed-Ts", 1),
+            ),
+        ]),
+    );
+
+    let err_inst_valid = Host::new()
+        .with_value("v", opaque_inst_valid)
+        .eval_str("ii-stringify v")
+        .expect_err("opaque II-Str inside II-Tag inst with valid timestamp must be rejected")
+        .to_string();
+    let err_inst_invalid = Host::new()
+        .with_value("v", opaque_inst_invalid)
+        .eval_str("ii-stringify v")
+        .expect_err("opaque II-Str inside II-Tag inst with invalid timestamp must be rejected")
+        .to_string();
+    assert_eq!(
+        err_inst_valid, err_inst_invalid,
+        "II-Tag inst must produce identical errors for valid and invalid opaque II-Str"
+    );
+    assert!(
+        !err_inst_valid.contains("2026-12-29") && !err_inst_valid.contains("not-a-valid"),
+        "error message must never leak opaque payload: {}",
+        err_inst_valid
+    );
+
+    let opaque_uuid_valid = Data::label(
+        "II-Tag",
+        Data::tuple(vec![
+            Data::string("uuid"),
+            Data::label_opaque(
+                "II-Str",
+                Data::string("550e8400-e29b-41d4-a716-446655440000"),
+                OpaqueTag::new("Sealed-Uuid", 2),
+            ),
+        ]),
+    );
+    let opaque_uuid_invalid = Data::label(
+        "II-Tag",
+        Data::tuple(vec![
+            Data::string("uuid"),
+            Data::label_opaque(
+                "II-Str",
+                Data::string("not-a-valid-uuid"),
+                OpaqueTag::new("Sealed-Uuid", 2),
+            ),
+        ]),
+    );
+
+    let err_uuid_valid = Host::new()
+        .with_value("v", opaque_uuid_valid)
+        .eval_str("ii-stringify v")
+        .expect_err("opaque II-Str inside II-Tag uuid with valid UUID must be rejected")
+        .to_string();
+    let err_uuid_invalid = Host::new()
+        .with_value("v", opaque_uuid_invalid)
+        .eval_str("ii-stringify v")
+        .expect_err("opaque II-Str inside II-Tag uuid with invalid UUID must be rejected")
+        .to_string();
+    assert_eq!(
+        err_uuid_valid, err_uuid_invalid,
+        "II-Tag uuid must produce identical errors for valid and invalid opaque II-Str"
+    );
+    assert!(
+        !err_uuid_valid.contains("550e8400") && !err_uuid_valid.contains("not-a-valid"),
+        "error message must never leak opaque payload: {}",
+        err_uuid_valid
+    );
 }

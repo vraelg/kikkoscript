@@ -145,6 +145,7 @@ fn is_builtin_type_label(name: &str) -> bool {
             | "String"
             | "Keyword"
             | "Bytes"
+            | "Secret-Bytes"
             | "Regex"
             | "F64Array"
             | "Option"
@@ -1302,4 +1303,23 @@ pub fn encode_semantic_tokens_range(
         prev_start = t.start_char;
     }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_bytes_is_classified_as_builtin_type_token() {
+        assert!(is_builtin_type_label("Secret-Bytes"));
+        let src = Source::named("f :: Secret-Bytes -> Int\nf = s -> secret-len s\n", "test.kk");
+        let report = crate::inspect::analyze_document(src);
+        let tok = report
+            .semantic_tokens
+            .iter()
+            .find(|t| t.line == 0 && t.start_char == 5 && t.length == "Secret-Bytes".len() as u32)
+            .expect("expected semantic token for Secret-Bytes annotation");
+        assert_eq!(tok.token_type, TOK_TYPE);
+        assert_eq!(tok.modifiers & MOD_DEFAULT_LIBRARY, MOD_DEFAULT_LIBRARY);
+    }
 }

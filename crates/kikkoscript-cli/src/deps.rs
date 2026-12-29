@@ -344,6 +344,102 @@ impl Lockfile {
     }
 }
 
+pub(crate) use crate::cache::KeyBasePolicy;
+
+fn normalize_source_base(source: &str) -> String {
+    if let Some(rest) = source.strip_prefix("git+") {
+        if let Some((url, after_hash)) = rest.split_once('#') {
+            if let Some((_, sub)) = after_hash.split_once('/') {
+                return format!("git+{}#/{}", url, sub);
+            }
+            return format!("git+{}", url);
+        }
+    }
+    source.to_string()
+}
+
+pub(crate) struct CapabilityDiffEntry {
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) added: BTreeSet<String>,
+    pub(crate) removed: BTreeSet<String>,
+    pub(crate) macros_added: bool,
+    pub(crate) macros_removed: bool,
+}
+
+pub(crate) fn diff_lockfile_effects(prev: &Lockfile, next: &Lockfile) -> Vec<CapabilityDiffEntry> {
+    let mut prev_by_base: BTreeMap<(String, String), Vec<&LockedPackage>> = BTreeMap::new();
+    for pkg in prev.packages.values() {
+        prev_by_base
+            .entry((pkg.name.clone(), normalize_source_base(&pkg.source)))
+            .or_default()
+            .push(pkg);
+    }
+
+    let empty = BTreeSet::new();
+    let mut diffs = Vec::new();
+    for (exact_key, new_pkg) in &next.packages {
+        // 1. Exact `(name, source)` match first so untouched multi-rev diamond
+        //    entries match themselves with zero false positives.
+        // 2. Fall back ONLY to unique `(name, normalized_source_base)` for
+        //    same-repository git `#rev` updates (never bare package name, which
+        //    would confuse unrelated sources).
+        let prev_pkg = prev.packages.get(exact_key).or_else(|| {
+            let base_key = (new_pkg.name.clone(), normalize_source_base(&new_pkg.source));
+            prev_by_base
+                .get(&base_key)
+                .and_then(|v| if v.len() == 1 { Some(v[0]) } else { None })
+        });
+        // Fail closed on legacy lockfile entries (effects == None -> empty set,
+        // exports_macros == false), newly introduced dependencies, and unrelated
+        // source changes.
+        let old_effs = prev_pkg
+            .and_then(|p| p.effects.as_ref())
+            .unwrap_or(&empty);
+        let new_effs = new_pkg.effects.as_ref().unwrap_or(&empty);
+        let added: BTreeSet<String> = new_effs.difference(old_effs).cloned().collect();
+        let removed: BTreeSet<String> = old_effs.difference(new_effs).cloned().collect();
+        let old_exports_macros = prev_pkg.is_some_and(|p| p.exports_macros);
+        let macros_added = new_pkg.exports_macros && !old_exports_macros;
+        let macros_removed = !new_pkg.exports_macros && old_exports_macros;
+        if !added.is_empty() || !removed.is_empty() || macros_added || macros_removed {
+            diffs.push(CapabilityDiffEntry {
+                name: new_pkg.name.clone(),
+                source: new_pkg.source.clone(),
+                added,
+                removed,
+                macros_added,
+                macros_removed,
+            });
+        }
+    }
+    diffs
+}
+
+pub(crate) fn has_capability_expansion(diffs: &[CapabilityDiffEntry]) -> bool {
+    diffs.iter().any(|d| !d.added.is_empty() || d.macros_added)
+}
+
+pub(crate) fn format_capability_diff(diffs: &[CapabilityDiffEntry]) -> String {
+    let mut out = String::from("Effect capability changes detected:");
+    for entry in diffs {
+        out.push_str(&format!("\n  {} ({}):", entry.name, entry.source));
+        for eff in &entry.added {
+            out.push_str(&format!("\n    + {}", eff));
+        }
+        if entry.macros_added {
+            out.push_str("\n    + macro-exports");
+        }
+        for eff in &entry.removed {
+            out.push_str(&format!("\n    - {}", eff));
+        }
+        if entry.macros_removed {
+            out.push_str("\n    - macro-exports");
+        }
+    }
+    out
+}
+
 /// Controls dependency resolution, lockfile verification, offline mode, and
 /// non-transitive `[dev-dependencies]` visibility.
 #[derive(Debug, Clone)]
@@ -364,9 +460,9 @@ pub struct ResolveOptions {
     /// fallback location for `cache.key` when `$HOME` and `$XDG_CACHE_HOME`
     /// are read-only or unavailable.
     pub cache_dir: Option<PathBuf>,
-    /// Permits consulting ambient `KK_CACHE_DIR` when `cache_dir` is `None`.
-    /// Set to `false` under `--sandbox` or `--no-cache`.
-    pub allow_env_cache_dir: bool,
+    /// Policy controlling how ambient `KK_CACHE_DIR` is resolved for
+    /// checkout-seal `cache.key` lookup when `cache_dir` is `None`.
+    pub(crate) key_base_policy: KeyBasePolicy,
 }
 
 /// Typed classification of workspace lock resolution errors so `kk add --offline`
@@ -487,9 +583,9 @@ pub fn load_target_module(
         canon_workspace_root: canon_ws,
         allow_fetch: opts.allow_fetch,
         expected_lock: existing_lock.clone(),
-        explicit_key_base: crate::cache::resolve_explicit_key_base(
+        explicit_key_base: crate::cache::resolve_key_base(
             opts.cache_dir.as_deref(),
-            opts.allow_env_cache_dir,
+            opts.key_base_policy,
         )?,
         hit_uncached_git_offline: false,
         active_stack: vec![(pkg.name.clone(), canon_pkg)],
@@ -525,7 +621,7 @@ pub fn load_target_module(
                 false,
                 Some(&expected),
                 opts.cache_dir.as_deref(),
-                opts.allow_env_cache_dir,
+                opts.key_base_policy,
             )?;
             verify_lockfile_exact(&expected, &full_lock)?;
         } else if !ws_ctx.is_workspace
@@ -568,9 +664,9 @@ pub fn resolve_member_dep_modules(
         canon_workspace_root: canon_ws,
         allow_fetch: opts.allow_fetch,
         expected_lock: existing_lock.clone(),
-        explicit_key_base: crate::cache::resolve_explicit_key_base(
+        explicit_key_base: crate::cache::resolve_key_base(
             opts.cache_dir.as_deref(),
-            opts.allow_env_cache_dir,
+            opts.key_base_policy,
         )?,
         hit_uncached_git_offline: false,
         active_stack: vec![(pkg.name.clone(), canon_pkg)],
@@ -598,7 +694,7 @@ pub fn resolve_member_dep_modules(
                 false,
                 Some(&expected),
                 opts.cache_dir.as_deref(),
-                opts.allow_env_cache_dir,
+                opts.key_base_policy,
             )?;
             verify_lockfile_exact(&expected, &full_lock)?;
         } else if !ws_ctx.is_workspace
@@ -628,7 +724,7 @@ pub fn resolve_workspace_lock_with_cache_dir(
     allow_fetch: bool,
     cache_dir: Option<&Path>,
 ) -> Result<Lockfile, String> {
-    resolve_workspace_lock_inner(ws_ctx, allow_fetch, None, cache_dir, true)
+    resolve_workspace_lock_inner(ws_ctx, allow_fetch, None, cache_dir, KeyBasePolicy::Strict)
 }
 
 /// Like [`resolve_workspace_lock_with_cache_dir`], classifying uncached-git
@@ -638,7 +734,13 @@ pub(crate) fn resolve_workspace_lock_classified(
     allow_fetch: bool,
     cache_dir: Option<&Path>,
 ) -> Result<Lockfile, WorkspaceLockError> {
-    resolve_workspace_lock_inner_classified(ws_ctx, allow_fetch, None, cache_dir, true)
+    resolve_workspace_lock_inner_classified(
+        ws_ctx,
+        allow_fetch,
+        None,
+        cache_dir,
+        KeyBasePolicy::Strict,
+    )
 }
 
 /// Validates a single direct dependency edge (path or git: manifest load,
@@ -653,9 +755,9 @@ pub(crate) fn validate_single_dep_edge(
     dep_name: &str,
     spec: &DependencySpec,
     allow_fetch: bool,
-) -> Result<(), WorkspaceLockError> {
-    let explicit_key_base =
-        crate::cache::resolve_explicit_key_base(None, true).map_err(WorkspaceLockError::Other)?;
+) -> Result<Lockfile, WorkspaceLockError> {
+    let explicit_key_base = crate::cache::resolve_key_base(None, KeyBasePolicy::Strict)
+        .map_err(WorkspaceLockError::Other)?;
     let canon_ws =
         fs::canonicalize(&ws_ctx.lock_root).unwrap_or_else(|_| ws_ctx.lock_root.clone());
     let canon_pkg = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
@@ -681,17 +783,32 @@ pub(crate) fn validate_single_dep_edge(
             spec,
             None,
         )?;
-        let memo_dep = resolve_dep_memoized(&mut state, dep_name, &loc)?;
+        let memo_dep =
+            resolve_dep_memoized(&mut state, &member.name, dep_name, &loc, spec.allow_macros())?;
         enforce_dep_effect_isolation(
             &member.name,
             dep_name,
             spec,
             &memo_dep.effects,
             memo_dep.exports_macros,
+        )?;
+        let dep_version = memo_dep.manifest.pkg()?.version.clone();
+        record_locked_package(
+            &mut state,
+            &loc.canon_dep,
+            LockedPackage {
+                name: dep_name.to_string(),
+                version: dep_version,
+                source: loc.source_str,
+                rev: loc.rev_opt,
+                checksum: memo_dep.checksum,
+                effects: Some(memo_dep.effects),
+                exports_macros: memo_dep.exports_macros,
+            },
         )
     })();
     match res {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(state.lock),
         Err(err) if state.hit_uncached_git_offline => {
             Err(WorkspaceLockError::UncachedGitOffline(err))
         }
@@ -704,14 +821,14 @@ fn resolve_workspace_lock_inner(
     allow_fetch: bool,
     expected_lock: Option<&Lockfile>,
     cache_dir: Option<&Path>,
-    allow_env_cache_dir: bool,
+    key_base_policy: KeyBasePolicy,
 ) -> Result<Lockfile, String> {
     resolve_workspace_lock_inner_classified(
         ws_ctx,
         allow_fetch,
         expected_lock,
         cache_dir,
-        allow_env_cache_dir,
+        key_base_policy,
     )
     .map_err(|e| match e {
         WorkspaceLockError::UncachedGitOffline(msg) | WorkspaceLockError::Other(msg) => msg,
@@ -723,11 +840,10 @@ fn resolve_workspace_lock_inner_classified(
     allow_fetch: bool,
     expected_lock: Option<&Lockfile>,
     cache_dir: Option<&Path>,
-    allow_env_cache_dir: bool,
+    key_base_policy: KeyBasePolicy,
 ) -> Result<Lockfile, WorkspaceLockError> {
-    let explicit_key_base =
-        crate::cache::resolve_explicit_key_base(cache_dir, allow_env_cache_dir)
-            .map_err(WorkspaceLockError::Other)?;
+    let explicit_key_base = crate::cache::resolve_key_base(cache_dir, key_base_policy)
+        .map_err(WorkspaceLockError::Other)?;
     let canon_ws =
         fs::canonicalize(&ws_ctx.lock_root).unwrap_or_else(|_| ws_ctx.lock_root.clone());
     let mut state = ResolveState {
@@ -797,9 +913,9 @@ pub fn build_dep_tree(
         canon_workspace_root: canon_ws,
         allow_fetch: opts.allow_fetch,
         expected_lock: existing_lock.clone(),
-        explicit_key_base: crate::cache::resolve_explicit_key_base(
+        explicit_key_base: crate::cache::resolve_key_base(
             opts.cache_dir.as_deref(),
-            opts.allow_env_cache_dir,
+            opts.key_base_policy,
         )?,
         hit_uncached_git_offline: false,
         active_stack: vec![(pkg.name.clone(), canon_pkg.clone())],
@@ -828,7 +944,7 @@ pub fn build_dep_tree(
                 false,
                 Some(&expected),
                 opts.cache_dir.as_deref(),
-                opts.allow_env_cache_dir,
+                opts.key_base_policy,
             )?;
             verify_lockfile_exact(&expected, &full_lock)?;
         }
@@ -859,39 +975,89 @@ fn verify_lockfile_subset(expected: &Lockfile, actual: &Lockfile) -> Result<(), 
     let empty_effects = BTreeSet::new();
     for (key, act_pkg) in &actual.packages {
         let Some(prev) = expected.packages.get(key) else {
+            let act_effects = act_pkg.effects.as_ref().unwrap_or(&empty_effects);
+            if !act_effects.is_empty() || act_pkg.exports_macros {
+                let diff_entry = CapabilityDiffEntry {
+                    name: act_pkg.name.clone(),
+                    source: act_pkg.source.clone(),
+                    added: act_effects.clone(),
+                    removed: BTreeSet::new(),
+                    macros_added: act_pkg.exports_macros,
+                    macros_removed: false,
+                };
+                return Err(format!(
+                    "Umibudo.lock is missing dependency `{}` ({}) which introduces new capabilities:\n{}\nAudit the capability expansion above and re-lock with `kk lock --accept-effect-changes` to accept intentionally",
+                    act_pkg.name,
+                    act_pkg.source,
+                    format_capability_diff(&[diff_entry]),
+                ));
+            }
             return Err(format!(
                 "Umibudo.lock is missing dependency `{}` ({}); run `kk lock` to update the lockfile intentionally",
                 act_pkg.name, act_pkg.source
             ));
         };
-        if prev.version != act_pkg.version
+        let checksum_mismatch = prev.version != act_pkg.version
             || prev.source != act_pkg.source
             || prev.rev != act_pkg.rev
-            || prev.checksum != act_pkg.checksum
-        {
-            return Err(format!(
-                "Umibudo.lock checksum mismatch for dependency `{}` (expected {}, found {}); run `kk lock` to update the lockfile intentionally",
+            || prev.checksum != act_pkg.checksum;
+        let prev_effects = prev.effects.as_ref().unwrap_or(&empty_effects);
+        let act_effects = act_pkg.effects.as_ref().unwrap_or(&empty_effects);
+        let effects_mismatch = prev_effects != act_effects;
+        let macros_mismatch = prev.exports_macros != act_pkg.exports_macros;
+        if !checksum_mismatch && !effects_mismatch && !macros_mismatch {
+            continue;
+        }
+
+        let added: BTreeSet<String> = act_effects.difference(prev_effects).cloned().collect();
+        let removed: BTreeSet<String> = prev_effects.difference(act_effects).cloned().collect();
+        let macros_added = act_pkg.exports_macros && !prev.exports_macros;
+        let macros_removed = !act_pkg.exports_macros && prev.exports_macros;
+        let expanded = !added.is_empty() || macros_added;
+
+        let mut parts: Vec<String> = Vec::new();
+        if checksum_mismatch {
+            parts.push(format!(
+                "Umibudo.lock checksum mismatch for dependency `{}` (expected {}, found {})",
                 act_pkg.name, prev.checksum, act_pkg.checksum
             ));
         }
-        let prev_effects = prev.effects.as_ref().unwrap_or(&empty_effects);
-        let act_effects = act_pkg.effects.as_ref().unwrap_or(&empty_effects);
-        if prev_effects != act_effects {
-            return Err(format!(
-                "Umibudo.lock effect footprint mismatch for dependency `{}` (locked {}, found {}); run `kk lock` or `kk update --accept-effect-changes` to update the lockfile intentionally",
+        if effects_mismatch {
+            parts.push(format!(
+                "Umibudo.lock effect footprint mismatch for dependency `{}` (locked {}, found {})",
                 act_pkg.name,
                 format_effects_toml_list(prev_effects),
                 format_effects_toml_list(act_effects),
             ));
         }
-        if prev.exports_macros != act_pkg.exports_macros {
-            return Err(format!(
-                "Umibudo.lock macro export footprint mismatch for dependency `{}` (locked exports-macros = {}, found exports-macros = {}); run `kk lock` or `kk update --accept-effect-changes` to update the lockfile intentionally",
-                act_pkg.name,
-                prev.exports_macros,
-                act_pkg.exports_macros,
+        if macros_mismatch {
+            parts.push(format!(
+                "Umibudo.lock macro export footprint mismatch for dependency `{}` (locked exports-macros = {}, found exports-macros = {})",
+                act_pkg.name, prev.exports_macros, act_pkg.exports_macros
             ));
         }
+
+        let mut msg = parts.join("\n");
+        if effects_mismatch || macros_mismatch {
+            let diff_entry = CapabilityDiffEntry {
+                name: act_pkg.name.clone(),
+                source: act_pkg.source.clone(),
+                added,
+                removed,
+                macros_added,
+                macros_removed,
+            };
+            msg.push('\n');
+            msg.push_str(&format_capability_diff(&[diff_entry]));
+        }
+        if expanded {
+            msg.push_str(
+                "\nAudit the capability expansion above and re-lock with `kk lock --accept-effect-changes` (or `kk update --accept-effect-changes`) to accept intentionally",
+            );
+        } else {
+            msg.push_str("; run `kk lock` to update the lockfile intentionally");
+        }
+        return Err(msg);
     }
     Ok(())
 }
@@ -951,7 +1117,7 @@ pub fn fetch_with_opts(
         allow_fetch,
         existing.as_ref(),
         cache_dir.as_deref(),
-        true,
+        KeyBasePolicy::Strict,
     )?;
     if let Some(expected) = existing {
         verify_lockfile_exact(&expected, &lockfile)?;
@@ -979,20 +1145,38 @@ pub fn fetch(path: PathBuf) -> Result<(), String> {
     fetch_with_opts(path, false, false, None)
 }
 
-/// Implements `kk lock [--offline] [--cache-dir DIR] [PATH]`: resolves/fetches
-/// workspace dependencies and intentionally regenerates `Umibudo.lock`
-/// deterministically and atomically.
+/// Implements `kk lock [--accept-effect-changes] [--offline] [--cache-dir DIR] [PATH]`:
+/// resolves/fetches workspace dependencies, diffs capability changes against any
+/// existing `Umibudo.lock` (gating effect or macro-export expansion behind
+/// `--accept-effect-changes`), and regenerates `Umibudo.lock` deterministically
+/// and atomically.
 pub fn lock_with_opts(
     path: PathBuf,
     offline: bool,
+    accept_effect_changes: bool,
     cache_dir: Option<PathBuf>,
 ) -> Result<(), String> {
     crate::cache::resolve_explicit_key_base(cache_dir.as_deref(), true)?;
     let ws_ctx = WorkspaceContext::discover(&path)?;
+    let lock_path = ws_ctx.lock_root.join(LOCKFILE);
+    let prev_lock = read_existing_lockfile(&lock_path)?;
     let lockfile =
         resolve_workspace_lock_with_cache_dir(&ws_ctx, !offline, cache_dir.as_deref())?;
-    let lock_path = ws_ctx.lock_root.join(LOCKFILE);
+    let cap_diffs = match prev_lock.as_ref() {
+        Some(old_lock) => diff_lockfile_effects(old_lock, &lockfile),
+        None => Vec::new(),
+    };
+    if has_capability_expansion(&cap_diffs) && !accept_effect_changes {
+        let diff_text = format_capability_diff(&cap_diffs);
+        return Err(format!(
+            "{}\nRefusing to update Umibudo.lock because dependency effect capabilities expanded; review the diff above and re-run with `--accept-effect-changes` to accept",
+            diff_text
+        ));
+    }
     write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
+    if !cap_diffs.is_empty() {
+        println!("{}", format_capability_diff(&cap_diffs));
+    }
     println!(
         "Wrote {} ({} locked package{})",
         lock_path.display(),
@@ -1005,7 +1189,7 @@ pub fn lock_with_opts(
 /// Implements `kk lock [PATH]`.
 #[cfg(test)]
 pub fn lock(path: PathBuf) -> Result<(), String> {
-    lock_with_opts(path, false, None)
+    lock_with_opts(path, false, false, None)
 }
 
 /// Resolves a Git branch, tag, or `HEAD` ref at `git_url` into an exact
@@ -1665,10 +1849,12 @@ fn enforce_dep_effect_isolation(
 
 fn resolve_dep_memoized(
     state: &mut ResolveState,
+    parent_pkg: &str,
     dep_name: &str,
     loc: &ResolvedDepLocation,
+    allow_macros: bool,
 ) -> Result<MemoizedDep, String> {
-    let memo_key = (loc.canon_dep.clone(), true);
+    let memo_key = (loc.canon_dep.clone(), allow_macros);
     if let Some(cached) = state.memo.get(&memo_key).cloned() {
         return Ok(cached);
     }
@@ -1691,10 +1877,20 @@ fn resolve_dep_memoized(
             false,
             loc.child_git_boundary.as_ref(),
         )?;
-        let report =
-            kikkoscript::analyze_package_effects(&resolved_mod, dep_edition, true).map_err(
-                |e| format!("Failed to analyze effects of dependency `{}`: {}", dep_name, e),
-            )?;
+        let report = kikkoscript::analyze_package_effects(&resolved_mod, dep_edition, allow_macros)
+            .map_err(|e| {
+                let err_str = e.to_string();
+                if !allow_macros
+                    && err_str.contains("User-defined `macro` declarations are disabled")
+                {
+                    format!(
+                        "Effect isolation violation: dependency `{}` required by `{}` defines or uses compile-time macro(s), which are forbidden when `allow-macros = false`; declare `allow-macros = true` on `{}` in `{}`'s Umibudo.toml",
+                        dep_name, parent_pkg, dep_name, parent_pkg
+                    )
+                } else {
+                    format!("Failed to analyze effects of dependency `{}`: {}", dep_name, err_str)
+                }
+            })?;
         Ok(MemoizedDep {
             module: resolved_mod,
             manifest: dep_manifest,
@@ -1752,7 +1948,8 @@ fn resolve_children_recursive(
             enclosing_git,
         )?;
 
-        let memo_dep = resolve_dep_memoized(state, dep_name, &loc)?;
+        let memo_dep =
+            resolve_dep_memoized(state, &pkg.name, dep_name, &loc, spec.allow_macros())?;
         // Enforce per-edge `allow-effects` and `allow-macros` isolation on EVERY edge,
         // including memoized diamond hits, so a second consumer with tighter permissions
         // can never inherit a sibling consumer's broader allowlist.
@@ -1823,7 +2020,8 @@ fn build_dep_tree_children(
             spec,
             enclosing_git,
         )?;
-        let memo_dep = resolve_dep_memoized(state, dep_name, &loc)?;
+        let memo_dep =
+            resolve_dep_memoized(state, &pkg.name, dep_name, &loc, spec.allow_macros())?;
         enforce_dep_effect_isolation(
             &pkg.name,
             dep_name,
@@ -2830,7 +3028,13 @@ fn verify_cached_git_checkout(
             cache_dir.display()
         )
     })?;
-    let auth_key = crate::cache::local_cache_auth_key_with_fallback(explicit_key_base);
+    let auth_key = crate::cache::read_existing_cache_auth_key_with_fallback(explicit_key_base)
+        .ok_or_else(|| {
+            format!(
+                "Security error: cached git checkout at `{}` failed local authenticity verification (run `kk clean --deps` and `kk fetch`)",
+                cache_dir.display()
+            )
+        })?;
     let expected_mac = crate::cache::hmac_sha256(
         &auth_key,
         &[

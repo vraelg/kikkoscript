@@ -112,10 +112,13 @@ fn build_kk_highlight_grammar() -> Arc<CompiledGrammar> {
         ("rx-adhoc", RX_ADHOC_PATTERN),
         ("bool", "[ 'true' | 'false' ] >> <!before '-' <alnum>>"),
         ("keyword", KEYWORD_PATTERN),
-        ("ns-map", "'#:' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]*"),
+        (
+            "ns-map",
+            "'#:' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]*",
+        ),
         (
             "kw-sym",
-            "':' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '/' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]?",
+            "':' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]* [ '/' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]?",
         ),
         ("label", "<[A..Z]> [ '-' <alnum> | <alnum> | '_' ]*"),
         ("num-hex", "'0' <[xX]> <xdigit> [ '_' | <xdigit> ]*"),

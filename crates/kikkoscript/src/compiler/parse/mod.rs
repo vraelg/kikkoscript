@@ -1912,6 +1912,15 @@ impl Parser {
                 if let Some(unqualified) = kw.strip_prefix("_/") {
                     *kw = unqualified.to_string();
                 } else if !kw.contains('/') {
+                    if kw.contains('.') {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unqualified dotted keyword `:{}` cannot be auto-namespaced inside `#:{}{{ ... }}` (keywords cannot contain `.` after `/`; qualify the key explicitly)",
+                                kw, ns
+                            ),
+                            &key.span,
+                        ));
+                    }
                     *kw = format!("{}/{}", ns, kw);
                 }
             }

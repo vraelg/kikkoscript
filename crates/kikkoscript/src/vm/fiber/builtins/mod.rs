@@ -80,6 +80,11 @@ impl Fiber {
             | Builtin::Blake3Keyed
             | Builtin::Blake3DeriveKey
             | Builtin::Ed25519Verify
+            | Builtin::HmacSha256Secret
+            | Builtin::HmacSha512Secret
+            | Builtin::Blake2bKeyedSecret
+            | Builtin::Blake3KeyedSecret
+            | Builtin::Blake3DeriveKeySecret
             | Builtin::BytesFromHex
             | Builtin::Base64Encode
             | Builtin::Base64Decode
@@ -300,6 +305,8 @@ impl Fiber {
             | Builtin::IsKeyword
             | Builtin::KeywordName
             | Builtin::KeywordNs
+            | Builtin::KeywordFrom
+            | Builtin::KeywordQualify
             | Builtin::InvokeRestart
             | Builtin::TryRestart
             | Builtin::SmartMatch => self

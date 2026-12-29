@@ -62,10 +62,13 @@ assert-eq ([1, 2] ++ [3, 4], bytes-from-str 'hi' ++ bytes-from-str 'ok' |> bytes
 assert-eq (false and (1 / 0 == 0)) false
 assert-eq (true or (1 / 0 == 0)) true
 
-;; First-class interned `:keyword` and namespaced `:ns/name` atoms
-;; (`is-keyword`, `keyword-ns`, `keyword-name` returning the local segment after `/`)
+;; First-class interned `:keyword`, bare dotted `:net.tls`, and namespaced `:ns/name` atoms
+;; (`is-keyword`, `keyword-ns`, `keyword-name`, `keyword-from`, `keyword-qualify`, `std.map.qualify-keys`)
 assert-eq (is-keyword :prod, keyword-ns :prod, keyword-name :prod) (true, None, 'prod')
+assert-eq (keyword-ns :net.tls, keyword-name :net.tls) (None, 'net.tls')
 assert-eq (keyword-ns :net.tls/verify, keyword-name :net.tls/verify) (Some 'net.tls', 'verify')
+assert-eq (keyword-from (Some 'net.tls') 'verify', keyword-qualify :net.tls :verify) (Ok :net.tls/verify, Ok :net.tls/verify)
+assert-eq (std.map.qualify-keys :net.tls { :host 'db', :cipher/suite 'aes' }) (Ok { :net.tls/host 'db', :net.tls.cipher/suite 'aes' })
 
 ;; Strings: `"..."` supports recursive `${expr}` / `${= expr =}` interpolation,
 ;; lowering via single-pass `str-concat` + prelude's static `To-String` trait (`to-string`),
@@ -803,7 +806,7 @@ one mechanism: **a typed, resumable exception**.
 3. Binding `k` exposes an explicit capability record `{ resume, restart, try-restart, has-restart, restarts, decline }`. Calling **`k.resume value`** jumps right back into the suspended call site with `value`; omitting it aborts cleanly and unwinds inner `defer`s LIFO.
 4. **`handler [k] do ... end`** builds a first-class reusable handler value (`(() -> a can (Handled, ..e)) -> a can e`) that composes with `-> do ... end` thunks, `|>`, and `then-handle`.
 5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String can Ask-Config` vs. pure `() -> String`). Handling an effect removes it from the row. Reusable effect groups can be named structurally with `effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)`.
-6. **Shell-free subprocess macros (`std.os.cmd` / `std.os.cmd-in`)** expand directly to `Exec-Proc (Proc-Req { argv = [...], cwd = ..., stdin = bytes-empty (), env = None, timeout-ms = None })` — converting each list element via static `To-String` (preserving `..spread` lists), using zero `/bin/sh -c`, sealed by default in `Host::sandbox`, and mockable via `on-effect`.
+6. **Shell-free subprocess macros (`std.os.cmd` / `std.os.cmd-in`)** expand directly to `Exec-Proc (Proc-Req { argv = [...], cwd = ..., stdin = Stdin-Bytes (bytes-empty ()), env = None, timeout-ms = None })` — converting each list element via static `To-String` (preserving `..spread` lists), using zero `/bin/sh -c`, sealed by default in `Host::sandbox`, and mockable via `on-effect`.
 
 ```kk
 ;; 1. Dependency injection & capability mocking:

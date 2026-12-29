@@ -537,7 +537,7 @@ fn all_sixteen_lazy_std_modules_compose_simultaneously() {
             r#"
 use std.concurrency.{ scope }
 use std.json.{ stringify }
-use std.par.{ par-map }
+use std.par.{ map as par-map }
 use std.os.{ format-utc-iso8601 }
 use std.stream.{ collect, to-sum, mapping }
 use std.ord.{ str-ops }

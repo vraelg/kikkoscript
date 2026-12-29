@@ -6,7 +6,6 @@
 //! - `kk clean` — safely remove `.umibudo/cache/` (and optionally `.umibudo/deps/`) refusing symlinks
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
@@ -16,7 +15,9 @@ use std::{
 use crate::{
     cache::{CACHE_SUBDIR, UMIBUDO_DIR},
     cli::{AddOpts, CleanOpts, InitOpts, TreeOpts, UpdateOpts},
-    deps::{self, DepTreeNode, LockedPackage, Lockfile, ResolveOptions, DEPS_CACHE_REL, LOCKFILE},
+    deps::{
+        self, DepTreeNode, KeyBasePolicy, ResolveOptions, DEPS_CACHE_REL, LOCKFILE,
+    },
     manifest::{
         is_valid_dep_name, is_valid_git_rev, strip_trailing_slashes, validate_git_url,
         verify_no_symlink_components_under, verify_relative_path_no_symlinks, DependencySpec,
@@ -139,7 +140,7 @@ pub fn init(opts: InitOpts) -> Result<(), String> {
     Ok(())
 }
 
-/// Implements `kk add <name> (--path DIR | --git URL [--rev SHA | --ref REF]) [--dev] [-p PKG] [--offline] [PATH]`.
+/// Implements `kk add <name> (--path DIR | --git URL [--rev SHA | --ref REF]) [--allow-effect NAME]... [--allow-macros] [--accept-effect-changes] [--dev] [-p PKG] [--offline] [PATH]`.
 pub fn add(opts: AddOpts) -> Result<(), String> {
     if !is_valid_dep_name(&opts.dep_name) {
         return Err(format!(
@@ -147,6 +148,7 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             opts.dep_name
         ));
     }
+    crate::cache::resolve_explicit_key_base(None, true)?;
 
     let ws_ctx = WorkspaceContext::discover(&opts.path)?;
     let member = ws_ctx.select_single_package(opts.package.as_deref(), "kk add")?;
@@ -274,7 +276,11 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             m.manifest = manifest.clone();
         }
     }
-    if opts.offline && matches!(spec, DependencySpec::Path { .. } | DependencySpec::Git { .. }) {
+    let lock_path = candidate_ws.lock_root.join(LOCKFILE);
+    let prev_lock = deps::read_existing_lockfile(&lock_path)?;
+    let single_dep_lock = if opts.offline
+        && matches!(spec, DependencySpec::Path { .. } | DependencySpec::Git { .. })
+    {
         match deps::validate_single_dep_edge(
             &candidate_ws,
             &member,
@@ -282,19 +288,42 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             &spec,
             false,
         ) {
-            Ok(()) | Err(deps::WorkspaceLockError::UncachedGitOffline(_)) => {}
+            Ok(edge_lock) => Some(edge_lock),
+            Err(deps::WorkspaceLockError::UncachedGitOffline(_)) => None,
             Err(deps::WorkspaceLockError::Other(err)) => return Err(err),
         }
-    }
+    } else {
+        None
+    };
     let lock_res = deps::resolve_workspace_lock_classified(&candidate_ws, !opts.offline, None);
     let manifest_path = member.root.join(MANIFEST);
-    let lock_path = candidate_ws.lock_root.join(LOCKFILE);
+    let mut cap_diffs = Vec::new();
     match lock_res {
         Ok(lockfile) => {
+            if let Some(ref old_lock) = prev_lock {
+                cap_diffs = deps::diff_lockfile_effects(old_lock, &lockfile);
+                if deps::has_capability_expansion(&cap_diffs) && !opts.accept_effect_changes {
+                    let diff_text = deps::format_capability_diff(&cap_diffs);
+                    return Err(format!(
+                        "{}\nRefusing to update Umibudo.toml or Umibudo.lock because dependency effect capabilities expanded; review the diff above and re-run with `--accept-effect-changes` to accept",
+                        diff_text
+                    ));
+                }
+            }
             manifest.write_atomic(&manifest_path)?;
             deps::write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
         }
         Err(deps::WorkspaceLockError::UncachedGitOffline(err)) if opts.offline => {
+            if let (Some(ref old_lock), Some(ref edge_lock)) = (&prev_lock, &single_dep_lock) {
+                cap_diffs = deps::diff_lockfile_effects(old_lock, edge_lock);
+                if deps::has_capability_expansion(&cap_diffs) && !opts.accept_effect_changes {
+                    let diff_text = deps::format_capability_diff(&cap_diffs);
+                    return Err(format!(
+                        "{}\nRefusing to update Umibudo.toml because dependency effect capabilities expanded; review the diff above and re-run with `--accept-effect-changes` to accept",
+                        diff_text
+                    ));
+                }
+            }
             manifest.write_atomic(&manifest_path)?;
             Status::warn().log(&format!(
                 "Updated `{}` in offline mode; skipped lock refresh ({})",
@@ -306,6 +335,9 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
             deps::WorkspaceLockError::UncachedGitOffline(err)
             | deps::WorkspaceLockError::Other(err),
         ) => return Err(err),
+    }
+    if !cap_diffs.is_empty() {
+        println!("{}", deps::format_capability_diff(&cap_diffs));
     }
 
     let desc = match &spec {
@@ -345,96 +377,6 @@ pub fn add(opts: AddOpts) -> Result<(), String> {
         opts.dep_name, desc, member.name, section_label
     ));
     Ok(())
-}
-
-fn normalize_source_base(source: &str) -> String {
-    if let Some(rest) = source.strip_prefix("git+") {
-        if let Some((url, after_hash)) = rest.split_once('#') {
-            if let Some((_, sub)) = after_hash.split_once('/') {
-                return format!("git+{}#/{}", url, sub);
-            }
-            return format!("git+{}", url);
-        }
-    }
-    source.to_string()
-}
-
-struct CapabilityDiffEntry {
-    name: String,
-    source: String,
-    added: BTreeSet<String>,
-    removed: BTreeSet<String>,
-    macros_added: bool,
-    macros_removed: bool,
-}
-
-fn diff_lockfile_effects(prev: &Lockfile, next: &Lockfile) -> Vec<CapabilityDiffEntry> {
-    let mut prev_by_base: BTreeMap<(String, String), Vec<&LockedPackage>> = BTreeMap::new();
-    for pkg in prev.packages.values() {
-        prev_by_base
-            .entry((pkg.name.clone(), normalize_source_base(&pkg.source)))
-            .or_default()
-            .push(pkg);
-    }
-
-    let empty = BTreeSet::new();
-    let mut diffs = Vec::new();
-    for (exact_key, new_pkg) in &next.packages {
-        // 1. Exact `(name, source)` match first so untouched multi-rev diamond
-        //    entries match themselves with zero false positives.
-        // 2. Fall back ONLY to unique `(name, normalized_source_base)` for
-        //    same-repository git `#rev` updates (never bare package name, which
-        //    would confuse unrelated sources).
-        let prev_pkg = prev.packages.get(exact_key).or_else(|| {
-            let base_key = (new_pkg.name.clone(), normalize_source_base(&new_pkg.source));
-            prev_by_base
-                .get(&base_key)
-                .and_then(|v| if v.len() == 1 { Some(v[0]) } else { None })
-        });
-        // Fail closed on legacy lockfile entries (effects == None -> empty set,
-        // exports_macros == false), newly introduced dependencies, and unrelated
-        // source changes.
-        let old_effs = prev_pkg
-            .and_then(|p| p.effects.as_ref())
-            .unwrap_or(&empty);
-        let new_effs = new_pkg.effects.as_ref().unwrap_or(&empty);
-        let added: BTreeSet<String> = new_effs.difference(old_effs).cloned().collect();
-        let removed: BTreeSet<String> = old_effs.difference(new_effs).cloned().collect();
-        let old_exports_macros = prev_pkg.is_some_and(|p| p.exports_macros);
-        let macros_added = new_pkg.exports_macros && !old_exports_macros;
-        let macros_removed = !new_pkg.exports_macros && old_exports_macros;
-        if !added.is_empty() || !removed.is_empty() || macros_added || macros_removed {
-            diffs.push(CapabilityDiffEntry {
-                name: new_pkg.name.clone(),
-                source: new_pkg.source.clone(),
-                added,
-                removed,
-                macros_added,
-                macros_removed,
-            });
-        }
-    }
-    diffs
-}
-
-fn format_capability_diff(diffs: &[CapabilityDiffEntry]) -> String {
-    let mut out = String::from("Effect capability changes detected:");
-    for entry in diffs {
-        out.push_str(&format!("\n  {} ({}):", entry.name, entry.source));
-        for eff in &entry.added {
-            out.push_str(&format!("\n    + {}", eff));
-        }
-        if entry.macros_added {
-            out.push_str("\n    + macro-exports");
-        }
-        for eff in &entry.removed {
-            out.push_str(&format!("\n    - {}", eff));
-        }
-        if entry.macros_removed {
-            out.push_str("\n    - macro-exports");
-        }
-    }
-    out
 }
 
 /// Implements `kk update [DEP] [--ref REF] [--accept-effect-changes] [-p PKG] [--cache-dir DIR] [--offline] [PATH]`.
@@ -537,14 +479,11 @@ pub fn update(opts: UpdateOpts) -> Result<(), String> {
         deps::resolve_workspace_lock_with_cache_dir(&candidate_ws, true, opts.cache_dir.as_deref())?;
 
     let cap_diffs = match prev_lock.as_ref() {
-        Some(old_lock) => diff_lockfile_effects(old_lock, &lockfile),
+        Some(old_lock) => deps::diff_lockfile_effects(old_lock, &lockfile),
         None => Vec::new(),
     };
-    let has_added_effects = cap_diffs
-        .iter()
-        .any(|d| !d.added.is_empty() || d.macros_added);
-    if has_added_effects && !opts.accept_effect_changes {
-        let diff_text = format_capability_diff(&cap_diffs);
+    if deps::has_capability_expansion(&cap_diffs) && !opts.accept_effect_changes {
+        let diff_text = deps::format_capability_diff(&cap_diffs);
         return Err(format!(
             "{}\nRefusing to update Umibudo.toml or Umibudo.lock because dependency effect capabilities expanded; review the diff above and re-run with `--accept-effect-changes` to accept",
             diff_text
@@ -558,7 +497,7 @@ pub fn update(opts: UpdateOpts) -> Result<(), String> {
     deps::write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
 
     if !cap_diffs.is_empty() {
-        println!("{}", format_capability_diff(&cap_diffs));
+        println!("{}", deps::format_capability_diff(&cap_diffs));
     }
     if updates.is_empty() {
         println!(
@@ -661,7 +600,7 @@ pub fn tree_to_writer(opts: TreeOpts, out: &mut dyn Write) -> Result<(), String>
         verify_lock_if_present: true,
         include_dev: opts.dev,
         cache_dir: None,
-        allow_env_cache_dir: true,
+        key_base_policy: KeyBasePolicy::Strict,
     };
 
     for (idx, member) in members.iter().enumerate() {
@@ -898,6 +837,7 @@ fn remove_dir_no_symlink(dir: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deps::{diff_lockfile_effects, LockedPackage, Lockfile};
 
     #[cfg(unix)]
     #[test]
@@ -1140,6 +1080,7 @@ mod tests {
             git_ref: None,
             allow_effects: Vec::new(),
             allow_macros: false,
+            accept_effect_changes: false,
             dev: false,
             package: None,
             offline: true,
@@ -1229,6 +1170,7 @@ mod tests {
                 git_ref: None,
                 allow_effects: Vec::new(),
                 allow_macros: false,
+                accept_effect_changes: false,
                 dev: false,
                 package: None,
                 offline: true,
@@ -1334,6 +1276,7 @@ mod tests {
             git_ref: None,
             allow_effects: Vec::new(),
             allow_macros: false,
+            accept_effect_changes: false,
             dev: false,
             package: None,
             offline: true,
@@ -1360,6 +1303,7 @@ mod tests {
             git_ref: None,
             allow_effects: Vec::new(),
             allow_macros: false,
+            accept_effect_changes: false,
             dev: false,
             package: None,
             offline: true,

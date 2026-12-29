@@ -21,10 +21,10 @@ use kikkoscript::{
 use crate::{
     cache::{CheckCacheEntry, PersistentCache},
     cli::{
-        parse_named_dir, validate_cli_exec_program, validate_exec_env_key, BuildMode, BuildOpts,
-        BuildProfile, MAX_CLI_IO_BYTES,
+        parse_named_dir, validate_cli_exec_program, validate_env_key, validate_exec_env_key,
+        BuildMode, BuildOpts, BuildProfile, MAX_CLI_IO_BYTES,
     },
-    deps::{self, ResolveOptions},
+    deps::{self, KeyBasePolicy, ResolveOptions},
     manifest::{
         select_run_target, validate_host_port_entry, write_bytes_atomic_excl, BuildProfileConfig,
         Manifest, TargetKind, WorkspaceContext,
@@ -538,9 +538,7 @@ impl BuildCapabilities {
             validate_exec_env_key(key)?;
         }
         for key in &self.allow_env {
-            if key.trim().is_empty() || key.contains(['=', '\0', '\n', '\r']) {
-                return Err(format!("Invalid env allowlist entry `{}`", key));
-            }
+            validate_env_key(key)?;
         }
         for (host, port) in &self.allow_tcp {
             if host.trim().is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7f) || *port == 0
@@ -1856,6 +1854,11 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
         crate::cache::resolve_explicit_key_base(opts.cache_dir.as_deref(), true)?;
     }
 
+    let key_base_policy = if opts.no_cache {
+        KeyBasePolicy::BestEffortEnv
+    } else {
+        KeyBasePolicy::Strict
+    };
     let is_file = crate::manifest::classify_cli_target_path(&opts.path)?;
     let typecheck = !opts.no_typecheck;
     if is_file {
@@ -1873,73 +1876,72 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
             .filter(|s| !s.is_empty())
             .unwrap_or("app")
             .to_string();
-        if opts.profile != Some(BuildProfile::Pure) {
-            if let Some(pkg_ctx) = crate::doc::discover_single_file_package_context(
-                &opts.path,
-                &source,
-                None,
-                None,
-                "kk build",
-                !opts.offline,
-                opts.locked,
-                false,
-                opts.cache_dir.as_deref(),
-                !opts.no_cache,
-            )? {
-                let matched_bin_name = {
-                    let canon_file = std::fs::canonicalize(&opts.path).ok();
-                    pkg_ctx.member.manifest.bins.iter().find_map(|b| {
-                        let bin_path = pkg_ctx.member.root.join(&b.path);
-                        let canon_bin = std::fs::canonicalize(&bin_path).ok()?;
-                        if canon_file.as_ref() == Some(&canon_bin) {
-                            Some(b.name.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                };
-                let manifest_cfg =
-                    effective_manifest_build_cfg(&pkg_ctx.member.manifest, matched_bin_name);
-                let caps = BuildCapabilities::resolve(manifest_cfg.as_ref(), opts)?;
-                let allow_macros = caps.profile != BuildProfile::Pure;
-                let bc = if !pkg_ctx.siblings.is_empty() {
-                    let cache = if caps.profile == BuildProfile::Pure {
+        if let Some(pkg_ctx) = crate::doc::discover_single_file_package_context(
+            &opts.path,
+            &source,
+            None,
+            None,
+            "kk build",
+            !opts.offline,
+            opts.locked,
+            false,
+            opts.cache_dir.as_deref(),
+            key_base_policy,
+            opts.profile == Some(BuildProfile::Pure),
+        )? {
+            let matched_bin_name = {
+                let canon_file = std::fs::canonicalize(&opts.path).ok();
+                pkg_ctx.member.manifest.bins.iter().find_map(|b| {
+                    let bin_path = pkg_ctx.member.root.join(&b.path);
+                    let canon_bin = std::fs::canonicalize(&bin_path).ok()?;
+                    if canon_file.as_ref() == Some(&canon_bin) {
+                        Some(b.name.as_str())
+                    } else {
                         None
-                    } else {
-                        crate::cache::resolve_persistent_cache(
-                            opts.cache_dir.as_deref(),
-                            opts.no_cache,
-                            &pkg_ctx.ws_ctx.lock_root,
-                        )?
-                    };
-                    let module = Module::from_parts(source, pkg_ctx.siblings);
-                    compile_module_with_optional_cache(
-                        &module,
-                        pkg_ctx.edition,
-                        typecheck,
-                        allow_macros,
-                        &caps,
-                        opts,
-                        cache.as_ref(),
-                    )?
-                } else {
-                    let host = Host::new()
-                        .with_typecheck(typecheck)
-                        .with_macros(allow_macros)
-                        .with_edition(pkg_ctx.edition);
-                    if typecheck {
-                        let (bc, effects) = host
-                            .compile_bytecode_with_effects(source)
-                            .map_err(|e| e.to_string())?;
-                        validate_entry_effects_against_caps(&effects, &caps, opts.mode)?;
-                        bc
-                    } else {
-                        host.compile_bytecode(source).map_err(|e| e.to_string())?
                     }
+                })
+            };
+            let manifest_cfg =
+                effective_manifest_build_cfg(&pkg_ctx.member.manifest, matched_bin_name);
+            let caps = BuildCapabilities::resolve(manifest_cfg.as_ref(), opts)?;
+            let allow_macros = caps.profile != BuildProfile::Pure;
+            let bc = if !pkg_ctx.siblings.is_empty() {
+                let cache = if caps.profile == BuildProfile::Pure {
+                    None
+                } else {
+                    crate::cache::resolve_persistent_cache(
+                        opts.cache_dir.as_deref(),
+                        opts.no_cache,
+                        &pkg_ctx.ws_ctx.lock_root,
+                    )?
                 };
-                let out_name = matched_bin_name.map(str::to_string).unwrap_or(stem);
-                return Ok((bc, out_name, caps));
-            }
+                let module = Module::from_parts(source, pkg_ctx.siblings);
+                compile_module_with_optional_cache(
+                    &module,
+                    pkg_ctx.edition,
+                    typecheck,
+                    allow_macros,
+                    &caps,
+                    opts,
+                    cache.as_ref(),
+                )?
+            } else {
+                let host = Host::new()
+                    .with_typecheck(typecheck)
+                    .with_macros(allow_macros)
+                    .with_edition(pkg_ctx.edition);
+                if typecheck {
+                    let (bc, effects) = host
+                        .compile_bytecode_with_effects(source)
+                        .map_err(|e| e.to_string())?;
+                    validate_entry_effects_against_caps(&effects, &caps, opts.mode)?;
+                    bc
+                } else {
+                    host.compile_bytecode(source).map_err(|e| e.to_string())?
+                }
+            };
+            let out_name = matched_bin_name.map(str::to_string).unwrap_or(stem);
+            return Ok((bc, out_name, caps));
         }
 
         let caps = BuildCapabilities::resolve(None, opts)?;
@@ -1990,7 +1992,7 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
             verify_lock_if_present: true,
             include_dev: target.kind == TargetKind::Example,
             cache_dir: opts.cache_dir.clone(),
-            allow_env_cache_dir: !opts.no_cache,
+            key_base_policy,
         };
         let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
         let bc = compile_module_with_optional_cache(

@@ -253,7 +253,7 @@ std = mod do
             desc = "or " ~ to-string tag,
             check = path via val -> do
                 next-via = [..via, tag]
-                go = (acc, remaining) -> match remaining do
+                go = acc remaining -> match remaining do
                     | [] -> if is-empty acc do
                         [mk-problem path next-via ("or " ~ to-string tag) (inspect val) (
                             "No branches defined for " ~ to-string tag
@@ -266,11 +266,11 @@ std = mod do
                         if is-empty probs do
                             []
                         else
-                            go (acc ++ probs, more)
+                            go (acc ++ probs) more
                         end
                     end
                 end
-                go ([], branches)
+                go [] branches
             end,
         }
 
@@ -330,14 +330,14 @@ std = mod do
             desc = "list of " ~ elem-spec.desc,
             check = path via xs -> do
                 next-via = [..via, tag]
-                go = (idx, acc, remaining) -> match remaining do
+                go = idx acc remaining -> match remaining do
                     | [] -> acc
                     | [item, ..tail-items] -> do
                         probs = elem-spec.check (push-idx idx path) next-via item
-                        go (idx + 1, acc ++ probs, tail-items)
+                        go (idx + 1) (acc ++ probs) tail-items
                     end
                 end
-                go (0, [], xs)
+                go 0 [] xs
             end,
         }
 

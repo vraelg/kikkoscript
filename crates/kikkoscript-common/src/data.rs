@@ -475,22 +475,39 @@ impl PartialOrd for UserDataHandle {
     }
 }
 
+type UnaryHostCallback =
+    Box<dyn Fn(Data) -> core::result::Result<Data, String> + Send + Sync>;
+type CurriedHostCallback =
+    Arc<dyn Fn(Vec<Data>) -> core::result::Result<Data, String> + Send + Sync>;
+
+enum HostFnCallback {
+    Unary(UnaryHostCallback),
+    Curried {
+        arity: u8,
+        applied: Box<[Data]>,
+        func: CurriedHostCallback,
+    },
+}
+
 /// Inner storage for [`HostFnHandle`], boxed behind a thin `Arc` pointer so
 /// [`Data::HostFn`] occupies only 8 bytes inside [`Data`].
 pub(crate) struct HostFnInner {
     id: u64,
     name: String,
     is_pure: bool,
-    func: Box<dyn Fn(Data) -> core::result::Result<Data, String> + Send + Sync>,
+    callback: HostFnCallback,
 }
 
 impl Debug for HostFnInner {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        f.debug_struct("HostFnInner")
-            .field("id", &self.id)
+        let mut ds = f.debug_struct("HostFnInner");
+        ds.field("id", &self.id)
             .field("name", &self.name)
-            .field("is_pure", &self.is_pure)
-            .finish_non_exhaustive()
+            .field("is_pure", &self.is_pure);
+        if let HostFnCallback::Curried { arity, applied, .. } = &self.callback {
+            ds.field("arity", arity).field("applied_len", &applied.len());
+        }
+        ds.finish_non_exhaustive()
     }
 }
 
@@ -510,7 +527,7 @@ impl HostFnHandle {
             id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
             name: name.into(),
             is_pure: true,
-            func: Box::new(func),
+            callback: HostFnCallback::Unary(Box::new(func)),
         }))
     }
 
@@ -524,7 +541,28 @@ impl HostFnHandle {
             id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
             name: name.into(),
             is_pure: false,
-            func: Box::new(func),
+            callback: HostFnCallback::Unary(Box::new(func)),
+        }))
+    }
+
+    /// Wraps a multi-argument curried `Send + Sync + 'static` Rust callback
+    /// expecting `arity` arguments (`>= 1`). Calling [`HostFnHandle::invoke`] or
+    /// [`HostFnHandle::invoke_many`] with fewer than `arity` arguments returns a
+    /// new partially applied [`Data::HostFn`] sharing the underlying callback
+    /// `Arc` and preserving `name` and `is_pure`.
+    pub fn new_curried<F>(name: impl Into<String>, arity: u8, is_pure: bool, func: F) -> Self
+    where
+        F: Fn(Vec<Data>) -> core::result::Result<Data, String> + Send + Sync + 'static,
+    {
+        HostFnHandle(Arc::new(HostFnInner {
+            id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            name: name.into(),
+            is_pure,
+            callback: HostFnCallback::Curried {
+                arity: arity.max(1),
+                applied: Box::new([]),
+                func: Arc::new(func),
+            },
         }))
     }
 
@@ -545,10 +583,201 @@ impl HostFnHandle {
         &self.0.name
     }
 
-    /// Invokes the underlying native Rust function with `arg`.
+    /// Returns the number of arguments still required before this native host
+    /// function saturates and executes (`1` for unary handles).
+    #[inline]
+    pub fn remaining_arity(&self) -> usize {
+        match &self.0.callback {
+            HostFnCallback::Unary(_) => 1,
+            HostFnCallback::Curried { arity, applied, .. } => {
+                (*arity as usize).saturating_sub(applied.len()).max(1)
+            }
+        }
+    }
+
+    /// Returns the slice of already partially applied arguments captured inside
+    /// a curried handle (empty for unary or unapplied handles).
+    #[inline]
+    pub fn captured_args(&self) -> &[Data] {
+        match &self.0.callback {
+            HostFnCallback::Unary(_) => &[],
+            HostFnCallback::Curried { applied, .. } => applied,
+        }
+    }
+
+    /// Returns the backing `Arc` allocation address of this handle.
+    #[inline]
+    pub fn backing_ptr(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Returns the strong reference count of this handle's backing `Arc`.
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    fn with_captured_args_inner(&self, new_applied: Vec<Data>, preserve_id: bool) -> Option<Self> {
+        match &self.0.callback {
+            HostFnCallback::Unary(_) => {
+                if new_applied.is_empty() {
+                    Some(self.clone())
+                } else {
+                    None
+                }
+            }
+            HostFnCallback::Curried {
+                arity,
+                applied,
+                func,
+            } => {
+                if new_applied.len() != applied.len() {
+                    return None;
+                }
+                let id = if preserve_id {
+                    self.0.id
+                } else {
+                    NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed)
+                };
+                Some(HostFnHandle(Arc::new(HostFnInner {
+                    id,
+                    name: self.0.name.clone(),
+                    is_pure: self.0.is_pure,
+                    callback: HostFnCallback::Curried {
+                        arity: *arity,
+                        applied: new_applied.into_boxed_slice(),
+                        func: Arc::clone(func),
+                    },
+                })))
+            }
+        }
+    }
+
+    /// Clones this handle while replacing its partially applied argument buffer
+    /// (used by deterministic `EffectTrace` replay snapshotting).
+    ///
+    /// Returns `None` if `new_applied.len()` does not match the handle's
+    /// existing captured argument count (`0` for unary handles), preserving the
+    /// `applied.len() < arity` invariant on curried handles.
+    #[doc(hidden)]
+    pub fn with_captured_args(&self, new_applied: Vec<Data>) -> Option<Self> {
+        self.with_captured_args_inner(new_applied, false)
+    }
+
+    /// Clones this handle while replacing its partially applied argument buffer
+    /// and preserving `self.0.id` (used by `RecGroup` ownership stripping and
+    /// re-attachment so repeated loads retain `PartialEq` and `Ord` identity
+    /// while allocating a fresh `Arc<HostFnInner>` for copy-on-write isolation).
+    ///
+    /// Returns `None` if `new_applied.len()` does not match the handle's
+    /// existing captured argument count (`0` for unary handles), preserving the
+    /// `applied.len() < arity` invariant on curried handles.
+    pub(crate) fn with_captured_args_preserving_id(&self, new_applied: Vec<Data>) -> Option<Self> {
+        self.with_captured_args_inner(new_applied, true)
+    }
+
+    /// Invokes the underlying native Rust function with a single argument `arg`,
+    /// returning a partially applied [`Data::HostFn`] when a curried callback
+    /// still expects additional arguments.
     #[inline]
     pub fn invoke(&self, arg: Data) -> core::result::Result<Data, String> {
-        (self.0.func)(arg)
+        match &self.0.callback {
+            HostFnCallback::Unary(f) => f(arg),
+            HostFnCallback::Curried {
+                arity,
+                applied,
+                func,
+            } => {
+                let total_arity = *arity as usize;
+                let next_len = applied.len() + 1;
+                let mut all = Vec::with_capacity(next_len);
+                all.extend(applied.iter().cloned());
+                all.push(arg);
+                if next_len < total_arity {
+                    Ok(Data::HostFn(HostFnHandle(Arc::new(HostFnInner {
+                        id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+                        name: self.0.name.clone(),
+                        is_pure: self.0.is_pure,
+                        callback: HostFnCallback::Curried {
+                            arity: *arity,
+                            applied: all.into_boxed_slice(),
+                            func: Arc::clone(func),
+                        },
+                    }))))
+                } else {
+                    func(all)
+                }
+            }
+        }
+    }
+
+    /// Invokes the underlying native Rust function with `args` in left-to-right
+    /// application order. For saturated curried calls (`applied.len() + args.len() == arity`)
+    /// this executes directly with zero intermediate handle allocations; for
+    /// under-saturated calls it allocates a single partially applied handle.
+    pub fn invoke_many(&self, args: Vec<Data>) -> core::result::Result<Data, String> {
+        if args.is_empty() {
+            return Ok(Data::HostFn(self.clone()));
+        }
+        match &self.0.callback {
+            HostFnCallback::Unary(f) => {
+                if args.len() == 1 {
+                    f(args.into_iter().next().unwrap())
+                } else {
+                    Err(alloc::format!(
+                        "Host function `{}` expects 1 argument, received {}",
+                        self.0.name,
+                        args.len()
+                    ))
+                }
+            }
+            HostFnCallback::Curried {
+                arity,
+                applied,
+                func,
+            } => {
+                let total_arity = *arity as usize;
+                let next_len = applied.len().saturating_add(args.len());
+                if next_len > total_arity {
+                    return Err(alloc::format!(
+                        "Host function `{}` expects {} remaining argument(s), received {}",
+                        self.0.name,
+                        total_arity.saturating_sub(applied.len()),
+                        args.len()
+                    ));
+                }
+                let mut all = Vec::with_capacity(next_len);
+                all.extend(applied.iter().cloned());
+                all.extend(args);
+                if next_len < total_arity {
+                    Ok(Data::HostFn(HostFnHandle(Arc::new(HostFnInner {
+                        id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+                        name: self.0.name.clone(),
+                        is_pure: self.0.is_pure,
+                        callback: HostFnCallback::Curried {
+                            arity: *arity,
+                            applied: all.into_boxed_slice(),
+                            func: Arc::clone(func),
+                        },
+                    }))))
+                } else {
+                    func(all)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HostFnHandle {
+    fn drop(&mut self) {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            if let HostFnCallback::Curried { applied, .. } = &mut inner.callback {
+                if !applied.is_empty() {
+                    let args = core::mem::take(applied).into_vec();
+                    drain_drop_stack(args);
+                }
+            }
+        }
     }
 }
 
@@ -937,6 +1166,9 @@ impl<'a> Iterator for RecordIter<'a> {
 
 impl PartialEq for RecordData {
     fn eq(&self, other: &Self) -> bool {
+        if self.opaque() != other.opaque() {
+            return false;
+        }
         if self.len() != other.len() {
             return false;
         }
@@ -948,7 +1180,9 @@ impl Eq for RecordData {}
 
 impl Ord for RecordData {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.iter().cmp(other.iter())
+        self.opaque()
+            .cmp(&other.opaque())
+            .then_with(|| self.iter().cmp(other.iter()))
     }
 }
 
@@ -2999,7 +3233,8 @@ impl AsRef<(String, Data)> for LabelBox {
 impl PartialEq for LabelBox {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.pair == other.inner.pair
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.opaque() == other.opaque() && self.inner.pair == other.inner.pair)
     }
 }
 
@@ -3011,10 +3246,9 @@ impl Ord for LabelBox {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             Ordering::Equal
         } else {
-            self.inner
-                .pair
-                .0
-                .cmp(&other.inner.pair.0)
+            self.opaque()
+                .cmp(&other.opaque())
+                .then_with(|| self.inner.pair.0.cmp(&other.inner.pair.0))
                 .then_with(|| self.inner.pair.1.cmp(&other.inner.pair.1))
         }
     }
@@ -3102,6 +3336,15 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
             Data::PartialBuiltin(pb) => {
                 if Arc::strong_count(&pb.0) == 1 && !pb.0.args.is_empty() {
                     stack.extend(core::mem::take(&mut Arc::make_mut(&mut pb.0).args));
+                }
+            }
+            Data::HostFn(hf) => {
+                if let Some(inner) = Arc::get_mut(&mut hf.0) {
+                    if let HostFnCallback::Curried { applied, .. } = &mut inner.callback {
+                        if !applied.is_empty() {
+                            stack.extend(core::mem::take(applied).into_vec());
+                        }
+                    }
                 }
             }
             Data::Closure(c) => {
@@ -3241,6 +3484,7 @@ impl Data {
                 | Data::Closure(_)
                 | Data::Lambda(_)
                 | Data::PartialBuiltin(_)
+                | Data::HostFn(_)
                 | Data::Continuation(_)
                 | Data::RestartInvoker(_)
                 | Data::Decliner(_)
@@ -4162,18 +4406,33 @@ impl Data {
                             if pa == pb || check_seen(work, 1, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
-                                work = work.saturating_add(a.0.len().min(b.0.len()) / 32);
-                                if let Some(limit) = max_work {
-                                    if work > limit {
-                                        return Err(());
+                                if let (Some(ta), Some(tb)) = (a.opaque(), b.opaque()) {
+                                    work = work.saturating_add(
+                                        ta.type_name.len().min(tb.type_name.len()) / 32,
+                                    );
+                                    if let Some(limit) = max_work {
+                                        if work > limit {
+                                            return Err(());
+                                        }
                                     }
                                 }
-                                let name_ord = a.0.cmp(&b.0);
-                                if name_ord != Ordering::Equal {
-                                    name_ord
+                                let opaque_ord = a.opaque().cmp(&b.opaque());
+                                if opaque_ord != Ordering::Equal {
+                                    opaque_ord
                                 } else {
-                                    stack.push(CmpTask::Data(&a.1, &b.1));
-                                    Ordering::Equal
+                                    work = work.saturating_add(a.0.len().min(b.0.len()) / 32);
+                                    if let Some(limit) = max_work {
+                                        if work > limit {
+                                            return Err(());
+                                        }
+                                    }
+                                    let name_ord = a.0.cmp(&b.0);
+                                    if name_ord != Ordering::Equal {
+                                        name_ord
+                                    } else {
+                                        stack.push(CmpTask::Data(&a.1, &b.1));
+                                        Ordering::Equal
+                                    }
                                 }
                             }
                         }
@@ -4209,13 +4468,30 @@ impl Data {
                         (Data::Record(a), Data::Record(b)) => {
                             let pa = Arc::as_ptr(a) as usize;
                             let pb = Arc::as_ptr(b) as usize;
-                            if !Arc::ptr_eq(a, b) && !check_seen(work, 4, pa, pb, 0)? {
-                                stack.push(CmpTask::Usize(a.len(), b.len()));
-                                if !a.is_empty() && !b.is_empty() {
-                                    stack.push(CmpTask::RecordIters(a.iter(), b.iter()));
+                            if Arc::ptr_eq(a, b) || check_seen(work, 4, pa, pb, 0)? {
+                                Ordering::Equal
+                            } else {
+                                if let (Some(ta), Some(tb)) = (a.opaque(), b.opaque()) {
+                                    work = work.saturating_add(
+                                        ta.type_name.len().min(tb.type_name.len()) / 32,
+                                    );
+                                    if let Some(limit) = max_work {
+                                        if work > limit {
+                                            return Err(());
+                                        }
+                                    }
+                                }
+                                let opaque_ord = a.opaque().cmp(&b.opaque());
+                                if opaque_ord != Ordering::Equal {
+                                    opaque_ord
+                                } else {
+                                    stack.push(CmpTask::Usize(a.len(), b.len()));
+                                    if !a.is_empty() && !b.is_empty() {
+                                        stack.push(CmpTask::RecordIters(a.iter(), b.iter()));
+                                    }
+                                    Ordering::Equal
                                 }
                             }
-                            Ordering::Equal
                         }
                         (Data::Map(a), Data::Map(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
@@ -4695,6 +4971,7 @@ impl Data {
                 Some((13, ptr, len))
             }
             Data::FloatArray(v) => Some((10, Arc::as_ptr(v) as usize, v.len())),
+            Data::HostFn(hf) => Some((14, Arc::as_ptr(&hf.0) as usize, hf.captured_args().len())),
             _ => None,
         }
     }
@@ -6145,5 +6422,64 @@ mod tests {
         with_slack.extend_from_slice(b"exact-secret");
         let sec = SecretBytes::new(with_slack);
         assert_eq!(sec.as_bytes(), b"exact-secret");
+    }
+
+    #[test]
+    fn host_fn_handle_backing_ptr_strong_count_and_with_captured_args_invariants() {
+        let unary = HostFnHandle::new("id", Ok);
+        let unary_ptr = unary.backing_ptr();
+        assert_eq!(unary.strong_count(), 1);
+        let unary_clone = unary.clone();
+        assert_eq!(unary_clone.backing_ptr(), unary_ptr);
+        assert_eq!(unary.strong_count(), 2);
+        drop(unary_clone);
+        assert_eq!(unary.strong_count(), 1);
+
+        assert!(unary.with_captured_args(Vec::new()).is_some());
+        assert!(unary.with_captured_args(vec![Data::Integer(1)]).is_none());
+
+        let curried = HostFnHandle::new_curried("sum3", 3, true, |args| {
+            let mut acc = 0i64;
+            for d in args {
+                if let Data::Integer(n) = d {
+                    acc += n;
+                }
+            }
+            Ok(Data::Integer(acc))
+        });
+        assert!(curried.with_captured_args(Vec::new()).is_some());
+        assert!(curried.with_captured_args(vec![Data::Integer(1)]).is_none());
+        assert!(curried
+            .with_captured_args(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)])
+            .is_none());
+
+        let Data::HostFn(partial1) = curried.invoke(Data::Integer(10)).expect("partial apply")
+        else {
+            panic!("expected partially applied HostFn");
+        };
+        assert_eq!(partial1.captured_args(), &[Data::Integer(10)]);
+        assert_eq!(partial1.remaining_arity(), 2);
+        assert_eq!(partial1.strong_count(), 1);
+        assert_ne!(partial1.backing_ptr(), curried.backing_ptr());
+
+        assert!(partial1.with_captured_args(Vec::new()).is_none());
+        assert!(partial1
+            .with_captured_args(vec![Data::Integer(1), Data::Integer(2)])
+            .is_none());
+        assert!(partial1
+            .with_captured_args(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)])
+            .is_none());
+
+        let replaced = partial1
+            .with_captured_args(vec![Data::Integer(20)])
+            .expect("matching captured arg count must succeed");
+        assert_eq!(replaced.captured_args(), &[Data::Integer(20)]);
+        assert_eq!(replaced.remaining_arity(), 2);
+        assert_eq!(
+            replaced
+                .invoke_many(vec![Data::Integer(3), Data::Integer(4)])
+                .expect("saturated call"),
+            Data::Integer(27)
+        );
     }
 }

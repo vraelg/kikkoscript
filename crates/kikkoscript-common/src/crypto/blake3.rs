@@ -438,6 +438,7 @@ impl Blake3 {
     }
 
     /// Finalizes the BLAKE3 digest into a 64-character lowercase hex string.
+    #[cfg(test)]
     pub fn finalize_hex(&self) -> String {
         encode_hex_lower(&self.finalize_bytes())
     }
@@ -452,9 +453,7 @@ pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
 
 /// Computes the 64-character lowercase hex BLAKE3 hash of `data`.
 pub fn blake3_hex(data: &[u8]) -> String {
-    let mut h = Blake3::new();
-    h.update(data);
-    h.finalize_hex()
+    encode_hex_lower(&blake3_bytes(data))
 }
 
 /// Computes the 32-byte keyed BLAKE3 MAC of `data` under `key`.

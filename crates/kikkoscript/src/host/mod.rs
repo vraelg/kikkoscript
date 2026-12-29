@@ -82,7 +82,7 @@ mod runtime;
 mod streams;
 mod types;
 
-pub use module::HostModule;
+pub use module::{HostModule, IntoHostFn};
 pub use types::{
     Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, HostBytecode, HostError,
     TraceRedactionPolicy, TypeMismatchError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES,
@@ -193,6 +193,37 @@ impl HashBudgetState {
     }
 }
 
+/// RAII tracker held on [`Host`] for live `mktemp-dir` temporary directory
+/// capabilities so even when an untrusted script exhausts VM budgets and skips
+/// `defer`, dropping the [`Host`] still cleans up any remaining temp dirs on
+/// disk safely.
+#[cfg(feature = "std")]
+pub(super) struct TempDirCleanupGuard(
+    pub(super) Arc<std::sync::Mutex<Vec<crate::host_os::JailedDirCap>>>,
+);
+
+#[cfg(feature = "std")]
+impl TempDirCleanupGuard {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Vec::new())))
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        let caps = {
+            let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            core::mem::take(&mut *list)
+        };
+        for cap in &caps {
+            if !cap.is_revoked() {
+                let _ = crate::host_os::remove_temp_jailed(cap);
+            }
+        }
+    }
+}
+
 /// Capability-based KikkoScript embedding host and sandbox.
 pub struct Host<'a> {
     compile: CompileConfig,
@@ -204,6 +235,8 @@ pub struct Host<'a> {
     exec_policy: Arc<std::sync::Mutex<ExecPolicy>>,
     #[cfg(feature = "std")]
     dir_caps: Arc<std::sync::Mutex<BTreeMap<String, crate::common::UserDataHandle>>>,
+    #[cfg(feature = "std")]
+    live_temp_dirs: TempDirCleanupGuard,
     #[cfg(feature = "std")]
     hash_budget: Arc<HashBudgetState>,
     #[cfg(feature = "std")]
@@ -271,6 +304,8 @@ impl<'a> Host<'a> {
             exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
             #[cfg(feature = "std")]
             dir_caps: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            #[cfg(feature = "std")]
+            live_temp_dirs: TempDirCleanupGuard::new(),
             #[cfg(feature = "std")]
             hash_budget: Arc::new(HashBudgetState::new(DEFAULT_MAX_HASH_BYTES)),
             #[cfg(feature = "std")]
@@ -594,11 +629,9 @@ impl<'a> Host<'a> {
     /// - Only register **pure, referentially transparent** Rust functions here
     ///   (math, hashing, compression, parsing). Register any IO, time, RNG, or
     ///   stateful host capability as an algebraic effect via [`Host::on_effect`].
-    pub fn with_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    pub fn with_fn<Args, Ret, F>(mut self, name: impl Into<String>, func: F) -> Self
     where
-        A: Inject,
-        R: Inject,
-        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+        F: IntoHostFn<Args, Ret>,
     {
         let fn_name = name.into();
         insert_typed_fn(&mut self.globals, &mut self.global_tys, fn_name.clone(), fn_name, true, func);
@@ -608,11 +641,9 @@ impl<'a> Host<'a> {
     /// Like [`Host::with_fn`], explicitly marking the callback as impure so
     /// `std.par` / `Host::par_call` reject invoking it across parallel worker
     /// threads.
-    pub fn with_impure_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    pub fn with_impure_fn<Args, Ret, F>(mut self, name: impl Into<String>, func: F) -> Self
     where
-        A: Inject,
-        R: Inject,
-        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+        F: IntoHostFn<Args, Ret>,
     {
         let fn_name = name.into();
         insert_typed_fn(&mut self.globals, &mut self.global_tys, fn_name.clone(), fn_name, false, func);

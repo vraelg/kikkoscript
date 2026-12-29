@@ -64,7 +64,7 @@ impl Default for ParPolicy {
 
 impl<'a> Host<'a> {
     /// Caps the maximum number of OS worker threads spawned by [`Host::par_call`]
-    /// and [`Host::with_par`] (`std.par.{ par-map, par-filter, par-flat-map }`).
+    /// and [`Host::with_par`] (`std.par.{ map, filter, flat-map }`).
     /// Values below `1` are clamped to `1`. Defaults to
     /// `std::thread::available_parallelism()`.
     pub fn with_max_parallel_threads(mut self, max_threads: usize) -> Self {
@@ -79,7 +79,7 @@ impl<'a> Host<'a> {
 
 
     /// Grants optional host-backed data parallelism (`Par-Map`, backing
-    /// `std.par.{ par-map, par-filter, par-flat-map }`).
+    /// `std.par.{ map, filter, flat-map }`).
     ///
     /// Sealed by default in [`Host::sandbox`] and [`Host::new`]. Every callback
     /// invoked via `Par-Map` is checked both statically (pure arrow
@@ -442,6 +442,18 @@ fn check_par_safety(
             Data::HostFn(hf) => {
                 if !hf.is_pure() {
                     return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
+                }
+                for arg in hf.captured_args() {
+                    if !is_shallow_primitive_only(
+                        arg,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(arg.clone()));
+                    }
                 }
             }
             Data::Lambda(l) => {
@@ -976,11 +988,24 @@ fn run_par_call_data(
     let shared_mem = memory_budget.map(|b| Arc::new(AtomicUsize::new(b)));
     let cancel = Arc::new(AtomicBool::new(false));
 
-    let debit_one_step = |s_steps: Option<&Arc<AtomicUsize>>, cancel_flag: &Arc<AtomicBool>, what: &str| -> Result<(), HostError> {
+    let debit_steps = |s_steps: Option<&Arc<AtomicUsize>>,
+                       cancel_flag: &Arc<AtomicBool>,
+                       cost: usize,
+                       what: &str|
+     -> Result<(), HostError> {
         if let Some(ss) = s_steps {
+            let cost = cost.max(1);
             let mut cur = ss.load(Ordering::Acquire);
             loop {
-                if cur == 0 {
+                if cur < cost {
+                    if cur != 0 {
+                        if let Err(actual) =
+                            ss.compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Acquire)
+                        {
+                            cur = actual;
+                            continue;
+                        }
+                    }
                     cancel_flag.store(true, Ordering::Release);
                     return Err(HostError::Runtime(Trace::error(
                         "Budget",
@@ -988,7 +1013,12 @@ fn run_par_call_data(
                         vec![],
                     )));
                 }
-                match ss.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+                match ss.compare_exchange_weak(
+                    cur,
+                    cur - cost,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
                     Ok(_) => return Ok(()),
                     Err(actual) => cur = actual,
                 }
@@ -1090,7 +1120,8 @@ fn run_par_call_data(
                     }
                 }
                 Data::HostFn(hf) => {
-                    debit_one_step(s_steps, cancel_flag, "HostFn")?;
+                    let step_cost = 1usize.saturating_add(hf.captured_args().len() / 64);
+                    debit_steps(s_steps, cancel_flag, step_cost, "HostFn")?;
                     let res = hf.invoke(arg).map_err(|msg| {
                         cancel_flag.store(true, Ordering::Release);
                         HostError::Runtime(Trace::error(
@@ -1108,7 +1139,7 @@ fn run_par_call_data(
                     res
                 }
                 Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
-                    debit_one_step(s_steps, cancel_flag, "Label")?;
+                    debit_steps(s_steps, cancel_flag, 1, "Label")?;
                     let res = match lbl.opaque().cloned() {
                         Some(tag) => Data::label_opaque(lbl.0.clone(), arg, tag),
                         None => Data::label(lbl.0.clone(), arg),

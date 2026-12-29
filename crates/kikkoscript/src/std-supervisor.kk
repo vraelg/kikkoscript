@@ -79,7 +79,7 @@ std = mod do
             start = start,
         }
 
-        should-restart = (policy, outcome) -> match (policy, outcome) do
+        should-restart = policy outcome -> match (policy, outcome) do
             | (Permanent, Child-Ok _ | Child-Failed _)
             | (Transient, Child-Failed _) -> true
             | (Permanent, Child-Cancelled)
@@ -92,15 +92,15 @@ std = mod do
             | [Slot-Running _, .._] -> false
         end
 
-        collect-results = (specs, slots) -> do
-            go = (sp-rem, sl-rem, acc) -> match (sp-rem, sl-rem) do
+        collect-results = specs slots -> do
+            go = sp-rem sl-rem acc -> match (sp-rem, sl-rem) do
                 | ([sp, ..sp-more], [sl, ..sl-more]) -> match sl do
-                    | Slot-Finished out -> go (sp-more, sl-more, map-assoc sp.id out acc)
-                    | Slot-Running _ -> go (sp-more, sl-more, map-assoc sp.id Child-Cancelled acc)
+                    | Slot-Finished out -> go sp-more sl-more (map-assoc sp.id out acc)
+                    | Slot-Running _ -> go sp-more sl-more (map-assoc sp.id Child-Cancelled acc)
                 end
                 | _ -> acc
             end
-            go (specs, slots, {})
+            go specs slots {}
         end
 
         ;;; Runs `specs` under an OTP-inspired supervisor inside a structured
@@ -119,7 +119,7 @@ std = mod do
                 n = count specs
                 events = concurrency.make-queue s (max 8 (n * 4))
 
-                spawn-one = (idx, gen, spec) -> do
+                spawn-one = idx gen spec -> do
                     th = concurrency.fork s (-> do
                         handle do
                             val = concurrency.sub-scope s spec.start
@@ -137,22 +137,22 @@ std = mod do
                 end
 
                 ;; Start all children in forward specification order (0 .. n-1).
-                start-initial = (idx, rem, gen, acc) -> match rem do
+                start-initial = idx rem gen acc -> match rem do
                     | [] -> (list-reverse acc, gen)
                     | [sp, ..more] -> do
-                        slot = spawn-one (idx, gen, sp)
-                        start-initial (idx + 1, more, gen + 1, [slot] ++ acc)
+                        slot = spawn-one idx gen sp
+                        start-initial (idx + 1) more (gen + 1) ([slot] ++ acc)
                     end
                 end
 
                 ;; Cancel running slots at indices `>= from-idx` in reverse order (OTP style).
-                cancel-range = (from-idx, skip-idx, slots) -> do
+                cancel-range = from-idx skip-idx slots -> do
                     indexed = do
-                        go = (i, rem, acc) -> match rem do
+                        go = i rem acc -> match rem do
                             | [] -> acc
-                            | [sl, ..more] -> go (i + 1, more, [(i, sl)] ++ acc)
+                            | [sl, ..more] -> go (i + 1) more ([(i, sl)] ++ acc)
                         end
-                        go (0, slots, [])
+                        go 0 slots []
                     end
                     walk = rem -> match rem do
                         | [] -> ()
@@ -171,44 +171,44 @@ std = mod do
 
                 ;; Respawn slots in `[from-idx .. n)` in forward order (skipping already-finished
                 ;; `Temporary` children unless they are `trigger-idx`).
-                respawn-range = (from-idx, trigger-idx, specs-list, slots, next-gen) -> do
-                    go = (i, sp-rem, sl-rem, gen, acc) -> match (sp-rem, sl-rem) do
+                respawn-range = from-idx trigger-idx specs-list slots next-gen -> do
+                    go = i sp-rem sl-rem gen acc -> match (sp-rem, sl-rem) do
                         | ([sp, ..sp-more], [sl, ..sl-more]) -> if i < from-idx do
-                            go (i + 1, sp-more, sl-more, gen, [sl] ++ acc)
+                            go (i + 1) sp-more sl-more gen ([sl] ++ acc)
                         else if i == trigger-idx do
-                            new-sl = spawn-one (i, gen, sp)
-                            go (i + 1, sp-more, sl-more, gen + 1, [new-sl] ++ acc)
+                            new-sl = spawn-one i gen sp
+                            go (i + 1) sp-more sl-more (gen + 1) ([new-sl] ++ acc)
                         else
                             match (sp.policy, sl) do
                                 | (Temporary, Slot-Finished _) ->
-                                    go (i + 1, sp-more, sl-more, gen, [sl] ++ acc)
+                                    go (i + 1) sp-more sl-more gen ([sl] ++ acc)
                                 | _ -> do
-                                    new-sl = spawn-one (i, gen, sp)
-                                    go (i + 1, sp-more, sl-more, gen + 1, [new-sl] ++ acc)
+                                    new-sl = spawn-one i gen sp
+                                    go (i + 1) sp-more sl-more (gen + 1) ([new-sl] ++ acc)
                                 end
                             end
                         end
                         | _ -> (list-reverse acc, gen)
                     end
-                    go (0, specs-list, slots, next-gen, [])
+                    go 0 specs-list slots next-gen []
                 end
 
-                (init-slots, init-gen) = start-initial (0, specs, 1, [])
+                (init-slots, init-gen) = start-initial 0 specs 1 []
                 max-r = max 0 opts.max-restarts
                 win = max 1 opts.window-ticks
 
-                loop = (slots, next-gen, tick, restart-ticks, total-restarts) -> if all-finished slots do
+                loop = slots next-gen tick restart-ticks total-restarts -> if all-finished slots do
                     events.close ()
                     Supervisor-Report {
                         restarts = total-restarts,
-                        results = collect-results (specs, slots),
+                        results = collect-results specs slots,
                         intensity-exceeded = false,
                     }
                 else
                     match events.recv () do
                         | None -> Supervisor-Report {
                             restarts = total-restarts,
-                            results = collect-results (specs, slots),
+                            results = collect-results specs slots,
                             intensity-exceeded = false,
                         }
                         | Some (Sup-Child-Exited (idx, ev-gen, outcome)) ->
@@ -219,49 +219,49 @@ std = mod do
                                     ;; dropping the fallback reference lets Vaporization update `slots` in place.
                                     updated-slots = list-set idx (Slot-Finished outcome) slots |> option-or []
                                     match list-get idx specs do
-                                        | Some sp if should-restart (sp.policy, outcome) -> do
+                                        | Some sp if should-restart sp.policy outcome -> do
                                             recent = filter (t -> next-tick - t < win) restart-ticks
                                             if count recent >= max-r do
-                                                cancel-range (0, idx, updated-slots)
+                                                cancel-range 0 idx updated-slots
                                                 events.close ()
                                                 Supervisor-Report {
                                                     restarts = total-restarts,
-                                                    results = collect-results (specs, updated-slots),
+                                                    results = collect-results specs updated-slots,
                                                     intensity-exceeded = true,
                                                 }
                                             else
                                                 next-restarts = [..recent, next-tick]
                                                 match opts.strategy do
                                                     | One-For-One -> do
-                                                        restarted = spawn-one (idx, next-gen, sp)
+                                                        restarted = spawn-one idx next-gen sp
                                                         ;; `idx` is verified in-bounds by the enclosing `list-get` match, so
                                                         ;; dropping the fallback reference lets Vaporization update `updated-slots` in place.
                                                         next-slots = list-set idx restarted updated-slots |> option-or []
-                                                        loop (next-slots, next-gen + 1, next-tick, next-restarts, total-restarts + 1)
+                                                        loop next-slots (next-gen + 1) next-tick next-restarts (total-restarts + 1)
                                                     end
                                                     | One-For-All -> do
-                                                        cancel-range (0, idx, updated-slots)
-                                                        (next-slots, g2) = respawn-range (0, idx, specs, updated-slots, next-gen)
-                                                        loop (next-slots, g2, next-tick, next-restarts, total-restarts + 1)
+                                                        cancel-range 0 idx updated-slots
+                                                        (next-slots, g2) = respawn-range 0 idx specs updated-slots next-gen
+                                                        loop next-slots g2 next-tick next-restarts (total-restarts + 1)
                                                     end
                                                     | Rest-For-One -> do
-                                                        cancel-range (idx + 1, idx, updated-slots)
-                                                        (next-slots, g2) = respawn-range (idx, idx, specs, updated-slots, next-gen)
-                                                        loop (next-slots, g2, next-tick, next-restarts, total-restarts + 1)
+                                                        cancel-range (idx + 1) idx updated-slots
+                                                        (next-slots, g2) = respawn-range idx idx specs updated-slots next-gen
+                                                        loop next-slots g2 next-tick next-restarts (total-restarts + 1)
                                                     end
                                                 end
                                             end
                                         end
-                                        | _ -> loop (updated-slots, next-gen, next-tick, restart-ticks, total-restarts)
+                                        | _ -> loop updated-slots next-gen next-tick restart-ticks total-restarts
                                     end
                                 end
                                 ;; Ignore stale exit events from superseded generations.
-                                | _ -> loop (slots, next-gen, tick, restart-ticks, total-restarts)
+                                | _ -> loop slots next-gen tick restart-ticks total-restarts
                             end
                     end
                 end
 
-                loop (init-slots, init-gen, 0, [], 0)
+                loop init-slots init-gen 0 [] 0
             end)
         end
 

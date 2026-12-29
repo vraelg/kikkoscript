@@ -17,19 +17,19 @@ std = mod do
 
         ;; Internal O(N) helper collapsing `.` and `..` segments cleanly via
         ;; right-to-left parent-skip cancellation and O(1) amortized CoW append.
-        collapse-segments = (abs, segs) -> do
-            push-ups = (n, acc) -> if n <= 0 do acc else push-ups (n - 1, [..acc, ".."]) end
-            step = (remaining, skip, acc) -> match remaining do
-                | [] -> list-reverse (if abs do acc else push-ups (skip, acc) end)
-                | ["" | ".", ..rest] -> step (rest, skip, acc)
-                | ["..", ..rest] -> step (rest, skip + 1, acc)
+        collapse-segments = abs segs -> do
+            push-ups = n acc -> if n <= 0 do acc else push-ups (n - 1) [..acc, ".."] end
+            step = remaining skip acc -> match remaining do
+                | [] -> list-reverse (if abs do acc else push-ups skip acc end)
+                | ["" | ".", ..rest] -> step rest skip acc
+                | ["..", ..rest] -> step rest (skip + 1) acc
                 | [seg, ..rest] -> if skip > 0 do
-                    step (rest, skip - 1, acc)
+                    step rest (skip - 1) acc
                 else
-                    step (rest, 0, [..acc, seg])
+                    step rest 0 [..acc, seg]
                 end
             end
-            step (list-reverse segs, 0, [])
+            step (list-reverse segs) 0 []
         end
 
         ;;; Normalizes a POSIX path by collapsing duplicate `/` separators and
@@ -39,7 +39,7 @@ std = mod do
             "."
         else
             abs = is-abs p
-            segs = collapse-segments (abs, str-split "/" p)
+            segs = collapse-segments abs (str-split "/" p)
             joined = str-join "/" segs
             if abs do
                 "/" ~ joined
@@ -71,14 +71,14 @@ std = mod do
         end
 
         ;; Internal helper finding the last `needle` scalar index in `s`.
-        last-scalar-index = (needle, s) -> do
+        last-scalar-index = needle s -> do
             chars = str-scalars s
-            go = (idx, last-idx, rem) -> match rem do
+            go = idx last-idx rem -> match rem do
                 | [] -> last-idx
-                | [ch, ..rest] if ch == needle -> go (idx + 1, Some idx, rest)
-                | [_, ..rest] -> go (idx + 1, last-idx, rest)
+                | [ch, ..rest] if ch == needle -> go (idx + 1) (Some idx) rest
+                | [_, ..rest] -> go (idx + 1) last-idx rest
             end
-            go (0, None, chars)
+            go 0 None chars
         end
 
         ;; Collapses consecutive `/` separators and strips trailing slashes
@@ -98,7 +98,7 @@ std = mod do
             if cleaned == "/" do
                 ("/", "")
             else
-                match last-scalar-index ("/", cleaned) do
+                match last-scalar-index "/" cleaned do
                     | None -> (".", cleaned)
                     | Some 0 -> ("/", str-scalar-slice 1 (str-scalar-len cleaned) cleaned)
                     | Some idx -> (
@@ -124,7 +124,7 @@ std = mod do
             None
         else
             len = str-scalar-len name
-            match last-scalar-index (".", name) do
+            match last-scalar-index "." name do
                 | Some idx if idx > 0 and idx + 1 < len -> Some idx
                 | _ -> None
             end
@@ -180,8 +180,8 @@ std = mod do
         end
 
         ;; Drops common leading segments from two normalized segment lists.
-        drop-common-prefix = (xs, ys) -> match (xs, ys) do
-            | ([a, ..ra], [b, ..rb]) if a == b -> drop-common-prefix (ra, rb)
+        drop-common-prefix = xs ys -> match (xs, ys) do
+            | ([a, ..ra], [b, ..rb]) if a == b -> drop-common-prefix ra rb
             | _ -> (xs, ys)
         end
 
@@ -201,7 +201,7 @@ std = mod do
                 else
                     filter (s -> not (str-is-empty s)) (str-split "/" p)
                 end
-                (rem-base, rem-target) = drop-common-prefix (to-segs nb, to-segs nt)
+                (rem-base, rem-target) = drop-common-prefix (to-segs nb) (to-segs nt)
                 if any (s -> s == "..") rem-base do
                     nt
                 else

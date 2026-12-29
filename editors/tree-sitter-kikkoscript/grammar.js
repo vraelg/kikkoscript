@@ -945,7 +945,7 @@ module.exports = grammar({
 
     boolean: _ => choice('true', 'false'),
 
-    keyword: _ => token(seq(':', /[a-zA-Z_][a-zA-Z0-9_.-]*(?:\/[a-zA-Z_][a-zA-Z0-9_-]*)?/)),
+    keyword: _ => token(seq(':', /[a-zA-Z_][a-zA-Z0-9_-]*(?:\.[a-zA-Z_][a-zA-Z0-9_-]*)*(?:\/[a-zA-Z_][a-zA-Z0-9_-]*)?/)),
 
     number: _ => token(choice(
       /0x[0-9a-fA-F_]*[0-9a-fA-F][0-9a-fA-F_]*/,

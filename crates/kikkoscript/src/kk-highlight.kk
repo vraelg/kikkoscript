@@ -43,9 +43,9 @@ grammar KK-Highlight do
     multi token tok:sym<bool> { [ 'true' | 'false' ] >> <!before '-' <alnum>> }
     multi token tok:sym<keyword> { [ 'if-let' | 'if-not' | 'if' | 'else' | 'when-match' | 'when-pipe' | 'when' | 'some-pipe' | 'unless' | 'do' | 'end' | 'match' | 'with' | 'for' | 'in' | 'while' | 'where' | 'mod' | 'use' | 'type' | 'record' | 'opaque' | 'trait' | 'impl' | 'effect' | 'can' | 'handle' | 'handler' | 'on-effect' | 'on-raise' | 'on-warn' | 'on-restart' | 'raise' | 'warn' | 'restart' | 'resume' | 'defer' | 'mut' | 'macro' | 'quote' | 'grammar' | 'actions' | 'proto' | 'multi' | 'token' | 'rule' | 'regex' | 'and' | 'or' | 'not' | 'as' | 'is' | '@pub' ] >> <!before '-' <alnum>> }
 
-    ;; Namespaced map prefixes (`#:ns`) and keyword symbols (`:ns/name`, `:name`).
-    multi token tok:sym<ns-map> { '#:' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* }
-    multi token tok:sym<kw-sym> { ':' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '/' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]? }
+    ;; Namespaced map prefixes (`#:ns`, `#:net.tls`) and keyword symbols (`:net.tls/verify`, `:net.tls`, `:name`).
+    multi token tok:sym<ns-map> { '#:' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]* }
+    multi token tok:sym<kw-sym> { ':' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]* [ '/' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]? }
 
     ;; Capitalized type, trait, effect, and constructor labels (`Title-Kebab`).
     multi token tok:sym<label> { <[A..Z]> [ '-' <alnum> | <alnum> | '_' ]* }

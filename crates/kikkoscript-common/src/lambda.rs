@@ -1331,7 +1331,8 @@ impl Lambda {
                 | Data::Map(_)
                 | Data::Set(_)
                 | Data::Label(_)
-                | Data::PartialBuiltin(_) => {
+                | Data::PartialBuiltin(_)
+                | Data::HostFn(_) => {
                     scan_stack.push(constant.clone());
                 }
                 // Pure primitive/leaf constants cannot contain nested lambdas or closures.
@@ -1439,6 +1440,9 @@ impl Lambda {
                     }
                     scan_stack.extend(pb.0.args.iter().cloned());
                 }
+                Data::HostFn(hf) => {
+                    scan_stack.extend(hf.captured_args().iter().cloned());
+                }
                 Data::Effect(eff) => {
                     let id = eff.0;
                     let name = eff.1.as_str();
@@ -1464,26 +1468,41 @@ impl Lambda {
     }
 
     /// Returns `true` if this `Lambda` or any nested constant (including
-    /// closure captures and recursive closure groups) contains a reserved
-    /// built-in `std.*` `Data::Effect` (`EffectId < 100`, excluding core
-    /// `Condition` / `Warning`).
+    /// closure captures, recursive closure groups, and curried `HostFn`
+    /// captured arguments) contains a reserved built-in `std.*` `Data::Effect`
+    /// (`EffectId < 100`, excluding core `Condition` / `Warning`), failing
+    /// closed (`true`) if the constant graph exceeds the scan node budget.
     pub fn contains_builtin_std_effect(&self) -> bool {
+        const MAX_SCAN_NODES: usize = 1_000_000;
         enum Work<'a> {
             Borrowed(&'a Data),
             Owned(Data),
         }
         let mut stack: Vec<Work<'_>> = self.constants.iter().map(Work::Borrowed).collect();
+        let mut seen_nodes: alloc::collections::BTreeSet<(u8, usize, usize)> =
+            alloc::collections::BTreeSet::new();
         let mut seen_lambdas: alloc::collections::BTreeSet<usize> =
             alloc::collections::BTreeSet::new();
+        seen_lambdas.insert(core::ptr::from_ref(self) as usize);
         let mut seen_cells: alloc::collections::BTreeSet<u64> =
             alloc::collections::BTreeSet::new();
         let mut seen_groups: alloc::collections::BTreeSet<u64> =
             alloc::collections::BTreeSet::new();
+        let mut scanned = 0usize;
         while let Some(item) = stack.pop() {
             let d: &Data = match &item {
                 Work::Borrowed(d) => d,
                 Work::Owned(d) => d,
             };
+            if let Some(id) = d.value_identity() {
+                if !seen_nodes.insert(id) {
+                    continue;
+                }
+            }
+            scanned += 1;
+            if scanned > MAX_SCAN_NODES {
+                return true;
+            }
             match d {
                 Data::Effect(eff) => {
                     let id = eff.0;
@@ -1577,6 +1596,11 @@ impl Lambda {
                 Data::Label(lbl) => stack.push(Work::Owned(lbl.1.clone())),
                 Data::PartialBuiltin(pb) => {
                     for arg in &pb.0.args {
+                        stack.push(Work::Owned(arg.clone()));
+                    }
+                }
+                Data::HostFn(hf) => {
+                    for arg in hf.captured_args() {
                         stack.push(Work::Owned(arg.clone()));
                     }
                 }
@@ -1959,6 +1983,11 @@ impl Lambda {
                 }
                 Data::PartialBuiltin(pb) => {
                     for arg in &pb.0.args {
+                        push_const!(arg);
+                    }
+                }
+                Data::HostFn(hf) => {
+                    for arg in hf.captured_args() {
                         push_const!(arg);
                     }
                 }
@@ -2557,6 +2586,17 @@ fn fuse_data_lambdas(data: &mut Data, depth: usize) {
             }
             *data = Data::partial_builtin(pb.0.builtin, args);
         }
+        Data::HostFn(hf) if hf.captured_args().iter().any(data_contains_lambda) => {
+            let mut args = hf.captured_args().to_vec();
+            for a in &mut args {
+                fuse_data_lambdas(a, depth + 1);
+            }
+            if args.as_slice() != hf.captured_args() {
+                if let Some(updated) = hf.with_captured_args(args) {
+                    *hf = updated;
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -2587,6 +2627,7 @@ fn data_contains_lambda(data: &Data) -> bool {
             }
             Data::Set(s) => stack.extend(s.iter()),
             Data::PartialBuiltin(pb) => stack.extend(pb.0.args.iter()),
+            Data::HostFn(hf) => stack.extend(hf.captured_args().iter()),
             _ => {}
         }
     }
@@ -3436,5 +3477,262 @@ mod tests {
             .mutated_captures_budgeted(&mut unbounded_huge, usize::MAX)
             .expect("R4-M1: unbounded scan hitting MAX_CONST_STACK must fail closed");
         assert_eq!(fail_closed, alloc::vec![true]);
+    }
+
+    #[test]
+    fn host_fn_constant_walkers_verify_std_effects_mutated_captures_and_fusion() {
+        use crate::{
+            closure::{Closure, Upvalue, UpvalueCell},
+            data::HostFnHandle,
+            effect::{EffectId, CONDITION_EFFECT_ID, EXEC_SHELL_EFFECT_ID},
+        };
+        use alloc::{boxed::Box, string::ToString, sync::Arc};
+
+        let base_hf = HostFnHandle::new_curried("hold", 2, true, |args| Ok(args[0].clone()));
+
+        // 1a. `verify_detailed` rejects a curried `Data::HostFn` wrapping a malformed `Data::Lambda`
+        //     (both unbound capture and stack underflow).
+        let mut bad_unbound = Lambda::with_arity(1);
+        bad_unbound.captures.push(Captured::Local(0));
+        bad_unbound.emit(Opcode::Return);
+        bad_unbound.emit_u16(0);
+        let hf_unbound = base_hf
+            .invoke(Data::Lambda(Arc::new(bad_unbound)))
+            .expect("partial apply malformed lambda");
+
+        let mut root_unbound = Lambda::empty();
+        root_unbound.constants.push(hf_unbound);
+        root_unbound.emit(Opcode::Con);
+        root_unbound.emit_u16(0);
+        let err_unbound = root_unbound
+            .verify_detailed()
+            .expect_err("HostFn wrapping lambda with unbound capture must fail verification");
+        assert!(
+            err_unbound.message().contains("unbound capture"),
+            "unexpected error: {}",
+            err_unbound
+        );
+
+        let mut bad_underflow = Lambda::with_arity(1);
+        bad_underflow.emit(Opcode::Add);
+        bad_underflow.emit(Opcode::Return);
+        bad_underflow.emit_u16(0);
+        let hf_underflow = base_hf
+            .invoke(Data::Lambda(Arc::new(bad_underflow)))
+            .expect("partial apply underflow lambda");
+
+        let mut root_underflow = Lambda::empty();
+        root_underflow.constants.push(hf_underflow);
+        root_underflow.emit(Opcode::Con);
+        root_underflow.emit_u16(0);
+        let err_underflow = root_underflow
+            .verify_detailed()
+            .expect_err("HostFn wrapping underflowing lambda must fail verification");
+        assert!(
+            err_underflow.message().contains("stack underflow"),
+            "unexpected error: {}",
+            err_underflow
+        );
+
+        // 1b. `verify_detailed` rejects a curried `Data::HostFn` wrapping a forged reserved EffectId < 100.
+        let forged_eff = Data::Effect(Box::new((
+            EffectId::from_raw_unchecked(42),
+            "Forged-Reserved".to_string(),
+        )));
+        let hf_forged = base_hf
+            .invoke(forged_eff)
+            .expect("partial apply forged reserved effect");
+        let mut root_forged = Lambda::empty();
+        root_forged.constants.push(hf_forged);
+        root_forged.emit(Opcode::Con);
+        root_forged.emit_u16(0);
+        let err_forged = root_forged
+            .verify_detailed()
+            .expect_err("HostFn wrapping forged reserved EffectId < 100 must fail verification");
+        assert!(
+            err_forged.message().contains("invalid reserved EffectId"),
+            "unexpected error: {}",
+            err_forged
+        );
+
+        // 1c. Clean curried `Data::HostFn` wrapping a valid zero-capture `Data::Lambda` passes verification.
+        let mut ok_lam = Lambda::with_arity(1);
+        ok_lam.emit(Opcode::Return);
+        ok_lam.emit_u16(0);
+        let hf_clean = base_hf
+            .invoke(Data::Lambda(Arc::new(ok_lam)))
+            .expect("partial apply valid lambda");
+        let mut root_clean = Lambda::empty();
+        root_clean.constants.push(hf_clean.clone());
+        root_clean.emit(Opcode::Con);
+        root_clean.emit_u16(0);
+        assert!(root_clean.verify_detailed().is_ok());
+
+        // 2a. `contains_builtin_std_effect` detects reserved std.* EffectId hidden in a curried HostFn constant.
+        let std_eff = Data::Effect(Box::new((
+            EXEC_SHELL_EFFECT_ID,
+            "Exec-Shell".to_string(),
+        )));
+        let hf_std = base_hf
+            .invoke(std_eff)
+            .expect("partial apply Exec-Shell effect");
+        let mut lam_std = Lambda::empty();
+        lam_std.constants.push(hf_std.clone());
+        lam_std.emit(Opcode::Con);
+        lam_std.emit_u16(0);
+        assert!(lam_std.verify_detailed().is_ok());
+        assert!(lam_std.contains_builtin_std_effect());
+
+        // 2b. `contains_builtin_std_effect` detects reserved std.* EffectId inside a constant Closure capture cell
+        //     wrapped in a curried HostFn.
+        let cap_cell = UpvalueCell::new(Some(hf_std));
+        let mut cap_inner = Lambda::with_arity(1);
+        cap_inner.captures.push(Captured::Local(0));
+        cap_inner.emit(Opcode::Return);
+        cap_inner.emit_u16(0);
+        let mut const_closure = Closure::wrap(Arc::new(cap_inner));
+        const_closure.captures.push(Upvalue::Strong(cap_cell));
+        let mut lam_cap_std = Lambda::empty();
+        lam_cap_std
+            .constants
+            .push(Data::Closure(Box::new(const_closure)));
+        lam_cap_std.emit(Opcode::Con);
+        lam_cap_std.emit_u16(0);
+        assert!(lam_cap_std.contains_builtin_std_effect());
+
+        // 2c. Clean HostFn (Condition effect) returns false, and DAG + cyclic capture cells terminate cleanly.
+        let hf_cond = base_hf
+            .invoke(Data::Effect(Box::new((
+                CONDITION_EFFECT_ID,
+                "Condition".to_string(),
+            ))))
+            .expect("partial apply Condition effect");
+        let mut lam_cond = Lambda::empty();
+        lam_cond.constants.push(hf_cond);
+        assert!(!lam_cond.contains_builtin_std_effect());
+
+        let base_pair = HostFnHandle::new_curried("pair", 3, true, |args| Ok(args[0].clone()));
+        let mut dag_hf = base_hf
+            .invoke(Data::Integer(1))
+            .expect("partial apply leaf int");
+        for _ in 0..24 {
+            dag_hf = base_pair
+                .invoke_many(alloc::vec![dag_hf.clone(), dag_hf])
+                .expect("build binary HostFn DAG");
+        }
+        let mut lam_dag = Lambda::empty();
+        lam_dag.constants.push(dag_hf);
+        assert!(!lam_dag.contains_builtin_std_effect());
+
+        // Cyclic capture cell -> Closure -> HostFn -> Closure must terminate cleanly without looping.
+        let cycle_cell = UpvalueCell::new(None);
+        let mut cyc_lam = Lambda::with_arity(1);
+        cyc_lam.captures.push(Captured::Local(0));
+        cyc_lam.emit(Opcode::Return);
+        cyc_lam.emit_u16(0);
+        let mut cyc_closure = Closure::wrap(Arc::new(cyc_lam));
+        cyc_closure
+            .captures
+            .push(Upvalue::Strong(Arc::clone(&cycle_cell)));
+        let cyc_hf = base_hf
+            .invoke(Data::Closure(Box::new(cyc_closure.clone())))
+            .expect("partial apply cyclic closure");
+        *crate::sync::lock_unpoisoned(&cycle_cell.slot) = Some(cyc_hf.clone());
+        let mut lam_cyc = Lambda::empty();
+        lam_cyc.constants.push(cyc_hf);
+        assert!(!lam_cyc.contains_builtin_std_effect());
+        // Break cycle before drop.
+        *crate::sync::lock_unpoisoned(&cycle_cell.slot) = None;
+
+        // 3. `mutated_captures_bounded_budgeted` detects a capture-mutating `Data::Lambda` inside a curried HostFn.
+        let mut mut_child = Lambda::with_arity(1);
+        mut_child.captures.push(Captured::Nonlocal(0));
+        mut_child.emit(Opcode::SaveCap);
+        mut_child.emit_u16(0);
+        mut_child.emit(Opcode::Return);
+        mut_child.emit_u16(0);
+        let mut_child_arc = Arc::new(mut_child);
+
+        let hf_mut = base_hf
+            .invoke(Data::Lambda(Arc::clone(&mut_child_arc)))
+            .expect("partial apply capture-mutating lambda");
+        let mut parent_mut = Lambda::with_arity(1);
+        parent_mut.captures.push(Captured::Local(0));
+        parent_mut.constants.push(hf_mut);
+        parent_mut.emit(Opcode::Return);
+        parent_mut.emit_u16(0);
+
+        let mut scan_ops = 0usize;
+        let mutated = parent_mut
+            .mutated_captures_budgeted(&mut scan_ops, 10_000)
+            .expect("budgeted scan through HostFn must succeed");
+        assert_eq!(mutated, alloc::vec![true]);
+
+        // Shared HostFn DAG deduplicates in linear scan_ops.
+        let mut mut_dag = base_hf
+            .invoke(Data::Lambda(mut_child_arc))
+            .expect("partial apply mutating lambda");
+        for _ in 0..20 {
+            mut_dag = base_pair
+                .invoke_many(alloc::vec![mut_dag.clone(), mut_dag])
+                .expect("build HostFn DAG");
+        }
+        let mut parent_dag = Lambda::with_arity(1);
+        parent_dag.captures.push(Captured::Local(0));
+        parent_dag.constants.push(mut_dag);
+        parent_dag.emit(Opcode::Return);
+        parent_dag.emit_u16(0);
+        let mut dag_ops = 0usize;
+        let dag_mut = parent_dag
+            .mutated_captures_budgeted(&mut dag_ops, 10_000)
+            .expect("shared HostFn DAG must deduplicate via heap_identity");
+        assert_eq!(dag_mut, alloc::vec![true]);
+        assert!(dag_ops < 1_000, "expected O(depth) scan_ops, got {}", dag_ops);
+
+        // 4. `fuse_superinstructions` fuses a `Data::Lambda` inside a curried HostFn and preserves
+        //    the original handle id when no nested lambda changes.
+        let mut fusable = Lambda::with_arity(1);
+        fusable.decls = 2;
+        fusable.emit(Opcode::Del);
+        fusable.emit(Opcode::Load);
+        fusable.emit_u16(0);
+        fusable.emit(Opcode::Load);
+        fusable.emit_u16(1);
+        fusable.emit(Opcode::Add);
+        fusable.emit(Opcode::Return);
+        fusable.emit_u16(2);
+        assert!(!fusable.has_vm_superinstructions());
+
+        let hf_fusable = base_hf
+            .invoke(Data::Lambda(Arc::new(fusable)))
+            .expect("partial apply fusable lambda");
+        let mut root_fuse = Lambda::empty();
+        root_fuse.constants.push(hf_fusable);
+        root_fuse.emit(Opcode::Con);
+        root_fuse.emit_u16(0);
+        root_fuse.fuse_superinstructions();
+
+        let fused_id = match &root_fuse.constants[0] {
+            Data::HostFn(hf) => {
+                match hf.captured_args().first() {
+                    Some(Data::Lambda(l)) => {
+                        assert!(
+                            l.has_vm_superinstructions(),
+                            "nested lambda inside curried HostFn must be fused"
+                        );
+                    }
+                    other => panic!("expected fused Data::Lambda, got {:?}", other),
+                }
+                hf.id()
+            }
+            other => panic!("expected Data::HostFn, got {:?}", other),
+        };
+        // Running fusion again when nothing changes must keep the same HostFnHandle id.
+        root_fuse.fuse_superinstructions();
+        let second_id = match &root_fuse.constants[0] {
+            Data::HostFn(hf) => hf.id(),
+            other => panic!("expected Data::HostFn, got {:?}", other),
+        };
+        assert_eq!(fused_id, second_id);
     }
 }

@@ -82,11 +82,11 @@ upsert-host = incoming hosts -> do
     end
 end
 
-drain-available = (queue, hosts, limit, acc-count) -> if limit <= 0 do
+drain-available = queue hosts limit acc-count -> if limit <= 0 do
     (hosts, acc-count)
 else
     match try-recv queue do
-        | Some ev -> drain-available (queue, upsert-host ev hosts, limit - 1, acc-count + 1)
+        | Some ev -> drain-available queue (upsert-host ev hosts) (limit - 1) (acc-count + 1)
         | None -> (hosts, acc-count)
     end
 end
@@ -155,7 +155,7 @@ run-fleet-tui-with-queue = no-color initial-hosts queue on-tick -> with-tui (-> 
             | Ev-Resize (new-cols, new-rows) -> Some (Tui-Model { ..model, cols = new-cols, rows = new-rows })
             | Ev-Timeout -> do
                 on-tick ()
-                (next-hosts, added) = drain-available (queue, model.hosts, 16, 0)
+                (next-hosts, added) = drain-available queue model.hosts 16 0
                 Some (Tui-Model {
                     ..model,
                     hosts = next-hosts,

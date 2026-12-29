@@ -102,6 +102,8 @@ When deriving directly against the `kikkoscript` crate, omit `#[inject(crate = .
 
 Bundle pure deterministic helpers, constants, and opaque `Send + Sync` handles into a [`HostModule`](../crates/kikkoscript/src/host/module.rs). Scripts access them as a first-class record (`vault.normalize-key "API_Token"`).
 
+`with_fn` and `with_impure_fn` (on both `Host` and `HostModule`) accept any 0-to-6-argument Rust closure via `IntoHostFn`: multi-argument Rust closures automatically expose curried KikkoScript arrow types (`A -> B -> R`) that support partial application and pipeline composition, and closures may return either an infallible `HostReturn` value directly (`R`) or `Result<R, String>`:
+
 ```rust
 use kikkoscript::{Data, Host, HostModule, UserDataHandle};
 use std::sync::Arc;
@@ -112,10 +114,18 @@ pub struct VaultClient {
 
 pub fn vault_module(client: VaultClient) -> HostModule {
     HostModule::new("vault")
-        // Pure, referentially transparent callback:
+        // Pure, referentially transparent infallible callback:
         // zero effect-suspension overhead and safe inside `std.par` / `Host::par_call`.
-        .with_fn("normalize-key", |raw: String| -> Result<String, String> {
-            Ok(raw.trim().to_ascii_lowercase().replace('_', "-"))
+        .with_fn("normalize-key", |raw: String| -> String {
+            raw.trim().to_ascii_lowercase().replace('_', "-")
+        })
+        // Multi-argument curried callback (`String -> String -> Result[String, String]`):
+        // scripts can call `vault.prefix-key "prod" k` or partially apply `map (vault.prefix-key "prod") keys`.
+        .with_fn("prefix-key", |env: String, key: String| -> Result<String, String> {
+            if env.is_empty() {
+                return Err("environment prefix must not be empty".to_string());
+            }
+            Ok(format!("{env}/{key}"))
         })
         // Explicitly mark stateful or non-deterministic callbacks as impure so
         // `std.par` and `Host::par_call` refuse to execute them on worker threads.

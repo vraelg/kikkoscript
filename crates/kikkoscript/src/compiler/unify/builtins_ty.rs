@@ -544,6 +544,25 @@ impl Unifier {
             Builtin::Ed25519Verify => {
                 curried_fn(self, vec![Ty::Bytes, Ty::Bytes, Ty::Bytes], Ty::Bool, None)
             }
+            Builtin::HmacSha256Secret | Builtin::HmacSha512Secret => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                curried_fn(self, vec![sec, Ty::Bytes], Ty::Bytes, None)
+            }
+            Builtin::Blake2bKeyedSecret => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                curried_fn(self, vec![Ty::Int, sec, Ty::Bytes], res, None)
+            }
+            Builtin::Blake3KeyedSecret => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                curried_fn(self, vec![sec, Ty::Bytes], res, None)
+            }
+            Builtin::Blake3DeriveKeySecret => {
+                let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());
+                let res = self.result_ty(sec.clone(), Ty::String);
+                curried_fn(self, vec![Ty::String, sec], res, None)
+            }
             Builtin::F64Zeros => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
@@ -937,6 +956,15 @@ impl Unifier {
             Builtin::KeywordNs => {
                 let opt_str = self.option_ty(Ty::String);
                 pure_fn(self, Ty::Keyword, opt_str)
+            }
+            Builtin::KeywordFrom => {
+                let opt_str = self.option_ty(Ty::String);
+                let res_kw = self.result_ty(Ty::Keyword, Ty::String);
+                curried_fn(self, vec![opt_str, Ty::String], res_kw, None)
+            }
+            Builtin::KeywordQualify => {
+                let res_kw = self.result_ty(Ty::Keyword, Ty::String);
+                curried_fn(self, vec![Ty::Keyword, Ty::Keyword], res_kw, None)
             }
             Builtin::InvokeRestart => {
                 let arg = self.fresh_ty_var(VarKind::Any);

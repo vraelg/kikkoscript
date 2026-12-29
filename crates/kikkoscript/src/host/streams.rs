@@ -122,7 +122,26 @@ impl<'a> Host<'a> {
             crate::common::effect::READ_PASSWORD_EFFECT_ID,
             move |ReadPassword(prompt)| Ok(host_os::read_password_tty(&prompt, limit)),
         )
-        .on_builtin_effect::<ReadPasswordSecret, Result<Option<crate::common::SecretBytes>, String>, _>(
+        .with_posix_read_password_secret_max_bytes(limit)
+    }
+
+    /// Grants echo-off interactive TTY secret password reading
+    /// (`Read-Password-Secret` only, backing `std.io.read-password-secret`),
+    /// leaving legacy plaintext `Read-Password` disabled so hardened hosts can
+    /// require zeroize-on-drop `Secret-Bytes` password handling. Bounded to
+    /// [`host_os::MAX_PASSWORD_BYTES`] bytes per prompt and failing closed when
+    /// stdin is not a TTY.
+    pub fn with_posix_read_password_secret(self) -> Self {
+        self.with_posix_read_password_secret_max_bytes(host_os::MAX_PASSWORD_BYTES)
+    }
+
+    /// Like [`Host::with_posix_read_password_secret`], with an explicit maximum
+    /// password length in bytes. Registers only `Read-Password-Secret`
+    /// (`EffectId(72)`), preserving `TermDriver` raw-mode suspension/resume
+    /// parity while keeping legacy plaintext `Read-Password` disabled.
+    pub fn with_posix_read_password_secret_max_bytes(self, max_bytes: usize) -> Self {
+        let limit = host_os::clamp_safe_io_bytes(max_bytes);
+        self.on_builtin_effect::<ReadPasswordSecret, Result<Option<crate::common::SecretBytes>, String>, _>(
             crate::common::effect::READ_PASSWORD_SECRET_EFFECT_ID,
             move |ReadPasswordSecret(prompt)| Ok(host_os::read_password_secret_tty(&prompt, limit)),
         )

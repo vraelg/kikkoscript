@@ -74,13 +74,13 @@ std = mod do
         ;;; keys become `II-Str` map keys).
         from-json :: Json -> II
         from-json = val -> do
-            convert-list = (rem, acc) -> match rem do
+            convert-list = rem acc -> match rem do
                 | [] -> list-reverse acc
-                | [x, ..more] -> convert-list (more, [from-json x, ..acc])
+                | [x, ..more] -> convert-list more [from-json x, ..acc]
             end
-            convert-obj = (rem, acc) -> match rem do
+            convert-obj = rem acc -> match rem do
                 | [] -> acc
-                | [(k, v), ..more] -> convert-obj (more, map-assoc (II-Str k) (from-json v) acc)
+                | [(k, v), ..more] -> convert-obj more (map-assoc (II-Str k) (from-json v) acc)
             end
             match val do
                 | Json-Null -> II-None
@@ -88,8 +88,8 @@ std = mod do
                 | Json-Int n -> II-Int n
                 | Json-Num f -> II-Float f
                 | Json-Str s -> II-Str s
-                | Json-Arr xs -> II-List (convert-list (xs, []))
-                | Json-Obj m -> II-Map (convert-obj (map-entries m, {}))
+                | Json-Arr xs -> II-List (convert-list xs [])
+                | Json-Obj m -> II-Map (convert-obj (map-entries m) {})
             end
         end
 
@@ -99,18 +99,18 @@ std = mod do
         ;;; `II-Record`, `II-Some`, `II-Tag`).
         to-json :: II -> Result[Json, String]
         to-json = val -> do
-            convert-list = (rem, acc) -> match rem do
+            convert-list = rem acc -> match rem do
                 | [] -> Ok (list-reverse acc)
                 | [x, ..more] -> match to-json x do
-                    | Ok jx -> convert-list (more, [jx, ..acc])
+                    | Ok jx -> convert-list more [jx, ..acc]
                     | Err e -> Err e
                 end
             end
-            convert-map = (rem, acc) -> match rem do
+            convert-map = rem acc -> match rem do
                 | [] -> Ok acc
                 | [(k, v), ..more] -> match k do
                     | II-Str ks -> match to-json v do
-                        | Ok jv -> convert-map (more, map-assoc ks jv acc)
+                        | Ok jv -> convert-map more (map-assoc ks jv acc)
                         | Err e -> Err e
                     end
                     | _ -> Err "Cannot convert II-Map with non-string key to JSON object"
@@ -127,11 +127,11 @@ std = mod do
                         Err "Cannot convert non-finite II-Float to JSON"
                     end
                 | II-Str s -> Ok (Json-Str s)
-                | II-List xs -> match convert-list (xs, []) do
+                | II-List xs -> match convert-list xs [] do
                     | Ok jxs -> Ok (Json-Arr jxs)
                     | Err e -> Err e
                 end
-                | II-Map m -> match convert-map (map-entries m, {}) do
+                | II-Map m -> match convert-map (map-entries m) {} do
                     | Ok jm -> Ok (Json-Obj jm)
                     | Err e -> Err e
                 end
@@ -145,70 +145,70 @@ std = mod do
             end
         end
 
-        resolve-inner = (strict, handlers, val) -> do
-            resolve-list = (rem, acc) -> match rem do
+        resolve-inner = strict handlers val -> do
+            resolve-list = rem acc -> match rem do
                 | [] -> Ok (list-reverse acc)
-                | [x, ..more] -> match resolve-inner (strict, handlers, x) do
-                    | Ok rx -> resolve-list (more, [rx, ..acc])
+                | [x, ..more] -> match resolve-inner strict handlers x do
+                    | Ok rx -> resolve-list more [rx, ..acc]
                     | Err e -> Err e
                 end
             end
-            resolve-set = (rem, acc) -> match rem do
+            resolve-set = rem acc -> match rem do
                 | [] -> Ok acc
-                | [x, ..more] -> match resolve-inner (strict, handlers, x) do
+                | [x, ..more] -> match resolve-inner strict handlers x do
                     | Ok rx ->
                         if set-has rx acc do
                             Err "Duplicate element in set after tag resolution"
                         else
-                            resolve-set (more, set-conj rx acc)
+                            resolve-set more (set-conj rx acc)
                         end
                     | Err e -> Err e
                 end
             end
-            resolve-map = (rem, acc) -> match rem do
+            resolve-map = rem acc -> match rem do
                 | [] -> Ok acc
-                | [(k, v), ..more] -> match resolve-inner (strict, handlers, k) do
+                | [(k, v), ..more] -> match resolve-inner strict handlers k do
                     | Err e -> Err e
                     | Ok rk ->
                         if map-has rk acc do
                             Err "Duplicate key in map after tag resolution"
                         else
-                            match resolve-inner (strict, handlers, v) do
+                            match resolve-inner strict handlers v do
                                 | Err e -> Err e
-                                | Ok rv -> resolve-map (more, map-assoc rk rv acc)
+                                | Ok rv -> resolve-map more (map-assoc rk rv acc)
                             end
                         end
                 end
             end
-            resolve-fields = (rem, acc) -> match rem do
+            resolve-fields = rem acc -> match rem do
                 | [] -> Ok acc
-                | [(k, v), ..more] -> match resolve-inner (strict, handlers, v) do
+                | [(k, v), ..more] -> match resolve-inner strict handlers v do
                     | Err e -> Err e
-                    | Ok rv -> resolve-fields (more, map-assoc k rv acc)
+                    | Ok rv -> resolve-fields more (map-assoc k rv acc)
                 end
             end
             match val do
-                | II-List xs -> match resolve-list (xs, []) do
+                | II-List xs -> match resolve-list xs [] do
                     | Ok rxs -> Ok (II-List rxs)
                     | Err e -> Err e
                 end
-                | II-Set s -> match resolve-set (set-to-list s, #{}) do
+                | II-Set s -> match resolve-set (set-to-list s) #{} do
                     | Ok rs -> Ok (II-Set rs)
                     | Err e -> Err e
                 end
-                | II-Map m -> match resolve-map (map-entries m, {}) do
+                | II-Map m -> match resolve-map (map-entries m) {} do
                     | Ok rm -> Ok (II-Map rm)
                     | Err e -> Err e
                 end
-                | II-Record (name, fields) -> match resolve-fields (map-entries fields, {}) do
+                | II-Record (name, fields) -> match resolve-fields (map-entries fields) {} do
                     | Ok rf -> Ok (II-Record (name, rf))
                     | Err e -> Err e
                 end
-                | II-Some inner -> match resolve-inner (strict, handlers, inner) do
+                | II-Some inner -> match resolve-inner strict handlers inner do
                     | Ok ri -> Ok (II-Some ri)
                     | Err e -> Err e
                 end
-                | II-Tag (tag, inner) -> match resolve-inner (strict, handlers, inner) do
+                | II-Tag (tag, inner) -> match resolve-inner strict handlers inner do
                     | Err e -> Err e
                     | Ok ri -> match map-get tag handlers do
                         | Some f -> f ri
@@ -227,12 +227,12 @@ std = mod do
         ;;; Recursively transforms matching `II-Tag` nodes bottom-up through
         ;;; script-provided tag handlers, leaving unregistered tags intact.
         resolve-tags :: Map[String, II -> Result[II, String]] -> II -> Result[II, String]
-        resolve-tags = handlers val -> resolve-inner (false, handlers, val)
+        resolve-tags = handlers val -> resolve-inner false handlers val
 
         ;;; Recursively transforms `II-Tag` nodes bottom-up through `handlers`,
         ;;; rejecting any unknown tag other than built-in `#inst` and `#uuid`.
         resolve-tags-strict :: Map[String, II -> Result[II, String]] -> II -> Result[II, String]
-        resolve-tags-strict = handlers val -> resolve-inner (true, handlers, val)
+        resolve-tags-strict = handlers val -> resolve-inner true handlers val
 
         ;;; Parses an `.ii` document and applies script-provided tag `handlers`.
         parse-with :: Map[String, II -> Result[II, String]] -> String -> Result[II, String]
@@ -281,7 +281,7 @@ std = mod do
         ;;; (`II-Str`), and `II-List` indices (`II-Int`).
         get-in :: List[II] -> II -> Option[II]
         get-in = path val -> do
-            step = (k, cur) -> match cur do
+            step = k cur -> match cur do
                 | II-Map m -> map-get k m
                 | II-Record (_, fields) -> match k do
                     | II-Str name -> map-get name fields
@@ -293,14 +293,14 @@ std = mod do
                 end
                 | _ -> None
             end
-            go = (rem, cur) -> match rem do
+            go = rem cur -> match rem do
                 | [] -> Some cur
-                | [k, ..more] -> match step (k, cur) do
-                    | Some next -> go (more, next)
+                | [k, ..more] -> match step k cur do
+                    | Some next -> go more next
                     | None -> None
                 end
             end
-            go (path, val)
+            go path val
         end
 
         ;;; Extracts a `Bool` from `II-Bool`.

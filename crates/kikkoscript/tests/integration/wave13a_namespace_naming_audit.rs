@@ -86,6 +86,10 @@ fn wave13a_pass2_retired_stutter_and_duplicate_exports_rejected() {
         ("std.ii", "get-kw"),
         // std.grammar (1)
         ("std.grammar", "offset-to-line-col"),
+        // std.par (3 retired stutter exports)
+        ("std.par", "par-map"),
+        ("std.par", "par-filter"),
+        ("std.par", "par-flat-map"),
     ];
 
     for &(module, sym) in retired_exports {

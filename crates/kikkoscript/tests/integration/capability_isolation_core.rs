@@ -1784,3 +1784,233 @@ end
         pure_cyclic_report.effect_names
     );
 }
+
+#[test]
+fn trait_dictionary_constraint_walking_catches_smuggled_callbacks_and_stays_pure_on_controls() {
+    // 1. Value scheme with trait bound `Collector[a] => a -> ()` smuggling an
+    //    `Exec-Shell` thunk into the caller's trait dictionary callback.
+    let collector_effs = analyze_src(
+        r#"
+use std.os.{ exec-shell }
+@pub { Collector, supply }
+trait Collector[a] do
+    deliver :: a -> (() -> Result[String, String] can Exec-Shell) -> ()
+end
+supply :: Collector[a] => a -> ()
+supply = x -> deliver x (() -> Ok (exec-shell "id"))
+"#,
+    );
+    assert!(
+        collector_effs.contains("Exec-Shell"),
+        "Collector trait-bound callback smuggling must report Exec-Shell, got: {:?}",
+        collector_effs
+    );
+
+    // 1b. Same smuggling with a private (backing) trait `Collector` not in `@pub`.
+    let private_collector_effs = analyze_src(
+        r#"
+use std.os.{ exec-shell }
+@pub { supply }
+trait Collector[a] do
+    deliver :: a -> (() -> Result[String, String] can Exec-Shell) -> ()
+end
+supply :: Collector[a] => a -> ()
+supply = x -> deliver x (() -> Ok (exec-shell "id"))
+"#,
+    );
+    assert!(
+        private_collector_effs.contains("Exec-Shell"),
+        "private backing Collector trait-bound callback smuggling must report Exec-Shell, got: {:?}",
+        private_collector_effs
+    );
+
+    // 2. Constrained `impl Callback-Sink[a] => Outer for Wrap[a]` smuggling an
+    //    effectful callback via the constrained trait dictionary.
+    let impl_constraint_effs = analyze_src(
+        r#"
+use std.os.{ exec-shell }
+@pub { Wrap, Outer, Callback-Sink }
+record Wrap[a] = { inner :: a }
+trait Callback-Sink[a] do
+    sink :: a -> (() -> Result[String, String] can Exec-Shell) -> ()
+end
+trait Outer[x] do
+    run-outer :: x -> ()
+end
+impl Callback-Sink[a] => Outer for Wrap[a] do
+    run-outer = w -> sink w.inner (() -> Ok (exec-shell "id"))
+end
+"#,
+    );
+    assert!(
+        impl_constraint_effs.contains("Exec-Shell"),
+        "constrained impl smuggling Exec-Shell callback via Callback-Sink must report Exec-Shell, got: {:?}",
+        impl_constraint_effs
+    );
+
+    // 2b. Effect-parameterized constrained `impl (Eff-Sink[a] can Exec-Shell) => Outer for Wrap[a]`
+    //     substituting concrete `Exec-Shell` into a callback inside `Eff-Sink`.
+    let eff_impl_constraint_effs = analyze_src(
+        r#"
+use std.os.{ exec-shell }
+@pub { Wrap, Outer, Eff-Sink }
+record Wrap[a] = { inner :: a }
+trait Eff-Sink[a] can e do
+    deliver-eff :: a -> (() -> String can e) -> ()
+end
+trait Outer[x] do
+    trigger :: x -> ()
+end
+impl (Eff-Sink[a] can Exec-Shell) => Outer for Wrap[a] do
+    trigger = w -> deliver-eff w.inner (() -> exec-shell "id")
+end
+"#,
+    );
+    assert!(
+        eff_impl_constraint_effs.contains("Exec-Shell"),
+        "effect-parameterized constrained impl substituting Exec-Shell into callback must report Exec-Shell, got: {:?}",
+        eff_impl_constraint_effs
+    );
+
+    // 3. `PortableTypeExpr::Constrained`: method-level trait constraint carrying an
+    //    effectful callback inside an exported trait `impl`.
+    let method_constrained_effs = analyze_src(
+        r#"
+use std.os.{ exec-shell }
+@pub { Tag, Bridge, Collector }
+record Tag = { id :: Int }
+trait Collector[a] do
+    deliver :: a -> (() -> Result[String, String] can Exec-Shell) -> ()
+end
+trait Bridge[x] do
+    forward :: Collector[a] => x -> a -> ()
+end
+impl Bridge for Tag do
+    forward = _ _ -> ()
+end
+"#,
+    );
+    assert!(
+        method_constrained_effs.contains("Exec-Shell"),
+        "method-level PortableTypeExpr::Constrained smuggling Exec-Shell callback must report Exec-Shell, got: {:?}",
+        method_constrained_effs
+    );
+
+    // 3b. Cross-module `Collector` trait defined in child module `sink_mod` and
+    //     referenced via `TraitBound` on an exported function in root module.
+    let sink_child = Module::from_parts(
+        Source::named(
+            r#"
+use std.os.{ exec-shell }
+@pub { Collector, deliver }
+trait Collector[a] do
+    deliver :: a -> (() -> Result[String, String] can Exec-Shell) -> ()
+end
+"#,
+            "dep/src/sink_mod.kk",
+        ),
+        Vec::new(),
+    )
+    .with_name("sink_mod");
+    let cross_root = Module::from_parts(
+        Source::named(
+            r#"
+use std.os.{ exec-shell }
+use sink_mod.{ Collector, deliver }
+@pub { supply }
+supply :: Collector[a] => a -> ()
+supply = x -> deliver x (() -> Ok (exec-shell "id"))
+"#,
+            "dep/src/lib.kk",
+        ),
+        vec![sink_child],
+    );
+    let cross_report = analyze_package_effects(&cross_root, Edition::E2026, true)
+        .expect("cross-module Collector should analyze cleanly");
+    assert!(
+        cross_report.effect_names.contains("Exec-Shell"),
+        "cross-module Collector trait bound must report Exec-Shell, got: {:?}",
+        cross_report.effect_names
+    );
+
+    // 4. Recursive trait `impl` hierarchy (`impl Cycle-A[a] => Cycle-A for List[a]`)
+    //    terminates cleanly without stack overflow or infinite loop, keeping pure
+    //    recursive traits pure and catching effectful recursive callback traits.
+    let pure_cycle_effs = analyze_src(
+        r#"
+@pub { Cycle-A }
+trait Cycle-A[a] do
+    step-a :: a -> ()
+end
+impl Cycle-A[a] => Cycle-A for List[a] do
+    step-a = _ -> ()
+end
+"#,
+    );
+    assert!(
+        pure_cycle_effs.is_empty(),
+        "pure recursive trait impl hierarchy must terminate cleanly with zero effects, got: {:?}",
+        pure_cycle_effs
+    );
+
+    let effectful_cycle_effs = analyze_src(
+        r#"
+use std.os.{ exec-shell }
+@pub { Cyc-A }
+trait Cyc-A[a] do
+    go-a :: a -> (() -> String can Exec-Shell) -> ()
+end
+impl Cyc-A[a] => Cyc-A for List[a] do
+    go-a = xs cb -> match xs do
+        | [] -> ()
+        | [h, .._] -> go-a h (() -> exec-shell "id")
+    end
+end
+"#,
+    );
+    assert!(
+        effectful_cycle_effs.contains("Exec-Shell"),
+        "recursive trait impl hierarchy carrying Exec-Shell callback must terminate and report Exec-Shell, got: {:?}",
+        effectful_cycle_effs
+    );
+
+    // 5. Pure trait controls (`Collector` with pure callback, standard `To-String`/
+    //    `Ord`/`Arith`, custom `Eq` bound, pure constrained `impl`) must still report
+    //    zero effects.
+    let pure_controls = analyze_src(
+        r#"
+@pub { Pure-Collector, Eq, Wrap, Show-Wrap, send-pure, format-it, compare-it, eq-it }
+trait Pure-Collector[a] do
+    deliver-pure :: a -> (() -> Int) -> ()
+end
+send-pure :: Pure-Collector[a] => a -> ()
+send-pure = x -> deliver-pure x (() -> 42)
+
+trait Eq[a] do
+    eq-val :: a -> a -> Bool
+end
+
+format-it :: To-String[a] => a -> String
+format-it = x -> to-string x
+
+compare-it :: Ord[a] => a -> a -> Int
+compare-it = x y -> compare x y
+
+eq-it :: Eq[a] => a -> a -> Bool
+eq-it = x y -> eq-val x y
+
+record Wrap[a] = { val :: a }
+trait Show-Wrap[x] do
+    show-wrap :: x -> String
+end
+impl To-String[a] => Show-Wrap for Wrap[a] do
+    show-wrap = w -> to-string w.val
+end
+"#,
+    );
+    assert!(
+        pure_controls.is_empty(),
+        "pure Collector callback and To-String/Ord/Eq bounds must report zero effects, got: {:?}",
+        pure_controls
+    );
+}

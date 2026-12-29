@@ -198,7 +198,7 @@ end
 
 ;; 4. Raw non-UTF-8 stdin pipes cleanly through allowlisted binary.
 raw = bytes-from-list [255, 0, 128, 1]
-cat-ok = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = raw }})) do
+cat-ok = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = Stdin-Bytes raw }})) do
     Ok out -> out.exit-code == 0 and sha256-hex out.stdout == sha256-hex raw
     Err _ -> false
 end
@@ -498,8 +498,6 @@ remote = { git = "https://example.invalid/repo.git", rev = "0123456789abcdef0123
 #[cfg(unix)]
 #[test]
 fn allow_mktemp_sandbox_and_cli_flag_injection_defenses() {
-    use std::os::unix::fs::MetadataExt;
-
     let base = audit_dir("mktemp_sandbox_flags");
     let mk_base = base.join("mkbase");
     let ro = base.join("ro");
@@ -507,15 +505,18 @@ fn allow_mktemp_sandbox_and_cli_flag_injection_defenses() {
     fs::create_dir_all(&ro).unwrap();
     fs::write(ro.join("ok.txt"), "hello").unwrap();
 
-    // 1. `--allow-mktemp` creates atomic `0o700` dir on disk and rejects `../escape`.
+    // 1. `--allow-mktemp` creates atomic `0o700` dir on disk, rejects `../escape`,
+    //    and cleans up remaining live temp dirs when `Host` drops on exit.
     let mk_script = base.join("mk.kk");
     fs::write(
         &mk_script,
         r#"
-use std.os.{ mktemp-dir, dir-write-bytes }
+use std.os.{ mktemp-dir, dir-write-bytes, dir-lstat }
 assert-eq (is-err (mktemp-dir "../escape")) true
 match (mktemp-dir "kikko-audit") do
     Ok s -> do
+        st = unwrap (dir-lstat s.dir ".")
+        assert-eq st.mode 0o700
         assert-eq (is-ok (dir-write-bytes s.dir "ok.bin" (bytes-from-str "hi"))) true
         s.path
     end
@@ -532,7 +533,11 @@ end
     assert!(out.status.success(), "mk.kk failed: {}", combined_output(&out));
     let created = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert!(Path::new(&created).starts_with(fs::canonicalize(&mk_base).unwrap()));
-    assert_eq!(fs::symlink_metadata(&created).unwrap().mode() & 0o7777, 0o700);
+    assert!(
+        !Path::new(&created).exists(),
+        "Host::drop must clean up unremoved mktemp-dir `{}` on process exit",
+        created
+    );
 
     // 2. `--sandbox` blocks user macros and caps infinite recursion while preserving `--ro-dir`.
     let macro_script = base.join("macro.kk");

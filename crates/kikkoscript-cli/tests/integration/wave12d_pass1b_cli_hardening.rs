@@ -479,11 +479,11 @@ use std.io.{{ println }}
 use std.os.{{ exec-proc, default-proc }}
 
 raw = bytes-from-str "ok"
-ambient = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat_bin}"], stdin = raw }}) do
+ambient = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat_bin}"], stdin = Stdin-Bytes raw }}) do
     | Ok p -> p.exit-code == 0 and bytes-to-str p.stdout == Ok "ok"
     | Err _ -> false
 end
-explicit-mk = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat_bin}"], cwd = Some (Cwd-Path "{mk_dir}"), stdin = raw }}) do
+explicit-mk = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat_bin}"], cwd = Some (Cwd-Path "{mk_dir}"), stdin = Stdin-Bytes raw }}) do
     | Err (Proc-Denied _) -> true
     | _ -> false
 end
@@ -1076,9 +1076,9 @@ max-frames = 20
         r#"
 use std.io.{ println }
 use std.os.{ args, dir-cap, dir-read-file, mktemp-dir }
-use std.par.{ par-map }
+use std.par as par
 
-nums = par-map (x -> x * 2) [1, 2, 3]
+nums = par.map (x -> x * 2) [1, 2, 3]
 stage-text = match dir-cap "stage" do
     | Ok d -> ok-unwrap (dir-read-file d "data.txt")
     | Err _ -> "no-stage"

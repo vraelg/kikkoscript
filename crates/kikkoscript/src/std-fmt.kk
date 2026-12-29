@@ -137,24 +137,24 @@ std = mod do
                         | [] -> target
                     end
                 else
-                    apply-mode = (mode, g) -> match mode do
+                    apply-mode = mode g -> match mode do
                         | :upper -> str-upper g
                         | :lower -> str-lower g
                         | _ -> g
                     end
-                    go = (ts, rs, last-mode, acc) -> match (ts, rs) do
+                    go = ts rs last-mode acc -> match (ts, rs) do
                         | (_, []) -> str-concat acc
-                        | ([], [rg, ..r-more]) -> go ([], r-more, last-mode, [..acc, apply-mode (last-mode, rg)])
+                        | ([], [rg, ..r-more]) -> go [] r-more last-mode [..acc, apply-mode last-mode rg]
                         | ([tg, ..t-more], [rg, ..r-more]) ->
                             if is-upper tg do
-                                go (t-more, r-more, :upper, [..acc, str-upper rg])
+                                go t-more r-more :upper [..acc, str-upper rg]
                             else if is-lower tg do
-                                go (t-more, r-more, :lower, [..acc, str-lower rg])
+                                go t-more r-more :lower [..acc, str-lower rg]
                             else
-                                go (t-more, r-more, last-mode, [..acc, rg])
+                                go t-more r-more last-mode [..acc, rg]
                             end
                     end
-                    go (t-gs, r-gs, :none, [])
+                    go t-gs r-gs :none []
                 end
             end
         end

@@ -289,6 +289,7 @@ pub(crate) struct TempDirMeta {
     pub(crate) parent_dev_ino: Option<(u64, u64)>,
     pub(crate) revoked: Arc<AtomicBool>,
     pub(crate) host_counter: Arc<AtomicUsize>,
+    pub(crate) counter_released: AtomicBool,
 }
 
 /// Opaque jailed directory capability handle stored inside [`UserDataHandle`].
@@ -360,6 +361,7 @@ impl JailedDirCap {
             parent_dev_ino,
             revoked: Arc::clone(&revoked),
             host_counter,
+            counter_released: AtomicBool::new(false),
         });
         JailedDirCap {
             root,
@@ -2111,6 +2113,155 @@ const MAX_REMOVE_ALL_DEPTH: usize = 64;
 /// Maximum cumulative relative path bytes tracked on the removal stack (16 MiB).
 const MAX_REMOVE_ALL_PATH_BYTES: usize = 16 * 1024 * 1024;
 
+/// Restores owner `rwx` (`0o700`) permissions on a verified real non-symlink
+/// directory strictly inside `(root, root_dev_ino)` during temporary-directory
+/// teardown so read-only subdirectories (e.g. `0o500` or `0o000`) can be
+/// enumerated and removed cleanly without following symlinks.
+fn restore_dir_0700_jailed(
+    root: &Path,
+    root_dev_ino: Option<(u64, u64)>,
+    target: &Path,
+    pre_meta: &fs::Metadata,
+    label: &str,
+) -> Result<(), String> {
+    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        if (pre_meta.permissions().mode() & 0o700) == 0o700 {
+            return Ok(());
+        }
+        let pre_dev = pre_meta.dev();
+        let pre_ino = pre_meta.ino();
+        let perms = fs::Permissions::from_mode(0o700);
+        let flags = platform_o_nofollow() | platform_o_nonblock();
+        match OpenOptions::new().read(true).custom_flags(flags).open(target) {
+            Ok(dir_fd) => {
+                let fd_meta = dir_fd
+                    .metadata()
+                    .map_err(|err| format!("Unable to inspect '{}' for teardown: {}", label, err))?;
+                if !fd_meta.is_dir() || fd_meta.dev() != pre_dev || fd_meta.ino() != pre_ino {
+                    return Err(format!(
+                        "Access denied: '{}' changed concurrently during teardown",
+                        label
+                    ));
+                }
+                dir_fd
+                    .set_permissions(perms)
+                    .map_err(|err| format!("Unable to restore 0700 on '{}': {}", label, err))
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let recheck_root = if label == "." {
+                    let r = verify_jailed_root_pinned(root, root_dev_ino)?;
+                    if r != target {
+                        return Err(format!(
+                            "Access denied: '{}' changed concurrently during teardown",
+                            label
+                        ));
+                    }
+                    r
+                } else {
+                    let (recheck_root, recheck_target, _) =
+                        resolve_jailed_target_pinned(root, root_dev_ino, label, true)?;
+                    if recheck_target != target {
+                        return Err(format!(
+                            "Access denied: '{}' changed concurrently during teardown",
+                            label
+                        ));
+                    }
+                    let parent = target
+                        .parent()
+                        .ok_or_else(|| format!("Invalid teardown target '{}'", label))?;
+                    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+                        format!(
+                            "Unable to verify parent of '{}' for teardown: {}",
+                            label, e
+                        )
+                    })?;
+                    if !canon_parent.starts_with(&recheck_root) {
+                        return Err(format!("Access denied: '{}' escapes sandbox root", label));
+                    }
+                    recheck_root
+                };
+                let lmeta = fs::symlink_metadata(target)
+                    .map_err(|e| format!("Unable to inspect '{}' for teardown: {}", label, e))?;
+                if lmeta.file_type().is_symlink()
+                    || !lmeta.file_type().is_dir()
+                    || lmeta.dev() != pre_dev
+                    || lmeta.ino() != pre_ino
+                    || !target.starts_with(&recheck_root)
+                {
+                    return Err(format!(
+                        "Access denied: '{}' changed concurrently during teardown",
+                        label
+                    ));
+                }
+                fs::set_permissions(target, perms)
+                    .map_err(|e| format!("Unable to restore 0700 on '{}': {}", label, e))?;
+                let after_root = verify_jailed_root_pinned(root, root_dev_ino)?;
+                let post_meta = fs::symlink_metadata(target).map_err(|e| {
+                    format!(
+                        "Unable to verify '{}' after restoring teardown permissions: {}",
+                        label, e
+                    )
+                })?;
+                if after_root != recheck_root
+                    || post_meta.file_type().is_symlink()
+                    || !post_meta.file_type().is_dir()
+                    || post_meta.dev() != pre_dev
+                    || post_meta.ino() != pre_ino
+                {
+                    return Err(format!(
+                        "Access denied: '{}' changed concurrently during teardown",
+                        label
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) => Err(format!(
+                "Unable to open '{}' to restore teardown permissions: {}",
+                label, err
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, root_dev_ino, label);
+        let mut perms = pre_meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            fs::set_permissions(target, perms)
+                .map_err(|err| format!("Unable to clear readonly on '{}': {}", label, err))?;
+        }
+        Ok(())
+    }
+}
+
+/// Decrements a temporary directory's host quota counter at most once across
+/// explicit `dir-remove-temp` and `Host` drop cleanup.
+fn release_temp_host_counter_once(meta: &TempDirMeta) {
+    if meta
+        .counter_released
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let mut cur = meta.host_counter.load(Ordering::Acquire);
+        while cur > 0 {
+            match meta.host_counter.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 /// Bounded iterative non-symlink-following recursive removal of one or more
 /// relative subpaths strictly inside `(root, root_dev_ino)`, checking both
 /// entry count and cumulative path-byte caps BEFORE pushing each child onto the
@@ -2122,6 +2273,7 @@ fn remove_subpaths_jailed_with_limits(
     max_entries: usize,
     max_depth: usize,
     max_path_bytes: usize,
+    restore_dir_perms: bool,
 ) -> Result<(), String> {
     let mut discovered: usize = 0;
     let mut cumulative_path_bytes: usize = 0;
@@ -2153,11 +2305,24 @@ fn remove_subpaths_jailed_with_limits(
         let meta = fs::symlink_metadata(&path)
             .map_err(|err| format!("Unable to inspect '{}': {}", entry_rel, err))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            #[cfg(not(unix))]
+            if restore_dir_perms && !meta.file_type().is_symlink() {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    fs::set_permissions(&path, perms).map_err(|err| {
+                        format!("Unable to clear readonly on '{}': {}", entry_rel, err)
+                    })?;
+                }
+            }
             fs::remove_file(&path)
                 .map_err(|err| format!("Unable to remove '{}': {}", entry_rel, err))?;
             continue;
         }
         if visited {
+            if restore_dir_perms {
+                restore_dir_0700_jailed(root, root_dev_ino, &path, &meta, &entry_rel)?;
+            }
             fs::remove_dir(&path)
                 .map_err(|err| format!("Unable to remove directory '{}': {}", entry_rel, err))?;
             continue;
@@ -2167,6 +2332,9 @@ fn remove_subpaths_jailed_with_limits(
                 "Directory removal exceeded maximum nesting depth ({})",
                 max_depth
             ));
+        }
+        if restore_dir_perms {
+            restore_dir_0700_jailed(root, root_dev_ino, &path, &meta, &entry_rel)?;
         }
         stack.push((entry_rel.clone(), depth, true));
         let entries = fs::read_dir(&path)
@@ -2250,13 +2418,16 @@ fn remove_all_jailed_with_limits(
         max_entries,
         max_depth,
         max_path_bytes,
+        false,
     )
 }
 
 /// Recursively removes a host-minted temporary directory created by
 /// `Fs-Mktemp-Dir`, atomically revoking `cap` (and any attenuated sub/ro caps
-/// derived from it), verifying both parent and root `(dev, ino)` against swaps,
-/// and decrementing the host's active temp-directory quota counter once removed.
+/// derived from it), restoring `0o700` permissions on restricted subdirectories
+/// inside the jailed root, verifying both parent and root `(dev, ino)` against
+/// swaps, and decrementing the host's active temp-directory quota counter once
+/// removed without permanently bricking or leaking quota on failure.
 pub(crate) fn remove_temp_jailed(cap: &JailedDirCap) -> Result<(), String> {
     let Some(meta) = cap.temp_meta.as_ref() else {
         return Err(
@@ -2272,7 +2443,18 @@ pub(crate) fn remove_temp_jailed(cap: &JailedDirCap) -> Result<(), String> {
     }
 
     let canonical_parent = verify_jailed_root_pinned(&meta.parent, meta.parent_dev_ino)?;
-    let canonical_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+    let canonical_root = match verify_jailed_root_pinned(&cap.root, cap.root_dev_ino) {
+        Ok(r) => r,
+        Err(err) => {
+            if fs::symlink_metadata(&cap.root)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                meta.revoked.store(true, Ordering::Release);
+                release_temp_host_counter_once(meta);
+            }
+            return Err(err);
+        }
+    };
     if canonical_root == canonical_parent
         || canonical_root.parent() != Some(canonical_parent.as_path())
     {
@@ -2290,85 +2472,106 @@ pub(crate) fn remove_temp_jailed(cap: &JailedDirCap) -> Result<(), String> {
         return Err("Temporary directory capability has already been removed".to_string());
     }
 
-    // Enumerate immediate children inside `canonical_root` with entry and
-    // path-byte caps checked before pushing, then remove all descendants
-    // without following symlinks.
-    let mut top_children: Vec<String> = Vec::new();
-    let mut top_bytes: usize = 0;
-    let entries = fs::read_dir(&canonical_root)
-        .map_err(|err| format!("Unable to read temporary directory: {}", err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("Unable to read entry: {}", err))?;
-        let name = entry.file_name().into_string().map_err(|_| {
-            "Access denied: non-UTF-8 directory entry encountered while removing temporary directory"
-                .to_string()
-        })?;
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains('\0')
+    let teardown_res: Result<(), String> = (|| {
+        if let Ok(root_meta) = fs::symlink_metadata(&canonical_root) {
+            restore_dir_0700_jailed(
+                &cap.root,
+                cap.root_dev_ino,
+                &canonical_root,
+                &root_meta,
+                ".",
+            )?;
+        }
+
+        // Enumerate immediate children inside `canonical_root` with entry and
+        // path-byte caps checked before pushing, then remove all descendants
+        // without following symlinks (restoring 0o700 on restricted subdirs).
+        let mut top_children: Vec<String> = Vec::new();
+        let mut top_bytes: usize = 0;
+        let entries = fs::read_dir(&canonical_root)
+            .map_err(|err| format!("Unable to read temporary directory: {}", err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("Unable to read entry: {}", err))?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                "Access denied: non-UTF-8 directory entry encountered while removing temporary directory"
+                    .to_string()
+            })?;
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+            {
+                return Err(
+                    "Access denied: invalid directory entry name inside temporary directory"
+                        .to_string(),
+                );
+            }
+            if top_children.len().saturating_add(1) > MAX_REMOVE_ALL_ENTRIES {
+                return Err(format!(
+                    "Directory removal exceeded maximum entry limit ({})",
+                    MAX_REMOVE_ALL_ENTRIES
+                ));
+            }
+            top_bytes = top_bytes.saturating_add(name.len());
+            if top_bytes > MAX_REMOVE_ALL_PATH_BYTES {
+                return Err(format!(
+                    "Directory removal exceeded maximum path byte limit ({})",
+                    MAX_REMOVE_ALL_PATH_BYTES
+                ));
+            }
+            top_children.push(name);
+        }
+
+        if !top_children.is_empty() {
+            remove_subpaths_jailed_with_limits(
+                &cap.root,
+                cap.root_dev_ino,
+                top_children,
+                MAX_REMOVE_ALL_ENTRIES,
+                MAX_REMOVE_ALL_DEPTH,
+                MAX_REMOVE_ALL_PATH_BYTES,
+                true,
+            )?;
+        }
+
+        let recheck_parent = verify_jailed_root_pinned(&meta.parent, meta.parent_dev_ino)?;
+        let recheck_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
+        if recheck_parent != canonical_parent
+            || recheck_root != canonical_root
+            || recheck_root.parent() != Some(recheck_parent.as_path())
         {
             return Err(
-                "Access denied: invalid directory entry name inside temporary directory"
-                    .to_string(),
+                "Access denied: temporary directory identity changed concurrently".to_string(),
             );
         }
-        if top_children.len().saturating_add(1) > MAX_REMOVE_ALL_ENTRIES {
-            return Err(format!(
-                "Directory removal exceeded maximum entry limit ({})",
-                MAX_REMOVE_ALL_ENTRIES
-            ));
+
+        fs::remove_dir(&canonical_root)
+            .map_err(|err| format!("Unable to remove temporary directory: {}", err))
+    })();
+
+    match teardown_res {
+        Ok(()) => {
+            release_temp_host_counter_once(meta);
+            Ok(())
         }
-        top_bytes = top_bytes.saturating_add(name.len());
-        if top_bytes > MAX_REMOVE_ALL_PATH_BYTES {
-            return Err(format!(
-                "Directory removal exceeded maximum path byte limit ({})",
-                MAX_REMOVE_ALL_PATH_BYTES
-            ));
-        }
-        top_children.push(name);
-    }
-
-    if !top_children.is_empty() {
-        remove_subpaths_jailed_with_limits(
-            &cap.root,
-            cap.root_dev_ino,
-            top_children,
-            MAX_REMOVE_ALL_ENTRIES,
-            MAX_REMOVE_ALL_DEPTH,
-            MAX_REMOVE_ALL_PATH_BYTES,
-        )?;
-    }
-
-    let recheck_parent = verify_jailed_root_pinned(&meta.parent, meta.parent_dev_ino)?;
-    let recheck_root = verify_jailed_root_pinned(&cap.root, cap.root_dev_ino)?;
-    if recheck_parent != canonical_parent
-        || recheck_root != canonical_root
-        || recheck_root.parent() != Some(recheck_parent.as_path())
-    {
-        return Err(
-            "Access denied: temporary directory identity changed concurrently".to_string(),
-        );
-    }
-
-    fs::remove_dir(&canonical_root)
-        .map_err(|err| format!("Unable to remove temporary directory: {}", err))?;
-
-    let mut cur = meta.host_counter.load(Ordering::Acquire);
-    while cur > 0 {
-        match meta.host_counter.compare_exchange_weak(
-            cur,
-            cur - 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
+        Err(err) => {
+            if fs::symlink_metadata(&canonical_root)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                // Directory is already gone on disk: keep capability revoked and
+                // release its host quota slot so it is not permanently leaked.
+                release_temp_host_counter_once(meta);
+            } else {
+                // Directory still exists on disk: roll back revocation so the
+                // caller or `Host` drop cleanup can retry removal and reclaim
+                // the quota slot instead of permanently leaking it.
+                meta.revoked.store(false, Ordering::Release);
+            }
+            Err(err)
         }
     }
-    Ok(())
 }
 
 /// Creates a symbolic link inside a writable jailed directory without following
@@ -2695,7 +2898,7 @@ fn push_secret_byte_zeroizing(buf: &mut Vec<u8>, b: u8, max_cap: usize) {
 /// `Ok(None)` on immediate EOF, and draining any remaining bytes of an
 /// oversized line up to `\n` (bounded) before returning `Err`.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn read_password_bytes_from_reader<R: Read>(
+fn read_password_bytes_from_reader<R: Read + ?Sized>(
     reader: &mut R,
     max_bytes: usize,
     effect_name: &str,
@@ -2779,7 +2982,7 @@ fn read_password_bytes_from_reader<R: Read>(
 /// temporary staging buffer across its full capacity on both `Ok` and `Err`
 /// paths.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn read_password_line_from_reader<R: Read>(
+fn read_password_line_from_reader<R: Read + ?Sized>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>, String> {
@@ -2799,7 +3002,7 @@ fn read_password_line_from_reader<R: Read>(
 /// intermediate `String` allocation, zeroizing the temporary staging buffer
 /// across its full capacity on all exit paths.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn read_password_secret_from_reader<R: Read>(
+fn read_password_secret_from_reader<R: Read + ?Sized>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<crate::common::SecretBytes>, String> {
@@ -2851,7 +3054,7 @@ pub(crate) fn run_stty(args: &[&str]) -> Result<String, String> {
 
 fn with_echo_off_tty<T, F>(prompt: &str, effect_name: &str, read_fn: F) -> Result<T, String>
 where
-    F: FnOnce(&mut io::StdinLock<'_>) -> Result<T, String>,
+    F: FnOnce(&mut dyn Read) -> Result<T, String>,
 {
     use std::io::IsTerminal;
 
@@ -2895,9 +3098,22 @@ where
                 .map_err(|e| format!("{} prompt write error: {}", effect_name, e))?;
         }
 
+        // Duplicate fd 0 into an unbuffered `File` while holding `stdin().lock()`
+        // for serialization so password bytes read 1 byte at a time via
+        // `File::read` never enter `std::io::stdin()`'s unzeroized 8 KiB BufReader.
         let res = {
-            let mut stdin = io::stdin().lock();
-            read_fn(&mut stdin)
+            use std::os::fd::AsFd;
+            let _stdin_guard = io::stdin().lock();
+            match io::stdin().as_fd().try_clone_to_owned() {
+                Ok(owned_fd) => {
+                    let mut raw_stdin_file = fs::File::from(owned_fd);
+                    read_fn(&mut raw_stdin_file)
+                }
+                Err(err) => Err(format!(
+                    "{} unable to duplicate stdin descriptor: {}",
+                    effect_name, err
+                )),
+            }
         };
 
         {

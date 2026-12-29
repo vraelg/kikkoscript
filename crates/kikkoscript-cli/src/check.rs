@@ -10,7 +10,7 @@ use kikkoscript::{
 use crate::{
     cache::{CheckCacheEntry, PersistentCache},
     cli::CheckOpts,
-    deps::{self, ResolveOptions},
+    deps::{self, KeyBasePolicy, ResolveOptions},
     doc::{
         discover_single_file_package_context, load_workspace_member_candidates,
         select_referenced_siblings,
@@ -106,6 +106,11 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             .map_err(CheckFailure::Io)?;
     }
 
+    let key_base_policy = if opts.no_cache {
+        KeyBasePolicy::BestEffortEnv
+    } else {
+        KeyBasePolicy::Strict
+    };
     let path = &opts.path;
     let is_file = crate::manifest::classify_cli_target_path(path).map_err(CheckFailure::Io)?;
 
@@ -128,7 +133,8 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             opts.locked,
             opts.tests,
             opts.cache_dir.as_deref(),
-            !opts.no_cache,
+            key_base_policy,
+            false,
         )
         .map_err(CheckFailure::Io)?
         {
@@ -211,7 +217,7 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
             verify_lock_if_present: true,
             include_dev: false,
             cache_dir: opts.cache_dir.clone(),
-            allow_env_cache_dir: !opts.no_cache,
+            key_base_policy,
         };
 
         let mut targets: Vec<ResolvedTarget> = Vec::new();

@@ -120,15 +120,15 @@ std = mod do
             is-sorted = coll -> match coll do
                 | [] -> true
                 | [first-item, ..rest-items] -> do
-                    go = (prev, remaining) -> match remaining do
+                    go = prev remaining -> match remaining do
                         | [] -> true
                         | [next-item, ..tail] -> if spec.compare prev next-item <= 0 do
-                            go (next-item, tail)
+                            go next-item tail
                         else
                             false
                         end
                     end
-                    go (first-item, rest-items)
+                    go first-item rest-items
                 end
             end
 

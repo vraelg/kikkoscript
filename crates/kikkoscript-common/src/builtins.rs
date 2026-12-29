@@ -361,6 +361,12 @@ define_builtins! {
     /// Returns the optional namespace prefix of a `:keyword` atom as `Option String`
     /// (`keyword-ns :db/host` -> `Some "db"`, `keyword-ns :host` -> `None`).
     KeywordNs => ("keyword-ns", 1, Public),
+    /// Constructs a validated `:keyword` atom from an optional namespace and local name
+    /// (`Option[String] -> String -> Result[Keyword, String]`).
+    KeywordFrom => ("keyword-from", 2, Public),
+    /// Qualifies a keyword under a bare or dotted keyword prefix
+    /// (`Keyword -> Keyword -> Result[Keyword, String]`).
+    KeywordQualify => ("keyword-qualify", 2, Public),
     /// Internal curried helper backing `err.restart :name payload` on
     /// handler capability records (pre-bound with invoker handle).
     InvokeRestart => ("restart", 3, VmInternal),
@@ -489,6 +495,17 @@ define_builtins! {
     Blake3DeriveKey => ("blake3-derive-key", 2, Public),
     /// Strict RFC 8032 Ed25519 signature verification (`Bytes -> Bytes -> Bytes -> Bool`, pubkey-32 -> sig-64 -> msg -> Bool).
     Ed25519Verify => ("ed25519-verify", 3, Public),
+    // Zeroize-on-drop `Secret-Bytes` keyed MAC and KDF primitives
+    /// RFC 2104 HMAC-SHA256 with a zeroize-on-drop `Secret-Bytes` key (`Secret-Bytes -> Bytes -> Bytes`).
+    HmacSha256Secret => ("hmac-sha256-secret", 2, Public),
+    /// RFC 2104 HMAC-SHA512 with a zeroize-on-drop `Secret-Bytes` key (`Secret-Bytes -> Bytes -> Bytes`).
+    HmacSha512Secret => ("hmac-sha512-secret", 2, Public),
+    /// RFC 7693 keyed BLAKE2b with a zeroize-on-drop `Secret-Bytes` key (`Int -> Secret-Bytes -> Bytes -> Result[Bytes, String]`).
+    Blake2bKeyedSecret => ("blake2b-keyed-secret", 3, Public),
+    /// Official BLAKE3 keyed 32-byte MAC with a zeroize-on-drop `Secret-Bytes` key (`Secret-Bytes -> Bytes -> Result[Bytes, String]`).
+    Blake3KeyedSecret => ("blake3-keyed-secret", 2, Public),
+    /// Official BLAKE3 key derivation from zeroize-on-drop `Secret-Bytes` (`String -> Secret-Bytes -> Result[Secret-Bytes, String]`).
+    Blake3DeriveKeySecret => ("blake3-derive-key-secret", 2, Public),
 }
 
 #[cfg(test)]

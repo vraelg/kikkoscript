@@ -2974,6 +2974,39 @@ impl<'a, 'b> ActiveNominal<'a, 'b> {
     }
 }
 
+struct ActiveTrait<'b> {
+    trait_ptr: *const crate::compiler::interface::PortableTraitDef,
+    positive: bool,
+    prev: Option<&'b ActiveTrait<'b>>,
+}
+
+impl<'b> ActiveTrait<'b> {
+    fn contains(
+        &self,
+        trait_ptr: *const crate::compiler::interface::PortableTraitDef,
+        positive: bool,
+    ) -> bool {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.positive == positive && core::ptr::eq(node.trait_ptr, trait_ptr) {
+                return true;
+            }
+            cur = node.prev;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PortableEffectArg<'b> {
+    None,
+    Tags(&'b [EffectTag]),
+    Row {
+        row: &'b crate::compiler::interface::PortableEffectRow,
+        parent: &'b PortableEffectArg<'b>,
+    },
+}
+
 struct FlatHasFieldsScope<'b> {
     id: usize,
     map: BTreeMap<usize, Vec<&'b crate::compiler::interface::PortableHasFieldsConstraint>>,
@@ -2991,6 +3024,8 @@ enum PortableArgEnv<'a, 'b> {
         used: Option<&'b [core::cell::Cell<bool>]>,
         parent: &'b PortableArgEnv<'a, 'b>,
         active: Option<&'b ActiveNominal<'a, 'b>>,
+        active_traits: Option<&'b ActiveTrait<'b>>,
+        effect_arg: PortableEffectArg<'b>,
         hf_scope: Option<&'b FlatHasFieldsScope<'b>>,
     },
 }
@@ -2999,7 +3034,16 @@ enum PortableArgEnv<'a, 'b> {
 struct PortableWalkFrame<'a, 'b> {
     env: &'b PortableArgEnv<'a, 'b>,
     active: Option<&'b ActiveNominal<'a, 'b>>,
+    active_traits: Option<&'b ActiveTrait<'b>>,
+    effect_arg: PortableEffectArg<'b>,
     hf_scope: Option<&'b FlatHasFieldsScope<'b>>,
+}
+
+#[derive(Clone, Copy)]
+struct ConstrainedTraitTarget<'b> {
+    trait_name: &'b str,
+    bound_tys: &'b [Ty],
+    effect_arg: PortableEffectArg<'b>,
 }
 
 #[derive(Clone, Copy)]
@@ -3700,6 +3744,143 @@ impl<'a> EffectWalkCtx<'a> {
         Ok(())
     }
 
+    fn charge_portable_effect_arg(
+        &mut self,
+        mut arg: PortableEffectArg<'_>,
+        depth: usize,
+    ) -> Result<(), Syntax> {
+        let mut cur_depth = depth;
+        loop {
+            self.debit()?;
+            if cur_depth > MAX_EFFECT_WALK_DEPTH {
+                return Err(Syntax::error_no_note(
+                    "Package effect analysis exceeded maximum effect substitution depth",
+                ));
+            }
+            match arg {
+                PortableEffectArg::None => return Ok(()),
+                PortableEffectArg::Tags(tags) => {
+                    for tag in tags {
+                        self.debit()?;
+                        self.charge_tag(tag);
+                    }
+                    return Ok(());
+                }
+                PortableEffectArg::Row { row, parent } => {
+                    self.charge_portable_effect_row(row)?;
+                    if matches!(
+                        row.tail,
+                        crate::compiler::interface::PortableEffectTail::OpenVar(0)
+                    ) {
+                        arg = *parent;
+                        cur_depth += 1;
+                    } else {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn lookup_trait_defs(
+        &self,
+        name: &str,
+    ) -> Vec<&'a crate::compiler::interface::PortableTraitDef> {
+        if let Some(defs) = self.trait_defs.get(name) {
+            return defs.clone();
+        }
+        if let Some((_, tail)) = name.rsplit_once('.') {
+            if let Some(defs) = self.trait_defs.get(tail) {
+                return defs.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    fn walk_constrained_trait_with_tys(
+        &mut self,
+        target: ConstrainedTraitTarget<'_>,
+        active_traits: Option<&ActiveTrait<'_>>,
+        positive: bool,
+        sctx: &mut SchemeConstraintView<'a>,
+        depth: usize,
+    ) -> Result<bool, Syntax> {
+        let ConstrainedTraitTarget {
+            trait_name,
+            bound_tys,
+            effect_arg,
+        } = target;
+        self.debit()?;
+        if depth > MAX_EFFECT_WALK_DEPTH {
+            return Err(Syntax::error_no_note(
+                "Package effect analysis exceeded maximum trait constraint depth",
+            ));
+        }
+        let method_pol = !positive;
+        let matching_traits = self.lookup_trait_defs(trait_name);
+        if matching_traits.is_empty() {
+            for arg_ty in bound_tys {
+                self.walk_ty(arg_ty, None, active_traits, true, sctx, depth + 1)?;
+                self.walk_ty(arg_ty, None, active_traits, false, sctx, depth + 1)?;
+            }
+            self.charge_portable_effect_arg(effect_arg, depth + 1)?;
+            return Ok(false);
+        }
+        for trait_def in matching_traits {
+            self.debit()?;
+            let trait_ptr = core::ptr::from_ref(trait_def);
+            if active_traits.is_some_and(|node| node.contains(trait_ptr, method_pol)) {
+                for arg_ty in bound_tys {
+                    self.walk_ty(arg_ty, None, active_traits, true, sctx, depth + 1)?;
+                    self.walk_ty(arg_ty, None, active_traits, false, sctx, depth + 1)?;
+                }
+                if trait_def.has_effect_param {
+                    self.charge_portable_effect_arg(effect_arg, depth + 1)?;
+                }
+                continue;
+            }
+            if bound_tys.len() != trait_def.param_count {
+                for arg_ty in bound_tys {
+                    self.walk_ty(arg_ty, None, active_traits, true, sctx, depth + 1)?;
+                    self.walk_ty(arg_ty, None, active_traits, false, sctx, depth + 1)?;
+                }
+                self.charge_portable_effect_arg(effect_arg, depth + 1)?;
+            }
+            let env = PortableArgEnv::Tys(bound_tys);
+            let next_active_trait = ActiveTrait {
+                trait_ptr,
+                positive: method_pol,
+                prev: active_traits,
+            };
+            let base_frame = PortableWalkFrame {
+                env: &env,
+                active: None,
+                active_traits: Some(&next_active_trait),
+                effect_arg: if trait_def.has_effect_param {
+                    effect_arg
+                } else {
+                    PortableEffectArg::None
+                },
+                hf_scope: None,
+            };
+            let cfg = HasFieldsScopeConfig {
+                param_count: trait_def.param_count,
+                mark_declared_params_bidirectional: true,
+            };
+            for (_, method_ty) in &trait_def.methods {
+                self.walk_scoped_portable_expr(
+                    method_ty,
+                    base_frame,
+                    cfg,
+                    method_pol,
+                    sctx,
+                    depth + 1,
+                )?;
+            }
+        }
+        Ok(true)
+    }
+
     fn cached_param_polarities(
         &mut self,
         td: &'a PortableTypeDef,
@@ -3735,7 +3916,7 @@ impl<'a> EffectWalkCtx<'a> {
                     // subterm of the caller's `Ty` resets nominal expansion
                     // cycle state so nested instantiations like
                     // `Option[Option[T]]` are never misclassified as cycles.
-                    self.walk_ty(arg_ty, None, positive, sctx, depth + 1)?;
+                    self.walk_ty(arg_ty, None, frame.active_traits, positive, sctx, depth + 1)?;
                 }
             }
             PortableArgEnv::Exprs {
@@ -3743,6 +3924,8 @@ impl<'a> EffectWalkCtx<'a> {
                 used,
                 parent,
                 active: callsite_active,
+                active_traits: callsite_active_traits,
+                effect_arg: callsite_effect_arg,
                 hf_scope: callsite_hf,
             } => {
                 if let Some(arg_expr) = args.get(idx) {
@@ -3752,6 +3935,8 @@ impl<'a> EffectWalkCtx<'a> {
                     let caller_frame = PortableWalkFrame {
                         env: parent,
                         active: *callsite_active,
+                        active_traits: *callsite_active_traits,
+                        effect_arg: *callsite_effect_arg,
                         hf_scope: *callsite_hf,
                     };
                     self.walk_portable_expr(arg_expr, caller_frame, positive, sctx, depth + 1)?;
@@ -3811,6 +3996,8 @@ impl<'a> EffectWalkCtx<'a> {
         let frame = PortableWalkFrame {
             env: base.env,
             active: base.active,
+            active_traits: base.active_traits,
+            effect_arg: base.effect_arg,
             hf_scope: flat_scope.as_ref(),
         };
         self.walk_portable_expr(expr, frame, positive, sctx, depth)?;
@@ -3826,27 +4013,147 @@ impl<'a> EffectWalkCtx<'a> {
         sctx: &mut SchemeConstraintView<'a>,
         depth: usize,
     ) -> Result<(), Syntax> {
+        let method_pol = !positive;
         for c in constraints {
             self.debit()?;
-            for &v in &c.type_vars {
-                self.walk_portable_expr(
-                    &PortableTypeExpr::Var(v),
-                    frame,
-                    true,
-                    sctx,
-                    depth + 1,
-                )?;
-                self.walk_portable_expr(
-                    &PortableTypeExpr::Var(v),
-                    frame,
-                    false,
-                    sctx,
-                    depth + 1,
-                )?;
+            if depth > MAX_EFFECT_WALK_DEPTH {
+                return Err(Syntax::error_no_note(
+                    "Package effect analysis exceeded maximum trait constraint depth",
+                ));
             }
-            if positive {
+            let matching_traits = self.lookup_trait_defs(c.trait_name.as_str());
+            if matching_traits.is_empty() {
+                for &v in &c.type_vars {
+                    self.walk_portable_expr(
+                        &PortableTypeExpr::Var(v),
+                        frame,
+                        true,
+                        sctx,
+                        depth + 1,
+                    )?;
+                    self.walk_portable_expr(
+                        &PortableTypeExpr::Var(v),
+                        frame,
+                        false,
+                        sctx,
+                        depth + 1,
+                    )?;
+                }
                 if let Some(ref eff_row) = c.effect {
                     self.charge_portable_effect_row(eff_row)?;
+                    if matches!(
+                        eff_row.tail,
+                        crate::compiler::interface::PortableEffectTail::OpenVar(0)
+                    ) {
+                        self.charge_portable_effect_arg(frame.effect_arg, depth + 1)?;
+                    }
+                }
+                continue;
+            }
+            let arg_exprs: Vec<PortableTypeExpr> =
+                c.type_vars.iter().map(|&v| PortableTypeExpr::Var(v)).collect();
+            let parent_eff = frame.effect_arg;
+            let eff_arg = match c.effect {
+                Some(ref row) => PortableEffectArg::Row {
+                    row,
+                    parent: &parent_eff,
+                },
+                None => PortableEffectArg::None,
+            };
+            for trait_def in matching_traits {
+                self.debit()?;
+                let trait_ptr = core::ptr::from_ref(trait_def);
+                if frame
+                    .active_traits
+                    .is_some_and(|node| node.contains(trait_ptr, method_pol))
+                {
+                    for &v in &c.type_vars {
+                        self.walk_portable_expr(
+                            &PortableTypeExpr::Var(v),
+                            frame,
+                            true,
+                            sctx,
+                            depth + 1,
+                        )?;
+                        self.walk_portable_expr(
+                            &PortableTypeExpr::Var(v),
+                            frame,
+                            false,
+                            sctx,
+                            depth + 1,
+                        )?;
+                    }
+                    if trait_def.has_effect_param {
+                        self.charge_portable_effect_arg(eff_arg, depth + 1)?;
+                    }
+                    continue;
+                }
+                if arg_exprs.len() != trait_def.param_count {
+                    for &v in &c.type_vars {
+                        self.walk_portable_expr(
+                            &PortableTypeExpr::Var(v),
+                            frame,
+                            true,
+                            sctx,
+                            depth + 1,
+                        )?;
+                        self.walk_portable_expr(
+                            &PortableTypeExpr::Var(v),
+                            frame,
+                            false,
+                            sctx,
+                            depth + 1,
+                        )?;
+                    }
+                    self.charge_portable_effect_arg(eff_arg, depth + 1)?;
+                }
+                let used_flags: Vec<core::cell::Cell<bool>> = (0..arg_exprs.len())
+                    .map(|_| core::cell::Cell::new(false))
+                    .collect();
+                let child_env = PortableArgEnv::Exprs {
+                    args: &arg_exprs,
+                    used: Some(&used_flags),
+                    parent: frame.env,
+                    active: frame.active,
+                    active_traits: frame.active_traits,
+                    effect_arg: frame.effect_arg,
+                    hf_scope: frame.hf_scope,
+                };
+                let next_active_trait = ActiveTrait {
+                    trait_ptr,
+                    positive: method_pol,
+                    prev: frame.active_traits,
+                };
+                let base_frame = PortableWalkFrame {
+                    env: &child_env,
+                    active: frame.active,
+                    active_traits: Some(&next_active_trait),
+                    effect_arg: if trait_def.has_effect_param {
+                        eff_arg
+                    } else {
+                        PortableEffectArg::None
+                    },
+                    hf_scope: None,
+                };
+                let cfg = HasFieldsScopeConfig {
+                    param_count: trait_def.param_count,
+                    mark_declared_params_bidirectional: true,
+                };
+                for (_, method_ty) in &trait_def.methods {
+                    self.walk_scoped_portable_expr(
+                        method_ty,
+                        base_frame,
+                        cfg,
+                        method_pol,
+                        sctx,
+                        depth + 1,
+                    )?;
+                }
+                for (idx, a) in arg_exprs.iter().enumerate() {
+                    self.debit()?;
+                    if !used_flags[idx].replace(true) {
+                        self.walk_portable_expr_eager_side_effects(a, frame, sctx, depth + 1)?;
+                    }
                 }
             }
         }
@@ -3895,7 +4202,22 @@ impl<'a> EffectWalkCtx<'a> {
         }
         for scheme in iface.value_schemes.values() {
             let mut sctx = SchemeConstraintView::for_scheme(scheme, &mut self.steps)?;
-            self.walk_ty(&scheme.ty, None, true, &mut sctx, 0)?;
+            self.walk_ty(&scheme.ty, None, None, true, &mut sctx, 0)?;
+            for bound in &scheme.trait_bounds {
+                self.debit()?;
+                let bound_tys: Vec<Ty> = bound.ty_vars.iter().map(|&v| Ty::Var(v)).collect();
+                self.walk_constrained_trait_with_tys(
+                    ConstrainedTraitTarget {
+                        trait_name: bound.trait_name.as_str(),
+                        bound_tys: &bound_tys,
+                        effect_arg: PortableEffectArg::None,
+                    },
+                    None,
+                    true,
+                    &mut sctx,
+                    0,
+                )?;
+            }
         }
         for impl_def in &iface.trait_exports.impls {
             self.debit()?;
@@ -3904,14 +4226,10 @@ impl<'a> EffectWalkCtx<'a> {
                 self.charge_tag(tag);
             }
             let mut sctx = SchemeConstraintView::empty();
-            let matching_traits: Vec<&'a crate::compiler::interface::PortableTraitDef> = self
-                .trait_defs
-                .get(impl_def.trait_name.as_str())
-                .cloned()
-                .unwrap_or_default();
+            let matching_traits = self.lookup_trait_defs(impl_def.trait_name.as_str());
             if matching_traits.is_empty() {
-                self.walk_ty(&impl_def.target_template, None, true, &mut sctx, 0)?;
-                self.walk_ty(&impl_def.target_template, None, false, &mut sctx, 0)?;
+                self.walk_ty(&impl_def.target_template, None, None, true, &mut sctx, 0)?;
+                self.walk_ty(&impl_def.target_template, None, None, false, &mut sctx, 0)?;
             }
             for trait_def in matching_traits {
                 self.debit()?;
@@ -3921,16 +4239,37 @@ impl<'a> EffectWalkCtx<'a> {
                     n => match &impl_def.target_template {
                         Ty::Tuple(elems) if elems.len() == n => elems.as_slice(),
                         _ => {
-                            self.walk_ty(&impl_def.target_template, None, true, &mut sctx, 0)?;
-                            self.walk_ty(&impl_def.target_template, None, false, &mut sctx, 0)?;
+                            self.walk_ty(
+                                &impl_def.target_template,
+                                None,
+                                None,
+                                true,
+                                &mut sctx,
+                                0,
+                            )?;
+                            self.walk_ty(
+                                &impl_def.target_template,
+                                None,
+                                None,
+                                false,
+                                &mut sctx,
+                                0,
+                            )?;
                             &[]
                         }
                     },
                 };
                 let env = PortableArgEnv::Tys(target_args);
+                let active_impl_trait = ActiveTrait {
+                    trait_ptr: core::ptr::from_ref(trait_def),
+                    positive: true,
+                    prev: None,
+                };
                 let base_frame = PortableWalkFrame {
                     env: &env,
                     active: None,
+                    active_traits: Some(&active_impl_trait),
+                    effect_arg: PortableEffectArg::None,
                     hf_scope: None,
                 };
                 let cfg = HasFieldsScopeConfig {
@@ -3948,6 +4287,34 @@ impl<'a> EffectWalkCtx<'a> {
                     )?;
                 }
             }
+            for (c_trait_name, c_ty_param_indices, c_eff) in &impl_def.constraints {
+                self.debit()?;
+                let c_arg_tys: Vec<Ty> = c_ty_param_indices
+                    .iter()
+                    .map(|&idx| Ty::Var(TyVarId(idx)))
+                    .collect();
+                let eff_arg = match c_eff {
+                    super::unify::ConstraintEffect::Concrete(tags) => {
+                        PortableEffectArg::Tags(tags.as_slice())
+                    }
+                    _ => PortableEffectArg::None,
+                };
+                let found = self.walk_constrained_trait_with_tys(
+                    ConstrainedTraitTarget {
+                        trait_name: c_trait_name.as_str(),
+                        bound_tys: &c_arg_tys,
+                        effect_arg: eff_arg,
+                    },
+                    None,
+                    true,
+                    &mut sctx,
+                    0,
+                )?;
+                if !found {
+                    self.walk_ty(&impl_def.target_template, None, None, true, &mut sctx, 0)?;
+                    self.walk_ty(&impl_def.target_template, None, None, false, &mut sctx, 0)?;
+                }
+            }
         }
         for sub in iface.nested.values() {
             self.walk_interface(sub, depth + 1)?;
@@ -3959,6 +4326,7 @@ impl<'a> EffectWalkCtx<'a> {
         &mut self,
         ty: &Ty,
         active: Option<&ActiveNominal<'a, '_>>,
+        active_traits: Option<&ActiveTrait<'_>>,
         positive: bool,
         sctx: &mut SchemeConstraintView<'a>,
         depth: usize,
@@ -3984,11 +4352,11 @@ impl<'a> EffectWalkCtx<'a> {
                         }
                     }
                 }
-                self.walk_ty(arg, active, !positive, sctx, depth + 1)?;
-                self.walk_ty(ret, active, positive, sctx, depth + 1)?;
+                self.walk_ty(arg, active, active_traits, !positive, sctx, depth + 1)?;
+                self.walk_ty(ret, active, active_traits, positive, sctx, depth + 1)?;
                 Ok(())
             }
-            Ty::Neg(inner) => self.walk_ty(inner, active, !positive, sctx, depth + 1),
+            Ty::Neg(inner) => self.walk_ty(inner, active, active_traits, !positive, sctx, depth + 1),
             Ty::EffectHandle { tag, arg, ret } => {
                 if positive && !is_condition_or_warning(tag) {
                     let should_charge = self.builtin_tags.contains(tag)
@@ -3998,18 +4366,18 @@ impl<'a> EffectWalkCtx<'a> {
                         self.charge_tag(tag);
                     }
                 }
-                self.walk_ty(arg, active, !positive, sctx, depth + 1)?;
-                self.walk_ty(ret, active, positive, sctx, depth + 1)?;
+                self.walk_ty(arg, active, active_traits, !positive, sctx, depth + 1)?;
+                self.walk_ty(ret, active, active_traits, positive, sctx, depth + 1)?;
                 Ok(())
             }
             Ty::Var(v) => {
                 if sctx.visited_ty_vars.insert((*v, positive)) {
                     if let Some(rc) = self.lookup_record_constraint(sctx, v)? {
                         for fty in rc.fields.values() {
-                            self.walk_ty(fty, active, positive, sctx, depth + 1)?;
+                            self.walk_ty(fty, active, active_traits, positive, sctx, depth + 1)?;
                         }
                         if let Some(ref hom) = rc.homogeneous {
-                            self.walk_ty(hom, active, positive, sctx, depth + 1)?;
+                            self.walk_ty(hom, active, active_traits, positive, sctx, depth + 1)?;
                         }
                     }
                 }
@@ -4023,14 +4391,21 @@ impl<'a> EffectWalkCtx<'a> {
                         FieldRow::Var(rv) => {
                             if sctx.visited_row_vars.insert((*rv, positive)) {
                                 if let Some(hom) = self.lookup_homogeneous_row(sctx, rv)? {
-                                    self.walk_ty(hom, active, positive, sctx, depth + 1)?;
+                                    self.walk_ty(
+                                        hom,
+                                        active,
+                                        active_traits,
+                                        positive,
+                                        sctx,
+                                        depth + 1,
+                                    )?;
                                 }
                             }
                             break;
                         }
                         FieldRow::Extend { ty: fty, tail, .. } => {
                             self.debit()?;
-                            self.walk_ty(fty, active, positive, sctx, depth + 1)?;
+                            self.walk_ty(fty, active, active_traits, positive, sctx, depth + 1)?;
                             cur = tail;
                         }
                     }
@@ -4039,24 +4414,24 @@ impl<'a> EffectWalkCtx<'a> {
             }
             Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
                 for x in xs {
-                    self.walk_ty(x, active, positive, sctx, depth + 1)?;
+                    self.walk_ty(x, active, active_traits, positive, sctx, depth + 1)?;
                 }
                 Ok(())
             }
             Ty::List(inner) | Ty::Set(inner) => {
-                self.walk_ty(inner, active, positive, sctx, depth + 1)
+                self.walk_ty(inner, active, active_traits, positive, sctx, depth + 1)
             }
             Ty::Map(k, v) => {
-                self.walk_ty(k, active, positive, sctx, depth + 1)?;
-                self.walk_ty(v, active, positive, sctx, depth + 1)?;
+                self.walk_ty(k, active, active_traits, positive, sctx, depth + 1)?;
+                self.walk_ty(v, active, active_traits, positive, sctx, depth + 1)?;
                 Ok(())
             }
             Ty::Named(name, args) => {
                 let candidates = self.lookup_nominal_defs(name);
                 if candidates.is_empty() {
                     for a in args {
-                        self.walk_ty(a, active, positive, sctx, depth + 1)?;
-                        self.walk_ty(a, active, !positive, sctx, depth + 1)?;
+                        self.walk_ty(a, active, active_traits, positive, sctx, depth + 1)?;
+                        self.walk_ty(a, active, active_traits, !positive, sctx, depth + 1)?;
                     }
                     return Ok(());
                 }
@@ -4071,10 +4446,24 @@ impl<'a> EffectWalkCtx<'a> {
                                 let (uses_pos, uses_neg) =
                                     polarities.get(idx).copied().unwrap_or((true, false));
                                 if uses_pos || !uses_neg {
-                                    self.walk_ty(a, active, positive, sctx, depth + 1)?;
+                                    self.walk_ty(
+                                        a,
+                                        active,
+                                        active_traits,
+                                        positive,
+                                        sctx,
+                                        depth + 1,
+                                    )?;
                                 }
                                 if uses_neg {
-                                    self.walk_ty(a, active, !positive, sctx, depth + 1)?;
+                                    self.walk_ty(
+                                        a,
+                                        active,
+                                        active_traits,
+                                        !positive,
+                                        sctx,
+                                        depth + 1,
+                                    )?;
                                 }
                             }
                         }
@@ -4084,19 +4473,19 @@ impl<'a> EffectWalkCtx<'a> {
                             positive,
                             prev: active,
                         };
-                        self.walk_portable_type_def(
-                            td,
-                            &child_env,
-                            Some(&next_active),
-                            positive,
-                            sctx,
-                            depth + 1,
-                        )?;
+                        let base_frame = PortableWalkFrame {
+                            env: &child_env,
+                            active: Some(&next_active),
+                            active_traits,
+                            effect_arg: PortableEffectArg::None,
+                            hf_scope: None,
+                        };
+                        self.walk_portable_type_def(td, base_frame, positive, sctx, depth + 1)?;
                     }
                 }
                 if ambiguous {
                     for a in args {
-                        self.walk_ty(a, active, positive, sctx, depth + 1)?;
+                        self.walk_ty(a, active, active_traits, positive, sctx, depth + 1)?;
                     }
                 }
                 Ok(())
@@ -4121,8 +4510,7 @@ impl<'a> EffectWalkCtx<'a> {
     fn walk_portable_type_def(
         &mut self,
         td: &'a PortableTypeDef,
-        env: &PortableArgEnv<'a, '_>,
-        active: Option<&ActiveNominal<'a, '_>>,
+        base_frame: PortableWalkFrame<'a, '_>,
         positive: bool,
         sctx: &mut SchemeConstraintView<'a>,
         depth: usize,
@@ -4135,9 +4523,9 @@ impl<'a> EffectWalkCtx<'a> {
         }
         let param_count = portable_type_def_param_count(td);
         let base_frame = PortableWalkFrame {
-            env,
-            active,
+            effect_arg: PortableEffectArg::None,
             hf_scope: None,
+            ..base_frame
         };
         match td {
             PortableTypeDef::Adt(adt) => {
@@ -4249,6 +4637,12 @@ impl<'a> EffectWalkCtx<'a> {
                 if positive {
                     if let Some(eff_row) = effects {
                         self.charge_portable_effect_row(eff_row)?;
+                        if matches!(
+                            eff_row.tail,
+                            crate::compiler::interface::PortableEffectTail::OpenVar(0)
+                        ) {
+                            self.charge_portable_effect_arg(frame.effect_arg, depth + 1)?;
+                        }
                     }
                 }
                 self.walk_portable_expr(arg, frame, !positive, sctx, depth + 1)?;
@@ -4312,6 +4706,8 @@ impl<'a> EffectWalkCtx<'a> {
                             used: Some(&used_flags),
                             parent: frame.env,
                             active: frame.active,
+                            active_traits: frame.active_traits,
+                            effect_arg: frame.effect_arg,
                             hf_scope: frame.hf_scope,
                         };
                         let next_active = ActiveNominal {
@@ -4319,14 +4715,14 @@ impl<'a> EffectWalkCtx<'a> {
                             positive,
                             prev: frame.active,
                         };
-                        self.walk_portable_type_def(
-                            sub_td,
-                            &child_env,
-                            Some(&next_active),
-                            positive,
-                            sctx,
-                            depth + 1,
-                        )?;
+                        let base_frame = PortableWalkFrame {
+                            env: &child_env,
+                            active: Some(&next_active),
+                            active_traits: frame.active_traits,
+                            effect_arg: PortableEffectArg::None,
+                            hf_scope: None,
+                        };
+                        self.walk_portable_type_def(sub_td, base_frame, positive, sctx, depth + 1)?;
                         for (idx, a) in args.iter().enumerate() {
                             self.debit()?;
                             if !used_flags[idx].replace(true) {
@@ -4390,6 +4786,8 @@ impl<'a> EffectWalkCtx<'a> {
                     used: Some(flags),
                     parent,
                     active: callsite_active,
+                    active_traits: callsite_active_traits,
+                    effect_arg: callsite_effect_arg,
                     hf_scope: callsite_hf,
                 } = frame.env
                 {
@@ -4399,6 +4797,8 @@ impl<'a> EffectWalkCtx<'a> {
                             let caller_frame = PortableWalkFrame {
                                 env: parent,
                                 active: *callsite_active,
+                                active_traits: *callsite_active_traits,
+                                effect_arg: *callsite_effect_arg,
                                 hf_scope: *callsite_hf,
                             };
                             self.walk_portable_expr_eager_side_effects(
@@ -4474,6 +4874,8 @@ impl<'a> EffectWalkCtx<'a> {
                         let local_frame = PortableWalkFrame {
                             env: frame.env,
                             active: frame.active,
+                            active_traits: frame.active_traits,
+                            effect_arg: frame.effect_arg,
                             hf_scope: local_scope.as_ref(),
                         };
                         self.walk_unvisited_has_fields(local_frame, sctx, depth + 1)?;
@@ -4568,11 +4970,15 @@ impl<'a> EffectWalkCtx<'a> {
                         used: None,
                         parent: frame.env,
                         active: frame.active,
+                        active_traits: frame.active_traits,
+                        effect_arg: frame.effect_arg,
                         hf_scope: frame.hf_scope,
                     };
                     let sub_frame = PortableWalkFrame {
                         env: &sub_env,
                         active: Some(&next_active_neg),
+                        active_traits: frame.active_traits,
+                        effect_arg: PortableEffectArg::None,
                         hf_scope: sub_scope.as_ref(),
                     };
                     if sub_scope.is_some() {
@@ -5756,9 +6162,12 @@ type Boxed = | Mk-Box Pos
             "provenance-qualified Option must not match unqualified bare Option as self"
         );
 
-        // 10. [R4-L1] `EffectWalkCtx::walk_portable_expr` walks `Constrained.constraints`:
-        //     both `type_vars` (under both polarities with active `PortableWalkFrame`) and
-        //     concrete `effect` tags (charged when positive, skipped when negative).
+        // 10. [R4-L1 / W13A.1] `EffectWalkCtx::walk_portable_expr` walks
+        //     `Constrained.constraints` for unknown traits polarity-agnostically:
+        //     both `type_vars` (under both polarities with active `PortableWalkFrame`)
+        //     and concrete `effect` tags (charged in both positive and negative
+        //     positions because a negative constraint supplies a trait dictionary
+        //     whose methods sit in positive polarity).
         let read_env_tag2 = EffectTag::user(0, String::from("Read-Env"));
         let exec_shell_tag = EffectTag::user(0, String::from("Exec-Shell"));
         let contra_read_env = Ty::Function {
@@ -5801,8 +6210,8 @@ type Boxed = | Mk-Box Pos
                         ty: Box::new(PortableTypeExpr::Unit),
                     },
                 ),
-                // Negative-position `Constrained` carrying a `Write-File` constraint effect
-                // must NOT charge `Write-File`.
+                // Negative-position `Constrained` on unknown trait `Writer` carrying
+                // `Write-File` must ALSO charge `Write-File` conservatively.
                 (
                     String::from("neg_c"),
                     PortableTypeExpr::Function {
@@ -5857,8 +6266,8 @@ type Boxed = | Mk-Box Pos
             report_constrained.effect_names
         );
         assert!(
-            !report_constrained.effect_names.contains("Write-File"),
-            "negative Constrained.constraints effect must not charge Write-File, got: {:?}",
+            report_constrained.effect_names.contains("Write-File"),
+            "negative unknown-trait Constrained.constraints effect must conservatively charge Write-File, got: {:?}",
             report_constrained.effect_names
         );
 
@@ -6192,9 +6601,16 @@ type Boxed = | Mk-Box Pos
             steps: 1000,
         };
         let empty_env = PortableArgEnv::Tys(&[]);
+        let empty_frame = PortableWalkFrame {
+            env: &empty_env,
+            active: None,
+            active_traits: None,
+            effect_arg: PortableEffectArg::None,
+            hf_scope: None,
+        };
         let mut empty_sctx = SchemeConstraintView::empty();
         walk_ctx
-            .walk_portable_type_def(&wide_nullary_td, &empty_env, None, true, &mut empty_sctx, 0)
+            .walk_portable_type_def(&wide_nullary_td, empty_frame, true, &mut empty_sctx, 0)
             .expect("200 nullary constructors fit in 1000 steps");
         assert!(
             1000 - walk_ctx.steps >= 200,
@@ -6204,7 +6620,7 @@ type Boxed = | Mk-Box Pos
         walk_ctx.steps = 100;
         assert!(
             walk_ctx
-                .walk_portable_type_def(&wide_nullary_td, &empty_env, None, true, &mut empty_sctx, 0)
+                .walk_portable_type_def(&wide_nullary_td, empty_frame, true, &mut empty_sctx, 0)
                 .is_err(),
             "200 nullary constructors must fail closed under 100-step budget"
         );
@@ -6262,6 +6678,7 @@ type Boxed = | Mk-Box Pos
         zero_ctx
             .walk_ty(
                 &Ty::Named(String::from("Nat@test.1"), Vec::new()),
+                None,
                 None,
                 true,
                 &mut nat_sctx,
@@ -7074,6 +7491,8 @@ type Boxed = | Mk-Box Pos
         let frame_empty = PortableWalkFrame {
             env: &env_empty,
             active: None,
+            active_traits: None,
+            effect_arg: PortableEffectArg::None,
             hf_scope: None,
         };
         let mut sctx_empty = SchemeConstraintView::empty();
@@ -7098,6 +7517,8 @@ type Boxed = | Mk-Box Pos
         let frame_thunk = PortableWalkFrame {
             env: &env_thunk,
             active: None,
+            active_traits: None,
+            effect_arg: PortableEffectArg::None,
             hf_scope: None,
         };
         let inline_constrained = PortableTypeExpr::Constrained {
@@ -7679,6 +8100,472 @@ type Boxed = | Mk-Box Pos
             rep_inherit_hom.effect_names.contains("Read-Env"),
             "nested submodule must resolve inherited root free_homogeneous_rows, got: {:?}",
             rep_inherit_hom.effect_names
+        );
+    }
+
+    #[test]
+    fn active_trait_cycle_guard_terminates_mutually_recursive_trait_constraints() {
+        use crate::common::{EffectTag, Scheme, TraitBound, Ty, TyVarId};
+        use crate::compiler::interface::{
+            PortableEffectRow, PortableEffectTail, PortableTraitConstraint, PortableTraitDef,
+            PortableTypeExpr,
+        };
+
+        let mut cyc_iface =
+            ModuleInterface::empty(ModuleId([31u8; 32]), String::from("cyc_traits"), false);
+        let cycle_a = PortableTraitDef {
+            name: String::from("Cycle-A"),
+            param_count: 1,
+            has_effect_param: false,
+            methods: vec![(
+                String::from("step_a"),
+                PortableTypeExpr::Constrained {
+                    constraints: vec![PortableTraitConstraint {
+                        trait_name: String::from("Cycle-B"),
+                        type_vars: vec![0],
+                        effect: None,
+                    }],
+                    has_fields: Vec::new(),
+                    ty: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(0)),
+                        ret: Box::new(PortableTypeExpr::Unit),
+                        effects: None,
+                    }),
+                },
+            )],
+        };
+        let cycle_b = PortableTraitDef {
+            name: String::from("Cycle-B"),
+            param_count: 1,
+            has_effect_param: false,
+            methods: vec![(
+                String::from("step_b"),
+                PortableTypeExpr::Constrained {
+                    constraints: vec![PortableTraitConstraint {
+                        trait_name: String::from("Cycle-A"),
+                        type_vars: vec![0],
+                        effect: None,
+                    }],
+                    has_fields: Vec::new(),
+                    ty: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(0)),
+                        ret: Box::new(PortableTypeExpr::Unit),
+                        effects: None,
+                    }),
+                },
+            )],
+        };
+        cyc_iface
+            .trait_exports
+            .traits
+            .insert(String::from("Cycle-A"), cycle_a);
+        cyc_iface
+            .trait_exports
+            .traits
+            .insert(String::from("Cycle-B"), cycle_b);
+        let mut pure_scheme = Scheme::mono(Ty::Unit);
+        pure_scheme.trait_bounds.push(TraitBound {
+            trait_name: String::from("Cycle-A"),
+            ty_vars: vec![TyVarId(0)],
+            eff_var: None,
+        });
+        cyc_iface
+            .value_schemes
+            .insert(String::from("use_cycle"), pure_scheme);
+
+        let pure_report = collect_package_effects(&cyc_iface, &BTreeSet::new(), &[])
+            .expect("mutually recursive pure traits must terminate cleanly");
+        assert!(
+            pure_report.effect_names.is_empty(),
+            "mutually recursive pure traits must report zero effects, got: {:?}",
+            pure_report.effect_names
+        );
+
+        // Now attach an `Exec-Shell` callback to `Cycle-A` so `Cycle-A -> Cycle-B -> Cycle-A`
+        // terminates AND reports `Exec-Shell`.
+        let exec_tag = EffectTag::user(0, String::from("Exec-Shell"));
+        let mut eff_iface = cyc_iface;
+        eff_iface
+            .trait_exports
+            .traits
+            .get_mut("Cycle-A")
+            .unwrap()
+            .methods
+            .push((
+                String::from("deliver"),
+                PortableTypeExpr::Function {
+                    arg: Box::new(PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Unit),
+                        ret: Box::new(PortableTypeExpr::String),
+                        effects: Some(PortableEffectRow {
+                            tags: vec![String::from("Exec-Shell")],
+                            resolved_tags: Some(vec![exec_tag]),
+                            tail: PortableEffectTail::Closed,
+                        }),
+                    }),
+                    ret: Box::new(PortableTypeExpr::Unit),
+                    effects: None,
+                },
+            ));
+        let eff_report = collect_package_effects(&eff_iface, &BTreeSet::new(), &[])
+            .expect("mutually recursive effectful traits must terminate cleanly");
+        assert!(
+            eff_report.effect_names.contains("Exec-Shell"),
+            "mutually recursive effectful traits must report Exec-Shell, got: {:?}",
+            eff_report.effect_names
+        );
+    }
+
+    #[test]
+    fn active_trait_pointer_identity_cycle_draining_and_polarity_agnostic_fallbacks() {
+        use crate::compiler::interface::{
+            PortableEffectRow, PortableEffectTail, PortableImplDef, PortableTraitConstraint,
+            PortableTraitDef, PortableTypeDef, PortableTypeExpr,
+        };
+        use crate::common::{EffectRow, EffectTag, Ty};
+
+        let exec_tag = EffectTag::user(0, String::from("Exec-Shell"));
+        let exec_row = PortableEffectRow {
+            tags: vec![String::from("Exec-Shell")],
+            resolved_tags: Some(vec![exec_tag.clone()]),
+            tail: PortableEffectTail::Closed,
+        };
+        let exec_fn_ty = Ty::Function {
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::from_tags(BTreeSet::from([exec_tag.clone()]), None),
+        };
+
+        // 1. Recursive effect-parameterized trait cycle still catches `Exec-Shell`
+        //    passed on the recursive constraint (same polarity cycle hit).
+        let mut eff_loop_iface =
+            ModuleInterface::empty(ModuleId([41u8; 32]), String::from("eff_loop"), false);
+        eff_loop_iface.trait_exports.traits.insert(
+            String::from("Eff-Loop"),
+            PortableTraitDef {
+                name: String::from("Eff-Loop"),
+                param_count: 1,
+                has_effect_param: true,
+                methods: vec![(
+                    String::from("run"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Constrained {
+                            constraints: vec![PortableTraitConstraint {
+                                trait_name: String::from("Eff-Loop"),
+                                type_vars: vec![0],
+                                effect: Some(exec_row.clone()),
+                            }],
+                            has_fields: Vec::new(),
+                            ty: Box::new(PortableTypeExpr::Unit),
+                        }),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: None,
+                    },
+                )],
+            },
+        );
+        eff_loop_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Eff-Loop"),
+            param_count: 1,
+            target_template: Ty::Int,
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_EffLoop"),
+            origin: (ModuleId([21u8; 32]), String::from("Eff-Loop")),
+            has_escape_sink: false,
+        });
+        let eff_loop_report = collect_package_effects(&eff_loop_iface, &BTreeSet::new(), &[])
+            .expect("recursive effect-parameterized trait cycle must terminate cleanly");
+        assert!(
+            eff_loop_report.effect_names.contains("Exec-Shell"),
+            "recursive effect-parameterized trait cycle must catch Exec-Shell on cycle hit, got: {:?}",
+            eff_loop_report.effect_names
+        );
+
+        // 2. Recursive multi-param trait with permuted params (`Swap[a, b]`) still
+        //    catches a smuggled effectful callback in `b` on cycle hit.
+        let mut swap_iface =
+            ModuleInterface::empty(ModuleId([42u8; 32]), String::from("swap_trait"), false);
+        swap_iface.trait_exports.traits.insert(
+            String::from("Swap"),
+            PortableTraitDef {
+                name: String::from("Swap"),
+                param_count: 2,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("step"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Var(0)),
+                            ret: Box::new(PortableTypeExpr::Int),
+                            effects: None,
+                        }),
+                        ret: Box::new(PortableTypeExpr::Function {
+                            arg: Box::new(PortableTypeExpr::Constrained {
+                                constraints: vec![PortableTraitConstraint {
+                                    trait_name: String::from("Swap"),
+                                    type_vars: vec![1, 0],
+                                    effect: None,
+                                }],
+                                has_fields: Vec::new(),
+                                ty: Box::new(PortableTypeExpr::Unit),
+                            }),
+                            ret: Box::new(PortableTypeExpr::Int),
+                            effects: None,
+                        }),
+                        effects: None,
+                    },
+                )],
+            },
+        );
+        swap_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Swap"),
+            param_count: 2,
+            target_template: Ty::Tuple(vec![Ty::Int, exec_fn_ty]),
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_Swap"),
+            origin: (ModuleId([22u8; 32]), String::from("Swap")),
+            has_escape_sink: false,
+        });
+        let swap_report = collect_package_effects(&swap_iface, &BTreeSet::new(), &[])
+            .expect("permuted multi-param trait cycle must terminate cleanly");
+        assert!(
+            swap_report.effect_names.contains("Exec-Shell"),
+            "permuted Swap[a, b] cycle must catch smuggled callback in b, got: {:?}",
+            swap_report.effect_names
+        );
+
+        // 3. Two distinct traits with identical short name `"T"` in different
+        //    modules do not shadow each other in `ActiveTrait`.
+        let mut shadow_root =
+            ModuleInterface::empty(ModuleId([43u8; 32]), String::from("shadow_root"), false);
+        let mut mod_a = ModuleInterface::empty(ModuleId([44u8; 32]), String::from("m1"), false);
+        mod_a.trait_exports.traits.insert(
+            String::from("M1T"),
+            PortableTraitDef {
+                name: String::from("T"),
+                param_count: 1,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("enter"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Constrained {
+                            constraints: vec![PortableTraitConstraint {
+                                trait_name: String::from("T"),
+                                type_vars: vec![0],
+                                effect: None,
+                            }],
+                            has_fields: Vec::new(),
+                            ty: Box::new(PortableTypeExpr::Unit),
+                        }),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: None,
+                    },
+                )],
+            },
+        );
+        let mut mod_b = ModuleInterface::empty(ModuleId([45u8; 32]), String::from("m2"), false);
+        mod_b.trait_exports.traits.insert(
+            String::from("T"),
+            PortableTraitDef {
+                name: String::from("T"),
+                param_count: 1,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("boom"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Unit),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: Some(exec_row.clone()),
+                    },
+                )],
+            },
+        );
+        shadow_root.nested.insert(String::from("m1"), mod_a);
+        shadow_root.nested.insert(String::from("m2"), mod_b);
+        shadow_root.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("M1T"),
+            param_count: 1,
+            target_template: Ty::Int,
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_M1T"),
+            origin: (ModuleId([23u8; 32]), String::from("T")),
+            has_escape_sink: false,
+        });
+        let shadow_report = collect_package_effects(&shadow_root, &BTreeSet::new(), &[])
+            .expect("distinct same-named traits must terminate cleanly");
+        assert!(
+            shadow_report.effect_names.contains("Exec-Shell"),
+            "distinct trait named T in m2 must not be shadowed by m1's ActiveTrait, got: {:?}",
+            shadow_report.effect_names
+        );
+
+        // 4. Pure cyclic traits (including pure Swap[Int, Int] and pure
+        //    effect-parameterized cyclic trait) still report zero effects.
+        let mut pure_swap_iface = swap_iface;
+        pure_swap_iface.trait_exports.impls[0].target_template =
+            Ty::Tuple(vec![Ty::Int, Ty::String]);
+        let pure_swap_report = collect_package_effects(&pure_swap_iface, &BTreeSet::new(), &[])
+            .expect("pure Swap[Int, String] cycle must terminate cleanly");
+        assert!(
+            pure_swap_report.effect_names.is_empty(),
+            "pure Swap[Int, String] cycle must report zero effects, got: {:?}",
+            pure_swap_report.effect_names
+        );
+
+        let mut pure_eff_loop_iface = eff_loop_iface;
+        pure_eff_loop_iface
+            .trait_exports
+            .traits
+            .get_mut("Eff-Loop")
+            .unwrap()
+            .methods[0]
+            .1 = PortableTypeExpr::Function {
+            arg: Box::new(PortableTypeExpr::Constrained {
+                constraints: vec![PortableTraitConstraint {
+                    trait_name: String::from("Eff-Loop"),
+                    type_vars: vec![0],
+                    effect: Some(PortableEffectRow {
+                        tags: Vec::new(),
+                        resolved_tags: Some(Vec::new()),
+                        tail: PortableEffectTail::OpenVar(0),
+                    }),
+                }],
+                has_fields: Vec::new(),
+                ty: Box::new(PortableTypeExpr::Unit),
+            }),
+            ret: Box::new(PortableTypeExpr::Int),
+            effects: None,
+        };
+        let pure_eff_report = collect_package_effects(&pure_eff_loop_iface, &BTreeSet::new(), &[])
+            .expect("pure effect-parameterized trait cycle must terminate cleanly");
+        assert!(
+            pure_eff_report.effect_names.is_empty(),
+            "pure effect-parameterized trait cycle must report zero effects, got: {:?}",
+            pure_eff_report.effect_names
+        );
+
+        // 5. Unknown-trait effect fallback is polarity-agnostic (catches
+        //    `Exec-Shell` even when the constraint sits in negative position).
+        let mut unk_iface =
+            ModuleInterface::empty(ModuleId([46u8; 32]), String::from("unk_trait"), false);
+        unk_iface.trait_exports.traits.insert(
+            String::from("Host"),
+            PortableTraitDef {
+                name: String::from("Host"),
+                param_count: 1,
+                has_effect_param: false,
+                methods: vec![(
+                    String::from("neg_unk"),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Constrained {
+                            constraints: vec![PortableTraitConstraint {
+                                trait_name: String::from("Missing-Trait"),
+                                type_vars: vec![0],
+                                effect: Some(exec_row.clone()),
+                            }],
+                            has_fields: Vec::new(),
+                            ty: Box::new(PortableTypeExpr::Unit),
+                        }),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: None,
+                    },
+                )],
+            },
+        );
+        unk_iface.trait_exports.impls.push(PortableImplDef {
+            trait_name: String::from("Host"),
+            param_count: 1,
+            target_template: Ty::Int,
+            effect_tags: Vec::new(),
+            effect_param_count: 0,
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            dict_field_name: String::from("__impl_Host"),
+            origin: (ModuleId([24u8; 32]), String::from("Host")),
+            has_escape_sink: false,
+        });
+        let unk_report = collect_package_effects(&unk_iface, &BTreeSet::new(), &[])
+            .expect("unknown-trait negative constraint must terminate cleanly");
+        assert!(
+            unk_report.effect_names.contains("Exec-Shell"),
+            "negative unknown-trait constraint must still charge Exec-Shell, got: {:?}",
+            unk_report.effect_names
+        );
+
+        // 6. Concrete Win 1: `walk_portable_expr_eager_side_effects` resets
+        //    `effect_arg` when entering an alias body so an enclosing trait's
+        //    `effect_arg` does not leak into an unrelated `OpenVar(0)` inside
+        //    an alias's own `Constrained` unknown-trait fallback.
+        let alias_td = PortableTypeDef::Alias {
+            name: String::from("Unrelated-Alias"),
+            qualified_name: String::from("Unrelated-Alias@w13a1"),
+            param_count: 1,
+            target: PortableTypeExpr::Constrained {
+                constraints: vec![PortableTraitConstraint {
+                    trait_name: String::from("Missing-Alias-Trait"),
+                    type_vars: vec![0],
+                    effect: Some(PortableEffectRow {
+                        tags: Vec::new(),
+                        resolved_tags: Some(Vec::new()),
+                        tail: PortableEffectTail::OpenVar(0),
+                    }),
+                }],
+                has_fields: Vec::new(),
+                ty: Box::new(PortableTypeExpr::Int),
+            },
+        };
+        let mut eager_ctx = EffectWalkCtx {
+            iface_stack: Vec::new(),
+            builtin_tags: BTreeSet::new(),
+            local_declared_tags: BTreeSet::new(),
+            nominal_defs_by_qname: BTreeMap::from([(
+                String::from("Unrelated-Alias@w13a1"),
+                vec![&alias_td],
+            )]),
+            nominal_defs_by_short: BTreeMap::from([(
+                String::from("Unrelated-Alias"),
+                vec![&alias_td],
+            )]),
+            trait_defs: BTreeMap::new(),
+            param_polarity_cache: HashMap::new(),
+            exported_effects: BTreeSet::new(),
+            steps: MAX_EFFECT_WALK_STEPS,
+        };
+        let env_empty = PortableArgEnv::Tys(&[]);
+        let tags_slice = [exec_tag];
+        let frame_with_eff = PortableWalkFrame {
+            env: &env_empty,
+            active: None,
+            active_traits: None,
+            effect_arg: PortableEffectArg::Tags(&tags_slice),
+            hf_scope: None,
+        };
+        let mut sctx_empty = SchemeConstraintView::empty();
+        let call_expr = PortableTypeExpr::Named(
+            String::from("Unrelated-Alias@w13a1"),
+            vec![PortableTypeExpr::Int],
+        );
+        eager_ctx
+            .walk_portable_expr_eager_side_effects(
+                &call_expr,
+                frame_with_eff,
+                &mut sctx_empty,
+                0,
+            )
+            .expect("eager side-effect scan into alias body must succeed");
+        assert!(
+            eager_ctx.exported_effects.is_empty(),
+            "enclosing effect_arg must reset to None inside alias body, got: {:?}",
+            eager_ctx.exported_effects
         );
     }
 }

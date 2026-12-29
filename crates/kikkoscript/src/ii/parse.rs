@@ -1005,11 +1005,6 @@ impl<'a> IIParser<'a> {
                     "Qualified keyword may contain at most one `/` separator",
                 ));
             }
-        } else if scan > first_end {
-            return Err(self.syntax_at(
-                first_end,
-                "Unqualified keyword cannot contain `.` (dots are namespace separators before `/`, e.g. `:net.tls/verify`)",
-            ));
         }
         self.charge_steps(scan - start)?;
         self.pos = scan;
@@ -1158,6 +1153,15 @@ impl<'a> IIParser<'a> {
                     if let Some(opt_out) = kw.strip_prefix("_/") {
                         *kw = opt_out.to_string();
                     } else if !kw.contains('/') {
+                        if kw.contains('.') {
+                            return Err(self.syntax_at(
+                                key_pos,
+                                format!(
+                                    "Unqualified dotted keyword `:{}` cannot be auto-namespaced inside `#:{}{{ ... }}` (keywords cannot contain `.` after `/`; qualify the key explicitly)",
+                                    kw, ns
+                                ),
+                            ));
+                        }
                         let extra = ns.len().saturating_add(1);
                         self.charge_bytes(extra)?;
                         self.charge_steps(extra)?;

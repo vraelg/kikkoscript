@@ -95,14 +95,14 @@ std = mod do
         flat-mapping = f downstream -> Sink {
             init = downstream.init,
             step = acc item -> do
-                go = (cur, remaining) -> match remaining do
+                go = cur remaining -> match remaining do
                     | [] -> Continue cur
                     | [sub, ..rest] -> match downstream.step cur sub do
-                        | Continue next -> go (next, rest)
+                        | Continue next -> go next rest
                         | Reduced done -> Reduced done
                     end
                 end
-                go (acc, f item)
+                go acc (f item)
             end,
             complete = downstream.complete,
         }
@@ -357,14 +357,14 @@ std = mod do
         collect :: s -> (s -> { init :: () -> acc can e, step :: acc -> a -> Stream-Step[acc] can e, complete :: acc -> out can e, .. } can e) -> List[a] -> out can e
         collect = sink xform coll -> do
             s = xform sink
-            go = (acc, remaining) -> match remaining do
+            go = acc remaining -> match remaining do
                 | [] -> s.complete acc
                 | [item, ..rest] -> match s.step acc item do
-                    | Continue next -> go (next, rest)
+                    | Continue next -> go next rest
                     | Reduced done -> s.complete done
                 end
             end
-            go (s.init (), coll)
+            go (s.init ()) coll
         end
 
         ;;; Drives a list directly into `sink` with no intermediate transform.

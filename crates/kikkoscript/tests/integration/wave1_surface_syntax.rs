@@ -862,9 +862,14 @@ cwd-str = c -> match c do
     | _ -> "NONE"
 end
 
+stdin-len = s -> match s do
+    | Stdin-Bytes bs -> bytes-len bs
+    | Stdin-Secret sec -> secret-len sec
+end
+
 capture = thunk -> handle do thunk () end with k do
     | Exec-Proc req -> k.resume (Ok (Proc-Output {
-        stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ cwd-str req.cwd ~ "#" ~ to-string (bytes-len req.stdin)),
+        stdout = bytes-from-str (str-join "|" req.argv ~ "@" ~ cwd-str req.cwd ~ "#" ~ to-string (stdin-len req.stdin)),
         stderr = bytes-empty (),
         exit-code = 0,
         signal = None,

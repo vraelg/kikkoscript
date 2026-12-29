@@ -12,8 +12,11 @@ use kikkoscript::{
 
 use crate::{
     cache::PersistentCache,
-    cli::{validate_cli_exec_program, validate_exec_env_key, RunOpts, MAX_CLI_IO_BYTES},
-    deps::{self, ResolveOptions},
+    cli::{
+        validate_cli_exec_program, validate_env_key, validate_exec_env_key, RunOpts,
+        MAX_CLI_IO_BYTES,
+    },
+    deps::{self, KeyBasePolicy, ResolveOptions},
     manifest::{select_run_target, TargetKind, WorkspaceContext},
 };
 
@@ -346,6 +349,9 @@ fn run_with_streams_inner<'a>(
     for key in &opts.allow_exec_env_override {
         validate_exec_env_key(key)?;
     }
+    for key in &opts.allow_env {
+        validate_env_key(key)?;
+    }
 
     let max_io_bytes = match opts.max_io_bytes {
         Some(bytes) => {
@@ -556,6 +562,11 @@ fn run_with_streams_inner<'a>(
         host = host.with_tcp_host_port_allowlist(opts.allow_tcp.iter().cloned());
     }
 
+    let key_base_policy = if opts.sandbox || opts.no_cache {
+        KeyBasePolicy::BestEffortEnv
+    } else {
+        KeyBasePolicy::Strict
+    };
     let is_file = crate::manifest::classify_cli_target_path(&opts.path)?;
     let allow_fetch = !opts.sandbox && !opts.forbid_net && !opts.offline;
     let eval_res = if is_file {
@@ -593,37 +604,38 @@ fn run_with_streams_inner<'a>(
             })?;
             let display_path = opts.path.display().to_string();
             let source = kikkoscript::common::Source::named(&contents, &display_path);
-            if !opts.sandbox {
-                if let Some(pkg_ctx) = crate::doc::discover_single_file_package_context(
-                    &opts.path,
-                    &source,
-                    None,
-                    None,
-                    "kk run",
-                    allow_fetch,
-                    opts.locked,
-                    false,
-                    opts.cache_dir.as_deref(),
-                    !opts.no_cache,
-                )? {
-                    host = host.with_edition(pkg_ctx.edition);
-                    if !pkg_ctx.siblings.is_empty() {
-                        let cache = crate::cache::resolve_persistent_cache(
+            if let Some(pkg_ctx) = crate::doc::discover_single_file_package_context(
+                &opts.path,
+                &source,
+                None,
+                None,
+                "kk run",
+                allow_fetch,
+                opts.locked,
+                false,
+                opts.cache_dir.as_deref(),
+                key_base_policy,
+                opts.sandbox,
+            )? {
+                host = host.with_edition(pkg_ctx.edition);
+                if !pkg_ctx.siblings.is_empty() {
+                    let cache = if opts.sandbox {
+                        None
+                    } else {
+                        crate::cache::resolve_persistent_cache(
                             opts.cache_dir.as_deref(),
                             opts.no_cache,
                             &pkg_ctx.ws_ctx.lock_root,
-                        )?;
-                        let module = Module::from_parts(source, pkg_ctx.siblings);
-                        run_module_with_optional_cache(
-                            &mut host,
-                            &module,
-                            pkg_ctx.edition,
-                            &opts,
-                            cache.as_ref(),
-                        )
-                    } else {
-                        host.eval_source(source)
-                    }
+                        )?
+                    };
+                    let module = Module::from_parts(source, pkg_ctx.siblings);
+                    run_module_with_optional_cache(
+                        &mut host,
+                        &module,
+                        pkg_ctx.edition,
+                        &opts,
+                        cache.as_ref(),
+                    )
                 } else {
                     host.eval_source(source)
                 }
@@ -661,7 +673,7 @@ fn run_with_streams_inner<'a>(
             verify_lock_if_present: true,
             include_dev: target.kind == TargetKind::Example,
             cache_dir: opts.cache_dir.clone(),
-            allow_env_cache_dir: !opts.sandbox && !opts.no_cache,
+            key_base_policy,
         };
         let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
         run_module_with_optional_cache(&mut host, &module, edition, &opts, cache.as_ref())
@@ -801,7 +813,7 @@ rand = match (csprng-bytes 4) do
     Ok b -> bytes-to-hex b
     Err _ -> ""
 end
-cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some (Cwd-Path repo-dir), stdin = raw }})) do
+cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some (Cwd-Path repo-dir), stdin = Stdin-Bytes raw }})) do
     Ok p -> sha256-hex p.stdout
     Err _ -> ""
 end
@@ -861,11 +873,11 @@ end
                 r#"
 use std.os.{{ exec-proc, default-proc }}
 raw = bytes-from-str "ok"
-ambient-ok = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = raw }}) do
+ambient-ok = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = Stdin-Bytes raw }}) do
     | Ok p -> p.exit-code == 0 and bytes-to-str p.stdout == Ok "ok"
     | Err _ -> false
 end
-explicit-denied = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some (Cwd-Path "/"), stdin = raw }}) do
+explicit-denied = match exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], cwd = Some (Cwd-Path "/"), stdin = Stdin-Bytes raw }}) do
     | Err (Proc-Denied _) -> true
     | _ -> false
 end
@@ -911,7 +923,7 @@ exec-capped = match exec-proc (Proc-Req {{
     ..default-proc,
     argv = ["{cat}"],
     cwd = Some (Cwd-Path repo-dir),
-    stdin = bytes-from-str "0123456789abcdef",
+    stdin = Stdin-Bytes (bytes-from-str "0123456789abcdef"),
 }}) do
     | Err (Proc-Output-Limit _) -> true
     | _ -> false

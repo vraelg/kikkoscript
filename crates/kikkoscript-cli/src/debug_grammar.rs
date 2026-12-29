@@ -4781,7 +4781,7 @@ pub(crate) fn load_debug_grammar_module(path: &Path, grammar_expr: &str) -> Resu
                         verify_lock_if_present: true,
                         include_dev: false,
                         cache_dir: None,
-                        allow_env_cache_dir: true,
+                        key_base_policy: crate::deps::KeyBasePolicy::Strict,
                     };
                     let pkg_candidates =
                         load_workspace_member_candidates(&ws_ctx, &member, &resolve_opts)?;
@@ -4988,6 +4988,7 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
     let max_steps = opts.max_steps.unwrap_or(10_000_000);
     let max_depth = opts.max_depth.unwrap_or(DEFAULT_MAX_RULE_DEPTH);
     let mut host = Host::sandbox(max_steps.max(10_000_000))
+        .with_macros(false)
         .with_memory_budget(64 * 1024 * 1024)
         .with_max_frames(1024);
     let bytecode = host

@@ -26,9 +26,15 @@ record Tcp-Target = {
     port :: Int,
 }
 
+;;; Payload for `Tcp-Write-Req`, supporting both plain `Bytes` (`Tcp-Bytes`)
+;;; and zeroize-on-drop `Secret-Bytes` (`Tcp-Secret`).
+type Tcp-Write-Data =
+    | Tcp-Bytes Bytes
+    | Tcp-Secret Secret-Bytes
+
 record Tcp-Write-Req = {
     handle :: UserData,
-    data :: Bytes,
+    data :: Tcp-Write-Data,
 }
 
 record Tcp-Read-Req = {
@@ -41,7 +47,8 @@ std = mod do
     net = mod do
         @pub {
             Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close,
-            tcp-open, tcp-write, tcp-write-str, tcp-try-read, tcp-try-read-str, tcp-close,
+            tcp-open, tcp-write, tcp-write-str, tcp-write-secret,
+            tcp-try-read, tcp-try-read-str, tcp-close,
         }
 
         effect Tcp-Open
@@ -55,11 +62,17 @@ std = mod do
 
         ;;; Writes raw binary `data` bytes to an open TCP `conn`.
         tcp-write :: UserData -> Bytes -> Result[Int, String] can Tcp-Write
-        tcp-write = conn data -> Tcp-Write (Tcp-Write-Req { handle = conn, data = data })
+        tcp-write = conn data -> Tcp-Write (Tcp-Write-Req { handle = conn, data = Tcp-Bytes data })
 
         ;;; Encodes `text` as UTF-8 bytes and writes them to an open TCP `conn`.
         tcp-write-str :: UserData -> String -> Result[Int, String] can Tcp-Write
         tcp-write-str = conn text -> tcp-write conn (bytes-from-str text)
+
+        ;;; Writes zeroize-on-drop `Secret-Bytes` directly to an open TCP `conn`
+        ;;; without copying through plain `Bytes`.
+        tcp-write-secret :: UserData -> Secret-Bytes -> Result[Int, String] can Tcp-Write
+        tcp-write-secret = conn secret ->
+            Tcp-Write (Tcp-Write-Req { handle = conn, data = Tcp-Secret secret })
 
         ;;; Performs a single non-blocking binary read of up to `max-bytes` from `conn`.
         tcp-try-read :: UserData -> Int -> Tcp-Read can Tcp-Try-Read

@@ -12,11 +12,18 @@ type Proc-Cwd =
     | Cwd-Path String
     | Cwd-Dir (Dir-Cap, String)
 
+;;; Standard-input payload for `Proc-Req` (`exec-proc`, `exec-proc-batch`,
+;;; `exec-proc-batch-opts`), supporting both plain `Bytes` (`Stdin-Bytes`) and
+;;; zeroize-on-drop `Secret-Bytes` (`Stdin-Secret`).
+type Proc-Stdin =
+    | Stdin-Bytes Bytes
+    | Stdin-Secret Secret-Bytes
+
 ;;; Shell-free subprocess invocation request (`exec-proc`).
 record Proc-Req = {
     argv :: List[String],
     cwd :: Option[Proc-Cwd],
-    stdin :: Bytes,
+    stdin :: Proc-Stdin,
     env :: Option[Map[String, String]],
     timeout-ms :: Option[Int],
 }
@@ -102,11 +109,17 @@ record Write-Opts = {
     sync :: Bool,
 }
 
+;;; Payload for `Dir-Write-Req`, supporting both plain `Bytes` (`Write-Bytes`)
+;;; and zeroize-on-drop `Secret-Bytes` (`Write-Secret`).
+type Dir-Write-Data =
+    | Write-Bytes Bytes
+    | Write-Secret Secret-Bytes
+
 ;;; Jailed `Dir-Cap` atomic byte-write request record.
 record Dir-Write-Req = {
     dir :: Dir-Cap,
     path :: String,
-    data :: Bytes,
+    data :: Dir-Write-Data,
     mode :: Option[Int],
 }
 
@@ -205,8 +218,10 @@ std = mod do
             dir-cap, dir-caps, dir-open-sub, dir-downgrade-ro,
             dir-path, dir-read-file, dir-read-bytes,
             dir-sha256-hex, dir-sha256-bytes,
-            default-write-opts, dir-write-bytes, dir-write-bytes-opts,
+            default-write-opts, default-secret-write-opts,
+            dir-write-bytes, dir-write-bytes-opts,
             dir-write-file, dir-write-file-opts,
+            dir-write-secret, dir-write-secret-opts,
             dir-lstat, dir-stat, dir-list, dir-walk, dir-walk-entries,
             dir-mkdir, dir-mkdir-all,
             dir-chmod, dir-remove, dir-remove-all, dir-remove-temp,
@@ -226,7 +241,7 @@ std = mod do
         __cmd-run = argv -> Exec-Proc (Proc-Req {
             argv = argv,
             cwd = None,
-            stdin = bytes-empty (),
+            stdin = Stdin-Bytes (bytes-empty ()),
             env = None,
             timeout-ms = None,
         })
@@ -236,7 +251,7 @@ std = mod do
         __cmd-run-in = dir argv -> Exec-Proc (Proc-Req {
             argv = argv,
             cwd = Some (Cwd-Path (to-string dir)),
-            stdin = bytes-empty (),
+            stdin = Stdin-Bytes (bytes-empty ()),
             env = None,
             timeout-ms = None,
         })
@@ -247,15 +262,15 @@ std = mod do
         ;;; a dynamic list expression, dispatching via `Exec-Proc` with zero
         ;;; `/bin/sh -c` shell interpretation.
         macro cmd = [..args] -> do
-            split-commas = (toks, cur, acc) -> match toks do
+            split-commas = toks cur acc -> match toks do
                 | [] -> Ok (if cur == [] do acc else [..acc, cur] end)
                 | [t, ..more] -> match t.item do
                     | Op "," -> if cur == [] do
                         Err "Unexpected empty element before `,` in `cmd [...]`"
                     else
-                        split-commas (more, [], [..acc, cur])
+                        split-commas more [] [..acc, cur]
                     end
-                    | _ -> split-commas (more, [..cur, t], acc)
+                    | _ -> split-commas more [..cur, t] acc
                 end
             end
             wrap-slice = slice -> match slice do
@@ -269,23 +284,23 @@ std = mod do
                 end
                 | [] -> Ok []
             end
-            join-slices = (slices, acc) -> match slices do
+            join-slices = slices acc -> match slices do
                 | [] -> Ok acc
                 | [s] -> match wrap-slice s do
                     | Ok w -> Ok (acc ++ w)
                     | Err msg -> Err msg
                 end
                 | [s, ..more] -> match wrap-slice s do
-                    | Ok w -> join-slices (more, acc ++ w ++ [Op ","])
+                    | Ok w -> join-slices more (acc ++ w ++ [Op ","])
                     | Err msg -> Err msg
                 end
             end
             match args do
                 | [] -> Err "`cmd` expects an argv list argument (e.g. `cmd [\"echo\", \"hi\"]`)"
                 | [argv] -> match argv.item do
-                    | List items -> match split-commas (items, [], []) do
+                    | List items -> match split-commas items [] [] do
                         | Err msg -> Err msg
-                        | Ok slices -> match join-slices (slices, []) do
+                        | Ok slices -> match join-slices slices [] do
                             | Err msg -> Err msg
                             | Ok built -> do
                                 argv-tree = List built
@@ -308,20 +323,20 @@ std = mod do
         ;;; Hygienic shell-free subprocess macro with explicit working directory
         ;;; (`cmd-in "/tmp" ["ls", "-la"]`), dispatching directly via `Exec-Proc`.
         macro cmd-in = [..args] -> do
-            split-last = (xs, acc) -> match xs do
+            split-last = xs acc -> match xs do
                 | [] -> None
                 | [last] -> Some (acc, last)
-                | [x, ..more] -> split-last (more, [..acc, x])
+                | [x, ..more] -> split-last more [..acc, x]
             end
-            split-commas = (toks, cur, acc) -> match toks do
+            split-commas = toks cur acc -> match toks do
                 | [] -> Ok (if cur == [] do acc else [..acc, cur] end)
                 | [t, ..more] -> match t.item do
                     | Op "," -> if cur == [] do
                         Err "Unexpected empty element before `,` in `cmd-in [...]`"
                     else
-                        split-commas (more, [], [..acc, cur])
+                        split-commas more [] [..acc, cur]
                     end
-                    | _ -> split-commas (more, [..cur, t], acc)
+                    | _ -> split-commas more [..cur, t] acc
                 end
             end
             wrap-slice = slice -> match slice do
@@ -335,27 +350,27 @@ std = mod do
                 end
                 | [] -> Ok []
             end
-            join-slices = (slices, acc) -> match slices do
+            join-slices = slices acc -> match slices do
                 | [] -> Ok acc
                 | [s] -> match wrap-slice s do
                     | Ok w -> Ok (acc ++ w)
                     | Err msg -> Err msg
                 end
                 | [s, ..more] -> match wrap-slice s do
-                    | Ok w -> join-slices (more, acc ++ w ++ [Op ","])
+                    | Ok w -> join-slices more (acc ++ w ++ [Op ","])
                     | Err msg -> Err msg
                 end
             end
-            match split-last (args, []) do
+            match split-last args [] do
                 | None -> Err "`cmd-in` expects a directory and an argv list (e.g. `cmd-in \"/tmp\" [\"ls\"]`)"
                 | Some (dir-toks, argv) -> if dir-toks == [] do
                     Err "`cmd-in` expects a directory and an argv list (e.g. `cmd-in \"/tmp\" [\"ls\"]`)"
                 else
                     dir-expr = Form dir-toks
                     match argv.item do
-                        | List items -> match split-commas (items, [], []) do
+                        | List items -> match split-commas items [] [] do
                             | Err msg -> Err msg
-                            | Ok slices -> match join-slices (slices, []) do
+                            | Ok slices -> match join-slices slices [] do
                                 | Err msg -> Err msg
                                 | Ok built -> do
                                     argv-tree = List built
@@ -378,7 +393,7 @@ std = mod do
         default-proc = Proc-Req {
             argv = [],
             cwd = None,
-            stdin = bytes-empty (),
+            stdin = Stdin-Bytes (bytes-empty ()),
             env = None,
             timeout-ms = None,
         }
@@ -465,9 +480,9 @@ std = mod do
         ;;; timestamp (`"YYYY-MM-DDTHH:MM:SS.sssZ"`), purely with zero `mut`.
         format-utc-iso8601 :: Int -> String
         format-utc-iso8601 = epoch-ms -> do
-            floor-div = (a, b) -> if a >= 0 do a / b else -(((-a) + b - 1) / b) end
+            floor-div = a b -> if a >= 0 do a / b else -(((-a) + b - 1) / b) end
             ms-day = 86400000
-            days = floor-div (epoch-ms, ms-day)
+            days = floor-div epoch-ms ms-day
             rem-ms = epoch-ms - (days * ms-day)
             ms = rem-ms % 1000
             rem-sec = rem-ms / 1000
@@ -476,7 +491,7 @@ std = mod do
             min = rem-min % 60
             hour = rem-min / 60
             z = days + 719468
-            era = floor-div (z, 146097)
+            era = floor-div z 146097
             doe = z - (era * 146097)
             yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365
             y0 = yoe + (era * 400)
@@ -570,12 +585,21 @@ std = mod do
             sync = false,
         }
 
+        ;;; Default atomic secret write options (`0o600` mode, `sync = true`;
+        ;;; override selectively via
+        ;;; `Write-Opts { ..default-secret-write-opts, mode = Some 0o400 }`).
+        default-secret-write-opts :: Write-Opts
+        default-secret-write-opts = Write-Opts {
+            mode = Some 0o600,
+            sync = true,
+        }
+
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
         ;;; handle with default `0o600` mode (`O_NOFOLLOW | O_NONBLOCK`,
         ;;; sibling temp file + fd-level `fchmod` + `rename`).
         dir-write-bytes :: Dir-Cap -> String -> Bytes -> Result[(), String] can Dir-Write-Bytes
         dir-write-bytes = dir path data ->
-            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = data, mode = None })
+            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = Write-Bytes data, mode = None })
 
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
         ;;; handle honoring `Write-Opts` (`mode = None` defaults to `0o600`,
@@ -585,7 +609,7 @@ std = mod do
         ;;; temporary file and parent directory before returning).
         dir-write-bytes-opts :: Write-Opts -> Dir-Cap -> String -> Bytes -> Result[(), String] can (Dir-Write-Bytes, Dir-Write-Bytes-Sync)
         dir-write-bytes-opts = opts dir path data -> do
-            req = Dir-Write-Req { dir = dir, path = path, data = data, mode = opts.mode }
+            req = Dir-Write-Req { dir = dir, path = path, data = Write-Bytes data, mode = opts.mode }
             if opts.sync do
                 Dir-Write-Bytes-Sync req
             else
@@ -597,7 +621,7 @@ std = mod do
         ;;; handle with default `0o600` mode.
         dir-write-file :: Dir-Cap -> String -> String -> Result[(), String] can Dir-Write-Bytes
         dir-write-file = dir path text ->
-            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = None })
+            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = Write-Bytes (bytes-from-str text), mode = None })
 
         ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
         ;;; handle honoring `Write-Opts` (`mode = Some 0o644` / `0o755` in `0..=0o777`,
@@ -605,6 +629,51 @@ std = mod do
         dir-write-file-opts :: Write-Opts -> Dir-Cap -> String -> String -> Result[(), String] can (Dir-Write-Bytes, Dir-Write-Bytes-Sync)
         dir-write-file-opts = opts dir path text ->
             dir-write-bytes-opts opts dir path (bytes-from-str text)
+
+        ;;; Atomically writes zeroize-on-drop `Secret-Bytes` inside a writable
+        ;;; jailed `Dir-Cap` handle with strict `0o600` mode and `fsync`
+        ;;; durability via `Dir-Write-Bytes-Sync`.
+        dir-write-secret :: Dir-Cap -> String -> Secret-Bytes -> Result[(), String] can Dir-Write-Bytes-Sync
+        dir-write-secret = dir path secret ->
+            Dir-Write-Bytes-Sync (Dir-Write-Req {
+                dir = dir,
+                path = path,
+                data = Write-Secret secret,
+                mode = Some 0o600,
+            })
+
+        ;;; Atomically writes zeroize-on-drop `Secret-Bytes` inside a writable
+        ;;; jailed `Dir-Cap` handle honoring `Write-Opts` (`mode = None`
+        ;;; defaults to `0o600`; any explicit `mode = Some m` must stay within
+        ;;; `0..=0o700` with zero group/world bits; `sync = true` dispatches
+        ;;; `Dir-Write-Bytes-Sync` with `fsync` durability).
+        dir-write-secret-opts :: Write-Opts -> Dir-Cap -> String -> Secret-Bytes -> Result[(), String] can (Dir-Write-Bytes, Dir-Write-Bytes-Sync)
+        dir-write-secret-opts = opts dir path secret -> do
+            mode-check = match opts.mode do
+                | None -> Ok (Some 0o600)
+                | Some m -> if m < 0 or m > 0o777 or bit-and m 0o077 != 0 do
+                    Err "Permission denied: secret file write forbids group/world or out-of-range mode bits"
+                else
+                    Ok (Some m)
+                end
+            end
+            match mode-check do
+                | Err msg -> Err msg
+                | Ok eff-mode -> do
+                    req = Dir-Write-Req {
+                        dir = dir,
+                        path = path,
+                        data = Write-Secret secret,
+                        mode = eff-mode,
+                    }
+                    if opts.sync do
+                        Dir-Write-Bytes-Sync req
+                    else
+                        Dir-Write-Bytes req
+                    end
+                end
+            end
+        end
 
         ;;; Performs symlink-safe `lstat` on an entry inside a jailed `Dir-Cap`.
         dir-lstat :: Dir-Cap -> String -> Result[Fs-Stat, String] can Dir-Lstat

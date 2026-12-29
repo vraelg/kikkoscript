@@ -1803,7 +1803,7 @@ end
     let forged_src = r#"
 use std.net.{ Tcp-Write, Tcp-Try-Read }
 
-w = Tcp-Write (Tcp-Write-Req { handle = not-a-socket, data = bytes-from-str "hi" })
+w = Tcp-Write (Tcp-Write-Req { handle = not-a-socket, data = Tcp-Bytes (bytes-from-str "hi") })
 r = Tcp-Try-Read (Tcp-Read-Req { handle = not-a-socket, max-bytes = 16 })
 (w, r)
 "#;
@@ -3366,25 +3366,25 @@ fn bounded_par_call_thread_caps_and_std_par_host_capability() {
     let mut sealed = Host::sandbox(200_000);
     assert!(
         sealed
-            .eval_str("use std.par.{ par-map }\npar-map (x -> x + 1) [1, 2, 3]")
+            .eval_str("use std.par.{ map as pmap }\npmap (x -> x + 1) [1, 2, 3]")
             .is_err(),
         "std.par must remain sealed in Host::sandbox without .with_par()"
     );
 
     // 3. `Host::with_par()` + `with_max_parallel_threads(2)` works across multiple
-    //    polymorphic types (`Int -> Int`, `String -> Int`, `par-filter`, `par-flat-map`)
+    //    polymorphic types (`Int -> Int`, `String -> Int`, `filter`, `flat-map`)
     //    in the SAME script, regardless of builder order.
     let mut par_host = Host::sandbox(200_000)
         .with_par()
         .with_max_parallel_threads(2)
         .with_strict_effects(true);
     let script = r#"
-use std.par.{ par-map, par-filter, par-flat-map }
+use std.par as par
 
-nums  = par-map (x -> x * x) (range 1 9)
-lens  = par-map str-len ['a', 'bb', 'ccc', 'dddd']
-evens = par-filter is-even (range 1 11)
-dups  = par-flat-map (n -> [n, n * 10]) [1, 2, 3]
+nums  = par.map (x -> x * x) (range 1 9)
+lens  = par.map str-len ['a', 'bb', 'ccc', 'dddd']
+evens = par.filter is-even (range 1 11)
+dups  = par.flat-map (n -> [n, n * 10]) [1, 2, 3]
 (nums, lens, evens, dups)
 "#;
     let res = par_host
@@ -3418,26 +3418,26 @@ dups  = par-flat-map (n -> [n, n * 10]) [1, 2, 3]
         ])
     );
 
-    // 4. Static purity enforcement: passing an effectful callback to `par-map`
+    // 4. Static purity enforcement: passing an effectful callback to `std.par.map`
     //    is rejected at compile time (Design 3 pure arrow `a -> b`).
     assert!(
         typecheck_with_prelude(Source::source(
-            "use std.par.{ par-map }\neffect Ask\npar-map (x -> Ask x) [1, 2]"
+            "use std.par as par\neffect Ask\npar.map (x -> Ask x) [1, 2]"
         ))
         .is_err(),
-        "par-map must statically reject effectful callbacks"
+        "std.par.map must statically reject effectful callbacks"
     );
 
-    // 5. Dynamic defense-in-depth: capturing an outer `mut` variable in `par-map`
+    // 5. Dynamic defense-in-depth: capturing an outer `mut` variable in `std.par.map`
     //    is rejected cleanly at runtime.
     let mut par_host2 = Host::sandbox(200_000).with_par();
     assert!(
         par_host2
             .eval_str(
-                "use std.par.{ par-map }\nmut acc = 0\npar-map (x -> do acc := acc + x\n x end) [1, 2, 3]"
+                "use std.par as par\nmut acc = 0\npar.map (x -> do acc := acc + x\n x end) [1, 2, 3]"
             )
             .is_err(),
-        "par-map must reject closures mutating captured outer mut bindings"
+        "std.par.map must reject closures mutating captured outer mut bindings"
     );
 
     // 6. Local in-language mocking of `Par-Map` via `on-effect` works deterministically
@@ -3445,10 +3445,10 @@ dups  = par-flat-map (n -> [n, n * 10]) [1, 2, 3]
     let mocked = Host::sandbox(200_000)
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 do
     on-effect k do | Par-Map (f, xs) -> k.resume (map f xs) end
-    par-map (x -> x + 10) [1, 2, 3]
+    par.map (x -> x + 10) [1, 2, 3]
 end
 "#,
         )
@@ -3460,10 +3460,10 @@ end
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-use std.par.{ par-map }
+use std.par as par
 do
     on-effect k do | Par-Map (f, xs) -> k.resume [f 'wrong'] end
-    par-map (x -> x + 1) [1, 2]
+    par.map (x -> x + 1) [1, 2]
 end
 "#
         ))

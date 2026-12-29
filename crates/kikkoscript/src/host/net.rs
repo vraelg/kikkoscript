@@ -315,7 +315,7 @@ impl<'a> Host<'a> {
                 let Some(stream) = guard.as_mut() else {
                     return Ok(Err(String::from("TCP handle is already closed")));
                 };
-                match stream.write(data.0.as_slice()) {
+                match stream.write(data.as_slice()) {
                     Ok(n) => Ok(Ok(n as i64)),
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(Ok(0)),
                     Err(err) => Ok(Err(format!("TCP write error: {}", err))),
@@ -331,6 +331,15 @@ impl<'a> Host<'a> {
                         Data::string(String::from("Invalid TCP handle")),
                     ));
                 };
+                if max_bytes <= 0 {
+                    return Ok(Data::label(
+                        "Tcp-Err",
+                        Data::string(format!(
+                            "Tcp-Try-Read max-bytes must be positive, got {}",
+                            max_bytes
+                        )),
+                    ));
+                }
                 let mut guard = sock.stream.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(stream) = guard.as_mut() else {
                     return Ok(Data::label(
@@ -338,7 +347,7 @@ impl<'a> Host<'a> {
                         Data::string(String::from("TCP handle is already closed")),
                     ));
                 };
-                let cap = (max_bytes.clamp(1, MAX_READ_CHUNK as i64)) as usize;
+                let cap = (max_bytes.min(MAX_READ_CHUNK as i64)) as usize;
                 let mut buf = vec![0u8; cap];
                 match stream.read(&mut buf) {
                     Ok(0) => Ok(Data::label("Tcp-Eof", Data::Unit)),
@@ -435,21 +444,37 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
 const MAX_CONNECT_ADDRS: usize = 16;
 
 /// Attempts to connect sequentially to up to [`MAX_CONNECT_ADDRS`] resolved
-/// candidate addresses under a single shared overall deadline so multi-record
-/// DNS responses cannot multiply connection latency by `N`.
+/// candidate addresses under a single shared overall deadline, slicing each
+/// attempt's timeout (`remaining / remaining_addrs.max(1)` with a 100 ms floor
+/// capped by `remaining`) so a single silently-blackholed address cannot starve
+/// subsequent fallback addresses.
 fn connect_any_with_deadline(
     addrs: &[std::net::SocketAddr],
     overall_timeout: std::time::Duration,
 ) -> Result<std::net::TcpStream, String> {
-    use std::net::TcpStream;
-    use std::time::Instant;
+    connect_any_with_deadline_using(addrs, overall_timeout, |addr, slice| {
+        std::net::TcpStream::connect_timeout(addr, slice)
+    })
+}
+
+fn connect_any_with_deadline_using<S, F>(
+    addrs: &[std::net::SocketAddr],
+    overall_timeout: std::time::Duration,
+    mut connect_fn: F,
+) -> Result<S, String>
+where
+    F: FnMut(&std::net::SocketAddr, std::time::Duration) -> io::Result<S>,
+{
+    use std::time::{Duration, Instant};
+
+    const MIN_PER_ADDR_TIMEOUT: Duration = Duration::from_millis(100);
 
     let deadline = Instant::now() + overall_timeout;
     let limit = addrs.len().min(MAX_CONNECT_ADDRS);
     let mut attempted = 0usize;
     let mut last_err: Option<io::Error> = None;
 
-    for addr in &addrs[..limit] {
+    for (idx, addr) in addrs[..limit].iter().enumerate() {
         let now = Instant::now();
         let Some(remaining) = deadline.checked_duration_since(now) else {
             break;
@@ -457,8 +482,12 @@ fn connect_any_with_deadline(
         if remaining.is_zero() {
             break;
         }
+        let remaining_addrs = (limit - idx).max(1) as u32;
+        let slice = (remaining / remaining_addrs)
+            .max(MIN_PER_ADDR_TIMEOUT)
+            .min(remaining);
         attempted += 1;
-        match TcpStream::connect_timeout(addr, remaining) {
+        match connect_fn(addr, slice) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = Some(err),
         }
@@ -570,5 +599,108 @@ mod tcp_ssrf_tests {
             "expected cap at 16 attempts, got: {}",
             err
         );
+    }
+
+    #[test]
+    fn connect_any_with_deadline_slices_per_addr_timeout_without_starving_fallback() {
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        let blackhole_v6: SocketAddr = "[::1]:65001".parse().unwrap();
+        let live_v4: SocketAddr = "127.0.0.1:65002".parse().unwrap();
+
+        let mut observed_slices: Vec<(SocketAddr, Duration)> = Vec::new();
+        let connected = connect_any_with_deadline_using(
+            &[blackhole_v6, live_v4],
+            Duration::from_millis(500),
+            |addr, slice| {
+                observed_slices.push((*addr, slice));
+                if *addr == blackhole_v6 {
+                    // Simulate a silently dropped SYN consuming the full per-address slice.
+                    std::thread::sleep(slice);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "simulated blackhole"))
+                } else {
+                    Ok(*addr)
+                }
+            },
+        )
+        .expect("fallback IPv4 must succeed after blackholed IPv6 slice expires");
+
+        assert_eq!(connected, live_v4);
+        assert_eq!(observed_slices.len(), 2);
+        assert!(
+            observed_slices[0].1 <= Duration::from_millis(260),
+            "first of 2 addresses under 500 ms deadline must be sliced near 250 ms, got {:?}",
+            observed_slices[0].1
+        );
+        assert!(
+            observed_slices[0].1 >= Duration::from_millis(100),
+            "per-address slice must honor 100 ms floor, got {:?}",
+            observed_slices[0].1
+        );
+
+        // With 10 addresses under 500 ms, the 100 ms floor applies (500 / 10 = 50 -> 100 ms),
+        // capped by remaining time so total attempts stop once the overall deadline expires.
+        let many: Vec<SocketAddr> = (0..10)
+            .map(|i| SocketAddr::from(([127, 0, 0, 1], 60_000 + i)))
+            .collect();
+        let mut many_slices: Vec<Duration> = Vec::new();
+        let res: Result<(), String> = connect_any_with_deadline_using(
+            &many,
+            Duration::from_millis(260),
+            |_addr, slice| {
+                many_slices.push(slice);
+                std::thread::sleep(slice);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "blackhole"))
+            },
+        );
+        assert!(res.is_err());
+        assert!(
+            many_slices.len() >= 2 && many_slices.len() <= 4,
+            "expected ~3 sliced attempts under 260 ms deadline with 100 ms floor, got {:?}",
+            many_slices
+        );
+        assert!(
+            many_slices[0] >= Duration::from_millis(95)
+                && many_slices[0] <= Duration::from_millis(110),
+            "10-addr slice under 260 ms must clamp to ~100 ms floor, got {:?}",
+            many_slices[0]
+        );
+    }
+
+    #[test]
+    fn tcp_try_read_rejects_non_positive_max_bytes_with_tcp_err() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (_sock, _) = listener.accept().expect("accept client");
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+
+        let mut host = Host::sandbox(200_000).with_tcp_allowlist(["127.0.0.1"]);
+        let (zero_err, neg_err): (bool, bool) = host
+            .eval_str_as(&format!(
+                r#"
+use std.net.{{ tcp-open, tcp-try-read, tcp-close }}
+conn = unwrap (tcp-open "127.0.0.1" {port})
+defer do tcp-close conn end
+r0 = match tcp-try-read conn 0 do
+    | Tcp-Err msg -> str-contains "positive" msg
+    | _ -> false
+end
+rn = match tcp-try-read conn -5 do
+    | Tcp-Err msg -> str-contains "positive" msg
+    | _ -> false
+end
+(r0, rn)
+"#,
+                port = port
+            ))
+            .expect("tcp-try-read non-positive max-bytes script should succeed");
+        assert!(zero_err, "max-bytes = 0 must return Tcp-Err");
+        assert!(neg_err, "max-bytes = -5 must return Tcp-Err");
+        let _ = server.join();
     }
 }

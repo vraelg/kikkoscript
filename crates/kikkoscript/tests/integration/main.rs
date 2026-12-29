@@ -123,6 +123,7 @@ mod wave12d_p3_white_glove_4_to_7;
 mod wave13a_host_net_os_core;
 mod wave13a_namespace_naming_audit;
 mod wave13a_secrets_crypto_symmetry;
+mod wave13a1_keywords_curried_ffi_and_hygiene;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;
 mod wave_g_security_reaudit;

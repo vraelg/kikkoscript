@@ -493,9 +493,27 @@ impl LspServer {
                 overrides.insert(open_path, Source::named(&open_doc.text, &open_disp));
             }
         }
+        let mut dep_resolution_error: Option<String> = None;
         let candidates = if self.allow_disk_reads {
             let mut merged: BTreeMap<String, Module> = BTreeMap::new();
-            if let Some((ref ws_ctx, ref member)) = ws_member {
+            let member_ctx = ws_member.clone().or_else(|| {
+                let (manifest, root) = pkg_ctx_fallback.as_ref()?;
+                let pkg = manifest.pkg().ok()?;
+                let member = crate::manifest::WorkspaceMember {
+                    name: pkg.name.clone(),
+                    root: root.to_path_buf(),
+                    manifest: manifest.clone(),
+                };
+                let ws_ctx = crate::manifest::WorkspaceContext {
+                    lock_root: root.to_path_buf(),
+                    current_root: root.to_path_buf(),
+                    current_manifest: manifest.clone(),
+                    is_workspace: false,
+                    members: vec![member.clone()],
+                };
+                Some((ws_ctx, member))
+            });
+            if let Some((ref ws_ctx, ref member)) = member_ctx {
                 let include_dev = crate::doc::is_dev_target_file(&member.root, file_path);
                 let resolve_opts = crate::deps::ResolveOptions {
                     lock_root: ws_ctx.lock_root.clone(),
@@ -504,32 +522,65 @@ impl LspServer {
                     verify_lock_if_present: true,
                     include_dev,
                     cache_dir: None,
-                    allow_env_cache_dir: true,
+                    key_base_policy: crate::deps::KeyBasePolicy::Strict,
                 };
-                if let Ok(ws_cands) = crate::doc::load_workspace_member_candidates_with_overrides(
-                    ws_ctx,
-                    member,
-                    &resolve_opts,
-                    &overrides,
-                    Some(file_path),
-                ) {
-                    merged.extend(ws_cands);
-                } else if let Ok((lib_opt, src_sibs)) =
+                let (runtime_deps, dev_deps) =
+                    match crate::deps::resolve_member_dep_modules(ws_ctx, member, &resolve_opts) {
+                        Ok(pair) => pair,
+                        Err(dep_err) => {
+                            dep_resolution_error = Some(dep_err);
+                            (Vec::new(), Vec::new())
+                        }
+                    };
+                for dep in &runtime_deps {
+                    if let Some(name) = dep.name() {
+                        merged.insert(name, dep.clone());
+                    }
+                }
+                if let Ok((lib_opt, src_sibs)) =
                     crate::deps::load_src_sibling_modules_with_overrides(
                         &member.root,
                         &overrides,
                         Some(file_path),
                     )
                 {
-                    if let Some(lib_mod) = lib_opt {
+                    if let Some(lib_base) = lib_opt {
+                        let mut lib_children: Vec<Module> = lib_base.children().to_vec();
+                        let mut seen: BTreeSet<String> =
+                            lib_children.iter().filter_map(|c| c.name()).collect();
+                        for dep in &runtime_deps {
+                            if let Some(name) = dep.name() {
+                                if seen.insert(name) {
+                                    lib_children.push(dep.clone());
+                                }
+                            }
+                        }
+                        let lib_mod =
+                            Module::from_parts(Arc::clone(lib_base.source()), lib_children);
                         merged.insert("lib".to_string(), lib_mod.clone().with_name("lib"));
-                        if member.name != "lib" {
-                            merged.insert(member.name.clone(), lib_mod.with_name(member.name.clone()));
+                        let dep_uses_pkg_name = member.manifest.dependencies.contains_key(&member.name)
+                            || (include_dev
+                                && member.manifest.dev_dependencies.contains_key(&member.name));
+                        if !dep_uses_pkg_name
+                            && member.name != "lib"
+                            && !merged.contains_key(&member.name)
+                        {
+                            merged.insert(
+                                member.name.clone(),
+                                lib_mod.with_name(member.name.clone()),
+                            );
                         }
                     }
                     for sib in src_sibs {
                         if let Some(name) = sib.name() {
                             merged.entry(name).or_insert(sib);
+                        }
+                    }
+                }
+                if include_dev {
+                    for dep in dev_deps {
+                        if let Some(name) = dep.name() {
+                            merged.insert(name, dep);
                         }
                     }
                 }
@@ -543,10 +594,9 @@ impl LspServer {
                     merged.entry(k).or_insert(v);
                 }
             } else {
-                let pkg_ref = pkg_ctx_fallback.as_ref().map(|(m, r)| (*r, m));
                 merged = load_candidate_sibling_modules(
                     search_dir,
-                    pkg_ref,
+                    None,
                     &overrides,
                     Some(file_path),
                 );
@@ -576,12 +626,31 @@ impl LspServer {
             file_path.file_stem().and_then(|s| s.to_str())
         };
         let siblings = select_referenced_siblings(&source, exclude_name, &candidates);
-        if siblings.is_empty() {
+        let mut analysis = if siblings.is_empty() {
             analyze_document_with_options(source, false)
         } else {
             let mod_tree = Module::from_parts(source, siblings);
             analyze_module_document_with_options(&mod_tree, false)
+        };
+        if let Some(err_msg) = dep_resolution_error {
+            analysis.diagnostics.insert(
+                0,
+                kikkoscript::inspect::DiagnosticInfo {
+                    message: err_msg,
+                    range: TextRange {
+                        start_line: 0,
+                        start_col: 0,
+                        end_line: 0,
+                        end_col: 0,
+                        start_byte: 0,
+                        end_byte: 0,
+                    },
+                    hint: None,
+                    macro_trace: Vec::new(),
+                },
+            );
         }
+        analysis
     }
 
     fn handle_hover(&self, params: Option<&Json>) -> Json {
@@ -1212,6 +1281,7 @@ fn is_reserved_rename_name(name: &str) -> bool {
             | "Char"
             | "Keyword"
             | "Bytes"
+            | "Secret-Bytes"
             | "F64Array"
             | "Regex"
             | "Any"

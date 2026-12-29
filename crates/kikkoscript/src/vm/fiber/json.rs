@@ -800,6 +800,12 @@ fn stringify_json_inner(
                         val.format_preview(128)
                     )));
                 };
+                if lbl.opaque().is_some() {
+                    return Err(JsonError::type_error(format!(
+                        "`json-stringify` expects an unsealed `Json` value, found opaque '{}'",
+                        val.format_preview(128)
+                    )));
+                }
                 match lbl.0.as_str() {
                     "Json-Null" => push_checked(&mut out, "null", max_bytes)?,
                     "Json-Bool" => match lbl.1 {

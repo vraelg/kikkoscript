@@ -537,6 +537,132 @@ impl<T: ?Sized> Inject for core::marker::PhantomData<T> {
     }
 }
 
+/// Return value accepted by native Rust callbacks registered via
+/// `Host::with_fn` and `HostModule::with_fn`.
+///
+/// Implemented for `Result<R, String>` (the sole `Result` implementation,
+/// preserving zero-annotation type inference for fallible closures like
+/// `|x: i64| Ok(x + 1)`), all built-in [`Inject`] types, and user types
+/// deriving `#[derive(Inject)]`.
+pub trait HostReturn {
+    /// KikkoScript-serializable output type returned on success.
+    type Output: Inject;
+
+    /// Converts this return value into `Result<Self::Output, String>`.
+    fn into_host_result(self) -> core::result::Result<Self::Output, String>;
+}
+
+impl<R: Inject> HostReturn for core::result::Result<R, String> {
+    type Output = R;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<R, String> {
+        self
+    }
+}
+
+macro_rules! impl_infallible_host_return {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl HostReturn for $ty {
+                type Output = Self;
+
+                #[inline]
+                fn into_host_result(self) -> core::result::Result<Self, String> {
+                    Ok(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_infallible_host_return!(
+    (),
+    bool,
+    i64,
+    f64,
+    String,
+    Rat,
+    Bytes,
+    SecretBytes,
+    FloatArray,
+    Data,
+    UserDataHandle,
+    HostFnHandle,
+);
+
+impl<T: Inject> HostReturn for Vec<T> {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl<T: Inject> HostReturn for Option<T> {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl<T: Inject> HostReturn for BTreeMap<String, T> {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl<T: Inject + Ord> HostReturn for BTreeSet<T> {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl<A: Inject, B: Inject> HostReturn for (A, B) {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl<A: Inject, B: Inject, C: Inject> HostReturn for (A, B, C) {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl<A: Inject, B: Inject, C: Inject, D: Inject> HostReturn for (A, B, C, D) {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl<T: ?Sized> HostReturn for core::marker::PhantomData<T> {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3627,6 +3627,8 @@ impl Lexer {
                         ));
                     }
                     total = end_pos - (self.index + 1);
+                } else {
+                    total = scan - (self.index + 1);
                 }
 
                 let name = self.source.contents[self.index + 1..self.index + 1 + total]

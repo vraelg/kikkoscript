@@ -331,6 +331,36 @@ fn emit_inject_impl(b: &mut Builder, input: &DeriveInput) {
             emit_ty_body(b, input);
         });
     });
+
+    // Implement `HostReturn` so derived `Inject` types can also be returned
+    // directly (infallibly) from `Host::with_fn` / `HostModule::with_fn`.
+    emit_impl_header(b, input, "HostReturn");
+    b.group(Delimiter::Brace, m, |b| {
+        b.ident("type", m);
+        b.ident("Output", m);
+        b.punct('=', Spacing::Alone, m);
+        b.ident("Self", m);
+        b.punct(';', Spacing::Alone, m);
+
+        b.ident("fn", m);
+        b.ident("into_host_result", m);
+        b.group(Delimiter::Parenthesis, m, |b| {
+            b.ident("self", m);
+        });
+        b.arrow(m);
+        b.core_path(&["result", "Result"], m);
+        b.punct('<', Spacing::Alone, m);
+        b.ident("Self", m);
+        b.punct(',', Spacing::Alone, m);
+        b.priv_path(cp, &["String"], m);
+        b.punct('>', Spacing::Alone, m);
+        b.group(Delimiter::Brace, m, |b| {
+            b.core_path(&["result", "Result", "Ok"], m);
+            b.group(Delimiter::Parenthesis, m, |b| {
+                b.ident("self", m);
+            });
+        });
+    });
 }
 
 fn field_record_key(f: &NamedField) -> String {

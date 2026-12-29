@@ -79,9 +79,13 @@ pub fn run_cli() -> ! {
             deps::fetch_with_opts(opts.path, opts.locked, opts.offline, opts.cache_dir)
                 .map_err(CliError::from)
         }
-        Cli::Lock(opts) => {
-            deps::lock_with_opts(opts.path, opts.offline, opts.cache_dir).map_err(CliError::from)
-        }
+        Cli::Lock(opts) => deps::lock_with_opts(
+            opts.path,
+            opts.offline,
+            opts.accept_effect_changes,
+            opts.cache_dir,
+        )
+        .map_err(CliError::from),
         Cli::Check(opts) => check::check_with_opts(opts),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check).map_err(CliError::from),
         Cli::Doc(opts) => doc::doc_with_opts(opts).map_err(CliError::from),

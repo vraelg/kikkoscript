@@ -118,6 +118,10 @@ impl RecGroup {
                 .args
                 .iter()
                 .any(|item| Self::contains_closure(item, depth + 1, budget)),
+            Data::HostFn(hf) => hf
+                .captured_args()
+                .iter()
+                .any(|item| Self::contains_closure(item, depth + 1, budget)),
             _ => false,
         }
     }
@@ -236,6 +240,25 @@ impl RecGroup {
                 {
                     for item in &mut Arc::make_mut(&mut pb.0).args {
                         Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                    }
+                }
+            }
+            Data::HostFn(hf) => {
+                if depth >= 64 || *budget == 0 {
+                    return;
+                }
+                let mut scan = *budget;
+                if hf
+                    .captured_args()
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    let mut args = hf.captured_args().to_vec();
+                    for item in &mut args {
+                        Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                    }
+                    if let Some(updated) = hf.with_captured_args_preserving_id(args) {
+                        *hf = updated;
                     }
                 }
             }
@@ -373,6 +396,25 @@ impl RecGroup {
                 {
                     for item in &mut Arc::make_mut(&mut pb.0).args {
                         Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                    }
+                }
+            }
+            Data::HostFn(hf) => {
+                if depth >= 64 || *budget == 0 {
+                    return;
+                }
+                let mut scan = *budget;
+                if hf
+                    .captured_args()
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    let mut args = hf.captured_args().to_vec();
+                    for item in &mut args {
+                        Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                    }
+                    if let Some(updated) = hf.with_captured_args_preserving_id(args) {
+                        *hf = updated;
                     }
                 }
             }
@@ -640,5 +682,99 @@ mod tests {
 
         // Detaching the sliced view releases the hidden closure and avoids a RecGroup cycle.
         assert_eq!(w1.strong_count(), 0);
+    }
+
+    #[test]
+    fn rec_group_store_stripped_and_load_with_owner_handle_curried_host_fn() {
+        use crate::data::HostFnHandle;
+
+        let l1 = Arc::new(Lambda::empty());
+        let l2 = Arc::new(Lambda::empty());
+        let w1 = Arc::downgrade(&l1);
+        let w2 = Arc::downgrade(&l2);
+
+        let group = RecGroup::new(2);
+        let group_weak = Arc::downgrade(&group);
+
+        let mut c1 = Closure::wrap(l1);
+        c1.captures.push(Upvalue::WeakGroup {
+            group: Arc::downgrade(&group),
+            group_id: group.id(),
+            slot: 1,
+        });
+        c1.retain_rec_group(Arc::clone(&group));
+
+        let mut c2 = Closure::wrap(l2);
+        c2.captures.push(Upvalue::WeakGroup {
+            group: Arc::downgrade(&group),
+            group_id: group.id(),
+            slot: 0,
+        });
+        c2.retain_rec_group(Arc::clone(&group));
+
+        // Build a curried HostFn capturing `c1` (which owns a strong `Arc<RecGroup>`).
+        let base_hf = HostFnHandle::new_curried("wrap_rec", 2, true, |args| Ok(args[0].clone()));
+        let partial_hf = base_hf
+            .invoke(Data::Closure(Box::new(c1)))
+            .expect("partial application of 2-arg HostFn");
+        assert_eq!(Arc::strong_count(&group), 3);
+
+        // Keep `original` alive across store and repeated loads to verify handle
+        // identity equality (`load1 == load2` and `load1 == original`) and CoW isolation.
+        let original = partial_hf.clone();
+        RecGroup::store_stripped(&group, 0, partial_hf);
+        RecGroup::store_stripped(&group, 1, Data::Closure(Box::new(c2)));
+
+        let load1 = RecGroup::load_with_owner(&group, 0).expect("slot 0 must be populated");
+        let load2 = RecGroup::load_with_owner(&group, 0).expect("slot 0 must be populated");
+        assert_eq!(load1, load2);
+        assert_eq!(load1, original);
+        if let (Data::HostFn(orig_hf), Data::HostFn(h1), Data::HostFn(h2)) =
+            (&original, &load1, &load2)
+        {
+            assert_eq!(h1.id(), orig_hf.id());
+            assert_eq!(h2.id(), orig_hf.id());
+            assert_ne!(h1.backing_ptr(), orig_hf.backing_ptr());
+            assert_ne!(h1.backing_ptr(), h2.backing_ptr());
+        } else {
+            panic!("expected Data::HostFn");
+        }
+        drop(original);
+        drop(load1);
+        drop(load2);
+
+        // After stripping both slots and dropping external clones, only the local
+        // `group` owns the RecGroup (zero cycle).
+        assert_eq!(Arc::strong_count(&group), 1);
+
+        // Loading slot 0 re-attaches a strong `Arc<RecGroup>` inside the curried HostFn.
+        let loaded = RecGroup::load_with_owner(&group, 0).expect("slot 0 must be populated");
+        assert_eq!(Arc::strong_count(&group), 2);
+
+        // Dropping the defining frame's `group` keeps the RecGroup live via the loaded HostFn.
+        drop(group);
+        assert_eq!(group_weak.strong_count(), 1);
+        assert_eq!(w1.strong_count(), 2);
+        assert_eq!(w2.strong_count(), 1);
+
+        // Invoking the loaded curried HostFn yields `c1` with live access to sibling slot 1.
+        let Data::HostFn(loaded_hf) = loaded else {
+            panic!("expected Data::HostFn");
+        };
+        let returned = loaded_hf
+            .invoke(Data::Unit)
+            .expect("saturating loaded curried HostFn");
+        let Data::Closure(returned_closure) = returned else {
+            panic!("expected Data::Closure");
+        };
+        assert_eq!(returned_closure.rec_groups.len(), 1);
+        assert!(returned_closure.captures[0].load().is_some());
+
+        // Dropping all external handles reclaims the entire RecGroup with zero leak.
+        drop(returned_closure);
+        drop(loaded_hf);
+        assert_eq!(group_weak.strong_count(), 0);
+        assert_eq!(w1.strong_count(), 0);
+        assert_eq!(w2.strong_count(), 0);
     }
 }

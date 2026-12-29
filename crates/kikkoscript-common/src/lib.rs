@@ -18,7 +18,7 @@ pub mod __private {
     pub use crate::{
         data::Data,
         effect::EffectType,
-        inject::{Inject, MAX_INJECT_DEPTH},
+        inject::{HostReturn, Inject, MAX_INJECT_DEPTH},
         ty::{FieldRow, RowVarId, Ty},
     };
 }
@@ -57,8 +57,8 @@ pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFE
 pub use error::{
     BytecodeError, InvalidOpcodeError, ModuleLoadError, RegexCompileError, VerifyError,
 };
-pub use inject::{Inject, MAX_INJECT_DEPTH};
-pub use lit::Lit;
+pub use inject::{HostReturn, Inject, MAX_INJECT_DEPTH};
+pub use lit::{is_valid_keyword, is_valid_keyword_dotted, is_valid_keyword_segment, Lit};
 pub use module::{
     Module, PackageEntry, ENTRY_POINT, EXTENSION, LIB_ENTRY_POINT, MOD_ENTRY_POINT,
 };

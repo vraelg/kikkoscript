@@ -3,9 +3,13 @@
 //! optional secret keys (`0..=64` bytes) with zeroize-on-finalize and
 //! zeroize-on-drop state cleanup.
 
-use alloc::{string::String, vec::Vec};
+#[cfg(test)]
+use alloc::string::String;
+use alloc::vec::Vec;
 
-use super::{encode_hex_lower, zeroize_bytes, zeroize_u64s};
+#[cfg(test)]
+use super::encode_hex_lower;
+use super::{zeroize_bytes, zeroize_u64s};
 
 /// RFC 7693 BLAKE2b IV (same fractional square-root constants as SHA-512).
 const BLAKE2B_IV: [u64; 8] = [
@@ -101,6 +105,7 @@ impl Blake2b {
     }
 
     /// Creates a standard unkeyed 64-byte BLAKE2b-512 hasher.
+    #[cfg(test)]
     pub fn new_512() -> Self {
         Self::new(64, &[]).expect("valid 64-byte unkeyed BLAKE2b")
     }
@@ -155,6 +160,7 @@ impl Blake2b {
 
     /// Finalizes a 64-byte BLAKE2b digest into a fixed array, zeroizing
     /// internal state.
+    #[cfg(test)]
     pub fn finalize_64(mut self) -> [u8; 64] {
         self.finalize_64_inner()
     }
@@ -221,6 +227,7 @@ impl Blake2b {
 }
 
 /// Computes the 64-byte unkeyed RFC 7693 BLAKE2b-512 digest of `data`.
+#[cfg(test)]
 pub fn blake2b_bytes(data: &[u8]) -> [u8; 64] {
     let mut h = Blake2b::new_512();
     h.update(data);
@@ -228,6 +235,7 @@ pub fn blake2b_bytes(data: &[u8]) -> [u8; 64] {
 }
 
 /// Computes the 128-character lowercase hex unkeyed BLAKE2b-512 digest of `data`.
+#[cfg(test)]
 pub fn blake2b_hex(data: &[u8]) -> String {
     encode_hex_lower(&blake2b_bytes(data))
 }

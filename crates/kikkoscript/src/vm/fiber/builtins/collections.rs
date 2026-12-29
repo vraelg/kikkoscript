@@ -572,6 +572,15 @@ impl Fiber {
             }
             Builtin::RecordKeys => match arg {
                 Data::Record(rec) => {
+                    if rec.opaque().is_some() {
+                        return Err(type_err(
+                            span,
+                            &format!(
+                                "`record-keys` cannot inspect opaque record '{}'",
+                                Data::Record(rec).format_preview(128)
+                            ),
+                        ));
+                    }
                     self.charge_work_steps(rec.len())?;
                     self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 16))?;
                     Ok(Data::list(rec.keys().map(Data::string).collect()))
@@ -585,7 +594,18 @@ impl Fiber {
                 let (k_data, r_data) = expect_tuple2(span, arg, "record-has")?;
                 let key = expect_str_ref(span, &k_data, "record-has")?;
                 match r_data {
-                    Data::Record(rec) => Ok(Data::Boolean(rec.contains_key(key))),
+                    Data::Record(rec) => {
+                        if rec.opaque().is_some() {
+                            return Err(type_err(
+                                span,
+                                &format!(
+                                    "`record-has` cannot inspect opaque record '{}'",
+                                    Data::Record(rec).format_preview(128)
+                                ),
+                            ));
+                        }
+                        Ok(Data::Boolean(rec.contains_key(key)))
+                    }
                     other => Err(type_err(span, &format!(
                         "`record-has` expects a Record, found '{}'",
                         other.format_preview(256)
@@ -594,6 +614,15 @@ impl Fiber {
             }
             Builtin::RecordToMap => match arg {
                 Data::Record(rec) => {
+                    if rec.opaque().is_some() {
+                        return Err(type_err(
+                            span,
+                            &format!(
+                                "`record-to-map` cannot inspect opaque record '{}'",
+                                Data::Record(rec).format_preview(128)
+                            ),
+                        ));
+                    }
                     self.charge_work_steps(rec.len())?;
                     self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 32))?;
                     let mut out = BTreeMap::new();
@@ -611,6 +640,24 @@ impl Fiber {
                 let (override_data, base_data) = expect_tuple2(span, arg, "record-merge")?;
                 match (override_data, base_data) {
                     (Data::Record(ovr), Data::Record(base)) => {
+                        if ovr.opaque().is_some() {
+                            return Err(type_err(
+                                span,
+                                &format!(
+                                    "`record-merge` cannot merge opaque record '{}'",
+                                    Data::Record(ovr).format_preview(128)
+                                ),
+                            ));
+                        }
+                        if base.opaque().is_some() {
+                            return Err(type_err(
+                                span,
+                                &format!(
+                                    "`record-merge` cannot merge opaque record '{}'",
+                                    Data::Record(base).format_preview(128)
+                                ),
+                            ));
+                        }
                         let total = base.len().saturating_add(ovr.len());
                         self.charge_work_steps(total)?;
                         self.charge_bytes(total.saturating_mul(core::mem::size_of::<Data>() + 24))?;

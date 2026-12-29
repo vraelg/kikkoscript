@@ -15,7 +15,7 @@ use kikkoscript::{
 
 use crate::{
     cli::DocOpts,
-    deps::{self, ResolveOptions},
+    deps::{self, KeyBasePolicy, ResolveOptions},
     manifest::{Manifest, WorkspaceContext, WorkspaceMember},
     SOURCE,
 };
@@ -198,11 +198,40 @@ pub(crate) struct SingleFilePackageContext {
     pub siblings: Vec<Module>,
 }
 
+fn is_package_member_source_file(member: &WorkspaceMember, clean_file: &Path) -> bool {
+    let canon_root = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
+    let canon_file = fs::canonicalize(clean_file).unwrap_or_else(|_| clean_file.to_path_buf());
+    if let Ok(rel) = canon_file.strip_prefix(&canon_root) {
+        if matches!(
+            rel.components().next(),
+            Some(std::path::Component::Normal(seg))
+                if seg == std::ffi::OsStr::new(SOURCE)
+                    || seg == std::ffi::OsStr::new("tests")
+                    || seg == std::ffi::OsStr::new("examples")
+        ) {
+            return true;
+        }
+    }
+    member.manifest.bins.iter().any(|b| {
+        let bin_path = member.root.join(&b.path);
+        fs::canonicalize(&bin_path)
+            .ok()
+            .is_some_and(|canon_bin| canon_bin == canon_file)
+    })
+}
+
 /// Discovers an enclosing Umibudo package for `file_path` (or uses
 /// `explicit_pkg_dir` when `--in-package <dir>` is supplied), resolves its
 /// sibling `src/` modules + `[dependencies]` (+ `[dev-dependencies]` for test
 /// or example files), and returns `Ok(None)` cleanly when no `Umibudo.toml`
 /// exists (unless `locked` or `explicit_pkg_dir` is set).
+///
+/// When `require_member_layout` is `true` (used under `--sandbox` and
+/// `--profile pure` when `--locked` is not set), stray standalone files
+/// outside `src/`, `tests/`, `examples/`, and declared `[[bin]]` targets do
+/// not bind to an unrelated ancestor `Umibudo.toml`, while actual package
+/// source files (and any `--locked` invocation) always enforce the enclosing
+/// package manifest and lockfile.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_single_file_package_context(
     file_path: &Path,
@@ -214,7 +243,8 @@ pub(crate) fn discover_single_file_package_context(
     locked: bool,
     force_include_dev: bool,
     cache_dir: Option<&Path>,
-    allow_env_cache_dir: bool,
+    key_base_policy: KeyBasePolicy,
+    require_member_layout: bool,
 ) -> Result<Option<SingleFilePackageContext>, String> {
     let clean_file = crate::manifest::strip_trailing_slashes(file_path);
     let ws_ctx = if let Some(pkg_dir) = explicit_pkg_dir {
@@ -253,6 +283,14 @@ pub(crate) fn discover_single_file_package_context(
         Err(err) => return Err(err),
     };
 
+    if require_member_layout
+        && explicit_pkg_dir.is_none()
+        && !locked
+        && !is_package_member_source_file(&member, &clean_file)
+    {
+        return Ok(None);
+    }
+
     let edition = match member.manifest.pkg()?.edition.as_deref() {
         Some(ed) => Edition::parse(ed).map_err(|e| e.to_string())?,
         None => Edition::default(),
@@ -266,7 +304,7 @@ pub(crate) fn discover_single_file_package_context(
         verify_lock_if_present: true,
         include_dev,
         cache_dir: cache_dir.map(Path::to_path_buf),
-        allow_env_cache_dir,
+        key_base_policy,
     };
 
     let empty = BTreeMap::new();
@@ -384,7 +422,7 @@ pub(crate) fn load_candidate_sibling_modules(
                 verify_lock_if_present: true,
                 include_dev: false,
                 cache_dir: None,
-                allow_env_cache_dir: true,
+                key_base_policy: KeyBasePolicy::Strict,
             };
             if let Ok(ws_cands) = load_workspace_member_candidates_with_overrides(
                 &ws_ctx,
@@ -601,7 +639,7 @@ pub fn generate_markdown_with_package(
                 verify_lock_if_present: true,
                 include_dev: false,
                 cache_dir: None,
-                allow_env_cache_dir: true,
+                key_base_policy: KeyBasePolicy::Strict,
             };
             let empty_overrides = BTreeMap::new();
             let cands = if path_meta.is_dir() {

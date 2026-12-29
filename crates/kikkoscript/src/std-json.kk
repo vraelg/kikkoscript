@@ -89,14 +89,14 @@ std = mod do
                 | k if is-string k -> get-field k cur
                 | i -> get-index i cur
             end
-            go = (rem, cur) -> match rem do
+            go = rem cur -> match rem do
                 | [] -> Some cur
                 | [seg, ..rest] -> match step seg cur do
-                    | Some next -> go (rest, next)
+                    | Some next -> go rest next
                     | None -> None
                 end
             end
-            go (path, val)
+            go path val
         end
 
         ;;; Extracts a `String` from `Json-Str`.

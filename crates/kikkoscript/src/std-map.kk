@@ -25,6 +25,7 @@ std = mod do
         @pub {
             select, select-all,
             get-in, assoc-in, update-in, deep-merge,
+            qualify-keys,
         }
 
         ;;; Data-driven open map selector (Clojure 1.13 `select-keys` / defaults /
@@ -77,5 +78,21 @@ std = mod do
         ;;; Recursively merges nested persistent maps (`base |> deep-merge override`).
         deep-merge :: Map[k, v] -> Map[k, v] -> Map[k, v]
         deep-merge = override base -> __map-deep-merge override base
+
+        ;;; Qualifies every keyword key in `coll` under unqualified namespace
+        ;;; `prefix` (`:db` + `{ :host "a", :tls/verify true }` ->
+        ;;; `Ok { :db/host "a", :db.tls/verify true }`). Fails closed on an
+        ;;; already-qualified `prefix` (even for empty maps) or any bare dotted
+        ;;; key that cannot be qualified after `/`.
+        qualify-keys :: Keyword -> Map[Keyword, v] -> Result[Map[Keyword, v], String]
+        qualify-keys = prefix coll -> match keyword-qualify prefix :x do
+            | Err err -> Err err
+            | Ok _ -> try-reduce (
+                acc (k, v) -> match keyword-qualify prefix k do
+                    | Ok qk -> Ok (map-assoc qk v acc)
+                    | Err err -> Err err
+                end
+            ) (map-empty ()) (map-entries coll)
+        end
     end
 end

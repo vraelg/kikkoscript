@@ -214,7 +214,7 @@ fn wave4_host_registered_custom_tags_and_par_propagation() {
 
     let script = r##"
 use std.ii.{ parse, get-keyword, as-rat, as-string }
-use std.par.{ par-map }
+use std.par as par
 
 doc = unwrap (parse "{ :price #cents 1999, :code #upper \"kikko\" }")
 assert-eq (get-keyword :price doc |?> as-rat) (Some (rat 1999 100))
@@ -226,7 +226,7 @@ assert (match bad do | Err _ -> true | Ok _ -> false end)
 
 ; Parallel workers inherit host-registered custom `.ii` tags
 inputs = ["#cents 100", "#cents 250", "#cents 500"]
-parsed = par-map (s -> match parse s do | Ok (II-Rat r) -> r | _ -> rat-from-int 0 end) inputs
+parsed = par.map (s -> match parse s do | Ok (II-Rat r) -> r | _ -> rat-from-int 0 end) inputs
 assert-eq parsed [rat 1 1, rat 5 2, rat 5 1]
 true
 "##;
@@ -498,8 +498,12 @@ parse ("#_ :" ~ ident ~ " 1")
         ii::parse(valid_crlf_heredoc).unwrap()
     );
 
-    // H4: Unqualified dotted keywords (`:a.b`) are rejected on parse and stringify.
-    assert!(ii::parse(":a.b").is_err());
+    // H4: Bare dotted keywords (`:a.b`) parse, stringify, and format cleanly
+    // while `#:db{ :a.b 1 }` stays rejected because dots are disallowed after `/`.
+    let bare_dotted = ii::parse(":a.b").expect("bare dotted keyword must parse");
+    assert_eq!(bare_dotted, IIValue::Keyword("a.b".into()));
+    assert_eq!(ii::try_stringify(&bare_dotted).unwrap(), ":a.b");
+    assert_eq!(ii::format(":a.b").unwrap(), ":a.b\n");
     assert!(ii::parse("#:db{ :a.b 1 }").is_err());
     assert!(ii::parse(":net.tls/verify").is_ok());
 

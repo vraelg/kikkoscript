@@ -647,8 +647,20 @@ pub(crate) fn estimate_data_heap_bytes(
             Data::Rat(_) => {
                 charge_or_fail!(core::mem::size_of::<crate::common::Rat>());
             }
-            Data::UserData(_) | Data::HostFn(_) => {
+            Data::UserData(_) => {
                 charge_or_fail!(64);
+            }
+            Data::HostFn(hf) => {
+                let captured = hf.captured_args();
+                charge_or_fail!(64usize.saturating_add(
+                    captured
+                        .len()
+                        .saturating_mul(core::mem::size_of::<Data>()),
+                ));
+                check_node_cap!(captured.len());
+                for arg in captured {
+                    stack.push(Work::Owned(arg.clone()));
+                }
             }
             Data::Closure(c) => {
                 charge_or_fail!(core::mem::size_of::<Closure>()
@@ -2842,6 +2854,35 @@ pub(crate) fn reclaim_isolated_upvalue_cycles(weak_cells: Vec<Weak<UpvalueCell>>
                                 },
                             );
                             for item in pb.args() {
+                                work.push((Owner::Container(key), item));
+                            }
+                        }
+                    }
+                    Data::HostFn(hf) => {
+                        let key = ContainerKey(10, hf.backing_ptr());
+                        let sc = hf.strong_count();
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
+                                }
+                            }
+                        }
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            for item in hf.captured_args() {
                                 work.push((Owner::Container(key), item));
                             }
                         }

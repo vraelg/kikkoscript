@@ -1443,14 +1443,8 @@ impl Fiber {
                     }
                 }
                 Data::HostFn(hf) => {
-                    let arg = self.stack.pop_data();
-                    let _guard = super::enter_host_callback_reentrancy(|| self.current_span())?;
-                    let res = hf.invoke(arg).map_err(|msg| {
-                        Trace::error("HostFn", &msg, vec![self.current_span()])
-                    })?;
-                    drop(_guard);
-                    self.charge_host_value(&res)?;
-                    if n == 1 {
+                    let (res, consumed) = self.call_host_fn(hf, n)?;
+                    if n == consumed {
                         self.stack.push_data(res);
                         self.ip += ip_advance;
                         return Ok(Tick::Continue);
@@ -1458,7 +1452,7 @@ impl Fiber {
                     self.ip += ip_advance;
                     ip_advance = 0;
                     callee = res;
-                    argc -= 1;
+                    argc = (n - consumed) as u8;
                 }
                 Data::Effect(eff) => {
                     let arg = self.stack.pop_data();
@@ -1765,6 +1759,66 @@ impl Fiber {
                 }
             }
         }
+    }
+
+    #[inline(never)]
+    fn call_host_fn(
+        &mut self,
+        hf: crate::common::HostFnHandle,
+        n: usize,
+    ) -> Result<(Data, usize), Trace> {
+        if hf.remaining_arity() > 1 {
+            return self.call_host_fn_curried(hf, n);
+        }
+        if !hf.captured_args().is_empty() {
+            self.charge_work_steps(hf.captured_args().len().saturating_add(1))?;
+        }
+        let arg = self.stack.pop_data();
+        let _guard = super::enter_host_callback_reentrancy(|| self.current_span())?;
+        let res = hf
+            .invoke(arg)
+            .map_err(|msg| Trace::error("HostFn", &msg, vec![self.current_span()]))?;
+        drop(_guard);
+        self.charge_host_value(&res)?;
+        Ok((res, 1))
+    }
+
+    #[inline(never)]
+    fn call_host_fn_curried(
+        &mut self,
+        hf: crate::common::HostFnHandle,
+        n: usize,
+    ) -> Result<(Data, usize), Trace> {
+        let rem = hf.remaining_arity();
+        let take = n.min(rem);
+        let total_args = hf.captured_args().len().saturating_add(take);
+        self.charge_work_steps(total_args)?;
+        if take < rem {
+            self.charge_bytes(
+                64usize.saturating_add(
+                    total_args.saturating_mul(core::mem::size_of::<Data>()),
+                ),
+            )?;
+            let mut args = Vec::with_capacity(take);
+            for _ in 0..take {
+                args.push(self.stack.pop_data());
+            }
+            let res = hf
+                .invoke_many(args)
+                .map_err(|msg| Trace::error("HostFn", &msg, vec![self.current_span()]))?;
+            return Ok((res, take));
+        }
+        let mut args = Vec::with_capacity(rem);
+        for _ in 0..rem {
+            args.push(self.stack.pop_data());
+        }
+        let _guard = super::enter_host_callback_reentrancy(|| self.current_span())?;
+        let res = hf
+            .invoke_many(args)
+            .map_err(|msg| Trace::error("HostFn", &msg, vec![self.current_span()]))?;
+        drop(_guard);
+        self.charge_host_value(&res)?;
+        Ok((res, rem))
     }
 
     /// Registers a zero-arg cleanup closure (`defer <expr>`) to execute LIFO

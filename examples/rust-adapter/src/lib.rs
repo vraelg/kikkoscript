@@ -99,7 +99,7 @@ pub mod toml_bridge {
             })
             .with_fn(
                 "get-str",
-                |(handle, section, key): (UserDataHandle, String, String)| {
+                |handle: UserDataHandle, section: String, key: String| {
                     let doc = handle
                         .downcast_ref::<TomlDoc>()
                         .ok_or_else(|| "Expected TomlDoc UserData handle".to_string())?;
@@ -108,7 +108,7 @@ pub mod toml_bridge {
             )
             .with_fn(
                 "get-int",
-                |(handle, section, key): (UserDataHandle, String, String)| {
+                |handle: UserDataHandle, section: String, key: String| {
                     let doc = handle
                         .downcast_ref::<TomlDoc>()
                         .ok_or_else(|| "Expected TomlDoc UserData handle".to_string())?;
@@ -348,8 +348,8 @@ tier = "prod"
 '''
 
 doc = toml.parse cfg-toml
-host = option-or "unknown" (toml.get-str (doc, "service", "host"))
-port = option-or 0 (toml.get-int (doc, "service", "port"))
+host = option-or "unknown" (toml.get-str doc "service" "host")
+port = option-or 0 (toml.get-int doc "service" "port")
 sections = toml.section-names doc
 
 meta-ii = match parse '{ :vault/ref #secret-ref "api-token" }' do

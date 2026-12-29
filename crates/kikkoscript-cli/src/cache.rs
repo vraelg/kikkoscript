@@ -408,6 +408,55 @@ fn local_cache_auth_key_with_env_and_fallback(
     ephemeral_cache_key()
 }
 
+fn read_existing_cache_auth_key_with_env_and_fallback(
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    explicit_cache_base: Option<&Path>,
+) -> Option<[u8; 32]> {
+    if let Some(key_path) = xdg_cache_key_path(xdg_cache_home) {
+        if let Some(key) = read_verified_key_file(&key_path) {
+            return Some(key);
+        }
+    }
+    if let Some(key_path) = home_cache_key_path(home) {
+        if let Some(key) = read_verified_key_file(&key_path) {
+            return Some(key);
+        }
+    }
+    if let Some(base) = explicit_cache_base {
+        if let Some(key) = read_verified_key_file(&base.join("cache.key")) {
+            return Some(key);
+        }
+        #[cfg(unix)]
+        if let Some(euid) = current_euid_u32() {
+            let private_sub = base.join(format!(".kikkoscript-key-{}", euid));
+            if let Some(key) = read_verified_key_file(&private_sub.join("cache.key")) {
+                return Some(key);
+            }
+        }
+    }
+    EPHEMERAL_CACHE_KEY.get().copied()
+}
+
+/// Read-only lookup of an existing user-private 32-byte HMAC authentication key
+/// stored outside any workspace (`$XDG_CACHE_HOME/kikkoscript/cache.key`,
+/// `$HOME/.cache/kikkoscript/cache.key`, or an explicit `--cache-dir` /
+/// `KK_CACHE_DIR` fallback base), falling back only to an already-initialized
+/// in-process ephemeral key. Never creates directories or writes `cache.key`,
+/// so checkout-seal verification stays strictly read-only under `--no-cache`
+/// and `--sandbox`.
+pub(crate) fn read_existing_cache_auth_key_with_fallback(
+    explicit_cache_base: Option<&Path>,
+) -> Option<[u8; 32]> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME");
+    let home = std::env::var_os("HOME");
+    read_existing_cache_auth_key_with_env_and_fallback(
+        xdg.as_deref(),
+        home.as_deref(),
+        explicit_cache_base,
+    )
+}
+
 /// Loads or lazily initializes the user-private 32-byte HMAC authentication key
 /// stored outside any workspace at `$XDG_CACHE_HOME/kikkoscript/cache.key`
 /// (falling back to `$HOME/.cache/kikkoscript/cache.key`, then an explicit
@@ -704,6 +753,53 @@ pub(crate) fn validate_cache_dir_flag(dir: &Path) -> Result<PathBuf, String> {
     validate_cache_base_dir("--cache-dir", dir, None)
 }
 
+/// Controls how ambient `KK_CACHE_DIR` is resolved when locating the fallback
+/// checkout-seal `cache.key` base directory (separate from whether bytecode or
+/// check caching is enabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyBasePolicy {
+    /// Validate explicit `--cache-dir` or ambient `KK_CACHE_DIR` strictly,
+    /// failing closed on symlinks, `..` traversal, or non-directories.
+    Strict,
+    /// Consult a validated ambient `KK_CACHE_DIR` for checkout-seal key lookup
+    /// (used under `--no-cache` and `--sandbox` where bytecode caching is
+    /// disabled) while cleanly ignoring invalid or symlinked ambient values.
+    BestEffortEnv,
+}
+
+/// Resolves an optional explicit external cache base directory (`--cache-dir`
+/// or ambient `KK_CACHE_DIR` according to `policy`) used as a fallback
+/// location for `cache.key` when `$HOME` and `$XDG_CACHE_HOME` are read-only
+/// or unavailable.
+pub(crate) fn resolve_key_base(
+    cli_cache_dir: Option<&Path>,
+    policy: KeyBasePolicy,
+) -> Result<Option<PathBuf>, String> {
+    let kk_cache_dir = std::env::var_os("KK_CACHE_DIR");
+    resolve_key_base_with_env(cli_cache_dir, policy, kk_cache_dir.as_deref())
+}
+
+fn resolve_key_base_with_env(
+    cli_cache_dir: Option<&Path>,
+    policy: KeyBasePolicy,
+    kk_cache_dir: Option<&OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = cli_cache_dir {
+        return validate_cache_dir_flag(dir).map(Some);
+    }
+    let Some(raw) = kk_cache_dir.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match policy {
+        KeyBasePolicy::Strict => {
+            validate_cache_base_dir("KK_CACHE_DIR", Path::new(raw), None).map(Some)
+        }
+        KeyBasePolicy::BestEffortEnv => {
+            Ok(validate_cache_base_dir("KK_CACHE_DIR", Path::new(raw), None).ok())
+        }
+    }
+}
+
 /// Resolves an optional explicit external cache base directory (`--cache-dir`
 /// or, when `allow_env` is `true`, validated `KK_CACHE_DIR`) used as a
 /// fallback location for `cache.key` when `$HOME` and `$XDG_CACHE_HOME` are
@@ -713,29 +809,24 @@ pub(crate) fn resolve_explicit_key_base(
     cli_cache_dir: Option<&Path>,
     allow_env: bool,
 ) -> Result<Option<PathBuf>, String> {
-    let kk_cache_dir = if allow_env {
-        std::env::var_os("KK_CACHE_DIR")
+    if allow_env {
+        resolve_key_base(cli_cache_dir, KeyBasePolicy::Strict)
     } else {
-        None
-    };
-    resolve_explicit_key_base_with_env(cli_cache_dir, allow_env, kk_cache_dir.as_deref())
+        resolve_key_base_with_env(cli_cache_dir, KeyBasePolicy::Strict, None)
+    }
 }
 
+#[cfg(test)]
 fn resolve_explicit_key_base_with_env(
     cli_cache_dir: Option<&Path>,
     allow_env: bool,
     kk_cache_dir: Option<&OsStr>,
 ) -> Result<Option<PathBuf>, String> {
-    if let Some(dir) = cli_cache_dir {
-        return validate_cache_dir_flag(dir).map(Some);
-    }
-    if !allow_env {
-        return Ok(None);
-    }
-    let Some(raw) = kk_cache_dir.filter(|v| !v.is_empty()) else {
-        return Ok(None);
-    };
-    validate_cache_base_dir("KK_CACHE_DIR", Path::new(raw), None).map(Some)
+    resolve_key_base_with_env(
+        cli_cache_dir,
+        KeyBasePolicy::Strict,
+        if allow_env { kk_cache_dir } else { None },
+    )
 }
 
 /// Resolved cache directory, its validated base anchor, and optional explicit
@@ -2013,6 +2104,50 @@ mod tests {
         let empty_env = resolve_explicit_key_base_with_env(None, true, Some(OsStr::new("")))
             .expect("empty KK_CACHE_DIR should return Ok(None)");
         assert_eq!(empty_env, None);
+
+        // `KeyBasePolicy::BestEffortEnv` resolves a valid `KK_CACHE_DIR` while
+        // safely ignoring symlinks or traversal instead of erroring.
+        let ok_best = resolve_key_base_with_env(
+            None,
+            KeyBasePolicy::BestEffortEnv,
+            Some(real_dir.as_os_str()),
+        )
+        .expect("valid KK_CACHE_DIR must succeed under BestEffortEnv");
+        assert_eq!(ok_best, Some(fs::canonicalize(&real_dir).unwrap()));
+
+        let ignored_sym = resolve_key_base_with_env(
+            None,
+            KeyBasePolicy::BestEffortEnv,
+            Some(sym_dir.as_os_str()),
+        )
+        .expect("symlinked KK_CACHE_DIR must be ignored under BestEffortEnv");
+        assert_eq!(ignored_sym, None);
+
+        // Read-only key lookup reads an existing `cache.key` from fallback without
+        // creating any files when none exists.
+        let empty_base = base.join("empty-ro-lookup");
+        fs::create_dir_all(&empty_base).unwrap();
+        let none_or_ephem = read_existing_cache_auth_key_with_env_and_fallback(
+            None,
+            None,
+            Some(&empty_base),
+        );
+        assert_eq!(
+            fs::read_dir(&empty_base).unwrap().count(),
+            0,
+            "read-only key lookup must never create cache.key"
+        );
+        if let Some(k) = none_or_ephem {
+            assert_eq!(Some(k), EPHEMERAL_CACHE_KEY.get().copied());
+        }
+
+        let seeded_key = local_cache_auth_key_with_env_and_fallback(None, None, Some(&real_dir));
+        let loaded_ro = read_existing_cache_auth_key_with_env_and_fallback(
+            None,
+            None,
+            Some(&real_dir),
+        );
+        assert_eq!(loaded_ro, Some(seeded_key));
 
         let _ = fs::remove_dir_all(&base);
     }

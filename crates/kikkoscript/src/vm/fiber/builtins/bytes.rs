@@ -242,7 +242,9 @@ impl Fiber {
                 let buf = expect_bytes(span, arg, "bytes-to-hex")?;
                 self.charge_work_steps(buf.len())?;
                 self.charge_bytes(buf.len().saturating_mul(2))?;
-                Ok(BuiltinOutcome::Value(Data::string(encode_hex_lower(&buf))))
+                Ok(BuiltinOutcome::Value(Data::string(
+                    crate::common::crypto::encode_hex_lower(&buf),
+                )))
             }
             Builtin::Base64Encode => {
                 let buf = expect_bytes(span, arg, "base64-encode")?;
@@ -275,14 +277,14 @@ impl Fiber {
             }
             Builtin::Sha256Bytes => {
                 let buf = expect_bytes(span, arg, "sha256-bytes")?;
-                self.charge_work_steps((buf.len() / 64).saturating_add(1).saturating_mul(8))?;
+                self.charge_work_steps(buf.len().saturating_add(64))?;
                 self.charge_bytes(32)?;
                 let digest = crate::common::sha256::Sha256::digest_bytes(&buf);
                 Ok(BuiltinOutcome::Value(Data::bytes(digest.to_vec())))
             }
             Builtin::Sha256Hex => {
                 let buf = expect_bytes(span, arg, "sha256-hex")?;
-                self.charge_work_steps((buf.len() / 64).saturating_add(1).saturating_mul(8))?;
+                self.charge_work_steps(buf.len().saturating_add(64))?;
                 self.charge_bytes(64)?;
                 let hex = crate::common::sha256::Sha256::digest_hex(&buf);
                 Ok(BuiltinOutcome::Value(Data::string(hex)))
@@ -714,7 +716,7 @@ impl Fiber {
                     .expect("validated BLAKE2b output length");
                 Ok(BuiltinOutcome::Value(Data::label(
                     "Ok",
-                    Data::string(encode_hex_lower(&digest)),
+                    Data::string(crate::common::crypto::encode_hex_lower(&digest)),
                 )))
             }
             Builtin::Blake2bKeyed => {
@@ -767,7 +769,7 @@ impl Fiber {
                 let (key_data, msg_data) = expect_tuple2(span, arg, "blake3-keyed")?;
                 let key = expect_bytes(span, key_data, "blake3-keyed")?;
                 let msg = expect_bytes(span, msg_data, "blake3-keyed")?;
-                let Ok(key_arr): Result<[u8; 32], _> = key.as_slice().try_into() else {
+                if key.len() != 32 {
                     self.charge_bytes(80)?;
                     let err_msg = format!(
                         "BLAKE3 keyed hash requires a 32-byte key, got {} bytes",
@@ -777,10 +779,13 @@ impl Fiber {
                         "Err",
                         Data::string(err_msg),
                     )));
-                };
+                }
                 self.charge_work_steps(msg.len().saturating_add(64))?;
                 self.charge_bytes(32)?;
+                let mut key_arr = [0u8; 32];
+                key_arr.copy_from_slice(key.as_slice());
                 let mac = crate::common::crypto::blake3_keyed(&key_arr, &msg);
+                crate::common::crypto::zeroize_bytes(&mut key_arr);
                 Ok(BuiltinOutcome::Value(Data::label(
                     "Ok",
                     Data::bytes(mac.to_vec()),
@@ -794,6 +799,105 @@ impl Fiber {
                 self.charge_bytes(32)?;
                 let dk = crate::common::crypto::blake3_derive_key(ctx, &mat);
                 Ok(BuiltinOutcome::Value(Data::bytes(dk.to_vec())))
+            }
+            Builtin::HmacSha256Secret => {
+                let (key_data, msg_data) = expect_tuple2(span, arg, "hmac-sha256-secret")?;
+                let key = expect_secret_bytes(span, key_data, "hmac-sha256-secret")?;
+                let msg = expect_bytes(span, msg_data, "hmac-sha256-secret")?;
+                let work = key.len().saturating_add(msg.len()).saturating_add(128);
+                self.charge_work_steps(work)?;
+                self.charge_bytes(32)?;
+                let mac = crate::common::sha256::hmac_sha256(key.as_bytes(), &msg);
+                Ok(BuiltinOutcome::Value(Data::bytes(mac.to_vec())))
+            }
+            Builtin::HmacSha512Secret => {
+                let (key_data, msg_data) = expect_tuple2(span, arg, "hmac-sha512-secret")?;
+                let key = expect_secret_bytes(span, key_data, "hmac-sha512-secret")?;
+                let msg = expect_bytes(span, msg_data, "hmac-sha512-secret")?;
+                self.charge_work_steps(key.len().saturating_add(msg.len()).saturating_add(256))?;
+                self.charge_bytes(64)?;
+                let mac = crate::common::crypto::hmac_sha512(key.as_bytes(), &msg);
+                Ok(BuiltinOutcome::Value(Data::bytes(mac.to_vec())))
+            }
+            Builtin::Blake2bKeyedSecret => {
+                let (len_data, key_data, msg_data) =
+                    expect_tuple3(span, arg, "blake2b-keyed-secret")?;
+                let out_len_i = expect_int(span, len_data, "blake2b-keyed-secret")?;
+                let key = expect_secret_bytes(span, key_data, "blake2b-keyed-secret")?;
+                let msg = expect_bytes(span, msg_data, "blake2b-keyed-secret")?;
+                if !(1..=64).contains(&out_len_i) {
+                    self.charge_bytes(72)?;
+                    let err_msg = format!(
+                        "BLAKE2b output length must be in 1..=64, got {}",
+                        out_len_i
+                    );
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                }
+                if key.len() > 64 {
+                    self.charge_bytes(72)?;
+                    let err_msg =
+                        format!("BLAKE2b key length must be in 0..=64, got {}", key.len());
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                }
+                let out_len = out_len_i as usize;
+                self.charge_work_steps(msg.len().saturating_add(key.len()).saturating_add(128))?;
+                self.charge_bytes(out_len)?;
+                let mac = crate::common::crypto::blake2b_keyed(out_len, key.as_bytes(), &msg)
+                    .expect("validated BLAKE2b parameters");
+                Ok(BuiltinOutcome::Value(Data::label("Ok", Data::bytes(mac))))
+            }
+            Builtin::Blake3KeyedSecret => {
+                let (key_data, msg_data) = expect_tuple2(span, arg, "blake3-keyed-secret")?;
+                let key = expect_secret_bytes(span, key_data, "blake3-keyed-secret")?;
+                let msg = expect_bytes(span, msg_data, "blake3-keyed-secret")?;
+                if key.len() != 32 {
+                    self.charge_bytes(80)?;
+                    let err_msg = format!(
+                        "BLAKE3 keyed hash requires a 32-byte key, got {} bytes",
+                        key.len()
+                    );
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err_msg),
+                    )));
+                }
+                self.charge_work_steps(msg.len().saturating_add(64))?;
+                self.charge_bytes(32)?;
+                let mut key_arr = [0u8; 32];
+                key_arr.copy_from_slice(key.as_bytes());
+                let mac = crate::common::crypto::blake3_keyed(&key_arr, &msg);
+                crate::common::crypto::zeroize_bytes(&mut key_arr);
+                Ok(BuiltinOutcome::Value(Data::label(
+                    "Ok",
+                    Data::bytes(mac.to_vec()),
+                )))
+            }
+            Builtin::Blake3DeriveKeySecret => {
+                let (ctx_data, mat_data) = expect_tuple2(span, arg, "blake3-derive-key-secret")?;
+                let ctx = expect_str_ref(span, &ctx_data, "blake3-derive-key-secret")?;
+                let mat = expect_secret_bytes(span, mat_data, "blake3-derive-key-secret")?;
+                if ctx.is_empty() {
+                    self.charge_bytes(64)?;
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string("BLAKE3 key derivation context must be non-empty"),
+                    )));
+                }
+                self.charge_work_steps(ctx.len().saturating_add(mat.len()).saturating_add(128))?;
+                self.charge_bytes(32)?;
+                let mut dk = crate::common::crypto::blake3_derive_key(ctx, mat.as_bytes());
+                let secret = crate::common::SecretBytes::from_slice(&dk);
+                crate::common::crypto::zeroize_bytes(&mut dk);
+                Ok(BuiltinOutcome::Value(Data::label(
+                    "Ok",
+                    Data::SecretBytes(secret),
+                )))
             }
             Builtin::Ed25519Verify => {
                 let (pk_data, sig_data, msg_data) = expect_tuple3(span, arg, "ed25519-verify")?;
@@ -813,16 +917,6 @@ impl Fiber {
 
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
 
 const BASE64_INVALID: u8 = 0xff;
 

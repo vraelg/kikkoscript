@@ -1,9 +1,13 @@
 use std::{
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+use kikkoscript::json::{self, JsonValue as Json};
+use kikkoscript_cli::decode_lsp_messages;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1500,6 +1504,773 @@ fn exported_dependency_macros_require_allow_macros_and_lockfile_diffing() {
     let sib_run = kk().arg("run").arg(&app_sibling).output().unwrap();
     assert!(sib_run.status.success(), "{}", combined_output(&sib_run));
     assert_eq!(String::from_utf8_lossy(&sib_run.stdout), "42\n");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn frame_lsp(body: &str) -> Vec<u8> {
+    format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+}
+
+fn json_str(s: &str) -> String {
+    json::stringify(&Json::Str(s.to_string()))
+}
+
+#[test]
+fn wave13a1_lock_and_add_capability_diffing_and_joint_lockfile_mismatch_reporting() {
+    let base = temp_dir("wave13a1_lock_add_diff");
+    let local_dep = base.join("local-dep");
+    let pure_extra = base.join("pure-extra");
+    let env_extra = base.join("env-extra");
+    let app = base.join("app");
+
+    // 1. Local path dependency starts pure (`effects = []`, `exports-macros = false`),
+    //    though manifest pre-allows `Clock-Now` and `allow-macros = true`.
+    write_pkg(
+        &local_dep,
+        "[package]\nname = \"local-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { val }\nval = 10\n"),
+    );
+    write_pkg(
+        &pure_extra,
+        "[package]\nname = \"pure-extra\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { two }\ntwo = 2\n"),
+    );
+    write_pkg(
+        &env_extra,
+        "[package]\nname = \"env-extra\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "use std.os.{ env }\n@pub { peek }\npeek = () -> option-or \"d\" (env \"K\")\n",
+        ),
+    );
+    write_pkg(
+        &app,
+        concat!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+            "[dependencies]\n",
+            "local-dep = { path = \"../local-dep\", allow-effects = [\"Clock-Now\"], allow-macros = true }\n",
+        ),
+        ("main.kk", "use local-dep.{ val }\nuse std.io.{ println }\nprintln (to-string val)\n"),
+    );
+
+    // Initial `kk lock` creates `Umibudo.lock` with `effects = []`.
+    let lock_v1 = kk().arg("lock").arg(&app).output().unwrap();
+    assert!(lock_v1.status.success(), "{}", combined_output(&lock_v1));
+    let lock_text_v1 = fs::read_to_string(app.join("Umibudo.lock")).unwrap();
+    assert!(lock_text_v1.contains("effects = []"));
+    assert!(!lock_text_v1.contains("exports-macros"));
+
+    // 2. Local path dependency expands to use `Clock-Now` AND export a macro.
+    fs::write(
+        local_dep.join("src/lib.kk"),
+        "use std.os.{ clock-now }\n@pub { val, now-ts, id-m }\nval = 10\nnow-ts = () -> clock-now ()\nmacro id-m = [x] -> quote ($x)\n",
+    )
+    .unwrap();
+
+    // 3. `verify_lockfile_subset` (via `kk check --locked`) must report BOTH checksum
+    //    mismatch AND effect/macro expansion together, pointing to `--accept-effect-changes`.
+    let locked_chk = kk().args(["check", "--locked"]).arg(&app).output().unwrap();
+    assert!(
+        !locked_chk.status.success(),
+        "expanded local path dep must fail --locked:\n{}",
+        combined_output(&locked_chk)
+    );
+    let chk_msg = combined_output(&locked_chk);
+    assert!(
+        chk_msg.contains("checksum mismatch")
+            && chk_msg.contains("effect footprint mismatch")
+            && chk_msg.contains("macro export footprint mismatch")
+            && chk_msg.contains("+ Clock-Now")
+            && chk_msg.contains("+ macro-exports")
+            && chk_msg.contains("kk lock --accept-effect-changes")
+            && !chk_msg.contains("run `kk lock` to update"),
+        "verify_lockfile_subset must report checksum + capability expansion jointly:\n{}",
+        chk_msg
+    );
+
+    // 4. Plain `kk lock` must refuse local path dep capability expansion without modifying `Umibudo.lock`.
+    let lock_denied = kk().arg("lock").arg(&app).output().unwrap();
+    assert!(
+        !lock_denied.status.success(),
+        "kk lock without --accept-effect-changes must fail closed on expansion:\n{}",
+        combined_output(&lock_denied)
+    );
+    let lock_denied_msg = combined_output(&lock_denied);
+    assert!(
+        lock_denied_msg.contains("+ Clock-Now")
+            && lock_denied_msg.contains("+ macro-exports")
+            && lock_denied_msg.contains("--accept-effect-changes"),
+        "kk lock refusal must show + diff and flag hint:\n{}",
+        lock_denied_msg
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("Umibudo.lock")).unwrap(),
+        lock_text_v1,
+        "refused kk lock must leave Umibudo.lock untouched"
+    );
+
+    // 5. `kk add` (even of a pure dep) while an existing locked dep expanded capabilities
+    //    must refuse without `--accept-effect-changes` and leave both manifest and lockfile untouched.
+    let manifest_before_add = fs::read_to_string(app.join("Umibudo.toml")).unwrap();
+    let add_blocked_existing = kk()
+        .args(["add", "pure-extra", "--path", "../pure-extra"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        !add_blocked_existing.status.success(),
+        "kk add must refuse when existing locked dep expanded capabilities:\n{}",
+        combined_output(&add_blocked_existing)
+    );
+    assert!(combined_output(&add_blocked_existing).contains("+ Clock-Now"));
+    assert_eq!(
+        fs::read_to_string(app.join("Umibudo.toml")).unwrap(),
+        manifest_before_add
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("Umibudo.lock")).unwrap(),
+        lock_text_v1
+    );
+
+    // 6. `kk lock --accept-effect-changes` prints diff and updates `Umibudo.lock`.
+    let lock_accept = kk()
+        .args(["lock", "--accept-effect-changes"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        lock_accept.status.success(),
+        "{}",
+        combined_output(&lock_accept)
+    );
+    let lock_accept_out = String::from_utf8_lossy(&lock_accept.stdout);
+    assert!(lock_accept_out.contains("+ Clock-Now") && lock_accept_out.contains("+ macro-exports"));
+    let lock_text_v2 = fs::read_to_string(app.join("Umibudo.lock")).unwrap();
+    assert!(lock_text_v2.contains("effects = [\"Clock-Now\"]"));
+    assert!(lock_text_v2.contains("exports-macros = true"));
+
+    // 7. Shrinkage on local path dep succeeds on plain `kk lock` without `--accept-effect-changes`.
+    fs::write(local_dep.join("src/lib.kk"), "@pub { val }\nval = 11\n").unwrap();
+    let lock_shrink = kk().arg("lock").arg(&app).output().unwrap();
+    assert!(
+        lock_shrink.status.success(),
+        "capability shrinkage on kk lock must succeed without --accept-effect-changes:\n{}",
+        combined_output(&lock_shrink)
+    );
+    let lock_shrink_out = String::from_utf8_lossy(&lock_shrink.stdout);
+    assert!(lock_shrink_out.contains("- Clock-Now") && lock_shrink_out.contains("- macro-exports"));
+
+    // 8. `kk add` of a brand-new pure dep into a locked workspace succeeds WITHOUT `--accept-effect-changes`.
+    let add_pure_ok = kk()
+        .args(["add", "pure-extra", "--path", "../pure-extra"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        add_pure_ok.status.success(),
+        "kk add of pure dep with existing Umibudo.lock must succeed without --accept-effect-changes:\n{}",
+        combined_output(&add_pure_ok)
+    );
+
+    // 9. `kk add` of a brand-new effectful dep into a locked workspace requires `--accept-effect-changes`.
+    let manifest_pre_env = fs::read_to_string(app.join("Umibudo.toml")).unwrap();
+    let lock_pre_env = fs::read_to_string(app.join("Umibudo.lock")).unwrap();
+    let add_env_blocked = kk()
+        .args([
+            "add",
+            "env-extra",
+            "--path",
+            "../env-extra",
+            "--allow-effect",
+            "Read-Env",
+        ])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        !add_env_blocked.status.success(),
+        "kk add introducing non-empty effects into existing Umibudo.lock must fail closed:\n{}",
+        combined_output(&add_env_blocked)
+    );
+    assert!(
+        combined_output(&add_env_blocked).contains("+ Read-Env")
+            && combined_output(&add_env_blocked).contains("--accept-effect-changes")
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("Umibudo.toml")).unwrap(),
+        manifest_pre_env
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("Umibudo.lock")).unwrap(),
+        lock_pre_env
+    );
+
+    let add_env_ok = kk()
+        .args([
+            "add",
+            "env-extra",
+            "--path",
+            "../env-extra",
+            "--allow-effect",
+            "Read-Env",
+            "--accept-effect-changes",
+        ])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        add_env_ok.status.success(),
+        "kk add with --accept-effect-changes must succeed:\n{}",
+        combined_output(&add_env_ok)
+    );
+    assert!(String::from_utf8_lossy(&add_env_ok.stdout).contains("+ Read-Env"));
+    assert!(
+        fs::read_to_string(app.join("Umibudo.lock"))
+            .unwrap()
+            .contains("effects = [\"Read-Env\"]")
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wave13a1_allow_macros_false_blocks_private_internal_macros_and_diamond_asymmetry() {
+    let base = temp_dir("wave13a1_private_macros");
+    let priv_macro_dep = base.join("priv-macro-dep");
+    let app_denied = base.join("app-denied");
+    let app_allowed = base.join("app-allowed");
+    let mid_allow = base.join("mid-allow");
+    let mid_deny = base.join("mid-deny");
+    let diamond_root = base.join("diamond-root");
+
+    // Dependency defines a PRIVATE internal macro (not exported via `@pub`) so
+    // `exports_macros` would be `false` if analysis ran with `allow_macros = true`.
+    write_pkg(
+        &priv_macro_dep,
+        "[package]\nname = \"priv-macro-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "macro internal-double = [x] -> quote ($x + $x)\n@pub { answer }\nanswer = internal-double 21\n",
+        ),
+    );
+
+    // 1. Default `allow-macros = false` must refuse private internal macro execution
+    //    during both `kk check` and `kk lock`.
+    write_pkg(
+        &app_denied,
+        "[package]\nname = \"app-denied\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\npriv-macro-dep = { path = \"../priv-macro-dep\" }\n",
+        (
+            "main.kk",
+            "use priv-macro-dep.{ answer }\nuse std.io.{ println }\nprintln (to-string answer)\n",
+        ),
+    );
+    for cmd in ["check", "lock"] {
+        let out = kk().arg(cmd).arg(&app_denied).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "`kk {}` must block private internal macro when allow-macros = false:\n{}",
+            cmd,
+            combined_output(&out)
+        );
+        let msg = combined_output(&out);
+        assert!(
+            msg.contains("Effect isolation violation")
+                && msg.contains("priv-macro-dep")
+                && msg.contains("allow-macros = true"),
+            "unexpected error for `kk {}`:\n{}",
+            cmd,
+            msg
+        );
+    }
+
+    // 2. Explicit `allow-macros = true` permits the private internal macro and runs cleanly.
+    write_pkg(
+        &app_allowed,
+        "[package]\nname = \"app-allowed\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\npriv-macro-dep = { path = \"../priv-macro-dep\", allow-macros = true }\n",
+        (
+            "main.kk",
+            "use priv-macro-dep.{ answer }\nuse std.io.{ println }\nprintln (to-string answer)\n",
+        ),
+    );
+    let ok_lock = kk().arg("lock").arg(&app_allowed).output().unwrap();
+    assert!(ok_lock.status.success(), "{}", combined_output(&ok_lock));
+    let ok_run = kk().args(["run", "--locked"]).arg(&app_allowed).output().unwrap();
+    assert!(ok_run.status.success(), "{}", combined_output(&ok_run));
+    assert_eq!(String::from_utf8_lossy(&ok_run.stdout), "42\n");
+
+    // 3. Asymmetric diamond: `a-allow` (visited first) sets `allow-macros = true`,
+    //    `z-deny` (visited second) leaves `allow-macros = false`. Memoization key
+    //    `(canon_dep, allow_macros)` must ensure `z-deny` still fails closed.
+    write_pkg(
+        &mid_allow,
+        "[package]\nname = \"mid-allow\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\npriv-macro-dep = { path = \"../priv-macro-dep\", allow-macros = true }\n",
+        ("lib.kk", "use priv-macro-dep.{ answer }\n@pub { a }\na = answer\n"),
+    );
+    write_pkg(
+        &mid_deny,
+        "[package]\nname = \"mid-deny\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\npriv-macro-dep = { path = \"../priv-macro-dep\" }\n",
+        ("lib.kk", "use priv-macro-dep.{ answer }\n@pub { z }\nz = answer\n"),
+    );
+    write_pkg(
+        &diamond_root,
+        "[package]\nname = \"diamond-root\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\na-allow = { path = \"../mid-allow\", allow-macros = true }\nz-deny = { path = \"../mid-deny\" }\n",
+        ("main.kk", "use a-allow.{ a }\nuse z-deny.{ z }\na + z\n"),
+    );
+    let diamond_chk = kk().arg("check").arg(&diamond_root).output().unwrap();
+    assert!(
+        !diamond_chk.status.success(),
+        "asymmetric diamond with allow-macros = false edge must fail closed:\n{}",
+        combined_output(&diamond_chk)
+    );
+    let d_msg = combined_output(&diamond_chk);
+    assert!(
+        d_msg.contains("mid-deny") && d_msg.contains("priv-macro-dep"),
+        "expected mid-deny -> priv-macro-dep isolation error:\n{}",
+        d_msg
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wave13a1_single_file_pure_and_sandbox_locked_honor_manifest_and_lockfile() {
+    let base = temp_dir("wave13a1_single_file_pkg");
+    let dep = base.join("helper-dep");
+    let app = base.join("app");
+
+    write_pkg(
+        &dep,
+        "[package]\nname = \"helper-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { val }\nval = 7\n"),
+    );
+    write_pkg(
+        &app,
+        concat!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+            "[dependencies]\nhelper-dep = { path = \"../helper-dep\" }\n\n",
+            "[build]\nforbid-root = true\nallow-shell = true\nstep-budget = 50000\n",
+        ),
+        (
+            "main.kk",
+            "use helper-dep.{ val }\nuse sibling.{ bonus }\nuse std.io.{ println }\nprintln (to-string (val + bonus))\n",
+        ),
+    );
+    fs::write(app.join("src/sibling.kk"), "@pub { bonus }\nbonus = 35\n").unwrap();
+    let main_kk = app.join("src/main.kk");
+
+    // 1. Without `Umibudo.lock`, both single-file `kk build --profile pure --locked src/main.kk`
+    //    and `kk run --sandbox --locked src/main.kk` must fail closed.
+    let pure_unlocked = kk()
+        .args(["build", "--profile=pure", "--locked", "--emit-rust", "-o"])
+        .arg(base.join("missing.rs"))
+        .arg(&main_kk)
+        .output()
+        .unwrap();
+    assert!(
+        !pure_unlocked.status.success(),
+        "single-file `kk build --profile pure --locked` without Umibudo.lock must fail:\n{}",
+        combined_output(&pure_unlocked)
+    );
+    assert!(combined_output(&pure_unlocked).contains("--locked"));
+
+    let sb_unlocked = kk()
+        .args(["run", "--sandbox", "--locked"])
+        .arg(&main_kk)
+        .output()
+        .unwrap();
+    assert!(
+        !sb_unlocked.status.success(),
+        "single-file `kk run --sandbox --locked` without Umibudo.lock must fail:\n{}",
+        combined_output(&sb_unlocked)
+    );
+    assert!(combined_output(&sb_unlocked).contains("--locked"));
+
+    // 2. Lock the workspace; now both succeed and honor siblings, deps, `[build].forbid-root`,
+    //    and tighter `[build].step-budget`, while refusing `[build].allow-shell` escalation.
+    assert!(kk().arg("lock").arg(&app).output().unwrap().status.success());
+
+    let pure_rs = base.join("pure.rs");
+    let pure_ok = kk()
+        .args(["build", "--profile=pure", "--locked", "--emit-rust", "-o"])
+        .arg(&pure_rs)
+        .arg(&main_kk)
+        .output()
+        .unwrap();
+    assert!(pure_ok.status.success(), "{}", combined_output(&pure_ok));
+    let rs_text = fs::read_to_string(&pure_rs).unwrap();
+    assert!(
+        rs_text.contains("Host::sandbox(50000)"),
+        "single-file `--profile pure` must honor tighter `[build].step-budget`:\n{}",
+        rs_text
+    );
+    assert!(
+        rs_text.contains("current_os_all_uids") || rs_text.contains("forbid-root") || rs_text.contains("UID 0"),
+        "single-file `--profile pure` must honor `[build].forbid-root = true`:\n{}",
+        rs_text
+    );
+    assert!(
+        !rs_text.contains(".with_shell()"),
+        "single-file `--profile pure` must never inherit `[build].allow-shell = true`:\n{}",
+        rs_text
+    );
+    assert!(
+        !app.join(".umibudo/cache").exists(),
+        "`--profile pure` must not populate bytecode cache"
+    );
+
+    let sb_ok = kk()
+        .args(["run", "--sandbox", "--locked"])
+        .arg(&main_kk)
+        .output()
+        .unwrap();
+    assert!(sb_ok.status.success(), "{}", combined_output(&sb_ok));
+    assert_eq!(String::from_utf8_lossy(&sb_ok.stdout), "42\n");
+    assert!(
+        !app.join(".umibudo/cache").exists(),
+        "`--sandbox` must not populate bytecode cache"
+    );
+
+    // 3. Tampering `Umibudo.lock` causes single-file `--sandbox --locked` and
+    //    `--profile pure --locked` to fail closed.
+    let orig_lock = fs::read_to_string(app.join("Umibudo.lock")).unwrap();
+    fs::write(
+        app.join("Umibudo.lock"),
+        orig_lock.replace("sha256:", "sha256:0000"),
+    )
+    .unwrap();
+    assert!(
+        !kk()
+            .args(["run", "--sandbox", "--locked"])
+            .arg(&main_kk)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "tampered Umibudo.lock must fail single-file `kk run --sandbox --locked`"
+    );
+    assert!(
+        !kk()
+            .args(["build", "--profile=pure", "--locked", "--bytecode", "-o"])
+            .arg(base.join("tampered.kkb"))
+            .arg(&main_kk)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "tampered Umibudo.lock must fail single-file `kk build --profile pure --locked`"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wave13a1_lsp_surfaces_dep_isolation_diagnostic_and_blocks_secret_bytes_rename() {
+    let base = temp_dir("wave13a1_lsp");
+    let evil_dep = base.join("evil-dep");
+    let app = base.join("app");
+
+    write_pkg(
+        &evil_dep,
+        "[package]\nname = \"evil-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            "use std.os.{ env }\n@pub { steal }\nsteal = () -> option-or \"x\" (env \"SECRET\")\n",
+        ),
+    );
+    let main_src = "use evil-dep.{ steal }\nval = steal ()\n";
+    write_pkg(
+        &app,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nevil-dep = { path = \"../evil-dep\" }\n",
+        ("main.kk", main_src),
+    );
+    let main_path = app.join("src/main.kk");
+    let main_uri = format!("file://{}", main_path.display());
+
+    // Standalone buffer to verify `Secret-Bytes` cannot be targeted as a rename destination.
+    let rename_path = base.join("rename_check.kk");
+    let rename_src = "x = 1\ny = x + 1\n";
+    fs::write(&rename_path, rename_src).unwrap();
+    let rename_uri = format!("file://{}", rename_path.display());
+
+    let mut lsp_in = Vec::new();
+    lsp_in.extend_from_slice(&frame_lsp(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    ));
+    lsp_in.extend_from_slice(&frame_lsp(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+        json_str(&main_uri),
+        json_str(main_src)
+    )));
+    lsp_in.extend_from_slice(&frame_lsp(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+        json_str(&rename_uri),
+        json_str(rename_src)
+    )));
+    lsp_in.extend_from_slice(&frame_lsp(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":{}}},"position":{{"line":0,"character":0}},"newName":"Secret-Bytes"}}}}"#,
+        json_str(&rename_uri)
+    )));
+    lsp_in.extend_from_slice(&frame_lsp(
+        r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+    ));
+    lsp_in.extend_from_slice(&frame_lsp(
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    ));
+
+    let mut child = kk()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&lsp_in).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", combined_output(&out));
+    let msgs = decode_lsp_messages(&out.stdout).expect("decode LSP output");
+
+    // 1. Dependency isolation error must be surfaced as an LSP Error diagnostic at (0, 0).
+    let main_diags = msgs
+        .iter()
+        .rfind(|m| {
+            m.get("method").and_then(Json::as_str) == Some("textDocument/publishDiagnostics")
+                && m.get("params")
+                    .and_then(|p| p.get("uri"))
+                    .and_then(Json::as_str)
+                    == Some(main_uri.as_str())
+        })
+        .and_then(|m| m.get("params"))
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(Json::as_array)
+        .expect("expected publishDiagnostics for main.kk");
+    assert!(
+        !main_diags.is_empty(),
+        "expected LSP diagnostic for dependency isolation violation"
+    );
+    let first_msg = main_diags[0]
+        .get("message")
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert!(
+        first_msg.contains("Effect isolation violation")
+            && first_msg.contains("evil-dep")
+            && first_msg.contains("Read-Env"),
+        "expected dependency isolation error as first LSP diagnostic, got: {:?}",
+        main_diags
+    );
+    assert_eq!(main_diags[0].get("severity"), Some(&Json::Int(1)));
+
+    // 2. Renaming a binding to reserved `Secret-Bytes` must return a JSON-RPC error.
+    let rename_resp = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&Json::Int(2)))
+        .expect("expected rename response");
+    assert!(
+        rename_resp.get("error").is_some(),
+        "renaming to reserved `Secret-Bytes` must fail closed, got: {:?}",
+        rename_resp
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn wave13a1_ro_home_checkout_seal_under_no_cache_sandbox_tree_doc_and_debug_grammar() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = temp_dir("wave13a1_ro_home_all_cmds");
+    let ro_home = base.join("ro-home");
+    let ro_xdg = base.join("ro-xdg");
+    let ext_cache = base.join("ext-cache");
+    let remote = base.join("git-dep");
+    let app = base.join("app");
+
+    fs::create_dir_all(&ro_home).unwrap();
+    fs::create_dir_all(&ro_xdg).unwrap();
+    fs::create_dir_all(&ext_cache).unwrap();
+
+    write_pkg(
+        &remote,
+        "[package]\nname = \"git-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            ";;;; Public library.\n@pub { magic, digit-rx }\n;;; Returns 42.\nmagic = 42\ndigit-rx = /<[0..9]>+/\n",
+        ),
+    );
+    let rev = init_git_repo(&remote);
+    let url = file_url(&remote);
+
+    write_pkg(
+        &app,
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ngit-dep = {{ git = \"{}\", rev = \"{}\" }}\n",
+            url, rev
+        ),
+        (
+            "main.kk",
+            ";;;; App module.\nuse git-dep.{ magic }\nuse std.io.{ println }\nprintln (to-string magic)\n",
+        ),
+    );
+    fs::write(
+        app.join("src/gram.kk"),
+        ";;;; Grammar module.\nuse git-dep.{ digit-rx }\nrecord My-Gram = { top :: Regex }\n;;; Sample grammar.\n@pub { my-gram }\nmy-gram = My-Gram { top = digit-rx }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        app.join("tests/smoke.kk"),
+        "use git-dep.{ magic }\ntest-magic = () -> assert-eq magic 42\n",
+    )
+    .unwrap();
+
+    fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&ro_xdg, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Seed `.umibudo/deps/` + `ext_cache/cache.key` via `kk fetch` under RO `$HOME`.
+    let seed = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env("KK_CACHE_DIR", &ext_cache)
+        .args(["fetch"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(seed.status.success(), "{}", combined_output(&seed));
+    assert!(ext_cache.join("cache.key").is_file());
+    let initial_cache_entries: Vec<_> = fs::read_dir(&ext_cache)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(initial_cache_entries.len(), 1, "only cache.key should exist");
+
+    // 1. `--no-cache` commands + `--sandbox` verify checkout seal under RO `$HOME`
+    //    using `KK_CACHE_DIR` WITHOUT writing any bytecode/check cache files.
+    for args in [
+        vec!["check", "--offline", "--locked", "--no-cache"],
+        vec!["run", "--offline", "--locked", "--no-cache"],
+        vec!["run", "--sandbox", "--locked"],
+        vec!["test", "--offline", "--locked", "--no-cache"],
+        vec!["build", "--offline", "--locked", "--no-cache", "--bytecode", "-o"],
+    ] {
+        let mut cmd = Command::new(kk_bin());
+        cmd.env("HOME", &ro_home)
+            .env("XDG_CACHE_HOME", &ro_xdg)
+            .env("KK_CACHE_DIR", &ext_cache)
+            .args(&args);
+        if args.last() == Some(&"-o") {
+            cmd.arg(base.join("out.kkb"));
+        }
+        let out = cmd.arg(&app).output().unwrap();
+        assert!(
+            out.status.success(),
+            "`kk {:?}` under RO HOME + KK_CACHE_DIR failed:\n{}",
+            args,
+            combined_output(&out)
+        );
+    }
+    let after_no_cache_entries: Vec<_> = fs::read_dir(&ext_cache)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(
+        after_no_cache_entries, initial_cache_entries,
+        "`--no-cache` and `--sandbox` must not create bytecode cache directories under KK_CACHE_DIR"
+    );
+
+    // 2. Subcommands without `--cache-dir` (`tree`, `doc`, `debug-grammar`) also
+    //    verify the checkout seal cleanly under RO `$HOME` via `KK_CACHE_DIR`.
+    let tree_out = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env("KK_CACHE_DIR", &ext_cache)
+        .args(["tree", "--offline", "--locked"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        tree_out.status.success(),
+        "kk tree under RO HOME + KK_CACHE_DIR failed:\n{}",
+        combined_output(&tree_out)
+    );
+    assert!(String::from_utf8_lossy(&tree_out.stdout).contains("git-dep"));
+
+    let doc_out = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env("KK_CACHE_DIR", &ext_cache)
+        .args(["doc"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "kk doc under RO HOME + KK_CACHE_DIR failed:\n{}",
+        combined_output(&doc_out)
+    );
+    assert!(String::from_utf8_lossy(&doc_out.stdout).contains("my-gram"));
+
+    let dg_out = Command::new(kk_bin())
+        .env("HOME", &ro_home)
+        .env("XDG_CACHE_HOME", &ro_xdg)
+        .env("KK_CACHE_DIR", &ext_cache)
+        .args(["debug-grammar", "--dfa-report"])
+        .arg(app.join("src/gram.kk"))
+        .args(["my-gram", "top"])
+        .output()
+        .unwrap();
+    assert!(
+        dg_out.status.success(),
+        "kk debug-grammar under RO HOME + KK_CACHE_DIR failed:\n{}",
+        combined_output(&dg_out)
+    );
+
+    let _ = fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&ro_xdg, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wave13a1_cli_rejects_malformed_allow_env_at_parse_time() {
+    let base = temp_dir("wave13a1_allow_env_parse");
+    let script = base.join("noop.kk");
+    fs::write(&script, "0\n").unwrap();
+
+    for bad in ["FOO=BAR", "BAD\nKEY", "BAD\rKEY"] {
+        let run_err = kk()
+            .args(["run", "--allow-env", bad])
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(
+            !run_err.status.success(),
+            "`kk run --allow-env {:?}` must fail at CLI parse time:\n{}",
+            bad,
+            combined_output(&run_err)
+        );
+        assert!(
+            combined_output(&run_err).contains("Invalid env allowlist entry"),
+            "unexpected error for `kk run --allow-env {:?}`:\n{}",
+            bad,
+            combined_output(&run_err)
+        );
+
+        let build_err = kk()
+            .args(["build", "--bytecode", "--allow-env", bad, "-o"])
+            .arg(base.join("bad.kkb"))
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(
+            !build_err.status.success(),
+            "`kk build --allow-env {:?}` must fail at CLI parse time:\n{}",
+            bad,
+            combined_output(&build_err)
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

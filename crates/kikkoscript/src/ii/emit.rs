@@ -3,7 +3,7 @@
 use core::fmt::Write as _;
 
 use crate::{
-    common::{Data, Rat},
+    common::{is_valid_keyword, Data, Rat},
     compat::*,
 };
 
@@ -183,42 +183,7 @@ fn is_valid_field_name(s: &str) -> bool {
 }
 
 fn is_valid_keyword_name(s: &str) -> bool {
-    let Some(first) = s.chars().next() else {
-        return false;
-    };
-    if !(first.is_alphabetic() || first == '_') {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    let mut pos = scan_ident_tail(s, first.len_utf8());
-    let mut saw_dot = false;
-    let mut saw_slash = false;
-    while pos < bytes.len() {
-        if bytes[pos] == b'.' && !saw_slash {
-            saw_dot = true;
-            pos += 1;
-            let Some(ch) = s[pos..].chars().next() else {
-                return false;
-            };
-            if !(ch.is_alphabetic() || ch == '_') {
-                return false;
-            }
-            pos = scan_ident_tail(s, pos + ch.len_utf8());
-        } else if bytes[pos] == b'/' && !saw_slash {
-            saw_slash = true;
-            pos += 1;
-            let Some(ch) = s[pos..].chars().next() else {
-                return false;
-            };
-            if !(ch.is_alphabetic() || ch == '_') {
-                return false;
-            }
-            pos = scan_ident_tail(s, pos + ch.len_utf8());
-        } else {
-            return false;
-        }
-    }
-    pos == bytes.len() && (!saw_dot || saw_slash)
+    is_valid_keyword(s)
 }
 
 fn is_valid_ident_rest(s: &str, start: usize) -> bool {
@@ -235,7 +200,9 @@ fn needs_prefix_parens_val(v: &IIValue) -> bool {
 fn needs_prefix_parens_data(v: &Data) -> bool {
     matches!(
         v,
-        Data::Label(lbl) if matches!(lbl.0.as_str(), "II-Some" | "II-Record" | "II-Tag")
+        Data::Label(lbl)
+            if lbl.opaque().is_none()
+                && matches!(lbl.0.as_str(), "II-Some" | "II-Record" | "II-Tag")
     )
 }
 
@@ -779,6 +746,12 @@ fn stringify_ii_data_inner(
                         node.format_preview(128)
                     )));
                 };
+                if lbl.opaque().is_some() {
+                    return Err(IIError::type_error(format!(
+                        "`ii-stringify` expects an unsealed `II` value, found opaque '{}'",
+                        node.format_preview(128)
+                    )));
+                }
                 match lbl.0.as_str() {
                     "II-Unit" => match lbl.1 {
                         Data::Unit => push_checked(out, "()", max_bytes)?,
@@ -916,7 +889,10 @@ fn stringify_ii_data_inner(
                                     ));
                                 }
                                 "inst" => match &items[1] {
-                                    Data::Label(inner) if inner.0.as_str() == "II-Str" => {
+                                    Data::Label(inner)
+                                        if inner.0.as_str() == "II-Str"
+                                            && inner.opaque().is_none() =>
+                                    {
                                         match &inner.1 {
                                             Data::String(s) => {
                                                 charge_steps(steps, s.len(), max_steps)?;
@@ -943,7 +919,10 @@ fn stringify_ii_data_inner(
                                     }
                                 },
                                 "uuid" => match &items[1] {
-                                    Data::Label(inner) if inner.0.as_str() == "II-Str" => {
+                                    Data::Label(inner)
+                                        if inner.0.as_str() == "II-Str"
+                                            && inner.opaque().is_none() =>
+                                    {
                                         match &inner.1 {
                                             Data::String(s) => {
                                                 charge_steps(steps, s.len(), max_steps)?;
@@ -1121,4 +1100,68 @@ fn stringify_ii_data_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::OpaqueTag;
+
+    #[test]
+    fn stringify_ii_data_opaque_label_does_not_leak_constructor_via_memory_limit_oracle() {
+        let tag = OpaqueTag::new("Sealed", 7);
+        let ctors = ["II-Some", "II-Record", "II-Tag", "Other"];
+
+        // Under a 5-byte cap, `"Some "` fits (5 bytes) while `"Some ("` would
+        // trigger `IIError::MemoryLimit(5)`. All opaque payloads must take the
+        // identical path and fail with the exact same `IIError::Type` and step count.
+        let mut expected_some: Option<(IIError, usize)> = None;
+        for ctor in ctors {
+            let opaque_inner = Data::label_opaque(ctor, Data::Unit, tag.clone());
+            let wrapped = Data::label("II-Some", opaque_inner);
+            let mut spent = 0usize;
+            let err = stringify_ii_data(&wrapped, false, 5, 10_000, &mut spent)
+                .expect_err("opaque payload inside II-Some must fail");
+            assert!(
+                matches!(err, IIError::Type(_)),
+                "expected IIError::Type for hidden ctor `{}` under 5-byte cap, got {:?}",
+                ctor,
+                err
+            );
+            match &expected_some {
+                None => expected_some = Some((err, spent)),
+                Some((exp_err, exp_spent)) => {
+                    assert_eq!(&err, exp_err);
+                    assert_eq!(spent, *exp_spent);
+                }
+            }
+        }
+
+        // Same invariant for `II-Tag ("x", opaque_label)` under a 3-byte cap
+        // (`"#x "` is 3 bytes vs `"#x ("` at 4 bytes).
+        let mut expected_tag: Option<(IIError, usize)> = None;
+        for ctor in ctors {
+            let opaque_inner = Data::label_opaque(ctor, Data::Unit, tag.clone());
+            let wrapped = Data::label(
+                "II-Tag",
+                Data::tuple(vec![Data::string("x"), opaque_inner]),
+            );
+            let mut spent = 0usize;
+            let err = stringify_ii_data(&wrapped, false, 3, 10_000, &mut spent)
+                .expect_err("opaque payload inside II-Tag must fail");
+            assert!(
+                matches!(err, IIError::Type(_)),
+                "expected IIError::Type for hidden ctor `{}` under 3-byte cap, got {:?}",
+                ctor,
+                err
+            );
+            match &expected_tag {
+                None => expected_tag = Some((err, spent)),
+                Some((exp_err, exp_spent)) => {
+                    assert_eq!(&err, exp_err);
+                    assert_eq!(spent, *exp_spent);
+                }
+            }
+        }
+    }
 }

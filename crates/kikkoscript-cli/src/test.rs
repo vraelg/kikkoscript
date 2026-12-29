@@ -18,7 +18,7 @@ use kikkoscript::{
 use crate::{
     cache::PersistentCache,
     cli::TestOpts,
-    deps::ResolveOptions,
+    deps::{KeyBasePolicy, ResolveOptions},
     doc::{
         discover_single_file_package_context, load_workspace_member_candidates,
         select_referenced_siblings,
@@ -660,6 +660,11 @@ pub fn run_tests_with_opts(
     if !opts.no_cache {
         crate::cache::resolve_explicit_key_base(opts.cache_dir.as_deref(), true)?;
     }
+    let key_base_policy = if opts.no_cache {
+        KeyBasePolicy::BestEffortEnv
+    } else {
+        KeyBasePolicy::Strict
+    };
     let limits = TestLimits::from_opts(opts)?;
 
     let path = &opts.path;
@@ -708,7 +713,8 @@ pub fn run_tests_with_opts(
                 opts.locked,
                 true,
                 opts.cache_dir.as_deref(),
-                !opts.no_cache,
+                key_base_policy,
+                false,
             )? {
                 Some(pkg_ctx) => {
                     let cache = crate::cache::resolve_persistent_cache(
@@ -764,7 +770,7 @@ pub fn run_tests_with_opts(
                     verify_lock_if_present: true,
                     include_dev: true,
                     cache_dir: opts.cache_dir.clone(),
-                    allow_env_cache_dir: !opts.no_cache,
+                    key_base_policy,
                 };
                 let prefix_pkg_name = ws_ctx.is_workspace && members.len() > 1;
 

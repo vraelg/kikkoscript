@@ -524,7 +524,7 @@ fn exec_proc_with_policy_and_limit(
     crate::kernel::run_proc_bounded_with_timeout(
         &mut c,
         &format!("Exec-Proc `{}`", prog),
-        req.stdin.0.as_slice(),
+        Some(&req.stdin),
         max_output_bytes,
         effective_timeout,
         shared_budget,
@@ -1594,7 +1594,7 @@ mod tests {
                     emit_20k.to_string(),
                 ],
                 cwd: None,
-                stdin: crate::common::Bytes(Vec::new()),
+                stdin: crate::kernel::ProcStdin::Bytes(crate::common::Bytes(Vec::new())),
                 env: None,
                 timeout_ms: Some(10_000),
             })
@@ -1670,7 +1670,7 @@ mod tests {
                     emit_4k.to_string(),
                 ],
                 cwd: None,
-                stdin: crate::common::Bytes(Vec::new()),
+                stdin: crate::kernel::ProcStdin::Bytes(crate::common::Bytes(Vec::new())),
                 env: None,
                 timeout_ms: Some(10_000),
             })

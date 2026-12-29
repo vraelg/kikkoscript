@@ -2113,20 +2113,20 @@ fn wave9b_unicode_17_uax15_casefold_kkstr_kkbytes_and_par_oracles() {
         .with_par()
         .eval_str_as(
             r#"
-use std.par.{ par-map }
-par-map (x -> x * 2) [1, 2, 3, 4]
+use std.par as par
+par.map (x -> x * 2) [1, 2, 3, 4]
 "#,
         )
-        .expect("pure par-map over shallow primitive list must succeed");
+        .expect("pure std.par.map over shallow primitive list must succeed");
     assert_eq!(par_ok, vec![2, 4, 6, 8]);
 
     let par_mut_err = Host::new()
         .with_par()
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 mut acc = []
-par-map (x -> do acc := [..acc, x]; x end) [1, 2]
+par.map (x -> do acc := [..acc, x]; x end) [1, 2]
 "#,
         )
         .expect_err("par-map must reject closure with TakeCap/SaveCap mut capture");
@@ -2953,23 +2953,23 @@ needle = str-repeat 25000 "a" ~ "b"
         .with_par()
         .eval_str_as(
             r#"
-use std.par.{ par-map }
+use std.par as par
 leaf = { "a" 1, "b" 2, "c" 3, "d" 4, "e" 5, "f" 6, "g" 7, "h" 8 }
 outer = { "k1" leaf, "k2" leaf, "k3" leaf, "k4" leaf, "k5" leaf, "k6" leaf, "k7" leaf, "k8" leaf }
 xs = map (_ -> outer) (range 0 2000)
-count (par-map (m -> map-count m) xs)
+count (par.map (m -> map-count m) xs)
 "#,
         )
-        .expect("shared 2-level Map DAG in par-map must deduplicate cleanly");
+        .expect("shared 2-level Map DAG in std.par.map must deduplicate cleanly");
     assert_eq!(m3_dag_ok, 2000);
 
-    // Non-zero step debit on SharedMutOrCont: defer-chained failing `par-map` scanning
+    // Non-zero step debit on SharedMutOrCont: defer-chained failing `std.par.map` scanning
     // a 2000-item list must debit safety-scan steps back to the parent and hit `Budget`.
     let mut m3_host = Host::sandbox(25_000).with_par();
     let m3_fail_err = m3_host
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 mut acc = 0
 bad = (a, b) -> do
     acc := acc + a
@@ -2978,7 +2978,7 @@ end
 xs = map (i -> (i, i + 1)) (range 0 2000)
 loop-d = n -> if n > 0 do
     defer (loop-d (n - 1))
-    _ = par-map bad xs
+    _ = par.map bad xs
     ()
 else
     ()
@@ -4412,9 +4412,9 @@ end
 
     // --- R3-M2: `Builtin::StrIndexOf` leases & commits op step budget under `std.par` ---
     let par_str_ok_src = r#"
-use std.par.{ par-map }
+use std.par as par
 hay = "a\u{0301}b\u{0301}c\u{0301}d\u{0301}e\u{0301}target"
-par-map (needle -> str-index-of needle hay) ["target", "missing", "c\u{0301}", "target"]
+par.map (needle -> str-index-of needle hay) ["target", "missing", "c\u{0301}", "target"]
 "#;
     let bc_par_ok = Host::sandbox(200_000)
         .with_par()
@@ -4436,12 +4436,12 @@ par-map (needle -> str-index-of needle hay) ["target", "missing", "c\u{0301}", "
 
     // Under a tight shared budget across parallel workers, huge periodic combining haystack must hit Budget.
     let par_str_tight_src = r#"
-use std.par.{ par-map }
+use std.par as par
 unit = "a\u{0301}"
 mk = n -> s -> if n <= 0 do s else mk (n - 1) (s ~ s) end
 hay = mk 11 unit
 needle = (mk 10 unit) ~ "a"
-par-map (_ -> str-index-of needle hay) [1, 2, 3, 4]
+par.map (_ -> str-index-of needle hay) [1, 2, 3, 4]
 "#;
     let bc_par_tight = Host::sandbox(200_000)
         .with_par()

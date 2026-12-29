@@ -1022,3 +1022,98 @@ d.file == "a.kk"
         .expect("bare Span-Diagnostic must lazily load std.grammar");
     assert!(lazy_diag);
 }
+
+#[test]
+fn wave13a1_temp_dir_restricted_subdir_teardown_and_host_drop_cleanup() {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "kk_w13a1_temp_cleanup_{}_{}",
+        std::process::id(),
+        nonce
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 1. `with-temp-dir` cleanly tears down restricted `0o500` (and `0o000` on Unix)
+    //    subdirectories containing nested files without failing with EACCES.
+    let mut host = Host::sandbox(500_000).with_mktemp_dir(&base);
+    let removed_path: String = host
+        .eval_str_as(
+            r#"
+use std.os.{ with-temp-dir, dir-mkdir, dir-write-file, dir-chmod }
+unwrap (with-temp-dir "rosub" (tmp -> do
+    _ = unwrap (dir-mkdir 0o700 tmp.dir "locked")
+    _ = unwrap (dir-write-file tmp.dir "locked/secret.txt" "hello")
+    _ = unwrap (dir-chmod 0o500 tmp.dir "locked")
+    _ = unwrap (dir-mkdir 0o700 tmp.dir "sealed")
+    _ = unwrap (dir-write-file tmp.dir "sealed/inner.txt" "world")
+    _ = unwrap (dir-chmod 0o000 tmp.dir "sealed")
+    tmp.path
+end))
+"#,
+        )
+        .expect("with-temp-dir with 0o500 and 0o000 subdirs must succeed");
+    assert!(
+        !PathBuf::from(&removed_path).exists(),
+        "temp dir with 0o500/0o000 subdirs `{}` must be fully deleted on disk",
+        removed_path
+    );
+    drop(host);
+
+    // 2. When a script exhausts VM step budget inside `with-temp-dir` (skipping
+    //    guest `defer`), dropping `Host` still removes the orphaned temp dir on disk.
+    let leak_base = base.join("budget_leak");
+    std::fs::create_dir_all(&leak_base).unwrap();
+    {
+        let mut tight_host = Host::sandbox(4_000).with_mktemp_dir(&leak_base);
+        let budget_err = tight_host
+            .eval_str(
+                r#"
+use std.os.{ with-temp-dir, dir-mkdir, dir-write-file, dir-chmod }
+with-temp-dir "orphan" (tmp -> do
+    _ = unwrap (dir-mkdir 0o700 tmp.dir "sub")
+    _ = unwrap (dir-write-file tmp.dir "sub/a.txt" "payload")
+    _ = unwrap (dir-chmod 0o500 tmp.dir "sub")
+    spin = n -> spin (n + 1)
+    spin 0
+end)
+"#,
+            )
+            .expect_err("infinite loop inside with-temp-dir must exhaust tight step budget");
+        assert!(
+            budget_err.to_string().contains("Budget")
+                || budget_err.to_string().contains("step budget"),
+            "expected budget exhaustion error, got: {}",
+            budget_err
+        );
+        // Before `tight_host` is dropped, the orphaned temp dir still exists because `defer` was skipped.
+        let entries_before: Vec<_> = std::fs::read_dir(&leak_base)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            entries_before.len(),
+            1,
+            "expected 1 orphaned temp dir on disk before Host::drop, found {}",
+            entries_before.len()
+        );
+        drop(tight_host);
+    }
+
+    let entries_after: Vec<_> = std::fs::read_dir(&leak_base)
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        entries_after.is_empty(),
+        "Host::drop must clean up all remaining live temp dirs after budget exhaustion, remaining: {:?}",
+        entries_after
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

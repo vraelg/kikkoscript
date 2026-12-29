@@ -49,7 +49,7 @@ fn wave7_consumer1_kikko_nixos_policy_end_to_end_and_replay() {
     struct ProcReq {
         argv: Vec<String>,
         cwd: Option<String>,
-        stdin: Bytes,
+        stdin: kikkoscript::kernel::ProcStdin,
         env: Option<BTreeMap<String, String>>,
         #[inject(rename = "timeout-ms")]
         timeout_ms: Option<i64>,

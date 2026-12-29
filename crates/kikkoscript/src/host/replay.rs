@@ -18,6 +18,7 @@ impl<'a> Host<'a> {
         let mut cursor = 0usize;
         let mut divergence: Option<String> = None;
         let mut replay_upvalues: Vec<Weak<crate::common::UpvalueCell>> = Vec::new();
+        let mut scope_map = ReplayScopeBijection::default();
 
         let res = fiber.eval_with_signal_handler(|effect| {
             let actual_name = effect.name().to_string();
@@ -45,7 +46,7 @@ impl<'a> Host<'a> {
             if expected.name != actual_name
                 || expected.is_condition != effect.is_condition()
                 || expected.is_warning != effect.is_warning()
-                || !replay_data_eq(&expected.payload, &actual_payload)
+                || !replay_data_eq_with_scopes(&expected.payload, &actual_payload, &mut scope_map)
             {
                 let msg = format!(
                     "Replay diverged at event #{}: expected `{}` ({}), observed `{}` ({})",
@@ -393,6 +394,13 @@ pub(super) fn data_has_strong_upvalue(root: &Data) -> bool {
                     }
                 }
             }
+            Data::HostFn(hf) => {
+                for x in hf.captured_args() {
+                    if !is_primitive_scalar(x) {
+                        stack.push(x.clone());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -473,6 +481,11 @@ pub(super) fn freeze_replay_data(
         BuildPartialBuiltin {
             id: Option<(u8, usize, usize)>,
             builtin: Builtin,
+            len: usize,
+        },
+        BuildHostFn {
+            id: Option<(u8, usize, usize)>,
+            handle: crate::common::HostFnHandle,
             len: usize,
         },
         BuildClosure {
@@ -649,6 +662,23 @@ pub(super) fn freeze_replay_data(
                                     work.push(Frame::Visit(x));
                                 }
                             }
+                            Data::HostFn(hf) => {
+                                let captured = hf.captured_args();
+                                if captured.is_empty() {
+                                    results.push(Data::HostFn(hf));
+                                } else {
+                                    let args = captured.to_vec();
+                                    let len = args.len();
+                                    work.push(Frame::BuildHostFn {
+                                        id,
+                                        handle: hf,
+                                        len,
+                                    });
+                                    for x in args.into_iter().rev() {
+                                        work.push(Frame::Visit(x));
+                                    }
+                                }
+                            }
                             other => {
                                 results.push(other);
                             }
@@ -719,6 +749,21 @@ pub(super) fn freeze_replay_data(
                     Frame::BuildPartialBuiltin { id, builtin, len } => {
                         let start = results.len() - len;
                         let built = Data::partial_builtin(builtin, results.split_off(start));
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildHostFn { id, handle, len } => {
+                        let start = results.len() - len;
+                        let captured = results.split_off(start);
+                        let rebuilt = handle.with_captured_args(captured).ok_or_else(|| {
+                            format!(
+                                "EffectTrace replay snapshot failed to rebuild captured arguments for host function `{}`",
+                                handle.name()
+                            )
+                        })?;
+                        let built = Data::HostFn(rebuilt);
                         if let Some(key) = id {
                             self.memo.insert(key, built.clone());
                         }
@@ -809,13 +854,90 @@ pub(super) fn freeze_replay_signal(
     }
 }
 
+/// Maximum number of distinct `(expected_scope_id, actual_scope_id)` pairs
+/// tracked by [`ReplayScopeBijection`] across a single replay session before
+/// failing closed.
+const MAX_REPLAY_SCOPE_PAIRS: usize = 4096;
+
+/// Bounded 1-to-1 bijection between generative `OpaqueTag::scope_id`s across
+/// an [`EffectTrace`] replay session, with an O(1) checkpoint/rollback trail
+/// for speculative unordered map/set matching.
+#[derive(Default)]
+pub(super) struct ReplayScopeBijection {
+    exp_to_act: BTreeMap<u64, u64>,
+    act_to_exp: BTreeMap<u64, u64>,
+    trail: Vec<(u64, u64)>,
+}
+
+impl ReplayScopeBijection {
+    #[inline]
+    fn checkpoint(&self) -> usize {
+        self.trail.len()
+    }
+
+    #[inline]
+    fn rollback(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            if let Some((exp, act)) = self.trail.pop() {
+                self.exp_to_act.remove(&exp);
+                self.act_to_exp.remove(&act);
+            }
+        }
+    }
+
+    fn match_opaque(
+        &mut self,
+        exp: Option<&crate::common::OpaqueTag>,
+        act: Option<&crate::common::OpaqueTag>,
+    ) -> bool {
+        match (exp, act) {
+            (None, None) => true,
+            (Some(ta), Some(tb)) => {
+                if ta.type_name != tb.type_name {
+                    return false;
+                }
+                match (
+                    self.exp_to_act.get(&ta.scope_id),
+                    self.act_to_exp.get(&tb.scope_id),
+                ) {
+                    (Some(&mapped_act), Some(&mapped_exp)) => {
+                        mapped_act == tb.scope_id && mapped_exp == ta.scope_id
+                    }
+                    (None, None) => {
+                        if self.exp_to_act.len() >= MAX_REPLAY_SCOPE_PAIRS {
+                            return false;
+                        }
+                        self.exp_to_act.insert(ta.scope_id, tb.scope_id);
+                        self.act_to_exp.insert(tb.scope_id, ta.scope_id);
+                        self.trail.push((ta.scope_id, tb.scope_id));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Structural equality helper for [`EffectTrace`] replay that compares
 /// `Data::Closure` payloads by bytecode (`Lambda`) and dereferenced upvalue
-/// contents (and `Data::Effect` values by name / reserved id) instead of raw
-/// heap `Arc::as_ptr` addresses or fresh generative `EffectId`s.
+/// contents, `Data::Effect` values by name / reserved id, and `OpaqueTag`
+/// sealing metadata under a consistent 1-to-1 `scope_id` bijection instead of
+/// raw heap `Arc::as_ptr` addresses or fresh generative ids.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn replay_data_eq(left: &Data, right: &Data) -> bool {
+    let mut scope_map = ReplayScopeBijection::default();
+    replay_data_eq_with_scopes(left, right, &mut scope_map)
+}
+
+pub(super) fn replay_data_eq_with_scopes(
+    left: &Data,
+    right: &Data,
+    scope_map: &mut ReplayScopeBijection,
+) -> bool {
     let mut visits = 0usize;
-    replay_data_eq_budgeted(left, right, &mut visits, 0)
+    replay_data_eq_budgeted(left, right, &mut visits, 0, scope_map)
 }
 
 fn replay_key_is_order_sensitive(d: &Data) -> bool {
@@ -827,6 +949,22 @@ fn replay_data_eq_budgeted(
     right: &Data,
     visits: &mut usize,
     fallback_depth: usize,
+    scope_map: &mut ReplayScopeBijection,
+) -> bool {
+    let mark = scope_map.checkpoint();
+    let ok = replay_data_eq_budgeted_inner(left, right, visits, fallback_depth, scope_map);
+    if !ok {
+        scope_map.rollback(mark);
+    }
+    ok
+}
+
+fn replay_data_eq_budgeted_inner(
+    left: &Data,
+    right: &Data,
+    visits: &mut usize,
+    fallback_depth: usize,
+    scope_map: &mut ReplayScopeBijection,
 ) -> bool {
     use crate::common::{Upvalue, sync::lock_unpoisoned};
 
@@ -842,7 +980,7 @@ fn replay_data_eq_budgeted(
 
     while let Some((a, b)) = stack.pop() {
         if let (Some(ida), Some(idb)) = (a.value_identity(), b.value_identity()) {
-            if ida == idb || !visited_heaps.insert((ida, idb)) {
+            if (ida == idb && is_primitive_scalar(&a)) || !visited_heaps.insert((ida, idb)) {
                 continue;
             }
         }
@@ -877,7 +1015,7 @@ fn replay_data_eq_budgeted(
                         (Upvalue::Strong(xa), Upvalue::Strong(xb)) => {
                             let pa = Arc::as_ptr(xa) as usize;
                             let pb = Arc::as_ptr(xb) as usize;
-                            if pa == pb || !visited_cells.insert((pa, pb)) {
+                            if !visited_cells.insert((pa, pb)) {
                                 continue;
                             }
                             let va = lock_unpoisoned(&xa.slot).clone();
@@ -907,7 +1045,7 @@ fn replay_data_eq_budgeted(
                                 (Some(a_grp), Some(b_grp)) => {
                                     let pa = Arc::as_ptr(&a_grp) as usize ^ (*sa << 1);
                                     let pb = Arc::as_ptr(&b_grp) as usize ^ (*sb << 1);
-                                    if pa == pb || !visited_cells.insert((pa, pb)) {
+                                    if !visited_cells.insert((pa, pb)) {
                                         continue;
                                     }
                                     let va = lock_unpoisoned(&a_grp.slots)
@@ -968,6 +1106,9 @@ fn replay_data_eq_budgeted(
                 }
             }
             (Data::Record(ra), Data::Record(rb)) => {
+                if !scope_map.match_opaque(ra.opaque(), rb.opaque()) {
+                    return false;
+                }
                 if ra.len() != rb.len() {
                     return false;
                 }
@@ -996,11 +1137,19 @@ fn replay_data_eq_budgeted(
                         stack.push((ka.clone(), kb.clone()));
                     }
                 } else {
+                    let pos_mark = scope_map.checkpoint();
                     let positional_ok = ma.iter().zip(mb.iter()).all(|((ka, va), (kb, vb))| {
-                        replay_data_eq_budgeted(ka, kb, visits, fallback_depth + 1)
-                            && replay_data_eq_budgeted(va, vb, visits, fallback_depth + 1)
+                        replay_data_eq_budgeted(ka, kb, visits, fallback_depth + 1, scope_map)
+                            && replay_data_eq_budgeted(
+                                va,
+                                vb,
+                                visits,
+                                fallback_depth + 1,
+                                scope_map,
+                            )
                     });
                     if !positional_ok {
+                        scope_map.rollback(pos_mark);
                         if ma.len() > 256 || *visits > MAX_VISITS {
                             return false;
                         }
@@ -1008,13 +1157,26 @@ fn replay_data_eq_budgeted(
                         for (ka, va) in ma.iter() {
                             let mut found = false;
                             for (idx, (kb, vb)) in mb.iter().enumerate() {
-                                if !matched[idx]
-                                    && replay_data_eq_budgeted(ka, kb, visits, fallback_depth + 1)
-                                    && replay_data_eq_budgeted(va, vb, visits, fallback_depth + 1)
-                                {
-                                    matched[idx] = true;
-                                    found = true;
-                                    break;
+                                if !matched[idx] {
+                                    let cand_mark = scope_map.checkpoint();
+                                    if replay_data_eq_budgeted(
+                                        ka,
+                                        kb,
+                                        visits,
+                                        fallback_depth + 1,
+                                        scope_map,
+                                    ) && replay_data_eq_budgeted(
+                                        va,
+                                        vb,
+                                        visits,
+                                        fallback_depth + 1,
+                                        scope_map,
+                                    ) {
+                                        matched[idx] = true;
+                                        found = true;
+                                        break;
+                                    }
+                                    scope_map.rollback(cand_mark);
                                 }
                             }
                             if !found {
@@ -1039,11 +1201,12 @@ fn replay_data_eq_budgeted(
                         stack.push((xa.clone(), xb.clone()));
                     }
                 } else {
-                    let positional_ok = sa
-                        .iter()
-                        .zip(sb.iter())
-                        .all(|(xa, xb)| replay_data_eq_budgeted(xa, xb, visits, fallback_depth + 1));
+                    let pos_mark = scope_map.checkpoint();
+                    let positional_ok = sa.iter().zip(sb.iter()).all(|(xa, xb)| {
+                        replay_data_eq_budgeted(xa, xb, visits, fallback_depth + 1, scope_map)
+                    });
                     if !positional_ok {
+                        scope_map.rollback(pos_mark);
                         if sa.len() > 256 || *visits > MAX_VISITS {
                             return false;
                         }
@@ -1051,12 +1214,20 @@ fn replay_data_eq_budgeted(
                         for xa in sa.iter() {
                             let mut found = false;
                             for (idx, xb) in sb.iter().enumerate() {
-                                if !matched[idx]
-                                    && replay_data_eq_budgeted(xa, xb, visits, fallback_depth + 1)
-                                {
-                                    matched[idx] = true;
-                                    found = true;
-                                    break;
+                                if !matched[idx] {
+                                    let cand_mark = scope_map.checkpoint();
+                                    if replay_data_eq_budgeted(
+                                        xa,
+                                        xb,
+                                        visits,
+                                        fallback_depth + 1,
+                                        scope_map,
+                                    ) {
+                                        matched[idx] = true;
+                                        found = true;
+                                        break;
+                                    }
+                                    scope_map.rollback(cand_mark);
                                 }
                             }
                             if !found {
@@ -1067,6 +1238,9 @@ fn replay_data_eq_budgeted(
                 }
             }
             (Data::Label(la), Data::Label(lb)) => {
+                if !scope_map.match_opaque(la.opaque(), lb.opaque()) {
+                    return false;
+                }
                 if la.0 != lb.0 {
                     return false;
                 }
@@ -1081,8 +1255,15 @@ fn replay_data_eq_budgeted(
                 }
             }
             (Data::HostFn(ha), Data::HostFn(hb)) => {
-                if ha.name() != hb.name() || ha.is_pure() != hb.is_pure() {
+                if ha.name() != hb.name()
+                    || ha.is_pure() != hb.is_pure()
+                    || ha.remaining_arity() != hb.remaining_arity()
+                    || ha.captured_args().len() != hb.captured_args().len()
+                {
                     return false;
+                }
+                for (xa, xb) in ha.captured_args().iter().zip(hb.captured_args().iter()) {
+                    stack.push((xa.clone(), xb.clone()));
                 }
             }
             (x, y) => {
@@ -1093,5 +1274,116 @@ fn replay_data_eq_budgeted(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{OpaqueTag, RecordData};
+
+    fn sealed_rec(name: &str, scope_id: u64, n: i64) -> Data {
+        Data::Record(Arc::new(
+            RecordData::from_pairs(vec![("v".into(), Data::Integer(n))])
+                .with_opaque(OpaqueTag::new(name, scope_id)),
+        ))
+    }
+
+    fn sealed_lbl(name: &str, scope_id: u64, n: i64) -> Data {
+        Data::label_opaque("Mk", Data::Integer(n), OpaqueTag::new(name, scope_id))
+    }
+
+    #[test]
+    fn replay_scope_bijection_enforces_one_to_one_mapping_rollback_and_cap() {
+        // 1. Valid monotonic cross-run remap `(1, 1)` vs `(3, 3)` passes.
+        let exp_pair = Data::tuple(vec![sealed_rec("Tok", 1, 10), sealed_rec("Tok", 1, 20)]);
+        let act_pair_ok = Data::tuple(vec![sealed_rec("Tok", 3, 10), sealed_rec("Tok", 3, 20)]);
+        assert!(replay_data_eq(&exp_pair, &act_pair_ok));
+
+        // 2. Cross-scope spoofing `(1, 1)` vs `(3, 4)` fails.
+        let act_pair_spoof = Data::tuple(vec![sealed_rec("Tok", 3, 10), sealed_rec("Tok", 4, 20)]);
+        assert!(!replay_data_eq(&exp_pair, &act_pair_spoof));
+
+        // 3. Reverse collapsing spoofing `(1, 2)` vs `(3, 3)` fails.
+        let exp_distinct = Data::tuple(vec![sealed_lbl("Tok", 1, 10), sealed_lbl("Tok", 2, 20)]);
+        let act_collapsed = Data::tuple(vec![sealed_lbl("Tok", 3, 10), sealed_lbl("Tok", 3, 20)]);
+        assert!(!replay_data_eq(&exp_distinct, &act_collapsed));
+
+        // 4. Persistent session bijection across events rolls back failed attempts cleanly.
+        let mut scopes = ReplayScopeBijection::default();
+        assert!(replay_data_eq_with_scopes(
+            &sealed_rec("Tok", 1, 1),
+            &sealed_rec("Tok", 5, 1),
+            &mut scopes,
+        ));
+        // Failed comparison introducing `(2, 9)` before failing on payload must not leak `2 <-> 9`.
+        let exp_fail = Data::tuple(vec![sealed_rec("Tok", 2, 1), Data::Integer(1)]);
+        let act_fail = Data::tuple(vec![sealed_rec("Tok", 9, 1), Data::Integer(2)]);
+        assert!(!replay_data_eq_with_scopes(&exp_fail, &act_fail, &mut scopes));
+        // After rollback, `2` may still map cleanly to `10`.
+        assert!(replay_data_eq_with_scopes(
+            &sealed_rec("Tok", 2, 1),
+            &sealed_rec("Tok", 10, 1),
+            &mut scopes,
+        ));
+        // Existing `1 <-> 5` rejects `(1, 6)` and `(3, 5)`.
+        assert!(!replay_data_eq_with_scopes(
+            &sealed_rec("Tok", 1, 1),
+            &sealed_rec("Tok", 6, 1),
+            &mut scopes,
+        ));
+        assert!(!replay_data_eq_with_scopes(
+            &sealed_rec("Tok", 3, 1),
+            &sealed_rec("Tok", 5, 1),
+            &mut scopes,
+        ));
+
+        // 5. Shared `Arc` (`ida == idb`) still registers and checks its `scope_id`.
+        let shared = sealed_rec("SharedTok", 7, 99);
+        let mut shared_scopes = ReplayScopeBijection::default();
+        assert!(replay_data_eq_with_scopes(&shared, &shared, &mut shared_scopes));
+        assert!(!replay_data_eq_with_scopes(
+            &shared,
+            &sealed_rec("SharedTok", 8, 99),
+            &mut shared_scopes,
+        ));
+
+        // 6. Unordered Map fallback rolls back tentative bindings from failed positional scan.
+        let mut exp_map = BTreeMap::new();
+        exp_map.insert(sealed_rec("Key", 10, 1), Data::Integer(100));
+        exp_map.insert(sealed_rec("Key", 20, 1), Data::Integer(200));
+        let mut act_map = BTreeMap::new();
+        // Flip scope ordering so BTreeMap iteration order swaps keys:
+        // expected visits (10 -> 100, 20 -> 200), actual visits (40 -> 200, 50 -> 100).
+        act_map.insert(sealed_rec("Key", 40, 1), Data::Integer(200));
+        act_map.insert(sealed_rec("Key", 50, 1), Data::Integer(100));
+        let mut map_scopes = ReplayScopeBijection::default();
+        assert!(replay_data_eq_with_scopes(
+            &Data::map(exp_map),
+            &Data::map(act_map),
+            &mut map_scopes,
+        ));
+        // Bijection established must be `10 <-> 50` and `20 <-> 40`.
+        assert!(replay_data_eq_with_scopes(
+            &sealed_rec("Key", 10, 1),
+            &sealed_rec("Key", 50, 1),
+            &mut map_scopes,
+        ));
+        assert!(replay_data_eq_with_scopes(
+            &sealed_rec("Key", 20, 1),
+            &sealed_rec("Key", 40, 1),
+            &mut map_scopes,
+        ));
+
+        // 7. Bounded cap fails closed once `MAX_REPLAY_SCOPE_PAIRS` distinct pairs are recorded.
+        let mut capped = ReplayScopeBijection::default();
+        for i in 0..(MAX_REPLAY_SCOPE_PAIRS as u64) {
+            let ta = OpaqueTag::new("T", i);
+            let tb = OpaqueTag::new("T", i + 10_000);
+            assert!(capped.match_opaque(Some(&ta), Some(&tb)));
+        }
+        let overflow_a = OpaqueTag::new("T", MAX_REPLAY_SCOPE_PAIRS as u64);
+        let overflow_b = OpaqueTag::new("T", (MAX_REPLAY_SCOPE_PAIRS as u64) + 10_000);
+        assert!(!capped.match_opaque(Some(&overflow_a), Some(&overflow_b)));
+    }
 }
 

@@ -114,7 +114,8 @@ pub use common::{
         TraceEvent, TraceEventKind, TransitionTarget, ViewportHighlights,
     },
     BytecodeError, Bytes, Closure, Data, EffectRow, EffectTag, EffectType, FieldRow, FloatArray,
-    HostFnHandle, InferredType, Inject, InvalidOpcodeError, KkBytes, KkStr, MacroOrigin, Module,
+    HostFnHandle, HostReturn, InferredType, Inject, InvalidOpcodeError, KkBytes, KkStr,
+    MacroOrigin, Module,
     ModuleLoadError, OpaqueTag, PackageEntry, Rat, RecordData, RegexCompileError, Scheme,
     SecretBytes, Source, Span, SpanKey, Ty, UserDataHandle, VarKind, VerifyError,
 };
@@ -132,8 +133,8 @@ pub use compiler::{
 pub use format::{escape_kk_string, format_kk_string_literal, format_source};
 pub use host::{
     CompileConfig, Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, Host,
-    HostBytecode, HostError, HostModule, SandboxConfig, TraceRedactionPolicy, TypeMismatchError,
-    SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+    HostBytecode, HostError, HostModule, IntoHostFn, SandboxConfig, TraceRedactionPolicy,
+    TypeMismatchError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
 #[cfg(feature = "std")]
 pub use host_term::{MockTermDriver, PosixTermDriver, TermDriver, TermError};

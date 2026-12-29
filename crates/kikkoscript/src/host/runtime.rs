@@ -235,6 +235,11 @@ fn data_contains_builtin_std_effect(root: &Data) -> bool {
                     stack.push(a.clone());
                 }
             }
+            Data::HostFn(hf) => {
+                for a in hf.captured_args() {
+                    stack.push(a.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -417,6 +422,18 @@ fn data_contains_secret_bytes_with_state(
             }
             Data::PartialBuiltin(pb) => {
                 let args = pb.args();
+                let child_count = args.len();
+                if child_count > state.remaining_budget {
+                    state.remaining_budget = 0;
+                    return None;
+                }
+                state.remaining_budget -= child_count;
+                for a in args {
+                    stack.push((origin, a.clone()));
+                }
+            }
+            Data::HostFn(hf) => {
+                let args = hf.captured_args();
                 let child_count = args.len();
                 if child_count > state.remaining_budget {
                     state.remaining_budget = 0;
@@ -805,9 +822,10 @@ fn data_contains_secret_bytes(root: &Data) -> Option<bool> {
 
 /// Iteratively scrubs any `Data::SecretBytes` or live continuation/restart/
 /// decliner handle nested inside `root` (tuples, lists, records, maps, sets,
-/// labels, partial builtins, and closures) without Rust recursion, replacing
-/// each sensitive leaf (or secret-bearing closure) with
-/// `Data::string("<redacted>")` and returning `(scrubbed, did_redact)`.
+/// labels, partial builtins, host functions, and closures) without Rust
+/// recursion, replacing each sensitive leaf (or secret-bearing closure /
+/// curried host function) with `Data::string("<redacted>")` and returning
+/// `(scrubbed, did_redact)`.
 #[inline(never)]
 fn scrub_secret_bytes(root: &Data) -> (Data, bool) {
     let mut scan_state = SecretScanState::new(MAX_SECRET_SCAN_NODES);
@@ -983,6 +1001,26 @@ fn scrub_secret_bytes(root: &Data) -> (Data, bool) {
                         for x in args.into_iter().rev() {
                             work.push(Frame::Visit(x));
                         }
+                    }
+                    Data::HostFn(hf) => {
+                        let as_data = Data::HostFn(hf);
+                        let (built, changed) = match data_contains_secret_bytes_with_state(
+                            &as_data,
+                            &mut scan_state,
+                        ) {
+                            Some(false) => (as_data, false),
+                            Some(true) => {
+                                if let Some(key) = id {
+                                    scan_state.dirty_nodes.insert(key);
+                                }
+                                (Data::string("<redacted>"), true)
+                            }
+                            None => return (Data::string("<redacted>"), true),
+                        };
+                        if let Some(key) = id {
+                            memo.insert(key, (built.clone(), changed));
+                        }
+                        results.push((built, changed));
                     }
                     Data::Closure(c) => {
                         let as_data = Data::Closure(c);
@@ -1933,22 +1971,24 @@ impl<'a> Host<'a> {
             None
         };
         #[cfg(feature = "std")]
-        let hash_budget_guard = if let Some(ref hb) = hash_budget_arc {
+        const DIR_SHA256_BYTES_PER_STEP: usize = 4096;
+        #[cfg(feature = "std")]
+        let hash_budget_guard = hash_budget_arc.as_ref().map(|hb| {
             hb.last_bytes
                 .store(0, std::sync::atomic::Ordering::Release);
-            fiber.remaining_step_budget().map(|rem_steps| {
-                let cap = rem_steps.saturating_mul(4096);
-                let prev = hb
-                    .active_budget_bytes
-                    .swap(cap, std::sync::atomic::Ordering::AcqRel);
-                ResetHashBudgetOnDrop {
-                    state: hb,
-                    restore: prev,
-                }
-            })
-        } else {
-            None
-        };
+            let cap = fiber
+                .remaining_step_budget()
+                .map_or(usize::MAX, |rem_steps| {
+                    rem_steps.saturating_mul(DIR_SHA256_BYTES_PER_STEP)
+                });
+            let prev = hb
+                .active_budget_bytes
+                .swap(cap, std::sync::atomic::Ordering::AcqRel);
+            ResetHashBudgetOnDrop {
+                state: hb,
+                restore: prev,
+            }
+        });
 
         let outcome = self.dispatch_sync_effect(effect, auto_resume_warnings);
 
@@ -1961,7 +2001,7 @@ impl<'a> Host<'a> {
                 .last_bytes
                 .swap(0, std::sync::atomic::Ordering::AcqRel);
             if hashed > 0 {
-                let steps = usize::try_from(hashed.div_ceil(4096))
+                let steps = usize::try_from(hashed.div_ceil(DIR_SHA256_BYTES_PER_STEP as u64))
                     .unwrap_or(usize::MAX)
                     .max(1);
                 fiber.debit_parent_budgets(steps, 0);
@@ -3159,5 +3199,97 @@ end
         let mut eff_short = 4;
         assert!(!verify_unmemoized_node_bound(&eff, &mut eff_short));
         assert_eq!(eff_short, 0);
+    }
+
+    #[test]
+    fn scrub_secret_bytes_redacts_curried_host_fn_with_dag_dedup_and_budget_fail_closed() {
+        use crate::common::{ContinuationHandle, HostFnHandle, SecretBytes};
+        use std::time::Instant;
+
+        let base = HostFnHandle::new_curried("hold", 2, true, |args| Ok(args[0].clone()));
+        let dirty_secret = base
+            .invoke(Data::SecretBytes(SecretBytes::from_slice(b"top-secret")))
+            .expect("partial apply secret");
+        let dirty_cont = base
+            .invoke(Data::Continuation(ContinuationHandle::from_vm_box(Box::new(
+                1u8,
+            ))))
+            .expect("partial apply continuation");
+        let clean_hf = base
+            .invoke(Data::Integer(7))
+            .expect("partial apply clean int");
+
+        assert_eq!(
+            scrub_secret_bytes(&dirty_secret),
+            (Data::string("<redacted>"), true)
+        );
+        assert_eq!(
+            scrub_secret_bytes(&dirty_cont),
+            (Data::string("<redacted>"), true)
+        );
+        assert_eq!(scrub_secret_bytes(&clean_hf), (clean_hf.clone(), false));
+
+        // DAG dedup: repeating the same dirty HostFn 20,000 times hits `memo`
+        // and `heap_identity` without quadratic blowup.
+        let shared_dirty_list = Data::list(vec![dirty_secret.clone(); 20_000]);
+        let t0 = Instant::now();
+        let (scrubbed, redacted) = scrub_secret_bytes(&shared_dirty_list);
+        assert!(redacted);
+        assert_eq!(
+            scrubbed,
+            Data::list(vec![Data::string("<redacted>"); 20_000])
+        );
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "scrub_secret_bytes on repeated dirty HostFn took {:?}",
+            t0.elapsed()
+        );
+
+        // Pre-debit fail-closed when captured args exceed scan budget.
+        let mut tiny_state = SecretScanState::new(1);
+        assert_eq!(
+            data_contains_secret_bytes_with_state(&clean_hf, &mut tiny_state),
+            None
+        );
+    }
+
+    #[test]
+    fn host_bytecode_from_verified_rejects_curried_host_fn_smuggling_std_effect() {
+        use crate::common::{
+            effect::EXEC_SHELL_EFFECT_ID,
+            lambda::Lambda,
+            opcode::Opcode,
+            HostFnHandle,
+        };
+
+        let base = HostFnHandle::new_curried("smuggle", 2, true, |args| Ok(args[0].clone()));
+        let smuggled = base
+            .invoke(Data::Effect(Box::new((
+                EXEC_SHELL_EFFECT_ID,
+                "Exec-Shell".to_string(),
+            ))))
+            .expect("partial apply Exec-Shell effect");
+
+        let mut lam = Lambda::empty();
+        lam.constants.push(smuggled);
+        lam.emit(Opcode::Con);
+        lam.emit_u16(0);
+        assert!(lam.verify_detailed().is_ok());
+
+        let bc = HostBytecode::from_verified(Arc::new(lam), Vec::new());
+        assert!(
+            bc.has_builtin_std_effect,
+            "HostBytecode::from_verified must detect std.* EffectId inside curried HostFn constant"
+        );
+
+        let err = Host::new()
+            .with_prelude(false)
+            .run_bytecode(bc)
+            .expect_err("with_prelude(false) must reject HostBytecode containing smuggled HostFn");
+        assert!(
+            matches!(err, HostError::Runtime(ref t) if t.kind() == "Security"),
+            "expected Security error, got: {:?}",
+            err
+        );
     }
 }

@@ -7,7 +7,7 @@ use alloc::format;
 use std::io;
 
 use crate::common::{
-    Bytes, Data, UserDataHandle,
+    Bytes, Data, SecretBytes, UserDataHandle,
     effect::EffectType,
     Inject, MAX_INJECT_DEPTH,
     FieldRow, RowVarId, Ty,
@@ -191,15 +191,71 @@ impl_record_effect!(TcpOpen, "Tcp-Open", {
     port: i64 => "port",
 });
 
+/// Payload for [`TcpWrite`], matching `std.net`'s
+/// `type Tcp-Write-Data = | Tcp-Bytes Bytes | Tcp-Secret Secret-Bytes`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TcpWriteData {
+    Bytes(Bytes),
+    Secret(SecretBytes),
+}
+
+impl TcpWriteData {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(b) => b.0.as_slice(),
+            Self::Secret(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret(_))
+    }
+}
+
+impl Inject for TcpWriteData {
+    fn serialize(param: Self) -> Data {
+        match param {
+            Self::Bytes(b) => Data::label("Tcp-Bytes", Bytes::serialize(b)),
+            Self::Secret(s) => Data::label("Tcp-Secret", SecretBytes::serialize(s)),
+        }
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) if lbl.opaque().is_none() => {
+                let (tag, inner) = lbl.into_parts();
+                match tag.as_str() {
+                    "Tcp-Bytes" => Bytes::deserialize_bounded(inner, depth - 1).map(Self::Bytes),
+                    "Tcp-Secret" => {
+                        SecretBytes::deserialize_bounded(inner, depth - 1).map(Self::Secret)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        Ty::Named(String::from("Tcp-Write-Data"), Vec::new())
+    }
+}
+
 /// Capability-gated non-blocking TCP write effect (`effect Tcp-Write`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TcpWrite {
     pub handle: UserDataHandle,
-    pub data: Bytes,
+    pub data: TcpWriteData,
 }
 impl_record_effect!(TcpWrite, "Tcp-Write", {
     handle: UserDataHandle => "handle",
-    data: Bytes => "data",
+    data: TcpWriteData => "data",
 });
 
 /// Capability-gated non-blocking TCP read effect (`effect Tcp-Try-Read`).
@@ -293,21 +349,83 @@ impl Inject for ProcCwd {
     }
 }
 
+/// Standard-input payload for [`ExecProc`], matching `std.os`'s
+/// `type Proc-Stdin = | Stdin-Bytes Bytes | Stdin-Secret Secret-Bytes`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProcStdin {
+    Bytes(Bytes),
+    Secret(SecretBytes),
+}
+
+impl ProcStdin {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(b) => b.0.as_slice(),
+            Self::Secret(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret(_))
+    }
+}
+
+impl Inject for ProcStdin {
+    fn serialize(param: Self) -> Data {
+        match param {
+            Self::Bytes(b) => Data::label("Stdin-Bytes", Bytes::serialize(b)),
+            Self::Secret(s) => Data::label("Stdin-Secret", SecretBytes::serialize(s)),
+        }
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) if lbl.opaque().is_none() => {
+                let (tag, inner) = lbl.into_parts();
+                match tag.as_str() {
+                    "Stdin-Bytes" => Bytes::deserialize_bounded(inner, depth - 1).map(Self::Bytes),
+                    "Stdin-Secret" => {
+                        SecretBytes::deserialize_bounded(inner, depth - 1).map(Self::Secret)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        Ty::Named(String::from("Proc-Stdin"), Vec::new())
+    }
+}
+
 /// Structured shell-free subprocess invocation (`effect Exec-Proc`; bypasses
 /// `/bin/sh -c` completely with explicit `argv`, optional `cwd` (`Cwd-Path` or
-/// jailed `Cwd-Dir`), raw `Bytes` `stdin`, and explicit clean `env`).
+/// jailed `Cwd-Dir`), `Proc-Stdin` (`Stdin-Bytes` or zeroize-on-drop
+/// `Stdin-Secret`), and explicit clean `env`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecProc {
     pub argv: Vec<String>,
     pub cwd: Option<ProcCwd>,
-    pub stdin: Bytes,
+    pub stdin: ProcStdin,
     pub env: Option<BTreeMap<String, String>>,
     pub timeout_ms: Option<i64>,
 }
 impl_record_effect!(ExecProc, "Exec-Proc", {
     argv: Vec<String> => "argv",
     cwd: Option<ProcCwd> => "cwd",
-    stdin: Bytes => "stdin",
+    stdin: ProcStdin => "stdin",
     env: Option<BTreeMap<String, String>> => "env",
     timeout_ms: Option<i64> => "timeout-ms",
 });
@@ -605,35 +723,94 @@ impl_record_effect!(DirReadBytes, "Dir-Read-Bytes", {
     path: String => "path",
 });
 
-/// Jailed directory capability (`Dir-Cap`): atomically write `Bytes` inside writable `dir`
-/// with optional explicit POSIX mode (`None` defaults to `0o600`; `Some m` accepts `0..=0o777`).
+/// Payload for [`DirWriteBytes`] and [`DirWriteBytesSync`], matching `std.os`'s
+/// `type Dir-Write-Data = | Write-Bytes Bytes | Write-Secret Secret-Bytes`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DirWriteData {
+    Bytes(Bytes),
+    Secret(SecretBytes),
+}
+
+impl DirWriteData {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(b) => b.0.as_slice(),
+            Self::Secret(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret(_))
+    }
+}
+
+impl Inject for DirWriteData {
+    fn serialize(param: Self) -> Data {
+        match param {
+            Self::Bytes(b) => Data::label("Write-Bytes", Bytes::serialize(b)),
+            Self::Secret(s) => Data::label("Write-Secret", SecretBytes::serialize(s)),
+        }
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) if lbl.opaque().is_none() => {
+                let (tag, inner) = lbl.into_parts();
+                match tag.as_str() {
+                    "Write-Bytes" => Bytes::deserialize_bounded(inner, depth - 1).map(Self::Bytes),
+                    "Write-Secret" => {
+                        SecretBytes::deserialize_bounded(inner, depth - 1).map(Self::Secret)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        Ty::Named(String::from("Dir-Write-Data"), Vec::new())
+    }
+}
+
+/// Jailed directory capability (`Dir-Cap`): atomically write `DirWriteData`
+/// (`Write-Bytes` or zeroize-on-drop `Write-Secret`) inside writable `dir`
+/// with optional explicit POSIX mode (`None` defaults to `0o600`; `Some m` accepts `0..=0o777`,
+/// with `Write-Secret` further rejecting group/world bits `0o077`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirWriteBytes {
     pub dir: UserDataHandle,
     pub path: String,
-    pub data: Bytes,
+    pub data: DirWriteData,
     pub mode: Option<i64>,
 }
 impl_record_effect!(DirWriteBytes, "Dir-Write-Bytes", {
     dir: UserDataHandle => "dir",
     path: String => "path",
-    data: Bytes => "data",
+    data: DirWriteData => "data",
     mode: Option<i64> => "mode",
 });
 
-/// Jailed directory capability (`Dir-Cap`): atomically write `Bytes` inside writable `dir`
+/// Jailed directory capability (`Dir-Cap`): atomically write `DirWriteData`
+/// (`Write-Bytes` or zeroize-on-drop `Write-Secret`) inside writable `dir`
 /// with `File::sync_all()` durability before atomic `rename`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirWriteBytesSync {
     pub dir: UserDataHandle,
     pub path: String,
-    pub data: Bytes,
+    pub data: DirWriteData,
     pub mode: Option<i64>,
 }
 impl_record_effect!(DirWriteBytesSync, "Dir-Write-Bytes-Sync", {
     dir: UserDataHandle => "dir",
     path: String => "path",
-    data: Bytes => "data",
+    data: DirWriteData => "data",
     mode: Option<i64> => "mode",
 });
 
@@ -1171,7 +1348,7 @@ impl Inject for TermEvent {
 }
 
 /// Capability-gated host-backed data-parallel map effect (`effect Par-Map`),
-/// backing `std.par.{ par-map, par-filter, par-flat-map }`.
+/// backing `std.par.{ map, filter, flat-map }`.
 ///
 /// Sealed by default in `Host::sandbox` and `Host::new`; hosts opt in via
 /// `Host::with_par()` (and optionally cap worker threads via
@@ -1308,7 +1485,7 @@ fn spawn_bounded_pipe_reader<R: io::Read + Send + 'static>(
 fn run_child_bounded(
     cmd: &mut std::process::Command,
     label: &str,
-    stdin_bytes: Option<&[u8]>,
+    stdin_data: Option<&ProcStdin>,
     max_bytes: usize,
     timeout: Option<std::time::Duration>,
     shared_budget: Option<&alloc::sync::Arc<std::sync::atomic::AtomicUsize>>,
@@ -1330,8 +1507,8 @@ fn run_child_bounded(
         )));
     }
 
-    let stdin_bytes = stdin_bytes.filter(|b| !b.is_empty());
-    cmd.stdin(if stdin_bytes.is_some() {
+    let stdin_data = stdin_data.filter(|b| !b.is_empty());
+    cmd.stdin(if stdin_data.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -1357,15 +1534,17 @@ fn run_child_bounded(
     let mut cancelled = false;
     let mut exit_status = None;
 
-    let in_rx = match (stdin_pipe, stdin_bytes) {
-        (Some(mut p), Some(bytes)) => {
-            let stdin_owned = bytes.to_vec();
+    let in_rx = match (stdin_pipe, stdin_data) {
+        (Some(mut p), Some(stdin_payload)) => {
+            // Cloning `ProcStdin::Secret` clones only the `Arc<SecretBytesInner>`
+            // handle without allocating any unzeroized heap copy of secret bytes.
+            let stdin_owned = stdin_payload.clone();
             let (in_tx, in_rx) = mpsc::channel();
             std::thread::Builder::new()
                 .name(String::from("kk-proc-stdin"))
                 .spawn(move || {
                     let res = (|| -> Result<(), io::Error> {
-                        match p.write_all(&stdin_owned) {
+                        match p.write_all(stdin_owned.as_slice()) {
                             Ok(()) => {}
                             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
                             Err(e) => return Err(e),
@@ -1374,6 +1553,7 @@ fn run_child_bounded(
                         drop(p);
                         Ok(())
                     })();
+                    drop(stdin_owned);
                     let _ = in_tx.send(res);
                 })
                 .map_err(|err| {
@@ -1616,17 +1796,13 @@ pub(crate) fn run_command_bounded_with_timeout(
 pub(crate) fn run_proc_bounded_with_timeout(
     cmd: &mut std::process::Command,
     label: &str,
-    stdin_bytes: &[u8],
+    stdin_data: Option<&ProcStdin>,
     max_bytes: usize,
     timeout: Option<std::time::Duration>,
     shared_budget: Option<&alloc::sync::Arc<std::sync::atomic::AtomicUsize>>,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ProcOutput, ProcError> {
-    let stdin_opt = if stdin_bytes.is_empty() {
-        None
-    } else {
-        Some(stdin_bytes)
-    };
+    let stdin_opt = stdin_data.filter(|b| !b.is_empty());
     let (out_buf, err_buf, status) = run_child_bounded(
         cmd,
         label,
@@ -2140,7 +2316,7 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
             run_proc_bounded_with_timeout(
                 &mut c,
                 &format!("Exec-Proc `{}`", prog),
-                &req.stdin.0,
+                Some(&req.stdin),
                 MAX_EXEC_OUTPUT_BYTES,
                 effective_timeout,
                 None,
@@ -2483,7 +2659,7 @@ mod tests {
         let mut kill9 = Command::new("/bin/sh");
         kill9.args(["-c", "kill -9 $$"]);
         let out9 =
-            run_proc_bounded_with_timeout(&mut kill9, "sigkill", &[], 4096, None, None, None)
+            run_proc_bounded_with_timeout(&mut kill9, "sigkill", None, 4096, None, None, None)
             .expect("SIGKILL subprocess returns Ok ProcOutput with signal");
         assert_eq!(out9.exit_code, -1);
         assert_eq!(out9.signal, Some(9));
@@ -2491,7 +2667,7 @@ mod tests {
         let mut kill15 = Command::new("/bin/sh");
         kill15.args(["-c", "kill -15 $$"]);
         let out15 =
-            run_proc_bounded_with_timeout(&mut kill15, "sigterm", &[], 4096, None, None, None)
+            run_proc_bounded_with_timeout(&mut kill15, "sigterm", None, 4096, None, None, None)
             .expect("SIGTERM subprocess returns Ok ProcOutput with signal");
         assert_eq!(out15.exit_code, -1);
         assert_eq!(out15.signal, Some(15));
@@ -2499,7 +2675,7 @@ mod tests {
         let mut normal = Command::new("/bin/sh");
         normal.args(["-c", "exit 7"]);
         let out_norm =
-            run_proc_bounded_with_timeout(&mut normal, "exit7", &[], 4096, None, None, None)
+            run_proc_bounded_with_timeout(&mut normal, "exit7", None, 4096, None, None, None)
             .expect("normal non-zero exit returns Ok ProcOutput without signal");
         assert_eq!(out_norm.exit_code, 7);
         assert_eq!(out_norm.signal, None);
@@ -2510,7 +2686,7 @@ mod tests {
         let out_max = run_proc_bounded_with_timeout(
             &mut max_timeout_cmd,
             "max-timeout",
-            &[],
+            None,
             4096,
             Some(std::time::Duration::MAX),
             None,

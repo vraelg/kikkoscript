@@ -168,10 +168,20 @@ impl<'a> Host<'a> {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
+                if data.is_secret() {
+                    if let Some(m) = mode {
+                        if !(0..=0o777).contains(&m) || (m & 0o077) != 0 {
+                            return Ok(Err(format!(
+                                "Permission denied: secret file write forbids group/world or out-of-range mode bits (got 0o{:o})",
+                                m
+                            )));
+                        }
+                    }
+                }
                 Ok(host_os::write_jailed_bytes(
                     cap,
                     &path,
-                    data.0.as_slice(),
+                    data.as_slice(),
                     mode,
                 ))
             },
@@ -188,10 +198,20 @@ impl<'a> Host<'a> {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
+                if data.is_secret() {
+                    if let Some(m) = mode {
+                        if !(0..=0o777).contains(&m) || (m & 0o077) != 0 {
+                            return Ok(Err(format!(
+                                "Permission denied: secret file write forbids group/world or out-of-range mode bits (got 0o{:o})",
+                                m
+                            )));
+                        }
+                    }
+                }
                 Ok(host_os::write_jailed_bytes_sync(
                     cap,
                     &path,
-                    data.0.as_slice(),
+                    data.as_slice(),
                     mode,
                     true,
                 ))
@@ -537,6 +557,7 @@ impl<'a> Host<'a> {
         let base = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
         let pinned_base = host_os::pin_root_dev_ino(&base);
         let created = Arc::new(AtomicUsize::new(0));
+        let tracked = Arc::clone(&self.live_temp_dirs.0);
         self.on_builtin_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(
             crate::common::effect::FS_MKTEMP_DIR_EFFECT_ID,
             move |FsMktempDir(prefix)| {
@@ -556,8 +577,17 @@ impl<'a> Host<'a> {
                     max_bytes,
                     Arc::clone(&created),
                 );
-                if res.is_err() {
-                    created.fetch_sub(1, Ordering::AcqRel);
+                match &res {
+                    Ok(mk) => {
+                        if let Ok(cap) = host_os::downcast_dir_cap_raw(&mk.dir) {
+                            let mut list = tracked.lock().unwrap_or_else(|e| e.into_inner());
+                            list.retain(|c| !c.is_revoked());
+                            list.push(cap.clone());
+                        }
+                    }
+                    Err(_) => {
+                        created.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
                 Ok(res)
             },

@@ -405,9 +405,9 @@ fn sec_07_and_sec_18_verifier_rejects_root_load_self_and_bad_partial_builtin() {
 #[test]
 fn sec_08_unhandled_warning_in_std_par_resumes_safely() {
     let src = r#"
-use std.par.{ par-map }
+use std.par as par
 
-par-map (x -> do
+par.map (x -> do
     warn :worker-note x
     x * 10
 end) [1, 2, 3, 4]

@@ -15045,7 +15045,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "_ = handle std.par.par-map (n -> n) [1] with k do\n\
+                "_ = handle std.par.map (n -> n) [1] with k do\n\
                    | Par-Map (f, xs) -> k.resume (map f xs)\n\
                  end\n\
                  m = mod do\n\

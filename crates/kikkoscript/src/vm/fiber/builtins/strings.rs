@@ -545,14 +545,13 @@ impl Fiber {
                 let needle = expect_str_ref(span, &needle_data, "str-index-of")?;
                 let hay_kk = expect_kk_str_ref(span, &hay_data, "str-index-of")?;
                 let hay = hay_kk.as_str();
-                self.charge_work_steps(hay.len())?;
                 if hay_kk.is_flat_ascii() {
-                    match hay.find(needle) {
+                    match self.find_str_from_budgeted(needle, 0, hay, "str-index-of", span)? {
                         Some(b_idx) => Ok(Data::label("Some", Data::Integer(b_idx as i64))),
-                        None => Ok(Data::label("None", Data::Unit)),
+                        None => Ok(Data::none_shared()),
                     }
                 } else if self.remaining_step_budget().is_some() {
-                    let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                    let (_, init_budget) = self.take_op_step_budget(usize::MAX);
                     let mut budget = init_budget;
                     let res = crate::common::unicode::grapheme::grapheme_index_of_budgeted(
                         hay,
@@ -562,7 +561,7 @@ impl Fiber {
                     self.commit_op_step_budget(init_budget, budget);
                     match res {
                         Ok(Some(g_idx)) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
-                        Ok(None) => Ok(Data::label("None", Data::Unit)),
+                        Ok(None) => Ok(Data::none_shared()),
                         Err(_) => Err(Trace::error(
                             "Budget",
                             "`str-index-of` exceeded VM step budget",
@@ -572,7 +571,7 @@ impl Fiber {
                 } else {
                     match crate::common::unicode::grapheme::grapheme_index_of(hay, needle) {
                         Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
-                        None => Ok(Data::label("None", Data::Unit)),
+                        None => Ok(Data::none_shared()),
                     }
                 }
             }
@@ -666,13 +665,18 @@ impl Fiber {
                 let hay_kk = expect_kk_str_ref(span, &hay_data, "str-last-index-of")?;
                 let hay = hay_kk.as_str();
                 if hay_kk.is_flat_ascii() {
-                    self.charge_work_steps(hay.len())?;
-                    match hay.rfind(needle) {
+                    match self.rfind_str_in_window_budgeted(
+                        needle,
+                        hay.len(),
+                        hay,
+                        "str-last-index-of",
+                        span,
+                    )? {
                         Some(b_idx) => Ok(Data::label("Some", Data::Integer(b_idx as i64))),
                         None => Ok(Data::none_shared()),
                     }
                 } else if self.remaining_step_budget().is_some() {
-                    let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                    let (_, init_budget) = self.take_op_step_budget(usize::MAX);
                     let mut budget = init_budget;
                     let res = crate::common::unicode::grapheme::grapheme_last_index_of_budgeted(
                         hay,

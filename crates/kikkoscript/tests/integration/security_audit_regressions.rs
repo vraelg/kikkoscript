@@ -988,11 +988,11 @@ fn vm_and_par_redteam_round_2_all_p0_p1_p2_regressions() {
             .with_stdout(&mut defer_log);
         h.eval_str(
             r#"
-use std.par.{ par-map }
+use std.par.{ map as pmap }
 effect Write
 defer (Write "must-not-run")
 spin = n -> if n <= 0 do 1 else spin (n - 1) end
-par-map (_ -> spin 4000) (range 0 200)
+pmap (_ -> spin 4000) (range 0 200)
 "#,
         )
     }
@@ -1018,10 +1018,10 @@ par-map (_ -> spin 4000) (range 0 200)
             .with_stdout(&mut mem_defer_log);
         h.eval_str(
             r#"
-use std.par.{ par-map }
+use std.par.{ map as pmap }
 effect Write
 defer (Write "must-not-run")
-par-map (_ -> str-repeat 40000 "a") (range 0 40)
+pmap (_ -> str-repeat 40000 "a") (range 0 40)
 "#,
         )
     }
@@ -1039,11 +1039,11 @@ par-map (_ -> str-repeat 40000 "a") (range 0 40)
 
     // P0-2: Skolem bypass via record field `m.p` or non-generalized `p = id Par-Map` rejected.
     let bypass_field = r#"
-use std.par.{ par-map }
+use std.par as par
 record Holder[a] = { p :: a }
 m = Holder { p = Par-Map }
 bad :: List[Int] = handle do
-    par-map (x -> x + 1) [1]
+    par.map (x -> x + 1) [1]
 end with k do
     | m.p (_, _) -> k.resume ["not an int"]
 end
@@ -1054,10 +1054,10 @@ end
     );
 
     let bypass_expansive = r#"
-use std.par.{ par-map }
+use std.par as par
 p = (x -> x) Par-Map
 bad :: List[Int] = handle do
-    par-map (x -> x + 1) [1]
+    par.map (x -> x + 1) [1]
 end with k do
     | p (_, _) -> k.resume ["not an int"]
 end
@@ -1069,11 +1069,11 @@ end
 
     // P0-3: Direct `Par-Map` Skolem escape into outer `mut box` or handler return rejected.
     let skolem_escape = r#"
-use std.par.{ par-map }
+use std.par as par
 mut box = []
 bad :: List[Int] = handle do
-    _ = par-map (s -> s) ["boom"]
-    par-map (n -> n) [1]
+    _ = par.map (s -> s) ["boom"]
+    par.map (n -> n) [1]
 end with k do
     | Par-Map (f, xs) -> match box do
         | [] -> do
@@ -1094,13 +1094,13 @@ end
         .with_par()
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 mut counter = 0
 bump = () -> do
     counter := counter + 1
     counter
 end
-par-map (f -> f ()) [bump, bump, bump, bump]
+par.map (f -> f ()) [bump, bump, bump, bump]
 "#,
         )
         .expect_err("shared mut closure inside items list must be rejected");
@@ -1114,11 +1114,11 @@ par-map (f -> f ()) [bump, bump, bump, bump]
         .with_par()
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 effect Ask
 handle do Ask () end with k do
     | Ask () -> do
-        _ = par-map (x -> k.resume x) [1, 2]
+        _ = par.map (x -> k.resume x) [1, 2]
         0
     end
 end
@@ -1132,7 +1132,7 @@ end
     );
 
     // P1-5: `EffectTrace` record + replay succeeds deterministically on `Par-Map` with capturing closure.
-    let par_src = "use std.par.{ par-map }\nk = 10\npar-map (x -> x + k) [1, 2, 3]";
+    let par_src = "use std.par as par\nk = 10\npar.map (x -> x + k) [1, 2, 3]";
     let (val, trace) = Host::sandbox(200_000)
         .with_par()
         .eval_str_recorded(par_src)
@@ -1180,7 +1180,7 @@ handle do f () end with k do | raise "go" -> k.restart :recover () end
     let mut sess = Session::with_prelude().unwrap();
     let s1 = sess
         .eval_str(
-            "use std.par.{ par-map }\nh = () -> handle do par-map (x -> x + 1) [1, 2] end with k do | Par-Map (f, xs) -> k.resume (map f xs) end\nh ()",
+            "use std.par as par\nh = () -> handle do par.map (x -> x + 1) [1, 2] end with k do | Par-Map (f, xs) -> k.resume (map f xs) end\nh ()",
         )
         .expect("Session must expose Par-Map directly");
     assert_eq!(s1, Data::list(vec![Data::Integer(2), Data::Integer(3)]));
@@ -1286,11 +1286,11 @@ fn hardening_redteam_round_3_all_p0_p1_p2_regressions() {
     let amp_err = amp_host
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 spin = n -> if n <= 0 do (1 / 0) else spin (n - 1) end
 loop-d = n -> if n > 0 do
     defer (loop-d (n - 1))
-    _ = par-map (_ -> spin 400) [1]
+    _ = par.map (_ -> spin 400) [1]
     ()
 else
     ()
@@ -1311,11 +1311,11 @@ loop-d 500
         let mut h = Host::sandbox(12_000).with_par().with_stdout(&mut async_defer_log);
         drive_ready(h.eval_str_async(
             r#"
-use std.par.{ par-map }
+use std.par as par
 effect Write
 spin = n -> if n <= 0 do 0 else spin (n - 1) end
 defer (Write "must-not-run")
-par-map (_ -> spin 5000) [1, 2, 3, 4]
+par.map (_ -> spin 5000) [1, 2, 3, 4]
 "#,
             |_| async { None },
         ))
@@ -1378,14 +1378,14 @@ Guest-Fail "__KK_BUDGET__:spoofed"
         .with_par()
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 grammar g do
     flags #{:a}
     rule TOP { <item>+ }
     token item { \w+ ','? }
 end
 big = str-join "," (map to-string (range 0 120))
-res = par-map (txt -> match grammar-parse-result g "TOP" txt do | Ok _ -> true | Err _ -> false end) [big, big]
+res = par.map (txt -> match grammar-parse-result g "TOP" txt do | Ok _ -> true | Err _ -> false end) [big, big]
 res
 "#,
         )
@@ -1563,11 +1563,11 @@ end
     // must be rejected statically.
     let hom_skolem_err = typecheck_with_prelude(Source::source(
         r#"
-use std.par.{ par-map }
+use std.par as par
 record A = { a :: Int }
 leak = r -> do
     _ = record-merge (A { a = 1 }) r
-    _ = handle (par-map (x -> x + 1) [1, 2]) with k do
+    _ = handle (par.map (x -> x + 1) [1, 2]) with k do
         | Par-Map (f, xs) -> do
             m = record-to-map r
             _ = map-assoc "k" xs m
@@ -1646,7 +1646,7 @@ x
             Data::label("Ok", Data::label("Json-Num", Data::Float(7.0))),
         ])
     );
-    sess.eval_str("use std.par.{ par-map }\npar-map").unwrap();
+    sess.eval_str("use std.par.{ map as pmap }\npmap").unwrap();
     let user_keys = sess.user_bindings();
     assert!(
         user_keys.iter().any(|k| k == "id"),
@@ -2546,9 +2546,9 @@ end)
     let rx_err = rx_par
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 evil = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaX"
-par-map (s -> regex-match /(a+)+b/ s) [evil, evil, evil, evil]
+par.map (s -> regex-match /(a+)+b/ s) [evil, evil, evil, evil]
 "#,
         )
         .expect_err("MED-2: pathological parallel regex must halt cleanly at shared budget");

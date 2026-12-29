@@ -777,11 +777,14 @@ fn push_symbol_signatures(
             continue;
         }
 
-        let is_callable = sym.detail.as_deref().is_some_and(|detail| {
-            matches!(
-                sym.kind,
-                DocumentSymbolKind::Function | DocumentSymbolKind::Effect
-            ) || (sym.kind != DocumentSymbolKind::Module && detail.contains("->"))
+        let is_callable = sym.detail.as_deref().is_some_and(|detail| match sym.kind {
+            DocumentSymbolKind::Function => true,
+            DocumentSymbolKind::Effect => !detail.starts_with("effect "),
+            DocumentSymbolKind::Variable => detail.contains("->"),
+            DocumentSymbolKind::Type
+            | DocumentSymbolKind::Trait
+            | DocumentSymbolKind::Module
+            | DocumentSymbolKind::Macro => false,
         });
 
         match prefix {
@@ -865,6 +868,20 @@ fn push_symbol_signatures(
                         }
                     }
                 } else {
+                    if !is_callable && sym.kind != DocumentSymbolKind::Module {
+                        if !sym.children.is_empty() {
+                            push_symbol_signatures(
+                                None,
+                                &sym.children,
+                                seen,
+                                out,
+                                remaining_alias_budget,
+                                remaining_visits,
+                                remaining_qualified_bytes,
+                            );
+                        }
+                        continue;
+                    }
                     // Register qualified `@pub` aliases for nested module
                     // members under strict alias-count, visit, and cumulative
                     // byte caps so nested multi-alias modules cannot trigger
@@ -1079,5 +1096,144 @@ pub(super) fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap
     };
 
     (module_doc, by_line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspect::TextRange;
+
+    fn dummy_range() -> TextRange {
+        TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line: 0,
+            end_col: 1,
+            start_byte: 0,
+            end_byte: 1,
+        }
+    }
+
+    fn mk_sym(
+        name: &str,
+        kind: DocumentSymbolKind,
+        detail: Option<&str>,
+        exported_names: &[&str],
+        children: Vec<DocumentSymbolInfo>,
+    ) -> DocumentSymbolInfo {
+        DocumentSymbolInfo {
+            name: name.into(),
+            kind,
+            detail: detail.map(Into::into),
+            doc: None,
+            range: dummy_range(),
+            selection_range: dummy_range(),
+            children,
+            is_public: true,
+            exported_names: exported_names.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn push_symbol_signatures_skips_effect_aliases_non_callables_and_preserves_alias_budget() {
+        let mod_sym = mk_sym(
+            "net",
+            DocumentSymbolKind::Module,
+            Some("Module"),
+            &[],
+            vec![
+                // EffectAlias: detail starts with `effect ` even if it contains `->` in a comment/row.
+                mk_sym(
+                    "Net-IO",
+                    DocumentSymbolKind::Effect,
+                    Some("effect Net-IO = (Tcp-Open, Tcp-Write) ; a -> b"),
+                    &["Net-Alias"],
+                    vec![],
+                ),
+                // Non-callable Type/Trait/Macro with `->` in detail and exported aliases:
+                // must neither emit signatures nor consume `remaining_alias_budget`.
+                mk_sym(
+                    "Handler-Fn",
+                    DocumentSymbolKind::Type,
+                    Some("type Handler-Fn = Int -> Int"),
+                    &["Handler-Alias-1", "Handler-Alias-2"],
+                    vec![],
+                ),
+                mk_sym(
+                    "Mapper",
+                    DocumentSymbolKind::Trait,
+                    Some("trait Mapper[a] = { run :: a -> a }"),
+                    &["Mapper-Alias"],
+                    vec![],
+                ),
+                mk_sym(
+                    "my-macro",
+                    DocumentSymbolKind::Macro,
+                    Some("macro [x] -> x"),
+                    &["macro-alias"],
+                    vec![],
+                ),
+                // Real callable Effect and Function with exported aliases: must still
+                // get signatures because non-callables did not burn the tight budget of 2.
+                mk_sym(
+                    "Tcp-Open",
+                    DocumentSymbolKind::Effect,
+                    Some("Tcp-Target -> Result[Int, String] can Tcp-Open"),
+                    &["Open-Alias"],
+                    vec![],
+                ),
+                mk_sym(
+                    "connect",
+                    DocumentSymbolKind::Function,
+                    Some("String -> Int -> Result[Int, String] can Tcp-Open"),
+                    &["dial"],
+                    vec![],
+                ),
+            ],
+        );
+
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut alias_budget = 2usize;
+        let mut visits = 128usize;
+        let mut bytes = 4096usize;
+
+        push_symbol_signatures(
+            None,
+            &[mod_sym],
+            &mut seen,
+            &mut out,
+            &mut alias_budget,
+            &mut visits,
+            &mut bytes,
+        );
+
+        let names: Vec<&str> = out.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            names.contains(&"net.Open-Alias"),
+            "real callable Effect alias must be emitted, got: {:?}",
+            names
+        );
+        assert!(
+            names.contains(&"net.dial"),
+            "callable Function alias must not be starved by non-callable aliases, got: {:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("Net-IO")
+                || n.contains("Net-Alias")
+                || n.contains("Handler-Fn")
+                || n.contains("Handler-Alias")
+                || n.contains("Mapper")
+                || n.contains("my-macro")
+                || n.contains("macro-alias")),
+            "EffectAlias, Type, Trait, and Macro must not appear in callable signatures, got: {:?}",
+            names
+        );
+        assert_eq!(
+            alias_budget, 0,
+            "exactly the two callable aliases should consume the alias budget"
+        );
+    }
 }
 

@@ -46,19 +46,28 @@ Use `eval_str_as::<T>`, `eval_file_as::<T>`, `call_fn_as::<A, R>`, and `call_met
 
 ## 3. Exposing Rust Functions and Modules (`HostModule`)
 
-Register typed Rust functions, values, opaque `UserData` handles, or namespaced modules before compiling scripts:
+Register typed Rust functions, values, opaque `UserData` handles, or namespaced modules before compiling scripts. `Host::with_fn`, `Host::with_impure_fn`, `HostModule::with_fn`, and `HostModule::with_impure_fn` accept any 0-to-6-argument Rust closure via [`IntoHostFn`] — automatically registering curried KikkoScript arrow types (`A -> B -> R`) that support partial application and pipeline composition — and accept either infallible return values (`R: HostReturn`, including all built-in `Inject` types and `#[derive(Inject)]` types) or fallible `Result<R, String>`:
 
 ```rust
 use kikkoscript::{Host, HostModule};
 
 let crypto = HostModule::new("crypto")
-    .with_fn("xor-checksum", |s: String| -> Result<i64, String> {
-        Ok(s.bytes().fold(0i64, |acc, b| acc ^ (b as i64)))
+    .with_fn("xor-checksum", |s: String| -> i64 {
+        s.bytes().fold(0i64, |acc, b| acc ^ (b as i64))
+    })
+    .with_fn("xor-tag", |seed: i64, s: String| -> Result<i64, String> {
+        if s.is_empty() {
+            return Err("empty input".to_string());
+        }
+        Ok(s.bytes().fold(seed, |acc, b| acc ^ (b as i64)))
     })
     .with_value("version", 1i64);
 
 let mut host = Host::sandbox(100_000).with_module(crypto);
 let sum: i64 = host.eval_str_as("crypto.xor-checksum \"kikko\"").unwrap();
+let tagged: Vec<i64> = host
+    .eval_str_as("[\"a\", \"b\"] |> map (crypto.xor-tag 7)")
+    .unwrap();
 ```
 
 For polymorphic or low-level host primitives, use `with_raw_fn` (accepts and returns `Data`). For opaque Rust handles that scripts can pass around without inspecting internals, use `with_user_data` (`Arc<T>` wrapped in `Data::UserData`).
@@ -100,6 +109,7 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_stderr(&mut writer)` | `Write-Err`, `Flush` | Redirects script stderr to any `std::io::Write` sink |
 | `with_stdin(&mut reader)` / `with_stdin_max_bytes(reader, cap)` | `Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes` | Bounded UTF-8/binary stdin reader strictly scoped to the provided `BufRead` and capped against unbounded allocations; does not implicitly wire OS TTY `Read-Password` (opt in explicitly via `with_posix_read_password*` or `with_read_password`) |
 | `with_read_password(f)` / `with_posix_read_password()` / `with_posix_read_password_max_bytes(cap)` | `Read-Password` | Opt-in echo-off passphrase prompting (`std.io.read-password`): custom callback (`Fn(&str) -> Result<Option<String>, String>`) works in both `std` and `#![no_std]` hosts, while the POSIX builders disable terminal echo via `stty -echo`, write prompts to stderr, restore settings on drop, and fail closed when stdin is not a TTY (explicitly wired by `kk run --allow-stdin` outside `--sandbox` and non-`Pure` `kk build` binaries) |
+| `with_read_password_secret(f)` / `with_posix_read_password_secret()` / `with_posix_read_password_secret_max_bytes(cap)` | `Read-Password-Secret` | Zeroize-on-drop echo-off passphrase prompting (`std.io.read-password-secret`) returning `Result[Option[Secret-Bytes], String]` without materializing plaintext `String` buffers |
 | `with_exit()` | `Exit` | Explicitly grants `Exit`, cleanly unwinding every active `defer` frame in LIFO order and returning `Err(HostError::Exit(code))` |
 | `with_args(iter)` | `Os-Args` | Supplies explicit script argv to `std.os.args` and `std.cli.parse-os-args` |
 | `with_is_tty(in, out, err)` / `with_real_tty()` | `Is-Tty` | Synthetic or real TTY stream inspection (`std::io::IsTerminal`) |
@@ -113,12 +123,12 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_env_map(BTreeMap)` | `Read-Env` | Explicit synthetic environment map (never reads process env) |
 | `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File`, `Read-Bytes`, `Fs-Lstat` | Jailed root rejecting `..`, absolute paths, ancestor/final symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and oversized reads |
 | `with_dir_cap_handle(name, handle)` / `with_dir_cap_handlers()` | `Dir-Lookup`, `Dir-Caps`, and `Dir-*` | Registers an existing `UserDataHandle` (`JailedDirCap`) under `name` for typed `std.os.dir-cap` / `std.os.dir-caps` lookup without ambient lexical globals (or installs empty-registry `Dir-*` handlers via `with_dir_cap_handlers()`) |
-| `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Path-Query`, `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Sha256-Hex`, `Dir-Lstat`, `Dir-Stat`, `Dir-List`, `Dir-Walk-Entries`, `Dir-Readlink` | Registers a read-only jailed `Dir-Cap` under `name` for typed acquisition via `std.os.dir-cap` (no ambient lexical globals), supporting subdirectory attenuation (`dir-open-sub`), idempotent `dir-downgrade-ro`, streaming 64 KiB `dir-sha256-hex`, jailed symlink-following `dir-stat`, extended `Fs-Stat` (`nlink`, `dev`, `ino`, `mtime-ms`), and bounded non-following `dir-walk` / `dir-walk-entries` (both via `Dir-Walk-Entries`); all mutating `Dir-*` effects fail closed |
-| `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects (including `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Stat`, `Dir-Walk-Entries`, `Dir-Sha256-Hex`, `Dir-Write-Bytes-Sync`, `Dir-Remove-Temp`) | Registers a read-write jailed `Dir-Cap` under `name` with fail-closed pinned root `(dev, ino)` verification, attenuation (`dir-open-sub`, `dir-downgrade-ro`), streaming `dir-sha256-hex`, sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` / `Dir-Write-Bytes-Sync` driven by `Write-Opts` (`0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden, optional file + parent-directory `fsync`), `Dir-Mkdir`, `Dir-Mkdir-All`, symlink-safe `Dir-Chmod` (supporting `0o000`..`0o300`), `Dir-Remove`, `Dir-Remove-All`, `Dir-Remove-Temp`, `Dir-Symlink`, `Dir-Readlink`, `Dir-Stat`, `Dir-Walk-Entries` (backing both `dir-walk` and `dir-walk-entries`), and `Dir-Rename` |
+| `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Path-Query`, `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Sha256-Hex`, `Dir-Sha256-Bytes`, `Dir-Lstat`, `Dir-Stat`, `Dir-List`, `Dir-Walk-Entries`, `Dir-Readlink` | Registers a read-only jailed `Dir-Cap` under `name` for typed acquisition via `std.os.dir-cap` (no ambient lexical globals), supporting subdirectory attenuation (`dir-open-sub`), idempotent `dir-downgrade-ro`, streaming 64 KiB `dir-sha256-hex` / `dir-sha256-bytes`, jailed symlink-following `dir-stat`, extended `Fs-Stat` (`nlink`, `dev`, `ino`, `mtime-ms`), and bounded non-following `dir-walk` / `dir-walk-entries` (both via `Dir-Walk-Entries`); all mutating `Dir-*` effects fail closed |
+| `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects (including `Dir-Lookup`, `Dir-Caps`, `Dir-Open-Sub`, `Dir-Downgrade-Ro`, `Dir-Stat`, `Dir-Walk-Entries`, `Dir-Sha256-Hex`, `Dir-Sha256-Bytes`, `Dir-Write-Bytes-Sync`, `Dir-Remove-Temp`) | Registers a read-write jailed `Dir-Cap` under `name` with fail-closed pinned root `(dev, ino)` verification, attenuation (`dir-open-sub`, `dir-downgrade-ro`), streaming `dir-sha256-hex` / `dir-sha256-bytes`, sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` / `Dir-Write-Bytes-Sync` driven by `Write-Opts` (including zeroize-on-drop `dir-write-secret` / `dir-write-secret-opts`, `0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden, optional file + parent-directory `fsync`), `Dir-Mkdir`, `Dir-Mkdir-All`, symlink-safe `Dir-Chmod` (supporting `0o000`..`0o300`), `Dir-Remove`, `Dir-Remove-All`, `Dir-Remove-Temp`, `Dir-Symlink`, `Dir-Readlink`, `Dir-Stat`, `Dir-Walk-Entries` (backing both `dir-walk` and `dir-walk-entries`), and `Dir-Rename` |
 | `with_mktemp_dir(base_dir)` / `with_mktemp_dir_max_bytes(base_dir, cap)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `Mktemp-Dir { path, dir }` |
-| `with_tcp_allowlist(["host"])` / `with_tcp_host_port_allowlist(["host:port"])` | `std.net` `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts or `(host, port)` endpoints with DNS-rebinding SSRF checks and non-blocking cooperative polling (`std.net`: `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`, `Tcp-Read`) |
+| `with_tcp_allowlist(["host"])` / `with_tcp_host_port_allowlist(["host:port"])` | `std.net` `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts or `(host, port)` endpoints with DNS-rebinding SSRF checks and non-blocking cooperative polling (`std.net`: `Tcp-Target`, `Tcp-Write-Data` [`Tcp-Bytes \| Tcp-Secret`], `Tcp-Write-Req`, `Tcp-Read-Req`, `Tcp-Read`) |
 | `forbid_net()` | Denies `Tcp-*` | Explicit fail-closed override blocking all TCP effects |
-| `with_exec_allowlist(["git"])` | `std.os` `Exec`, `Exec-Proc` | Shell-free direct `argv` execution backing `std.os.exec-proc` and hygienic `std.os.cmd ["git", "status"]` / `std.os.cmd-in` macros (`Proc-Req -> Result[Proc-Output, Proc-Error]` with unified `cwd :: Option[Proc-Cwd]` accepting `Cwd-Path` or capability-bearing `Cwd-Dir`, binary stdin/stdout/stderr, clean `env_clear()` by default, absolute-`PATH`-only resolution with zero `execvp` fallback, per-call `timeout-ms`, non-zero exit codes as `Ok Proc-Output`); revokes both `Exec-Shell` and any prior `Exec-Interactive` handler |
+| `with_exec_allowlist(["git"])` | `std.os` `Exec`, `Exec-Proc` | Shell-free direct `argv` execution backing `std.os.exec-proc` and hygienic `std.os.cmd ["git", "status"]` / `std.os.cmd-in` macros (`Proc-Req -> Result[Proc-Output, Proc-Error]` with unified `cwd :: Option[Proc-Cwd]` accepting `Cwd-Path` or capability-bearing `Cwd-Dir`, `stdin :: Proc-Stdin` accepting `Stdin-Bytes` or zeroize-on-drop `Stdin-Secret`, binary stdout/stderr, clean `env_clear()` by default, absolute-`PATH`-only resolution with zero `execvp` fallback, per-call `timeout-ms`, non-zero exit codes as `Ok Proc-Output`); revokes both `Exec-Shell` and any prior `Exec-Interactive` handler |
 | `with_exec_interactive_allowlist(["vim"])` | `std.os` `Exec-Interactive` | Explicit opt-in for stdio-inheriting `std.os.exec-interactive` restricted to allowlisted executables, supporting unified `cwd :: Option[Proc-Cwd]` (`Cwd-Path` and capability-bearing `Cwd-Dir`) and honoring host `exec_policy` (`timeout`, `env`, and CWD confinement) |
 | `with_exec_cwd_roots([dir])` / `forbid_exec_explicit_cwd()` | Subprocess `cwd` jail | `with_exec_cwd_roots` confines both explicit `cwd = Some (Cwd-Path ...)` and ambient `cwd = None` (including intermediate symlink checks) to allowlisted canonical roots while `Some (Cwd-Dir (cap, rel))` is authorized by the pinned `Dir-Cap`; `forbid_exec_explicit_cwd` permits ambient `cwd = None` while rejecting explicit `cwd = Some (Cwd-Path ...)` overrides |
 | `with_exec_max_output_bytes(cap)` | Subprocess output cap | Sets the maximum captured stdout/stderr byte limit per subprocess invocation (defaults to `SANDBOX_MAX_READ_BYTES` = 4 MiB) |
@@ -126,7 +136,7 @@ Every built-in kernel capability is opt-in and scoped:
 | `forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline (including `Exec-Interactive`) with concurrent deadlock-free 3-pipe streaming and explicit `ProcError::Timeout` if a grandchild keeps pipes open |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Default policy (`Clear`) rejects guest env overrides; `with_exec_env_allowlist` forwards allowlisted host base env keys first and overlays validated guest `req.env` keys while blocking forbidden loader/interpreter/`NIX_*`/`PATH`/`HOME` overrides |
-| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures with 4-way `ParSafetyCheck` (`Clean`, `SharedMutOrCont`, `InputTooDeep`, `BudgetExceeded`) and shared atomic step/memory budgets |
+| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ map, filter, flat-map }` on pure closures with 4-way `ParSafetyCheck` (`Clean`, `SharedMutOrCont`, `InputTooDeep`, `BudgetExceeded`) and shared atomic step/memory budgets |
 | `with_max_parallel_threads(n)` | Worker cap | Caps OS threads spawned by `Host::par_call` and `Host::with_par` (defaults to `available_parallelism()`) |
 
 ## 6. Precompiled Bytecode (`HostBytecode`, `.kkb` v2), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)

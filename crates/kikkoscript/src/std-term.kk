@@ -230,22 +230,22 @@ std = mod do
         else if str-display-width text <= max-w do
             text
         else if not (str-contains "\x1B" text) do
-            go-plain = (rem, used, acc) -> match rem do
+            go-plain = rem used acc -> match rem do
                 | [] -> str-concat (list-reverse acc)
                 | [g, ..tail] -> do
                     gw = str-display-width g
                     if used + gw > max-w do
                         str-concat (list-reverse acc)
                     else
-                        go-plain (tail, used + gw, [g, ..acc])
+                        go-plain tail (used + gw) [g, ..acc]
                     end
                 end
             end
-            go-plain (str-graphemes text, 0, [])
+            go-plain (str-graphemes text) 0 []
         else
             ansi-matches = regex-find-all /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <[\x40..\x7E]> | \e ']' .*? [ '\x07' | '\e\\' ] | \e ./ text
             total-len = str-byte-len text
-            next-osc8 = (seq, was-open) -> if not (str-starts-with "\x1B]8;" seq) do
+            next-osc8 = seq was-open -> if not (str-starts-with "\x1B]8;" seq) do
                 was-open
             else
                 n = str-byte-len seq
@@ -263,12 +263,12 @@ std = mod do
                     | _ -> false
                 end
             end
-            flush-pending = (rem, acc, osc8-open) -> match rem do
+            flush-pending = rem acc osc8-open -> match rem do
                 | [] -> (acc, osc8-open)
                 | [seq, ..tail] ->
-                    flush-pending (tail, [seq, ..acc], next-osc8 (seq, osc8-open))
+                    flush-pending tail [seq, ..acc] (next-osc8 seq osc8-open)
             end
-            finish = (acc, emitted-ansi, osc8-open) -> do
+            finish = acc emitted-ansi osc8-open -> do
                 out = if osc8-open do
                     ["\x1B]8;;\x07\x1B[0m", ..acc]
                 else if emitted-ansi do
@@ -278,42 +278,42 @@ std = mod do
                 end
                 str-concat (list-reverse out)
             end
-            take-plain = (clusters, used, acc, pending, emitted-ansi, osc8-open) -> match clusters do
+            take-plain = clusters used acc pending emitted-ansi osc8-open -> match clusters do
                 | [] -> (false, used, acc, pending, emitted-ansi, osc8-open)
                 | [g, ..tail] -> do
                     gw = str-display-width g
                     if used + gw > max-w do
                         (true, used, acc, pending, emitted-ansi, osc8-open)
                     else if is-empty pending do
-                        take-plain (tail, used + gw, [g, ..acc], [], emitted-ansi, osc8-open)
+                        take-plain tail (used + gw) [g, ..acc] [] emitted-ansi osc8-open
                     else
                         (flushed-acc, next-open) =
-                            flush-pending (list-reverse pending, acc, osc8-open)
-                        take-plain (tail, used + gw, [g, ..flushed-acc], [], true, next-open)
+                            flush-pending (list-reverse pending) acc osc8-open
+                        take-plain tail (used + gw) [g, ..flushed-acc] [] true next-open
                     end
                 end
             end
-            walk = (cursor, rem-matches, used, acc, pending, emitted-ansi, osc8-open) -> match rem-matches do
+            walk = cursor rem-matches used acc pending emitted-ansi osc8-open -> match rem-matches do
                 | [] -> do
                     tail-seg = option-or "" (str-byte-slice-opt cursor total-len text)
                     (_, _, final-acc, _, final-ansi, final-open) =
-                        take-plain (str-graphemes tail-seg, used, acc, pending, emitted-ansi, osc8-open)
-                    finish (final-acc, final-ansi, final-open)
+                        take-plain (str-graphemes tail-seg) used acc pending emitted-ansi osc8-open
+                    finish final-acc final-ansi final-open
                 end
                 | [m, ..more] -> do
                     seg-start = max cursor m.start
                     next-cursor = max seg-start m.end
                     plain-seg = option-or "" (str-byte-slice-opt cursor seg-start text)
                     (stopped, next-used, next-acc, next-pending, next-ansi, next-open) =
-                        take-plain (str-graphemes plain-seg, used, acc, pending, emitted-ansi, osc8-open)
+                        take-plain (str-graphemes plain-seg) used acc pending emitted-ansi osc8-open
                     if stopped or next-used >= max-w do
-                        finish (next-acc, next-ansi, next-open)
+                        finish next-acc next-ansi next-open
                     else
-                        walk (next-cursor, more, next-used, next-acc, [m.text, ..next-pending], next-ansi, next-open)
+                        walk next-cursor more next-used next-acc [m.text, ..next-pending] next-ansi next-open
                     end
                 end
             end
-            walk (0, ansi-matches, 0, [], [], false, false)
+            walk 0 ansi-matches 0 [] [] false false
         end
 
         ;;; Pads or ANSI-safely truncates `text` on the right with spaces to exact
@@ -371,29 +371,29 @@ std = mod do
         ;;; Renders a selectable list widget highlighting 0-based `selected` row.
         render-list :: Bool -> Int -> Int -> List[String] -> List[String]
         render-list = no-color selected width items -> do
-            go = (idx, rem, acc) -> match rem do
+            go = idx rem acc -> match rem do
                 | [] -> list-reverse acc
                 | [item, ..tail] -> do
                     is-sel = idx == selected
                     prefix = if is-sel do "> " else "  " end
                     line = pad-width-right width (prefix ~ item)
                     styled = if is-sel do style-bold no-color (style-fg no-color :cyan line) else line end
-                    go (idx + 1, tail, [styled, ..acc])
+                    go (idx + 1) tail [styled, ..acc]
                 end
             end
-            go (0, items, [])
+            go 0 items []
         end
 
         ;;; Renders a fixed-column table from `(headers, col-widths, rows)`.
         render-table :: List[String] -> List[Int] -> List[List[String]] -> List[String]
         render-table = headers widths rows -> do
             fmt-row = cells -> do
-                go = (ws, cs, acc) -> match (ws, cs) do
-                    | ([w, ..tw], [c, ..tc]) -> go (tw, tc, [pad-width-right w c, ..acc])
-                    | ([w, ..tw], []) -> go (tw, [], [pad-width-right w "", ..acc])
+                go = ws cs acc -> match (ws, cs) do
+                    | ([w, ..tw], [c, ..tc]) -> go tw tc [pad-width-right w c, ..acc]
+                    | ([w, ..tw], []) -> go tw [] [pad-width-right w "", ..acc]
                     | _ -> str-join " │ " (list-reverse acc)
                 end
-                go (widths, cells, [])
+                go widths cells []
             end
             sep = str-join "─┼─" (map (w -> str-repeat w "─") widths)
             [fmt-row headers, sep] ++ (map fmt-row rows)
@@ -429,20 +429,20 @@ std = mod do
             split-word = word -> if str-display-width word <= w do
                 [word]
             else
-                go-g = (rem, cur, cur-w, acc) -> match rem do
+                go-g = rem cur cur-w acc -> match rem do
                     | [] -> if is-empty cur do acc else [..acc, str-concat cur] end
                     | [g, ..tail] -> do
                         gw = str-display-width g
                         if is-empty cur do
-                            go-g (tail, [g], gw, acc)
+                            go-g tail [g] gw acc
                         else if cur-w + gw <= w do
-                            go-g (tail, [..cur, g], cur-w + gw, acc)
+                            go-g tail [..cur, g] (cur-w + gw) acc
                         else
-                            go-g (tail, [g], gw, [..acc, str-concat cur])
+                            go-g tail [g] gw [..acc, str-concat cur]
                         end
                     end
                 end
-                go-g (str-graphemes word, [], 0, [])
+                go-g (str-graphemes word) [] 0 []
             end
             wrap-para = raw-para -> do
                 para = raw-para |> str-replace "\r" "" |> str-replace "\t" "    "
@@ -451,21 +451,21 @@ std = mod do
                     [""]
                 else
                     chunks = flat-map split-word words
-                    pack = (rem, cur, cur-w, acc) -> match rem do
+                    pack = rem cur cur-w acc -> match rem do
                         | [] -> [..acc, cur]
                         | [chunk, ..tail] -> do
                             cw = str-display-width chunk
                             if cur-w + 1 + cw <= w do
-                                pack (tail, cur ~ " " ~ chunk, cur-w + 1 + cw, acc)
+                                pack tail (cur ~ " " ~ chunk) (cur-w + 1 + cw) acc
                             else
-                                pack (tail, chunk, cw, [..acc, cur])
+                                pack tail chunk cw [..acc, cur]
                             end
                         end
                     end
                     match chunks do
                         | [] -> [""]
                         | [first-chunk, ..rest-chunks] ->
-                            pack (rest-chunks, first-chunk, str-display-width first-chunk, [])
+                            pack rest-chunks first-chunk (str-display-width first-chunk) []
                     end
                 end
             end
@@ -495,12 +495,12 @@ std = mod do
                 end) cols
                 str-join sep cells
             end
-            go = (r, acc) -> if r >= max-rows do
+            go = r acc -> if r >= max-rows do
                 acc
             else
-                go (r + 1, [..acc, build-row r])
+                go (r + 1) [..acc, build-row r]
             end
-            go (0, [])
+            go 0 []
         end
 
         ;;; Pure Elm-architecture TUI event loop: renders `view state` via `Term-Write`,
@@ -528,15 +528,15 @@ std = mod do
         run-app-dirty :: Int -> s -> (s -> String can e) -> (s -> Term-Event -> Dirty-Step[s, r] can e) -> r can (Term-Size, Term-Write, Term-Read-Event, ..e)
         run-app-dirty = poll-ms init-state view update -> do
             (_, init-rows) = Term-Size ()
-            render-sync = (state, rows) -> do
+            render-sync = state rows -> do
                 lines = str-lines (view state)
                 clipped = if rows > 0 do list-slice 0 rows lines else lines end
                 body = str-join "\r\n" (map (line -> line ~ "\x1B[K") clipped)
                 Term-Write ("\x1B[?2026h\x1B[H" ~ body ~ "\x1B[J\x1B[?2026l")
             end
-            loop = (state, dirty, rows) -> do
+            loop = state dirty rows -> do
                 if dirty do
-                    render-sync (state, rows)
+                    render-sync state rows
                 else
                     ()
                 end
@@ -546,12 +546,12 @@ std = mod do
                     | _ -> rows
                 end
                 match update state ev do
-                    | No-Redraw next-s -> loop (next-s, false, next-rows)
-                    | Redraw next-s -> loop (next-s, true, next-rows)
+                    | No-Redraw next-s -> loop next-s false next-rows
+                    | Redraw next-s -> loop next-s true next-rows
                     | Quit result -> result
                 end
             end
-            loop (init-state, true, init-rows)
+            loop init-state true init-rows
         end
 
         ;;; Pure zero-`mut` deterministic TUI test handler simulating a terminal of

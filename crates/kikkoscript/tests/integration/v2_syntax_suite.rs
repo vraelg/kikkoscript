@@ -112,7 +112,7 @@ merged-m = { ..inline-m, :env "canary" }
 direct-hit = :host inline-m
 direct-miss = :missing inline-m
 mapped = map :host [inline-m, multiline-m]
-par-mapped = std.par.par-map :env [inline-m, multiline-m, merged-m]
+par-mapped = std.par.map :env [inline-m, multiline-m, merged-m]
 
 ; Bidirectional union-typed heterogeneous keyword map
 cfg :: Map[Keyword, String | Int | List[Int]]
@@ -2816,10 +2816,10 @@ r1 == 10
     let shallow_par_ok: bool = host
         .eval_str_as(
             r#"
-use std.par.{ par-map }
+use std.par as par
 record Pt = { x :: Int, y :: Int }
 pts = map (i -> Pt { x = i, y = i * 2 }) (range 0 500)
-sums = par-map (p -> p.x + p.y) pts
+sums = par.map (p -> p.x + p.y) pts
 count sums == 500 and nth 0 sums == 0 and nth 499 sums == 1497
 "#,
         )
@@ -3120,13 +3120,13 @@ snap == [1, 2] and log == [1, 2, 3] and reent == [10, 1] and dbl == [1, 2, 1, 2]
         .with_par()
         .eval_str(
             r#"
-use std.par.{ par-map }
+use std.par as par
 mut xs = []
 bad = n -> do
     xs := [..xs, n]
     n
 end
-par-map bad [1, 2, 3]
+par.map bad [1, 2, 3]
 "#,
         )
         .expect_err("std.par must reject closures containing TakeCap / SaveCap");

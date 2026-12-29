@@ -123,7 +123,7 @@ record Action-Env-Ctx[e, a] = {
 ;; Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
 ;; O(N log K) without quadratic list copying.
 __grammar-group-made = children-made -> do
-    go = (acc, remaining) -> match remaining do
+    go = acc remaining -> match remaining do
         | [] -> acc
         | [(kr, kv), ..rest] -> do
             prev = match map-get kr acc do
@@ -131,16 +131,16 @@ __grammar-group-made = children-made -> do
                 | None -> []
             end
             acc2 = map-dissoc kr acc
-            go (map-assoc kr [..prev, kv] acc2, rest)
+            go (map-assoc kr [..prev, kv] acc2) rest
         end
     end
-    go ({}, children-made)
+    go {} children-made
 end
 
 ;; Internal FBIP helper grouping ordered `(rule, alias, val)` entries into a
 ;; `Map[String, List[a]]` keyed by both `rule` and optional `$<alias>=<rule>` name.
 __grammar-group-made-aliased = entries -> do
-    push-key = (acc, key, val) -> do
+    push-key = acc key val -> do
         prev = match map-get key acc do
             | Some vs -> vs
             | None -> []
@@ -148,18 +148,18 @@ __grammar-group-made-aliased = entries -> do
         acc2 = map-dissoc key acc
         map-assoc key [..prev, val] acc2
     end
-    go = (acc, remaining) -> match remaining do
+    go = acc remaining -> match remaining do
         | [] -> acc
         | [(kr, alias-opt, kv), ..rest] -> do
-            acc1 = push-key (acc, kr, kv)
+            acc1 = push-key acc kr kv
             acc2 = match alias-opt do
-                | Some a if a != kr -> push-key (acc1, a, kv)
+                | Some a if a != kr -> push-key acc1 a kv
                 | _ -> acc1
             end
-            go (acc2, rest)
+            go acc2 rest
         end
     end
-    go ({}, entries)
+    go {} entries
 end
 
 ;; Internal pure polymorphic helpers powering statically typed `actions Name for Grammar do ... end`.
@@ -197,16 +197,16 @@ __grammar-typed-opt = red rule-name alias-opt kids -> do
 end
 
 __grammar-typed-many = red rule-name alias-opt kids -> do
-    go = (acc, rem) -> match rem do
+    go = acc rem -> match rem do
         | [] -> Ok acc
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k do
-                __grammar-typed-bind (red k) (v -> go ([..acc, v], rest))
+                __grammar-typed-bind (red k) (v -> go [..acc, v] rest)
             else
-                go (acc, rest)
+                go acc rest
             end
     end
-    go ([], kids)
+    go [] kids
 end
 
 __grammar-typed-cap-one = key caps -> match map-get key caps do
@@ -292,7 +292,7 @@ __grammar-typed-format-found = input offset -> do
                 ~ hex-digit ((n / 256) % 16)
                 ~ hex-digit ((n / 16) % 16)
                 ~ hex-digit (n % 16)
-            take-visible = (acc, n, rem) ->
+            take-visible = acc n rem ->
                 if n >= 16 do
                     acc
                 else
@@ -302,7 +302,7 @@ __grammar-typed-format-found = input offset -> do
                             if is-invisible-or-bidi cp do
                                 acc
                             else
-                                take-visible ([..acc, cp], n + 1, rest)
+                                take-visible [..acc, cp] (n + 1) rest
                             end
                     end
                 end
@@ -319,7 +319,7 @@ __grammar-typed-format-found = input offset -> do
                 | [first, .._] if is-bidi first -> "BiDi override (U+" ~ hex4 first ~ ")"
                 | [first, .._] if is-control first -> "control char (U+" ~ hex4 first ~ ")"
                 | cps -> do
-                    snippet = match str-from-codepoints (take-visible ([], 0, cps)) do
+                    snippet = match str-from-codepoints (take-visible [] 0 cps) do
                         | Ok s -> s
                         | Err _ -> ""
                     end
@@ -404,13 +404,13 @@ std = mod do
         ;;; `\r\n`).
         make-line-index :: String -> Line-Index
         make-line-index = source -> do
-            go = (pos, acc) -> match str-byte-index-of-from "\n" pos source do
-                | Some nl -> go (nl + 1, [..acc, nl + 1])
+            go = pos acc -> match str-byte-index-of-from "\n" pos source do
+                | Some nl -> go (nl + 1) [..acc, nl + 1]
                 | None -> acc
             end
             Line-Index {
                 source = source,
-                line-starts = go (0, [0]),
+                line-starts = go 0 [0],
             }
         end
 
@@ -427,7 +427,7 @@ std = mod do
                 Source-Loc { line = 1, col = 1, offset = safe-off }
             else
                 do
-                    bsearch = (lo, hi) ->
+                    bsearch = lo hi ->
                         if lo >= hi do
                             lo
                         else
@@ -435,13 +435,13 @@ std = mod do
                                 mid = lo + ((hi - lo + 1) / 2)
                                 mid-start = option-or 0 (list-get mid starts)
                                 if mid-start <= safe-off do
-                                    bsearch (mid, hi)
+                                    bsearch mid hi
                                 else
-                                    bsearch (lo, mid - 1)
+                                    bsearch lo (mid - 1)
                                 end
                             end
                         end
-                    line-idx = bsearch (0, n - 1)
+                    line-idx = bsearch 0 (n - 1)
                     line-start = option-or 0 (list-get line-idx starts)
                     prefix = option-or "" (str-byte-slice-opt line-start safe-off src)
                     Source-Loc {
@@ -570,17 +570,17 @@ std = mod do
         collect-top-spans = input res -> match res do
             | Err err -> Err err
             | Ok spans -> do
-                go = (rem, acc) -> match rem do
+                go = rem acc -> match rem do
                     | [] -> Ok acc
                     | [sp, ..more] ->
                         if sp.depth == 0 do
                             text = option-or "" (str-byte-slice-opt sp.start sp.end input)
-                            go (more, [..acc, (sp, text)])
+                            go more [..acc, (sp, text)]
                         else
-                            go (more, acc)
+                            go more acc
                         end
                 end
-                go (spans, [])
+                go spans []
             end
         end
 
