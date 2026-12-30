@@ -10,13 +10,19 @@ use crate::{
     },
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
-        tree::{Base, HandleArmMatch, Pattern, TypeDecl, TypeDeclBody, TypeEffectTail, TypeExpr, SST},
+        tree::{
+            Base, BinOp, HandleArmKind, HandleArmMatch, Pattern, ScopedModule, TypeDecl,
+            TypeDeclBody, TypeEffectTail, TypeExpr, SST,
+        },
     },
 };
 
-use super::{AdtDef, ContractKind, DictAccess, TyVarState, TypeDef, Unifier};
+use super::{
+    traits::{ContractCheck, ContractScalarKind},
+    AdtDef, ContractKind, DictAccess, TyVarState, TypeDef, Unifier,
+};
 
-type InstantiatedRecord = (BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>);
+type InstantiatedRecord = (BTreeMap<String, Ty>, Ty, Ty, Vec<ContractCheck>);
 type ResolvedNamedRecord = (BTreeMap<String, Ty>, bool);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1561,13 +1567,81 @@ impl Unifier {
         Ok(Some((fields, is_sealed)))
     }
 
+    /// Resolves the runtime-verifiable ground scalar kind of a `where`
+    /// contract's underlying base type by peeling transparent aliases and
+    /// nested contracts. Non-scalar base types (functions, records, opaque
+    /// records, ADTs, lists, maps, sets, tuples, generics, unions) return
+    /// `None` so elaboration emits a direct non-restartable raise.
+    fn resolve_contract_scalar_kind(
+        &self,
+        te: &PortableTypeExpr,
+        depth: usize,
+        seen_qnames: &mut HashSet<String>,
+    ) -> Option<ContractScalarKind> {
+        if depth >= 64 {
+            return None;
+        }
+        match te {
+            PortableTypeExpr::Unit => Some(ContractScalarKind::Unit),
+            PortableTypeExpr::Int => Some(ContractScalarKind::Int),
+            PortableTypeExpr::Float => Some(ContractScalarKind::Float),
+            PortableTypeExpr::Bool => Some(ContractScalarKind::Bool),
+            PortableTypeExpr::String => Some(ContractScalarKind::String),
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.resolve_contract_scalar_kind(ty, depth + 1, seen_qnames)
+            }
+            PortableTypeExpr::Named(name, args) if args.is_empty() => match name.as_str() {
+                "Int" => Some(ContractScalarKind::Int),
+                "Float" => Some(ContractScalarKind::Float),
+                "Rat" => Some(ContractScalarKind::Rat),
+                "Bool" => Some(ContractScalarKind::Bool),
+                "String" => Some(ContractScalarKind::String),
+                "Keyword" => Some(ContractScalarKind::Keyword),
+                "Bytes" => Some(ContractScalarKind::Bytes),
+                _ => {
+                    let def = self
+                        .scopes
+                        .canonical_type_defs
+                        .get(name)
+                        .or_else(|| self.scopes.type_defs.get(name))?;
+                    match def {
+                        TypeDef::Alias {
+                            qualified_name,
+                            target,
+                            param_count: 0,
+                            ..
+                        } => {
+                            if !seen_qnames.insert(qualified_name.clone()) {
+                                return None;
+                            }
+                            self.resolve_contract_scalar_kind(target, depth + 1, seen_qnames)
+                        }
+                        TypeDef::Contract {
+                            qualified_name,
+                            base,
+                            param_count: 0,
+                            ..
+                        } => {
+                            if !seen_qnames.insert(qualified_name.clone()) {
+                                return None;
+                            }
+                            self.resolve_contract_scalar_kind(base, depth + 1, seen_qnames)
+                        }
+                        _ => None,
+                    }
+                }
+            },
+            _ => None,
+        }
+    }
+
     /// Collects the ordered boundary contract chain (outermost-base first) for
     /// a surface [`TypeExpr`], chasing transparent aliases and chained contracts.
     pub(super) fn contract_chain_for_type_expr(
         &self,
         te: &TypeExpr,
         check_opaque: bool,
-    ) -> Vec<(String, DictAccess)> {
+    ) -> Vec<ContractCheck> {
         let mut out = Vec::new();
         let mut seen_qnames = HashSet::new();
         match te {
@@ -1592,6 +1666,7 @@ impl Unifier {
             }
             _ => {}
         }
+        super::traits::normalize_chain_scalar_kinds(&mut out);
         out
     }
 
@@ -1600,10 +1675,11 @@ impl Unifier {
         &self,
         te: &PortableTypeExpr,
         check_opaque: bool,
-    ) -> Vec<(String, DictAccess)> {
+    ) -> Vec<ContractCheck> {
         let mut out = Vec::new();
         let mut seen_qnames = HashSet::new();
         self.collect_contract_chain_portable(te, check_opaque, 0, &mut seen_qnames, &mut out);
+        super::traits::normalize_chain_scalar_kinds(&mut out);
         out
     }
 
@@ -1613,7 +1689,7 @@ impl Unifier {
         check_opaque: bool,
         depth: usize,
         seen_qnames: &mut HashSet<String>,
-        out: &mut Vec<(String, DictAccess)>,
+        out: &mut Vec<ContractCheck>,
     ) {
         if depth >= 64 {
             return;
@@ -1635,7 +1711,7 @@ impl Unifier {
         check_opaque: bool,
         depth: usize,
         seen_qnames: &mut HashSet<String>,
-        out: &mut Vec<(String, DictAccess)>,
+        out: &mut Vec<ContractCheck>,
     ) {
         if depth >= 64 {
             return;
@@ -1656,7 +1732,7 @@ impl Unifier {
         check_opaque: bool,
         depth: usize,
         seen_qnames: &mut HashSet<String>,
-        out: &mut Vec<(String, DictAccess)>,
+        out: &mut Vec<ContractCheck>,
     ) {
         if depth >= 64 {
             return;
@@ -1674,6 +1750,7 @@ impl Unifier {
             TypeDef::Contract {
                 name: contract_name,
                 qualified_name,
+                param_count,
                 base,
                 check_access,
                 ..
@@ -1686,7 +1763,19 @@ impl Unifier {
                     out,
                 );
                 if seen_qnames.insert(qualified_name.clone()) {
-                    out.push((contract_name.clone(), check_access.clone()));
+                    let scalar_kind = if *param_count == 0 {
+                        let mut scalar_seen = HashSet::new();
+                        scalar_seen.insert(qualified_name.clone());
+                        self.resolve_contract_scalar_kind(base, 0, &mut scalar_seen)
+                    } else {
+                        None
+                    };
+                    out.push(ContractCheck {
+                        name: contract_name.clone(),
+                        qualified_name: qualified_name.clone(),
+                        access: check_access.clone(),
+                        scalar_kind,
+                    });
                 }
             }
             TypeDef::Record(rec) => {
@@ -1695,7 +1784,12 @@ impl Unifier {
                         return;
                     }
                     if seen_qnames.insert(rec.qualified_name.clone()) {
-                        out.push((rec.name.clone(), check_access.clone()));
+                        out.push(ContractCheck {
+                            name: rec.name.clone(),
+                            qualified_name: rec.qualified_name.clone(),
+                            access: check_access.clone(),
+                            scalar_kind: None,
+                        });
                     }
                 }
             }
@@ -5306,7 +5400,7 @@ impl Unifier {
         }
         self.finalize_unresolved_tuple_indices(&unresolved_local_ti)?;
         for wc in wanted {
-            let target = self.resolve_ty(&wc.ty);
+            let target = self.resolve_ty_metered(&wc.ty, &wc.span)?;
             if let Some((dict, uses_sink)) = self.solve_constraint(
                 &wc.trait_name,
                 &target,
@@ -5605,7 +5699,12 @@ impl Unifier {
         let struct_ty = Ty::Record(FieldRow::from_fields(field_map.clone(), None));
         let result_ty = Ty::Named(rec.qualified_name.clone(), fresh_args);
         let checks = match rec.contract {
-            Some((access, _)) => vec![(rec.name, access)],
+            Some((access, _)) => vec![ContractCheck {
+                name: rec.name,
+                qualified_name: rec.qualified_name,
+                access,
+                scalar_kind: None,
+            }],
             None => Vec::new(),
         };
         Ok((field_map, struct_ty, result_ty, checks))
@@ -5619,7 +5718,7 @@ impl Unifier {
         &mut self,
         name: &str,
         span: &Span,
-    ) -> Result<(BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>, bool), Syntax> {
+    ) -> Result<(BTreeMap<String, Ty>, Ty, Ty, Vec<ContractCheck>, bool), Syntax> {
         if matches!(self.scopes.type_defs.get(name), Some(TypeDef::Record(_))) {
             let (fields, struct_ty, result_ty, checks) = self.instantiate_record_def(name, span)?;
             return Ok((fields, struct_ty, result_ty, checks, false));
@@ -5922,67 +6021,1121 @@ impl Unifier {
         }
     }
 
+    const MAX_NON_EXP_STEPS: usize = 8192;
+
+    /// Syntactic Value Restriction check: returns `true` if evaluating `sst`
+    /// cannot allocate mutable cells, fresh generative effects, raise algebraic
+    /// effects, trigger `where` boundary contracts, or fail a refutable pattern.
+    /// Metered by a bounded step budget and aware of locally declared or
+    /// imported types inside `Base::Block` and `ScopedModule` for pre-inference
+    /// calls.
+    pub(super) fn is_non_expansive(&self, sst: &Spanned<SST>) -> bool {
+        let mut budget: usize = Self::MAX_NON_EXP_STEPS;
+        let mut local_env = NonExpLocalEnv::default();
+        self.is_non_expansive_inner(sst, &mut local_env, 0, &mut budget)
+    }
+
+    /// Syntactic Value Restriction check for a standalone assignment pattern
+    /// against the current scope's `type_defs` and `ctor_to_adt` tables, metered
+    /// by `MAX_NON_EXP_STEPS`.
+    pub(super) fn is_pattern_non_expansive(&self, pat: &Pattern<UniqueSymbol>) -> bool {
+        let mut budget: usize = Self::MAX_NON_EXP_STEPS;
+        let local_env = NonExpLocalEnv::default();
+        self.pattern_is_non_expansive(pat, &local_env, 0, &mut budget)
+    }
+
+    fn apply_non_exp_type_use<'a>(
+        &'a self,
+        tu: &'a (Spanned<SST>, Vec<(String, String)>),
+        seen_block_decls: Option<&HashSet<&'a str>>,
+        seen_block_ctors: Option<&HashSet<&'a str>>,
+        env: &mut NonExpLocalEnv<'a>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        let (mod_expr, items) = tu;
+        if !self.is_non_expansive_inner(mod_expr, env, depth + 1, budget) {
+            return false;
+        }
+        let exports_opt = self.lookup_module_exports(mod_expr);
+        let had_prior_env = !env.decls.is_empty()
+            || !env.ctors.is_empty()
+            || env.has_unknown_wildcard
+            || env.has_unknown_ctors;
+        for (orig, alias) in items {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            if orig == "*" {
+                if let Some(exports) = exports_opt {
+                    for (tname, (tdef, _)) in &exports.traits.types {
+                        if *budget == 0 {
+                            return false;
+                        }
+                        *budget -= 1;
+                        let is_shadow = seen_block_decls
+                            .is_some_and(|s| s.contains(tname.as_str()))
+                            || env.decls.contains_key(tname.as_str());
+                        let entry = if is_shadow {
+                            env.has_shadowed_type = true;
+                            NonExpDecl::Unknown
+                        } else {
+                            if env.has_unknown_wildcard
+                                || (had_prior_env
+                                    && self.scopes.type_defs.contains_key(tname.as_str()))
+                            {
+                                env.has_shadowed_type = true;
+                            }
+                            NonExpDecl::Imported(tdef)
+                        };
+                        env.decls.insert(tname.as_str(), entry);
+                        if let TypeDef::Adt(adt) = tdef {
+                            if !adt.sealed {
+                                if adt.constructors.len() > *budget {
+                                    *budget = 0;
+                                    return false;
+                                }
+                                *budget -= adt.constructors.len();
+                                let is_single = adt.constructors.len() == 1;
+                                for (cname, payload) in &adt.constructors {
+                                    let is_ctor_shadow = seen_block_ctors
+                                        .is_some_and(|s| s.contains(cname.as_str()))
+                                        || env.ctors.contains_key(cname.as_str());
+                                    let ctor_entry = if is_ctor_shadow {
+                                        env.has_shadowed_ctor = true;
+                                        NonExpCtor::Unknown
+                                    } else {
+                                        if env.has_unknown_wildcard
+                                            || env.has_unknown_ctors
+                                            || (had_prior_env
+                                                && self
+                                                    .scopes
+                                                    .ctor_to_adt
+                                                    .contains_key(cname.as_str()))
+                                        {
+                                            env.has_shadowed_ctor = true;
+                                        }
+                                        NonExpCtor::Imported {
+                                            payload: payload.as_ref(),
+                                            single_variant: is_single,
+                                        }
+                                    };
+                                    env.ctors.insert(cname.as_str(), ctor_entry);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    env.has_shadowed_type = true;
+                    env.has_shadowed_ctor = true;
+                    env.decls.clear();
+                    env.ctors.clear();
+                    env.has_unknown_wildcard = true;
+                }
+            } else if let Some(exports) = exports_opt {
+                if let Some((tdef, _)) = exports.traits.types.get(orig) {
+                    let is_shadow = seen_block_decls.is_some_and(|s| s.contains(alias.as_str()))
+                        || env.decls.contains_key(alias.as_str());
+                    let entry = if is_shadow {
+                        env.has_shadowed_type = true;
+                        NonExpDecl::Unknown
+                    } else {
+                        if env.has_unknown_wildcard
+                            || (had_prior_env && self.scopes.type_defs.contains_key(alias.as_str()))
+                        {
+                            env.has_shadowed_type = true;
+                        }
+                        NonExpDecl::Imported(tdef)
+                    };
+                    env.decls.insert(alias.as_str(), entry);
+                    if let TypeDef::Adt(adt) = tdef {
+                        if !adt.sealed {
+                            if adt.constructors.len() > *budget {
+                                *budget = 0;
+                                return false;
+                            }
+                            *budget -= adt.constructors.len();
+                            let is_single = adt.constructors.len() == 1;
+                            for (cname, payload) in &adt.constructors {
+                                let is_ctor_shadow = seen_block_ctors
+                                    .is_some_and(|s| s.contains(cname.as_str()))
+                                    || env.ctors.contains_key(cname.as_str());
+                                let ctor_entry = if is_ctor_shadow {
+                                    env.has_shadowed_ctor = true;
+                                    NonExpCtor::Unknown
+                                } else {
+                                    if env.has_unknown_wildcard
+                                        || env.has_unknown_ctors
+                                        || (had_prior_env
+                                            && self.scopes.ctor_to_adt.contains_key(cname.as_str()))
+                                    {
+                                        env.has_shadowed_ctor = true;
+                                    }
+                                    NonExpCtor::Imported {
+                                        payload: payload.as_ref(),
+                                        single_variant: is_single,
+                                    }
+                                };
+                                env.ctors.insert(cname.as_str(), ctor_entry);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if seen_block_decls.is_some_and(|s| s.contains(alias.as_str()))
+                    || env.decls.contains_key(alias.as_str())
+                    || env.has_unknown_wildcard
+                    || (had_prior_env && self.scopes.type_defs.contains_key(alias.as_str()))
+                {
+                    env.has_shadowed_type = true;
+                }
+                env.decls.insert(alias.as_str(), NonExpDecl::Unknown);
+                env.has_shadowed_ctor = true;
+                env.ctors.clear();
+                env.has_unknown_ctors = true;
+            }
+        }
+        true
+    }
+
+    fn is_type_decl_predicate_non_expansive<'a>(
+        &'a self,
+        td: &'a TypeDecl<Spanned<SST>, UniqueSymbol>,
+        local_env: &NonExpLocalEnv<'a>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        match &td.body {
+            TypeDeclBody::Contract { predicate, .. } => {
+                let clone_cost = local_env
+                    .decls
+                    .len()
+                    .saturating_add(local_env.ctors.len());
+                if clone_cost > *budget {
+                    *budget = 0;
+                    return false;
+                }
+                *budget -= clone_cost;
+                let mut sub_env = local_env.clone();
+                self.is_non_expansive_inner(predicate, &mut sub_env, depth + 1, budget)
+            }
+            TypeDeclBody::Record {
+                contract: Some(c), ..
+            } => {
+                let clone_cost = local_env
+                    .decls
+                    .len()
+                    .saturating_add(local_env.ctors.len());
+                if clone_cost > *budget {
+                    *budget = 0;
+                    return false;
+                }
+                *budget -= clone_cost;
+                let mut sub_env = local_env.clone();
+                self.is_non_expansive_inner(&c.predicate, &mut sub_env, depth + 1, budget)
+            }
+            _ => true,
+        }
+    }
+
+    fn is_non_expansive_inner<'a>(
+        &'a self,
+        sst: &'a Spanned<SST>,
+        local_env: &mut NonExpLocalEnv<'a>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth > super::MAX_TY_WALK_DEPTH || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match &sst.item {
+            SST::ScopedLambda(_) => true,
+            SST::ScopedModule(sm) => {
+                let clone_cost = local_env
+                    .decls
+                    .len()
+                    .saturating_add(local_env.ctors.len());
+                if clone_cost > *budget {
+                    *budget = 0;
+                    return false;
+                }
+                *budget -= clone_cost;
+                let mut mod_env = local_env.clone();
+                if !self.is_non_expansive_inner(&sm.body, &mut mod_env, depth + 1, budget) {
+                    return false;
+                }
+                // Non-`@pub` inline modules (and nested non-`@pub` submodules
+                // rebound via `rebind_module_contracts_recursive`) can expose
+                // newly declared types (and constructors) into the enclosing
+                // scope's `type_defs`/`ctor_to_adt`; propagate them fail-closed
+                // as `Unknown` so later expressions cannot resolve stale outer
+                // constructors or types.
+                let prop_cost = mod_env.decls.len().saturating_add(mod_env.ctors.len());
+                if prop_cost > *budget {
+                    *budget = 0;
+                    return false;
+                }
+                *budget -= prop_cost;
+                for &name in mod_env.decls.keys() {
+                    if !local_env.decls.contains_key(name) {
+                        if local_env.ctors.contains_key(name)
+                            || local_env.has_unknown_wildcard
+                            || local_env.has_unknown_ctors
+                            || self.scopes.ctor_to_adt.contains_key(name)
+                        {
+                            local_env.has_shadowed_type = true;
+                        }
+                        local_env.decls.insert(name, NonExpDecl::Unknown);
+                    }
+                }
+                if mod_env.has_unknown_wildcard {
+                    local_env.has_unknown_wildcard = true;
+                    local_env.has_shadowed_type = true;
+                    local_env.has_shadowed_ctor = true;
+                    local_env.decls.clear();
+                    local_env.ctors.clear();
+                }
+                if sm.type_exports.is_none() {
+                    for &cname in mod_env.ctors.keys() {
+                        if !local_env.ctors.contains_key(cname) {
+                            if local_env.decls.contains_key(cname)
+                                || local_env.has_unknown_wildcard
+                                || self.scopes.type_defs.contains_key(cname)
+                            {
+                                local_env.has_shadowed_ctor = true;
+                            }
+                            local_env.ctors.insert(cname, NonExpCtor::Unknown);
+                        }
+                    }
+                    if mod_env.has_unknown_ctors {
+                        local_env.has_unknown_ctors = true;
+                        local_env.has_shadowed_ctor = true;
+                        local_env.ctors.clear();
+                    }
+                }
+                true
+            }
+            SST::ScopedHandle(_) | SST::ScopedRestart(_) | SST::ScopedDefer(_) => false,
+            SST::Base(base) => match base {
+                Base::Lit(_)
+                | Base::Symbol(_)
+                | Base::Label(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Builtin(_)
+                | Base::Trait(_)
+                | Base::Pub(_) => true,
+                Base::TypeUse(tu) => {
+                    self.apply_non_exp_type_use(tu.as_ref(), None, None, local_env, depth, budget)
+                }
+                Base::Effect(_, _) | Base::DeclareMut(_, _) | Base::MutAssign(_, _) => false,
+                Base::Impl(decl) => decl.methods.iter().all(|(_, _, e)| {
+                    let clone_cost = local_env
+                        .decls
+                        .len()
+                        .saturating_add(local_env.ctors.len());
+                    if clone_cost > *budget {
+                        *budget = 0;
+                        return false;
+                    }
+                    *budget -= clone_cost;
+                    let mut sub_env = local_env.clone();
+                    self.is_non_expansive_inner(e, &mut sub_env, depth + 1, budget)
+                }),
+                Base::TypeDecl(td) => {
+                    if !self.is_type_decl_predicate_non_expansive(td, local_env, depth, budget) {
+                        return false;
+                    }
+                    if local_env.decls.contains_key(td.name.as_str())
+                        || local_env.has_unknown_wildcard
+                        || self.scopes.type_defs.contains_key(td.name.as_str())
+                        || self
+                            .scopes
+                            .canonical_type_defs
+                            .contains_key(td.name.as_str())
+                        || local_env.ctors.contains_key(td.name.as_str())
+                        || local_env.has_unknown_ctors
+                        || self.scopes.ctor_to_adt.contains_key(td.name.as_str())
+                    {
+                        local_env.has_shadowed_type = true;
+                    }
+                    local_env
+                        .decls
+                        .insert(td.name.as_str(), NonExpDecl::Unknown);
+                    if let TypeDeclBody::Adt(variants) = &td.body {
+                        if variants.len() > *budget {
+                            *budget = 0;
+                            return false;
+                        }
+                        *budget -= variants.len();
+                        for v in variants {
+                            if local_env.ctors.contains_key(v.name.as_str())
+                                || local_env.has_unknown_wildcard
+                                || local_env.has_unknown_ctors
+                                || self.scopes.ctor_to_adt.contains_key(v.name.as_str())
+                                || local_env.decls.contains_key(v.name.as_str())
+                                || self.scopes.type_defs.contains_key(v.name.as_str())
+                            {
+                                local_env.has_shadowed_ctor = true;
+                            }
+                            local_env
+                                .ctors
+                                .insert(v.name.as_str(), NonExpCtor::Unknown);
+                        }
+                    }
+                    true
+                }
+                Base::TypeAscribe(e, ty_expr) => {
+                    !self.type_expr_may_have_contract(&ty_expr.item, local_env, 0, budget)
+                        && self.is_non_expansive_inner(e, local_env, depth + 1, budget)
+                }
+                Base::Tuple(xs) | Base::List(xs) => xs
+                    .iter()
+                    .all(|x| self.is_non_expansive_inner(x, local_env, depth + 1, budget)),
+                Base::Record(fs) => fs
+                    .iter()
+                    .all(|(_, v)| self.is_non_expansive_inner(v, local_env, depth + 1, budget)),
+                Base::NominalRecord(name, fs) => {
+                    !self.nominal_record_may_have_contract(name, local_env, budget)
+                        && fs.iter().all(|(_, v)| {
+                            self.is_non_expansive_inner(v, local_env, depth + 1, budget)
+                        })
+                }
+                Base::RecordUpdate(base_expr, fs) => {
+                    self.is_non_expansive_inner(base_expr, local_env, depth + 1, budget)
+                        && fs.iter().all(|(_, v)| {
+                            self.is_non_expansive_inner(v, local_env, depth + 1, budget)
+                        })
+                }
+                Base::NominalRecordUpdate(name, base_expr, fs) => {
+                    !self.nominal_record_update_may_have_contract(name, local_env, budget)
+                        && self.is_non_expansive_inner(base_expr, local_env, depth + 1, budget)
+                        && fs.iter().all(|(_, v)| {
+                            self.is_non_expansive_inner(v, local_env, depth + 1, budget)
+                        })
+                }
+                Base::Call(f, a) => {
+                    if let SST::Base(Base::Label(_, tag)) = &f.item {
+                        !self.label_ctor_may_have_contract(tag, local_env, budget)
+                            && self.is_non_expansive_inner(a, local_env, depth + 1, budget)
+                    } else {
+                        false
+                    }
+                }
+                Base::Block(stmts) => {
+                    // `Base::Block` shares the enclosing declaration scope (including
+                    // lowered `[TypeUse, Assign]` `use` blocks and nested `do ... end`),
+                    // so `TypeDecl` and `TypeUse` mutations apply directly to `local_env`.
+                    let had_prior_env = !local_env.decls.is_empty()
+                        || !local_env.ctors.is_empty()
+                        || local_env.has_unknown_wildcard
+                        || local_env.has_unknown_ctors;
+                    let mut seen_block_decls: HashSet<&'a str> = HashSet::new();
+                    let mut seen_block_ctors: HashSet<&'a str> = HashSet::new();
+                    let mut dup_block_decls: HashSet<&'a str> = HashSet::new();
+                    let mut dup_block_ctors: HashSet<&'a str> = HashSet::new();
+                    // Pass-1 pre-scan mirrors `infer_block_pass1`: hoist `TypeDecl`s
+                    // only, failing closed to `Unknown` on any duplicate or shadowed
+                    // type or constructor name so later shadowing can never hide an
+                    // earlier contract, alias target, or multi-variant ADT.
+                    // For a multi-statement block, `check_expr_block` infers
+                    // `stmts[..last]` before checking `stmts.last()`, so a trailing
+                    // `TypeDecl` is hoisted under `infer_block_inner` but not under
+                    // bidirectional checking: unconditionally record its type and
+                    // constructor names as `Unknown` (and flag shadowing on any
+                    // same- or cross-namespace collision) so earlier statements
+                    // always fail closed rather than resolving stale outer or
+                    // intervening `use` bindings.
+                    for (idx, s) in stmts.iter().enumerate() {
+                        if let SST::Base(Base::TypeDecl(td)) = &s.item {
+                            if *budget == 0 {
+                                return false;
+                            }
+                            *budget -= 1;
+                            let is_trailing_stmt = idx + 1 == stmts.len() && stmts.len() > 1;
+                            if is_trailing_stmt {
+                                if seen_block_decls.contains(td.name.as_str())
+                                    || local_env.decls.contains_key(td.name.as_str())
+                                    || local_env.has_unknown_wildcard
+                                    || self.scopes.type_defs.contains_key(td.name.as_str())
+                                    || self
+                                        .scopes
+                                        .canonical_type_defs
+                                        .contains_key(td.name.as_str())
+                                    || seen_block_ctors.contains(td.name.as_str())
+                                    || local_env.ctors.contains_key(td.name.as_str())
+                                    || local_env.has_unknown_ctors
+                                    || self.scopes.ctor_to_adt.contains_key(td.name.as_str())
+                                {
+                                    local_env.has_shadowed_type = true;
+                                }
+                                seen_block_decls.insert(td.name.as_str());
+                                dup_block_decls.insert(td.name.as_str());
+                                local_env
+                                    .decls
+                                    .insert(td.name.as_str(), NonExpDecl::Unknown);
+                                if let TypeDeclBody::Adt(variants) = &td.body {
+                                    if variants.len() > *budget {
+                                        *budget = 0;
+                                        return false;
+                                    }
+                                    *budget -= variants.len();
+                                    for v in variants {
+                                        if seen_block_ctors.contains(v.name.as_str())
+                                            || local_env.ctors.contains_key(v.name.as_str())
+                                            || local_env.has_unknown_wildcard
+                                            || local_env.has_unknown_ctors
+                                            || self.scopes.ctor_to_adt.contains_key(v.name.as_str())
+                                            || seen_block_decls.contains(v.name.as_str())
+                                            || local_env.decls.contains_key(v.name.as_str())
+                                            || self.scopes.type_defs.contains_key(v.name.as_str())
+                                        {
+                                            local_env.has_shadowed_ctor = true;
+                                        }
+                                        seen_block_ctors.insert(v.name.as_str());
+                                        dup_block_ctors.insert(v.name.as_str());
+                                        local_env
+                                            .ctors
+                                            .insert(v.name.as_str(), NonExpCtor::Unknown);
+                                    }
+                                }
+                                continue;
+                            }
+                            if !seen_block_decls.insert(td.name.as_str())
+                                || local_env.decls.contains_key(td.name.as_str())
+                            {
+                                dup_block_decls.insert(td.name.as_str());
+                                local_env.has_shadowed_type = true;
+                                local_env
+                                    .decls
+                                    .insert(td.name.as_str(), NonExpDecl::Unknown);
+                            } else {
+                                if local_env.has_unknown_wildcard
+                                    || (had_prior_env
+                                        && self.scopes.type_defs.contains_key(td.name.as_str()))
+                                {
+                                    local_env.has_shadowed_type = true;
+                                }
+                                local_env
+                                    .decls
+                                    .insert(td.name.as_str(), NonExpDecl::Local(td));
+                            }
+                            if let TypeDeclBody::Adt(variants) = &td.body {
+                                if variants.len() > *budget {
+                                    *budget = 0;
+                                    return false;
+                                }
+                                *budget -= variants.len();
+                                let is_single = variants.len() == 1;
+                                for v in variants {
+                                    if !seen_block_ctors.insert(v.name.as_str())
+                                        || local_env.ctors.contains_key(v.name.as_str())
+                                    {
+                                        dup_block_ctors.insert(v.name.as_str());
+                                        local_env.has_shadowed_ctor = true;
+                                        local_env
+                                            .ctors
+                                            .insert(v.name.as_str(), NonExpCtor::Unknown);
+                                    } else {
+                                        if local_env.has_unknown_wildcard
+                                            || local_env.has_unknown_ctors
+                                            || (had_prior_env
+                                                && self
+                                                    .scopes
+                                                    .ctor_to_adt
+                                                    .contains_key(v.name.as_str()))
+                                        {
+                                            local_env.has_shadowed_ctor = true;
+                                        }
+                                        local_env.ctors.insert(
+                                            v.name.as_str(),
+                                            NonExpCtor::Local {
+                                                payload: v.payload.as_ref(),
+                                                single_variant: is_single,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Pass-2 sequential walk: apply `TypeUse` and `TypeDecl` at their
+                    // exact statement positions (mirroring Pass 2), propagating type
+                    // environment changes from transparent nested `Base::Block`s
+                    // (including lowered `use` blocks).
+                    for s in stmts {
+                        match &s.item {
+                            SST::Base(Base::TypeUse(tu)) => {
+                                if !self.apply_non_exp_type_use(
+                                    tu.as_ref(),
+                                    Some(&seen_block_decls),
+                                    Some(&seen_block_ctors),
+                                    local_env,
+                                    depth,
+                                    budget,
+                                ) {
+                                    return false;
+                                }
+                            }
+                            SST::Base(Base::TypeDecl(td)) => {
+                                if depth + 1 > super::MAX_TY_WALK_DEPTH || *budget == 0 {
+                                    return false;
+                                }
+                                *budget -= 1;
+                                if !self.is_type_decl_predicate_non_expansive(
+                                    td,
+                                    local_env,
+                                    depth + 1,
+                                    budget,
+                                ) {
+                                    return false;
+                                }
+                                let td_ref: &TypeDecl<Spanned<SST>, UniqueSymbol> = td;
+                                let keep_local = !dup_block_decls.contains(td.name.as_str())
+                                    && matches!(
+                                        local_env.decls.get(td.name.as_str()),
+                                        Some(NonExpDecl::Local(existing)) if core::ptr::eq(*existing, td_ref)
+                                    );
+                                if !keep_local {
+                                    local_env.has_shadowed_type = true;
+                                    local_env
+                                        .decls
+                                        .insert(td.name.as_str(), NonExpDecl::Unknown);
+                                }
+                                if let TypeDeclBody::Adt(variants) = &td.body {
+                                    if variants.len() > *budget {
+                                        *budget = 0;
+                                        return false;
+                                    }
+                                    *budget -= variants.len();
+                                    for v in variants {
+                                        let poisoned = dup_block_ctors.contains(v.name.as_str())
+                                            || matches!(
+                                                local_env.ctors.get(v.name.as_str()),
+                                                Some(
+                                                    NonExpCtor::Unknown
+                                                        | NonExpCtor::Imported { .. }
+                                                ) | None
+                                            );
+                                        if poisoned {
+                                            local_env.has_shadowed_ctor = true;
+                                            local_env
+                                                .ctors
+                                                .insert(v.name.as_str(), NonExpCtor::Unknown);
+                                        }
+                                    }
+                                }
+                            }
+                            SST::Base(Base::Assign(pat, rhs)) => {
+                                if pattern_has_mut_budgeted(
+                                    &pat.item,
+                                    &self.scopes.mutable_symbols,
+                                    budget,
+                                )
+                                    || !self.pattern_is_non_expansive(
+                                        &pat.item,
+                                        local_env,
+                                        depth + 1,
+                                        budget,
+                                    )
+                                    || !self.is_non_expansive_inner(
+                                        rhs,
+                                        local_env,
+                                        depth + 1,
+                                        budget,
+                                    )
+                                    || (super::infer_effects::single_pattern_sym(&pat.item)
+                                        .is_none()
+                                        && !self.pattern_is_non_expansive(
+                                            &pat.item,
+                                            local_env,
+                                            depth + 1,
+                                            budget,
+                                        ))
+                                {
+                                    return false;
+                                }
+                            }
+                            _ => {
+                                if !self.is_non_expansive_inner(s, local_env, depth + 1, budget) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn type_def_has_contract_budgeted(
+        &self,
+        def: &TypeDef,
+        local_env: &NonExpLocalEnv<'_>,
+        check_opaque: bool,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth >= 64 || *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match def {
+            TypeDef::Contract { .. } => true,
+            TypeDef::Record(rec) => {
+                rec.contract.is_some() && !(rec.is_opaque && (!check_opaque || rec.sealed))
+            }
+            TypeDef::Alias { target, .. } => self.portable_type_expr_has_contract_budgeted(
+                target,
+                local_env,
+                check_opaque,
+                depth + 1,
+                budget,
+            ),
+            TypeDef::Adt(_) => false,
+        }
+    }
+
+    fn portable_type_expr_has_contract_budgeted(
+        &self,
+        te: &PortableTypeExpr,
+        local_env: &NonExpLocalEnv<'_>,
+        check_opaque: bool,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        let mut cur = te;
+        let mut d = depth;
+        loop {
+            if d >= 64 || *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            match cur {
+                PortableTypeExpr::Constrained { ty, .. } => {
+                    cur = ty;
+                    d += 1;
+                }
+                PortableTypeExpr::Named(name, args) => {
+                    for arg in args {
+                        if self.portable_type_expr_has_contract_budgeted(
+                            arg,
+                            local_env,
+                            check_opaque,
+                            d + 1,
+                            budget,
+                        ) {
+                            return true;
+                        }
+                    }
+                    if crate::common::builtin_type_arity(name).is_some() {
+                        return false;
+                    }
+                    if let Some(def) = self.scopes.canonical_type_defs.get(name) {
+                        return self.type_def_has_contract_budgeted(
+                            def,
+                            local_env,
+                            check_opaque,
+                            d + 1,
+                            budget,
+                        );
+                    }
+                    if let Some(entry) = local_env.decls.get(name.as_str()) {
+                        return match entry {
+                            NonExpDecl::Local(_) if local_env.has_shadowed_type => true,
+                            NonExpDecl::Local(td) => match &td.body {
+                                TypeDeclBody::Contract { .. } => true,
+                                TypeDeclBody::Record {
+                                    contract: Some(_), ..
+                                } => true,
+                                TypeDeclBody::Alias(target) => self.type_expr_may_have_contract(
+                                    &target.item,
+                                    local_env,
+                                    d + 1,
+                                    budget,
+                                ),
+                                TypeDeclBody::Record { contract: None, .. }
+                                | TypeDeclBody::Adt(_) => false,
+                            },
+                            NonExpDecl::Imported(_) if local_env.has_shadowed_type => true,
+                            NonExpDecl::Imported(tdef) => self.type_def_has_contract_budgeted(
+                                tdef,
+                                local_env,
+                                check_opaque,
+                                d + 1,
+                                budget,
+                            ),
+                            NonExpDecl::Unknown => true,
+                        };
+                    }
+                    if local_env.has_unknown_wildcard {
+                        return true;
+                    }
+                    if let Some(def) = self.scopes.type_defs.get(name) {
+                        return self.type_def_has_contract_budgeted(
+                            def,
+                            local_env,
+                            check_opaque,
+                            d + 1,
+                            budget,
+                        );
+                    }
+                    // Fail closed on unresolved bare type names.
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn type_expr_may_have_contract(
+        &self,
+        te: &TypeExpr,
+        local_env: &NonExpLocalEnv<'_>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth >= 32 || *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match te {
+            TypeExpr::Constrained { ty, .. } => {
+                self.type_expr_may_have_contract(&ty.item, local_env, depth + 1, budget)
+            }
+            TypeExpr::Named(name, _) => {
+                if crate::common::builtin_type_arity(name).is_some() {
+                    return false;
+                }
+                if let Some(entry) = local_env.decls.get(name.as_str()) {
+                    return match entry {
+                        NonExpDecl::Local(_) if local_env.has_shadowed_type => true,
+                        NonExpDecl::Local(td) => match &td.body {
+                            TypeDeclBody::Contract { .. } => true,
+                            TypeDeclBody::Record {
+                                contract: Some(_), ..
+                            } => true,
+                            TypeDeclBody::Alias(target) => self.type_expr_may_have_contract(
+                                &target.item,
+                                local_env,
+                                depth + 1,
+                                budget,
+                            ),
+                            TypeDeclBody::Record { contract: None, .. }
+                            | TypeDeclBody::Adt(_) => false,
+                        },
+                        NonExpDecl::Imported(_) if local_env.has_shadowed_type => true,
+                        NonExpDecl::Imported(tdef) => self.type_def_has_contract_budgeted(
+                            tdef,
+                            local_env,
+                            true,
+                            depth + 1,
+                            budget,
+                        ),
+                        NonExpDecl::Unknown => true,
+                    };
+                }
+                if local_env.has_unknown_wildcard {
+                    return true;
+                }
+                if let Some(def) = self.scopes.type_defs.get(name) {
+                    self.type_def_has_contract_budgeted(def, local_env, true, depth + 1, budget)
+                } else {
+                    // Fail closed on not-yet-resolved type names.
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn nominal_record_may_have_contract(
+        &self,
+        name: &str,
+        local_env: &NonExpLocalEnv<'_>,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        if let Some(entry) = local_env.decls.get(name) {
+            return match entry {
+                NonExpDecl::Local(_) if local_env.has_shadowed_type => true,
+                NonExpDecl::Local(td) => match &td.body {
+                    TypeDeclBody::Record { contract, .. } => contract.is_some(),
+                    _ => true,
+                },
+                NonExpDecl::Imported(_) if local_env.has_shadowed_type => true,
+                NonExpDecl::Imported(TypeDef::Record(rec)) => rec.contract.is_some(),
+                _ => true,
+            };
+        }
+        if local_env.has_unknown_wildcard {
+            return true;
+        }
+        if let Some(TypeDef::Record(rec)) = self.scopes.type_defs.get(name) {
+            return rec.contract.is_some();
+        }
+        if let Some(ctor) = local_env.ctors.get(name) {
+            return match ctor {
+                NonExpCtor::Local { .. }
+                    if local_env.has_shadowed_type || local_env.has_shadowed_ctor =>
+                {
+                    true
+                }
+                NonExpCtor::Local { payload, .. } => payload.is_some_and(|te| {
+                    self.type_expr_may_have_contract(&te.item, local_env, 0, budget)
+                }),
+                NonExpCtor::Imported { .. }
+                    if local_env.has_shadowed_type || local_env.has_shadowed_ctor =>
+                {
+                    true
+                }
+                NonExpCtor::Imported { payload, .. } => payload.is_some_and(|pte| {
+                    self.portable_type_expr_has_contract_budgeted(pte, local_env, true, 0, budget)
+                }),
+                NonExpCtor::Unknown => true,
+            };
+        }
+        if local_env.has_unknown_ctors {
+            return true;
+        }
+        if let Some(adt_name) = self.scopes.ctor_to_adt.get(name) {
+            if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(adt_name) {
+                if let Some(Some(pte)) = adt.constructors.get(name) {
+                    return self
+                        .portable_type_expr_has_contract_budgeted(pte, local_env, true, 0, budget);
+                }
+                if adt.constructors.contains_key(name) {
+                    return false;
+                }
+            }
+        }
+        // Unknown nominal record or struct variant pre-inference: fail closed.
+        true
+    }
+
+    fn nominal_record_update_may_have_contract(
+        &self,
+        name: &str,
+        local_env: &NonExpLocalEnv<'_>,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        if let Some(entry) = local_env.decls.get(name) {
+            return match entry {
+                NonExpDecl::Local(_) if local_env.has_shadowed_type => true,
+                NonExpDecl::Local(td) => match &td.body {
+                    TypeDeclBody::Record { contract, .. } => contract.is_some(),
+                    _ => true,
+                },
+                NonExpDecl::Imported(_) if local_env.has_shadowed_type => true,
+                NonExpDecl::Imported(TypeDef::Record(rec)) => rec.contract.is_some(),
+                _ => true,
+            };
+        }
+        if local_env.has_unknown_wildcard {
+            return true;
+        }
+        if let Some(TypeDef::Record(rec)) = self.scopes.type_defs.get(name) {
+            return rec.contract.is_some();
+        }
+        true
+    }
+
+    fn label_ctor_may_have_contract(
+        &self,
+        tag: &str,
+        local_env: &NonExpLocalEnv<'_>,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        if let Some(ctor) = local_env.ctors.get(tag) {
+            return match ctor {
+                NonExpCtor::Local { .. }
+                    if local_env.has_shadowed_type || local_env.has_shadowed_ctor =>
+                {
+                    true
+                }
+                NonExpCtor::Local { payload, .. } => payload.is_some_and(|te| {
+                    self.type_expr_may_have_contract(&te.item, local_env, 0, budget)
+                }),
+                NonExpCtor::Imported { .. }
+                    if local_env.has_shadowed_type || local_env.has_shadowed_ctor =>
+                {
+                    true
+                }
+                NonExpCtor::Imported { payload, .. } => payload.is_some_and(|pte| {
+                    self.portable_type_expr_has_contract_budgeted(pte, local_env, true, 0, budget)
+                }),
+                NonExpCtor::Unknown => true,
+            };
+        }
+        if local_env.has_unknown_wildcard || local_env.has_unknown_ctors {
+            return true;
+        }
+        if let Some(adt_name) = self.scopes.ctor_to_adt.get(tag) {
+            if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(adt_name) {
+                if let Some(payload_opt) = adt.constructors.get(tag) {
+                    return payload_opt.as_ref().is_some_and(|pte| {
+                        self.portable_type_expr_has_contract_budgeted(
+                            pte, local_env, true, 0, budget,
+                        )
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    fn pattern_is_non_expansive(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        local_env: &NonExpLocalEnv<'_>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth > super::MAX_TY_WALK_DEPTH || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match pat {
+            Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(crate::common::Lit::Unit) => true,
+            // Non-unit literals, lists, and or-patterns are refutable and can raise `:std/match-failed`.
+            Pattern::Lit(_) | Pattern::List { .. } | Pattern::Or(_) => false,
+            Pattern::As(_, inner) => {
+                self.pattern_is_non_expansive(&inner.item, local_env, depth + 1, budget)
+            }
+            Pattern::Typed(inner, ty_expr) => {
+                !self.type_expr_may_have_contract(&ty_expr.item, local_env, 0, budget)
+                    && self.pattern_is_non_expansive(&inner.item, local_env, depth + 1, budget)
+            }
+            Pattern::Tuple(elems) => elems
+                .iter()
+                .all(|e| self.pattern_is_non_expansive(&e.item, local_env, depth + 1, budget)),
+            Pattern::Label(tag, inner) => {
+                let single_variant = if let Some(ctor) = local_env.ctors.get(tag.as_str()) {
+                    match ctor {
+                        NonExpCtor::Local { single_variant, .. }
+                        | NonExpCtor::Imported { single_variant, .. } => {
+                            !local_env.has_shadowed_type
+                                && !local_env.has_shadowed_ctor
+                                && *single_variant
+                        }
+                        NonExpCtor::Unknown => false,
+                    }
+                } else if local_env.has_unknown_wildcard || local_env.has_unknown_ctors {
+                    false
+                } else {
+                    self.scopes
+                        .ctor_to_adt
+                        .get(tag)
+                        .and_then(|adt_name| self.scopes.type_defs.get(adt_name))
+                        .is_some_and(|def| {
+                            matches!(
+                                def,
+                                TypeDef::Adt(adt)
+                                    if adt.constructors.len() == 1
+                                        && adt.constructors.contains_key(tag)
+                            )
+                        })
+                };
+                single_variant
+                    && self.pattern_is_non_expansive(&inner.item, local_env, depth + 1, budget)
+            }
+            Pattern::Record { name, fields, .. } => {
+                let irrefutable_head = match name {
+                    None => true,
+                    Some(rec_name) => {
+                        if let Some(entry) = local_env.decls.get(rec_name.as_str()) {
+                            !local_env.has_shadowed_type
+                                && (matches!(
+                                    entry,
+                                    NonExpDecl::Local(td)
+                                        if matches!(td.body, TypeDeclBody::Record { .. })
+                                ) || matches!(entry, NonExpDecl::Imported(TypeDef::Record(_))))
+                        } else if local_env.has_unknown_wildcard {
+                            false
+                        } else if matches!(
+                            self.scopes.type_defs.get(rec_name),
+                            Some(TypeDef::Record(_))
+                        ) {
+                            true
+                        } else if let Some(ctor) = local_env.ctors.get(rec_name.as_str()) {
+                            match ctor {
+                                NonExpCtor::Local { single_variant, .. }
+                                | NonExpCtor::Imported { single_variant, .. } => {
+                                    !local_env.has_shadowed_type
+                                        && !local_env.has_shadowed_ctor
+                                        && *single_variant
+                                }
+                                NonExpCtor::Unknown => false,
+                            }
+                        } else if local_env.has_unknown_ctors {
+                            false
+                        } else {
+                            self.scopes
+                                .ctor_to_adt
+                                .get(rec_name)
+                                .and_then(|adt_name| self.scopes.type_defs.get(adt_name))
+                                .is_some_and(|def| {
+                                    matches!(
+                                        def,
+                                        TypeDef::Adt(adt)
+                                            if adt.constructors.len() == 1
+                                                && adt.constructors.contains_key(rec_name)
+                                    )
+                                })
+                        }
+                    }
+                };
+                irrefutable_head
+                    && fields.iter().all(|(_, p)| {
+                        self.pattern_is_non_expansive(&p.item, local_env, depth + 1, budget)
+                    })
+            }
+        }
+    }
 }
 
-/// Syntactic Value Restriction check: returns `true` if evaluating `sst`
-/// cannot allocate mutable cells, fresh generative effects, or raise algebraic
-/// effects.
-pub(super) fn is_non_expansive(
-    sst: &Spanned<SST>,
-    mutable_symbols: &HashSet<UniqueSymbol>,
-) -> bool {
-    match &sst.item {
-        SST::ScopedLambda(_) => true,
-        SST::ScopedModule(sm) => is_non_expansive(&sm.body, mutable_symbols),
-        SST::ScopedHandle(_) | SST::ScopedRestart(_) | SST::ScopedDefer(_) => false,
-        SST::Base(base) => match base {
-            Base::Lit(_)
-            | Base::Symbol(_)
-            | Base::Label(_, _)
-            | Base::EffectAlias(_, _)
-            | Base::Builtin(_)
-            | Base::Trait(_)
-            | Base::Pub(_)
-            | Base::TypeUse(_) => true,
-            Base::Effect(_, _) | Base::DeclareMut(_, _) | Base::MutAssign(_, _) => false,
-            Base::Impl(decl) => decl
-                .methods
-                .iter()
-                .all(|(_, _, e)| is_non_expansive(e, mutable_symbols)),
-            Base::TypeDecl(td) => match &td.body {
-                TypeDeclBody::Contract { predicate, .. } => {
-                    is_non_expansive(predicate, mutable_symbols)
-                }
-                TypeDeclBody::Record {
-                    contract: Some(c), ..
-                } => is_non_expansive(&c.predicate, mutable_symbols),
-                _ => true,
-            },
-            Base::TypeAscribe(e, _) => is_non_expansive(e, mutable_symbols),
-            Base::Tuple(xs) | Base::List(xs) => {
-                xs.iter().all(|x| is_non_expansive(x, mutable_symbols))
-            }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                fs.iter().all(|(_, v)| is_non_expansive(v, mutable_symbols))
-            }
-            Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
-                is_non_expansive(base, mutable_symbols)
-                    && fs.iter().all(|(_, v)| is_non_expansive(v, mutable_symbols))
-            }
-            Base::Call(f, a) => {
-                matches!(&f.item, SST::Base(Base::Label(_, _)))
-                    && is_non_expansive(a, mutable_symbols)
-            }
-            Base::Block(stmts) => stmts.iter().all(|s| match &s.item {
-                SST::Base(Base::Assign(pat, rhs)) => {
-                    !pattern_has_mut(&pat.item, mutable_symbols)
-                        && is_non_expansive(rhs, mutable_symbols)
-                }
-                _ => is_non_expansive(s, mutable_symbols),
-            }),
-            _ => false,
-        },
-    }
+#[derive(Clone, Copy)]
+enum NonExpDecl<'a> {
+    Local(&'a TypeDecl<Spanned<SST>, UniqueSymbol>),
+    Imported(&'a TypeDef),
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum NonExpCtor<'a> {
+    Local {
+        payload: Option<&'a Spanned<TypeExpr>>,
+        single_variant: bool,
+    },
+    Imported {
+        payload: Option<&'a PortableTypeExpr>,
+        single_variant: bool,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Default)]
+struct NonExpLocalEnv<'a> {
+    decls: HashMap<&'a str, NonExpDecl<'a>>,
+    ctors: HashMap<&'a str, NonExpCtor<'a>>,
+    has_unknown_wildcard: bool,
+    has_unknown_ctors: bool,
+    has_shadowed_type: bool,
+    has_shadowed_ctor: bool,
 }
 
 pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<UniqueSymbol>) -> bool {
@@ -6004,6 +7157,813 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
         Pattern::Or(alts) => alts.iter().any(|a| pattern_has_mut(&a.item, muts)),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
+}
+
+/// Static mutability profile extracted for a [`ScopedModule`] by an iterative,
+/// budgeted SST walk (failing closed if complexity budgets are exceeded).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ModuleMutProfile {
+    /// `true` iff any `mut` binding is allocated during module initialization
+    /// (at top level, in inline submodules, or in control-flow/handler/defer
+    /// blocks outside `ScopedLambda`).
+    pub direct_init_mut: bool,
+    /// `true` iff module initialization executes a function call, smart-match
+    /// dispatch, handler/restart scope, or `raise`/`warn` outside `ScopedLambda`.
+    pub init_executes_call: bool,
+    /// `true` iff any `ScopedLambda` in this module allocates a `mut` binding
+    /// that can escape through a nested `ScopedLambda`, an inline `ScopedModule`
+    /// inside a `ScopedLambda`, or a `ScopedHandle` with continuation capture.
+    pub has_escaping_mut_factory: bool,
+}
+
+impl ModuleMutProfile {
+    const fn fail_closed() -> Self {
+        ModuleMutProfile {
+            direct_init_mut: true,
+            init_executes_call: true,
+            has_escaping_mut_factory: true,
+        }
+    }
+}
+
+const MAX_SST_WALK_STEPS: usize = 500_000;
+const MAX_SST_WALK_DEPTH: usize = 256;
+
+fn pattern_has_mut_budgeted(
+    pat: &Pattern<UniqueSymbol>,
+    muts: &HashSet<UniqueSymbol>,
+    steps: &mut usize,
+) -> bool {
+    if muts.is_empty() {
+        return false;
+    }
+    let mut stack: Vec<(&Pattern<UniqueSymbol>, usize)> = vec![(pat, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if *steps == 0 || depth > MAX_SST_WALK_DEPTH {
+            *steps = 0;
+            return true;
+        }
+        *steps -= 1;
+        match cur {
+            Pattern::Symbol(s) => {
+                if muts.contains(s) {
+                    return true;
+                }
+            }
+            Pattern::Wildcard | Pattern::Lit(_) => {}
+            Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+                if stack.len() >= *steps {
+                    *steps = 0;
+                    return true;
+                }
+                stack.push((&inner.item, depth + 1));
+            }
+            Pattern::As(alias, inner) => {
+                if muts.contains(&alias.item) {
+                    return true;
+                }
+                if stack.len() >= *steps {
+                    *steps = 0;
+                    return true;
+                }
+                stack.push((&inner.item, depth + 1));
+            }
+            Pattern::Tuple(xs) | Pattern::Or(xs) => {
+                if xs.len() > *steps || stack.len().saturating_add(xs.len()) > *steps {
+                    *steps = 0;
+                    return true;
+                }
+                for x in xs {
+                    stack.push((&x.item, depth + 1));
+                }
+            }
+            Pattern::List { head, rest } => {
+                let extra = head.len().saturating_add(usize::from(rest.is_some()));
+                if extra > *steps || stack.len().saturating_add(extra) > *steps {
+                    *steps = 0;
+                    return true;
+                }
+                for x in head {
+                    stack.push((&x.item, depth + 1));
+                }
+                if let Some(r) = rest {
+                    stack.push((&r.item, depth + 1));
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                if fields.len() > *steps || stack.len().saturating_add(fields.len()) > *steps {
+                    *steps = 0;
+                    return true;
+                }
+                for (_, p) in fields {
+                    stack.push((&p.item, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Iteratively walks `sm`'s SST under [`MAX_SST_WALK_STEPS`] and
+/// [`MAX_SST_WALK_DEPTH`] budgets (failing closed on budget exhaustion) to
+/// classify module-initialization `mut` allocations, module-initialization
+/// calls/effects, and escaping `mut` factories.
+pub(super) fn analyze_scoped_module_mut(
+    sm: &ScopedModule<Spanned<SST>>,
+    mutable_symbols: &HashSet<UniqueSymbol>,
+    is_builtin_std: bool,
+) -> ModuleMutProfile {
+    struct WalkFrame<'a> {
+        node: &'a SST,
+        depth: usize,
+        lambda_depth: usize,
+        in_lambda_module: bool,
+        in_cap_handle: bool,
+    }
+
+    let mut steps = MAX_SST_WALK_STEPS;
+    let debit_scope = |scope: &crate::construct::scope::Scope, steps: &mut usize| -> bool {
+        let cost = scope
+            .locals
+            .as_slice()
+            .len()
+            .saturating_add(scope.nonlocals.as_slice().len());
+        if cost > *steps {
+            *steps = 0;
+            return false;
+        }
+        *steps -= cost;
+        true
+    };
+
+    let mut profile = ModuleMutProfile::default();
+    if !debit_scope(&sm.scope, &mut steps) {
+        return ModuleMutProfile::fail_closed();
+    }
+    if !mutable_symbols.is_empty()
+        && sm
+            .scope
+            .locals
+            .as_slice()
+            .iter()
+            .any(|s| mutable_symbols.contains(s))
+    {
+        profile.direct_init_mut = true;
+    }
+
+    let mut work: Vec<WalkFrame<'_>> = vec![WalkFrame {
+        node: &sm.body.item,
+        depth: 0,
+        lambda_depth: 0,
+        in_lambda_module: false,
+        in_cap_handle: false,
+    }];
+
+    macro_rules! ensure_push_budget {
+        ($count:expr) => {{
+            let c: usize = $count;
+            if c > steps || work.len().saturating_add(c) > steps {
+                return ModuleMutProfile::fail_closed();
+            }
+        }};
+    }
+
+    while let Some(frame) = work.pop() {
+        if steps == 0 || frame.depth > MAX_SST_WALK_DEPTH {
+            return ModuleMutProfile::fail_closed();
+        }
+        steps -= 1;
+        let next_depth = frame.depth + 1;
+
+        match frame.node {
+            SST::ScopedLambda(sl) => {
+                if !debit_scope(&sl.scope, &mut steps) {
+                    return ModuleMutProfile::fail_closed();
+                }
+                if !mutable_symbols.is_empty()
+                    && ((frame.lambda_depth >= 1
+                        && sl
+                            .scope
+                            .nonlocals
+                            .as_slice()
+                            .iter()
+                            .any(|s| mutable_symbols.contains(s)))
+                        || (frame.in_cap_handle
+                            && sl
+                                .scope
+                                .locals
+                                .as_slice()
+                                .iter()
+                                .any(|s| mutable_symbols.contains(s))))
+                {
+                    profile.has_escaping_mut_factory = true;
+                }
+                ensure_push_budget!(1);
+                work.push(WalkFrame {
+                    node: &sl.body.item,
+                    depth: next_depth,
+                    lambda_depth: frame.lambda_depth + 1,
+                    in_lambda_module: false,
+                    in_cap_handle: frame.in_cap_handle,
+                });
+            }
+            SST::ScopedModule(inner) => {
+                if !debit_scope(&inner.scope, &mut steps) {
+                    return ModuleMutProfile::fail_closed();
+                }
+                let scope_has_mut = !mutable_symbols.is_empty()
+                    && inner
+                        .scope
+                        .locals
+                        .as_slice()
+                        .iter()
+                        .any(|s| mutable_symbols.contains(s));
+                let scope_has_nonlocal_mut = !mutable_symbols.is_empty()
+                    && inner
+                        .scope
+                        .nonlocals
+                        .as_slice()
+                        .iter()
+                        .any(|s| mutable_symbols.contains(s));
+                if frame.lambda_depth == 0 {
+                    if scope_has_mut {
+                        profile.direct_init_mut = true;
+                    }
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &inner.body.item,
+                        depth: next_depth,
+                        lambda_depth: 0,
+                        in_lambda_module: false,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                } else {
+                    if scope_has_mut || (frame.in_cap_handle && scope_has_nonlocal_mut) {
+                        profile.has_escaping_mut_factory = true;
+                    }
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &inner.body.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: true,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+            }
+            SST::ScopedHandle(sh) => {
+                if !debit_scope(&sh.body_scope, &mut steps)
+                    || !debit_scope(&sh.dispatch_scope, &mut steps)
+                {
+                    return ModuleMutProfile::fail_closed();
+                }
+                let scope_has_mut = !mutable_symbols.is_empty()
+                    && (sh
+                        .body_scope
+                        .locals
+                        .as_slice()
+                        .iter()
+                        .any(|s| mutable_symbols.contains(s))
+                        || sh
+                            .dispatch_scope
+                            .locals
+                            .as_slice()
+                            .iter()
+                            .any(|s| mutable_symbols.contains(s)));
+                let body_in_cap = frame.in_cap_handle || sh.cap_sym.is_some();
+                if frame.lambda_depth == 0 {
+                    if scope_has_mut || sh.cap_sym.is_some() {
+                        profile.direct_init_mut = true;
+                    }
+                    profile.init_executes_call = true;
+                } else {
+                    if sh.cap_sym.is_some() && !is_builtin_std {
+                        profile.has_escaping_mut_factory = true;
+                    }
+                    if (frame.in_lambda_module || body_in_cap) && scope_has_mut {
+                        profile.has_escaping_mut_factory = true;
+                    }
+                    if body_in_cap
+                        && !mutable_symbols.is_empty()
+                        && (sh
+                            .body_scope
+                            .nonlocals
+                            .as_slice()
+                            .iter()
+                            .any(|s| mutable_symbols.contains(s))
+                            || sh
+                                .dispatch_scope
+                                .nonlocals
+                                .as_slice()
+                                .iter()
+                                .any(|s| mutable_symbols.contains(s)))
+                    {
+                        profile.has_escaping_mut_factory = true;
+                    }
+                }
+                let mut child_count = 1usize;
+                for arm in &sh.arms {
+                    child_count = child_count
+                        .saturating_add(1)
+                        .saturating_add(usize::from(matches!(
+                            arm.matcher,
+                            HandleArmMatch::Effect(_)
+                        )))
+                        .saturating_add(usize::from(arm.guard.is_some()));
+                }
+                ensure_push_budget!(child_count);
+                work.push(WalkFrame {
+                    node: &sh.body.item,
+                    depth: next_depth,
+                    lambda_depth: frame.lambda_depth,
+                    in_lambda_module: frame.in_lambda_module,
+                    in_cap_handle: body_in_cap,
+                });
+                for arm in &sh.arms {
+                    if let HandleArmMatch::Effect(ref eff) = arm.matcher {
+                        work.push(WalkFrame {
+                            node: &eff.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                    if let Some(ref g) = arm.guard {
+                        work.push(WalkFrame {
+                            node: &g.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                    work.push(WalkFrame {
+                        node: &arm.body.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+            }
+            SST::ScopedRestart(sr) => {
+                if !debit_scope(&sr.body_scope, &mut steps)
+                    || !debit_scope(&sr.dispatch_scope, &mut steps)
+                {
+                    return ModuleMutProfile::fail_closed();
+                }
+                let scope_has_mut = !mutable_symbols.is_empty()
+                    && (sr
+                        .body_scope
+                        .locals
+                        .as_slice()
+                        .iter()
+                        .any(|s| mutable_symbols.contains(s))
+                        || sr
+                            .dispatch_scope
+                            .locals
+                            .as_slice()
+                            .iter()
+                            .any(|s| mutable_symbols.contains(s)));
+                let scope_has_nonlocal_mut = !mutable_symbols.is_empty()
+                    && (sr
+                        .body_scope
+                        .nonlocals
+                        .as_slice()
+                        .iter()
+                        .any(|s| mutable_symbols.contains(s))
+                        || sr
+                            .dispatch_scope
+                            .nonlocals
+                            .as_slice()
+                            .iter()
+                            .any(|s| mutable_symbols.contains(s)));
+                if frame.lambda_depth == 0 {
+                    if scope_has_mut {
+                        profile.direct_init_mut = true;
+                    }
+                    profile.init_executes_call = true;
+                } else if ((frame.in_lambda_module || frame.in_cap_handle) && scope_has_mut)
+                    || (frame.in_cap_handle && scope_has_nonlocal_mut)
+                {
+                    profile.has_escaping_mut_factory = true;
+                }
+                ensure_push_budget!(1usize.saturating_add(sr.arms.len()));
+                work.push(WalkFrame {
+                    node: &sr.body.item,
+                    depth: next_depth,
+                    lambda_depth: frame.lambda_depth,
+                    in_lambda_module: frame.in_lambda_module,
+                    in_cap_handle: frame.in_cap_handle,
+                });
+                for arm in &sr.arms {
+                    work.push(WalkFrame {
+                        node: &arm.body.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+            }
+            SST::ScopedDefer(sd) => {
+                if !debit_scope(&sd.scope, &mut steps) {
+                    return ModuleMutProfile::fail_closed();
+                }
+                let scope_has_mut = !mutable_symbols.is_empty()
+                    && sd
+                        .scope
+                        .locals
+                        .as_slice()
+                        .iter()
+                        .any(|s| mutable_symbols.contains(s));
+                let scope_has_nonlocal_mut = !mutable_symbols.is_empty()
+                    && sd
+                        .scope
+                        .nonlocals
+                        .as_slice()
+                        .iter()
+                        .any(|s| mutable_symbols.contains(s));
+                if frame.lambda_depth == 0 {
+                    if scope_has_mut {
+                        profile.direct_init_mut = true;
+                    }
+                } else if ((frame.in_lambda_module || frame.in_cap_handle) && scope_has_mut)
+                    || (frame.in_cap_handle && scope_has_nonlocal_mut)
+                {
+                    profile.has_escaping_mut_factory = true;
+                }
+                ensure_push_budget!(1);
+                work.push(WalkFrame {
+                    node: &sd.body.item,
+                    depth: next_depth,
+                    lambda_depth: frame.lambda_depth,
+                    in_lambda_module: frame.in_lambda_module,
+                    in_cap_handle: frame.in_cap_handle,
+                });
+            }
+            SST::Base(base) => match base {
+                Base::Assign(pat, rhs) => {
+                    if (frame.lambda_depth == 0 || frame.in_lambda_module || frame.in_cap_handle)
+                        && pattern_has_mut_budgeted(&pat.item, mutable_symbols, &mut steps)
+                    {
+                        if steps == 0 {
+                            return ModuleMutProfile::fail_closed();
+                        }
+                        if frame.lambda_depth == 0 {
+                            profile.direct_init_mut = true;
+                        } else {
+                            profile.has_escaping_mut_factory = true;
+                        }
+                    }
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &rhs.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::DeclareMut(_, rhs) | Base::MutAssign(_, rhs) => {
+                    if frame.lambda_depth == 0 {
+                        profile.direct_init_mut = true;
+                    } else if frame.in_lambda_module || frame.in_cap_handle {
+                        profile.has_escaping_mut_factory = true;
+                    }
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &rhs.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::Call(fun, arg) => {
+                    if frame.lambda_depth == 0
+                        && !matches!(&fun.item, SST::Base(Base::Label(_, _)))
+                    {
+                        profile.init_executes_call = true;
+                    }
+                    ensure_push_budget!(2);
+                    work.push(WalkFrame {
+                        node: &fun.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                    work.push(WalkFrame {
+                        node: &arg.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::BinOp(op, l, r) => {
+                    if frame.lambda_depth == 0 && matches!(op, BinOp::SmartMatch) {
+                        profile.init_executes_call = true;
+                    }
+                    ensure_push_budget!(2);
+                    work.push(WalkFrame {
+                        node: &l.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                    work.push(WalkFrame {
+                        node: &r.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::Raise(e) | Base::Warn(e) => {
+                    if frame.lambda_depth == 0 {
+                        profile.init_executes_call = true;
+                    }
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &e.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::UnaryOp(_, e)
+                | Base::Field(e, _)
+                | Base::TypeAscribe(e, _)
+                | Base::Defer(e) => {
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &e.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::Module(body, _) => {
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &body.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module || frame.lambda_depth >= 1,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                    ensure_push_budget!(xs.len());
+                    for x in xs {
+                        work.push(WalkFrame {
+                            node: &x.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                }
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    ensure_push_budget!(fs.len());
+                    for (_, v) in fs {
+                        work.push(WalkFrame {
+                            node: &v.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                }
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    ensure_push_budget!(1usize.saturating_add(fs.len()));
+                    work.push(WalkFrame {
+                        node: &b.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                    for (_, v) in fs {
+                        work.push(WalkFrame {
+                            node: &v.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                }
+                Base::If(c, t, e) => {
+                    ensure_push_budget!(3);
+                    work.push(WalkFrame {
+                        node: &c.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                    work.push(WalkFrame {
+                        node: &t.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                    work.push(WalkFrame {
+                        node: &e.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::Match(scrut, arms) => {
+                    let mut child_count = 1usize;
+                    for arm in arms {
+                        child_count = child_count
+                            .saturating_add(1)
+                            .saturating_add(usize::from(arm.guard.is_some()));
+                    }
+                    ensure_push_budget!(child_count);
+                    work.push(WalkFrame {
+                        node: &scrut.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                    for arm in arms {
+                        if let Some(ref g) = arm.guard {
+                            work.push(WalkFrame {
+                                node: &g.item,
+                                depth: next_depth,
+                                lambda_depth: frame.lambda_depth,
+                                in_lambda_module: frame.in_lambda_module,
+                                in_cap_handle: frame.in_cap_handle,
+                            });
+                        }
+                        work.push(WalkFrame {
+                            node: &arm.body.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                }
+                Base::Handle {
+                    body,
+                    arms,
+                    cap_binding,
+                } => {
+                    let body_in_cap = frame.in_cap_handle || cap_binding.is_some();
+                    if frame.lambda_depth == 0 {
+                        if cap_binding.is_some() {
+                            profile.direct_init_mut = true;
+                        }
+                        profile.init_executes_call = true;
+                    } else if cap_binding.is_some() && !is_builtin_std {
+                        profile.has_escaping_mut_factory = true;
+                    }
+                    let mut child_count = 1usize;
+                    for arm in arms {
+                        child_count = child_count
+                            .saturating_add(1)
+                            .saturating_add(usize::from(matches!(
+                                arm.kind,
+                                HandleArmKind::Effect(_)
+                            )))
+                            .saturating_add(usize::from(arm.guard.is_some()));
+                    }
+                    ensure_push_budget!(child_count);
+                    work.push(WalkFrame {
+                        node: &body.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: body_in_cap,
+                    });
+                    for arm in arms {
+                        if let HandleArmKind::Effect(ref eff) = arm.kind {
+                            work.push(WalkFrame {
+                                node: &eff.item,
+                                depth: next_depth,
+                                lambda_depth: frame.lambda_depth,
+                                in_lambda_module: frame.in_lambda_module,
+                                in_cap_handle: frame.in_cap_handle,
+                            });
+                        }
+                        if let Some(ref g) = arm.guard {
+                            work.push(WalkFrame {
+                                node: &g.item,
+                                depth: next_depth,
+                                lambda_depth: frame.lambda_depth,
+                                in_lambda_module: frame.in_lambda_module,
+                                in_cap_handle: frame.in_cap_handle,
+                            });
+                        }
+                        work.push(WalkFrame {
+                            node: &arm.body.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                }
+                Base::Restart { body, arms } => {
+                    if frame.lambda_depth == 0 {
+                        profile.init_executes_call = true;
+                    }
+                    ensure_push_budget!(1usize.saturating_add(arms.len()));
+                    work.push(WalkFrame {
+                        node: &body.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                    for arm in arms {
+                        work.push(WalkFrame {
+                            node: &arm.body.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                }
+                Base::TypeDecl(td) => match &td.body {
+                    TypeDeclBody::Contract { predicate, .. } => {
+                        ensure_push_budget!(1);
+                        work.push(WalkFrame {
+                            node: &predicate.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                    TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        ensure_push_budget!(1);
+                        work.push(WalkFrame {
+                            node: &c.predicate.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                    _ => {}
+                },
+                Base::Impl(decl) => {
+                    ensure_push_budget!(decl.methods.len());
+                    for (_, _, e) in &decl.methods {
+                        work.push(WalkFrame {
+                            node: &e.item,
+                            depth: next_depth,
+                            lambda_depth: frame.lambda_depth,
+                            in_lambda_module: frame.in_lambda_module,
+                            in_cap_handle: frame.in_cap_handle,
+                        });
+                    }
+                }
+                Base::TypeUse(tu) => {
+                    ensure_push_budget!(1);
+                    work.push(WalkFrame {
+                        node: &tu.0.item,
+                        depth: next_depth,
+                        lambda_depth: frame.lambda_depth,
+                        in_lambda_module: frame.in_lambda_module,
+                        in_cap_handle: frame.in_cap_handle,
+                    });
+                }
+                Base::Wildcard
+                | Base::Symbol(_)
+                | Base::Label(_, _)
+                | Base::Lit(_)
+                | Base::Builtin(_)
+                | Base::Effect(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Trait(_)
+                | Base::Use(_)
+                | Base::Pub(_) => {}
+            },
+        }
+    }
+
+    profile
 }
 
 /// Returns `true` if `target` appears inside an explicit `Pattern::Typed(...)`
@@ -6622,5 +8582,189 @@ mod w12a_decls_tests {
                 removed
             );
         }
+    }
+
+    #[test]
+    fn r10_m1_and_l3_bare_portable_type_expr_contract_and_shadowed_imported_patterns() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Register an outer alias whose target is a bare unqualified `Named("Pos", [])`.
+        u.scopes.type_defs.insert(
+            "Alias".to_string(),
+            TypeDef::Alias {
+                name: "Alias".to_string(),
+                qualified_name: "Alias".to_string(),
+                param_count: 0,
+                target: PortableTypeExpr::Named("Pos".to_string(), Vec::new()),
+            },
+        );
+        // Also register a benign outer `Pos = Int` in `scopes.type_defs` so a
+        // regression that bypassed `local_env` would wrongly return `false`.
+        u.scopes.type_defs.insert(
+            "Pos".to_string(),
+            TypeDef::Alias {
+                name: "Pos".to_string(),
+                qualified_name: "Pos".to_string(),
+                param_count: 0,
+                target: PortableTypeExpr::Int,
+            },
+        );
+
+        let local_contract_decl = TypeDecl {
+            name: "Pos".to_string(),
+            params: Vec::new(),
+            is_opaque: false,
+            body: TypeDeclBody::Contract {
+                base: Spanned::new(TypeExpr::Named("Int".to_string(), Vec::new()), span.clone()),
+                predicate: Box::new(Spanned::new(
+                    SST::Base(Base::Lit(crate::common::Lit::Unit)),
+                    span.clone(),
+                )),
+                check_sym: UniqueSymbol(1),
+                check_field_name: "__check_Pos".to_string(),
+            },
+        };
+        let local_plain_decl = TypeDecl {
+            name: "Pos".to_string(),
+            params: Vec::new(),
+            is_opaque: false,
+            body: TypeDeclBody::Alias(Spanned::new(
+                TypeExpr::Named("Int".to_string(), Vec::new()),
+                span.clone(),
+            )),
+        };
+
+        let bare_alias = PortableTypeExpr::Named("Alias".to_string(), Vec::new());
+        let bare_pos = PortableTypeExpr::Named("Pos".to_string(), Vec::new());
+        let bare_missing = PortableTypeExpr::Named("Missing".to_string(), Vec::new());
+
+        // 1. Bare `PortableTypeExpr::Named("Pos", [])` resolves against block-local contract `Pos`.
+        let mut contract_env = NonExpLocalEnv::default();
+        contract_env
+            .decls
+            .insert("Pos", NonExpDecl::Local(&local_contract_decl));
+        let mut budget = 1024;
+        assert!(
+            u.portable_type_expr_has_contract_budgeted(
+                &bare_pos,
+                &contract_env,
+                true,
+                0,
+                &mut budget
+            ),
+            "R10-M1: bare Named(\"Pos\") must detect local contract in NonExpLocalEnv"
+        );
+        let mut budget = 1024;
+        assert!(
+            u.portable_type_expr_has_contract_budgeted(
+                &bare_alias,
+                &contract_env,
+                true,
+                0,
+                &mut budget
+            ),
+            "R10-M1: outer Alias -> bare Named(\"Pos\") must detect local contract in NonExpLocalEnv"
+        );
+
+        // 2. Positive control: local plain `Pos = Int` is non-contracted.
+        let mut plain_env = NonExpLocalEnv::default();
+        plain_env
+            .decls
+            .insert("Pos", NonExpDecl::Local(&local_plain_decl));
+        let mut budget = 1024;
+        assert!(
+            !u.portable_type_expr_has_contract_budgeted(
+                &bare_pos,
+                &plain_env,
+                true,
+                0,
+                &mut budget
+            ),
+            "R10-M1: bare Named(\"Pos\") with local plain alias must report no contract"
+        );
+        let mut budget = 1024;
+        assert!(
+            !u.portable_type_expr_has_contract_budgeted(
+                &bare_alias,
+                &plain_env,
+                true,
+                0,
+                &mut budget
+            ),
+            "R10-M1: outer Alias -> bare Named(\"Pos\") with local plain alias must report no contract"
+        );
+
+        // 3. Unresolved bare `PortableTypeExpr::Named("Missing", [])` fails closed.
+        let mut budget = 1024;
+        assert!(
+            u.portable_type_expr_has_contract_budgeted(
+                &bare_missing,
+                &plain_env,
+                true,
+                0,
+                &mut budget
+            ),
+            "R10-M1: unresolved bare Named(\"Missing\") must fail closed to contracted"
+        );
+
+        // 4. R10-L3: `pattern_is_non_expansive` must gate imported ctors and records
+        //    when `has_shadowed_type` or `has_shadowed_ctor` is set.
+        let imported_rec_def = TypeDef::Record(crate::compiler::unify::RecordDef {
+            name: "Rec".to_string(),
+            qualified_name: "Rec@root.m0".to_string(),
+            param_count: 0,
+            fields: Vec::new(),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        let label_pat = Pattern::Label(
+            "Mk".to_string(),
+            Box::new(Spanned::new(Pattern::Wildcard, span.clone())),
+        );
+        let rec_pat = Pattern::Record {
+            name: Some("Rec".to_string()),
+            fields: Vec::new(),
+            open: false,
+        };
+
+        let mut env = NonExpLocalEnv::default();
+        env.ctors.insert(
+            "Mk",
+            NonExpCtor::Imported {
+                payload: None,
+                single_variant: true,
+            },
+        );
+        env.decls
+            .insert("Rec", NonExpDecl::Imported(&imported_rec_def));
+
+        let mut budget = 1024;
+        assert!(u.pattern_is_non_expansive(&label_pat, &env, 0, &mut budget));
+        let mut budget = 1024;
+        assert!(u.pattern_is_non_expansive(&rec_pat, &env, 0, &mut budget));
+
+        env.has_shadowed_type = true;
+        let mut budget = 1024;
+        assert!(
+            !u.pattern_is_non_expansive(&label_pat, &env, 0, &mut budget),
+            "R10-L3: imported label pattern must fail closed when has_shadowed_type is true"
+        );
+        let mut budget = 1024;
+        assert!(
+            !u.pattern_is_non_expansive(&rec_pat, &env, 0, &mut budget),
+            "R10-L3: imported record pattern must fail closed when has_shadowed_type is true"
+        );
+
+        env.has_shadowed_type = false;
+        env.has_shadowed_ctor = true;
+        let mut budget = 1024;
+        assert!(
+            !u.pattern_is_non_expansive(&label_pat, &env, 0, &mut budget),
+            "R10-L3: imported label pattern must fail closed when has_shadowed_ctor is true"
+        );
     }
 }

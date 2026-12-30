@@ -165,7 +165,7 @@ mut log = []
 effect Boom
 r7 = do
     on-restart do
-        | :recover v -> v
+        | :recover v -> if is-int v do v else 0 end
     end
     on-effect k do
         | Boom () -> k.restart :recover 99
@@ -428,7 +428,7 @@ end
 r1 = deep 4
 
 r2 = do
-    on-restart do | :escape v -> v end
+    on-restart do | :escape v -> if is-int v do v else 0 end end
     rec-abort = n -> if n == 0 do
         on-effect k do | Ping () -> k.restart :escape 77 end
         Ping ()

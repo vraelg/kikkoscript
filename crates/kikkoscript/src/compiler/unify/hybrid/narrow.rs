@@ -168,7 +168,310 @@ fn push_exhaust_active_pats<'p>(
     }
 }
 
+pub(super) const NEG_CONTAINER_MAX_DEPTH: usize = 16;
+pub(super) const NEG_CONTAINER_STEP_LIMIT: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NegContainerRelation {
+    /// The negated type excludes no values of the container kind (e.g. `not Int`
+    /// vs `List`), so narrowing to the container's top type is sound.
+    Disjoint,
+    /// The negated type excludes a proper or unknown subset of the container
+    /// kind (e.g. `not List[Int]` vs `List`, `not { a :: Int }` vs `Record`,
+    /// `not { .. }` with a flexible row variable vs `Record`), so narrowing
+    /// must preserve the existing type without widening it away.
+    Partial,
+    /// The negated type excludes every value of the container kind (e.g.
+    /// `not List[not Never]` vs `List`, or a dynamic-record-row negation vs
+    /// `Record`), so the positive container branch is uninhabited (`Ty::Never`).
+    Full,
+}
+
 impl Unifier {
+    pub(super) fn peel_double_neg<'a>(&'a self, mut ty: &'a Ty) -> &'a Ty {
+        loop {
+            let cur = self.prune_ty_ref(ty);
+            if let Ty::Neg(inner) = cur {
+                if let Ty::Neg(pos) = self.prune_ty_ref(inner) {
+                    ty = pos;
+                    continue;
+                }
+            }
+            return cur;
+        }
+    }
+
+    pub(super) fn classify_negated_member_for_container(
+        &self,
+        inner: &Ty,
+        pred: TypePred,
+        depth: usize,
+        steps: &mut usize,
+    ) -> NegContainerRelation {
+        if depth > NEG_CONTAINER_MAX_DEPTH || *steps == 0 {
+            return NegContainerRelation::Partial;
+        }
+        *steps -= 1;
+        match self.prune_ty_ref(inner) {
+            Ty::Never => NegContainerRelation::Disjoint,
+            Ty::Union(ms) => {
+                let mut res = NegContainerRelation::Disjoint;
+                for m in ms {
+                    if *steps == 0 {
+                        return NegContainerRelation::Partial;
+                    }
+                    match self.classify_negated_member_for_container(m, pred, depth + 1, steps) {
+                        NegContainerRelation::Full => return NegContainerRelation::Full,
+                        NegContainerRelation::Partial => res = NegContainerRelation::Partial,
+                        NegContainerRelation::Disjoint => {}
+                    }
+                }
+                res
+            }
+            Ty::Intersection(ms) => {
+                if ms.is_empty() {
+                    return NegContainerRelation::Partial;
+                }
+                let mut all_full = true;
+                for m in ms {
+                    if *steps == 0 {
+                        return NegContainerRelation::Partial;
+                    }
+                    match self.classify_negated_member_for_container(m, pred, depth + 1, steps) {
+                        NegContainerRelation::Disjoint => return NegContainerRelation::Disjoint,
+                        NegContainerRelation::Partial => all_full = false,
+                        NegContainerRelation::Full => {}
+                    }
+                }
+                if all_full {
+                    NegContainerRelation::Full
+                } else {
+                    NegContainerRelation::Partial
+                }
+            }
+            Ty::Neg(inner2) => {
+                if matches!(self.prune_ty_ref(inner2), Ty::Never) {
+                    NegContainerRelation::Full
+                } else {
+                    NegContainerRelation::Partial
+                }
+            }
+            Ty::List(elem) => {
+                if pred != TypePred::List {
+                    NegContainerRelation::Disjoint
+                } else if self.is_top_ty(elem) {
+                    NegContainerRelation::Full
+                } else {
+                    NegContainerRelation::Partial
+                }
+            }
+            Ty::Set(elem) => {
+                if pred != TypePred::Set {
+                    NegContainerRelation::Disjoint
+                } else if self.is_top_ty(elem) {
+                    NegContainerRelation::Full
+                } else {
+                    NegContainerRelation::Partial
+                }
+            }
+            Ty::Map(k, v) => {
+                if pred != TypePred::Map {
+                    NegContainerRelation::Disjoint
+                } else if self.is_top_ty(k) && self.is_top_ty(v) {
+                    NegContainerRelation::Full
+                } else {
+                    NegContainerRelation::Partial
+                }
+            }
+            Ty::Record(row) => {
+                if pred != TypePred::Record {
+                    NegContainerRelation::Disjoint
+                } else {
+                    let (fields, tail) = self.flatten_field_row(row);
+                    // Only a dynamic top record row covers every runtime record.
+                    // A flexible `RowVarState::UnboundField` can still specialize
+                    // to a narrower record shape, so negating it is `Partial`.
+                    let covers_all = fields.is_empty()
+                        && tail.is_some_and(|rv| self.effects.dynamic_record_rows.contains(&rv));
+                    if covers_all {
+                        NegContainerRelation::Full
+                    } else {
+                        NegContainerRelation::Partial
+                    }
+                }
+            }
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Singleton(_)
+            | Ty::Tuple(_)
+            | Ty::Variant(_)
+            | Ty::EffectHandle { .. } => NegContainerRelation::Disjoint,
+            Ty::Function { .. } => {
+                if pred == TypePred::Set {
+                    NegContainerRelation::Partial
+                } else {
+                    NegContainerRelation::Disjoint
+                }
+            }
+            Ty::Named(n, _) => match self.lookup_canonical_type_def(n) {
+                Some(TypeDef::Record(_)) => {
+                    if pred == TypePred::Record {
+                        NegContainerRelation::Partial
+                    } else {
+                        NegContainerRelation::Disjoint
+                    }
+                }
+                Some(TypeDef::Adt(_)) => NegContainerRelation::Disjoint,
+                Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) => {
+                    NegContainerRelation::Partial
+                }
+                None => {
+                    let base_name = crate::common::nominal_display_name(n);
+                    if matches!(
+                        base_name,
+                        "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                    ) {
+                        NegContainerRelation::Disjoint
+                    } else {
+                        NegContainerRelation::Partial
+                    }
+                }
+            },
+            Ty::Var(id) => {
+                if self.record_constraint_of(*id).is_some() {
+                    if pred != TypePred::Record {
+                        return NegContainerRelation::Disjoint;
+                    }
+                    // An unbound type variable with a `RecordConstraint` can
+                    // instantiate to a specific record type rather than all
+                    // records, so its negation never excludes every record.
+                    return NegContainerRelation::Partial;
+                }
+                match self.arena.ty_vars.get(id.0) {
+                    Some(TyVarState::Unbound {
+                        kind: VarKind::Numeric | VarKind::Fractional,
+                        ..
+                    }) => NegContainerRelation::Disjoint,
+                    Some(TyVarState::Unbound {
+                        kind: VarKind::Seq, ..
+                    }) => {
+                        if pred == TypePred::List {
+                            NegContainerRelation::Partial
+                        } else {
+                            NegContainerRelation::Disjoint
+                        }
+                    }
+                    _ => NegContainerRelation::Partial,
+                }
+            }
+            Ty::Skolem(_, _) | _ => NegContainerRelation::Partial,
+        }
+    }
+
+    fn classify_pure_neg_for_container(
+        &self,
+        ty: &Ty,
+        pred: TypePred,
+        depth: usize,
+        steps: &mut usize,
+    ) -> NegContainerRelation {
+        if depth > NEG_CONTAINER_MAX_DEPTH || *steps == 0 {
+            return NegContainerRelation::Partial;
+        }
+        *steps -= 1;
+        match self.peel_double_neg(ty) {
+            Ty::Neg(inner) => {
+                self.classify_negated_member_for_container(inner, pred, depth + 1, steps)
+            }
+            Ty::Intersection(parts) => {
+                if parts.is_empty() {
+                    return NegContainerRelation::Partial;
+                }
+                let mut res = NegContainerRelation::Disjoint;
+                for p in parts {
+                    if *steps == 0 {
+                        return NegContainerRelation::Partial;
+                    }
+                    match self.classify_pure_neg_for_container(p, pred, depth + 1, steps) {
+                        NegContainerRelation::Full => return NegContainerRelation::Full,
+                        NegContainerRelation::Partial => res = NegContainerRelation::Partial,
+                        NegContainerRelation::Disjoint => {}
+                    }
+                }
+                res
+            }
+            _ => NegContainerRelation::Partial,
+        }
+    }
+
+    fn is_pure_negation_ty(&self, ty: &Ty, depth: usize, steps: &mut usize) -> bool {
+        if depth > NEG_CONTAINER_MAX_DEPTH || *steps == 0 {
+            return false;
+        }
+        *steps -= 1;
+        match self.peel_double_neg(ty) {
+            Ty::Neg(_) => true,
+            Ty::Intersection(parts) => {
+                if parts.is_empty() {
+                    return false;
+                }
+                for p in parts {
+                    if *steps == 0 || !self.is_pure_negation_ty(p, depth + 1, steps) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Narrows `ty` by runtime predicate `pred` (or its negation when `negated`
+    /// is `true`), allowing positive container predicates (`List`, `Set`, `Map`,
+    /// `Record`) to narrow pure negations (or intersections of pure negations)
+    /// when all negated members are disjoint from `pred`'s container kind,
+    /// returning `Ty::Never` when any negated member covers the full container
+    /// kind, and preserving `ty` unchanged on partial container negations or
+    /// double-negated positive types.
+    fn narrow_ty_by_pred(&mut self, ty: &Ty, pred: TypePred, negated: bool) -> Ty {
+        let pruned = self.peel_double_neg(ty).clone();
+        let mut pure_steps = NEG_CONTAINER_STEP_LIMIT;
+        if !negated
+            && matches!(
+                pred,
+                TypePred::List | TypePred::Set | TypePred::Map | TypePred::Record
+            )
+            && self.is_pure_negation_ty(&pruned, 0, &mut pure_steps)
+        {
+            let mut classify_steps = NEG_CONTAINER_STEP_LIMIT;
+            match self.classify_pure_neg_for_container(&pruned, pred, 0, &mut classify_steps) {
+                NegContainerRelation::Full => return Ty::Never,
+                NegContainerRelation::Partial => return pruned,
+                NegContainerRelation::Disjoint => match pred {
+                    TypePred::List => return Ty::List(Box::new(Ty::Neg(Box::new(Ty::Never)))),
+                    TypePred::Set => return Ty::Set(Box::new(Ty::Neg(Box::new(Ty::Never)))),
+                    TypePred::Map => {
+                        return Ty::Map(
+                            Box::new(Ty::Neg(Box::new(Ty::Never))),
+                            Box::new(Ty::Neg(Box::new(Ty::Never))),
+                        )
+                    }
+                    TypePred::Record => return Ty::Record(self.fresh_dynamic_record_row()),
+                    _ => unreachable!(),
+                },
+            }
+        }
+        self.narrow_set_by_pred(&pruned, pred, negated)
+    }
+
     /// Applies an atomic guard `(sym, pred, negated)` to `self.scopes.env`, validating
     /// against dead/impossible union predicates and skipping mutable symbols
     /// soundly. Returns `Some((sym, saved_scheme))` if `self.scopes.env` was narrowed.
@@ -180,7 +483,22 @@ impl Unifier {
         let Some(orig_scheme) = self.scopes.env.get(&guard.sym).cloned() else {
             return Ok(None);
         };
-        let Ty::Union(members) = self.prune_ty(&orig_scheme.ty) else {
+        let pruned = self.peel_double_neg(&orig_scheme.ty).clone();
+        if matches!(&pruned, Ty::Neg(_) | Ty::Intersection(_)) {
+            if self.scopes.mutable_symbols.contains(&guard.sym) {
+                return Ok(None);
+            }
+            let narrowed = self.narrow_ty_by_pred(&pruned, guard.pred, guard.negated);
+            if matches!(narrowed, Ty::Never) || narrowed == pruned {
+                return Ok(None);
+            }
+            let boxed_target = self.box_mono_ty(narrowed);
+            self.scopes
+                .env
+                .insert(guard.sym, Scheme::mono(boxed_target));
+            return Ok(Some((guard.sym, orig_scheme)));
+        }
+        let Ty::Union(members) = pruned else {
             return Ok(None);
         };
         let (matched, rest) = self.partition_union_by_pred(&members, guard.pred);
@@ -307,8 +625,9 @@ impl Unifier {
             }
             if let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() {
                 let orig_ty = self.prune_ty(&orig_scheme.ty);
-                let set_mode =
-                    self.trackers.intersection_arm_ctx.is_some() || self.ty_contains_union(&orig_ty);
+                let set_mode = self.trackers.intersection_arm_ctx.is_some()
+                    || self.ty_contains_union(&orig_ty)
+                    || matches!(&orig_ty, Ty::Neg(_) | Ty::Intersection(_));
                 if set_mode {
                     let narrowed =
                         self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, negated, &guard.span)?;
@@ -541,6 +860,7 @@ impl Unifier {
                     let in_inter = self.trackers.intersection_arm_ctx.is_some();
                     let set_mode = in_inter
                         || self.ty_contains_union(&orig_ty)
+                        || matches!(&orig_ty, Ty::Neg(_) | Ty::Intersection(_))
                         || expected.is_some_and(|e| self.ty_contains_union(e));
                     if set_mode {
                         let (then_sym, else_sym) = if negated {
@@ -579,9 +899,9 @@ impl Unifier {
                 let (g, _) = narrowing.then_guards[0];
                 if !self.scopes.mutable_symbols.contains(&g.sym) {
                     if let Some(orig_scheme) = self.scopes.env.get(&g.sym).cloned() {
-                        let orig_ty = self.prune_ty(&orig_scheme.ty);
-                        let then_sym = self.narrow_set_by_pred(&orig_ty, g.pred, g.negated);
-                        let else_sym = self.narrow_set_by_pred(&orig_ty, g.pred, !g.negated);
+                        let orig_ty = self.peel_double_neg(&orig_scheme.ty).clone();
+                        let then_sym = self.narrow_ty_by_pred(&orig_ty, g.pred, g.negated);
+                        let else_sym = self.narrow_ty_by_pred(&orig_ty, g.pred, !g.negated);
                         return Ok(Box::new(IfBranchPlan {
                             kind: IfPlanKind::NarrowedInter {
                                 sym: g.sym,
@@ -7191,5 +7511,139 @@ mod r18_narrow_tests {
             open: false,
         });
         assert_eq!(u.display_rep_arg(&single_closed), "{ x :: Int }");
+    }
+
+    #[test]
+    fn wave13a2_r3_negated_container_soundness_shadow_and_dag_budget() {
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // R3-C1a: Flexible open record `{ .. }` (`UnboundField`) MUST classify
+        // as `Partial`, NOT `Full`, and `ty_pred_outcome` must report `(true, true)`.
+        let flex_rv = u.fresh_field_row_var();
+        let flex_rec = Ty::Record(FieldRow::Var(flex_rv));
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_negated_member_for_container(&flex_rec, TypePred::Record, 0, &mut steps),
+            NegContainerRelation::Partial
+        );
+        let neg_flex_rec = Ty::Neg(Box::new(flex_rec));
+        assert_eq!(
+            u.ty_pred_outcome(&neg_flex_rec, TypePred::Record),
+            (true, true)
+        );
+        assert_eq!(
+            u.narrow_ty_by_pred(&neg_flex_rec, TypePred::Record, false),
+            neg_flex_rec
+        );
+
+        // R3-C1b: Unbound `Ty::Var` carrying an empty `RecordConstraint` MUST
+        // classify as `Partial`, NOT `Full`, and `ty_pred_outcome` must report `(true, true)`.
+        let rc_var = u.fresh_record_var(crate::common::RecordConstraint::any());
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_negated_member_for_container(&rc_var, TypePred::Record, 0, &mut steps),
+            NegContainerRelation::Partial
+        );
+        assert_eq!(
+            u.classify_negated_member_for_container(&rc_var, TypePred::List, 0, &mut steps),
+            NegContainerRelation::Disjoint
+        );
+        let neg_rc_var = Ty::Neg(Box::new(rc_var));
+        assert_eq!(
+            u.ty_pred_outcome(&neg_rc_var, TypePred::Record),
+            (true, true)
+        );
+        assert_eq!(
+            u.narrow_ty_by_pred(&neg_rc_var, TypePred::Record, false),
+            neg_rc_var
+        );
+
+        // Positive control: a dynamic record row (explicitly registered in
+        // `dynamic_record_rows`) still classifies as `Full`.
+        let dyn_rec = Ty::Record(u.fresh_dynamic_record_row());
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_negated_member_for_container(&dyn_rec, TypePred::Record, 0, &mut steps),
+            NegContainerRelation::Full
+        );
+        let neg_dyn_rec = Ty::Neg(Box::new(dyn_rec));
+        assert_eq!(
+            u.ty_pred_outcome(&neg_dyn_rec, TypePred::Record),
+            (false, true)
+        );
+        assert_eq!(
+            u.narrow_ty_by_pred(&neg_dyn_rec, TypePred::Record, false),
+            Ty::Never
+        );
+
+        // R3-A-L1: User alias shadowing built-in name `Json` (`type Json = List[Int]`)
+        // MUST NOT fall through to the built-in disjoint list.
+        let json_qname = format!("Json{}user.1", crate::common::NOMINAL_PROVENANCE_SEP);
+        u.scopes.canonical_type_defs.insert(
+            json_qname.clone(),
+            TypeDef::Alias {
+                name: "Json".to_string(),
+                qualified_name: json_qname.clone(),
+                param_count: 0,
+                target: PortableTypeExpr::List(Box::new(PortableTypeExpr::Int)),
+            },
+        );
+        let user_json = Ty::Named(json_qname, Vec::new());
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_negated_member_for_container(&user_json, TypePred::List, 0, &mut steps),
+            NegContainerRelation::Partial
+        );
+        assert_eq!(u.ty_pred_outcome(&user_json, TypePred::List), (true, true));
+        // Unresolved built-in `Json` (lookup == None) remains disjoint from `List`.
+        let builtin_json = Ty::Named("Json".to_string(), Vec::new());
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_negated_member_for_container(&builtin_json, TypePred::List, 0, &mut steps),
+            NegContainerRelation::Disjoint
+        );
+
+        // R3-B-H2: Deep nested intersections (> 16) and branching DAGs (2^16 paths)
+        // must fail closed cleanly within the step budget without stack overflow.
+        let mut deep_neg = Ty::Neg(Box::new(Ty::Int));
+        for _ in 0..32 {
+            deep_neg = Ty::Intersection(vec![deep_neg]);
+        }
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert!(!u.is_pure_negation_ty(&deep_neg, 0, &mut steps));
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_pure_neg_for_container(&deep_neg, TypePred::List, 0, &mut steps),
+            NegContainerRelation::Partial
+        );
+
+        // Binary branching intersection of negations (depth 14 => 2^14 = 16384 leaves
+        // if unmetered) must trip `NEG_CONTAINER_STEP_LIMIT` and fail closed.
+        let mut dag_neg = Ty::Neg(Box::new(Ty::Int));
+        for _ in 0..14 {
+            dag_neg = Ty::Intersection(vec![dag_neg.clone(), dag_neg]);
+        }
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert!(!u.is_pure_negation_ty(&dag_neg, 0, &mut steps));
+        assert_eq!(steps, 0);
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_pure_neg_for_container(&dag_neg, TypePred::List, 0, &mut steps),
+            NegContainerRelation::Partial
+        );
+        assert_eq!(steps, 0);
+
+        // Binary branching union inside a negated member must also trip step limit.
+        let mut dag_union = Ty::Int;
+        for _ in 0..14 {
+            dag_union = Ty::Union(vec![dag_union.clone(), dag_union]);
+        }
+        let mut steps = NEG_CONTAINER_STEP_LIMIT;
+        assert_eq!(
+            u.classify_negated_member_for_container(&dag_union, TypePred::List, 0, &mut steps),
+            NegContainerRelation::Partial
+        );
+        assert_eq!(steps, 0);
     }
 }

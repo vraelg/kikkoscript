@@ -350,6 +350,28 @@ struct ParallelBudget {
     shared_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+const MAX_LAMBDA_MUT_CACHE_ENTRIES: usize = 256;
+const UNBUDGETED_MUT_SCAN_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+enum LambdaMutMask {
+    AllPure,
+    AllMut,
+    Mask(Arc<[bool]>),
+}
+
+type LambdaMutMaskEntry = (Weak<Lambda>, LambdaMutMask);
+
+/// Bounded per-fiber weak-keyed cache of static lambda mutability masks
+/// (`AllPure` / `AllMut` avoid slice allocations on pure or fail-closed
+/// lambdas). Keyed by live `Weak<Lambda>` pointer identity to prevent ABA
+/// collisions across freed lambdas.
+#[derive(Debug, Default)]
+struct LambdaMutCache {
+    locals: HashMap<usize, LambdaMutMaskEntry>,
+    captures: HashMap<usize, LambdaMutMaskEntry>,
+}
+
 /// A `Fiber` executes bytecode lambda closures.
 /// (That's a mouthful - think bytecode + some context).
 /// Fiber initialization overhead is tiny,
@@ -396,6 +418,9 @@ pub struct Fiber {
     /// Optional host-registered custom `.ii` tagged literal registry forwarded
     /// into `ii-parse` (`std.ii.parse`).
     ii_tags: Option<Arc<crate::ii::TagRegistry>>,
+    /// Lazily allocated bounded per-fiber cache of static `mutated_locals` and
+    /// `mutated_captures` masks for `Capture` and `Closure` upvalue tainting.
+    lambda_mut_cache: Option<Box<LambdaMutCache>>,
 }
 
 type GrammarLrCacheEntry = (
@@ -803,6 +828,7 @@ impl Fiber {
             grammar_lr_cache_bytes: 0,
             host_grammar_cache: None,
             ii_tags: None,
+            lambda_mut_cache: None,
         }
     }
 
@@ -2327,6 +2353,239 @@ impl Fiber {
         ))
     }
 
+    fn available_mut_scan_ops_budget(&self) -> (usize, bool) {
+        const UNBUDGETED_SCAN_CAP: usize = 250_000;
+        let Some(base_rem) = self.budgets.step_budget else {
+            return (UNBUDGETED_SCAN_CAP, false);
+        };
+        #[cfg(feature = "std")]
+        let rem = if let Some(shared) = self
+            .parallel
+            .as_deref()
+            .and_then(|p| p.shared_step_budget.as_ref())
+        {
+            base_rem.saturating_add(shared.load(std::sync::atomic::Ordering::Acquire))
+        } else {
+            base_rem
+        };
+        #[cfg(not(feature = "std"))]
+        let rem = base_rem;
+        (rem.saturating_mul(64).saturating_add(64), true)
+    }
+
+    fn insert_lambda_mut_cache_entry(
+        &mut self,
+        is_locals: bool,
+        lambda: &Arc<Lambda>,
+        stored: LambdaMutMask,
+    ) -> Result<(), Trace> {
+        let mut cache_bytes = core::mem::size_of::<(usize, LambdaMutMaskEntry)>();
+        if self.lambda_mut_cache.is_none() {
+            cache_bytes = cache_bytes.saturating_add(core::mem::size_of::<LambdaMutCache>());
+        }
+        if let LambdaMutMask::Mask(ref slice) = stored {
+            cache_bytes = cache_bytes
+                .saturating_add(slice.len().saturating_mul(core::mem::size_of::<bool>()))
+                .saturating_add(core::mem::size_of::<usize>().saturating_mul(2));
+        }
+        self.charge_bytes(cache_bytes)?;
+        let ptr = Arc::as_ptr(lambda) as usize;
+        let cache = self
+            .lambda_mut_cache
+            .get_or_insert_with(|| Box::new(LambdaMutCache::default()));
+        let map = if is_locals {
+            &mut cache.locals
+        } else {
+            &mut cache.captures
+        };
+        if map.len() >= MAX_LAMBDA_MUT_CACHE_ENTRIES {
+            map.retain(|_, (w, _)| w.strong_count() > 0);
+            if map.len() >= MAX_LAMBDA_MUT_CACHE_ENTRIES {
+                map.clear();
+            }
+        }
+        map.insert(ptr, (Arc::downgrade(lambda), stored));
+        Ok(())
+    }
+
+    fn is_current_local_mutated(&mut self, local_idx: usize) -> Result<bool, Trace> {
+        let ptr = Arc::as_ptr(&self.closure.lambda) as usize;
+        if let Some(cache) = self.lambda_mut_cache.as_deref() {
+            if let Some((weak, entry)) = cache.locals.get(&ptr) {
+                if weak.strong_count() > 0
+                    && core::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.closure.lambda))
+                {
+                    return Ok(match entry {
+                        LambdaMutMask::AllPure => false,
+                        LambdaMutMask::AllMut => true,
+                        LambdaMutMask::Mask(m) => m.get(local_idx).copied().unwrap_or(true),
+                    });
+                }
+            }
+        }
+        let (max_scan_ops, has_step_budget) = self.available_mut_scan_ops_budget();
+        let has_mem_budget = self.budgets.memory_budget.is_some();
+        let max_bytes = Some(
+            self.remaining_memory_budget()
+                .unwrap_or(UNBUDGETED_MUT_SCAN_MAX_BYTES),
+        );
+        let mut scan_ops = 0usize;
+        let scan_res = self.closure.lambda.mutated_locals_budgeted_with_mem(
+            &mut scan_ops,
+            max_scan_ops,
+            max_bytes,
+        );
+        self.charge_work_steps(scan_ops)?;
+        let mask = match scan_res {
+            Ok(mask) => mask,
+            Err(crate::common::lambda::MutScanBudgetErr::MemoryBudget) => {
+                if has_mem_budget {
+                    return Err(Trace::error(
+                        "Resource",
+                        "Memory budget exceeded during closure capture analysis",
+                        vec![self.current_span()],
+                    ));
+                }
+                let lam = Arc::clone(&self.closure.lambda);
+                self.insert_lambda_mut_cache_entry(true, &lam, LambdaMutMask::AllMut)?;
+                return Ok(true);
+            }
+            Err(crate::common::lambda::MutScanBudgetErr::StepBudget) => {
+                if has_step_budget {
+                    return Err(Trace::error(
+                        "Budget",
+                        "Fiber exceeded its configured instruction step budget during closure capture analysis",
+                        vec![self.current_span()],
+                    ));
+                }
+                let lam = Arc::clone(&self.closure.lambda);
+                self.insert_lambda_mut_cache_entry(true, &lam, LambdaMutMask::AllMut)?;
+                return Ok(true);
+            }
+        };
+        let is_mut = mask.get(local_idx).copied().unwrap_or(true);
+        let any_mut = mask.iter().any(|&b| b);
+        let stored = if !any_mut {
+            LambdaMutMask::AllPure
+        } else if mask.iter().all(|&b| b) {
+            LambdaMutMask::AllMut
+        } else {
+            LambdaMutMask::Mask(Arc::<[bool]>::from(mask))
+        };
+        let lam = Arc::clone(&self.closure.lambda);
+        self.insert_lambda_mut_cache_entry(true, &lam, stored)?;
+        Ok(is_mut)
+    }
+
+    fn mark_mutated_child_captures(
+        &mut self,
+        child_lambda: &Arc<Lambda>,
+        captures: &[Upvalue],
+    ) -> Result<(), Trace> {
+        let has_unmarked = captures.iter().any(|up| match up {
+            Upvalue::Strong(cell) => !cell.is_mutable(),
+            Upvalue::WeakGroup { group, .. } => {
+                group.upgrade().is_some_and(|g| !g.is_mutable())
+            }
+        });
+        if !has_unmarked {
+            return Ok(());
+        }
+        let mark_upvalue = |up: &Upvalue| match up {
+            Upvalue::Strong(cell) => cell.mark_mutable(),
+            Upvalue::WeakGroup { group, .. } => {
+                if let Some(strong) = group.upgrade() {
+                    strong.mark_mutable();
+                }
+            }
+        };
+        let ptr = Arc::as_ptr(child_lambda) as usize;
+        if let Some(cache) = self.lambda_mut_cache.as_deref() {
+            if let Some((weak, entry)) = cache.captures.get(&ptr) {
+                if weak.strong_count() > 0 && core::ptr::eq(weak.as_ptr(), Arc::as_ptr(child_lambda))
+                {
+                    match entry {
+                        LambdaMutMask::AllPure => {}
+                        LambdaMutMask::AllMut => {
+                            for up in captures {
+                                mark_upvalue(up);
+                            }
+                        }
+                        LambdaMutMask::Mask(mask) => {
+                            for (i, up) in captures.iter().enumerate() {
+                                if mask.get(i).copied().unwrap_or(true) {
+                                    mark_upvalue(up);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let (max_scan_ops, has_step_budget) = self.available_mut_scan_ops_budget();
+        let has_mem_budget = self.budgets.memory_budget.is_some();
+        let max_bytes = Some(
+            self.remaining_memory_budget()
+                .unwrap_or(UNBUDGETED_MUT_SCAN_MAX_BYTES),
+        );
+        let mut scan_ops = 0usize;
+        let scan_res = child_lambda.mutated_captures_budgeted_with_mem(
+            &mut scan_ops,
+            max_scan_ops,
+            max_bytes,
+        );
+        self.charge_work_steps(scan_ops)?;
+        let mask = match scan_res {
+            Ok(mask) => mask,
+            Err(crate::common::lambda::MutScanBudgetErr::MemoryBudget) => {
+                if has_mem_budget {
+                    return Err(Trace::error(
+                        "Resource",
+                        "Memory budget exceeded during closure capture analysis",
+                        vec![self.current_span()],
+                    ));
+                }
+                self.insert_lambda_mut_cache_entry(false, child_lambda, LambdaMutMask::AllMut)?;
+                for up in captures {
+                    mark_upvalue(up);
+                }
+                return Ok(());
+            }
+            Err(crate::common::lambda::MutScanBudgetErr::StepBudget) => {
+                if has_step_budget {
+                    return Err(Trace::error(
+                        "Budget",
+                        "Fiber exceeded its configured instruction step budget during closure capture analysis",
+                        vec![self.current_span()],
+                    ));
+                }
+                self.insert_lambda_mut_cache_entry(false, child_lambda, LambdaMutMask::AllMut)?;
+                for up in captures {
+                    mark_upvalue(up);
+                }
+                return Ok(());
+            }
+        };
+        let any_mut = mask.iter().any(|&b| b);
+        if any_mut {
+            for (i, up) in captures.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(true) {
+                    mark_upvalue(up);
+                }
+            }
+        }
+        let stored = if !any_mut {
+            LambdaMutMask::AllPure
+        } else if mask.iter().all(|&b| b) {
+            LambdaMutMask::AllMut
+        } else {
+            LambdaMutMask::Mask(Arc::<[bool]>::from(mask))
+        };
+        self.insert_lambda_mut_cache_entry(false, child_lambda, stored)?;
+        Ok(())
+    }
+
     /// Moves a local slot onto the heap (`Capture <local: u16>`).
     #[inline]
     fn capture(&mut self) -> Result<(), Trace> {
@@ -2336,6 +2595,20 @@ impl Fiber {
             .local_upvalue(index)
             .map_err(|()| self.bytecode_err("Capture local index out of bounds"))?;
         self.track_upvalue(&up, newly_allocated)?;
+        match up {
+            Upvalue::Strong(ref cell) => {
+                if !cell.is_mutable() && self.is_current_local_mutated(index)? {
+                    cell.mark_mutable();
+                }
+            }
+            Upvalue::WeakGroup { ref group, .. } => {
+                if let Some(strong) = group.upgrade() {
+                    if !strong.is_mutable() && self.is_current_local_mutated(index)? {
+                        strong.mark_mutable();
+                    }
+                }
+            }
+        }
         self.ip += 3;
         Ok(())
     }
@@ -2497,6 +2770,7 @@ impl Fiber {
 
         let mut closure = Closure::wrap(Arc::clone(&lambda));
 
+        let mut has_nonlocal = false;
         for captured in lambda.captures.iter() {
             let reference = match captured {
                 Captured::Local(local_idx) => {
@@ -2505,9 +2779,28 @@ impl Fiber {
                         .local_upvalue(*local_idx)
                         .map_err(|()| self.bytecode_err("Closure capture local out of bounds"))?;
                     self.track_upvalue(&up, newly_allocated)?;
+                    match up {
+                        Upvalue::Strong(ref cell) => {
+                            if !cell.is_mutable() && self.is_current_local_mutated(*local_idx)? {
+                                cell.mark_mutable();
+                            }
+                        }
+                        Upvalue::WeakGroup { ref group, .. } => {
+                            if let Some(strong) = group.upgrade() {
+                                if !strong.is_mutable()
+                                    && self.is_current_local_mutated(*local_idx)?
+                                {
+                                    strong.mark_mutable();
+                                }
+                            }
+                        }
+                    }
                     up
                 }
-                Captured::Nonlocal(upvalue) => self.capture_at(*upvalue)?.clone(),
+                Captured::Nonlocal(upvalue) => {
+                    has_nonlocal = true;
+                    self.capture_at(*upvalue)?.clone()
+                }
             };
             if let Upvalue::WeakGroup { ref group, .. } = reference {
                 if let Some(strong) = group.upgrade() {
@@ -2515,6 +2808,10 @@ impl Fiber {
                 }
             }
             closure.captures.push(reference)
+        }
+
+        if has_nonlocal {
+            self.mark_mutated_child_captures(&lambda, &closure.captures)?;
         }
 
         self.stack.push_data(Data::Closure(Box::new(closure)));

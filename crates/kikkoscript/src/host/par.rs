@@ -194,6 +194,7 @@ enum ParSafetyCheck {
     SharedMutOrCont,
     InputTooDeep,
     BudgetExceeded,
+    MemoryBudgetExceeded,
 }
 
 /// Returns the canonical heap deduplication identity for parallel safety scans.
@@ -345,13 +346,20 @@ fn check_par_safety(
     func: &Data,
     items: &[Data],
     step_budget: Option<usize>,
+    memory_budget: Option<usize>,
 ) -> (ParSafetyCheck, usize) {
     use crate::common::{Upvalue, sync::lock_unpoisoned};
 
     const MAX_VISITS: usize = 250_000;
+    const MAX_PAR_MUT_SCAN_BYTES: usize = 16 * 1024 * 1024;
     let max_scan_ops = step_budget
         .map(|b| b.saturating_mul(64).saturating_add(64))
         .unwrap_or(usize::MAX);
+    let mut_scan_max_bytes = Some(
+        memory_budget
+            .unwrap_or(MAX_PAR_MUT_SCAN_BYTES)
+            .min(MAX_PAR_MUT_SCAN_BYTES),
+    );
     let mut visited_heaps: HashSet<(u8, usize, usize)> = HashSet::new();
     let mut visited_cells: HashSet<usize> = HashSet::new();
     let mut visited_groups: HashSet<(usize, usize)> = HashSet::new();
@@ -485,16 +493,26 @@ fn check_par_safety(
                         if visited_lambdas.len() >= MAX_VISITS {
                             return (ParSafetyCheck::InputTooDeep, (scan_ops / 64).max(1));
                         }
-                        let mask = match c
-                            .lambda
-                            .mutated_captures_budgeted(&mut scan_ops, max_scan_ops)
-                        {
-                            Some(m) => m,
-                            None => {
+                        let mask = match c.lambda.mutated_captures_budgeted_with_mem(
+                            &mut scan_ops,
+                            max_scan_ops,
+                            mut_scan_max_bytes,
+                        ) {
+                            Ok(m) => m,
+                            Err(crate::common::lambda::MutScanBudgetErr::StepBudget) => {
                                 return (
                                     ParSafetyCheck::BudgetExceeded,
                                     step_budget.unwrap_or(1).max(1),
                                 );
+                            }
+                            Err(crate::common::lambda::MutScanBudgetErr::MemoryBudget) => {
+                                if memory_budget.is_some() {
+                                    return (
+                                        ParSafetyCheck::MemoryBudgetExceeded,
+                                        (scan_ops / 64).max(1),
+                                    );
+                                }
+                                return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
                             }
                         };
                         let m = mask.into_iter().any(|b| b);
@@ -545,9 +563,45 @@ fn check_par_safety(
                     }
                     match up {
                         Upvalue::Strong(cell) => {
+                            if cell.is_mutable() {
+                                return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
+                            }
                             let ptr = Arc::as_ptr(cell) as usize;
                             if visited_cells.insert(ptr) {
-                                if let Some(val) = lock_unpoisoned(&cell.slot).clone() {
+                                let Some(val) = lock_unpoisoned(&cell.slot).clone() else {
+                                    return (
+                                        ParSafetyCheck::SharedMutOrCont,
+                                        (scan_ops / 64).max(1),
+                                    );
+                                };
+                                if !is_shallow_primitive_only(
+                                    &val,
+                                    2,
+                                    &mut visited_heaps,
+                                    &mut scan_ops,
+                                    max_scan_ops,
+                                    MAX_VISITS,
+                                ) {
+                                    push_work_checked!(WorkItem::Owned(val));
+                                }
+                            }
+                        }
+                        Upvalue::WeakGroup { group, slot, .. } => {
+                            if let Some(strong) = group.upgrade() {
+                                if strong.is_mutable() {
+                                    return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
+                                }
+                                let ptr = Arc::as_ptr(&strong) as usize;
+                                if visited_groups.insert((ptr, *slot)) {
+                                    let Some(val) = lock_unpoisoned(&strong.slots)
+                                        .get(*slot)
+                                        .and_then(|o| o.clone())
+                                    else {
+                                        return (
+                                            ParSafetyCheck::SharedMutOrCont,
+                                            (scan_ops / 64).max(1),
+                                        );
+                                    };
                                     if !is_shallow_primitive_only(
                                         &val,
                                         2,
@@ -561,31 +615,12 @@ fn check_par_safety(
                                 }
                             }
                         }
-                        Upvalue::WeakGroup { group, slot, .. } => {
-                            if let Some(strong) = group.upgrade() {
-                                let ptr = Arc::as_ptr(&strong) as usize;
-                                if visited_groups.insert((ptr, *slot)) {
-                                    let val_opt = lock_unpoisoned(&strong.slots)
-                                        .get(*slot)
-                                        .and_then(|o| o.clone());
-                                    if let Some(val) = val_opt {
-                                        if !is_shallow_primitive_only(
-                                            &val,
-                                            2,
-                                            &mut visited_heaps,
-                                            &mut scan_ops,
-                                            max_scan_ops,
-                                            MAX_VISITS,
-                                        ) {
-                                            push_work_checked!(WorkItem::Owned(val));
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
                 for grp in &c.rec_groups {
+                    if grp.is_mutable() {
+                        return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
+                    }
                     scan_ops = scan_ops.saturating_add(1);
                     if scan_ops > max_scan_ops {
                         return (
@@ -611,18 +646,19 @@ fn check_par_safety(
                                     step_budget.unwrap_or(1).max(1),
                                 );
                             }
-                            if let Some(v) = opt_val {
-                                if visited_groups.len() >= MAX_VISITS
-                                    || slot_vals.len() >= MAX_VISITS
-                                {
-                                    return (
-                                        ParSafetyCheck::InputTooDeep,
-                                        (scan_ops / 64).max(1),
-                                    );
-                                }
-                                if visited_groups.insert((ptr, slot_idx)) {
-                                    slot_vals.push(v.clone());
-                                }
+                            let Some(v) = opt_val else {
+                                return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
+                            };
+                            if visited_groups.len() >= MAX_VISITS
+                                || slot_vals.len() >= MAX_VISITS
+                            {
+                                return (
+                                    ParSafetyCheck::InputTooDeep,
+                                    (scan_ops / 64).max(1),
+                                );
+                            }
+                            if visited_groups.insert((ptr, slot_idx)) {
+                                slot_vals.push(v.clone());
                             }
                         }
                     }
@@ -843,9 +879,6 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     ii_tags: Option<&Arc<crate::ii::TagRegistry>>,
     grammar_cache: Option<&Arc<crate::common::sync::Lock<crate::vm::fiber::HostGrammarCache>>>,
 ) -> (Result<Vec<R>, HostError>, usize, usize) {
-    if inputs.is_empty() {
-        return (Ok(Vec::new()), 0, 0);
-    }
     let serialized: Vec<Data> = inputs.into_iter().map(A::serialize).collect();
     let (res, used_steps, used_bytes) = run_par_call_data(
         func,
@@ -883,9 +916,6 @@ fn run_par_call_data(
 ) -> (Result<Vec<Data>, HostError>, usize, usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    if serialized.is_empty() {
-        return (Ok(Vec::new()), 0, 0);
-    }
     match func {
         Data::Closure(c) => {
             if let Err(err) = c
@@ -945,14 +975,15 @@ fn run_par_call_data(
         }
     }
 
-    let (safety_res, safety_steps) = check_par_safety(func, &serialized, step_budget);
+    let (safety_res, safety_steps) =
+        check_par_safety(func, &serialized, step_budget, memory_budget);
     match safety_res {
         ParSafetyCheck::Clean => {}
         ParSafetyCheck::SharedMutOrCont => {
             return (
                 Err(HostError::Runtime(Trace::error(
                     "Concurrency",
-                    "Cannot execute a closure or input that mutates a captured outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
+                    "Cannot execute a closure or input that captures or mutates a shared outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
                     vec![],
                 ))),
                 safety_steps,
@@ -981,6 +1012,21 @@ fn run_par_call_data(
                 0,
             );
         }
+        ParSafetyCheck::MemoryBudgetExceeded => {
+            return (
+                Err(HostError::Runtime(Trace::error(
+                    "Resource",
+                    "Parallel memory budget exceeded during closure safety scan",
+                    vec![],
+                ))),
+                safety_steps,
+                0,
+            );
+        }
+    }
+
+    if serialized.is_empty() {
+        return (Ok(Vec::new()), safety_steps, 0);
     }
 
     let remaining_after_safety = step_budget.map(|b| b.saturating_sub(safety_steps));
@@ -1351,7 +1397,7 @@ mod r2_h5_tests {
         // 1. Large `List<Int>` under `step_budget = Some(1)` must halt with BudgetExceeded
         //    instead of scanning all scalars unticked.
         let big_ints = Data::list((0..200_000i64).map(Data::Integer).collect());
-        let (chk_ints, steps_ints) = check_par_safety(&dummy_fn, &[big_ints], Some(1));
+        let (chk_ints, steps_ints) = check_par_safety(&dummy_fn, &[big_ints], Some(1), None);
         assert!(matches!(chk_ints, ParSafetyCheck::BudgetExceeded));
         assert!(steps_ints >= 1);
 
@@ -1359,14 +1405,14 @@ mod r2_h5_tests {
         //    `step_budget = Some(1)` must halt with BudgetExceeded before queueing.
         let inner = Data::list(vec![Data::Unit; 17]);
         let big_nested = Data::list(vec![inner.clone(); 50_000]);
-        let (chk_nested, steps_nested) = check_par_safety(&dummy_fn, &[big_nested], Some(1));
+        let (chk_nested, steps_nested) = check_par_safety(&dummy_fn, &[big_nested], Some(1), None);
         assert!(matches!(chk_nested, ParSafetyCheck::BudgetExceeded));
         assert!(steps_nested >= 1);
 
         // 3. Unbounded `step_budget = None` with > MAX_VISITS distinct compound items
         //    must bound `work.len()` and return `InputTooDeep` instead of unbounded OOM.
         let huge_nested = Data::list(vec![inner; 260_000]);
-        let (chk_oom, _) = check_par_safety(&dummy_fn, &[huge_nested], None);
+        let (chk_oom, _) = check_par_safety(&dummy_fn, &[huge_nested], None, None);
         assert!(matches!(chk_oom, ParSafetyCheck::InputTooDeep));
     }
 
@@ -1401,7 +1447,7 @@ mod r2_h5_tests {
         let big_lam_closure = Box::new(Closure::wrap(big_lam.clone()));
         let repeated_same = vec![Data::Closure(big_lam_closure); 16_384];
         let (chk_same_tight, steps_same_tight) =
-            check_par_safety(&Data::Unit, &repeated_same, Some(10));
+            check_par_safety(&Data::Unit, &repeated_same, Some(10), None);
         assert!(matches!(chk_same_tight, ParSafetyCheck::BudgetExceeded));
         assert!(steps_same_tight >= 1);
 
@@ -1409,7 +1455,7 @@ mod r2_h5_tests {
         //    must finish quickly as `Clean` because `visited_lambdas` caches
         //    `mutated_captures_budgeted` per `Arc<Lambda>` pointer instead of
         //    re-decoding 64 KiB bytecode 16,384 times.
-        let (chk_same_ok, _) = check_par_safety(&Data::Unit, &repeated_same, Some(50_000));
+        let (chk_same_ok, _) = check_par_safety(&Data::Unit, &repeated_same, Some(50_000), None);
         assert!(matches!(chk_same_ok, ParSafetyCheck::Clean));
 
         // 3. Closure mutating a capture via `SaveCap` must still be rejected as `SharedMutOrCont`.
@@ -1428,7 +1474,7 @@ mod r2_h5_tests {
             captures: vec![Captured::Local(0)],
         });
         let mut_closure = Data::Closure(Box::new(Closure::wrap(mut_lam)));
-        let (chk_mut, _) = check_par_safety(&mut_closure, &[Data::Integer(1)], Some(10_000));
+        let (chk_mut, _) = check_par_safety(&mut_closure, &[Data::Integer(1)], Some(10_000), None);
         assert!(matches!(chk_mut, ParSafetyCheck::SharedMutOrCont));
     }
 
@@ -1465,8 +1511,12 @@ mod r2_h5_tests {
         }
         let mut huge_cl = Closure::wrap(pure_lam.clone());
         huge_cl.rec_groups.push(huge_grp);
-        let (chk_tight, steps_tight) =
-            check_par_safety(&Data::Closure(Box::new(huge_cl)), &[Data::Unit], Some(1));
+        let (chk_tight, steps_tight) = check_par_safety(
+            &Data::Closure(Box::new(huge_cl)),
+            &[Data::Unit],
+            Some(1),
+            None,
+        );
         assert!(matches!(chk_tight, ParSafetyCheck::BudgetExceeded));
         assert!(steps_tight >= 1);
 
@@ -1483,7 +1533,7 @@ mod r2_h5_tests {
         cl_template.rec_groups.push(shared_grp);
         let many_closures = vec![Data::Closure(Box::new(cl_template)); 2_000];
         let (chk_linear, steps_linear) =
-            check_par_safety(&Data::Unit, &many_closures, Some(20_000));
+            check_par_safety(&Data::Unit, &many_closures, Some(20_000), None);
         assert!(matches!(chk_linear, ParSafetyCheck::Clean));
         assert!(
             steps_linear < 5_000,
@@ -1508,12 +1558,82 @@ mod r2_h5_tests {
             captures: vec![Captured::Local(0)],
         });
         let mut_grp = RecGroup::new(4);
+        {
+            let mut slots = lock_unpoisoned(&mut_grp.slots);
+            for slot in slots.iter_mut() {
+                *slot = Some(Data::Integer(0));
+            }
+        }
         RecGroup::store_stripped(&mut_grp, 2, Data::Closure(Box::new(Closure::wrap(mut_lam))));
         let mut holder = Closure::wrap(pure_lam);
         holder.rec_groups.push(mut_grp);
-        let (chk_mut, _) =
-            check_par_safety(&Data::Closure(Box::new(holder)), &[Data::Unit], Some(10_000));
+        let (chk_mut, _) = check_par_safety(
+            &Data::Closure(Box::new(holder)),
+            &[Data::Unit],
+            Some(10_000),
+            None,
+        );
         assert!(matches!(chk_mut, ParSafetyCheck::SharedMutOrCont));
+    }
+
+    #[test]
+    fn r2_b_l2_rec_group_none_slot_and_par_mut_scan_memory_budget() {
+        use crate::common::{
+            lambda::{Captured, Lambda},
+            opcode::Opcode,
+            sync::lock_unpoisoned,
+            RecGroup,
+        };
+
+        let mut pure_code = Vec::new();
+        pure_code.push(Opcode::Con as u8);
+        pure_code.extend_from_slice(&0u16.to_le_bytes());
+        pure_code.push(Opcode::Return as u8);
+        let pure_lam = Arc::new(Lambda {
+            decls: 0,
+            arity: 1,
+            code: pure_code.clone(),
+            spans: Vec::new(),
+            constants: vec![Data::Unit],
+            captures: Vec::new(),
+        });
+
+        // 1. Uninitialized `None` slot inside `c.rec_groups` must be rejected as
+        //    `SharedMutOrCont` even when all populated slots hold pure values.
+        let uninit_grp = RecGroup::new(2);
+        {
+            let mut slots = lock_unpoisoned(&uninit_grp.slots);
+            slots[0] = Some(Data::Integer(1));
+            // slots[1] intentionally remains `None`
+        }
+        let mut uninit_holder = Closure::wrap(pure_lam.clone());
+        uninit_holder.rec_groups.push(uninit_grp);
+        let (chk_none, _) = check_par_safety(
+            &Data::Closure(Box::new(uninit_holder)),
+            &[Data::Unit],
+            Some(10_000),
+            None,
+        );
+        assert_eq!(chk_none, ParSafetyCheck::SharedMutOrCont);
+
+        // 2. Closure whose `mutated_captures_budgeted_with_mem` transient buffer
+        //    exceeds `memory_budget` must fail closed with `MemoryBudgetExceeded`.
+        let many_caps_lam = Arc::new(Lambda {
+            decls: 0,
+            arity: 1,
+            code: pure_code,
+            spans: Vec::new(),
+            constants: vec![Data::Unit],
+            captures: vec![Captured::Local(0); 2048],
+        });
+        let many_caps_cl = Data::Closure(Box::new(Closure::wrap(many_caps_lam)));
+        let (chk_mem, _) = check_par_safety(
+            &many_caps_cl,
+            &[Data::Unit],
+            Some(100_000),
+            Some(64),
+        );
+        assert_eq!(chk_mem, ParSafetyCheck::MemoryBudgetExceeded);
     }
 
     #[test]
@@ -1611,13 +1731,14 @@ mod r2_h5_tests {
         //    impure handles outside the visible slice window.
         let impure = Data::HostFn(HostFnHandle::new_impure("impure", Ok));
         let owned_unsafe = Data::List(ListSlice::new(vec![impure.clone(), Data::Integer(1)]));
-        let (chk_owned, _) = check_par_safety(&Data::Unit, &[owned_unsafe], Some(10_000));
+        let (chk_owned, _) = check_par_safety(&Data::Unit, &[owned_unsafe], Some(10_000), None);
         assert_eq!(chk_owned, ParSafetyCheck::SharedMutOrCont);
 
         // Shallow backing (len 3 <= 16): visible slice `[1]` hides `impure` at index 0.
         let shallow_backing = ListSlice::new(vec![impure.clone(), Data::Integer(1), Data::Integer(2)]);
         let shallow_small = Data::List(shallow_backing.slice_with_alloc(1, 2).0);
-        let (chk_shallow_small, _) = check_par_safety(&Data::Unit, &[shallow_small], Some(10_000));
+        let (chk_shallow_small, _) =
+            check_par_safety(&Data::Unit, &[shallow_small], Some(10_000), None);
         assert_eq!(chk_shallow_small, ParSafetyCheck::SharedMutOrCont);
 
         // Wide backing (len 32 > 16): visible slice `[1..30]` hides `impure` at index 0.
@@ -1626,9 +1747,11 @@ mod r2_h5_tests {
         let wide_backing = ListSlice::new(wide_elems);
         let wide_small = Data::List(wide_backing.slice_with_alloc(1, 30).0);
         let wide_large = Data::List(wide_backing.slice_large_for_test(1, 5));
-        let (chk_wide_small, _) = check_par_safety(&Data::Unit, &[wide_small], Some(10_000));
+        let (chk_wide_small, _) =
+            check_par_safety(&Data::Unit, &[wide_small], Some(10_000), None);
         assert_eq!(chk_wide_small, ParSafetyCheck::SharedMutOrCont);
-        let (chk_wide_large, _) = check_par_safety(&Data::Unit, &[wide_large], Some(10_000));
+        let (chk_wide_large, _) =
+            check_par_safety(&Data::Unit, &[wide_large], Some(10_000), None);
         assert_eq!(chk_wide_large, ParSafetyCheck::SharedMutOrCont);
 
         // 5. Many overlapping clean slices over one 2,000-element backing deduplicate
@@ -1637,7 +1760,8 @@ mod r2_h5_tests {
         let overlapping: Vec<Data> = (0..500)
             .map(|i| Data::List(clean_backing.slice_with_alloc(i, 1_500 + i).0))
             .collect();
-        let (chk_clean, steps_clean) = check_par_safety(&Data::Unit, &overlapping, Some(10_000));
+        let (chk_clean, steps_clean) =
+            check_par_safety(&Data::Unit, &overlapping, Some(10_000), None);
         assert_eq!(chk_clean, ParSafetyCheck::Clean);
         assert!(
             steps_clean < 200,

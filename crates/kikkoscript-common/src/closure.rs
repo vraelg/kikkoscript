@@ -3,7 +3,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use crate::{
     data::Data,
@@ -19,6 +19,7 @@ static NEXT_REC_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct UpvalueCell {
     id: u64,
+    mutable: AtomicBool,
     #[doc(hidden)]
     pub slot: Lock<Option<Data>>,
 }
@@ -27,6 +28,7 @@ impl UpvalueCell {
     pub fn new(initial: Option<Data>) -> Arc<Self> {
         Arc::new(UpvalueCell {
             id: NEXT_UPVALUE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            mutable: AtomicBool::new(false),
             slot: Lock::new(initial),
         })
     }
@@ -34,6 +36,20 @@ impl UpvalueCell {
     #[inline]
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Returns `true` if this capture cell has been marked mutable via static
+    /// bytecode analysis or runtime overwrite/mutation.
+    #[inline]
+    pub fn is_mutable(&self) -> bool {
+        self.mutable.load(AtomicOrdering::Acquire)
+    }
+
+    /// Permanently marks this capture cell as mutable so parallel safety checks
+    /// reject any read-only `LoadCap` closure aliasing it.
+    #[inline]
+    pub fn mark_mutable(&self) {
+        self.mutable.store(true, AtomicOrdering::Release);
     }
 }
 
@@ -49,6 +65,7 @@ impl UpvalueCell {
 #[derive(Debug)]
 pub struct RecGroup {
     id: u64,
+    mutable: AtomicBool,
     #[doc(hidden)]
     pub slots: Lock<Vec<Option<Data>>>,
 }
@@ -57,6 +74,7 @@ impl RecGroup {
     pub fn new(size: usize) -> Arc<RecGroup> {
         Arc::new(RecGroup {
             id: NEXT_REC_GROUP_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            mutable: AtomicBool::new(false),
             slots: Lock::new(vec![None; size]),
         })
     }
@@ -64,6 +82,20 @@ impl RecGroup {
     #[inline]
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Returns `true` if any slot of this recursive group has been marked
+    /// mutable via static bytecode analysis or runtime overwrite/mutation.
+    #[inline]
+    pub fn is_mutable(&self) -> bool {
+        self.mutable.load(AtomicOrdering::Acquire)
+    }
+
+    /// Permanently marks this recursive group as mutable so parallel safety
+    /// checks reject any closure aliasing it.
+    #[inline]
+    pub fn mark_mutable(&self) {
+        self.mutable.store(true, AtomicOrdering::Release);
     }
 
     /// Stores `data` into `slot`, recursively stripping any strong reference
@@ -80,6 +112,9 @@ impl RecGroup {
         let old = {
             let mut guard = lock_unpoisoned(&self_arc.slots);
             if let Some(entry) = guard.get_mut(slot) {
+                if entry.is_some() {
+                    self_arc.mark_mutable();
+                }
                 entry.replace(data)
             } else {
                 None
@@ -458,12 +493,18 @@ impl Upvalue {
     pub fn take_for_update(&self) -> Option<Data> {
         match self {
             Upvalue::Strong(cell) => {
+                cell.mark_mutable();
                 let mut guard = lock_unpoisoned(&cell.slot);
                 let prev = guard.take()?;
                 *guard = Some(Data::Unit);
                 Some(prev)
             }
-            Upvalue::WeakGroup { .. } => self.load(),
+            Upvalue::WeakGroup { group, .. } => {
+                if let Some(strong) = group.upgrade() {
+                    strong.mark_mutable();
+                }
+                self.load()
+            }
         }
     }
 
@@ -472,6 +513,7 @@ impl Upvalue {
     pub fn store(&self, data: Data) {
         match self {
             Upvalue::Strong(cell) => {
+                cell.mark_mutable();
                 let old = {
                     let mut guard = lock_unpoisoned(&cell.slot);
                     guard.replace(data)
@@ -480,6 +522,7 @@ impl Upvalue {
             }
             Upvalue::WeakGroup { group, slot, .. } => {
                 if let Some(strong) = group.upgrade() {
+                    strong.mark_mutable();
                     RecGroup::store_stripped(&strong, *slot, data);
                 }
             }
@@ -776,5 +819,29 @@ mod tests {
         assert_eq!(group_weak.strong_count(), 0);
         assert_eq!(w1.strong_count(), 0);
         assert_eq!(w2.strong_count(), 0);
+    }
+
+    #[test]
+    fn high3b_upvalue_cell_mutable_flag_and_mutations() {
+        let cell = UpvalueCell::new(Some(Data::Integer(1)));
+        assert!(!cell.is_mutable());
+        let up = Upvalue::Strong(Arc::clone(&cell));
+        assert_eq!(up.load(), Some(Data::Integer(1)));
+        assert!(!cell.is_mutable());
+
+        up.store(Data::Integer(2));
+        assert!(cell.is_mutable());
+        assert_eq!(up.load(), Some(Data::Integer(2)));
+
+        let cell2 = UpvalueCell::new(Some(Data::Integer(10)));
+        assert!(!cell2.is_mutable());
+        let up2 = Upvalue::Strong(Arc::clone(&cell2));
+        assert_eq!(up2.take_for_update(), Some(Data::Integer(10)));
+        assert!(cell2.is_mutable());
+
+        let cell3 = UpvalueCell::new(None);
+        assert!(!cell3.is_mutable());
+        cell3.mark_mutable();
+        assert!(cell3.is_mutable());
     }
 }

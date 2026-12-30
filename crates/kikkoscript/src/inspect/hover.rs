@@ -210,7 +210,12 @@ fn push_symbol_hover(
     let max_sig_bytes = hovers.max_entry_bytes;
     let detail = if let Some(scheme) = schemes.get(&sym) {
         if scheme.ty_vars.is_empty() && scheme.trait_bounds.is_empty() {
-            if let Some(narrowed) = index.side_table.expr_types.get(&span.key()) {
+            if let Some(narrowed) = index.side_table.expr_types.get(&span.key()).filter(|ty| {
+                !matches!(
+                    ty,
+                    Ty::Named(qn, _) if qn == crate::compiler::unify::STD_MAP_PATH_MODULE_TY_NAME
+                )
+            }) {
                 format_user_scheme_capped(&Scheme::mono(narrowed.clone()), max_sig_bytes)
             } else {
                 hovers.format_cached_scheme(sym, scheme)

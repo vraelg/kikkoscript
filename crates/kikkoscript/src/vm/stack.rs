@@ -421,7 +421,15 @@ impl Stack {
 
         let replacement = match slot {
             Slot::Ref(ref cell) => {
-                *lock_unpoisoned(&cell.slot) = Some(self.pop_data());
+                let val = self.pop_data();
+                let old = {
+                    let mut guard = lock_unpoisoned(&cell.slot);
+                    if guard.is_some() {
+                        cell.mark_mutable();
+                    }
+                    guard.replace(val)
+                };
+                drop(old);
                 slot
             }
             Slot::RecSlot {

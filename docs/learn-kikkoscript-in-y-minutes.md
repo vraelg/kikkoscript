@@ -728,8 +728,11 @@ type Zip = String where /^ \d ** 5 $/
 
 recovered = do
     on-raise err do
-        | :std/contract-failed (Contract-Fail { contract, .. }) ->
-            err.restart :use-value (if contract == 'Zip' do '00000' else '' end)
+        | :std/contract-failed info if is-record info ->
+            err.restart :use-value (match map-get 'contract' (record-to-map info) do
+                | Some 'Zip' -> '00000'
+                | _          -> ''
+            end)
     end
     z :: Zip = 'not-a-zip'
     z
@@ -903,7 +906,7 @@ or invokes a restart:
 parse-port :: String -> Int can raise :net/invalid-port
 parse-port = raw -> do
     on-restart do
-        | :use-value fallback -> fallback
+        | :use-value fallback -> if is-int fallback do fallback else -1 end
         | :skip               -> -1
     end
     match parse-int raw do
@@ -936,7 +939,7 @@ assert-eq ((-> first []) |> with-default 99) 99
 mut log = []
 caught = do
     on-raise do
-        | :demo/stop msg -> msg
+        | :demo/stop msg -> if is-string msg do msg else '' end
     end
     defer do log := [..log, 'outer'] end
     inner = -> do
@@ -1132,7 +1135,7 @@ pub fn eval_policy(script: &str, strict_prod: bool) -> Result<ServiceSpec, kikko
             Ok(ResumeSignal::Value(Data::Unit))
         })
         // Rust host crate hooks directly into KikkoScript's condition & restart protocol:
-        // when a `where` contract or `first []` raises a condition offering `:use-value`,
+        // when a scalar `where` contract raises a condition offering `:use-value`,
         // dev mode patches the port in place without unwinding the script; prod aborts.
         .on_condition(move |eff| {
             if !strict_prod && eff.restarts().iter().any(|r| r == "use-value") {

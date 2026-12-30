@@ -240,7 +240,11 @@ caught-too-large = handle (do
     _ = trace-opts small-bytes Paren-G "top" deep
     false
 end) with do
-    | raise :std/grammar-error info -> str-contains info.message "max_bytes"
+    | raise :std/grammar-error info if is-record info ->
+        match map-get "message" (record-to-map info) do
+            | Some message if is-string message -> str-contains message "max_bytes"
+            | _                                 -> false
+        end
 end
 assert caught-too-large
 

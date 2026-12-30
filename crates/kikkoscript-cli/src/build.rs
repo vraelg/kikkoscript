@@ -3482,5 +3482,33 @@ path = "src/bin/defaulted.kk"
             BuildMode::Standalone,
         )
         .is_ok());
+
+        // User's own entry binary with top-level `mut` builds cleanly under both
+        // default `cli` and `--profile pure` profiles (no spurious `Module-Mut` error).
+        let entry_mut = Module::from_parts(
+            kikkoscript::Source::named(
+                "mut n = 0\nn := n + 41\nn + 1\n",
+                "main.kk",
+            ),
+            Vec::new(),
+        );
+        let opts = BuildOpts {
+            mode: BuildMode::Standalone,
+            no_cache: true,
+            ..BuildOpts::default()
+        };
+        for profile in [BuildProfile::Cli, BuildProfile::Pure] {
+            let caps = BuildCapabilities::for_profile(profile);
+            compile_module_with_optional_cache(
+                &entry_mut,
+                Edition::E2026,
+                true,
+                false,
+                &caps,
+                &opts,
+                None,
+            )
+            .expect("app entry binary with top-level mut must compile cleanly");
+        }
     }
 }

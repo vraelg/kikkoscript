@@ -411,7 +411,7 @@ mut boom-cap = None
 mut boom-path = ""
 caught-boom = do
     on-raise do
-        | :app/boom msg -> msg
+        | :app/boom msg -> if is-string msg do msg else "" end
     end
     _ = with-temp-dir "boom" (tmp -> do
         boom-path := tmp.path

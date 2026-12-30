@@ -1411,10 +1411,20 @@ impl Hoister {
     }
 
     /// Walks the LHS pattern of an explicit mutation (`pattern := expr`),
-    /// verifying that every bound target resolves to an existing `mut` binding.
+    /// verifying that every bound target resolves to an existing `mut` binding
+    /// and that no target variable appears more than once in the same pattern.
     fn walk_mut_pattern(
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
+    ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
+        let mut seen = BTreeSet::new();
+        self.walk_mut_pattern_inner(pattern, &mut seen)
+    }
+
+    fn walk_mut_pattern_inner(
+        &mut self,
+        pattern: Spanned<Pattern<SharedSymbol>>,
+        seen: &mut BTreeSet<UniqueSymbol>,
     ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
         use crate::construct::tree::PatternParts;
         let span = pattern.span;
@@ -1424,6 +1434,15 @@ impl Hoister {
                 let name = self.shared_name(shared).unwrap_or("variable").to_string();
                 match self.try_resolve(shared) {
                     Some(unique) if self.mutable_symbols.contains(&unique) => {
+                        if !seen.insert(unique) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Duplicate target variable `{}` in compound reassignment pattern",
+                                    name
+                                ),
+                                &span,
+                            ));
+                        }
                         Pattern::Symbol(unique)
                     }
                     Some(_) => {
@@ -1448,20 +1467,20 @@ impl Hoister {
             }
             PatternParts::Lit(l) => Pattern::Lit(l),
             PatternParts::Label(name, p) => {
-                Pattern::Label(name, Box::new(self.walk_mut_pattern(*p)?))
+                Pattern::Label(name, Box::new(self.walk_mut_pattern_inner(*p, seen)?))
             }
             PatternParts::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
-                    .map(|c| self.walk_mut_pattern(c))
+                    .map(|c| self.walk_mut_pattern_inner(c, seen))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
             PatternParts::List { head, rest } => Pattern::List {
                 head: head
                     .into_iter()
-                    .map(|c| self.walk_mut_pattern(c))
+                    .map(|c| self.walk_mut_pattern_inner(c, seen))
                     .collect::<Result<Vec<_>, _>>()?,
                 rest: match rest {
-                    Some(r) => Some(Box::new(self.walk_mut_pattern(*r)?)),
+                    Some(r) => Some(Box::new(self.walk_mut_pattern_inner(*r, seen)?)),
                     None => None,
                 },
             },
@@ -1469,18 +1488,29 @@ impl Hoister {
                 name,
                 fields: fields
                     .into_iter()
-                    .map(|(k, p)| Ok((k, self.walk_mut_pattern(p)?)))
+                    .map(|(k, p)| Ok((k, self.walk_mut_pattern_inner(p, seen)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
                 open,
             },
             PatternParts::Typed(inner, ty) => {
-                Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
+                Pattern::Typed(Box::new(self.walk_mut_pattern_inner(*inner, seen)?), ty)
             }
             PatternParts::As(alias, inner) => {
                 let shared = alias.item;
                 let name = self.shared_name(shared).unwrap_or("variable").to_string();
                 let bound = match self.try_resolve(shared) {
-                    Some(unique) if self.mutable_symbols.contains(&unique) => unique,
+                    Some(unique) if self.mutable_symbols.contains(&unique) => {
+                        if !seen.insert(unique) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Duplicate target variable `{}` in compound reassignment pattern",
+                                    name
+                                ),
+                                &alias.span,
+                            ));
+                        }
+                        unique
+                    }
                     Some(_) => {
                         return Err(Syntax::error(
                             &format!(
@@ -1502,7 +1532,7 @@ impl Hoister {
                 };
                 Pattern::As(
                     Spanned::new(bound, alias.span),
-                    Box::new(self.walk_mut_pattern(*inner)?),
+                    Box::new(self.walk_mut_pattern_inner(*inner, seen)?),
                 )
             }
             PatternParts::Or(_) => {

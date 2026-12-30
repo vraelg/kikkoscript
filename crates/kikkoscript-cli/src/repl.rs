@@ -427,12 +427,20 @@ mod tests {
         let mut session = ReplSession::new(false, false).unwrap();
         let mut out = Vec::new();
 
-        // Define a session binding `fallback = 40` and trigger prelude `first []`
-        // (which signals `:std/empty-list` offering the `:use-value` restart).
+        // Define a session binding `fallback = 40` and a guarded `:use-value` restart helper.
         assert_eq!(session.eval("fallback = 40", &mut out).unwrap(), None);
+        assert_eq!(
+            session
+                .eval(
+                    "fetch = _ -> restart (raise :repl/missing ()) with do | :use-value v -> if is-int v do v else 0 end end",
+                    &mut out,
+                )
+                .unwrap(),
+            None
+        );
 
         let recovered = session
-            .eval_interactive("first [] + 2", &mut out, |eff, snap| {
+            .eval_interactive("fetch () + 2", &mut out, |eff, snap| {
                 assert_eq!(eff.restarts(), &["use-value".to_string()]);
                 // Simulate the user typing `0 fallback` at the `restart>` prompt.
                 parse_restart_choice("0 fallback", eff.restarts(), snap).unwrap()
@@ -441,7 +449,7 @@ mod tests {
         assert_eq!(recovered, Some(Data::Integer(42)));
 
         // Simulate user choosing `a` (abort) -> returns clean error, session intact.
-        let aborted = session.eval_interactive("first []", &mut out, |eff, snap| {
+        let aborted = session.eval_interactive("fetch ()", &mut out, |eff, snap| {
             parse_restart_choice("a", eff.restarts(), snap).unwrap()
         });
         assert!(aborted.is_err());

@@ -176,7 +176,7 @@ fn valid_kk_program_strategy() -> impl Strategy<Value = String> {
                      {ind}  if v < 0 do raise (:err/neg, v) else v + {a} end\n\
                      {ind}end with k do\n\
                      {ind}  | Ask () -> k.resume ({b})\n\
-                     {ind}  | raise (:err/neg, n) -> k.resume (0 - n)\n\
+                     {ind}  | raise (:err/neg, n) -> if is-int n do 0 - n else 0 end\n\
                      {ind}end\n\
                      {ind}(res, acc)\n"
                 )),
@@ -8083,12 +8083,14 @@ _ = v
     );
 
     // 3. 4-way `m0..m12` DAG with a leaf boundary contract `type Pos = Int where ...` (deduped O(k) rebind + runtime check).
+    //    Each immutable `mod` pins monomorphic DAG sharing via a local `mut _pin = 0` (`is_pure_init = false`)
+    //    while staying registered as a first-class module binding for `use m12...{ Pos }`.
     let mut c2_contract_src = String::from(
-        "mut m0 = mod do\n    @pub { Pos, v }\n    type Pos = Int where n -> n > 0\n    v = 7\nend\n",
+        "m0 = mod do\n    @pub { Pos, v }\n    mut _pin = 0\n    type Pos = Int where n -> n > 0\n    v = 7\nend\n",
     );
     for k in 0..12 {
         c2_contract_src.push_str(&format!(
-            "mut m{} = mod do\n    @pub {{ a, b, c, d }}\n    mut a = m{}\n    mut b = m{}\n    mut c = m{}\n    mut d = m{}\nend\n",
+            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    mut _pin = 0\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1,
             k,
             k,

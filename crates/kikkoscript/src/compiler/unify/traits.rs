@@ -34,6 +34,7 @@ struct ReduceCtx<'a> {
     allow_abstract: bool,
     allow_existing_abstract: bool,
     abstracted: &'a mut Vec<(TraitBound, UniqueSymbol)>,
+    used_abstracted: bool,
 }
 
 /// Escape-sink propagation level returned by [`Unifier::solve_constraint`] and
@@ -132,6 +133,89 @@ pub enum ContractKind {
     Regex,
 }
 
+/// Ground scalar base type of a `where` boundary contract that the VM can
+/// verify soundly at runtime before re-checking a `:use-value` restart payload.
+/// Non-scalar base types (functions, records, opaque records, ADTs, lists,
+/// maps, sets, tuples, generics, unions) map to `None` and emit a direct
+/// non-restartable `:std/contract-failed` raise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractScalarKind {
+    Unit,
+    Int,
+    Float,
+    Rat,
+    Bool,
+    String,
+    Keyword,
+    Bytes,
+}
+
+impl ContractScalarKind {
+    pub fn predicate_builtin(self) -> crate::common::Builtin {
+        match self {
+            Self::Unit => crate::common::Builtin::IsUnit,
+            Self::Int => crate::common::Builtin::IsInt,
+            Self::Float => crate::common::Builtin::IsFloat,
+            Self::Rat => crate::common::Builtin::IsRat,
+            Self::Bool => crate::common::Builtin::IsBool,
+            Self::String => crate::common::Builtin::IsString,
+            Self::Keyword => crate::common::Builtin::IsKeyword,
+            Self::Bytes => crate::common::Builtin::IsBytes,
+        }
+    }
+}
+
+/// One boundary contract check entry recorded by the typechecker for
+/// elaboration into runtime verification code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractCheck {
+    pub name: String,
+    pub qualified_name: String,
+    pub access: DictAccess,
+    pub scalar_kind: Option<ContractScalarKind>,
+}
+
+/// Normalizes a contract check chain so `:use-value` restart eligibility is
+/// uniform across the entire chain: unless every entry agrees on the exact
+/// same `Some(kind)`, clears `scalar_kind` to `None` on every entry.
+pub(crate) fn normalize_chain_scalar_kinds(checks: &mut [ContractCheck]) {
+    let uniform = checks
+        .first()
+        .and_then(|c| c.scalar_kind)
+        .filter(|&k| checks.iter().all(|c| c.scalar_kind == Some(k)));
+    if uniform.is_none() {
+        for c in checks.iter_mut() {
+            c.scalar_kind = None;
+        }
+    }
+}
+
+/// Merges `src` into `dst` preserving prefix order, deduplicating by canonical
+/// `qualified_name` (so distinct same-named contracts from different modules
+/// never collide), and normalizing `scalar_kind` across the full combined chain.
+pub(crate) fn merge_contract_check_chains(
+    dst: &mut Vec<ContractCheck>,
+    src: &[ContractCheck],
+    update_access: bool,
+) {
+    for c in src {
+        if let Some(prev) = dst
+            .iter_mut()
+            .find(|e| e.qualified_name == c.qualified_name)
+        {
+            if update_access {
+                prev.access = c.access.clone();
+            }
+            if prev.scalar_kind != c.scalar_kind {
+                prev.scalar_kind = None;
+            }
+        } else {
+            dst.push(c.clone());
+        }
+    }
+    normalize_chain_scalar_kinds(dst);
+}
+
 /// Full compile-time dictionary and boundary-contract elaboration plan emitted
 /// by [`Unifier`] and consumed by [`crate::compiler::elaborate`].
 #[derive(Debug, Clone, Default)]
@@ -162,17 +246,22 @@ pub struct TraitPlan {
     /// Maps a boundary contract declaration's `check_sym` to its [`ContractKind`].
     pub contract_defs: HashMap<UniqueSymbol, ContractKind>,
     /// Maps `span.key()` of a `Base::TypeAscribe` node to its boundary checks.
-    pub contract_ascribe_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_ascribe_sites: HashMap<crate::common::SpanKey, Vec<ContractCheck>>,
     /// Maps `pat.span.key()` of a `Base::Assign` node to RHS boundary checks.
-    pub contract_assign_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_assign_sites: HashMap<crate::common::SpanKey, Vec<ContractCheck>>,
+    /// Maps `pat.span.key()` of a compound-pattern `Base::Assign` node to
+    /// per-symbol boundary checks so checks run on temporary bindings before
+    /// committing any target cells and never retro-inject into earlier sites.
+    pub contract_compound_assign_sites:
+        HashMap<crate::common::SpanKey, Vec<(UniqueSymbol, Vec<ContractCheck>)>>,
     /// Maps `span.key()` of a `Base::Call(Label, arg)` ADT constructor site to arg boundary checks.
-    pub contract_ctor_arg_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_ctor_arg_sites: HashMap<crate::common::SpanKey, Vec<ContractCheck>>,
     /// Maps `span.key()` of a first-class `Base::Label` ADT constructor value to arg boundary checks.
-    pub contract_ctor_fn_sites: HashMap<crate::common::SpanKey, (String, Vec<(String, DictAccess)>)>,
+    pub contract_ctor_fn_sites: HashMap<crate::common::SpanKey, (String, Vec<ContractCheck>)>,
     /// Maps `span.key()` of an `SST::ScopedLambda` node to return-value boundary checks.
-    pub contract_return_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_return_sites: HashMap<crate::common::SpanKey, Vec<ContractCheck>>,
     /// Maps a bound parameter or pattern `UniqueSymbol` to its entry boundary checks.
-    pub contract_param_checks: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+    pub contract_param_checks: HashMap<UniqueSymbol, Vec<ContractCheck>>,
     /// Maps `span.key()` of a `lhs ~~ rhs` smartmatch expression dispatched through
     /// the static `Accepts` trait to its resolved dictionary expression.
     pub smartmatch_sites: HashMap<crate::common::SpanKey, DictExpr>,
@@ -202,6 +291,7 @@ impl TraitPlan {
             && self.contract_defs.is_empty()
             && self.contract_ascribe_sites.is_empty()
             && self.contract_assign_sites.is_empty()
+            && self.contract_compound_assign_sites.is_empty()
             && self.contract_ctor_arg_sites.is_empty()
             && self.contract_ctor_fn_sites.is_empty()
             && self.contract_return_sites.is_empty()
@@ -2081,7 +2171,7 @@ impl Unifier {
                 }
                 self.finalize_unresolved_tuple_indices(&unresolved_local_ti)?;
                 for wc in wanted {
-                    let target = self.resolve_ty(&wc.ty);
+                    let target = self.resolve_ty_metered(&wc.ty, &wc.span)?;
                     if let Some((dict, uses_sink)) = self.solve_constraint(
                         &wc.trait_name,
                         &target,
@@ -2203,20 +2293,305 @@ impl Unifier {
         Ok(())
     }
 
+    fn refresh_gen_sets(
+        &mut self,
+        gen_ty_ids: &mut Vec<TyVarId>,
+        gen_row_ids: &mut Vec<RowVarId>,
+        outer_level: usize,
+        span: &Span,
+    ) -> Result<(HashSet<TyVarId>, HashSet<RowVarId>), Syntax> {
+        let cost = 1usize
+            .saturating_add(gen_ty_ids.len())
+            .saturating_add(gen_row_ids.len());
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(cost);
+        if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while refreshing generalized variables",
+                span,
+            ));
+        }
+        let mut new_ty_ids = Vec::with_capacity(gen_ty_ids.len());
+        let mut gen_set = HashSet::new();
+        let mut extra_row_ids: Vec<RowVarId> = Vec::new();
+        for &id in gen_ty_ids.iter() {
+            if let Some(root) = self.prune_ty_var_id(id) {
+                if matches!(
+                    self.arena.ty_vars.get(root.0),
+                    Some(super::TyVarState::Unbound { level, .. }) if *level > outer_level
+                ) && gen_set.insert(root)
+                {
+                    new_ty_ids.push(root);
+                }
+            } else {
+                // `id` was linked to a compound type (e.g. `List[c]` during
+                // unique-impl improvement); retain any freshly exposed unbound
+                // variables strictly above `outer_level`.
+                let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                if rem == 0 {
+                    return Err(Syntax::error(
+                        "Type inference exceeded unification complexity limit while refreshing generalized variables",
+                        span,
+                    ));
+                }
+                let start_budget = super::MAX_RESOLVE_NODES.min(rem);
+                let mut budget = start_budget;
+                let mut extra_ty = Vec::new();
+                let mut extra_row = Vec::new();
+                self.collect_unbound_vars(
+                    &Ty::Var(id),
+                    outer_level,
+                    &mut extra_ty,
+                    &mut extra_row,
+                    &mut budget,
+                );
+                let spent = start_budget.saturating_sub(budget);
+                self.limits.unify_steps = self.limits.unify_steps.saturating_add(spent);
+                if budget == 0 || self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+                    return Err(Syntax::error(
+                        "Type inference exceeded unification complexity limit while refreshing generalized variables",
+                        span,
+                    ));
+                }
+                for (eid, _) in extra_ty {
+                    if gen_set.insert(eid) {
+                        new_ty_ids.push(eid);
+                    }
+                }
+                extra_row_ids.extend(extra_row);
+            }
+        }
+
+        let mut new_row_ids =
+            Vec::with_capacity(gen_row_ids.len().saturating_add(extra_row_ids.len()));
+        let mut gen_row_set = HashSet::new();
+        for &rv in gen_row_ids.iter().chain(extra_row_ids.iter()) {
+            if matches!(
+                self.arena.row_vars.get(rv.0),
+                Some(super::RowVarState::LinkField(_))
+            ) {
+                // `rv` was linked to a concrete or extended field row (e.g.
+                // `{ x: c_fresh }` during unique-impl improvement); retain any
+                // freshly exposed unbound type or row variables above `outer_level`.
+                let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                if rem == 0 {
+                    return Err(Syntax::error(
+                        "Type inference exceeded unification complexity limit while refreshing generalized variables",
+                        span,
+                    ));
+                }
+                let start_budget = super::MAX_RESOLVE_NODES.min(rem);
+                let mut budget = start_budget;
+                let mut extra_ty = Vec::new();
+                let mut extra_row = Vec::new();
+                self.collect_unbound_vars(
+                    &Ty::Record(FieldRow::Var(rv)),
+                    outer_level,
+                    &mut extra_ty,
+                    &mut extra_row,
+                    &mut budget,
+                );
+                let spent = start_budget.saturating_sub(budget);
+                self.limits.unify_steps = self.limits.unify_steps.saturating_add(spent);
+                if budget == 0 || self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+                    return Err(Syntax::error(
+                        "Type inference exceeded unification complexity limit while refreshing generalized variables",
+                        span,
+                    ));
+                }
+                for (eid, _) in extra_ty {
+                    if gen_set.insert(eid) {
+                        new_ty_ids.push(eid);
+                    }
+                }
+                for erv in extra_row {
+                    if !self.effects.dynamic_record_rows.contains(&erv)
+                        && self.row_level(erv) > outer_level
+                        && gen_row_set.insert(erv)
+                    {
+                        new_row_ids.push(erv);
+                    }
+                }
+            } else if let Some(root) = self.resolve_row_var_id(rv) {
+                if !self.effects.dynamic_record_rows.contains(&root)
+                    && self.row_level(root) > outer_level
+                    && gen_row_set.insert(root)
+                {
+                    new_row_ids.push(root);
+                }
+            }
+        }
+        *gen_ty_ids = new_ty_ids;
+        *gen_row_ids = new_row_ids;
+        Ok((gen_set, gen_row_set))
+    }
+
+    pub(super) fn sync_scheme_after_resolve(
+        &mut self,
+        scheme: &mut Scheme,
+        gen_ty_ids: &[TyVarId],
+        gen_set: &HashSet<TyVarId>,
+        gen_row_ids: &[RowVarId],
+        gen_row_set: &HashSet<RowVarId>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let base_cost = 1usize
+            .saturating_add(gen_ty_ids.len())
+            .saturating_add(gen_row_ids.len());
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(base_cost);
+        if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while synchronizing scheme constraints",
+                span,
+            ));
+        }
+        let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        if rem == 0 {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while synchronizing scheme constraints",
+                span,
+            ));
+        }
+        let start_budget = super::MAX_RESOLVE_NODES.min(rem);
+        let mut budget = start_budget;
+        let sync_res: Result<(), Syntax> = (|| {
+            let mut new_ty_vars = Vec::with_capacity(gen_ty_ids.len());
+            let mut new_rc = Vec::new();
+            for &id in gen_ty_ids {
+                let kind = match self.arena.ty_vars.get(id.0) {
+                    Some(super::TyVarState::Unbound { kind, record, .. }) => {
+                        if let Some(rc) = record {
+                            let resolved_rc =
+                                self.resolve_record_constraint_bounded(rc, &mut budget);
+                            if budget == 0 {
+                                return Err(Syntax::error(
+                                    "Type inference exceeded complexity limit while synchronizing scheme constraints",
+                                    span,
+                                ));
+                            }
+                            new_rc.push((id, resolved_rc));
+                        }
+                        *kind
+                    }
+                    _ => VarKind::Any,
+                };
+                new_ty_vars.push((id, kind));
+            }
+
+            let mut new_hom = Vec::new();
+            let mut new_lacks = Vec::new();
+            for &rv in gen_row_ids {
+                if let Some(super::RowVarState::UnboundField {
+                    homogeneous,
+                    lacks,
+                    ..
+                }) = self.arena.row_vars.get(rv.0)
+                {
+                    if let Some(elem_ty) = homogeneous {
+                        let resolved_elem = self.resolve_ty_bounded(elem_ty, &mut budget);
+                        if budget == 0 {
+                            return Err(Syntax::error(
+                                "Type inference exceeded complexity limit while synchronizing scheme constraints",
+                                span,
+                            ));
+                        }
+                        new_hom.push((rv, resolved_elem));
+                    }
+                    if !lacks.is_empty() {
+                        let mut lacks_cost = 1usize;
+                        for name in lacks {
+                            lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(name));
+                            if lacks_cost > budget {
+                                break;
+                            }
+                        }
+                        if lacks_cost > budget {
+                            budget = 0;
+                            return Err(Syntax::error(
+                                "Type inference exceeded complexity limit while synchronizing scheme constraints",
+                                span,
+                            ));
+                        }
+                        budget -= lacks_cost;
+                        new_lacks.push((rv, lacks.clone()));
+                    }
+                }
+            }
+
+            let new_dyn = self
+                .collect_dynamic_record_rows_bounded(
+                    &scheme.ty,
+                    &new_hom,
+                    &new_rc,
+                    &scheme.dynamic_record_rows,
+                    &mut budget,
+                )
+                .map_err(|()| {
+                    Syntax::error(
+                        "Type inference exceeded complexity limit while synchronizing scheme constraints",
+                        span,
+                    )
+                })?;
+
+            scheme.ty_vars = new_ty_vars;
+            scheme.row_vars = gen_row_ids.to_vec();
+            scheme.record_constraints = new_rc;
+            scheme.homogeneous_rows = new_hom;
+            scheme.lacks_rows = new_lacks;
+            scheme.dynamic_record_rows = new_dyn;
+            let (escape_sink_ty_vars, escape_sink_row_vars) = self.project_escape_sink_vars(
+                &scheme.escape_sink_ty_vars,
+                &scheme.escape_sink_row_vars,
+                &scheme.ty_vars,
+                &scheme.row_vars,
+                Some(gen_set),
+                Some(gen_row_set),
+            );
+            scheme.escape_sink_ty_vars = escape_sink_ty_vars;
+            scheme.escape_sink_row_vars = escape_sink_row_vars;
+            Ok(())
+        })();
+        let spent = start_budget.saturating_sub(budget);
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(spent);
+        sync_res?;
+        if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while synchronizing scheme constraints",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
     /// Solves or generalizes the wanted constraints popped for a `let`-binding
     /// (or final top-level check when `binding_sym` is `None`).
     pub(super) fn resolve_wanted_for_scope(
         &mut self,
         wanted: Vec<WantedConstraint>,
         binding_sym: Option<UniqueSymbol>,
-        gen_ty_vars: &[(TyVarId, VarKind)],
-        gen_row_vars: &[RowVarId],
+        gen_scheme: Option<&mut Scheme>,
         explicit_bounds: Option<&[(TraitBound, UniqueSymbol)]>,
         is_top_level: bool,
     ) -> Result<Vec<TraitBound>, Syntax> {
-        let gen_set: HashSet<TyVarId> = gen_ty_vars.iter().map(|(id, _)| *id).collect();
-        let gen_row_set: HashSet<RowVarId> = gen_row_vars.iter().copied().collect();
-        let mut abstracted: Vec<(TraitBound, UniqueSymbol)> = Vec::new();
+        let outer_level = self.arena.level;
+        let first_wanted_span = wanted.first().map(|w| w.span.clone());
+        let fallback_span = || {
+            first_wanted_span
+                .clone()
+                .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0))
+        };
+
+        let mut gen_ty_ids: Vec<TyVarId> = gen_scheme
+            .as_ref()
+            .map(|s| s.ty_vars.iter().map(|(id, _)| *id).collect())
+            .unwrap_or_default();
+        let mut gen_row_ids: Vec<RowVarId> = gen_scheme
+            .as_ref()
+            .map(|s| s.row_vars.clone())
+            .unwrap_or_default();
+        let (mut gen_set, mut gen_row_set) =
+            self.refresh_gen_sets(&mut gen_ty_ids, &mut gen_row_ids, outer_level, &fallback_span())?;
+
+        let mut initial_abstracted: Vec<(TraitBound, UniqueSymbol)> = Vec::new();
         if let Some(explicit) = explicit_bounds {
             for (bound, psym) in explicit {
                 let mut resolved_ids = Vec::with_capacity(bound.ty_vars.len());
@@ -2229,10 +2604,7 @@ impl Unifier {
                                     "Constrained type variable in `{}` was specialized to `{}`",
                                     bound.trait_name, other
                                 ),
-                                &wanted
-                                    .first()
-                                    .map(|w| w.span.clone())
-                                    .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0)),
+                                &fallback_span(),
                             ));
                         }
                     }
@@ -2247,17 +2619,14 @@ impl Unifier {
                                     "Constrained effect variable in `{}` was specialized; include `can e` on the function signature",
                                     bound.trait_name
                                 ),
-                                &wanted
-                                    .first()
-                                    .map(|w| w.span.clone())
-                                    .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0)),
+                                &fallback_span(),
                             ));
                         }
                     }
                 } else {
                     None
                 };
-                abstracted.push((
+                initial_abstracted.push((
                     TraitBound {
                         trait_name: bound.trait_name.clone(),
                         ty_vars: resolved_ids,
@@ -2268,106 +2637,257 @@ impl Unifier {
             }
         }
 
-        let allow_abstract = !is_top_level && explicit_bounds.is_none();
+        let allow_abstract = !is_top_level && binding_sym.is_some() && explicit_bounds.is_none();
 
-        self.improve_wanted_slice(&wanted)?;
+        if gen_scheme.is_some() {
+            self.arena.level += 1;
+            let improve_res = self.improve_wanted_slice(&wanted);
+            self.arena.level = outer_level;
+            improve_res?;
+        } else {
+            self.improve_wanted_slice(&wanted)?;
+        }
+        if !gen_ty_ids.is_empty() || !gen_row_ids.is_empty() {
+            let (refreshed_ty, refreshed_row) = self.refresh_gen_sets(
+                &mut gen_ty_ids,
+                &mut gen_row_ids,
+                outer_level,
+                &fallback_span(),
+            )?;
+            gen_set = refreshed_ty;
+            gen_row_set = refreshed_row;
+        }
 
-        let first_wanted_span = wanted.first().map(|w| w.span.clone());
-        for wc in wanted {
-            let target = self.resolve_ty(&wc.ty);
-            if let Some((dict, uses_sink)) = self.solve_constraint_reducing(
-                &wc.trait_name,
-                &target,
-                wc.effect.as_ref(),
-                wc.method_name.as_deref(),
-                &gen_set,
-                &gen_row_set,
-                allow_abstract,
-                !is_top_level,
-                &mut abstracted,
-                &wc.span,
-                0,
-            )? {
-                if uses_sink.triggers_local_note() {
-                    self.note_wanted_escape_sink(&wc, &target)?;
+        // Fixpoint reduction: every restart reflects a permanent reduction in
+        // `pending` or a monotonic change in generalized variables/rows, bounded
+        // by `max_passes` so `TraitBound.ty_vars ⊆ scheme.ty_vars` and
+        // `TraitBound.eff_var ∈ scheme.row_vars` always hold upon exit.
+        let mut pending: Vec<WantedConstraint> = wanted;
+        let mut deferred: Vec<WantedConstraint> = Vec::new();
+        let mut abstracted: Vec<(TraitBound, UniqueSymbol)>;
+        let mut abstracted_solved: Vec<(WantedConstraint, Ty, DictExpr, SolveSinkKind)> =
+            Vec::new();
+        let max_passes = pending.len().saturating_mul(2).saturating_add(4);
+        let mut passes = 0usize;
+
+        loop {
+            passes = passes.saturating_add(1);
+            if passes > max_passes {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while resolving trait constraints",
+                    &fallback_span(),
+                ));
+            }
+            abstracted = initial_abstracted.clone();
+            abstracted_solved.clear();
+            let mut restart = false;
+            let mut next_pending: Vec<WantedConstraint> = Vec::new();
+            let mut iter = pending.into_iter();
+            while let Some(wc) = iter.next() {
+                self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+                if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+                    return Err(Syntax::error(
+                        "Type inference exceeded unification complexity limit while resolving trait constraints",
+                        &wc.span,
+                    ));
                 }
-                self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
+                let target = self.resolve_ty_metered(&wc.ty, &wc.span)?;
+                let (solved, used_abstracted) = self.solve_constraint_reducing(
+                    &wc.trait_name,
+                    &target,
+                    wc.effect.as_ref(),
+                    wc.method_name.as_deref(),
+                    &gen_set,
+                    &gen_row_set,
+                    allow_abstract,
+                    !is_top_level,
+                    &mut abstracted,
+                    &wc.span,
+                    0,
+                )?;
+                if let Some((dict, uses_sink)) = solved {
+                    if used_abstracted {
+                        abstracted_solved.push((wc, target, dict, uses_sink));
+                    } else {
+                        if uses_sink.triggers_local_note() {
+                            self.note_wanted_escape_sink(&wc, &target)?;
+                        }
+                        self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
+                    }
+                    continue;
+                }
+
+                let eff_mentions_gen = match &wc.effect {
+                    Some(er) if !gen_row_set.is_empty() => self
+                        .effect_row_unbound_tail_metered(er, &wc.span)?
+                        .is_some_and(|rv| gen_row_set.contains(&rv)),
+                    _ => false,
+                };
+                let mentions_gen = eff_mentions_gen
+                    || self.ty_mentions_any_gen_var(&target, &gen_set, &gen_row_set, &wc.span)?;
+                if !is_top_level && explicit_bounds.is_some() && mentions_gen {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Missing trait constraint `{}` in explicit type annotation",
+                            wc.trait_name
+                        ),
+                        &wc.span,
+                    )
+                    .with_hint(format!(
+                        "add `{}[...] =>` before the type signature, or omit the annotation to infer constraints",
+                        wc.trait_name
+                    )));
+                }
+
+                if !is_top_level
+                    && self.ty_has_unbound_var(&target)
+                    && !self.traits.wanted_stack.is_empty()
+                {
+                    // Clamp any unbound type/effect variables in the deferred
+                    // constraint down to the enclosing scope's level so neither
+                    // this binding's scheme nor any later sibling binding can
+                    // generalize them away without carrying this constraint.
+                    self.clamp_levels(&wc.ty, outer_level, &wc.span)?;
+                    if let Some(ref er) = wc.effect {
+                        self.clamp_effect_row_levels(er, outer_level, &wc.span)?;
+                    }
+                    let wc_span = wc.span.clone();
+                    deferred.push(wc);
+                    if !gen_ty_ids.is_empty() || !gen_row_ids.is_empty() {
+                        let (new_gen_set, new_gen_row_set) = self.refresh_gen_sets(
+                            &mut gen_ty_ids,
+                            &mut gen_row_ids,
+                            outer_level,
+                            &wc_span,
+                        )?;
+                        let gen_changed =
+                            new_gen_set != gen_set || new_gen_row_set != gen_row_set;
+                        gen_set = new_gen_set;
+                        gen_row_set = new_gen_row_set;
+                        if gen_changed && !abstracted_solved.is_empty() {
+                            next_pending.extend(
+                                abstracted_solved.drain(..).map(|(old_wc, _, _, _)| old_wc),
+                            );
+                            next_pending.extend(iter);
+                            restart = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                if self.ty_has_unbound_var(&target)
+                    && self.has_potential_impl_for(&wc.trait_name, &target, 0)
+                {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Ambiguous type `{}` for trait `{}` (add a type annotation to select an `impl`)",
+                            target, wc.trait_name
+                        ),
+                        &wc.span,
+                    ));
+                }
+                let mut err = Syntax::error(
+                    &format!(
+                        "No `impl` of trait `{}` for `{}`",
+                        wc.trait_name,
+                        self.format_impl_target_for_trait(&wc.trait_name, &target)
+                    ),
+                    &wc.span,
+                );
+                if wc.trait_name == "To-String"
+                    && matches!(target, Ty::Function { .. } | Ty::Record(_))
+                {
+                    err = err.with_hint(
+                        "use `inspect` for universal debug formatting, or define `impl To-String for ...`",
+                    );
+                } else if wc.trait_name == "Arith" {
+                    err = err.with_hint(
+                        "built-in `Arith` impls exist for `Int`, `Rat`, and `Float`; define `impl Arith for ...` for custom numeric types",
+                    );
+                }
+                return Err(err);
+            }
+
+            if restart {
+                pending = next_pending;
                 continue;
             }
 
-            let mentions_gen =
-                !gen_set.is_empty() && self.ty_mentions_any_var_in_set(&target, &gen_set);
-            if !is_top_level && explicit_bounds.is_some() && mentions_gen {
-                return Err(Syntax::error(
-                    &format!(
-                        "Missing trait constraint `{}` in explicit type annotation",
-                        wc.trait_name
-                    ),
-                    &wc.span,
-                )
-                .with_hint(format!(
-                    "add `{}[...] =>` before the type signature, or omit the annotation to infer constraints",
-                    wc.trait_name
-                )));
-            }
-
-            if !is_top_level && !mentions_gen && self.ty_has_unbound_var(&target) {
-                // Deferring `wc` upward leaves it out of this binding's
-                // `trait_bounds` while `wc.method_ty` may still mention
-                // type/row variables being generalized into the binding's
-                // scheme (e.g. `g = x -> boom tag x` inside a constrained fn);
-                // mark escape-sink vars now so every future instantiation of
-                // the binding stays tracked.
-                if self.wanted_may_hit_escape_sink_impl(&wc) {
-                    self.note_wanted_escape_sink(&wc, &target)?;
-                }
-                if self.traits.wanted_stack.len() == 1
-                    && !self.scopes.session_dep_capture_stack.is_empty()
-                {
-                    self.mark_session_dep_capture_overflow();
-                }
-                if let Some(parent) = self.traits.wanted_stack.last_mut() {
-                    parent.push(wc);
+            if !gen_ty_ids.is_empty() || !gen_row_ids.is_empty() {
+                let (new_gen_set, new_gen_row_set) = self.refresh_gen_sets(
+                    &mut gen_ty_ids,
+                    &mut gen_row_ids,
+                    outer_level,
+                    &fallback_span(),
+                )?;
+                let gen_changed = new_gen_set != gen_set || new_gen_row_set != gen_row_set;
+                gen_set = new_gen_set;
+                gen_row_set = new_gen_row_set;
+                if gen_changed && !abstracted_solved.is_empty() {
+                    pending = abstracted_solved
+                        .drain(..)
+                        .map(|(old_wc, _, _, _)| old_wc)
+                        .collect();
                     continue;
                 }
             }
 
-            if self.ty_has_unbound_var(&target)
-                && self.has_potential_impl_for(&wc.trait_name, &target, 0)
-            {
-                return Err(Syntax::error(
-                    &format!(
-                        "Ambiguous type `{}` for trait `{}` (add a type annotation to select an `impl`)",
-                        target, wc.trait_name
-                    ),
-                    &wc.span,
-                ));
+            break;
+        }
+
+        // Canonicalize and verify every abstracted/explicit bound satisfies
+        // `bound.ty_vars ⊆ gen_set` and `bound.eff_var ⊆ gen_row_set`.
+        for (bound, _) in &mut abstracted {
+            let mut canonical_vars = Vec::with_capacity(bound.ty_vars.len());
+            for &tv in &bound.ty_vars {
+                match self.prune_ty(&Ty::Var(tv)) {
+                    Ty::Var(id) if gen_set.contains(&id) => canonical_vars.push(id),
+                    other => {
+                        if explicit_bounds.is_some() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Constrained type variable in `{}` was specialized to `{}`",
+                                    bound.trait_name, other
+                                ),
+                                &fallback_span(),
+                            ));
+                        }
+                        return Err(Syntax::error(
+                            "Internal type error: unquantified trait bound variable after constraint reduction",
+                            &fallback_span(),
+                        ));
+                    }
+                }
             }
-            let mut err = Syntax::error(
-                &format!(
-                    "No `impl` of trait `{}` for `{}`",
-                    wc.trait_name,
-                    self.format_impl_target_for_trait(&wc.trait_name, &target)
-                ),
-                &wc.span,
-            );
-            if wc.trait_name == "To-String"
-                && matches!(target, Ty::Function { .. } | Ty::Record(_))
-            {
-                err = err.with_hint(
-                    "use `inspect` for universal debug formatting, or define `impl To-String for ...`",
-                );
-            } else if wc.trait_name == "Arith" {
-                err = err.with_hint(
-                    "built-in `Arith` impls exist for `Int`, `Rat`, and `Float`; define `impl Arith for ...` for custom numeric types",
-                );
+            bound.ty_vars = canonical_vars;
+            if let Some(ev) = bound.eff_var {
+                let (tags, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
+                match tail {
+                    Some(r_ev)
+                        if gen_row_set.contains(&r_ev)
+                            && (explicit_bounds.is_none() || tags.is_empty()) =>
+                    {
+                        bound.eff_var = Some(r_ev);
+                    }
+                    _ if explicit_bounds.is_some() => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Constrained effect variable in `{}` was specialized; include `can e` on the function signature",
+                                bound.trait_name
+                            ),
+                            &fallback_span(),
+                        ));
+                    }
+                    _ => {
+                        bound.eff_var = None;
+                    }
+                }
             }
-            return Err(err);
         }
 
         if abstracted.len() > super::MAX_CONSTRAINTS_PER_DECL {
-            let err_span = first_wanted_span
-                .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0));
+            let err_span = fallback_span();
             return Err(Syntax::error(
                 &format!(
                     "Too many trait constraints in type signature ({}, maximum is {})",
@@ -2377,6 +2897,48 @@ impl Unifier {
                 &err_span,
             ));
         }
+
+        for (wc, target, dict, uses_sink) in abstracted_solved {
+            if uses_sink.triggers_local_note() {
+                self.note_wanted_escape_sink(&wc, &target)?;
+            }
+            self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
+        }
+
+        if !deferred.is_empty() {
+            if self.traits.wanted_stack.len() == 1
+                && !self.scopes.session_dep_capture_stack.is_empty()
+            {
+                self.mark_session_dep_capture_overflow();
+            }
+            for wc in deferred {
+                if (!gen_set.is_empty() || !gen_row_set.is_empty())
+                    && self.wanted_may_hit_escape_sink_impl(&wc)
+                {
+                    self.note_deferred_wanted_gen_escape_sinks(
+                        &wc,
+                        &wc.ty,
+                        &gen_set,
+                        &gen_row_set,
+                    )?;
+                }
+                if let Some(parent) = self.traits.wanted_stack.last_mut() {
+                    parent.push(wc);
+                }
+            }
+        }
+
+        if let Some(scheme) = gen_scheme {
+            self.sync_scheme_after_resolve(
+                scheme,
+                &gen_ty_ids,
+                &gen_set,
+                &gen_row_ids,
+                &gen_row_set,
+                &fallback_span(),
+            )?;
+        }
+
         if let Some(sym) = binding_sym {
             if !abstracted.is_empty() {
                 let param_syms: Vec<UniqueSymbol> = abstracted.iter().map(|(_, s)| *s).collect();
@@ -2404,13 +2966,19 @@ impl Unifier {
         if depth > MAX_IMPL_SEARCH_DEPTH {
             return Ok(None);
         }
-        let target = self.resolve_ty(ty);
+        let resolved_owned;
+        let target: &Ty = if depth == 0 {
+            ty
+        } else {
+            resolved_owned = self.resolve_ty_metered(ty, span)?;
+            &resolved_owned
+        };
 
         // 1. Direct zero-allocation self-impl shortcut (recursive / mutual methods).
         if let Some(m_name) = method_name {
             let mut found = None;
             for active in self.traits.active_self_impls.iter().rev() {
-                if active.trait_name == trait_name && active.skolem_target == target {
+                if active.trait_name == trait_name && active.skolem_target == *target {
                     if let Some(&local_sym) = active.method_syms.get(m_name) {
                         found = Some((local_sym, active.effect.clone()));
                         break;
@@ -2430,8 +2998,13 @@ impl Unifier {
 
         // 2. Local given dictionaries (constrained `impl` or `Trait a => ...`).
         let mut found_given = None;
-        for (g_idx, given) in self.traits.given_dicts.iter().enumerate().rev() {
-            if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
+        for g_idx in (0..self.traits.given_dicts.len()).rev() {
+            if self.traits.given_dicts[g_idx].trait_name != trait_name {
+                continue;
+            }
+            let given_ty = self.traits.given_dicts[g_idx].target_ty.clone();
+            if self.resolve_ty_metered(&given_ty, span)? == *target {
+                let given = &self.traits.given_dicts[g_idx];
                 found_given = Some((g_idx, given.expr.clone(), given.effect.clone()));
                 break;
             }
@@ -2456,7 +3029,7 @@ impl Unifier {
         // 3. Bare type variable(s): reuse/abstract generalized params when
         // reducing, or refuse eager `impl` selection on bare variables.
         if let Some(ref mut r) = reduce {
-            let abstractable_vars: Option<Vec<TyVarId>> = match &target {
+            let abstractable_vars: Option<Vec<TyVarId>> = match target {
                 Ty::Var(v_id) if r.gen_set.contains(v_id) => Some(vec![*v_id]),
                 Ty::Tuple(elems)
                     if elems.len() > 1
@@ -2485,6 +3058,12 @@ impl Unifier {
                 _ => None,
             };
             if let Some(v_ids) = abstractable_vars {
+                let eff_tail_in_gen = match wanted_eff {
+                    Some(w_eff) if !r.gen_row_set.is_empty() => self
+                        .effect_row_unbound_tail_metered(w_eff, span)?
+                        .filter(|rv| r.gen_row_set.contains(rv)),
+                    _ => None,
+                };
                 if r.allow_existing_abstract {
                     if let Some((bound, p_sym)) = r
                         .abstracted
@@ -2495,6 +3074,7 @@ impl Unifier {
                         if let (Some(ev), Some(w_eff)) = (bound.eff_var, wanted_eff) {
                             self.check_effect_subtype(&EffectRow::Var(ev), w_eff, span)?;
                         }
+                        r.used_abstracted = true;
                         return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
                     }
                     if r.allow_abstract {
@@ -2507,12 +3087,7 @@ impl Unifier {
                                 span,
                             ));
                         }
-                        let eff_var = if let Some(w_eff) = wanted_eff {
-                            let (_, tail) = self.flatten_effect_row(w_eff);
-                            tail.filter(|rv| r.gen_row_set.contains(rv))
-                        } else {
-                            None
-                        };
+                        let eff_var = eff_tail_in_gen;
                         let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
                         self.traits.next_synthetic_sym += 1;
                         r.abstracted.push((
@@ -2523,9 +3098,13 @@ impl Unifier {
                             },
                             p_sym,
                         ));
+                        r.used_abstracted = true;
                         return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
                     }
                 }
+                return Ok(None);
+            }
+            if matches!(target, Ty::Var(_)) {
                 return Ok(None);
             }
         } else if matches!(target, Ty::Var(_)) {
@@ -2544,7 +3123,7 @@ impl Unifier {
                 &self.traits.impl_defs[idx].target_template,
                 self.traits.impl_defs[idx].param_count,
                 self.traits.impl_defs[idx].effect_param_count,
-                &target,
+                target,
                 capture_deps.then_some(&mut matched_canon_deps),
             );
             if let Some((bindings, matched_effs)) = matched {
@@ -2570,7 +3149,9 @@ impl Unifier {
                         .push(slot.unwrap_or_else(|| EffectRow::Var(self.fresh_effect_row_var())));
                 }
 
-                let saved_abs_len = reduce.as_ref().map(|r| r.abstracted.len());
+                let saved_abs_state = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
                 let mut sub_dicts = Vec::with_capacity(constraints.len());
                 let mut all_ok = true;
                 for (sub_trait, p_idxs, sub_eff_spec) in &constraints {
@@ -2615,7 +3196,7 @@ impl Unifier {
                                 *is_sealed,
                             );
                         }
-                        self.record_session_ty_deps(&target);
+                        self.record_session_ty_deps(target);
                         for tag in &eff_tags {
                             self.record_session_effect_tag_lookup(tag);
                         }
@@ -2645,8 +3226,11 @@ impl Unifier {
                     };
                     return Ok(Some((expr, uses_sink)));
                 }
-                if let (Some(r), Some(saved)) = (reduce.as_deref_mut(), saved_abs_len) {
-                    r.abstracted.truncate(saved);
+                if let (Some(r), Some((saved_len, saved_used))) =
+                    (reduce.as_deref_mut(), saved_abs_state)
+                {
+                    r.abstracted.truncate(saved_len);
+                    r.used_abstracted = saved_used;
                 }
             }
         }
@@ -2668,15 +3252,16 @@ impl Unifier {
         abstracted: &mut Vec<(TraitBound, UniqueSymbol)>,
         span: &Span,
         depth: usize,
-    ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
+    ) -> Result<(Option<(DictExpr, SolveSinkKind)>, bool), Syntax> {
         let mut ctx = ReduceCtx {
             gen_set,
             gen_row_set,
             allow_abstract,
             allow_existing_abstract,
             abstracted,
+            used_abstracted: false,
         };
-        self.solve_constraint_inner(
+        let res = self.solve_constraint_inner(
             trait_name,
             ty,
             wanted_eff,
@@ -2684,7 +3269,8 @@ impl Unifier {
             Some(&mut ctx),
             span,
             depth,
-        )
+        )?;
+        Ok((res, ctx.used_abstracted))
     }
 
     /// Attempts to construct a [`DictExpr`] proving `trait_name` holds for `ty`
@@ -3148,7 +3734,7 @@ impl Unifier {
             if let Some((trait_name, method_name)) = self.traits.trait_method_syms.get(&sym).cloned() {
                 let bound = &scheme.trait_bounds[0];
                 let inst_bound_ty = instantiate_bound_target(bound, &ty_subst);
-                let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
+                let inst_eff = self.instantiated_bound_effect(bound, &row_subst, span)?;
                 let cid = self.push_wanted_constraint(
                     trait_name,
                     inst_bound_ty,
@@ -3164,7 +3750,7 @@ impl Unifier {
                 let mut args = Vec::with_capacity(scheme.trait_bounds.len());
                 for bound in &scheme.trait_bounds {
                     let inst_bound_ty = instantiate_bound_target(bound, &ty_subst);
-                    let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
+                    let inst_eff = self.instantiated_bound_effect(bound, &row_subst, span)?;
                     let cid = self.push_wanted_constraint(
                         bound.trait_name.clone(),
                         inst_bound_ty,
@@ -3186,10 +3772,35 @@ impl Unifier {
         &mut self,
         bound: &TraitBound,
         row_subst: &HashMap<RowVarId, RowVarId>,
-    ) -> Option<EffectRow> {
+        span: &Span,
+    ) -> Result<Option<EffectRow>, Syntax> {
         if let Some(ev) = bound.eff_var {
-            let mapped = row_subst.get(&ev).copied().unwrap_or(ev);
-            Some(EffectRow::Var(mapped))
+            let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+            if rem == 0 {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit (instantiated trait effect row too large)",
+                    span,
+                ));
+            }
+            let start_budget = super::MAX_RESOLVE_NODES.min(rem);
+            let mut budget = start_budget;
+            let row_res =
+                self.apply_subst_effect_row(&EffectRow::Var(ev), row_subst, &mut budget);
+            let spent = start_budget.saturating_sub(budget).max(1);
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(spent);
+            if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit (instantiated trait effect row too large)",
+                    span,
+                ));
+            }
+            let row = row_res.map_err(|()| {
+                Syntax::error(
+                    "Type inference exceeded complexity limit (instantiated trait effect row too large)",
+                    span,
+                )
+            })?;
+            Ok(Some(row))
         } else if self
             .lookup_trait_def_any(&bound.trait_name)
             .is_some_and(|td| td.has_effect_param)
@@ -3198,9 +3809,9 @@ impl Unifier {
                     .accepts_trait_arity_and_eff()
                     .is_some_and(|(_, has_eff)| has_eff))
         {
-            Some(EffectRow::Empty)
+            Ok(Some(EffectRow::Empty))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -3364,10 +3975,53 @@ impl Unifier {
         })
     }
 
-    pub(super) fn ty_mentions_any_var_in_set(&self, ty: &Ty, set: &HashSet<TyVarId>) -> bool {
-        self.ty_dag_any(ty, super::walk::TyDagWalkOpts::default_depth(), true, |ev| {
-            matches!(ev, super::walk::TyDagEvent::UnboundTyVar(id, _) if set.contains(&id))
-        })
+    fn ty_mentions_any_gen_var(
+        &mut self,
+        ty: &Ty,
+        gen_set: &HashSet<TyVarId>,
+        gen_row_set: &HashSet<RowVarId>,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        if gen_set.is_empty() && gen_row_set.is_empty() {
+            return Ok(false);
+        }
+        let mut visited = super::walk::TyDagVisited::default();
+        let mut steps = self.limits.unify_steps;
+        let opts = super::walk::TyDagWalkOpts::step_bounded(super::MAX_UNIFY_STEPS)
+            .with_bound_stack_by_steps(true)
+            .with_effect_rows(!gen_row_set.is_empty());
+        let outcome = super::walk::visit_ty_dag_raw(
+            &self.arena,
+            vec![super::walk::TyDagWork::Ty(ty)],
+            opts,
+            &mut visited.ty_vars,
+            &mut visited.row_vars,
+            &mut steps,
+            || core::ops::ControlFlow::Break(Err(())),
+            |ev| match ev {
+                super::walk::TyDagEvent::UnboundTyVar(id, _) if gen_set.contains(&id) => {
+                    core::ops::ControlFlow::Break(Ok(true))
+                }
+                super::walk::TyDagEvent::FieldRowTail(
+                    rv,
+                    Some(super::RowVarState::UnboundField { .. }) | None,
+                )
+                | super::walk::TyDagEvent::EffectRowTail(
+                    rv,
+                    Some(super::RowVarState::UnboundEffect { .. }) | None,
+                ) if gen_row_set.contains(&rv) => core::ops::ControlFlow::Break(Ok(true)),
+                _ => core::ops::ControlFlow::Continue(()),
+            },
+        );
+        self.limits.unify_steps = steps;
+        match outcome {
+            Some(Ok(found)) => Ok(found),
+            Some(Err(())) => Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking generalized constraint variables",
+                span,
+            )),
+            None => Ok(false),
+        }
     }
 
     pub(super) fn ty_has_unbound_var(&self, ty: &Ty) -> bool {
@@ -4671,21 +5325,22 @@ impl Unifier {
 
     /// Resolves `ty` using `resolve_ty_bounded` metered against the remaining
     /// `self.limits.unify_steps` budget, failing closed if the budget runs out.
-    fn resolve_ty_metered(&mut self, ty: &Ty, span: &Span) -> Result<Ty, Syntax> {
+    pub(super) fn resolve_ty_metered(&mut self, ty: &Ty, span: &Span) -> Result<Ty, Syntax> {
         let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
         if rem == 0 {
             return Err(Syntax::error(
-                "Type inference exceeded unification complexity limit while improving trait constraints",
+                "Type inference exceeded unification complexity limit while resolving trait constraints",
                 span,
             ));
         }
-        let mut budget = rem;
+        let start = super::MAX_RESOLVE_NODES.min(rem);
+        let mut budget = start;
         let resolved = self.resolve_ty_bounded(ty, &mut budget);
-        let consumed = rem.saturating_sub(budget);
+        let consumed = start.saturating_sub(budget);
         self.limits.unify_steps = self.limits.unify_steps.saturating_add(consumed);
         if budget == 0 || self.limits.unify_steps > super::MAX_UNIFY_STEPS {
             return Err(Syntax::error(
-                "Type inference exceeded unification complexity limit while improving trait constraints",
+                "Type inference exceeded unification complexity limit while resolving trait constraints",
                 span,
             ));
         }
@@ -5005,6 +5660,80 @@ impl Unifier {
         if let Some(ref weff) = wc.effect {
             self.note_effect_escape_effect_row(weff.clone());
             self.note_effect_row_escape_sink_vars(weff, &wc.span)?;
+        }
+        Ok(())
+    }
+
+    /// Marks generalized type and row variables of the current binding
+    /// (`gen_set` / `gen_row_set`) reachable from a deferred wanted constraint
+    /// as escape-sink variables so future instantiations of the binding stay
+    /// tracked without prematurely poisoning outer free variables before the
+    /// deferred constraint resolves to a sink `impl`.
+    fn note_deferred_wanted_gen_escape_sinks(
+        &mut self,
+        wc: &WantedConstraint,
+        target: &Ty,
+        gen_set: &HashSet<TyVarId>,
+        gen_row_set: &HashSet<RowVarId>,
+    ) -> Result<(), Syntax> {
+        if gen_set.is_empty() && gen_row_set.is_empty() {
+            return Ok(());
+        }
+        let mut initial = Vec::with_capacity(3);
+        initial.push(super::walk::TyDagWork::Ty(target));
+        if let Some(ref mty) = wc.method_ty {
+            initial.push(super::walk::TyDagWork::Ty(mty));
+        }
+        if let Some(ref weff) = wc.effect {
+            initial.push(super::walk::TyDagWork::EffectRow(weff));
+        }
+        let mut visited = super::walk::TyDagVisited::default();
+        let mut steps = self.limits.unify_steps;
+        let opts = super::walk::TyDagWalkOpts::step_bounded(super::MAX_UNIFY_STEPS)
+            .with_bound_stack_by_steps(true)
+            .with_effect_rows(!gen_row_set.is_empty());
+        let mut sink_tys: Vec<TyVarId> = Vec::new();
+        let mut sink_rows: Vec<RowVarId> = Vec::new();
+        let outcome = super::walk::visit_ty_dag_raw(
+            &self.arena,
+            initial,
+            opts,
+            &mut visited.ty_vars,
+            &mut visited.row_vars,
+            &mut steps,
+            || core::ops::ControlFlow::Break(()),
+            |ev| {
+                match ev {
+                    super::walk::TyDagEvent::UnboundTyVar(id, _) if gen_set.contains(&id) => {
+                        sink_tys.push(id);
+                    }
+                    super::walk::TyDagEvent::FieldRowTail(
+                        rv,
+                        Some(super::RowVarState::UnboundField { .. }) | None,
+                    )
+                    | super::walk::TyDagEvent::EffectRowTail(
+                        rv,
+                        Some(super::RowVarState::UnboundEffect { .. }) | None,
+                    ) if gen_row_set.contains(&rv) => {
+                        sink_rows.push(rv);
+                    }
+                    _ => {}
+                }
+                core::ops::ControlFlow::Continue(())
+            },
+        );
+        self.limits.unify_steps = steps;
+        if outcome.is_some() {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while recording deferred escape sinks",
+                &wc.span,
+            ));
+        }
+        for id in sink_tys {
+            self.effects.escape_sink_ty_vars.insert(id, ());
+        }
+        for rv in sink_rows {
+            self.effects.escape_sink_row_vars.insert(rv, ());
         }
         Ok(())
     }

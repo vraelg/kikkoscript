@@ -2014,3 +2014,518 @@ end
         pure_controls
     );
 }
+
+#[test]
+fn high3a_module_init_mut_covert_channels_and_pure_local_mut_controls() {
+    use kikkoscript::MODULE_MUT_CAPABILITY;
+
+    // 1. Direct top-level `mut` in a dependency reports `"Module-Mut"` and `is_pure() == false`.
+    let direct_mut_mod = Module::from_parts(
+        Source::named(
+            r#"
+@pub { bump }
+mut count = 0
+bump = () -> do
+    count := count + 1
+    count
+end
+"#,
+            "dep/src/lib.kk",
+        ),
+        Vec::new(),
+    );
+    let direct_rep = analyze_package_effects(&direct_mut_mod, Edition::E2026, true)
+        .expect("direct top-level mut module must analyze cleanly");
+    assert!(!direct_rep.is_pure());
+    assert!(direct_rep.has_module_init_mut());
+    assert!(
+        direct_rep.effect_names.contains(MODULE_MUT_CAPABILITY),
+        "direct top-level mut must report Module-Mut, got: {:?}",
+        direct_rep.effect_names
+    );
+
+    // 2. Hidden `mut` inside an inline `mod`, `if`, `match`, `handle`, `restart`, or `defer`
+    //    evaluated during module initialization reports `"Module-Mut"`.
+    let nested_init_cases = [
+        (
+            "inline mod",
+            r#"
+@pub { bump }
+hidden = mod do
+    @pub { tick }
+    mut n = 0
+    tick = () -> do
+        n := n + 1
+        n
+    end
+end
+bump = () -> hidden.tick ()
+"#,
+        ),
+        (
+            "if branch",
+            r#"
+@pub { bump }
+bump = if true do
+    mut n = 0
+    () -> do
+        n := n + 1
+        n
+    end
+else
+    () -> 0
+end
+"#,
+        ),
+        (
+            "match arm",
+            r#"
+@pub { bump }
+bump = match Some 0 do
+    | Some init -> do
+        mut n = init
+        () -> do
+            n := n + 1
+            n
+        end
+    end
+    | None -> () -> 0
+end
+"#,
+        ),
+        (
+            "handle block",
+            r#"
+@pub { bump }
+bump = handle do
+    mut n = 0
+    () -> do
+        n := n + 1
+        n
+    end
+end with do
+    | raise _ -> () -> 0
+end
+"#,
+        ),
+        (
+            "restart block",
+            r#"
+@pub { bump }
+bump = restart do
+    mut n = 0
+    () -> do
+        n := n + 1
+        n
+    end
+end with do
+    | :reset _ -> () -> 0
+end
+"#,
+        ),
+        (
+            "defer block",
+            r#"
+@pub { answer }
+defer do
+    mut tmp = 0
+    tmp := 1
+    ()
+end
+answer = 42
+"#,
+        ),
+    ];
+    for (label, code) in nested_init_cases {
+        let effs = analyze_src(code);
+        assert!(
+            effs.contains(MODULE_MUT_CAPABILITY),
+            "module-init mut inside {} must report Module-Mut, got: {:?}",
+            label,
+            effs
+        );
+    }
+
+    // 3. Calling a same-module escaping `mut` factory at module init reports `"Module-Mut"`.
+    let self_factory_call = analyze_src(
+        r#"
+@pub { bump }
+make-counter = () -> do
+    mut n = 0
+    () -> do
+        n := n + 1
+        n
+    end
+end
+bump = make-counter ()
+"#,
+    );
+    assert!(
+        self_factory_call.contains(MODULE_MUT_CAPABILITY),
+        "module-init call to same-module escaping mut factory must report Module-Mut, got: {:?}",
+        self_factory_call
+    );
+
+    // 4. Calling a cross-module (including 2-hop wrapped) escaping `mut` factory at module init
+    //    reports `"Module-Mut"`.
+    let factory_child = Module::from_parts(
+        Source::named(
+            r#"
+@pub { make-counter }
+make-counter = () -> do
+    mut n = 0
+    () -> do
+        n := n + 1
+        n
+    end
+end
+"#,
+            "dep/src/factory.kk",
+        ),
+        Vec::new(),
+    );
+    let wrapper_child = Module::from_parts(
+        Source::named(
+            r#"
+use factory.{ make-counter }
+@pub { wrap-counter }
+wrap-counter = () -> make-counter ()
+"#,
+            "dep/src/wrapper.kk",
+        ),
+        Vec::new(),
+    );
+    let cross_init_call = Module::from_parts(
+        Source::named(
+            r#"
+use wrapper.{ wrap-counter }
+@pub { bump }
+bump = wrap-counter ()
+"#,
+            "dep/src/lib.kk",
+        ),
+        vec![factory_child.clone(), wrapper_child.clone()],
+    );
+    let cross_rep = analyze_package_effects(&cross_init_call, Edition::E2026, true)
+        .expect("cross-module factory call must analyze cleanly");
+    assert!(
+        cross_rep.effect_names.contains(MODULE_MUT_CAPABILITY),
+        "module-init call to 2-hop wrapped escaping mut factory must report Module-Mut, got: {:?}",
+        cross_rep.effect_names
+    );
+
+    // 5. Calling `std.concurrency.make-queue` at module init reports `"Module-Mut"`.
+    let std_queue_init = analyze_src(
+        r#"
+use std.concurrency.{ make-queue }
+@pub { q }
+record Fake-Scope[ck, ns, pk, wk, wa] = {
+    check :: ck,
+    new-signal :: ns,
+    park :: pk,
+    wake :: wk,
+    wake-all :: wa,
+}
+fake-scope = Fake-Scope {
+    check = () -> (),
+    new-signal = () -> 0,
+    park = _ -> (),
+    wake = _ -> (),
+    wake-all = _ -> (),
+}
+q = make-queue fake-scope 4
+"#,
+    );
+    assert!(
+        std_queue_init.contains(MODULE_MUT_CAPABILITY),
+        "module-init call to std.concurrency.make-queue must report Module-Mut, got: {:?}",
+        std_queue_init
+    );
+
+    // 6. Exporting an escaping `mut` factory WITHOUT calling it at module init stays pure
+    //    (even alongside pure arithmetic constants like `answer = 1 + 2`).
+    let uncalled_factory = Module::from_parts(
+        Source::named(
+            r#"
+use wrapper.{ wrap-counter }
+@pub { answer, mk }
+answer = 1 + 2
+mk = () -> wrap-counter ()
+"#,
+            "dep/src/lib.kk",
+        ),
+        vec![factory_child, wrapper_child],
+    );
+    let uncalled_rep = analyze_package_effects(&uncalled_factory, Edition::E2026, true)
+        .expect("uncalled factory module must analyze cleanly");
+    assert!(
+        uncalled_rep.is_pure(),
+        "module defining/forwarding escaping mut factories without init calls must stay pure, got: {:?}",
+        uncalled_rep.effect_names
+    );
+
+    // 7. Harmless call-local non-escaping `mut` inside exported functions stays 100% pure
+    //    even when called at module init alongside arithmetic literals.
+    let local_non_escaping = analyze_src(
+        r#"
+@pub { answer, sum-pair, precomputed }
+answer = 1 + 2
+sum-pair = a b -> do
+    mut acc = a
+    acc := acc + b
+    acc
+end
+precomputed = sum-pair 20 22
+"#,
+    );
+    assert!(
+        local_non_escaping.is_empty(),
+        "call-local non-escaping mut and pure init arithmetic must stay pure, got: {:?}",
+        local_non_escaping
+    );
+}
+
+#[test]
+fn wave13a2_r1_continuation_capture_module_mut_and_std_bundle_isolation() {
+    const MODULE_MUT_CAPABILITY: &str = "Module-Mut";
+
+    // R1-A-H2 (1): Capturing a live continuation at module init that freezes an
+    // out-of-line `worker` mut frame must report `Module-Mut`.
+    let worker_k_box = analyze_src(
+        r#"
+@pub { trigger }
+effect Ask
+type K-Box = | Done Int | Suspended (() -> K-Box)
+worker = () -> do
+    mut n = 0
+    _ = Ask ()
+    n := n + 1
+    Done n
+end
+k-box = handle (worker ()) with k do
+    | Ask () -> Suspended k.resume
+end
+trigger = () -> match k-box do
+    | Done n -> n
+    | Suspended f -> match f () do
+        | Done n -> n
+        | Suspended _ -> 0
+    end
+end
+"#,
+    );
+    assert!(
+        worker_k_box.contains(MODULE_MUT_CAPABILITY),
+        "R1-A-H2: module-init continuation capture freezing worker mut frame must report Module-Mut, got: {:?}",
+        worker_k_box
+    );
+
+    // R1-A-H2 (2): Even zero-`mut` continuation capture at module init allocates a
+    // mutable one-shot continuation cell and must report `Module-Mut`.
+    let zero_mut_once = analyze_src(
+        r#"
+@pub { run-once }
+effect Ask
+type K-Box = | Done Int | Suspended (() -> K-Box)
+once = handle (do
+    _ = Ask ()
+    Done 42
+end) with k do
+    | Ask () -> Suspended k.resume
+end
+run-once = () -> match once do
+    | Done n -> n
+    | Suspended f -> match f () do
+        | Done n -> n
+        | Suspended _ -> 0
+    end
+end
+"#,
+    );
+    assert!(
+        zero_mut_once.contains(MODULE_MUT_CAPABILITY),
+        "R1-A-H2: zero-mut continuation capture at module init must report Module-Mut, got: {:?}",
+        zero_mut_once
+    );
+
+    // R1-A-H2 (3): Cross-module continuation factory (`make-once` defined in a child
+    // module and called at module init in the root module) must report `Module-Mut`.
+    let factory_child = Module::from_parts(
+        Source::named(
+            r#"
+@pub { K-Box, make-once }
+effect Ask
+type K-Box = | Done Int | Suspended (() -> K-Box)
+make-once = () -> handle (do
+    _ = Ask ()
+    Done 42
+end) with k do
+    | Ask () -> Suspended k.resume
+end
+"#,
+            "dep/src/once_factory.kk",
+        ),
+        Vec::new(),
+    );
+    let root_calls_factory = Module::from_parts(
+        Source::named(
+            r#"
+use once_factory.{ make-once }
+@pub { cell }
+cell = make-once ()
+"#,
+            "dep/src/lib.kk",
+        ),
+        vec![factory_child],
+    );
+    let cross_rep = analyze_package_effects(&root_calls_factory, Edition::E2026, true)
+        .expect("cross-module continuation factory package must analyze cleanly");
+    assert!(
+        cross_rep.effect_names.contains(MODULE_MUT_CAPABILITY),
+        "R1-A-H2: cross-module make-once call at module init must report Module-Mut, got: {:?}",
+        cross_rep.effect_names
+    );
+
+    // R1-B-M4 (1): A child submodule using `std.concurrency` inside a function must
+    // NOT poison a root module that only calls `std.path.join` / `std.ord.compare-int`
+    // at module init; the package must remain pure (`allow-effects = []`).
+    let conc_child = Module::from_parts(
+        Source::named(
+            r#"
+@pub { run-in-scope }
+run-in-scope = () -> std.concurrency.scope (_ -> 1)
+"#,
+            "dep/src/conc_worker.kk",
+        ),
+        Vec::new(),
+    );
+    let pure_root = Module::from_parts(
+        Source::named(
+            r#"
+@pub { joined, cmp }
+joined = std.path.join "a" "b"
+cmp = std.ord.compare-int 1 2
+"#,
+            "dep/src/lib.kk",
+        ),
+        vec![conc_child],
+    );
+    let pure_rep = analyze_package_effects(&pure_root, Edition::E2026, true)
+        .expect("pure root with std.concurrency child must analyze cleanly");
+    assert!(
+        pure_rep.is_pure(),
+        "R1-B-M4: child using std.concurrency in a function must not poison root calling std.path/std.ord at init, got: {:?}",
+        pure_rep.effect_names
+    );
+
+    // R1-B-M4 (2): Even when a child exports a macro alongside using
+    // `std.concurrency` in a function, a root module whose post-expansion AST only
+    // accesses `std.path` at module init must still stay pure (zero `Module-Mut`).
+    let macro_conc_child = Module::from_parts(
+        Source::named(
+            r#"
+@pub { run-in-scope, id-mac }
+run-in-scope = () -> std.concurrency.scope (_ -> 1)
+macro id-mac = [x] -> x
+"#,
+            "dep/src/conc_macro_worker.kk",
+        ),
+        Vec::new(),
+    );
+    let pure_macro_root = Module::from_parts(
+        Source::named(
+            r#"
+@pub { joined }
+joined = std.path.join "x" "y"
+"#,
+            "dep/src/lib.kk",
+        ),
+        vec![macro_conc_child],
+    );
+    let pure_macro_rep = analyze_package_effects(&pure_macro_root, Edition::E2026, true)
+        .expect("pure root with macro + std.concurrency child must analyze cleanly");
+    assert!(
+        pure_macro_rep.is_pure(),
+        "R1-B-M4: child with macro + std.concurrency must not poison root calling std.path at init, got: {:?}",
+        pure_macro_rep.effect_names
+    );
+
+    // R1-B-M4 positive control: when the root DOES import and call the child's
+    // `std.concurrency` wrapper at module init, `Module-Mut` MUST still be reported.
+    let used_conc_child = Module::from_parts(
+        Source::named(
+            r#"
+@pub { run-in-scope }
+run-in-scope = () -> std.concurrency.scope (_ -> 1)
+"#,
+            "dep/src/conc_worker.kk",
+        ),
+        Vec::new(),
+    );
+    let impure_root = Module::from_parts(
+        Source::named(
+            r#"
+use conc_worker.{ run-in-scope }
+@pub { val }
+val = run-in-scope ()
+"#,
+            "dep/src/lib.kk",
+        ),
+        vec![used_conc_child],
+    );
+    let impure_rep = analyze_package_effects(&impure_root, Edition::E2026, true)
+        .expect("root calling conc_worker at init must analyze cleanly");
+    assert!(
+        impure_rep.effect_names.contains(MODULE_MUT_CAPABILITY),
+        "R1-B-M4 positive control: root calling conc_worker at init must report Module-Mut, got: {:?}",
+        impure_rep.effect_names
+    );
+}
+
+#[test]
+fn wave13a2_r6_a_l1_module_init_contract_record_mut_isolation() {
+    const MODULE_MUT_CAPABILITY: &str = "Module-Mut";
+
+    // R6-A-L1: constructing a contracted `NominalRecord` at module init executes
+    // its boundary contract predicate (which can invoke an escaping `mut` factory)
+    // and therefore must report `Module-Mut`.
+    let contracted_init = analyze_src(
+        r#"
+@pub { Guarded, mk-cell, val }
+mk-cell = () -> do
+    mut n = 0
+    () -> do
+        n := n + 1
+        n
+    end
+end
+record Guarded = { x :: Int } where r -> do
+    bump = mk-cell ()
+    r.x + bump () > 0
+end
+val = Guarded { x = 1 }
+"#,
+    );
+    assert!(
+        contracted_init.contains(MODULE_MUT_CAPABILITY),
+        "R6-A-L1: contracted NominalRecord at module init alongside escaping mut factory must report Module-Mut, got: {:?}",
+        contracted_init
+    );
+
+    // R6-A-L1 positive purity control: constructing a plain UNCONTRACTED
+    // `NominalRecord` at module init alongside an uncalled escaping `mut` factory
+    // or `std.concurrency` reference must stay 100% pure (zero `Module-Mut`).
+    let plain_record_init = analyze_src(
+        r#"
+@pub { Point, origin, run-in-scope }
+record Point = { x :: Int, y :: Int }
+origin = Point { x = 0, y = 0 }
+run-in-scope = () -> std.concurrency.scope (_ -> 1)
+"#,
+    );
+    assert!(
+        plain_record_init.is_empty(),
+        "R6-A-L1 purity control: plain uncontracted NominalRecord at module init must stay pure, got: {:?}",
+        plain_record_init
+    );
+}

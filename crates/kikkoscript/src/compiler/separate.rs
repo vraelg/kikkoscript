@@ -881,6 +881,422 @@ pub(crate) fn external_grammars_from_deps(
     Ok(out)
 }
 
+fn find_pattern_sym_by_name(
+    pat: &Pattern<crate::construct::symbol::UniqueSymbol>,
+    symbol_names: &HashMap<crate::construct::symbol::UniqueSymbol, String>,
+    target_name: &str,
+) -> Option<crate::construct::symbol::UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(s) => {
+            if symbol_names.get(s).map(String::as_str) == Some(target_name) {
+                Some(*s)
+            } else {
+                None
+            }
+        }
+        Pattern::Tuple(ps) => ps
+            .iter()
+            .find_map(|p| find_pattern_sym_by_name(&p.item, symbol_names, target_name)),
+        Pattern::Typed(inner, _) => find_pattern_sym_by_name(&inner.item, symbol_names, target_name),
+        Pattern::As(alias, inner) => {
+            if symbol_names.get(&alias.item).map(String::as_str) == Some(target_name) {
+                Some(alias.item)
+            } else {
+                find_pattern_sym_by_name(&inner.item, symbol_names, target_name)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Walks the hoisted `ScopedModule` inside a separately compiled wrapper lambda
+/// to check whether a sibling dependency parameter (`<sibling>#mod`) is actually
+/// referenced anywhere in the module body, failing closed to `true` on
+/// unexpected wrapper shape or traversal budget exhaustion.
+fn sibling_dep_referenced_in_module(
+    wrapped_sst: &Spanned<SST>,
+    symbol_names: &HashMap<crate::construct::symbol::UniqueSymbol, String>,
+    param_name: &str,
+) -> bool {
+    let SST::ScopedLambda(outer) = &wrapped_sst.item else {
+        return true;
+    };
+    let Some(param_sym) = find_pattern_sym_by_name(&outer.arg.item, symbol_names, param_name)
+        .or_else(|| {
+            outer
+                .extra_args
+                .iter()
+                .find_map(|p| find_pattern_sym_by_name(&p.item, symbol_names, param_name))
+        })
+    else {
+        return true;
+    };
+    let SST::Base(Base::Block(stmts)) = &outer.body.item else {
+        return true;
+    };
+    let Some(mod_stmt) = stmts.last() else {
+        return true;
+    };
+    if !matches!(&mod_stmt.item, SST::ScopedModule(_)) {
+        return true;
+    }
+
+    const MAX_WALK_STEPS: usize = 500_000;
+    const MAX_WALK_DEPTH: usize = 256;
+    let mut steps = MAX_WALK_STEPS;
+    let mut stack: Vec<(&SST, usize)> = vec![(&mod_stmt.item, 0)];
+
+    macro_rules! push_node {
+        ($node:expr, $d:expr) => {{
+            if steps == 0 || stack.len() >= steps {
+                return true;
+            }
+            stack.push(($node, $d));
+        }};
+    }
+
+    while let Some((node, depth)) = stack.pop() {
+        if steps == 0 || depth > MAX_WALK_DEPTH {
+            return true;
+        }
+        steps -= 1;
+        let nd = depth + 1;
+        match node {
+            SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+                push_node!(&sl.body.item, nd);
+            }
+            SST::ScopedModule(sm) => {
+                push_node!(&sm.body.item, nd);
+            }
+            SST::ScopedHandle(sh) => {
+                push_node!(&sh.body.item, nd);
+                for arm in &sh.arms {
+                    if let crate::construct::tree::HandleArmMatch::Effect(ref eff) = arm.matcher {
+                        push_node!(&eff.item, nd);
+                    }
+                    if let Some(ref g) = arm.guard {
+                        push_node!(&g.item, nd);
+                    }
+                    push_node!(&arm.body.item, nd);
+                }
+            }
+            SST::ScopedRestart(sr) => {
+                push_node!(&sr.body.item, nd);
+                for arm in &sr.arms {
+                    push_node!(&arm.body.item, nd);
+                }
+            }
+            SST::Base(base) => match base {
+                Base::Symbol(s) if *s == param_sym => return true,
+                Base::Field(recv, _) => {
+                    push_node!(&recv.item, nd);
+                }
+                Base::Assign(_, rhs) | Base::DeclareMut(_, rhs) | Base::MutAssign(_, rhs) => {
+                    push_node!(&rhs.item, nd);
+                }
+                Base::Call(f, a) | Base::BinOp(_, f, a) => {
+                    push_node!(&f.item, nd);
+                    push_node!(&a.item, nd);
+                }
+                Base::UnaryOp(_, e)
+                | Base::TypeAscribe(e, _)
+                | Base::Raise(e)
+                | Base::Warn(e)
+                | Base::Defer(e)
+                | Base::Module(e, _) => {
+                    push_node!(&e.item, nd);
+                }
+                Base::TypeUse(tu) => {
+                    push_node!(&tu.0.item, nd);
+                }
+                Base::If(c, t, e) => {
+                    push_node!(&c.item, nd);
+                    push_node!(&t.item, nd);
+                    push_node!(&e.item, nd);
+                }
+                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                    for x in xs {
+                        push_node!(&x.item, nd);
+                    }
+                }
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs {
+                        push_node!(&v.item, nd);
+                    }
+                }
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    push_node!(&b.item, nd);
+                    for (_, v) in fs {
+                        push_node!(&v.item, nd);
+                    }
+                }
+                Base::Match(s, arms) => {
+                    push_node!(&s.item, nd);
+                    for a in arms {
+                        if let Some(ref g) = a.guard {
+                            push_node!(&g.item, nd);
+                        }
+                        push_node!(&a.body.item, nd);
+                    }
+                }
+                Base::Handle { body, arms, .. } => {
+                    push_node!(&body.item, nd);
+                    for a in arms {
+                        if let crate::construct::tree::HandleArmKind::Effect(ref eff) = a.kind {
+                            push_node!(&eff.item, nd);
+                        }
+                        if let Some(ref g) = a.guard {
+                            push_node!(&g.item, nd);
+                        }
+                        push_node!(&a.body.item, nd);
+                    }
+                }
+                Base::Restart { body, arms } => {
+                    push_node!(&body.item, nd);
+                    for a in arms {
+                        push_node!(&a.body.item, nd);
+                    }
+                }
+                Base::Impl(impl_decl) => {
+                    for (_, _, m) in &impl_decl.methods {
+                        push_node!(&m.item, nd);
+                    }
+                }
+                Base::TypeDecl(td) => match &td.body {
+                    crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                        push_node!(&predicate.item, nd);
+                    }
+                    crate::construct::tree::TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        push_node!(&c.predicate.item, nd);
+                    }
+                    _ => {}
+                },
+                Base::Wildcard
+                | Base::Symbol(_)
+                | Base::Label(_, _)
+                | Base::Lit(_)
+                | Base::Builtin(_)
+                | Base::Effect(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Use(_)
+                | Base::Pub(_)
+                | Base::Trait(_) => {}
+            },
+        }
+    }
+    false
+}
+
+/// Walks the hoisted module body inside a separately compiled unit to determine
+/// whether any `std.<submod>` actually accessed through the bundled `std` root
+/// carries `has_escaping_mut_factory`, failing closed to `bundle_iface`'s
+/// aggregate flag if `std` is referenced as a bare first-class value or if
+/// traversal budgets are exceeded.
+fn std_bundle_dep_has_escaping_mut_factory(
+    wrapped_sst: &Spanned<SST>,
+    symbol_names: &HashMap<crate::construct::symbol::UniqueSymbol, String>,
+    param_name: &str,
+    bundle_iface: &ModuleInterface,
+) -> bool {
+    if !bundle_iface.has_escaping_mut_factory {
+        return false;
+    }
+    let SST::ScopedLambda(outer) = &wrapped_sst.item else {
+        return bundle_iface.has_escaping_mut_factory;
+    };
+    let SST::Base(Base::Block(stmts)) = &outer.body.item else {
+        return bundle_iface.has_escaping_mut_factory;
+    };
+    let mut param_sym = None;
+    let mut std_sym = None;
+    for stmt in stmts {
+        if let SST::Base(Base::Assign(pat, rhs)) = &stmt.item {
+            if let (Pattern::Symbol(lhs_s), SST::Base(Base::Symbol(rhs_s))) = (&pat.item, &rhs.item)
+            {
+                if symbol_names.get(rhs_s).map(String::as_str) == Some(param_name) {
+                    param_sym = Some(*rhs_s);
+                    std_sym = Some(*lhs_s);
+                    break;
+                }
+            }
+        }
+    }
+    let (Some(param_sym), Some(std_sym)) = (param_sym, std_sym) else {
+        return bundle_iface.has_escaping_mut_factory;
+    };
+    let Some(mod_stmt) = stmts.last() else {
+        return bundle_iface.has_escaping_mut_factory;
+    };
+    if !matches!(&mod_stmt.item, SST::ScopedModule(_)) {
+        return bundle_iface.has_escaping_mut_factory;
+    }
+
+    const MAX_WALK_STEPS: usize = 500_000;
+    const MAX_WALK_DEPTH: usize = 256;
+    let mut steps = MAX_WALK_STEPS;
+    let mut used_submods: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<(&SST, usize)> = vec![(&mod_stmt.item, 0)];
+
+    macro_rules! push_node {
+        ($node:expr, $d:expr) => {{
+            if steps == 0 || stack.len() >= steps {
+                return bundle_iface.has_escaping_mut_factory;
+            }
+            stack.push(($node, $d));
+        }};
+    }
+
+    while let Some((node, depth)) = stack.pop() {
+        if steps == 0 || depth > MAX_WALK_DEPTH {
+            return bundle_iface.has_escaping_mut_factory;
+        }
+        steps -= 1;
+        let nd = depth + 1;
+        match node {
+            SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+                push_node!(&sl.body.item, nd);
+            }
+            SST::ScopedModule(sm) => {
+                push_node!(&sm.body.item, nd);
+            }
+            SST::ScopedHandle(sh) => {
+                push_node!(&sh.body.item, nd);
+                for arm in &sh.arms {
+                    if let crate::construct::tree::HandleArmMatch::Effect(ref eff) = arm.matcher {
+                        push_node!(&eff.item, nd);
+                    }
+                    if let Some(ref g) = arm.guard {
+                        push_node!(&g.item, nd);
+                    }
+                    push_node!(&arm.body.item, nd);
+                }
+            }
+            SST::ScopedRestart(sr) => {
+                push_node!(&sr.body.item, nd);
+                for arm in &sr.arms {
+                    push_node!(&arm.body.item, nd);
+                }
+            }
+            SST::Base(base) => match base {
+                Base::Symbol(s) if *s == std_sym || *s == param_sym => {
+                    return bundle_iface.has_escaping_mut_factory;
+                }
+                Base::Field(recv, field) => {
+                    if matches!(
+                        &recv.item,
+                        SST::Base(Base::Symbol(s)) if *s == std_sym || *s == param_sym
+                    ) {
+                        used_submods.insert(field.as_str());
+                    } else {
+                        push_node!(&recv.item, nd);
+                    }
+                }
+                Base::Assign(_, rhs) | Base::DeclareMut(_, rhs) | Base::MutAssign(_, rhs) => {
+                    push_node!(&rhs.item, nd);
+                }
+                Base::Call(f, a) | Base::BinOp(_, f, a) => {
+                    push_node!(&f.item, nd);
+                    push_node!(&a.item, nd);
+                }
+                Base::UnaryOp(_, e)
+                | Base::TypeAscribe(e, _)
+                | Base::Raise(e)
+                | Base::Warn(e)
+                | Base::Defer(e)
+                | Base::Module(e, _) => {
+                    push_node!(&e.item, nd);
+                }
+                Base::TypeUse(tu) => {
+                    push_node!(&tu.0.item, nd);
+                }
+                Base::If(c, t, e) => {
+                    push_node!(&c.item, nd);
+                    push_node!(&t.item, nd);
+                    push_node!(&e.item, nd);
+                }
+                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                    for x in xs {
+                        push_node!(&x.item, nd);
+                    }
+                }
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs {
+                        push_node!(&v.item, nd);
+                    }
+                }
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    push_node!(&b.item, nd);
+                    for (_, v) in fs {
+                        push_node!(&v.item, nd);
+                    }
+                }
+                Base::Match(s, arms) => {
+                    push_node!(&s.item, nd);
+                    for a in arms {
+                        if let Some(ref g) = a.guard {
+                            push_node!(&g.item, nd);
+                        }
+                        push_node!(&a.body.item, nd);
+                    }
+                }
+                Base::Handle { body, arms, .. } => {
+                    push_node!(&body.item, nd);
+                    for a in arms {
+                        if let crate::construct::tree::HandleArmKind::Effect(ref eff) = a.kind {
+                            push_node!(&eff.item, nd);
+                        }
+                        if let Some(ref g) = a.guard {
+                            push_node!(&g.item, nd);
+                        }
+                        push_node!(&a.body.item, nd);
+                    }
+                }
+                Base::Restart { body, arms } => {
+                    push_node!(&body.item, nd);
+                    for a in arms {
+                        push_node!(&a.body.item, nd);
+                    }
+                }
+                Base::Impl(impl_decl) => {
+                    for (_, _, m) in &impl_decl.methods {
+                        push_node!(&m.item, nd);
+                    }
+                }
+                Base::TypeDecl(td) => match &td.body {
+                    crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                        push_node!(&predicate.item, nd);
+                    }
+                    crate::construct::tree::TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        push_node!(&c.predicate.item, nd);
+                    }
+                    _ => {}
+                },
+                Base::Wildcard
+                | Base::Symbol(_)
+                | Base::Label(_, _)
+                | Base::Lit(_)
+                | Base::Builtin(_)
+                | Base::Effect(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Use(_)
+                | Base::Pub(_)
+                | Base::Trait(_) => {}
+            },
+        }
+    }
+
+    used_submods.iter().any(|sub| {
+        bundle_iface
+            .nested
+            .get(*sub)
+            .is_none_or(|m| m.has_escaping_mut_factory)
+    })
+}
+
 /// Runs the front-end pipeline (lex, read, expand, parse, desugar, hoist, and
 /// typecheck + interface extraction) for a standalone KikkoScript module
 /// without running trait elaboration, bytecode generation, or CFG verification.
@@ -950,12 +1366,32 @@ pub(crate) fn compile_module_unit_front(
     let deps_all_pure = active_dep_indices
         .iter()
         .all(|&i| deps[i].interface.is_pure_init || deps[i].interface.is_builtin_std);
+    let deps_have_module_init_mut = active_dep_indices
+        .iter()
+        .any(|&i| !deps[i].interface.is_builtin_std && deps[i].interface.has_module_init_mut);
 
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, scope, meta, shape_opt) =
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
     let mut shape = shape_opt.unwrap_or_default();
     shape.qualify_local_origins(&mod_id.to_hex());
+
+    let deps_have_escaping_mut_factory = active_dep_indices.iter().any(|&i| {
+        let dep = &deps[i];
+        if matches!(dep.kind, DepBindingKind::StdRoot { .. }) {
+            std_bundle_dep_has_escaping_mut_factory(
+                &sst,
+                &meta.symbol_names,
+                &dep.param_name,
+                dep.interface,
+            )
+        } else if matches!(dep.kind, DepBindingKind::SiblingMod { .. }) {
+            dep.interface.has_escaping_mut_factory
+                && sibling_dep_referenced_in_module(&sst, &meta.symbol_names, &dep.param_name)
+        } else {
+            dep.interface.has_escaping_mut_factory
+        }
+    });
 
     let external_adt_ctors =
         collect_external_adt_ctors(&sst.item, &external_deps, &meta.symbol_names);
@@ -979,6 +1415,8 @@ pub(crate) fn compile_module_unit_front(
                 grammar_schemas: parsed_grammars,
                 is_builtin_std,
                 deps_all_pure,
+                deps_have_escaping_mut_factory,
+                deps_have_module_init_mut,
             }),
         },
     )?;
@@ -2685,11 +3123,23 @@ pub struct PackageEffectReport {
     pub exports_macros: bool,
 }
 
+/// Synthetic Title-Kebab capability name recorded in
+/// [`PackageEffectReport::effect_names`] whenever any analyzed package module
+/// allocates a module-level `mut` binding or calls an escaping `mut` factory
+/// during module initialization (uses zero `EffectId` slots).
+pub const MODULE_MUT_CAPABILITY: &str = "Module-Mut";
+
 impl PackageEffectReport {
     /// Returns `true` when this package neither performs nor exposes any
     /// concrete effects and exports no compile-time macros.
     pub fn is_pure(&self) -> bool {
         self.effect_names.is_empty() && !self.exports_macros
+    }
+
+    /// Returns `true` when any analyzed module in this package allocates
+    /// module-level mutable state during module initialization.
+    pub fn has_module_init_mut(&self) -> bool {
+        self.effect_names.contains(MODULE_MUT_CAPABILITY)
     }
 
     /// Returns `true` when this package or any exported nested submodule
@@ -5071,6 +5521,28 @@ fn interface_exports_macros(
     Ok(false)
 }
 
+fn interface_has_module_init_mut(
+    iface: &ModuleInterface,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<bool, Syntax> {
+    debit_effect_walk_steps(steps)?;
+    if depth > MAX_EFFECT_WALK_DEPTH {
+        return Err(Syntax::error_no_note(
+            "Package effect analysis exceeded maximum module nesting depth",
+        ));
+    }
+    if iface.has_module_init_mut {
+        return Ok(true);
+    }
+    for sub in iface.nested.values() {
+        if interface_has_module_init_mut(sub, steps, depth + 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn collect_package_effects_inner(
     root_interface: &ModuleInterface,
     init_effects: &BTreeSet<EffectTag>,
@@ -5080,6 +5552,15 @@ fn collect_package_effects_inner(
     let mut steps = MAX_EFFECT_WALK_STEPS;
 
     let exports_macros = interface_exports_macros(root_interface, &mut steps, 0)?;
+    let mut has_module_init_mut = interface_has_module_init_mut(root_interface, &mut steps, 0)?;
+    if !has_module_init_mut {
+        for iface in extra_child_interfaces {
+            if !iface.is_builtin_std && interface_has_module_init_mut(iface, &mut steps, 0)? {
+                has_module_init_mut = true;
+                break;
+            }
+        }
+    }
 
     let mut builtin_tags = BTreeSet::new();
     for iface in builtin_interfaces {
@@ -5155,6 +5636,9 @@ fn collect_package_effects_inner(
     let mut effect_names = BTreeSet::new();
     for tag in filtered_init.iter().chain(ctx.exported_effects.iter()) {
         effect_names.insert(tag.name.clone());
+    }
+    if has_module_init_mut {
+        effect_names.insert(String::from(MODULE_MUT_CAPABILITY));
     }
 
     Ok(PackageEffectReport {
@@ -5446,11 +5930,6 @@ pub fn analyze_package_effects(
     } else {
         Vec::new()
     };
-    let std_bundle_iface = if !std_mods.is_empty() {
-        Some(crate::prelude::build_std_bundle_interface(&std_mods))
-    } else {
-        None
-    };
 
     let base_macros =
         crate::prelude::build_inherited_macros_from_iface(Some(prelude_iface.as_ref()), &std_mods)
@@ -5488,10 +5967,30 @@ pub fn analyze_package_effects(
         &mut state,
     )?;
 
+    let any_child_macros = state
+        .collected_child_ifaces
+        .iter()
+        .any(|iface| !iface.macros.is_empty());
+    let root_std_mods: Vec<(crate::prelude::StdMod, Arc<CompiledModule>)> = if any_child_macros {
+        std_mods.clone()
+    } else {
+        let root_needs = pre_read.std_needs.with_transitive();
+        if root_needs.any() {
+            crate::prelude::cached_std_modules(root_needs)
+        } else {
+            Vec::new()
+        }
+    };
+    let root_std_bundle_iface = if !root_std_mods.is_empty() {
+        Some(crate::prelude::build_std_bundle_interface(&root_std_mods))
+    } else {
+        None
+    };
+
     let deps = build_dep_inputs_from_ifaces(
         Some(prelude_iface.as_ref()),
-        &std_mods,
-        std_bundle_iface.as_ref(),
+        &root_std_mods,
+        root_std_bundle_iface.as_ref(),
         &compiled_siblings,
     );
     let root_front = compile_module_unit_front(
@@ -8567,5 +9066,38 @@ type Boxed = | Mk-Box Pos
             "enclosing effect_arg must reset to None inside alias body, got: {:?}",
             eager_ctx.exported_effects
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn high3a_prelude_and_all_std_modules_mutability_profiles() {
+        let prelude = crate::prelude::cached_prelude_interface();
+        assert!(
+            !prelude.has_module_init_mut,
+            "prelude must not have has_module_init_mut"
+        );
+        assert!(
+            !prelude.has_escaping_mut_factory,
+            "prelude must not have has_escaping_mut_factory"
+        );
+
+        for which in crate::prelude::StdMod::ALL {
+            let compiled = crate::prelude::cached_std_module(which);
+            assert!(
+                !compiled.interface.has_module_init_mut,
+                "{} must not have has_module_init_mut",
+                which.canonical_name()
+            );
+            let expect_factory = matches!(
+                which,
+                crate::prelude::StdMod::Concurrency | crate::prelude::StdMod::Supervisor
+            );
+            assert_eq!(
+                compiled.interface.has_escaping_mut_factory,
+                expect_factory,
+                "unexpected has_escaping_mut_factory for {}",
+                which.canonical_name()
+            );
+        }
     }
 }

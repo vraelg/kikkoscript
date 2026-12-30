@@ -10,17 +10,33 @@
 //! 3. Bidirectional containers (`[U]`, `(U, U)`, `Map String U`, `record-to-map`)
 //!    and ADT variance (`Box` covariant, `Sink` contravariant, `Endo` invariant).
 //! 4. Algebraic `effect` / `handle` discharge soundness (zero unhandled runtime
-//!    effects whenever the type checker reports an empty residual effect row).
+//!    effects whenever the type checker reports an empty residual effect row),
+//!    including nested `Outer`/`Inner` handles with `k.resume`, `k.decline ()`,
+//!    `mut` stash cells, and recursive `Tramp` ADTs.
+//! 5. Scalar and non-scalar `where` contracts across `mut` + `:=` reassignments,
+//!    forward-referenced `mut` bindings, `(x as y) :: C` / `(x :: C) as y`
+//!    aliases, `TypeAscribe`, `NominalRecord`, and `on-raise` + `k.restart :use-value`.
 //!
 //! Core Progress & Preservation invariant: every generated program accepted by
 //! `typecheck_with_prelude` MUST compile cleanly and evaluate across ALL runtime
 //! inhabitants without EVER hitting `:std/match-fail` or a runtime type error.
 
 use kikkoscript::{
-    compile_with_prelude, format_source, run, typecheck_with_prelude, Data, Host, Source,
+    compile_with_prelude, format_source, run, typecheck_with_prelude, Data, Host, HostError,
+    Source,
 };
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+fn deterministic_runner(cases: u32) -> TestRunner {
+    TestRunner::new_with_rng(
+        Config {
+            failure_persistence: None,
+            ..Config::with_cases(cases)
+        },
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    )
+}
 
 fn run_soundness_case(code: &str) -> Result<Data, String> {
     let closure = compile_with_prelude(Source::source(code))
@@ -140,10 +156,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
         prop::collection::vec(0usize..12usize, 1..=6),
     );
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(200)
-    });
+    let mut runner = deterministic_runner(200);
     let accepted = std::cell::Cell::new(0usize);
     runner
         .run(&strategy, |(dom_idx, arm_picks)| {
@@ -184,6 +197,15 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
 
 #[test]
 fn proptest_occurrence_narrowing_and_mut_soundness() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MutReassignMode {
+        NoReassign,
+        BeforeCondInDomain,
+        InsideCondAfterPred,
+        InsideBranchesCross,
+        OutOfDomain,
+    }
+
     let strategy = (
         any::<bool>(),
         prop_oneof![
@@ -214,57 +236,124 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
             Just("0"),
         ],
         any::<bool>(),
+        prop_oneof![
+            1 => Just(MutReassignMode::NoReassign),
+            3 => Just(MutReassignMode::BeforeCondInDomain),
+            3 => Just(MutReassignMode::InsideCondAfterPred),
+            3 => Just(MutReassignMode::InsideBranchesCross),
+            1 => Just(MutReassignMode::OutOfDomain),
+        ],
+        0usize..4usize,
     );
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(240)
-    });
+    let mut runner = deterministic_runner(280);
     let accepted = std::cell::Cell::new(0usize);
+    let accepted_mut_reassign = std::cell::Cell::new(0usize);
     runner
-        .run(&strategy, |(is_mut, union_ty, pred, then_e, else_e, negated)| {
-            let cond = if negated {
-                format!("not ({} x)", pred)
-            } else {
-                format!("{} x", pred)
-            };
-            let inhabitants: Vec<&str> = union_ty
-                .split('|')
-                .map(|s| match s.trim() {
+        .run(
+            &strategy,
+            |(is_mut, union_ty, pred, then_e, else_e, negated, mut_mode, val_pick)| {
+                let cond = if negated {
+                    format!("not ({} x)", pred)
+                } else {
+                    format!("{} x", pred)
+                };
+                let members: Vec<&str> = union_ty.split('|').map(str::trim).collect();
+                let lit_for = |ty: &str| match ty {
                     "Int" => "41",
                     "String" => "\"kikko\"",
                     "Bool" => "true",
                     "()" => "()",
                     _ => "0",
-                })
-                .collect();
-            let body = if is_mut {
-                // Attempt to mutate `x` inside condition or body: if `mut`,
-                // occurrence narrowing MUST be disabled.
-                format!(
-                    "f = (init :: {}) -> do\n    mut x :: {} = init\n    if {} do {} else {} end\nend\n",
-                    union_ty, union_ty, cond, then_e, else_e
-                )
-            } else {
-                format!(
-                    "f = (x :: {}) -> if {} do {} else {} end\n",
-                    union_ty, cond, then_e, else_e
-                )
-            };
-            let calls: Vec<String> = inhabitants.iter().map(|v| format!("f ({})", v)).collect();
-            let src = format!("{}[{}]\n", body, calls.join(", "));
-            if typecheck_with_prelude(Source::source(&src)).is_ok() {
-                accepted.set(accepted.get() + 1);
-                let res = run_soundness_case(&src);
-                prop_assert!(res.is_ok(), "{}", res.unwrap_err());
-            }
-            Ok(())
-        })
+                };
+                let inhabitants: Vec<&str> = members.iter().map(|m| lit_for(m)).collect();
+                let pred_target = match pred {
+                    "is-int" => "Int",
+                    "is-string" => "String",
+                    "is-bool" => "Bool",
+                    "is-unit" => "()",
+                    _ => "",
+                };
+                let in_domain_val = inhabitants[val_pick % inhabitants.len()];
+                // Pick an in-domain value whose runtime tag contradicts `pred` so
+                // any accidental narrowing on a `mut` binding crashes immediately.
+                let cross_val = members
+                    .iter()
+                    .find(|&&m| m != pred_target)
+                    .map(|m| lit_for(m))
+                    .unwrap_or(in_domain_val);
+                let out_of_domain_val = if !members.contains(&"()") {
+                    "()"
+                } else if !members.contains(&"Bool") {
+                    "true"
+                } else {
+                    "[1, 2]"
+                };
+
+                let body = if is_mut {
+                    // Actively mutate `x` before the condition, inside the
+                    // condition after the predicate check, and inside branches:
+                    // occurrence narrowing MUST remain disabled on `mut` bindings.
+                    match mut_mode {
+                        MutReassignMode::NoReassign => format!(
+                            "f = (init :: {}) -> do\n    mut x :: {} = init\n    if {} do {} else {} end\nend\n",
+                            union_ty, union_ty, cond, then_e, else_e
+                        ),
+                        MutReassignMode::BeforeCondInDomain => format!(
+                            "f = (init :: {}) -> do\n    mut x :: {} = init\n    x := {}\n    if {} do {} else {} end\nend\n",
+                            union_ty, union_ty, in_domain_val, cond, then_e, else_e
+                        ),
+                        MutReassignMode::InsideCondAfterPred => format!(
+                            "f = (init :: {}) -> do\n    mut x :: {} = init\n    if (do\n        ok = {}\n        x := {}\n        ok\n    end) do\n        {}\n    else\n        {}\n    end\nend\n",
+                            union_ty, union_ty, cond, cross_val, then_e, else_e
+                        ),
+                        MutReassignMode::InsideBranchesCross => format!(
+                            "f = (init :: {}) -> do\n    mut x :: {} = init\n    if {} do\n        x := {}\n        {}\n    else\n        x := {}\n        {}\n    end\nend\n",
+                            union_ty, union_ty, cond, cross_val, then_e, in_domain_val, else_e
+                        ),
+                        MutReassignMode::OutOfDomain => format!(
+                            "f = (init :: {}) -> do\n    mut x :: {} = init\n    x := {}\n    if {} do {} else {} end\nend\n",
+                            union_ty, union_ty, out_of_domain_val, cond, then_e, else_e
+                        ),
+                    }
+                } else {
+                    format!(
+                        "f = (x :: {}) -> if {} do {} else {} end\n",
+                        union_ty, cond, then_e, else_e
+                    )
+                };
+                let calls: Vec<String> =
+                    inhabitants.iter().map(|v| format!("f ({})", v)).collect();
+                let src = format!("{}[{}]\n", body, calls.join(", "));
+                let tc = typecheck_with_prelude(Source::source(&src));
+                if is_mut && mut_mode == MutReassignMode::OutOfDomain {
+                    prop_assert!(
+                        tc.is_err(),
+                        "out-of-domain mut reassignment must be rejected statically:\n{}",
+                        src
+                    );
+                }
+                if tc.is_ok() {
+                    accepted.set(accepted.get() + 1);
+                    if is_mut && mut_mode != MutReassignMode::NoReassign {
+                        accepted_mut_reassign.set(accepted_mut_reassign.get() + 1);
+                    }
+                    let res = run_soundness_case(&src);
+                    prop_assert!(res.is_ok(), "{}", res.unwrap_err());
+                }
+                Ok(())
+            },
+        )
         .expect("occurrence narrowing proptest fuzzer must never find a runtime crash");
     assert!(
         accepted.get() >= 15,
         "occurrence fuzzer should accept meaningful well-typed cases (got {})",
         accepted.get()
+    );
+    assert!(
+        accepted_mut_reassign.get() >= 10,
+        "occurrence fuzzer should accept meaningful well-typed mut := reassignment cases (got {})",
+        accepted_mut_reassign.get()
     );
 }
 
@@ -300,10 +389,7 @@ fn proptest_adt_variance_and_bidirectional_containers_soundness() {
         ],
     );
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(64)
-    });
+    let mut runner = deterministic_runner(64);
     runner
         .run(&strategy, |((name, decl, ctor_expr, use_expr), (src_arg, dst_arg))| {
             let adt_name = if name == "SinkWide" { "Sink" } else { name };
@@ -338,10 +424,7 @@ fn proptest_effect_handle_discharge_soundness() {
         any::<bool>(),
     );
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(64)
-    });
+    let mut runner = deterministic_runner(64);
     runner
         .run(&strategy, |(payload, arm_pat, is_condition)| {
             let src = if is_condition {
@@ -408,10 +491,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
     let payload_strategy = proptest::collection::vec(hostile_token, 0..10)
         .prop_map(|parts| parts.concat());
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(128)
-    });
+    let mut runner = deterministic_runner(128);
 
     // 0. Backtick command syntax is rejected at lex time.
     let backtick_err = typecheck_with_prelude(Source::source("`echo hi`"))
@@ -674,10 +754,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
         }
     };
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(64)
-    });
+    let mut runner = deterministic_runner(64);
 
     runner
         .run(&spec_strat, |spec| {
@@ -949,10 +1026,7 @@ fn proptest_mut_destructuring_concurrency_and_effects_soundness() {
         any::<bool>(),
     );
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(48)
-    });
+    let mut runner = deterministic_runner(48);
     runner
         .run(&strategy, |(init_a, init_b, tasks, trigger_restart)| {
             let mut src = String::from(
@@ -1008,12 +1082,12 @@ recovered = do
     on-raise err do
         | :needs-patch n -> do
             total := total + 100
-            err.try-restart :use-value (n + 1) 0
+            err.try-restart :use-value (if is-int n do n + 1 else 0 end) 0
         end
     end
     step = v -> do
         on-restart do
-            | :use-value fixed -> fixed
+            | :use-value fixed -> if is-int fixed do fixed else -1 end
         end
         raise :needs-patch v
     end
@@ -1070,10 +1144,7 @@ fn proptest_pattern_aliases_field_sections_and_impl_for_soundness() {
         any::<bool>(),
     );
 
-    let mut runner = TestRunner::new(Config {
-        failure_persistence: None,
-        ..Config::with_cases(64)
-    });
+    let mut runner = deterministic_runner(64);
 
     runner
         .run(&strat, |(items, lo0, hi0, use_constrained_list)| {
@@ -1221,4 +1292,773 @@ trait-out = {trait_check}
             Ok(())
         })
         .expect("@ aliases, .field sections, and impl-for QuickCheck fuzzer must pass");
+}
+
+#[test]
+fn proptest_nested_handle_k_resume_decline_and_escape_soundness() {
+    #[derive(Clone, Copy, Debug)]
+    struct FuzzInnerEff(i64);
+    impl kikkoscript::Inject for FuzzInnerEff {
+        fn serialize(val: Self) -> Data {
+            Data::Integer(val.0)
+        }
+        fn deserialize(data: Data) -> Option<Self> {
+            match data {
+                Data::Integer(n) => Some(FuzzInnerEff(n)),
+                _ => None,
+            }
+        }
+        fn ty() -> kikkoscript::Ty {
+            kikkoscript::Ty::Int
+        }
+    }
+    impl kikkoscript::EffectType for FuzzInnerEff {
+        const NAME: &'static str = "Inner";
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BodyKind {
+        InnerOnly,
+        InnerThenOuter,
+        TwoInners,
+        InnerOuterInner,
+        OuterOnly,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InnerArmMode {
+        DirectResume,
+        HandleOuterInResume,
+        Decline,
+        Abort,
+        MutStashResumeInferred,
+        MutStashResumePureAnnot,
+        MutStashDeclineInferred,
+        MutStashDeclinePureAnnot,
+        TrampResume,
+        TrampHandleOuterResume,
+        TrampDecline,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum OuterWrapMode {
+        None,
+        HandleOuterResume,
+        HandleInnerResume,
+        HandleBothResume,
+        HandleOuterDecline,
+        NestedOuterHandlesInnerDeclines,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EntryAnnotMode {
+        EffectInferred,
+        PureCanEmpty,
+        InnerOnlyCan,
+    }
+
+    let strategy = (
+        prop_oneof![
+            Just(BodyKind::InnerOnly),
+            Just(BodyKind::InnerThenOuter),
+            Just(BodyKind::TwoInners),
+            Just(BodyKind::InnerOuterInner),
+            Just(BodyKind::OuterOnly),
+        ],
+        prop_oneof![
+            Just(InnerArmMode::DirectResume),
+            Just(InnerArmMode::HandleOuterInResume),
+            Just(InnerArmMode::Decline),
+            Just(InnerArmMode::Abort),
+            Just(InnerArmMode::MutStashResumeInferred),
+            Just(InnerArmMode::MutStashResumePureAnnot),
+            Just(InnerArmMode::MutStashDeclineInferred),
+            Just(InnerArmMode::MutStashDeclinePureAnnot),
+            Just(InnerArmMode::TrampResume),
+            Just(InnerArmMode::TrampHandleOuterResume),
+            Just(InnerArmMode::TrampDecline),
+        ],
+        prop_oneof![
+            Just(OuterWrapMode::None),
+            Just(OuterWrapMode::HandleOuterResume),
+            Just(OuterWrapMode::HandleInnerResume),
+            Just(OuterWrapMode::HandleBothResume),
+            Just(OuterWrapMode::HandleOuterDecline),
+            Just(OuterWrapMode::NestedOuterHandlesInnerDeclines),
+        ],
+        prop_oneof![
+            Just(EntryAnnotMode::EffectInferred),
+            Just(EntryAnnotMode::PureCanEmpty),
+            Just(EntryAnnotMode::InnerOnlyCan),
+        ],
+        any::<bool>(),
+    );
+
+    let mut runner = deterministic_runner(260);
+    let accepted_pure = std::cell::Cell::new(0usize);
+    let accepted_no_outer_with_inner = std::cell::Cell::new(0usize);
+    let rejected_or_retains_outer = std::cell::Cell::new(0usize);
+
+    runner
+        .run(
+            &strategy,
+            |(body_kind, inner_mode, outer_mode, annot_mode, call_outside_outer)| {
+                let is_tramp = matches!(
+                    inner_mode,
+                    InnerArmMode::TrampResume
+                        | InnerArmMode::TrampHandleOuterResume
+                        | InnerArmMode::TrampDecline
+                );
+                let is_stash = matches!(
+                    inner_mode,
+                    InnerArmMode::MutStashResumeInferred
+                        | InnerArmMode::MutStashResumePureAnnot
+                        | InnerArmMode::MutStashDeclineInferred
+                        | InnerArmMode::MutStashDeclinePureAnnot
+                );
+
+                let raw_body = match body_kind {
+                    BodyKind::InnerOnly => "Inner 1",
+                    BodyKind::InnerThenOuter => "x = Inner 1\n    Outer 2 + x",
+                    BodyKind::TwoInners => "a = Inner 1\n    b = Inner 2\n    a + b",
+                    BodyKind::InnerOuterInner => {
+                        "a = Inner 1\n    b = Outer 2\n    c = Inner 3\n    a + b + c"
+                    }
+                    BodyKind::OuterOnly => "Outer 10",
+                };
+                let body_expr = if is_tramp {
+                    format!("Done (do\n    {}\nend)", raw_body)
+                } else {
+                    raw_body.to_string()
+                };
+
+                let inner_arm = match inner_mode {
+                    InnerArmMode::DirectResume => "| Inner n -> k.resume (n + 1)",
+                    InnerArmMode::HandleOuterInResume => {
+                        "| Inner n -> handle (k.resume (n + 1)) with k2 do\n        | Outer m -> k2.resume (m + 10)\n    end"
+                    }
+                    InnerArmMode::Decline => "| Inner _ -> k.decline ()",
+                    InnerArmMode::Abort => "| Inner n -> n + 100",
+                    InnerArmMode::MutStashResumeInferred | InnerArmMode::MutStashResumePureAnnot => {
+                        "| Inner n -> do\n        stash := () -> k.resume (n + 1)\n        0\n    end"
+                    }
+                    InnerArmMode::MutStashDeclineInferred | InnerArmMode::MutStashDeclinePureAnnot => {
+                        "| Inner _ -> do\n        stash := k.decline\n        0\n    end"
+                    }
+                    InnerArmMode::TrampResume => "| Inner n -> More (-> k.resume (n + 1))",
+                    InnerArmMode::TrampHandleOuterResume => {
+                        "| Inner n -> More (-> handle (k.resume (n + 1)) with k2 do\n        | Outer m -> k2.resume (m + 10)\n    end)"
+                    }
+                    InnerArmMode::TrampDecline => "| Inner _ -> More (-> k.decline ())",
+                };
+
+                let inner_handle = format!(
+                    "handle do\n    {}\nend with k do\n    {}\nend",
+                    body_expr, inner_arm
+                );
+
+                let stash_decl = match inner_mode {
+                    InnerArmMode::MutStashResumePureAnnot
+                    | InnerArmMode::MutStashDeclinePureAnnot => {
+                        "mut stash :: (() -> Int can ()) = () -> 0"
+                    }
+                    _ => "mut stash = () -> 0",
+                };
+
+                let wrap_outer = |expr: &str| -> String {
+                    match outer_mode {
+                        OuterWrapMode::None => expr.to_string(),
+                        OuterWrapMode::HandleOuterResume => format!(
+                            "handle do\n    {}\nend with k-out do\n    | Outer m -> k-out.resume (m + 10)\nend",
+                            expr
+                        ),
+                        OuterWrapMode::HandleInnerResume => format!(
+                            "handle do\n    {}\nend with k-out do\n    | Inner n -> k-out.resume (n + 20)\nend",
+                            expr
+                        ),
+                        OuterWrapMode::HandleBothResume => format!(
+                            "handle do\n    {}\nend with k-out do\n    | Outer m -> k-out.resume (m + 10)\n    | Inner n -> k-out.resume (n + 20)\nend",
+                            expr
+                        ),
+                        OuterWrapMode::HandleOuterDecline => format!(
+                            "handle do\n    {}\nend with k-out do\n    | Outer _ -> k-out.decline ()\nend",
+                            expr
+                        ),
+                        OuterWrapMode::NestedOuterHandlesInnerDeclines => format!(
+                            "handle do\n    handle do\n        {}\n    end with k-mid do\n        | Inner _ -> k-mid.decline ()\n    end\nend with k-out do\n    | Outer m -> k-out.resume (m + 10)\nend",
+                            expr
+                        ),
+                    }
+                };
+
+                let entry_body = if is_stash {
+                    if call_outside_outer {
+                        let wrapped = wrap_outer(&inner_handle);
+                        format!("{}\n_ = {}\nstash ()", stash_decl, wrapped)
+                    } else {
+                        let inside = format!("{}\n_ = {}\nstash ()", stash_decl, inner_handle);
+                        wrap_outer(&inside)
+                    }
+                } else if is_tramp {
+                    if call_outside_outer {
+                        let wrapped = wrap_outer(&inner_handle);
+                        format!("t = {}\nrun-tramp t", wrapped)
+                    } else {
+                        let inside = format!("t = {}\nrun-tramp t", inner_handle);
+                        wrap_outer(&inside)
+                    }
+                } else {
+                    wrap_outer(&inner_handle)
+                };
+
+                let entry_decl = match annot_mode {
+                    EntryAnnotMode::EffectInferred => {
+                        format!("entry = () -> do\n    {}\nend\nentry ()\n", entry_body)
+                    }
+                    EntryAnnotMode::PureCanEmpty => format!(
+                        "entry :: () -> Int can ()\nentry = () -> do\n    {}\nend\nentry ()\n",
+                        entry_body
+                    ),
+                    EntryAnnotMode::InnerOnlyCan => format!(
+                        "entry :: () -> Int can Inner\nentry = () -> do\n    {}\nend\nentry ()\n",
+                        entry_body
+                    ),
+                };
+
+                let src = format!(
+                    "effect Outer\neffect Inner\ntype Tramp =\n    | Done Int\n    | More (() -> Tramp)\nrun-tramp = t -> match t do\n    | Done n -> n\n    | More step -> run-tramp (step ())\nend\n{}",
+                    entry_decl
+                );
+
+                match typecheck_with_prelude(Source::source(&src)) {
+                    Err(_) => {
+                        rejected_or_retains_outer.set(rejected_or_retains_outer.get() + 1);
+                    }
+                    Ok(inferred) => {
+                        let has_outer = inferred.effects.iter().any(|t| t.name == "Outer");
+                        let has_inner = inferred.effects.iter().any(|t| t.name == "Inner");
+                        if has_outer {
+                            rejected_or_retains_outer.set(rejected_or_retains_outer.get() + 1);
+                        } else {
+                            let closure = compile_with_prelude(Source::source(&src)).map_err(|e| {
+                                proptest::test_runner::TestCaseError::fail(format!(
+                                    "well-typed nested handle program failed compilation: {}\n{}",
+                                    e, src
+                                ))
+                            })?;
+                            prop_assert!(
+                                closure.lambda.verify(),
+                                "compiled bytecode failed verification:\n{}",
+                                src
+                            );
+                            if !has_inner {
+                                // Neither `Outer` nor `Inner` in residual row: MUST succeed
+                                // with ZERO effect handlers installed.
+                                accepted_pure.set(accepted_pure.get() + 1);
+                                let mut host = Host::sandbox(200_000);
+                                let eval = host.run_closure(closure);
+                                prop_assert!(
+                                    eval.is_ok(),
+                                    "inferred row omitted Outer and Inner ({:?}), yet runtime failed: {:?}\n{}",
+                                    inferred.effects,
+                                    eval.err(),
+                                    src
+                                );
+                                prop_assert!(
+                                    matches!(eval.unwrap(), Data::Integer(_)),
+                                    "expected Int result for pure nested handle program:\n{}",
+                                    src
+                                );
+                            } else {
+                                // Residual row omits `Outer` while permitting `Inner`: MUST
+                                // succeed with ONLY an `Inner` handler and NO `Outer` handler.
+                                accepted_no_outer_with_inner
+                                    .set(accepted_no_outer_with_inner.get() + 1);
+                                let mut host = Host::sandbox(200_000)
+                                    .on_effect(|FuzzInnerEff(n)| Ok(n + 5));
+                                let eval = host.run_closure(closure);
+                                prop_assert!(
+                                    eval.is_ok(),
+                                    "inferred row omitted Outer ({:?}), yet runtime failed with only Inner handler: {:?}\n{}",
+                                    inferred.effects,
+                                    eval.err(),
+                                    src
+                                );
+                                prop_assert!(
+                                    matches!(eval.unwrap(), Data::Integer(_)),
+                                    "expected Int result for Inner-only nested handle program:\n{}",
+                                    src
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("nested handle k.resume/k.decline/escape fuzzer must never miss an unhandled Outer effect");
+
+    assert!(
+        accepted_pure.get() >= 25,
+        "fuzzer should exercise many pure nested-handle programs (got {})",
+        accepted_pure.get()
+    );
+    assert!(
+        accepted_no_outer_with_inner.get() >= 10,
+        "fuzzer should exercise Outer-free Inner-residual programs (got {})",
+        accepted_no_outer_with_inner.get()
+    );
+    assert!(
+        rejected_or_retains_outer.get() >= 25,
+        "fuzzer should also generate adversarial escaping/Outer-retaining cases (got {})",
+        rejected_or_retains_outer.get()
+    );
+}
+
+#[test]
+fn proptest_where_contract_mut_alias_and_restart_soundness() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ContractKind {
+        ScalarInt,
+        ScalarString,
+        NonScalarRecord,
+        NonScalarFunc,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ExerciseKind {
+        MutReassign,
+        ForwardMut,
+        InnerAliasMut,
+        OuterAliasMut,
+        TypeAscribe,
+        NominalRecord,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HandlerMode {
+        NoHandler,
+        RestartOnce,
+        TryRestart,
+        CheckHasRestart,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RestartPayloadKind {
+        ValidMatch,
+        FailingPredMatch,
+        MismatchedScalar,
+        MismatchedNonScalar,
+    }
+
+    let strategy = (
+        prop_oneof![
+            Just(ContractKind::ScalarInt),
+            Just(ContractKind::ScalarString),
+            Just(ContractKind::NonScalarRecord),
+            Just(ContractKind::NonScalarFunc),
+        ],
+        prop_oneof![
+            Just(ExerciseKind::MutReassign),
+            Just(ExerciseKind::ForwardMut),
+            Just(ExerciseKind::InnerAliasMut),
+            Just(ExerciseKind::OuterAliasMut),
+            Just(ExerciseKind::TypeAscribe),
+            Just(ExerciseKind::NominalRecord),
+        ],
+        prop_oneof![
+            Just(HandlerMode::NoHandler),
+            Just(HandlerMode::RestartOnce),
+            Just(HandlerMode::TryRestart),
+            Just(HandlerMode::CheckHasRestart),
+        ],
+        prop_oneof![
+            Just(RestartPayloadKind::ValidMatch),
+            Just(RestartPayloadKind::FailingPredMatch),
+            Just(RestartPayloadKind::MismatchedScalar),
+            Just(RestartPayloadKind::MismatchedNonScalar),
+        ],
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        0u8..8u8,
+    );
+
+    let mut runner = deterministic_runner(260);
+    let accepted = std::cell::Cell::new(0usize);
+    let scalar_restarts_exercised = std::cell::Cell::new(0usize);
+    let non_scalar_restarts_exercised = std::cell::Cell::new(0usize);
+
+    runner
+        .run(
+            &strategy,
+            |(
+                contract_kind,
+                exercise_kind,
+                handler_mode,
+                payload_kind,
+                init_valid,
+                next1_valid,
+                next2_valid,
+                mismatch_roll,
+            )| {
+                let static_type_mismatch = mismatch_roll == 0;
+                let (c_name, valid_lit, bad_pred_lit, wrong_ty_lit, obs_fn_name) =
+                    match contract_kind {
+                        ContractKind::ScalarInt => ("Pos", "42", "0", "\"bad\"", "obs-pos"),
+                        ContractKind::ScalarString => {
+                            ("Non-Blank", "\"kikko\"", "\"\"", "123", "obs-str")
+                        }
+                        ContractKind::NonScalarRecord => (
+                            "Pos-Rec",
+                            "Pos-Rec { n = 10 }",
+                            "Pos-Rec { n = 0 }",
+                            "\"bad\"",
+                            "obs-rec",
+                        ),
+                        ContractKind::NonScalarFunc => (
+                            "Pos-Fn",
+                            "(n -> n + 5)",
+                            "(n -> n - 5)",
+                            "999",
+                            "obs-fn",
+                        ),
+                    };
+
+                let init_expr = if static_type_mismatch {
+                    wrong_ty_lit
+                } else if init_valid {
+                    valid_lit
+                } else {
+                    bad_pred_lit
+                };
+                let next1_expr = if next1_valid { valid_lit } else { bad_pred_lit };
+                let next2_expr = if next2_valid { valid_lit } else { bad_pred_lit };
+
+                // Determine whether this exercise constructs a contracted nominal
+                // record directly (`is_scalar_effective` tracks whether the failing
+                // contract is scalar and therefore offers `:use-value`).
+                let (exercise_code, expects_violation, is_scalar_effective) = match exercise_kind {
+                    ExerciseKind::MutReassign => (
+                        format!(
+                            "mut x :: {c} = {init}\n    x := {next1}\n    {obs} x",
+                            c = c_name,
+                            init = init_expr,
+                            next1 = next1_expr,
+                            obs = obs_fn_name
+                        ),
+                        !init_valid || !next1_valid,
+                        matches!(
+                            contract_kind,
+                            ContractKind::ScalarInt | ContractKind::ScalarString
+                        ),
+                    ),
+                    ExerciseKind::ForwardMut => (
+                        format!(
+                            "get-x = () -> x\n    mut x :: {c} = {init}\n    set-x = v -> x := v\n    _ = get-x ()\n    set-x {next1}\n    {obs} (get-x ())",
+                            c = c_name,
+                            init = init_expr,
+                            next1 = next1_expr,
+                            obs = obs_fn_name
+                        ),
+                        !init_valid || !next1_valid,
+                        matches!(
+                            contract_kind,
+                            ContractKind::ScalarInt | ContractKind::ScalarString
+                        ),
+                    ),
+                    ExerciseKind::InnerAliasMut => (
+                        format!(
+                            "mut (x as y) :: {c} = {init}\n    x := {next1}\n    y := {next2}\n    {obs} x and {obs} y",
+                            c = c_name,
+                            init = init_expr,
+                            next1 = next1_expr,
+                            next2 = next2_expr,
+                            obs = obs_fn_name
+                        ),
+                        !init_valid || !next1_valid || !next2_valid,
+                        matches!(
+                            contract_kind,
+                            ContractKind::ScalarInt | ContractKind::ScalarString
+                        ),
+                    ),
+                    ExerciseKind::OuterAliasMut => (
+                        format!(
+                            "mut (x :: {c}) as y = {init}\n    x := {next1}\n    y := {next2}\n    {obs} x and {obs} y",
+                            c = c_name,
+                            init = init_expr,
+                            next1 = next1_expr,
+                            next2 = next2_expr,
+                            obs = obs_fn_name
+                        ),
+                        !init_valid || !next1_valid || !next2_valid,
+                        matches!(
+                            contract_kind,
+                            ContractKind::ScalarInt | ContractKind::ScalarString
+                        ),
+                    ),
+                    ExerciseKind::TypeAscribe => (
+                        format!(
+                            "v = ({init}) :: {c}\n    {obs} v",
+                            c = c_name,
+                            init = init_expr,
+                            obs = obs_fn_name
+                        ),
+                        !init_valid,
+                        matches!(
+                            contract_kind,
+                            ContractKind::ScalarInt | ContractKind::ScalarString
+                        ),
+                    ),
+                    ExerciseKind::NominalRecord => match contract_kind {
+                        ContractKind::NonScalarRecord => {
+                            let n0 = if static_type_mismatch {
+                                "\"bad\""
+                            } else if init_valid {
+                                "10"
+                            } else {
+                                "0"
+                            };
+                            let n1 = if next1_valid { "20" } else { "-3" };
+                            (
+                                format!(
+                                    "r0 = Pos-Rec {{ n = {n0} }}\n    r1 = Pos-Rec {{ ..r0, n = {n1} }}\n    obs-rec r1"
+                                ),
+                                !init_valid || !next1_valid,
+                                false,
+                            )
+                        }
+                        ContractKind::ScalarInt => (
+                            format!(
+                                "w0 = Wrap-Int {{ v = {init} }}\n    w1 = Wrap-Int {{ ..w0, v = {next1} }}\n    obs-pos w1.v",
+                                init = init_expr,
+                                next1 = next1_expr
+                            ),
+                            !init_valid || !next1_valid,
+                            false,
+                        ),
+                        ContractKind::ScalarString => (
+                            format!(
+                                "w0 = Wrap-Str {{ v = {init} }}\n    w1 = Wrap-Str {{ ..w0, v = {next1} }}\n    obs-str w1.v",
+                                init = init_expr,
+                                next1 = next1_expr
+                            ),
+                            !init_valid || !next1_valid,
+                            false,
+                        ),
+                        ContractKind::NonScalarFunc => (
+                            format!(
+                                "w0 = Wrap-Fn {{ v = {init} }}\n    w1 = Wrap-Fn {{ ..w0, v = {next1} }}\n    obs-fn w1.v",
+                                init = init_expr,
+                                next1 = next1_expr
+                            ),
+                            !init_valid || !next1_valid,
+                            false,
+                        ),
+                    },
+                };
+
+                let replacement_expr = match (contract_kind, payload_kind) {
+                    (ContractKind::ScalarInt, RestartPayloadKind::ValidMatch) => "7",
+                    (ContractKind::ScalarInt, RestartPayloadKind::FailingPredMatch) => "-3",
+                    (ContractKind::ScalarInt, RestartPayloadKind::MismatchedScalar) => "\"oops\"",
+                    (ContractKind::ScalarInt, RestartPayloadKind::MismatchedNonScalar) => {
+                        "Pos-Rec { n = 5 }"
+                    }
+                    (ContractKind::ScalarString, RestartPayloadKind::ValidMatch) => "\"fixed\"",
+                    (ContractKind::ScalarString, RestartPayloadKind::FailingPredMatch) => "\"\"",
+                    (ContractKind::ScalarString, RestartPayloadKind::MismatchedScalar) => "999",
+                    (ContractKind::ScalarString, RestartPayloadKind::MismatchedNonScalar) => {
+                        "(n -> n + 1)"
+                    }
+                    (ContractKind::NonScalarRecord, RestartPayloadKind::ValidMatch) => {
+                        "Pos-Rec { n = 7 }"
+                    }
+                    (ContractKind::NonScalarRecord, RestartPayloadKind::FailingPredMatch) => {
+                        "Fake-Rec { n = 0 }"
+                    }
+                    (ContractKind::NonScalarRecord, RestartPayloadKind::MismatchedScalar) => "999",
+                    (ContractKind::NonScalarRecord, RestartPayloadKind::MismatchedNonScalar) => {
+                        "(n -> n + 1)"
+                    }
+                    (ContractKind::NonScalarFunc, RestartPayloadKind::ValidMatch) => "(n -> n + 9)",
+                    (ContractKind::NonScalarFunc, RestartPayloadKind::FailingPredMatch) => {
+                        "(n -> n - 9)"
+                    }
+                    (ContractKind::NonScalarFunc, RestartPayloadKind::MismatchedScalar) => {
+                        "\"oops\""
+                    }
+                    (ContractKind::NonScalarFunc, RestartPayloadKind::MismatchedNonScalar) => {
+                        "Pos-Rec { n = 5 }"
+                    }
+                };
+
+                let body_wrapped = match handler_mode {
+                    HandlerMode::NoHandler => format!("do\n    {}\nend\n", exercise_code),
+                    HandlerMode::RestartOnce => format!(
+                        "mut tried = false\ndo\n    on-raise err do\n        | :std/contract-failed _ -> if not tried do\n            tried := true\n            err.restart :use-value ({})\n        else\n            true\n        end\n    end\n    {}\nend\n",
+                        replacement_expr, exercise_code
+                    ),
+                    HandlerMode::TryRestart => format!(
+                        "mut tried = false\ndo\n    on-raise err do\n        | :std/contract-failed _ -> if not tried do\n            tried := true\n            err.try-restart :use-value ({}) true\n        else\n            true\n        end\n    end\n    {}\nend\n",
+                        replacement_expr, exercise_code
+                    ),
+                    HandlerMode::CheckHasRestart => format!(
+                        "do\n    on-raise err do\n        | :std/contract-failed _ -> err.has-restart :use-value == {}\n    end\n    {}\nend\n",
+                        if is_scalar_effective { "true" } else { "false" },
+                        exercise_code
+                    ),
+                };
+
+                let src = format!(
+                    concat!(
+                        "type Pos = Int where n -> n > 0\n",
+                        "type Non-Blank = String where s -> str-len s > 0\n",
+                        "record Pos-Rec = {{ n :: Int }} where r -> r.n > 0\n",
+                        "record Fake-Rec = {{ n :: Int }}\n",
+                        "type Pos-Fn = Int -> Int where f -> f 1 > 0\n",
+                        "record Wrap-Int = {{ v :: Int }} where w -> w.v > 0\n",
+                        "record Wrap-Str = {{ v :: String }} where w -> str-len w.v > 0\n",
+                        "record Wrap-Fn = {{ v :: Int -> Int }} where w -> w.v 1 > 0\n",
+                        "obs-pos = (n :: Int) -> (n + 1) > 1\n",
+                        "obs-str = (s :: String) -> str-len s > 0\n",
+                        "obs-rec = (r :: Pos-Rec) -> r.n > 0\n",
+                        "obs-fn = (f :: (Int -> Int)) -> f 1 > 0\n",
+                        "{}"
+                    ),
+                    body_wrapped
+                );
+
+                let tc = typecheck_with_prelude(Source::source(&src));
+                if static_type_mismatch {
+                    prop_assert!(
+                        tc.is_err(),
+                        "statically ill-typed contract init must be rejected:\n{}",
+                        src
+                    );
+                    return Ok(());
+                }
+
+                prop_assert!(
+                    tc.is_ok(),
+                    "well-typed contract program failed typecheck: {:?}\n{}",
+                    tc.err(),
+                    src
+                );
+                accepted.set(accepted.get() + 1);
+
+                let closure = compile_with_prelude(Source::source(&src)).map_err(|e| {
+                    proptest::test_runner::TestCaseError::fail(format!(
+                        "well-typed contract program failed compilation: {}\n{}",
+                        e, src
+                    ))
+                })?;
+                prop_assert!(
+                    closure.lambda.verify(),
+                    "compiled contract bytecode failed verification:\n{}",
+                    src
+                );
+
+                let mut host = Host::sandbox(200_000);
+                let eval = host.run_closure(closure);
+
+                match handler_mode {
+                    HandlerMode::NoHandler => {
+                        if expects_violation {
+                            match eval {
+                                Err(HostError::Runtime(trace)) => {
+                                    prop_assert_eq!(
+                                        trace.kind(),
+                                        "Condition",
+                                        "contract violation must raise Condition, not {}: {}\n{}",
+                                        trace.kind(),
+                                        trace,
+                                        src
+                                    );
+                                    prop_assert!(
+                                        trace.to_string().contains(":std/contract-failed"),
+                                        "expected :std/contract-failed, got: {}\n{}",
+                                        trace,
+                                        src
+                                    );
+                                }
+                                other => prop_assert!(
+                                    false,
+                                    "where contract violation was silently bypassed or crashed wrongly: {:?}\n{}",
+                                    other,
+                                    src
+                                ),
+                            }
+                        } else {
+                            prop_assert_eq!(
+                                eval.ok(),
+                                Some(Data::Boolean(true)),
+                                "valid contract program must evaluate to true:\n{}",
+                                src
+                            );
+                        }
+                    }
+                    HandlerMode::RestartOnce => {
+                        if expects_violation && !is_scalar_effective {
+                            non_scalar_restarts_exercised
+                                .set(non_scalar_restarts_exercised.get() + 1);
+                            match eval {
+                                Err(HostError::Runtime(trace)) => {
+                                    prop_assert_eq!(
+                                        trace.kind(),
+                                        "Restart",
+                                        "non-scalar contract must reject :use-value with Restart error, not {}: {}\n{}",
+                                        trace.kind(),
+                                        trace,
+                                        src
+                                    );
+                                }
+                                other => prop_assert!(
+                                    false,
+                                    "non-scalar contract must not offer :use-value restart: {:?}\n{}",
+                                    other,
+                                    src
+                                ),
+                            }
+                        } else {
+                            if expects_violation && is_scalar_effective {
+                                scalar_restarts_exercised.set(scalar_restarts_exercised.get() + 1);
+                            }
+                            prop_assert_eq!(
+                                eval.ok(),
+                                Some(Data::Boolean(true)),
+                                "scalar restart or valid contract must return true without bypass or type crash:\n{}",
+                                src
+                            );
+                        }
+                    }
+                    HandlerMode::TryRestart | HandlerMode::CheckHasRestart => {
+                        prop_assert_eq!(
+                            eval.ok(),
+                            Some(Data::Boolean(true)),
+                            "try-restart / has-restart contract program must return true cleanly:\n{}",
+                            src
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("where-contract mut/alias/restart fuzzer must never silently bypass a contract or crash with a type error");
+
+    assert!(
+        accepted.get() >= 180,
+        "where-contract fuzzer should exercise broad well-typed coverage (got {})",
+        accepted.get()
+    );
+    assert!(
+        scalar_restarts_exercised.get() >= 10,
+        "where-contract fuzzer should exercise scalar :use-value restarts (got {})",
+        scalar_restarts_exercised.get()
+    );
+    assert!(
+        non_scalar_restarts_exercised.get() >= 10,
+        "where-contract fuzzer should exercise non-scalar restart rejection (got {})",
+        non_scalar_restarts_exercised.get()
+    );
 }

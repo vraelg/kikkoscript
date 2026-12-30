@@ -148,17 +148,11 @@ std = mod do
         end
 
         ;;; Validates `val` against `spec`, returning `val` unchanged on success or
-        ;;; raising `:std.spec/invalid` with a `Spec-Report` payload and a
-        ;;; `:use-value` restart on failure.
+        ;;; raising `:std.spec/invalid` with a `Spec-Report` payload on failure.
         assert-valid :: Spec[a] -> a -> a can raise :std.spec/invalid
-        assert-valid = s val -> do
-            on-restart do
-                | :use-value replacement -> replacement
-            end
-            match explain-data s val do
-                | None -> val
-                | Some report -> raise :std.spec/invalid report
-            end
+        assert-valid = s val -> match explain-data s val do
+            | None -> val
+            | Some report -> raise :std.spec/invalid report
         end
 
         ;;; Builds a named `Spec[a]` from a pure predicate function `a -> Bool`.

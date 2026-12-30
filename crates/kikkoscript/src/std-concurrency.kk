@@ -151,16 +151,32 @@ std = mod do
         cancel-task = s task -> s.cancel task.id
 
         scope-core = is-sub on-tick body -> do
-            type Coop-Step[t, e] =
+            type Coop-Step[t, e, ks, kf] =
                 | Coop-Step-Done
                 | Coop-Step-Aborted
                 | Coop-Step-Fail e
-                | Coop-Step-Yield (Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-                | Coop-Step-Fork (t, Coop-Fork-Res -> Coop-Step[t, e] can Coop-Protocol)
-                | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-                | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-                | Coop-Step-Park (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
-                | Coop-Step-Wake (Int, Bool, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+                | Coop-Step-Yield ks
+                | Coop-Step-Fork (t, kf)
+                | Coop-Step-Wait (Int, ks)
+                | Coop-Step-Cancel (Int, ks)
+                | Coop-Step-Park (Int, ks)
+                | Coop-Step-Wake (Int, Bool, ks)
+
+            ;; Call-local handoff slot storing the next suspended scheduler step
+            ;; so `k.resume` returns `()` rather than a recursive `Coop-Step`,
+            ;; keeping `Coop-Step` non-recursive and open to arbitrary user
+            ;; effects `..e` while immediately dropping continuation ownership
+            ;; on every `take-step ()`.
+            mut step-slot = Coop-Step-Done
+            take-step = -> do
+                st = step-slot
+                step-slot := Coop-Step-Done
+                st
+            end
+            ;; Call-local handoff slot for `s.spawn` so `protocol.Coop-Fork`
+            ;; carries only `Scope-Token` (strictly monomorphic) instead of
+            ;; unifying child-task effect rows across unrelated scopes.
+            mut pending-fork = None
 
             ;; Call-local unspoofable write-to-private-cell scope identity probe
             ;; (zero module-level `mut` so `Host::par_call` remains pure and
@@ -187,9 +203,6 @@ std = mod do
                 end
             end
             mut scope-closed = false
-            defer do
-                scope-closed := true
-            end
             ensure-open = -> when scope-closed do
                 raise :std/scope-closed (Cond-Msg {
                     message = "Cannot use a `std.concurrency` scope handle after its `scope` has exited",
@@ -207,21 +220,25 @@ std = mod do
                 root-cancelled := true
             end
 
-            run-task = (thunk, on-abort, on-fail) -> handle (handle do
+            run-task = (thunk, on-abort, notify-fail) -> handle (handle do
                 thunk ()
-                Coop-Step-Done
+                step-slot := Coop-Step-Done
+                ()
             end with do
                 | raise :std/task-cancelled -> do
                     on-abort ()
-                    Coop-Step-Aborted
+                    step-slot := Coop-Step-Aborted
+                    ()
                 end
                 | raise err -> do
-                    on-fail err
-                    Coop-Step-Fail err
+                    notify-fail err
+                    step-slot := Coop-Step-Fail err
+                    ()
                 end
             end) with k do
                 | protocol.Coop-Yield probe -> if is-my-scope probe do
-                    Coop-Step-Yield (sig -> k.resume sig)
+                    step-slot := Coop-Step-Yield (sig -> k.resume sig)
+                    ()
                 else if is-sub do
                     res = protocol.Coop-Yield probe
                     note-parent-abort res
@@ -229,10 +246,17 @@ std = mod do
                 else
                     k.resume Coop-Foreign
                 end
-                | protocol.Coop-Fork (probe, child) -> if is-my-scope probe do
-                    Coop-Step-Fork (child, res -> k.resume res)
+                | protocol.Coop-Fork probe -> if is-my-scope probe do
+                    match pending-fork do
+                        | Some child -> do
+                            pending-fork := None
+                            step-slot := Coop-Step-Fork (child, res -> k.resume res)
+                            ()
+                        end
+                        | None -> k.resume Coop-Fork-Foreign
+                    end
                 else if is-sub do
-                    res = protocol.Coop-Fork (probe, child)
+                    res = protocol.Coop-Fork probe
                     when (match res do
                         | Coop-Fork-Abort -> true
                         | _ -> false
@@ -244,7 +268,8 @@ std = mod do
                     k.resume Coop-Fork-Foreign
                 end
                 | protocol.Coop-Wait (probe, tid) -> if is-my-scope probe do
-                    Coop-Step-Wait (tid, sig -> k.resume sig)
+                    step-slot := Coop-Step-Wait (tid, sig -> k.resume sig)
+                    ()
                 else if is-sub do
                     res = protocol.Coop-Wait (probe, tid)
                     note-parent-abort res
@@ -253,7 +278,8 @@ std = mod do
                     k.resume Coop-Foreign
                 end
                 | protocol.Coop-Cancel (probe, tid) -> if is-my-scope probe do
-                    Coop-Step-Cancel (tid, sig -> k.resume sig)
+                    step-slot := Coop-Step-Cancel (tid, sig -> k.resume sig)
+                    ()
                 else if is-sub do
                     res = protocol.Coop-Cancel (probe, tid)
                     note-parent-abort res
@@ -262,7 +288,8 @@ std = mod do
                     k.resume Coop-Foreign
                 end
                 | protocol.Coop-Park (probe, key) -> if is-my-scope probe do
-                    Coop-Step-Park (key, sig -> k.resume sig)
+                    step-slot := Coop-Step-Park (key, sig -> k.resume sig)
+                    ()
                 else if is-sub do
                     res = protocol.Coop-Park (probe, key)
                     note-parent-abort res
@@ -271,7 +298,8 @@ std = mod do
                     k.resume Coop-Foreign
                 end
                 | protocol.Coop-Wake (probe, key, all) -> if is-my-scope probe do
-                    Coop-Step-Wake (key, all, sig -> k.resume sig)
+                    step-slot := Coop-Step-Wake (key, all, sig -> k.resume sig)
+                    ()
                 else if is-sub do
                     res = protocol.Coop-Wake (probe, key, all)
                     note-parent-abort res
@@ -364,10 +392,17 @@ std = mod do
             s = Scope-Handle {
                 spawn = child -> do
                     ensure-open ()
-                    match protocol.Coop-Fork (my-token, child) do
+                    pending-fork := Some child
+                    match protocol.Coop-Fork my-token do
                         | Coop-Fork-Ok tid -> tid
-                        | Coop-Fork-Abort -> raise :std/task-cancelled
-                        | Coop-Fork-Foreign -> raise-foreign-scope ()
+                        | Coop-Fork-Abort -> do
+                            pending-fork := None
+                            raise :std/task-cancelled
+                        end
+                        | Coop-Fork-Foreign -> do
+                            pending-fork := None
+                            raise-foreign-scope ()
+                        end
                     end
                 end,
                 yield = do-yield,
@@ -391,14 +426,31 @@ std = mod do
             mut live-ids = set-conj 0 (set-empty ())
             mut ready-front = [(0, sig -> match sig do
                 | Coop-Continue -> run-task (root-thunk, -> (), _ -> ())
-                | Coop-Abort -> Coop-Step-Aborted
-                | Coop-Foreign -> Coop-Step-Aborted
+                | Coop-Abort -> do
+                    step-slot := Coop-Step-Aborted
+                    ()
+                end
+                | Coop-Foreign -> do
+                    step-slot := Coop-Step-Aborted
+                    ()
+                end
             end)]
             mut ready-back = []
             ;; Separate waiter namespaces prevent task-ID (`>= 0`) and signal (`<= -2`) collisions.
             mut task-waiters = {}
             mut sig-waiters = {}
             mut first-err = None
+            ;; Clear closed state, handoff slots, and scheduler queues on scope exit
+            ;; so an aborted scope never pins suspended continuations or thunks.
+            defer do
+                scope-closed := true
+                step-slot := Coop-Step-Done
+                pending-fork := None
+                ready-front := []
+                ready-back := []
+                task-waiters := {}
+                sig-waiters := {}
+            end
 
             record-err = err -> match first-err do
                 | None -> do first-err := Some err end
@@ -475,19 +527,41 @@ std = mod do
                 | Coop-Step-Done -> ()
                 | Coop-Step-Aborted -> ()
                 | Coop-Step-Fail err -> record-err err
-                | Coop-Step-Yield k -> drain-cancel-loop (k Coop-Abort)
-                | Coop-Step-Wait (_, k) -> drain-cancel-loop (k Coop-Abort)
-                | Coop-Step-Park (_, k) -> drain-cancel-loop (k Coop-Abort)
-                | Coop-Step-Fork (_, k) -> drain-cancel-loop (k Coop-Fork-Abort)
-                | Coop-Step-Cancel (_, k) -> drain-cancel-loop (k Coop-Abort)
+                | Coop-Step-Yield k -> do
+                    k Coop-Abort
+                    drain-cancel-loop (take-step ())
+                end
+                | Coop-Step-Wait (_, k) -> do
+                    k Coop-Abort
+                    drain-cancel-loop (take-step ())
+                end
+                | Coop-Step-Park (_, k) -> do
+                    k Coop-Abort
+                    drain-cancel-loop (take-step ())
+                end
+                | Coop-Step-Fork (_, k) -> do
+                    k Coop-Fork-Abort
+                    drain-cancel-loop (take-step ())
+                end
+                | Coop-Step-Cancel (_, k) -> do
+                    k Coop-Abort
+                    drain-cancel-loop (take-step ())
+                end
                 | Coop-Step-Wake (key, all, k) -> do
                     wake-signal key all
-                    drain-cancel-loop (k Coop-Continue)
+                    k Coop-Continue
+                    drain-cancel-loop (take-step ())
                 end
             end
-            drain-cancel = step -> handle (drain-cancel-loop step) with do
-                | raise :std/task-cancelled -> ()
-                | raise err -> record-err err
+            drain-cancel = step -> do
+                handle (drain-cancel-loop step) with do
+                    | raise :std/task-cancelled -> ()
+                    | raise err -> record-err err
+                end
+                ;; Keep `drain-cancel`'s monomorphic row aligned with `scope-core` (`Condition`).
+                when false do
+                    raise ()
+                end
             end
 
             extract-from-waiters = target-id wmap -> do
@@ -528,7 +602,8 @@ std = mod do
                 run-cancels = items -> match items do
                     | [] -> ()
                     | [(_, k), ..more] -> do
-                        drain-cancel (k Coop-Abort)
+                        k Coop-Abort
+                        drain-cancel (take-step ())
                         run-cancels more
                     end
                 end
@@ -542,7 +617,8 @@ std = mod do
                 drain-list = items -> match items do
                     | [] -> ()
                     | [(tid, k), ..more] -> do
-                        drain-cancel (k Coop-Abort)
+                        k Coop-Abort
+                        drain-cancel (take-step ())
                         live-ids := set-disj tid live-ids
                         drain-list more
                     end
@@ -602,13 +678,21 @@ std = mod do
                         live-ids := set-conj child-id live-ids
                         push-ready (child-id, sig -> match sig do
                             | Coop-Continue -> run-task child-spec
-                            | Coop-Abort -> Coop-Step-Aborted
-                            | Coop-Foreign -> Coop-Step-Aborted
+                            | Coop-Abort -> do
+                                step-slot := Coop-Step-Aborted
+                                ()
+                            end
+                            | Coop-Foreign -> do
+                                step-slot := Coop-Step-Aborted
+                                ()
+                            end
                         end)
-                        handle-step cur-id (k-id (Coop-Fork-Ok child-id))
+                        k-id (Coop-Fork-Ok child-id)
+                        handle-step cur-id (take-step ())
                     end
                     | Coop-Step-Wait (target-id, k) -> if not (set-has target-id live-ids) do
-                        handle-step cur-id (k Coop-Continue)
+                        k Coop-Continue
+                        handle-step cur-id (take-step ())
                     else
                         existing = match map-get target-id task-waiters do
                             | Some ws -> ws
@@ -621,7 +705,8 @@ std = mod do
                         when (cur-id == 0) do
                             root-cancelled := true
                         end
-                        drain-cancel (k-sig Coop-Abort)
+                        k-sig Coop-Abort
+                        drain-cancel (take-step ())
                         wake-waiters cur-id
                         when (cur-id == 0) do
                             cancel-all ()
@@ -629,12 +714,14 @@ std = mod do
                     else if target-id == 0 do
                         root-cancelled := true
                         cancel-by-id 0
-                        drain-cancel (k-sig Coop-Abort)
+                        k-sig Coop-Abort
+                        drain-cancel (take-step ())
                         wake-waiters cur-id
                         cancel-all ()
                     else
                         cancel-by-id target-id
-                        handle-step cur-id (k-sig Coop-Continue)
+                        k-sig Coop-Continue
+                        handle-step cur-id (take-step ())
                     end
                     | Coop-Step-Park (key, k) -> do
                         existing = match map-get key sig-waiters do
@@ -646,7 +733,8 @@ std = mod do
                     end
                     | Coop-Step-Wake (key, wake-all-flag, k-unit) -> do
                         wake-signal key wake-all-flag
-                        handle-step cur-id (k-unit Coop-Continue)
+                        k-unit Coop-Continue
+                        handle-step cur-id (take-step ())
                     end
                 end
             end
@@ -676,7 +764,8 @@ std = mod do
                             end
                         end
                     end
-                    handle-step cur-id (k Coop-Continue)
+                    k Coop-Continue
+                    handle-step cur-id (take-step ())
                     sched-loop ()
                 end
             end
@@ -704,7 +793,7 @@ std = mod do
         ;;; - If any task raises an unhandled condition, all remaining siblings are
         ;;;   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
         ;;; - Mutual `await` or empty-queue cycles raise `:std/scope-deadlock` after running all `defer`s.
-        scope :: (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e1)) -> a can (Condition, ..e1)
+        scope :: (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Condition, Coop-Protocol, ..e), (not Never) -> () can (Condition, Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, ..e)
         scope = body -> handle (scope-core false (-> ()) body) with do
             | protocol.Coop-Yield _ -> raise :std/scope-closed (Cond-Msg {
                 message = "Cannot use a foreign or closed `std.concurrency` scope handle",
@@ -732,13 +821,13 @@ std = mod do
         ;;; Nested child nursery inside `parent-s`: interleaves cooperatively with
         ;;; sibling tasks in `parent-s` and cancels its entire child subtree LIFO
         ;;; if the enclosing task in `parent-s` is cancelled.
-        sub-scope :: { yield :: () -> () can (Condition, Coop-Protocol, ..e), .. } -> (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e1), () -> () can (Coop-Protocol, ..e1), err -> () can (Coop-Protocol, ..e1)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, Coop-Protocol, ..e)
+        sub-scope :: { yield :: () -> () can (Condition, Coop-Protocol, ..e), .. } -> (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Condition, Coop-Protocol, ..e), (not Never) -> () can (Condition, Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, Coop-Protocol, ..e)
         sub-scope = parent-s body -> scope-core true (-> yield parent-s) body
 
         ;;; Runs a list of concurrent branches in isolated nested `sub-scope`s,
         ;;; returning the first result produced and cleanly cancelling all losing
         ;;; branches (together with any child tasks they spawned, firing all `defer`s LIFO).
-        race-all :: List[Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)] -> a can (Condition, ..e)
+        race-all :: List[Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Condition, Coop-Protocol, ..e), (not Never) -> () can (Condition, Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)] -> a can (Condition, ..e)
         race-all = branches -> if is-empty branches do
             raise :std/race-empty (Cond-Msg {
                 message = "`race-all` requires at least one branch",
@@ -826,7 +915,7 @@ std = mod do
         ;;; Runs two scoped tasks concurrently in isolated nested `sub-scope`s,
         ;;; returning the first value produced and cleanly cancelling the slower task
         ;;; along with any child tasks it spawned.
-        race :: (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, ..e)
+        race :: (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Condition, Coop-Protocol, ..e), (not Never) -> () can (Condition, Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> (Coop-Scope[() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Condition, Coop-Protocol, ..e), (not Never) -> () can (Condition, Coop-Protocol, ..e)] -> a can (Condition, Coop-Protocol, ..e)) -> a can (Condition, ..e)
         race = fn-a fn-b -> race-all [fn-a, fn-b]
 
         ;;; Bounded cooperative backpressure queue scoped to nursery `s`, using real

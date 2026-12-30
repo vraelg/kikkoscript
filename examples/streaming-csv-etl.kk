@@ -117,7 +117,6 @@ order-spec = all-of :etl/order [
 decode-order-row = (line-no, line) -> do
     on-restart do
         | :skip-row () -> None
-        | :use-value replacement -> Some replacement
     end
     match parse-csv-line line do
         | Err pe -> raise :etl/bad-row (line-no, pe.message)

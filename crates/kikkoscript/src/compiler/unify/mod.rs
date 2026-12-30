@@ -54,7 +54,12 @@ mod traits;
 mod walk;
 
 pub(crate) use interface_bridge::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec};
-pub use traits::{ConstraintEffect, ContractKind, DictAccess, DictExpr, TraitPlan};
+#[cfg(test)]
+pub(crate) use traits::ContractScalarKind;
+pub(crate) use traits::merge_contract_check_chains;
+pub use traits::{
+    ConstraintEffect, ContractCheck, ContractKind, DictAccess, DictExpr, TraitPlan,
+};
 
 use traits::{
     ActiveSelfImpl, DeferredSmartMatch, DeferredTupleIndex, GivenDict, ImplDef, ModuleTraitExports,
@@ -221,6 +226,17 @@ struct ModuleExportsData {
     /// and transitively imported contracts from private submodules).
     pub internal_contracts: Vec<(String, String, ContractKind)>,
     pub is_pure_init: bool,
+    /// `true` iff initializing this module (or any nested submodule) allocates
+    /// a module-level `mut` binding directly or calls a local escaping `mut`
+    /// factory.
+    pub has_module_init_mut: bool,
+    /// `true` iff initializing this module executes a call or effectful
+    /// expression outside `ScopedLambda`, used alongside dependency
+    /// `has_escaping_mut_factory` flags to detect cross-module factory calls.
+    pub init_executes_call: bool,
+    /// `true` iff this module (or any nested submodule) defines an escaping
+    /// `mut` factory closure or module functor.
+    pub has_escaping_mut_factory: bool,
     /// `true` exclusively for inline `mod do ... end` blocks without `@pub`
     /// whose locally declared types/contracts are exposed to the immediately
     /// enclosing lexical scope upon assignment (`m = mod do ... end`).
@@ -236,6 +252,12 @@ struct ModuleExportsData {
     /// Cached summary bit: `true` iff this module or any transitive nested
     /// submodule exports `std.map` nested-path combinators (`1..=4`).
     pub has_std_map_path_in_subtree: bool,
+    /// Cached summary bit: `true` iff this module or any transitive nested
+    /// submodule exports dictionary-ABI constrained functions, trait methods,
+    /// `std.map` nested-path combinators (`1..=3`), or an already-opaque
+    /// module value, requiring an opaque nominal module type rather than a
+    /// structural `Ty::Record`.
+    pub has_opaque_module_ty_in_subtree: bool,
 }
 
 /// Arbitrary-depth static export table for a statically known module binding
@@ -301,6 +323,7 @@ struct ModuleImportCtx {
     pub free_lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
     pub free_escape_sink_ty_vars: BTreeSet<TyVarId>,
     pub free_escape_sink_row_vars: BTreeSet<RowVarId>,
+    pub free_dynamic_record_rows: BTreeSet<RowVarId>,
 }
 
 const _: () = assert!(crate::common::NOMINAL_PROVENANCE_SEP == '\x1f');
@@ -1162,6 +1185,8 @@ pub(super) struct TrailMark {
     pub(in crate::compiler::unify) env_trail_len: usize,
     pub(in crate::compiler::unify) modules_trail_len: usize,
     pub(in crate::compiler::unify) mut_contracts_trail_len: usize,
+    pub(in crate::compiler::unify) pending_forward_mut_trail_len: usize,
+    pub(in crate::compiler::unify) uninit_forward_syms_trail_len: usize,
     contract_sym_to_qname_trail_len: usize,
     dead_mod_syms_trail_len: usize,
     effect_handles_trail_len: usize,
@@ -1193,13 +1218,15 @@ pub(super) struct TraitPlanSitesSnapshot {
     pub fn_dict_params: HashMap<UniqueSymbol, Vec<UniqueSymbol>>,
     pub impl_info: HashMap<UniqueSymbol, traits::ImplElabInfo>,
     pub contract_defs: HashMap<UniqueSymbol, traits::ContractKind>,
-    pub contract_ascribe_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
-    pub contract_assign_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
-    pub contract_ctor_arg_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_ascribe_sites: HashMap<crate::common::SpanKey, Vec<traits::ContractCheck>>,
+    pub contract_assign_sites: HashMap<crate::common::SpanKey, Vec<traits::ContractCheck>>,
+    pub contract_compound_assign_sites:
+        HashMap<crate::common::SpanKey, Vec<(UniqueSymbol, Vec<traits::ContractCheck>)>>,
+    pub contract_ctor_arg_sites: HashMap<crate::common::SpanKey, Vec<traits::ContractCheck>>,
     pub contract_ctor_fn_sites:
-        HashMap<crate::common::SpanKey, (String, Vec<(String, DictAccess)>)>,
-    pub contract_return_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
-    pub contract_param_checks: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+        HashMap<crate::common::SpanKey, (String, Vec<traits::ContractCheck>)>,
+    pub contract_return_sites: HashMap<crate::common::SpanKey, Vec<traits::ContractCheck>>,
+    pub contract_param_checks: HashMap<UniqueSymbol, Vec<traits::ContractCheck>>,
     pub struct_variant_ctors: HashSet<crate::common::SpanKey>,
 }
 
@@ -1344,6 +1371,11 @@ struct EffectCtx {
     /// Lexical scope level of each rigid `RowVarState::SkolemField` so outer
     /// unification variables can never capture or leak an inner `impl` record row.
     skolem_row_levels: HashMap<RowVarId, usize>,
+    /// Rigid dynamic-record row variables produced by narrowing `not Never`
+    /// with `is-record` (guaranteed non-opaque `Data::Record` at runtime, so
+    /// `record-to-map` lifts cleanly to `Map[String, not Never]` without
+    /// allowing unchecked `.field` projection or nominal record coercion).
+    dynamic_record_rows: HashSet<RowVarId>,
     /// Lexical scope level of each rigid `impl` effect-parameter `EffectTag` ID
     /// so outer bindings and effect rows can never capture an inner `impl` effect.
     skolem_effect_levels: HashMap<u64, usize>,
@@ -1386,6 +1418,7 @@ impl Default for EffectCtx {
             poly_effect_schemes: HashMap::new(),
             skolem_levels: HashMap::new(),
             skolem_row_levels: HashMap::new(),
+            dynamic_record_rows: HashSet::new(),
             skolem_effect_levels: HashMap::new(),
             effect_aliases: HashMap::new(),
             effect_scope_stack: Vec::new(),
@@ -1440,6 +1473,20 @@ pub(in crate::compiler::unify) struct DeclScopeMark {
 }
 
 type VarianceTable = Arc<HashMap<String, Vec<hybrid::Variance>>>;
+
+/// Pending boundary-contract metadata for a forward-referenced `mut` binding
+/// whose declaring statement has not yet executed in Pass 2.
+#[derive(Debug, Clone)]
+pub(super) struct PendingForwardMutDecl {
+    pub(super) decl_scope_key: (usize, usize),
+    pub(super) anns: Vec<Spanned<crate::construct::tree::TypeExpr>>,
+    /// Index in the declaring block of the latest statement before `decl_stmt`
+    /// containing a `TypeDecl` or `TypeUse` that may declare, import, or shadow
+    /// a type name appearing in `anns` (`Some(usize::MAX)` when such a
+    /// declaration/import occurs inside the same nested statement before
+    /// `decl_stmt`). Cleared to `None` once that statement completes in Pass 2.
+    pub(super) blocked_until_stmt_idx: Option<usize>,
+}
 
 /// Lexical value/module/type environments, prelude authentication anchors, and
 /// scoped type-annotation bindings.
@@ -1571,7 +1618,14 @@ struct TypeEnv {
     ctor_to_adt: HashMap<String, String>,
     /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
     /// mutations enforce the same contract as the initial declaration.
-    mut_sym_contracts: TrailMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+    mut_sym_contracts: TrailMap<UniqueSymbol, Vec<traits::ContractCheck>>,
+    /// Tracks declaring statement metadata for forward-referenced `mut` bindings
+    /// until their annotated type names are resolved in their declaring scope or
+    /// their declaring statement executes in Pass 2.
+    pending_forward_mut_decls: TrailMap<UniqueSymbol, PendingForwardMutDecl>,
+    /// Tracks forward-referenced symbols whose declaring `Base::Assign` statement
+    /// (identified by statement pointer) has not yet executed in Pass 2.
+    uninitialized_forward_syms: TrailMap<UniqueSymbol, usize>,
     /// Maps a local `__contract_*` checker symbol destructured from a `use`
     /// import or declared locally back to its canonical
     /// `(qualified_name, ContractKind)` so enclosing and nested modules can
@@ -1726,14 +1780,14 @@ pub(super) struct RawSideTable {
 #[derive(Debug, Clone)]
 pub(crate) enum FieldResolution {
     /// Static module field lookup (`m.export` or `a.b.export`).
-    ModuleExport { field: String, scheme: Scheme },
+    ModuleExport { field: String, scheme: Box<Scheme> },
     /// Structural or nominal record field projection (`rec.field`).
     RecordField { field: String, ty: Ty },
 }
 
 #[derive(Debug, Clone)]
 pub(super) enum RawFieldResolution {
-    ModuleExport { field: String, scheme: Scheme },
+    ModuleExport { field: String, scheme: Box<Scheme> },
     RecordField { field: String, ty: Ty },
 }
 
@@ -1834,6 +1888,8 @@ impl Unifier {
                 local_imported_trait_syms_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
                 mut_sym_contracts: TrailMap::new(),
+                pending_forward_mut_decls: TrailMap::new(),
+                uninitialized_forward_syms: TrailMap::new(),
                 contract_sym_to_qname: TrailMap::new(),
                 dead_mod_syms: TrailMap::new(),
                 live_mod_syms: Vec::new(),
@@ -3078,13 +3134,28 @@ impl Unifier {
         self.scopes.live_mod_syms.truncate(start_len);
     }
 
+    /// Returns `true` when `ty` resolves to the universal Castagna top type
+    /// (`not Never`).
+    #[inline]
+    pub(in crate::compiler::unify) fn is_top_ty(&self, ty: &Ty) -> bool {
+        matches!(
+            self.prune_ty_ref(ty),
+            Ty::Neg(inner) if matches!(self.prune_ty_ref(inner), Ty::Never)
+        )
+    }
+
     /// Registers a live lexical module binding `sym -> exports`, retiring any
     /// prior module binding with the same lexical name in the same scope.
+    /// Mutable bindings are never registered so `mut m = mod do ... end`
+    /// cannot smuggle polymorphic module exports across reassignments.
     pub(in crate::compiler::unify) fn register_live_module(
         &mut self,
         sym: UniqueSymbol,
         exports: Arc<ModuleExports>,
     ) {
+        if self.scopes.mutable_symbols.contains(&sym) {
+            return;
+        }
         self.scopes.modules.insert(sym, exports);
         self.scopes.live_mod_syms.push(sym);
         if let Some(name) = self.scopes.symbol_names.get(&sym).cloned() {
@@ -3329,14 +3400,7 @@ impl Unifier {
                         Vec::new()
                     };
                     if !new_wanted.is_empty() {
-                        let _ = self.resolve_wanted_for_scope(
-                            new_wanted,
-                            None,
-                            &[],
-                            &[],
-                            None,
-                            false,
-                        )?;
+                        let _ = self.resolve_wanted_for_scope(new_wanted, None, None, None, false)?;
                     }
                     if has_local_trait {
                         if let Some(top_w) = self.traits.wanted_stack.last() {
@@ -3473,6 +3537,7 @@ impl Unifier {
             contract_defs: core::mem::take(&mut p.contract_defs),
             contract_ascribe_sites: core::mem::take(&mut p.contract_ascribe_sites),
             contract_assign_sites: core::mem::take(&mut p.contract_assign_sites),
+            contract_compound_assign_sites: core::mem::take(&mut p.contract_compound_assign_sites),
             contract_ctor_arg_sites: core::mem::take(&mut p.contract_ctor_arg_sites),
             contract_ctor_fn_sites: core::mem::take(&mut p.contract_ctor_fn_sites),
             contract_return_sites: core::mem::take(&mut p.contract_return_sites),
@@ -3496,6 +3561,7 @@ impl Unifier {
         p.contract_defs = snap.contract_defs;
         p.contract_ascribe_sites = snap.contract_ascribe_sites;
         p.contract_assign_sites = snap.contract_assign_sites;
+        p.contract_compound_assign_sites = snap.contract_compound_assign_sites;
         p.contract_ctor_arg_sites = snap.contract_ctor_arg_sites;
         p.contract_ctor_fn_sites = snap.contract_ctor_fn_sites;
         p.contract_return_sites = snap.contract_return_sites;
@@ -3535,6 +3601,9 @@ impl Unifier {
         }
         for (k, v) in additions.contract_assign_sites {
             p.contract_assign_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_compound_assign_sites {
+            p.contract_compound_assign_sites.entry(k).or_insert(v);
         }
         for (k, v) in additions.contract_ctor_arg_sites {
             p.contract_ctor_arg_sites.entry(k).or_insert(v);
@@ -4171,7 +4240,7 @@ impl Unifier {
                     RawFieldResolution::ModuleExport { field, scheme } => {
                         FieldResolution::ModuleExport {
                             field: field.clone(),
-                            scheme: self.resolve_scheme(scheme),
+                            scheme: Box::new(self.resolve_scheme(scheme)),
                         }
                     }
                     RawFieldResolution::RecordField { field, ty } => {
@@ -4413,38 +4482,46 @@ impl Unifier {
                                 }
                                 if !scheme_map.is_empty() {
                                     let mut import_ctx = ModuleImportCtx::default();
-                                    let imported: Vec<(String, Scheme)> = scheme_map
-                                        .iter()
-                                        .map(|(fname, ext_sch)| {
-                                            let imp = unifier.import_scheme_with_ctx(
-                                                ext_sch,
-                                                &mut import_ctx,
-                                            );
-                                            if let Ty::EffectHandle { ref tag, .. } = imp.ty {
-                                                if !imp.ty_vars.is_empty() {
-                                                    unifier
-                                                        .effects
-                                                        .poly_effect_schemes
-                                                        .insert(tag.clone(), imp.clone());
-                                                }
-                                                unifier.insert_scoped_effect_tag_by_name(
-                                                    fname.clone(),
-                                                    tag.clone(),
-                                                );
+                                    let mut imported: Vec<(String, Scheme)> =
+                                        Vec::with_capacity(scheme_map.len());
+                                    for (fname, ext_sch) in scheme_map {
+                                        let imp = unifier.import_scheme_with_ctx(
+                                            ext_sch,
+                                            &mut import_ctx,
+                                            &sst.span,
+                                        )?;
+                                        if let Ty::EffectHandle { ref tag, .. } = imp.ty {
+                                            if !imp.ty_vars.is_empty() {
+                                                unifier
+                                                    .effects
+                                                    .poly_effect_schemes
+                                                    .insert(tag.clone(), imp.clone());
                                             }
-                                            (fname.clone(), imp)
-                                        })
-                                        .collect();
+                                            unifier.insert_scoped_effect_tag_by_name(
+                                                fname.clone(),
+                                                tag.clone(),
+                                            );
+                                        }
+                                        imported.push((fname.clone(), imp));
+                                    }
                                     let mut entry = unifier
                                         .scopes
                                         .modules
                                         .get(&sym)
                                         .cloned()
                                         .unwrap_or_else(|| Arc::new(ModuleExports::default()));
-                                    Arc::make_mut(&mut entry)
-                                        .data_mut()
-                                        .schemes
-                                        .extend(imported);
+                                    let inner = Arc::make_mut(&mut entry).data_mut();
+                                    if imported.iter().any(|(_, sch)| {
+                                        !sch.trait_bounds.is_empty()
+                                            || matches!(
+                                                unifier.prune_ty(&sch.ty),
+                                                Ty::Named(ref qn, _)
+                                                    if qn == STD_MAP_PATH_MODULE_TY_NAME
+                                            )
+                                    }) {
+                                        inner.has_opaque_module_ty_in_subtree = true;
+                                    }
+                                    inner.schemes.extend(imported);
                                     unifier.scopes.modules.insert(sym, entry);
                                 }
                                 if !mod_scheme_map.is_empty() {
@@ -4483,7 +4560,8 @@ impl Unifier {
                                                 unifier.import_session_module_schemes(
                                                     smods,
                                                     &mut import_ctx,
-                                                ),
+                                                    &sst.span,
+                                                )?,
                                             ));
                                         }
                                     }
@@ -4524,6 +4602,9 @@ impl Unifier {
                                     }
                                     for (k, kind) in root_path_exports {
                                         inner.has_std_map_path_in_subtree = true;
+                                        if matches!(kind, 1..=3) {
+                                            inner.has_opaque_module_ty_in_subtree = true;
+                                        }
                                         inner.std_map_path_exports.insert(k, kind);
                                     }
                                     for (tname, entry_val) in root_trait_types {
@@ -4532,6 +4613,14 @@ impl Unifier {
                                     for (mname, sub_exports) in imported_mods {
                                         inner.has_std_map_path_in_subtree |=
                                             sub_exports.has_std_map_path_in_subtree;
+                                        inner.has_opaque_module_ty_in_subtree |=
+                                            sub_exports.has_opaque_module_ty_in_subtree;
+                                        if sub_exports.has_opaque_module_ty_in_subtree {
+                                            inner.schemes.insert(
+                                                mname.clone(),
+                                                Scheme::mono(std_map_path_module_ty()),
+                                            );
+                                        }
                                         inner.nested.insert(mname, sub_exports);
                                     }
                                     unifier.scopes.modules.insert(sym, entry);
@@ -4544,7 +4633,8 @@ impl Unifier {
                                         &["std".to_string()],
                                         &mut std_ctx,
                                         None,
-                                    );
+                                        &sst.span,
+                                    )?;
                                     let mut entry = unifier
                                         .scopes
                                         .modules
@@ -4556,6 +4646,14 @@ impl Unifier {
                                         std_exports.has_contracts_in_subtree;
                                     inner.has_std_map_path_in_subtree |=
                                         std_exports.has_std_map_path_in_subtree;
+                                    inner.has_opaque_module_ty_in_subtree |=
+                                        std_exports.has_opaque_module_ty_in_subtree;
+                                    if std_exports.has_opaque_module_ty_in_subtree {
+                                        inner.schemes.insert(
+                                            "std".to_string(),
+                                            Scheme::mono(std_map_path_module_ty()),
+                                        );
+                                    }
                                     inner.nested.insert("std".to_string(), std_exports);
                                     unifier.scopes.modules.insert(sym, entry);
                                 }
@@ -4621,7 +4719,7 @@ impl Unifier {
         unifier.verify_residual_host_effects(&root_eff, host_effect_sigs)?;
         unifier.improve_wanted_slice(&top_wanted)?;
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
-        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
+        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, None, None, true)?;
         unifier.verify_residual_host_effects(&root_eff, host_effect_sigs)?;
 
         for (&sym, sch) in &unifier.scopes.env {
@@ -4935,31 +5033,45 @@ impl Unifier {
         &mut self,
         smods: &SessionModuleSchemes,
         ctx: &mut ModuleImportCtx,
-    ) -> Arc<ModuleExports> {
+        span: &crate::common::Span,
+    ) -> Result<Arc<ModuleExports>, Syntax> {
         let mut schemes = HashMap::new();
         for (fname, ext_sch) in &smods.schemes {
-            schemes.insert(fname.clone(), self.import_scheme_with_ctx(ext_sch, ctx));
+            schemes.insert(fname.clone(), self.import_scheme_with_ctx(ext_sch, ctx, span)?);
         }
         let mut nested = HashMap::new();
         for (sub_name, sub_mods) in &smods.nested {
             nested.insert(
                 sub_name.clone(),
-                self.import_session_module_schemes(sub_mods, ctx),
+                self.import_session_module_schemes(sub_mods, ctx, span)?,
             );
         }
         let has_std_map_path_in_subtree = smods.truncated_opaque
             || !smods.std_map_path_exports.is_empty()
             || nested.values().any(|sub| sub.has_std_map_path_in_subtree);
-        Arc::new(ModuleExports::new(
+        let has_opaque_module_ty_in_subtree = smods.truncated_opaque
+            || has_std_map_path_exports(&smods.std_map_path_exports)
+            || schemes.values().any(|sch| {
+                !sch.trait_bounds.is_empty()
+                    || matches!(
+                        self.prune_ty(&sch.ty),
+                        Ty::Named(ref qn, _) if qn == STD_MAP_PATH_MODULE_TY_NAME
+                    )
+            })
+            || nested
+                .values()
+                .any(|sub| sub.has_opaque_module_ty_in_subtree);
+        Ok(Arc::new(ModuleExports::new(
             ModuleExportsData {
                 schemes,
                 nested,
                 std_map_path_exports: smods.std_map_path_exports.clone(),
                 has_std_map_path_in_subtree,
+                has_opaque_module_ty_in_subtree,
                 ..ModuleExportsData::default()
             },
             ModuleOrigin::PersistedUser,
-        ))
+        )))
     }
 
     /// Semantically checks whether a value of type `ty` may hold or alias
@@ -7338,6 +7450,13 @@ impl Unifier {
         }
         let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|&(id, _)| id).collect();
         let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
+        let dyn_rec_rows: HashSet<RowVarId> =
+            scheme.dynamic_record_rows.iter().copied().collect();
+        for rv in &dyn_rec_rows {
+            if bound_row.contains(rv) {
+                return false;
+            }
+        }
         let mut ty_stack: Vec<&Ty> = vec![&scheme.ty];
         let mut pte_stack: Vec<&PortableTypeExpr> = Vec::new();
         let mut visited_named: HashSet<String> = HashSet::new();
@@ -7433,6 +7552,7 @@ impl Unifier {
                         }
                     }
                     Ty::Record(row) | Ty::Variant(row) => {
+                        let allow_dyn_rec = matches!(cur, Ty::Record(_));
                         let mut fr = row;
                         loop {
                             steps += 1;
@@ -7446,7 +7566,9 @@ impl Unifier {
                                     fr = tail;
                                 }
                                 FieldRow::Var(rv) => {
-                                    if !bound_row.contains(rv) {
+                                    if !bound_row.contains(rv)
+                                        && !(allow_dyn_rec && dyn_rec_rows.contains(rv))
+                                    {
                                         return false;
                                     }
                                     break;
@@ -7596,7 +7718,10 @@ impl Unifier {
     /// types, records, negations, unions, intersections, singletons, variants,
     /// or collections).
     fn scheme_is_persistable_shape(scheme: &Scheme) -> bool {
-        if !scheme.escape_sink_ty_vars.is_empty() || !scheme.escape_sink_row_vars.is_empty() {
+        if !scheme.escape_sink_ty_vars.is_empty()
+            || !scheme.escape_sink_row_vars.is_empty()
+            || !scheme.dynamic_record_rows.is_empty()
+        {
             return true;
         }
         let mut stack: Vec<&Ty> = vec![&scheme.ty];
@@ -7641,6 +7766,7 @@ impl Unifier {
     fn scheme_is_bare_unbound_var_or_empty_collection(&self, resolved: &Scheme) -> bool {
         if !resolved.escape_sink_ty_vars.is_empty()
             || !resolved.escape_sink_row_vars.is_empty()
+            || !resolved.dynamic_record_rows.is_empty()
             || !resolved.record_constraints.is_empty()
             || !resolved.homogeneous_rows.is_empty()
             || !resolved.lacks_rows.is_empty()
@@ -7713,12 +7839,59 @@ impl Unifier {
         unifier.collect_decimal_float_spans()
     }
 
+    /// Builds a bounded, display-only structural record type summarizing a
+    /// statically known module's exports for editor hover and completions when
+    /// the module's static value type is the opaque sentinel `__StdMapPathModule`.
+    fn display_module_record_ty(
+        &self,
+        exports: &ModuleExports,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Ty {
+        if depth > 4 || *budget == 0 {
+            return std_map_path_module_ty();
+        }
+        let mut entries: Vec<(&String, &Scheme)> = exports.schemes.iter().collect();
+        entries.sort_by_key(|(a, _)| *a);
+        let mut fields = BTreeMap::new();
+        for (name, sch) in entries {
+            if *budget == 0 {
+                break;
+            }
+            let fty = if let Some(sub) = exports.nested.get(name) {
+                let raw = self.resolve_ty_bounded(&sch.ty, budget);
+                if matches!(&raw, Ty::Named(qn, _) if qn == STD_MAP_PATH_MODULE_TY_NAME) {
+                    self.display_module_record_ty(sub, depth + 1, budget)
+                } else {
+                    raw
+                }
+            } else {
+                self.resolve_ty_bounded(&sch.ty, budget)
+            };
+            fields.insert(name.clone(), fty);
+        }
+        Ty::Record(FieldRow::from_fields(fields, None))
+    }
+
     /// Resolves every binding currently in `self.scopes.env` to a clean, display-ready
     /// [`Scheme`] for editor hover and symbol inspection.
     pub(crate) fn resolved_env(&self) -> HashMap<UniqueSymbol, Scheme> {
-        self.scopes.env
+        self.scopes
+            .env
             .iter()
-            .map(|(&sym, sch)| (sym, self.resolve_scheme(sch)))
+            .map(|(&sym, sch)| {
+                let resolved = self.resolve_scheme(sch);
+                if matches!(&resolved.ty, Ty::Named(qn, _) if qn == STD_MAP_PATH_MODULE_TY_NAME) {
+                    if let Some(exports) = self.scopes.modules.get(&sym) {
+                        let mut budget = MAX_RESOLVE_NODES;
+                        return (
+                            sym,
+                            Scheme::mono(self.display_module_record_ty(exports, 0, &mut budget)),
+                        );
+                    }
+                }
+                (sym, resolved)
+            })
             .collect()
     }
 
@@ -7748,7 +7921,7 @@ impl Unifier {
             )?;
             unifier.improve_wanted_slice(&top_wanted)?;
             let scheme = unifier.generalize_checked(&ty, &sst.span)?;
-            let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
+            let _ = unifier.resolve_wanted_for_scope(top_wanted, None, None, None, true)?;
             let resolved_eff = unifier.resolve_effect_row(&root_eff);
             let (effects, _) = resolved_eff.flatten();
             Ok(InferredType { scheme, effects })
@@ -7768,7 +7941,8 @@ impl Unifier {
         &mut self,
         ext: &Scheme,
         ctx: &mut ModuleImportCtx,
-    ) -> Scheme {
+        span: &crate::common::Span,
+    ) -> Result<Scheme, Syntax> {
         self.arena.level += 1;
         let mut ty_map: HashMap<TyVarId, Ty> = HashMap::new();
         for &(id, kind) in &ext.ty_vars {
@@ -7776,6 +7950,17 @@ impl Unifier {
         }
         let mut field_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
         let mut eff_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
+        let ext_dyn_set: HashSet<RowVarId> = ext.dynamic_record_rows.iter().copied().collect();
+        for &rv in &ext.dynamic_record_rows {
+            if !ctx.free_dynamic_record_rows.contains(&rv) {
+                let fresh_rv = *field_row_map
+                    .entry(rv)
+                    .or_insert_with(|| self.fresh_dynamic_record_row_id());
+                if ext.escape_sink_row_vars.contains(&rv) {
+                    self.effects.escape_sink_row_vars.insert(fresh_rv, ());
+                }
+            }
+        }
         let mut bound_eff_vars: HashSet<RowVarId> = HashSet::new();
         for b in &ext.trait_bounds {
             if let Some(ev) = b.eff_var {
@@ -7800,6 +7985,9 @@ impl Unifier {
             ext_field_rvs.insert(*rv);
         }
         for &rv in &ext.row_vars {
+            if ext_dyn_set.contains(&rv) || ctx.free_dynamic_record_rows.contains(&rv) {
+                continue;
+            }
             if ext_field_rvs.contains(&rv) {
                 field_row_map.entry(rv).or_insert_with(|| self.fresh_field_row_var());
             } else if ext_eff_rvs.contains(&rv) || bound_eff_vars.contains(&rv) {
@@ -7897,35 +8085,56 @@ impl Unifier {
             &mut eff_row_map,
             ctx,
         );
-        let imported_bounds: Vec<crate::common::TraitBound> = ext
-            .trait_bounds
-            .iter()
-            .filter_map(|bound| {
-                let mut remapped_vars = Vec::with_capacity(bound.ty_vars.len());
-                for &v in &bound.ty_vars {
-                    let Ty::Var(fresh_v) = ty_map.get(&v).cloned()? else {
-                        return None;
+        let mut imported_bounds = Vec::with_capacity(ext.trait_bounds.len());
+        for bound in &ext.trait_bounds {
+            let mut remapped_vars = Vec::with_capacity(bound.ty_vars.len());
+            for &v in &bound.ty_vars {
+                let Some(Ty::Var(fresh_v)) = ty_map.get(&v).cloned() else {
+                    self.arena.level -= 1;
+                    return Err(Syntax::error(
+                        "Internal type error: imported scheme has unquantified trait bound variable",
+                        span,
+                    ));
+                };
+                remapped_vars.push(fresh_v);
+            }
+            let remapped_eff = match bound.eff_var {
+                Some(ev) => {
+                    let Some(&fresh_ev) = eff_row_map.get(&ev) else {
+                        self.arena.level -= 1;
+                        return Err(Syntax::error(
+                            "Internal type error: imported scheme has unquantified trait bound effect variable",
+                            span,
+                        ));
                     };
-                    remapped_vars.push(fresh_v);
+                    Some(fresh_ev)
                 }
-                let remapped_eff = bound.eff_var.map(|ev| {
-                    *eff_row_map
-                        .entry(ev)
-                        .or_insert_with(|| self.fresh_effect_row_var())
-                });
-                Some(crate::common::TraitBound {
-                    trait_name: bound.trait_name.clone(),
-                    ty_vars: remapped_vars,
-                    eff_var: remapped_eff,
-                })
-            })
-            .collect();
+                None => None,
+            };
+            imported_bounds.push(crate::common::TraitBound {
+                trait_name: bound.trait_name.clone(),
+                ty_vars: remapped_vars,
+                eff_var: remapped_eff,
+            });
+        }
         self.arena.level -= 1;
         let mut scheme = self.generalize_unbounded(&instantiated);
-        for bound in &imported_bounds {
-            if let Some(ev) = bound.eff_var {
-                if !scheme.row_vars.contains(&ev) {
-                    scheme.row_vars.push(ev);
+        if !imported_bounds.is_empty() {
+            let scheme_ty_set: HashSet<TyVarId> =
+                scheme.ty_vars.iter().map(|&(id, _)| id).collect();
+            for bound in &imported_bounds {
+                for &tv in &bound.ty_vars {
+                    if !scheme_ty_set.contains(&tv) {
+                        return Err(Syntax::error(
+                            "Internal type error: imported scheme trait bound variable was not generalized",
+                            span,
+                        ));
+                    }
+                }
+                if let Some(ev) = bound.eff_var {
+                    if !scheme.row_vars.contains(&ev) {
+                        scheme.row_vars.push(ev);
+                    }
                 }
             }
         }
@@ -7957,7 +8166,7 @@ impl Unifier {
                 }
             }
         }
-        scheme
+        Ok(scheme)
     }
 
     fn alloc_free_ty_var(
@@ -8021,6 +8230,14 @@ impl Unifier {
     ) -> RowVarId {
         if let Some(&existing) = ctx.free_field_row.get(&id) {
             return existing;
+        }
+        if ctx.free_dynamic_record_rows.contains(&id) {
+            let fresh_id = self.fresh_dynamic_record_row_id();
+            if ctx.free_escape_sink_row_vars.contains(&id) {
+                self.effects.escape_sink_row_vars.insert(fresh_id, ());
+            }
+            ctx.free_field_row.insert(id, fresh_id);
+            return fresh_id;
         }
         let outer_level = self.arena.level.saturating_sub(1);
         let lacks = ctx.free_lacks_rows.get(&id).cloned().unwrap_or_default();
@@ -8869,6 +9086,20 @@ impl Unifier {
         FieldRow::Var(rv)
     }
 
+    pub(super) fn fresh_dynamic_record_row_id(&mut self) -> RowVarId {
+        let rv = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars.push(RowVarState::SkolemField {
+            name: "..record".to_string(),
+            level: 0,
+        });
+        self.effects.dynamic_record_rows.insert(rv);
+        rv
+    }
+
+    pub(super) fn fresh_dynamic_record_row(&mut self) -> FieldRow {
+        FieldRow::Var(self.fresh_dynamic_record_row_id())
+    }
+
     /// Inserts `sym -> scheme` into `scopes.env`, pushing `sym` onto the
     /// WAM-trailed `live_mut_syms` stack the first time a `mut` symbol enters
     /// the active lexical environment.
@@ -9434,12 +9665,147 @@ impl Unifier {
         let mut seen_rows = HashSet::new();
         for &rv in &scheme.row_vars {
             if let Some(resolved_rv) = self.resolve_row_var_id(rv) {
-                if seen_rows.insert(resolved_rv) {
+                if !self.effects.dynamic_record_rows.contains(&resolved_rv)
+                    && seen_rows.insert(resolved_rv)
+                {
                     row_vars.push(resolved_rv);
                 }
             }
         }
         (row_vars, seen_rows)
+    }
+
+    /// Collects every dynamic record row (`..record` skolem) reachable from
+    /// `ty`, `homogeneous_rows`, or `record_constraints`, resolving field-row
+    /// links under `budget`. Returns `Err(())` when `budget` is exhausted.
+    fn collect_dynamic_record_rows_bounded(
+        &self,
+        ty: &Ty,
+        homogeneous_rows: &[(RowVarId, Ty)],
+        record_constraints: &[(TyVarId, RecordConstraint)],
+        prior: &[RowVarId],
+        budget: &mut usize,
+    ) -> Result<Vec<RowVarId>, ()> {
+        if self.effects.dynamic_record_rows.is_empty() && prior.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prior_set: HashSet<RowVarId> = prior.iter().copied().collect();
+        let mut out = Vec::new();
+        let mut seen_dyn: HashSet<RowVarId> = HashSet::new();
+        let mut visited_ty: HashSet<TyVarId> = HashSet::new();
+        let mut visited_row: HashSet<RowVarId> = HashSet::new();
+        let mut stack: Vec<&Ty> = Vec::new();
+        let initial_push = 1usize.saturating_add(homogeneous_rows.len()).saturating_add(
+            record_constraints
+                .iter()
+                .fold(0usize, |acc, (_, rc)| {
+                    acc.saturating_add(rc.fields.len())
+                        .saturating_add(usize::from(rc.homogeneous.is_some()))
+                }),
+        );
+        if initial_push > *budget {
+            *budget = 0;
+            return Err(());
+        }
+        stack.push(ty);
+        for (_, hty) in homogeneous_rows {
+            stack.push(hty);
+        }
+        for (_, rc) in record_constraints {
+            for fty in rc.fields.values() {
+                stack.push(fty);
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                stack.push(hom);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            if *budget == 0 {
+                return Err(());
+            }
+            *budget -= 1;
+            match cur {
+                Ty::Var(id) => {
+                    if visited_ty.insert(*id) {
+                        if let Some(TyVarState::Link(next)) = self.arena.ty_vars.get(id.0) {
+                            if stack.len() >= *budget {
+                                *budget = 0;
+                                return Err(());
+                            }
+                            stack.push(next);
+                        }
+                    }
+                }
+                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => {
+                    if stack.len() >= *budget {
+                        *budget = 0;
+                        return Err(());
+                    }
+                    stack.push(e);
+                }
+                Ty::Map(k, v) | Ty::EffectHandle { arg: k, ret: v, .. } => {
+                    if stack.len().saturating_add(2) > *budget {
+                        *budget = 0;
+                        return Err(());
+                    }
+                    stack.push(k);
+                    stack.push(v);
+                }
+                Ty::Function { arg, ret, .. } => {
+                    if stack.len().saturating_add(2) > *budget {
+                        *budget = 0;
+                        return Err(());
+                    }
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                    if xs.len() > *budget || stack.len().saturating_add(xs.len()) > *budget {
+                        *budget = 0;
+                        return Err(());
+                    }
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let mut cur_row = row;
+                    loop {
+                        if *budget == 0 {
+                            return Err(());
+                        }
+                        *budget -= 1;
+                        match cur_row {
+                            FieldRow::Empty => break,
+                            FieldRow::Extend { ty: fty, tail, .. } => {
+                                stack.push(fty);
+                                cur_row = tail;
+                            }
+                            FieldRow::Var(rv) => {
+                                if !visited_row.insert(*rv) {
+                                    break;
+                                }
+                                if let Some(RowVarState::LinkField(next)) =
+                                    self.arena.row_vars.get(rv.0)
+                                {
+                                    cur_row = next;
+                                    continue;
+                                }
+                                if (self.effects.dynamic_record_rows.contains(rv)
+                                    || prior_set.contains(rv))
+                                    && seen_dyn.insert(*rv)
+                                {
+                                    out.push(*rv);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
     fn resolve_trait_bound(&self, bound: &crate::common::TraitBound) -> Option<crate::common::TraitBound> {
@@ -9559,34 +9925,89 @@ impl Unifier {
             }
         }
         let (row_vars, seen_rows) = self.resolve_scheme_row_vars(scheme);
-        let homogeneous_rows = scheme
-            .homogeneous_rows
-            .iter()
-            .filter_map(|(rv, ety)| {
-                Some((
-                    self.resolve_row_var_id(*rv)?,
-                    self.resolve_ty_bounded(ety, &mut resolve_budget),
-                ))
-            })
-            .collect();
+        let mut homogeneous_rows = Vec::new();
+        let mut seen_hom = HashSet::new();
+        for (rv, ety) in &scheme.homogeneous_rows {
+            if let Some(resolved_rv) = self.resolve_row_var_id(*rv) {
+                if seen_hom.insert(resolved_rv) {
+                    let effective_ty = match self.arena.row_vars.get(resolved_rv.0) {
+                        Some(RowVarState::UnboundField {
+                            homogeneous: Some(live_ty),
+                            ..
+                        }) => self.resolve_ty_bounded(live_ty, &mut resolve_budget),
+                        _ => self.resolve_ty_bounded(ety, &mut resolve_budget),
+                    };
+                    homogeneous_rows.push((resolved_rv, effective_ty));
+                }
+            }
+        }
+        for &rv in &row_vars {
+            if !seen_hom.contains(&rv) {
+                if let Some(RowVarState::UnboundField {
+                    homogeneous: Some(live_ty),
+                    ..
+                }) = self.arena.row_vars.get(rv.0)
+                {
+                    seen_hom.insert(rv);
+                    homogeneous_rows
+                        .push((rv, self.resolve_ty_bounded(live_ty, &mut resolve_budget)));
+                }
+            }
+        }
         let mut lacks_rows = Vec::new();
+        let mut seen_lacks = HashSet::new();
         for (rv, lacks) in &scheme.lacks_rows {
             if resolve_budget == 0 {
                 break;
             }
             if let Some(resolved_rv) = self.resolve_row_var_id(*rv) {
-                let mut lacks_cost = 1usize;
-                for name in lacks {
-                    lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(name));
+                if seen_lacks.insert(resolved_rv) {
+                    let effective_lacks = match self.arena.row_vars.get(resolved_rv.0) {
+                        Some(RowVarState::UnboundField {
+                            lacks: live_lacks, ..
+                        }) if !live_lacks.is_empty() => live_lacks,
+                        _ => lacks,
+                    };
+                    let mut lacks_cost = 1usize;
+                    for name in effective_lacks {
+                        lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(name));
+                        if lacks_cost > resolve_budget {
+                            break;
+                        }
+                    }
                     if lacks_cost > resolve_budget {
                         break;
                     }
+                    resolve_budget -= lacks_cost;
+                    lacks_rows.push((resolved_rv, effective_lacks.clone()));
                 }
-                if lacks_cost > resolve_budget {
-                    break;
+            }
+        }
+        for &rv in &row_vars {
+            if resolve_budget == 0 {
+                break;
+            }
+            if !seen_lacks.contains(&rv) {
+                if let Some(RowVarState::UnboundField {
+                    lacks: live_lacks, ..
+                }) = self.arena.row_vars.get(rv.0)
+                {
+                    if !live_lacks.is_empty() {
+                        let mut lacks_cost = 1usize;
+                        for name in live_lacks {
+                            lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(name));
+                            if lacks_cost > resolve_budget {
+                                break;
+                            }
+                        }
+                        if lacks_cost > resolve_budget {
+                            break;
+                        }
+                        resolve_budget -= lacks_cost;
+                        seen_lacks.insert(rv);
+                        lacks_rows.push((rv, live_lacks.clone()));
+                    }
                 }
-                resolve_budget -= lacks_cost;
-                lacks_rows.push((resolved_rv, lacks.clone()));
             }
         }
         let trait_bounds = scheme
@@ -9602,6 +10023,16 @@ impl Unifier {
             Some(&seen_ty),
             Some(&seen_rows),
         );
+        let mut dyn_budget = MAX_RESOLVE_NODES;
+        let dynamic_record_rows = self
+            .collect_dynamic_record_rows_bounded(
+                &ty,
+                &homogeneous_rows,
+                &record_constraints,
+                &scheme.dynamic_record_rows,
+                &mut dyn_budget,
+            )
+            .unwrap_or_else(|()| scheme.dynamic_record_rows.clone());
         Scheme {
             ty_vars,
             row_vars,
@@ -9611,6 +10042,7 @@ impl Unifier {
             trait_bounds,
             escape_sink_ty_vars,
             escape_sink_row_vars,
+            dynamic_record_rows,
             ty,
         }
     }
@@ -9672,24 +10104,75 @@ impl Unifier {
         }
         let (row_vars, seen_rows) = self.resolve_scheme_row_vars(scheme);
         let mut homogeneous_rows = Vec::new();
+        let mut seen_hom = HashSet::new();
         for (rv, ety) in &scheme.homogeneous_rows {
             if let Some(resolved_rv) = self.resolve_row_var_id(*rv) {
-                let resolved_ty = self.resolve_ty_export(ety, budget, span)?;
-                homogeneous_rows.push((resolved_rv, resolved_ty));
+                if seen_hom.insert(resolved_rv) {
+                    let effective_ty = match self.arena.row_vars.get(resolved_rv.0) {
+                        Some(RowVarState::UnboundField {
+                            homogeneous: Some(live_ty),
+                            ..
+                        }) => self.resolve_ty_export(live_ty, budget, span)?,
+                        _ => self.resolve_ty_export(ety, budget, span)?,
+                    };
+                    homogeneous_rows.push((resolved_rv, effective_ty));
+                }
+            }
+        }
+        for &rv in &row_vars {
+            if !seen_hom.contains(&rv) {
+                if let Some(RowVarState::UnboundField {
+                    homogeneous: Some(live_ty),
+                    ..
+                }) = self.arena.row_vars.get(rv.0)
+                {
+                    seen_hom.insert(rv);
+                    homogeneous_rows.push((rv, self.resolve_ty_export(live_ty, budget, span)?));
+                }
             }
         }
         let mut lacks_rows = Vec::new();
+        let mut seen_lacks = HashSet::new();
         for (rv, lacks) in &scheme.lacks_rows {
             if let Some(resolved_rv) = self.resolve_row_var_id(*rv) {
-                let mut lacks_cost = 1usize;
-                for name in lacks {
-                    lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(name));
-                    if lacks_cost > *budget {
-                        break;
+                if seen_lacks.insert(resolved_rv) {
+                    let effective_lacks = match self.arena.row_vars.get(resolved_rv.0) {
+                        Some(RowVarState::UnboundField {
+                            lacks: live_lacks, ..
+                        }) if !live_lacks.is_empty() => live_lacks,
+                        _ => lacks,
+                    };
+                    let mut lacks_cost = 1usize;
+                    for name in effective_lacks {
+                        lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(name));
+                        if lacks_cost > *budget {
+                            break;
+                        }
+                    }
+                    Self::debit_export_budget(budget, lacks_cost, span)?;
+                    lacks_rows.push((resolved_rv, effective_lacks.clone()));
+                }
+            }
+        }
+        for &rv in &row_vars {
+            if !seen_lacks.contains(&rv) {
+                if let Some(RowVarState::UnboundField {
+                    lacks: live_lacks, ..
+                }) = self.arena.row_vars.get(rv.0)
+                {
+                    if !live_lacks.is_empty() {
+                        let mut lacks_cost = 1usize;
+                        for name in live_lacks {
+                            lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(name));
+                            if lacks_cost > *budget {
+                                break;
+                            }
+                        }
+                        Self::debit_export_budget(budget, lacks_cost, span)?;
+                        seen_lacks.insert(rv);
+                        lacks_rows.push((rv, live_lacks.clone()));
                     }
                 }
-                Self::debit_export_budget(budget, lacks_cost, span)?;
-                lacks_rows.push((resolved_rv, lacks.clone()));
             }
         }
         let mut trait_bounds = Vec::new();
@@ -9698,9 +10181,37 @@ impl Unifier {
                 .saturating_add(bound.ty_vars.len())
                 .saturating_add(Self::ty_str_cost(&bound.trait_name));
             Self::debit_export_budget(budget, bound_cost, span)?;
-            if let Some(resolved_bound) = self.resolve_trait_bound(bound) {
-                trait_bounds.push(resolved_bound);
+            let Some(resolved_bound) = self.resolve_trait_bound(bound) else {
+                return Err(Syntax::error(
+                    "Internal type error: unresolved trait bound on exported scheme",
+                    span,
+                ));
+            };
+            if !resolved_bound
+                .ty_vars
+                .iter()
+                .all(|tv| seen_ty.contains(tv))
+            {
+                return Err(Syntax::error(
+                    "Internal type error: unquantified trait bound variable on exported scheme",
+                    span,
+                ));
             }
+            if let Some(ev) = bound.eff_var {
+                let (tags, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
+                if !tags.is_empty()
+                    || tail.is_none_or(|r| !seen_rows.contains(&r))
+                    || resolved_bound
+                        .eff_var
+                        .is_none_or(|r| !seen_rows.contains(&r))
+                {
+                    return Err(Syntax::error(
+                        "Internal type error: unquantified trait bound effect variable on exported scheme",
+                        span,
+                    ));
+                }
+            }
+            trait_bounds.push(resolved_bound);
         }
         let (escape_sink_ty_vars, escape_sink_row_vars) = self.project_escape_sink_vars(
             &scheme.escape_sink_ty_vars,
@@ -9710,11 +10221,26 @@ impl Unifier {
             Some(&seen_ty),
             Some(&seen_rows),
         );
+        let dynamic_record_rows = self
+            .collect_dynamic_record_rows_bounded(
+                &ty,
+                &homogeneous_rows,
+                &record_constraints,
+                &scheme.dynamic_record_rows,
+                budget,
+            )
+            .map_err(|()| {
+                Syntax::error(
+                    "Module interface export exceeded complexity limit (inferred type too large)",
+                    span,
+                )
+            })?;
         Self::debit_export_budget(
             budget,
             escape_sink_ty_vars
                 .len()
-                .saturating_add(escape_sink_row_vars.len()),
+                .saturating_add(escape_sink_row_vars.len())
+                .saturating_add(dynamic_record_rows.len()),
             span,
         )?;
         Ok(Scheme {
@@ -9726,6 +10252,7 @@ impl Unifier {
             trait_bounds,
             escape_sink_ty_vars,
             escape_sink_row_vars,
+            dynamic_record_rows,
             ty,
         })
     }
@@ -10002,7 +10529,10 @@ impl Unifier {
                                 homogeneous,
                                 ..
                             }) => {
-                                if *level > min_level_exclusive && row_seen.insert(*rv) {
+                                if *level > min_level_exclusive
+                                    && !self.effects.dynamic_record_rows.contains(rv)
+                                    && row_seen.insert(*rv)
+                                {
                                     row_out.push(*rv);
                                 }
                                 if let Some(elem_ty) = homogeneous {
@@ -10147,6 +10677,17 @@ impl Unifier {
         }
         let (escape_sink_ty_vars, escape_sink_row_vars) =
             self.project_escape_sink_vars(&[], &[], &ty_vars, &row_vars, None, None);
+        let resolved_ty = self.resolve_ty_bounded(ty, &mut resolve_budget);
+        let mut dyn_budget = MAX_RESOLVE_NODES;
+        let dynamic_record_rows = self
+            .collect_dynamic_record_rows_bounded(
+                &resolved_ty,
+                &homogeneous_rows,
+                &record_constraints,
+                &[],
+                &mut dyn_budget,
+            )
+            .unwrap_or_default();
         Scheme {
             ty_vars,
             row_vars,
@@ -10156,7 +10697,8 @@ impl Unifier {
             trait_bounds: Vec::new(),
             escape_sink_ty_vars,
             escape_sink_row_vars,
-            ty: self.resolve_ty_bounded(ty, &mut resolve_budget),
+            dynamic_record_rows,
+            ty: resolved_ty,
         }
     }
 
@@ -10404,6 +10946,8 @@ impl Unifier {
         let env_trail_len = self.scopes.env.mark();
         let modules_trail_len = self.scopes.modules.mark();
         let mut_contracts_trail_len = self.scopes.mut_sym_contracts.mark();
+        let pending_forward_mut_trail_len = self.scopes.pending_forward_mut_decls.mark();
+        let uninit_forward_syms_trail_len = self.scopes.uninitialized_forward_syms.mark();
         let contract_sym_to_qname_trail_len = self.scopes.contract_sym_to_qname.mark();
         let dead_mod_syms_trail_len = self.scopes.dead_mod_syms.mark();
         let effect_handles_trail_len = self.effects.effect_tag_handles.mark();
@@ -10452,6 +10996,8 @@ impl Unifier {
             env_trail_len,
             modules_trail_len,
             mut_contracts_trail_len,
+            pending_forward_mut_trail_len,
+            uninit_forward_syms_trail_len,
             contract_sym_to_qname_trail_len,
             dead_mod_syms_trail_len,
             effect_handles_trail_len,
@@ -10469,6 +11015,12 @@ impl Unifier {
         self.scopes.env.commit(mark.env_trail_len);
         self.scopes.modules.commit(mark.modules_trail_len);
         self.scopes.mut_sym_contracts.commit(mark.mut_contracts_trail_len);
+        self.scopes
+            .pending_forward_mut_decls
+            .commit(mark.pending_forward_mut_trail_len);
+        self.scopes
+            .uninitialized_forward_syms
+            .commit(mark.uninit_forward_syms_trail_len);
         self.scopes
             .contract_sym_to_qname
             .commit(mark.contract_sym_to_qname_trail_len);
@@ -10514,6 +11066,12 @@ impl Unifier {
         self.scopes.env.rollback(mark.env_trail_len);
         self.scopes.modules.rollback(mark.modules_trail_len);
         self.scopes.mut_sym_contracts.rollback(mark.mut_contracts_trail_len);
+        self.scopes
+            .pending_forward_mut_decls
+            .rollback(mark.pending_forward_mut_trail_len);
+        self.scopes
+            .uninitialized_forward_syms
+            .rollback(mark.uninit_forward_syms_trail_len);
         self.scopes
             .contract_sym_to_qname
             .rollback(mark.contract_sym_to_qname_trail_len);
@@ -10588,6 +11146,11 @@ impl Unifier {
             self.effects
                 .skolem_row_levels
                 .retain(|rv, _| rv.0 < mark.row_vars_len);
+        }
+        if !self.effects.dynamic_record_rows.is_empty() {
+            self.effects
+                .dynamic_record_rows
+                .retain(|rv| rv.0 < mark.row_vars_len);
         }
         self.scopes.live_mut_syms.truncate(mark.live_mut_syms_len);
         self.scopes.live_mod_syms.truncate(mark.live_mod_syms_len);
@@ -10835,6 +11398,20 @@ impl Unifier {
         }
         let (escape_sink_ty_vars, escape_sink_row_vars) =
             self.project_escape_sink_vars(&[], &[], &ty_vars, &row_vars, None, None);
+        let dynamic_record_rows = self
+            .collect_dynamic_record_rows_bounded(
+                &resolved_ty,
+                &homogeneous_rows,
+                &record_constraints,
+                &[],
+                &mut resolve_budget,
+            )
+            .map_err(|()| {
+                Syntax::error(
+                    "Type inference exceeded complexity limit (inferred type too large)",
+                    span,
+                )
+            })?;
         Ok(Scheme {
             ty_vars,
             row_vars,
@@ -10844,6 +11421,7 @@ impl Unifier {
             trait_bounds: Vec::new(),
             escape_sink_ty_vars,
             escape_sink_row_vars,
+            dynamic_record_rows,
             ty: resolved_ty,
         })
     }
@@ -10961,6 +11539,100 @@ impl Unifier {
                     self.limits.unify_steps = steps;
                     phase1_res?;
                     self.apply_clamped_levels(vars_to_lower, rows_to_lower, max_level, span)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows `EffectRow::Extend` and `RowVarState::LinkEffect` chains with zero
+    /// heap allocation, metering every traversal step against `MAX_UNIFY_STEPS`
+    /// and returning the unbound tail `RowVarId` (if any).
+    fn effect_row_unbound_tail_metered(
+        &mut self,
+        er: &EffectRow,
+        span: &crate::common::Span,
+    ) -> Result<Option<RowVarId>, Syntax> {
+        let mut cur = er;
+        let mut steps = self.limits.unify_steps;
+        loop {
+            steps = steps.saturating_add(1);
+            if steps > MAX_UNIFY_STEPS {
+                self.limits.unify_steps = steps;
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit (inferred type too large)",
+                    span,
+                ));
+            }
+            match cur {
+                EffectRow::Empty => {
+                    self.limits.unify_steps = steps;
+                    return Ok(None);
+                }
+                EffectRow::Extend { tail, .. } => cur = tail,
+                EffectRow::Var(rv) => match self.arena.row_vars.get(rv.0) {
+                    Some(RowVarState::LinkEffect(next)) => cur = next,
+                    Some(RowVarState::UnboundEffect { .. }) | None => {
+                        self.limits.unify_steps = steps;
+                        return Ok(Some(*rv));
+                    }
+                    _ => {
+                        self.limits.unify_steps = steps;
+                        return Ok(None);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Lowers the unbound tail row variable of `er` (if any) to at most
+    /// `max_level` without allocating a `BTreeSet` of effect tags, metering every
+    /// traversal step against `MAX_UNIFY_STEPS`.
+    fn clamp_effect_row_levels(
+        &mut self,
+        er: &EffectRow,
+        max_level: usize,
+        span: &crate::common::Span,
+    ) -> Result<(), Syntax> {
+        if let Some(rv) = self.effect_row_unbound_tail_metered(er, span)? {
+            if rv.0 < self.arena.row_vars.len() {
+                self.lower_row_var_level(rv, max_level);
+            }
+        }
+        Ok(())
+    }
+
+    /// Clamps every unquantified (free) type/row variable across every exported
+    /// scheme in `exports` and its transitive nested submodules down to
+    /// `max_level`, deduplicating shared `ModuleExportsData` graphs by
+    /// `data_ptr()` and pre-charging `unify_steps` before traversing each node.
+    fn clamp_module_exports_free_levels(
+        &mut self,
+        exports: &ModuleExports,
+        max_level: usize,
+        span: &crate::common::Span,
+    ) -> Result<(), Syntax> {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<&ModuleExports> = vec![exports];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.data_ptr()) {
+                continue;
+            }
+            let cost = 1usize
+                .saturating_add(cur.schemes.len())
+                .saturating_add(cur.nested.len());
+            cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                cost,
+                "Type inference exceeded unification complexity limit while clamping module exports",
+                span,
+            )?;
+            for sch in cur.schemes.values() {
+                self.clamp_scheme_free_levels(sch, max_level, span)?;
+            }
+            for sub in cur.nested.values() {
+                if !visited.contains(&sub.data_ptr()) {
+                    stack.push(sub.as_ref());
                 }
             }
         }
@@ -11879,6 +12551,7 @@ mod r14_l2_tests {
             trait_bounds: Vec::new(),
             escape_sink_ty_vars: Vec::new(),
             escape_sink_row_vars: Vec::new(),
+            dynamic_record_rows: Vec::new(),
             ty: Ty::Function {
                 arg: Box::new(Ty::Var(quant_var)),
                 ret: Box::new(Ty::Record(FieldRow::Var(rv))),
@@ -11936,6 +12609,7 @@ mod r14_l2_tests {
             }],
             escape_sink_ty_vars: Vec::new(),
             escape_sink_row_vars: Vec::new(),
+            dynamic_record_rows: Vec::new(),
             ty: Ty::Var(quant_var),
         };
         let src = crate::common::Source::source("");
@@ -11949,6 +12623,284 @@ mod r14_l2_tests {
             ),
             other => panic!("expected UnboundEffect for tail_rv, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn r8_b_l1_clamp_effect_row_levels_metered_zero_alloc() {
+        let mut u = Unifier::new(&HoistMeta::default());
+        u.arena.level = 3;
+        let hop1 = u.fresh_effect_row_var();
+        let tail_rv = u.fresh_effect_row_var();
+        let tag_a = u.fresh_effect_tag("EffA");
+        let tag_b = u.fresh_effect_tag("EffB");
+        u.set_row_var(
+            hop1,
+            RowVarState::LinkEffect(EffectRow::Extend {
+                tag: tag_b,
+                tail: Box::new(EffectRow::Var(tail_rv)),
+            }),
+        );
+        let row = EffectRow::Extend {
+            tag: tag_a,
+            tail: Box::new(EffectRow::Var(hop1)),
+        };
+        let src = crate::common::Source::source("");
+        let span = crate::common::Span::point(&src, 0);
+        let steps_before = u.limits.unify_steps;
+        u.clamp_effect_row_levels(&row, 1, &span)
+            .expect("R8-B-L1: clamp_effect_row_levels must succeed on linked chain");
+        assert!(
+            u.limits.unify_steps > steps_before,
+            "R8-B-L1: clamp_effect_row_levels must charge unify_steps"
+        );
+        match &u.arena.row_vars[tail_rv.0] {
+            RowVarState::UnboundEffect { level } => assert_eq!(
+                *level, 1,
+                "R8-B-L1: tail row var must be clamped down to max_level"
+            ),
+            other => panic!("expected UnboundEffect for tail_rv, got {other:?}"),
+        }
+
+        // Budget exhaustion must fail closed without lowering tail_rv2.
+        let tail_rv2 = u.fresh_effect_row_var();
+        let row2 = EffectRow::Var(tail_rv2);
+        u.limits.unify_steps = MAX_UNIFY_STEPS;
+        let err = u
+            .clamp_effect_row_levels(&row2, 0, &span)
+            .expect_err("R8-B-L1: exhausted unify_steps must fail closed");
+        assert!(
+            err.to_string().contains("complexity limit"),
+            "R8-B-L1: expected complexity limit error, got: {err}"
+        );
+        match &u.arena.row_vars[tail_rv2.0] {
+            RowVarState::UnboundEffect { level } => assert_eq!(
+                *level, 3,
+                "R8-B-L1: tail_rv2 must remain untouched when step budget fails closed"
+            ),
+            other => panic!("expected UnboundEffect for tail_rv2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r9_c1_export_import_trait_bounds_fail_closed() {
+        let mut u = Unifier::new(&HoistMeta::default());
+        u.arena.level = 1;
+        let quant_v = match u.fresh_ty_var(VarKind::Any) {
+            Ty::Var(id) => id,
+            _ => unreachable!(),
+        };
+        let free_v = match u.fresh_ty_var(VarKind::Any) {
+            Ty::Var(id) => id,
+            _ => unreachable!(),
+        };
+        let linked_v = match u.fresh_ty_var(VarKind::Any) {
+            Ty::Var(id) => id,
+            _ => unreachable!(),
+        };
+        u.set_ty_var(linked_v, TyVarState::Link(Ty::Int));
+        let quant_ev = u.fresh_effect_row_var();
+        let free_ev = u.fresh_effect_row_var();
+        let src = crate::common::Source::source("");
+        let span = crate::common::Span::point(&src, 0);
+
+        // 1. Export must fail closed when a TraitBound's type var resolved to a concrete type.
+        let mut bad_linked = Scheme {
+            ty_vars: vec![(quant_v, VarKind::Any)],
+            row_vars: vec![quant_ev],
+            homogeneous_rows: Vec::new(),
+            lacks_rows: Vec::new(),
+            record_constraints: Vec::new(),
+            trait_bounds: vec![crate::common::TraitBound {
+                trait_name: "Doer".to_string(),
+                ty_vars: vec![linked_v],
+                eff_var: Some(quant_ev),
+            }],
+            escape_sink_ty_vars: Vec::new(),
+            escape_sink_row_vars: Vec::new(),
+            dynamic_record_rows: Vec::new(),
+            ty: Ty::Var(quant_v),
+        };
+        let mut budget = MAX_UNIFY_STEPS;
+        let err1 = u
+            .resolve_scheme_for_export(&bad_linked, &mut budget, &span)
+            .expect_err("R9-C1: linked concrete bound var must fail closed on export");
+        assert!(err1.to_string().contains("unresolved trait bound"));
+
+        // 2. Export must fail closed when a TraitBound references an unquantified free type var.
+        bad_linked.trait_bounds[0].ty_vars = vec![free_v];
+        let mut budget2 = MAX_UNIFY_STEPS;
+        let err2 = u
+            .resolve_scheme_for_export(&bad_linked, &mut budget2, &span)
+            .expect_err("R9-C1: unquantified bound ty_var must fail closed on export");
+        assert!(err2.to_string().contains("unquantified trait bound"));
+
+        // 3. Export must fail closed when a TraitBound references an unquantified effect row var.
+        bad_linked.trait_bounds[0].ty_vars = vec![quant_v];
+        bad_linked.trait_bounds[0].eff_var = Some(free_ev);
+        let mut budget3 = MAX_UNIFY_STEPS;
+        let err3 = u
+            .resolve_scheme_for_export(&bad_linked, &mut budget3, &span)
+            .expect_err("R9-C1: unquantified bound eff_var must fail closed on export");
+        assert!(err3.to_string().contains("unquantified trait bound effect"));
+
+        // 4. Import must fail closed on unquantified bound ty_var and eff_var without leaking level.
+        let mut u_imp = Unifier::new(&HoistMeta::default());
+        let level_before = u_imp.arena.level;
+        let mut ctx = ModuleImportCtx::default();
+        bad_linked.trait_bounds[0].ty_vars = vec![free_v];
+        bad_linked.trait_bounds[0].eff_var = Some(quant_ev);
+        let err4 = u_imp
+            .import_scheme_with_ctx(&bad_linked, &mut ctx, &span)
+            .expect_err("R9-C1: unquantified bound ty_var must fail closed on import");
+        assert!(err4.to_string().contains("unquantified trait bound"));
+        assert_eq!(u_imp.arena.level, level_before);
+
+        bad_linked.trait_bounds[0].ty_vars = vec![quant_v];
+        bad_linked.trait_bounds[0].eff_var = Some(free_ev);
+        let err5 = u_imp
+            .import_scheme_with_ctx(&bad_linked, &mut ctx, &span)
+            .expect_err("R9-C1: unquantified bound eff_var must fail closed on import");
+        assert!(err5.to_string().contains("unquantified trait bound effect"));
+        assert_eq!(u_imp.arena.level, level_before);
+    }
+
+    #[test]
+    fn r9_b_l1_instantiated_bound_effect_metered_fail_closed() {
+        let mut u = Unifier::new(&HoistMeta::default());
+        let ev = u.fresh_effect_row_var();
+        let fresh_ev = u.fresh_effect_row_var();
+        let mut row_subst = HashMap::new();
+        row_subst.insert(ev, fresh_ev);
+        let bound = crate::common::TraitBound {
+            trait_name: "Doer".to_string(),
+            ty_vars: Vec::new(),
+            eff_var: Some(ev),
+        };
+        let src = crate::common::Source::source("");
+        let span = crate::common::Span::point(&src, 0);
+
+        let before = u.limits.unify_steps;
+        let row = u
+            .instantiated_bound_effect(&bound, &row_subst, &span)
+            .expect("R9-B-L1: normal bound effect instantiation must succeed");
+        assert_eq!(row, Some(EffectRow::Var(fresh_ev)));
+        assert!(
+            u.limits.unify_steps > before,
+            "R9-B-L1: instantiated_bound_effect must charge unify_steps"
+        );
+
+        u.limits.unify_steps = MAX_UNIFY_STEPS;
+        let err = u
+            .instantiated_bound_effect(&bound, &row_subst, &span)
+            .expect_err("R9-B-L1: exhausted unify_steps must fail closed");
+        assert!(
+            err.to_string().contains("complexity limit"),
+            "R9-B-L1: expected complexity limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn r8_b_c2_clamp_module_exports_free_levels_nested_and_budgeted() {
+        let mut u = Unifier::new(&HoistMeta::default());
+        u.arena.level = 3;
+        let quant_var = match u.fresh_ty_var(VarKind::Any) {
+            Ty::Var(id) => id,
+            _ => unreachable!(),
+        };
+        let free_var = match u.fresh_ty_var(VarKind::Any) {
+            Ty::Var(id) => id,
+            _ => unreachable!(),
+        };
+        let free_eff = u.fresh_effect_row_var();
+        let nested_free_var = match u.fresh_ty_var(VarKind::Any) {
+            Ty::Var(id) => id,
+            _ => unreachable!(),
+        };
+
+        let mut sub_schemes = HashMap::new();
+        sub_schemes.insert("g".to_string(), Scheme::mono(Ty::Var(nested_free_var)));
+        let shared_sub = Arc::new(ModuleExports::from_schemes(sub_schemes));
+
+        let mut root_schemes = HashMap::new();
+        root_schemes.insert(
+            "poly".to_string(),
+            Scheme {
+                ty_vars: vec![(quant_var, VarKind::Any)],
+                row_vars: Vec::new(),
+                homogeneous_rows: Vec::new(),
+                lacks_rows: Vec::new(),
+                record_constraints: Vec::new(),
+                trait_bounds: Vec::new(),
+                escape_sink_ty_vars: Vec::new(),
+                escape_sink_row_vars: Vec::new(),
+                dynamic_record_rows: Vec::new(),
+                ty: Ty::Var(quant_var),
+            },
+        );
+        root_schemes.insert(
+            "mono".to_string(),
+            Scheme::mono(Ty::Function {
+                arg: Box::new(Ty::Var(free_var)),
+                ret: Box::new(Ty::Int),
+                effect: EffectRow::Var(free_eff),
+            }),
+        );
+        let mut nested = HashMap::new();
+        nested.insert("a".to_string(), Arc::clone(&shared_sub));
+        nested.insert("b".to_string(), Arc::clone(&shared_sub));
+        let root_exports = ModuleExports::new(
+            ModuleExportsData {
+                schemes: root_schemes,
+                nested,
+                ..ModuleExportsData::default()
+            },
+            ModuleOrigin::BuiltinOrEnv,
+        );
+
+        let src = crate::common::Source::source("");
+        let span = crate::common::Span::point(&src, 0);
+        u.clamp_module_exports_free_levels(&root_exports, 1, &span)
+            .expect("R8-B-C2: clamp_module_exports_free_levels must succeed");
+
+        // Quantified export stays at level 3 while free export and nested free export clamp to 1.
+        match &u.arena.ty_vars[quant_var.0] {
+            TyVarState::Unbound { level, .. } => assert_eq!(
+                *level, 3,
+                "R8-B-C2: quantified scheme var in exports must remain untouched"
+            ),
+            other => panic!("expected Unbound for quant_var, got {other:?}"),
+        }
+        match &u.arena.ty_vars[free_var.0] {
+            TyVarState::Unbound { level, .. } => assert_eq!(
+                *level, 1,
+                "R8-B-C2: free type var in exports must be clamped to max_level"
+            ),
+            other => panic!("expected Unbound for free_var, got {other:?}"),
+        }
+        match &u.arena.row_vars[free_eff.0] {
+            RowVarState::UnboundEffect { level } => assert_eq!(
+                *level, 1,
+                "R8-B-C2: free effect row var in exports must be clamped to max_level"
+            ),
+            other => panic!("expected UnboundEffect for free_eff, got {other:?}"),
+        }
+        match &u.arena.ty_vars[nested_free_var.0] {
+            TyVarState::Unbound { level, .. } => assert_eq!(
+                *level, 1,
+                "R8-B-C2: free type var in nested module exports must be clamped to max_level"
+            ),
+            other => panic!("expected Unbound for nested_free_var, got {other:?}"),
+        }
+
+        // Budget exhaustion must fail closed.
+        u.limits.unify_steps = MAX_UNIFY_STEPS;
+        let err = u
+            .clamp_module_exports_free_levels(&root_exports, 0, &span)
+            .expect_err("R8-B-C2: exhausted unify_steps must fail closed");
+        assert!(
+            err.to_string().contains("complexity limit"),
+            "R8-B-C2: expected complexity limit error, got: {err}"
+        );
     }
 
     #[test]
@@ -12131,7 +13083,11 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             ..SessionModuleSchemes::default()
         };
         let mut import_ctx = ModuleImportCtx::default();
-        let imported = u.import_session_module_schemes(&truncated, &mut import_ctx);
+        let imported_src = crate::common::Source::source("");
+        let imported_span = crate::common::Span::point(&imported_src, 0);
+        let imported = u
+            .import_session_module_schemes(&truncated, &mut import_ctx, &imported_span)
+            .expect("truncated_opaque session module must import cleanly");
         assert!(
             imported.has_std_map_path_in_subtree,
             "truncated_opaque module must set has_std_map_path_in_subtree"
@@ -12355,6 +13311,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 trait_bounds: Vec::new(),
                 escape_sink_ty_vars: Vec::new(),
                 escape_sink_row_vars: Vec::new(),
+                dynamic_record_rows: Vec::new(),
                 ty: Ty::Int,
             };
             assert!(
@@ -12371,6 +13328,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 trait_bounds: Vec::new(),
                 escape_sink_ty_vars: Vec::new(),
                 escape_sink_row_vars: Vec::new(),
+                dynamic_record_rows: Vec::new(),
                 ty: Ty::Int,
             };
             assert!(
@@ -12387,6 +13345,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 trait_bounds: Vec::new(),
                 escape_sink_ty_vars: Vec::new(),
                 escape_sink_row_vars: Vec::new(),
+                dynamic_record_rows: Vec::new(),
                 ty: Ty::Int,
             };
             assert!(
@@ -13435,6 +14394,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 trait_bounds: Vec::new(),
                 escape_sink_ty_vars: Vec::new(),
                 escape_sink_row_vars: Vec::new(),
+                dynamic_record_rows: Vec::new(),
                 ty: Ty::Int,
             },
         );
@@ -13455,6 +14415,165 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
         assert!(
             degraded,
             "omitting any non-closed-safe field must mark module exports degraded fail-closed"
+        );
+    }
+
+    #[test]
+    fn r10_c1_sync_and_export_rebuild_merged_lacks_and_homogeneous_rows() {
+        let src = crate::common::Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut unifier = Unifier::new(&meta);
+
+        // Allocate two generalized field row vars at level 1 with distinct `lacks`
+        // and `homogeneous` constraints.
+        unifier.arena.level = 1;
+        let rv1 = unifier.fresh_field_row_var();
+        let rv2 = unifier.fresh_field_row_var();
+        let mut lacks1 = BTreeSet::new();
+        lacks1.insert("a".to_string());
+        unifier.set_row_var(
+            rv1,
+            RowVarState::UnboundField {
+                level: 1,
+                homogeneous: None,
+                lacks: lacks1,
+            },
+        );
+        let mut lacks2 = BTreeSet::new();
+        lacks2.insert("b".to_string());
+        unifier.set_row_var(
+            rv2,
+            RowVarState::UnboundField {
+                level: 1,
+                homogeneous: Some(Ty::Int),
+                lacks: lacks2,
+            },
+        );
+        unifier.arena.level = 0;
+
+        let pair_ty = Ty::Tuple(vec![
+            Ty::Record(FieldRow::Var(rv1)),
+            Ty::Record(FieldRow::Var(rv2)),
+        ]);
+        let mut scheme = unifier
+            .generalize_checked(&pair_ty, &span)
+            .expect("generalize_checked must succeed");
+        let pre_sync_scheme = scheme.clone();
+
+        // Simulate unique-impl unification merging `rv1` and `rv2` in the arena after
+        // `generalize_checked` captured the pre-unification constraints.
+        unifier
+            .unify_field_row(&FieldRow::Var(rv1), &FieldRow::Var(rv2), false, &span)
+            .expect("unifying rv1 and rv2 must merge lacks and homogeneous state");
+
+        let root_rv = unifier
+            .resolve_row_var_id(rv1)
+            .expect("unified row var must remain open");
+        assert_eq!(unifier.resolve_row_var_id(rv2), Some(root_rv));
+
+        // 1. `sync_scheme_after_resolve` must rebuild BOTH merged `lacks` (`a`, `b`)
+        //    and live `homogeneous` (`Int`) from the arena.
+        let gen_row_ids = vec![root_rv];
+        let gen_row_set: HashSet<RowVarId> = gen_row_ids.iter().copied().collect();
+        unifier
+            .sync_scheme_after_resolve(
+                &mut scheme,
+                &[],
+                &HashSet::new(),
+                &gen_row_ids,
+                &gen_row_set,
+                &span,
+            )
+            .expect("sync_scheme_after_resolve must succeed");
+        assert_eq!(scheme.homogeneous_rows, vec![(root_rv, Ty::Int)]);
+        let mut expected_lacks = BTreeSet::new();
+        expected_lacks.insert("a".to_string());
+        expected_lacks.insert("b".to_string());
+        assert_eq!(scheme.lacks_rows, vec![(root_rv, expected_lacks.clone())]);
+
+        // 2. `resolve_scheme_for_export` on the pre-sync scheme must also read live
+        //    merged `homogeneous` and `lacks` state from the arena without dropping `b`.
+        let mut export_budget = MAX_RESOLVE_NODES;
+        let exported = unifier
+            .resolve_scheme_for_export(&pre_sync_scheme, &mut export_budget, &span)
+            .expect("resolve_scheme_for_export must succeed");
+        assert_eq!(exported.homogeneous_rows, vec![(root_rv, Ty::Int)]);
+        assert_eq!(exported.lacks_rows, vec![(root_rv, expected_lacks)]);
+    }
+
+    #[test]
+    fn r10_l1_l2_l4_import_bound_check_deterministic_hover_and_eff_budget() {
+        let src = crate::common::Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut unifier = Unifier::new(&meta);
+
+        // R10-L1: `import_scheme_with_ctx` must fail closed if a trait bound references
+        // a quantified type variable that is absent from `ext.ty` (and therefore not in
+        // `scheme.ty_vars` after `generalize_unbounded`).
+        let phantom_scheme = Scheme {
+            ty_vars: vec![(TyVarId(0), VarKind::Any)],
+            row_vars: Vec::new(),
+            homogeneous_rows: Vec::new(),
+            lacks_rows: Vec::new(),
+            record_constraints: Vec::new(),
+            trait_bounds: vec![crate::common::TraitBound {
+                trait_name: "Show".to_string(),
+                ty_vars: vec![TyVarId(0)],
+                eff_var: None,
+            }],
+            escape_sink_ty_vars: Vec::new(),
+            escape_sink_row_vars: Vec::new(),
+            dynamic_record_rows: Vec::new(),
+            ty: Ty::Int,
+        };
+        let mut import_ctx = ModuleImportCtx::default();
+        let l1_err = unifier
+            .import_scheme_with_ctx(&phantom_scheme, &mut import_ctx, &span)
+            .expect_err("R10-L1: phantom trait bound variable must fail closed on import");
+        assert!(
+            l1_err.reason().contains("not generalized"),
+            "R10-L1: unexpected error reason: {}",
+            l1_err.reason()
+        );
+
+        // R10-L2: `display_module_record_ty` must truncate deterministically in
+        // sorted key order regardless of `HashMap` iteration order.
+        let mut schemes = HashMap::new();
+        for name in ["zeta", "alpha", "mu", "beta", "omega"] {
+            schemes.insert(name.to_string(), Scheme::mono(Ty::Int));
+        }
+        let exports = ModuleExports::from_schemes(schemes);
+        let mut hover_budget = 2usize;
+        let truncated = unifier.display_module_record_ty(&exports, 0, &mut hover_budget);
+        let Ty::Record(row) = truncated else {
+            panic!("R10-L2: expected Ty::Record, got: {:?}", truncated);
+        };
+        let (fields, _) = row.flatten();
+        let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec!["alpha", "beta"],
+            "R10-L2: hover truncation must pick lexicographically first fields deterministically"
+        );
+
+        // R10-L4: `instantiated_bound_effect` must fail closed immediately when
+        // `unify_steps` is already at `MAX_UNIFY_STEPS`.
+        let ev = unifier.fresh_effect_row_var();
+        let bound = crate::common::TraitBound {
+            trait_name: "Render".to_string(),
+            ty_vars: Vec::new(),
+            eff_var: Some(ev),
+        };
+        unifier.limits.unify_steps = MAX_UNIFY_STEPS;
+        let l4_err = unifier
+            .instantiated_bound_effect(&bound, &HashMap::new(), &span)
+            .expect_err("R10-L4: exhausted unify_steps must fail closed before substituting effect row");
+        assert!(
+            l4_err.reason().contains("complexity limit"),
+            "R10-L4: unexpected error reason: {}",
+            l4_err.reason()
         );
     }
 }

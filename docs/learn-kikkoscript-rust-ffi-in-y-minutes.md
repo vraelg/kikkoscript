@@ -304,6 +304,18 @@ vault = mod do
     ;;; Layer 1: explicit Result API for callers who want Rust-style `match` handling.
     try-fetch = key -> Vault-Fetch key
 
+    decode-entry :: (not Never) -> Secret-Entry
+    decode-entry = val -> if is-record val do
+        m = record-to-map val
+        match (map-get 'key-name' m, map-get 'version' m) do
+            | (Some key-name, Some version) if is-string key-name and is-int version ->
+                Secret-Entry { key-name, version }
+            | _ -> Secret-Entry { key-name = '', version = 0 }
+        end
+    else
+        Secret-Entry { key-name = '', version = 0 }
+    end
+
     ;;; Layer 2: Condition + Restart API built on top of `Vault-Fetch`.
     ;;; Callers (in `.kk` via `on-raise`, or in Rust via `Host::on_condition`)
     ;;; can retry, swap the key, or supply a fallback without unwinding the stack.
@@ -314,14 +326,14 @@ vault = mod do
                 raise :vault/not-found info
             end with do
                 | :retry ()      -> attempt cur-key
-                | :use-key alt   -> attempt alt
-                | :use-value val -> val
+                | :use-key alt   -> if is-string alt do attempt alt else attempt cur-key end
+                | :use-value val -> decode-entry val
             end
             | Err (Rate-Limited info) -> restart do
                 raise :vault/rate-limited info
             end with do
                 | :retry ()      -> attempt cur-key
-                | :use-value val -> val
+                | :use-value val -> decode-entry val
             end
         end
         attempt key

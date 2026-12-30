@@ -257,8 +257,12 @@ good-file = result-or "missing" (read-file "greeting.txt")
 escaped-blocked = is-err (read-file "../secret.txt")
 abs-blocked = is-err (read-file "/etc/hostname")
 
-; Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `:use-value 777`
-recovered = first []
+; Unhandled condition with guarded `:use-value` restart bubbles out to Rust `.on_condition`, which invokes `:use-value 777`
+recovered = restart do
+    raise :host/missing-count ()
+end with do
+    | :use-value v -> if is-int v do v else 0 end
+end
 
 (
     info.resolved-name,
@@ -598,7 +602,7 @@ r1 = Random ()
 r2 = Random ()
 warn :audit-note (Audit-Step { step = 1 })
 recovered :: Int = restart (raise :missing-rate (Rate-Key { key = "usd" })) with do
-    | :use-value v -> v
+    | :use-value v -> if is-int v do v else 0 end
 end
 Write (env-tag ~ ":" ~ to-string recovered)
 (env-tag, r1, r2, recovered)
@@ -1413,7 +1417,7 @@ b = AsyncFetch "first"
 c = restart do
     raise :need-fix "bad-input"
 end with do
-    | :repair v -> v + bump 5
+    | :repair v -> (if is-int v do v else 0 end) + bump 5
 end
 d = AsyncFetch "second"
 (a, b, c, d)
@@ -2279,14 +2283,32 @@ fetch-secret = key -> do
         | Err (Not-Found info) -> restart do
             raise :vault/not-found info
         end with do
-            | :retry ()      -> attempt cur-key
-            | :use-value val -> val
+            | :retry () -> attempt cur-key
+            | :use-value val -> if is-record val do
+                m = record-to-map val
+                match (map-get "key-name" m, map-get "version" m, map-get "ttl-secs" m) do
+                    | (Some key-name, Some version, Some ttl-secs) if is-string key-name and is-int version and is-int ttl-secs ->
+                        Secret-Entry { key-name, version, ttl-secs }
+                    | _ -> Secret-Entry { key-name = "", version = 0, ttl-secs = 0 }
+                end
+            else
+                Secret-Entry { key-name = "", version = 0, ttl-secs = 0 }
+            end
         end
         | Err (Rate-Limited info) -> restart do
             raise :vault/rate-limited info
         end with do
-            | :retry ()      -> attempt cur-key
-            | :use-value val -> val
+            | :retry () -> attempt cur-key
+            | :use-value val -> if is-record val do
+                m = record-to-map val
+                match (map-get "key-name" m, map-get "version" m, map-get "ttl-secs" m) do
+                    | (Some key-name, Some version, Some ttl-secs) if is-string key-name and is-int version and is-int ttl-secs ->
+                        Secret-Entry { key-name, version, ttl-secs }
+                    | _ -> Secret-Entry { key-name = "", version = 0, ttl-secs = 0 }
+                end
+            else
+                Secret-Entry { key-name = "", version = 0, ttl-secs = 0 }
+            end
         end
     end
     attempt (vault.normalize-key key)
@@ -2305,13 +2327,13 @@ end
 metric-restarted = restart do
     Emit-Metric "vault.fetch"
 end with do
-    | :skip-metric note -> note
+    | :skip-metric note -> if is-string note do note else "" end
 end
 ; 4b. When `:skip-metric` is absent, `on_effect_signal` signals via `RaiseCondition`
-;     and an in-script `on-raise` catches and resumes directly at the effect call site.
+;     and an in-script `on-raise` catches and recovers cleanly.
 metric-caught = do
-    on-raise err do
-        | (:metrics/offline, name) -> err.resume ("queued:" ~ name)
+    on-raise do
+        | (:metrics/offline, name) -> if is-string name do "queued:" ~ name else "queued:unknown" end
     end
     Emit-Metric "vault.write"
 end

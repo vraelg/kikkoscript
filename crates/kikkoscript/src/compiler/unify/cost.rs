@@ -422,7 +422,8 @@ pub(super) fn scheme_cost_capped(sch: &Scheme, cap: usize) -> usize {
         .saturating_add(sch.ty_vars.len())
         .saturating_add(sch.row_vars.len())
         .saturating_add(sch.escape_sink_ty_vars.len())
-        .saturating_add(sch.escape_sink_row_vars.len());
+        .saturating_add(sch.escape_sink_row_vars.len())
+        .saturating_add(sch.dynamic_record_rows.len());
     if cost >= cap {
         return cap;
     }

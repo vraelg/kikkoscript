@@ -6439,28 +6439,33 @@ mod tests {
         // R3-A-H3 & R3-B-H2: semantic supertype persistence across prompts.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            // Direct `not Int` subsumption of opaque `__StdMapPathModule` is already rejected on Prompt 1.
+            // Direct `not Int` subsumption of opaque `__StdMapPathModule` is already rejected on Prompt 1
+            // for both `std.map` and `std` (R10-H2 closes structural `std` leakage in Session).
             assert!(
                 sess.eval_str("sm :: (not Int) = std.map").is_err(),
                 "direct sm :: (not Int) = std.map must fail statically"
+            );
+            assert!(
+                sess.eval_str("s :: (not Int) = std").is_err(),
+                "direct s :: (not Int) = std must fail statically"
             );
 
             sess.eval_str(
                 "record Patch = { get-in :: Int }\n\
                  record Box = { v :: (Int | not Int) }\n\
                  id = x -> x\n\
-                 s_neg :: (not Int) = std\n\
+                 s_neg :: (Int | not Int) = std\n\
                  t_neg :: (not Int) = (std.map, 1)\n\
                  sm_top :: (Int | not Int) = std.map\n\
                  mut msm_top :: (Int | not Int) = 1\n\
                  msm_top := std.map\n\
-                 mut msm_neg :: (not Int) = \"init\"\n\
+                 mut msm_neg :: (Int | not Int) = \"init\"\n\
                  msm_neg := std\n\
                  b = Box { v = std.map }\n\
                  m = mod do\n\
                      @pub { x, y }\n\
                      x :: (Int | not Int) = std.map\n\
-                     y :: (not Int) = std\n\
+                     y :: (Int | not Int) = std\n\
                  end",
             )
             .expect("Prompt 1 supertype bindings of std.map and std must succeed");
@@ -6499,7 +6504,7 @@ mod tests {
             let mut sess = Session::new();
             sess.eval_str(
                 "sm :: (Int | not Int) = std.map\n\
-                 s :: (not Int) = std\n\
+                 s :: (Int | not Int) = std\n\
                  record Box = { v :: (Int | not Int) }\n\
                  b = Box { v = std.map }",
             )
@@ -10771,28 +10776,32 @@ mod tests {
         }
 
         // R10-B-H2 Trigger 3A (contract): `mut m = mod do @pub { id }; id = x -> x end`
-        // reassigned to a monomorphic module `mod do @pub { id }; id = x -> x + 1 end`
-        // must mark `m` degraded via `dead_mod_syms` and retire `Pos`.
+        // is monomorphic (CRIT-3: `mut` bindings never register polymorphic
+        // `scopes.modules` exports), so calling `m.id` at both `String` and
+        // `Int` is rejected statically and `Pos` is never persisted.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str(
-                "mut m = mod do\n\
-                     @pub { id }\n\
-                     id = x -> x\n\
-                 end\n\
-                 type Pos = Int where (x -> do\n\
-                     _ = m.id \"hi\"\n\
-                     m.id x > 0\n\
-                 end)\n\
-                 m := mod do\n\
-                     @pub { id }\n\
-                     id = x -> x + 1\n\
-                 end",
-            )
-            .expect("R10-B-H2 contract Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "mut m = mod do\n\
+                         @pub { id }\n\
+                         id = x -> x\n\
+                     end\n\
+                     type Pos = Int where (x -> do\n\
+                         _ = m.id \"hi\"\n\
+                         m.id x > 0\n\
+                     end)\n\
+                     m := mod do\n\
+                         @pub { id }\n\
+                         id = x -> x + 1\n\
+                     end",
+                )
+                .is_err(),
+                "CRIT-3: polymorphic use of mut module binding `m.id` must be rejected statically"
+            );
             assert!(
                 !sess.active_contracted_decls.contains_key("Pos"),
-                "R10-B-H2: Pos referencing reassigned mut module m must retire"
+                "R10-B-H2: Pos referencing mut module m must not persist"
             );
             assert_eq!(
                 sess.eval_str("1 + 1")
@@ -10802,32 +10811,36 @@ mod tests {
         }
 
         // R10-B-H2 Trigger 3B (`impl` replacing `type Pos`): `impl Check for Int`
-        // relying on polymorphic `mut m` must not persist into `active_impl_decls`.
+        // calling `m.id` polymorphically on a `mut` module binding is rejected
+        // statically and never persists into `active_impl_decls`.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             let base_impls = sess.active_impl_decls.len();
-            sess.eval_str(
-                "trait Check[a] do chk :: a -> Bool end\n\
-                 mut m = mod do\n\
-                     @pub { id }\n\
-                     id = x -> x\n\
-                 end\n\
-                 impl Check for Int do\n\
-                     chk = x -> do\n\
-                         _ = m.id \"hi\"\n\
-                         m.id x > 0\n\
+            assert!(
+                sess.eval_str(
+                    "trait Check[a] do chk :: a -> Bool end\n\
+                     mut m = mod do\n\
+                         @pub { id }\n\
+                         id = x -> x\n\
                      end\n\
-                 end\n\
-                 m := mod do\n\
-                     @pub { id }\n\
-                     id = x -> x + 1\n\
-                 end",
-            )
-            .expect("R10-B-H2 impl Prompt 1 must succeed");
+                     impl Check for Int do\n\
+                         chk = x -> do\n\
+                             _ = m.id \"hi\"\n\
+                             m.id x > 0\n\
+                         end\n\
+                     end\n\
+                     m := mod do\n\
+                         @pub { id }\n\
+                         id = x -> x + 1\n\
+                     end",
+                )
+                .is_err(),
+                "CRIT-3: impl relying on polymorphic mut module `m.id` must be rejected statically"
+            );
             assert_eq!(
                 sess.active_impl_decls.len(),
                 base_impls,
-                "R10-B-H2: impl Check relying on reassigned mut module m must not persist"
+                "R10-B-H2: impl Check relying on mut module m must not persist"
             );
             assert_eq!(
                 sess.eval_str("1 + 1")
@@ -10837,23 +10850,26 @@ mod tests {
         }
 
         // R10-B-H2 Trigger 3C (live un-reassigned `mut m = mod ...`): `mut` modules
-        // never persist polymorphic `SessionModuleSchemes`, so `Pos` must retire.
+        // are monomorphic and never register polymorphic module exports.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            sess.eval_str(
-                "mut m = mod do\n\
-                     @pub { id }\n\
-                     id = x -> x\n\
-                 end\n\
-                 type Pos = Int where (x -> do\n\
-                     _ = m.id \"hi\"\n\
-                     m.id x > 0\n\
-                 end)",
-            )
-            .expect("R10-B-H2 live mut mod Prompt 1 must succeed");
+            assert!(
+                sess.eval_str(
+                    "mut m = mod do\n\
+                         @pub { id }\n\
+                         id = x -> x\n\
+                     end\n\
+                     type Pos = Int where (x -> do\n\
+                         _ = m.id \"hi\"\n\
+                         m.id x > 0\n\
+                     end)",
+                )
+                .is_err(),
+                "CRIT-3: polymorphic use of live mut module binding `m.id` must be rejected statically"
+            );
             assert!(
                 !sess.active_contracted_decls.contains_key("Pos"),
-                "R10-B-H2: Pos referencing live mut module m must retire"
+                "R10-B-H2: Pos referencing live mut module m must not persist"
             );
             assert_eq!(
                 sess.eval_str("1 + 1")

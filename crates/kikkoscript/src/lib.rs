@@ -125,7 +125,10 @@ pub use compiler::{
     compile_source,
     compile_source_checked,
     interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface},
-    separate::{analyze_package_effects, collect_package_effects, PackageEffectReport},
+    separate::{
+        analyze_package_effects, collect_package_effects, PackageEffectReport,
+        MODULE_MUT_CAPABILITY,
+    },
     syntax::{Note, Syntax},
     typecheck_module_tree,
     typecheck_source,

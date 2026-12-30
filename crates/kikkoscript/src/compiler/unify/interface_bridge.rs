@@ -69,6 +69,8 @@ pub(crate) struct ExtractModuleSpec {
     pub grammar_schemas: crate::compiler::interface::ModuleGrammarSchemas,
     pub is_builtin_std: bool,
     pub deps_all_pure: bool,
+    pub deps_have_escaping_mut_factory: bool,
+    pub deps_have_module_init_mut: bool,
 }
 
 /// Configuration for [`Unifier::check_with_external_deps`].
@@ -404,7 +406,7 @@ impl Unifier {
                                     dep.is_std_root,
                                     dep.needed_value_names.as_ref(),
                                     &fallback_span,
-                                );
+                                )?;
                                 if dep.open_top_level {
                                     self.open_interface_top_level(
                                         dep.interface,
@@ -473,7 +475,8 @@ impl Unifier {
                     &[],
                     &mut ctx,
                     filter,
-                );
+                    &fallback_span,
+                )?;
                 self.open_interface_top_level(dep.interface, None, &exports, &fallback_span)?;
             }
         }
@@ -486,8 +489,8 @@ impl Unifier {
                 // rebinds ending in `SST::ScopedModule(sm)`.
                 match &target.item {
                     SST::ScopedModule(sm) => {
-                        let non_exp = super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols);
                         let (mty, exports) = self.infer_module_detailed(sm, &root_eff, false)?;
+                        let non_exp = exports.is_pure_init;
                         (mty, Some(exports), non_exp)
                     }
                     SST::Base(Base::Block(stmts)) if !stmts.is_empty() => {
@@ -496,9 +499,8 @@ impl Unifier {
                             for stmt in &stmts[..last_idx] {
                                 let _ = self.infer(stmt, &root_eff)?;
                             }
-                            let non_exp =
-                                super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols);
                             let (mty, exports) = self.infer_module_detailed(sm, &root_eff, false)?;
+                            let non_exp = exports.is_pure_init;
                             (mty, Some(exports), non_exp)
                         } else {
                             let ty = self.infer(target, &root_eff)?;
@@ -526,7 +528,7 @@ impl Unifier {
         self.verify_residual_host_effects(&root_eff, opts.host_effect_sigs)?;
         self.improve_wanted_slice(&top_wanted)?;
         let scheme = self.generalize_checked(&ty, &target.span)?;
-        let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
+        let _ = self.resolve_wanted_for_scope(top_wanted, None, None, None, true)?;
         self.verify_residual_host_effects(&root_eff, opts.host_effect_sigs)?;
 
         for (&sym, sch) in &self.scopes.env {
@@ -597,6 +599,7 @@ impl Unifier {
             free_lacks_rows: iface.free_lacks_rows.clone(),
             free_escape_sink_ty_vars: iface.free_escape_sink_ty_vars.clone(),
             free_escape_sink_row_vars: iface.free_escape_sink_row_vars.clone(),
+            free_dynamic_record_rows: iface.free_dynamic_record_rows.clone(),
         }
     }
 
@@ -607,7 +610,7 @@ impl Unifier {
         is_std_root: bool,
         needed_value_names: Option<&HashSet<String>>,
         fallback_span: &Span,
-    ) -> Arc<ModuleExports> {
+    ) -> Result<Arc<ModuleExports>, Syntax> {
         if is_std_root {
             self.scopes.std_root_sym = Some(sym);
         }
@@ -618,9 +621,10 @@ impl Unifier {
             &[],
             &mut ctx,
             needed_value_names,
-        );
+            fallback_span,
+        )?;
         self.register_interface_effects_recursive(iface, &exports, fallback_span);
-        exports
+        Ok(exports)
     }
 
     fn register_interface_effects_recursive(
@@ -663,16 +667,22 @@ impl Unifier {
         let Some(exports) = self.scopes.modules.get(&sym).cloned() else {
             return Ok(Ty::Record(FieldRow::Empty));
         };
-        if super::has_std_map_path_exports(&exports.std_map_path_exports) {
+        if exports.has_opaque_module_ty_in_subtree
+            || super::has_std_map_path_exports(&exports.std_map_path_exports)
+            || !exports.traits.method_to_trait.is_empty()
+            || exports
+                .schemes
+                .values()
+                .any(|sch| !sch.trait_bounds.is_empty())
+        {
             return Ok(super::std_map_path_module_ty());
         }
         let mut fields = BTreeMap::new();
         for (name, scheme) in &exports.schemes {
-            let fty = if exports
-                .nested
-                .get(name)
-                .is_some_and(|sub| super::has_std_map_path_exports(&sub.std_map_path_exports))
-            {
+            let fty = if exports.nested.get(name).is_some_and(|sub| {
+                sub.has_opaque_module_ty_in_subtree
+                    || super::has_std_map_path_exports(&sub.std_map_path_exports)
+            }) {
                 super::std_map_path_module_ty()
             } else {
                 self.instantiate(scheme, span)?
@@ -689,26 +699,27 @@ impl Unifier {
         path: &[String],
         ctx: &mut ModuleImportCtx,
         needed_value_names: Option<&HashSet<String>>,
-    ) -> Arc<ModuleExports> {
+        span: &Span,
+    ) -> Result<Arc<ModuleExports>, Syntax> {
         let mut schemes = HashMap::new();
         if let Some(needed) = needed_value_names {
             for name in needed {
                 if let Some(ext_sch) = iface.value_schemes.get(name) {
-                    let imported = self.import_scheme_with_ctx(ext_sch, ctx);
+                    let imported = self.import_scheme_with_ctx(ext_sch, ctx, span)?;
                     schemes.insert(name.clone(), imported);
                 }
             }
             for eff_name in iface.effect_exports.keys() {
                 if !schemes.contains_key(eff_name) {
                     if let Some(ext_sch) = iface.value_schemes.get(eff_name) {
-                        let imported = self.import_scheme_with_ctx(ext_sch, ctx);
+                        let imported = self.import_scheme_with_ctx(ext_sch, ctx, span)?;
                         schemes.insert(eff_name.clone(), imported);
                     }
                 }
             }
         } else {
             for (name, ext_sch) in &iface.value_schemes {
-                let imported = self.import_scheme_with_ctx(ext_sch, ctx);
+                let imported = self.import_scheme_with_ctx(ext_sch, ctx, span)?;
                 schemes.insert(name.clone(), imported);
             }
         }
@@ -810,7 +821,9 @@ impl Unifier {
             let mut sub_path = path.to_vec();
             sub_path.push(sub_name.clone());
             let sub_exports = if sub_iface.id == iface.id {
-                self.import_module_interface_exports(sub_iface, root_sym, &sub_path, ctx, None)
+                self.import_module_interface_exports(
+                    sub_iface, root_sym, &sub_path, ctx, None, span,
+                )?
             } else {
                 let mut sub_ctx = Self::new_import_ctx(sub_iface);
                 self.import_module_interface_exports(
@@ -819,7 +832,8 @@ impl Unifier {
                     &sub_path,
                     &mut sub_ctx,
                     None,
-                )
+                    span,
+                )?
             };
             nested.insert(sub_name.clone(), sub_exports);
         }
@@ -843,20 +857,41 @@ impl Unifier {
             || nested.values().any(|sub| sub.has_contracts_in_subtree);
         let has_std_map_path_in_subtree = !std_map_path_exports.is_empty()
             || nested.values().any(|sub| sub.has_std_map_path_in_subtree);
-        Arc::new(ModuleExports::new(
+        let has_opaque_module_ty_in_subtree =
+            super::has_std_map_path_exports(&std_map_path_exports)
+                || !traits.method_to_trait.is_empty()
+                || iface
+                    .value_schemes
+                    .values()
+                    .any(|sch| !sch.trait_bounds.is_empty())
+                || schemes.values().any(|sch| {
+                    !sch.trait_bounds.is_empty()
+                        || matches!(
+                            self.prune_ty(&sch.ty),
+                            Ty::Named(ref qn, _) if qn == super::STD_MAP_PATH_MODULE_TY_NAME
+                        )
+                })
+                || nested
+                    .values()
+                    .any(|sub| sub.has_opaque_module_ty_in_subtree);
+        Ok(Arc::new(ModuleExports::new(
             ModuleExportsData {
                 schemes,
                 traits,
                 nested,
                 internal_contracts,
                 is_pure_init: iface.is_pure_init,
+                has_module_init_mut: iface.has_module_init_mut,
+                init_executes_call: false,
+                has_escaping_mut_factory: iface.has_escaping_mut_factory,
                 expose_types_to_outer: false,
                 has_contracts_in_subtree,
                 std_map_path_exports,
                 has_std_map_path_in_subtree,
+                has_opaque_module_ty_in_subtree,
             },
             ModuleOrigin::BuiltinOrEnv,
-        ))
+        )))
     }
 
     fn open_interface_top_level(
@@ -895,7 +930,7 @@ impl Unifier {
                 self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());
             }
         }
-        self.open_interface_effects_recursive(iface, exports, span, true);
+        self.open_interface_effects_recursive(iface, exports, span, true)?;
         for (aname, tags) in &iface.effect_aliases {
             self.effects.effect_aliases.insert(aname.clone(), tags.clone());
         }
@@ -972,7 +1007,7 @@ impl Unifier {
         exports: &ModuleExports,
         span: &Span,
         is_root: bool,
-    ) {
+    ) -> Result<(), Syntax> {
         for (name, eff_exp) in &iface.effect_exports {
             self.effects.effect_tags_by_name
                 .entry(name.clone())
@@ -983,7 +1018,8 @@ impl Unifier {
                         .insert(eff_exp.tag.clone(), imported_sch.clone());
                 } else {
                     let mut ctx = Self::new_import_ctx(iface);
-                    let imported_sch = self.import_scheme_with_ctx(&eff_exp.scheme, &mut ctx);
+                    let imported_sch =
+                        self.import_scheme_with_ctx(&eff_exp.scheme, &mut ctx, span)?;
                     self.effects.poly_effect_schemes
                         .insert(eff_exp.tag.clone(), imported_sch);
                 }
@@ -1006,10 +1042,11 @@ impl Unifier {
         if is_root && iface.is_builtin_std {
             for (sub_name, sub_iface) in &iface.nested {
                 if let Some(sub_exports) = exports.nested.get(sub_name) {
-                    self.open_interface_effects_recursive(sub_iface, sub_exports, span, true);
+                    self.open_interface_effects_recursive(sub_iface, sub_exports, span, true)?;
                 }
             }
         }
+        Ok(())
     }
 
     fn build_module_interface(
@@ -1020,14 +1057,7 @@ impl Unifier {
         is_pure_init: bool,
         span: &Span,
     ) -> Result<ModuleInterface, Syntax> {
-        let mut free_var_kinds = BTreeMap::new();
-        let mut free_record_constraints = BTreeMap::new();
-        let mut free_homogeneous_rows = BTreeMap::new();
-        let mut free_lacks_rows = BTreeMap::new();
-        let mut free_escape_sink_ty_vars = BTreeSet::new();
-        let mut free_escape_sink_row_vars = BTreeSet::new();
-        let mut visited_free_ty = HashSet::new();
-        let mut visited_free_row = HashSet::new();
+        let mut free_acc = FreeConstraintAcc::default();
         let mut budget = super::MAX_UNIFY_STEPS;
         let mut iface = self.extract_exports_recursive(
             exports,
@@ -1035,14 +1065,8 @@ impl Unifier {
             spec.id,
             spec.canonical_name.clone(),
             spec.is_builtin_std,
-            &mut free_var_kinds,
-            &mut free_record_constraints,
-            &mut free_homogeneous_rows,
-            &mut free_lacks_rows,
-            &mut free_escape_sink_ty_vars,
-            &mut free_escape_sink_row_vars,
-            &mut visited_free_ty,
-            &mut visited_free_row,
+            spec.deps_have_escaping_mut_factory,
+            &mut free_acc,
             0,
             &mut budget,
             span,
@@ -1052,12 +1076,20 @@ impl Unifier {
         iface.shape = Arc::new(spec.shape.clone());
         iface.effect_aliases = effect_aliases;
         iface.is_pure_init = is_pure_init;
-        iface.free_var_kinds = free_var_kinds;
-        iface.free_record_constraints = free_record_constraints;
-        iface.free_homogeneous_rows = free_homogeneous_rows;
-        iface.free_lacks_rows = free_lacks_rows;
-        iface.free_escape_sink_ty_vars = free_escape_sink_ty_vars;
-        iface.free_escape_sink_row_vars = free_escape_sink_row_vars;
+        let has_escaping_mut_factory =
+            exports.has_escaping_mut_factory || spec.deps_have_escaping_mut_factory;
+        let has_module_init_mut = exports.has_module_init_mut
+            || spec.deps_have_module_init_mut
+            || (exports.init_executes_call && has_escaping_mut_factory);
+        iface.has_escaping_mut_factory = has_escaping_mut_factory;
+        iface.has_module_init_mut = has_module_init_mut;
+        iface.free_var_kinds = free_acc.var_kinds;
+        iface.free_record_constraints = free_acc.record_constraints;
+        iface.free_homogeneous_rows = free_acc.homogeneous_rows;
+        iface.free_lacks_rows = free_acc.lacks_rows;
+        iface.free_escape_sink_ty_vars = free_acc.escape_sink_ty_vars;
+        iface.free_escape_sink_row_vars = free_acc.escape_sink_row_vars;
+        iface.free_dynamic_record_rows = free_acc.dynamic_record_rows;
         if !iface.free_record_constraints.is_empty() || !iface.free_homogeneous_rows.is_empty() {
             let exported_qnames: HashSet<String> = iface
                 .type_exports
@@ -1099,14 +1131,8 @@ impl Unifier {
         id: ModuleId,
         canonical_name: String,
         is_builtin_std: bool,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
-        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
-        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
-        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
-        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
-        visited_free_ty: &mut HashSet<TyVarId>,
-        visited_free_row: &mut HashSet<RowVarId>,
+        deps_have_escaping_mut_factory: bool,
+        free_acc: &mut FreeConstraintAcc,
         depth: usize,
         budget: &mut usize,
         span: &Span,
@@ -1123,19 +1149,7 @@ impl Unifier {
         for (name, sch) in &exports.schemes {
             Self::debit_export_budget(budget, Self::ty_str_cost(name), span)?;
             let resolved = self.resolve_scheme_for_export(sch, budget, span)?;
-            self.collect_scheme_free_constraints(
-                &resolved,
-                free_var_kinds,
-                free_record_constraints,
-                free_homogeneous_rows,
-                free_lacks_rows,
-                free_escape_sink_ty_vars,
-                free_escape_sink_row_vars,
-                visited_free_ty,
-                visited_free_row,
-                budget,
-                span,
-            )?;
+            self.collect_scheme_free_constraints(&resolved, free_acc, budget, span)?;
             if let Ty::EffectHandle { tag, .. } = self.prune_ty(&resolved.ty) {
                 let eff_cost =
                     super::cost::scheme_cost_capped(&resolved, (*budget).saturating_add(1)).max(1);
@@ -1301,14 +1315,8 @@ impl Unifier {
                 id,
                 format!("{}.{}", canonical_name, sub_name),
                 is_builtin_std,
-                free_var_kinds,
-                free_record_constraints,
-                free_homogeneous_rows,
-                free_lacks_rows,
-                free_escape_sink_ty_vars,
-                free_escape_sink_row_vars,
-                visited_free_ty,
-                visited_free_row,
+                deps_have_escaping_mut_factory,
+                free_acc,
                 depth + 1,
                 budget,
                 span,
@@ -1397,6 +1405,13 @@ impl Unifier {
             )?;
         }
 
+        let has_escaping_mut_factory = exports.has_escaping_mut_factory
+            || nested.values().any(|sub| sub.has_escaping_mut_factory);
+        let has_module_init_mut = exports.has_module_init_mut
+            || nested.values().any(|sub| sub.has_module_init_mut)
+            || (exports.init_executes_call
+                && (has_escaping_mut_factory || deps_have_escaping_mut_factory));
+
         let mut iface = ModuleInterface {
             id,
             canonical_name,
@@ -1410,6 +1425,7 @@ impl Unifier {
             free_lacks_rows: BTreeMap::new(),
             free_escape_sink_ty_vars: BTreeSet::new(),
             free_escape_sink_row_vars: BTreeSet::new(),
+            free_dynamic_record_rows: BTreeSet::new(),
             type_exports,
             trait_exports,
             internal_contract_defs,
@@ -1421,6 +1437,8 @@ impl Unifier {
             std_map_path_exports,
             elab_summary: ElabNamesSummary::default(),
             is_pure_init: exports.is_pure_init,
+            has_module_init_mut,
+            has_escaping_mut_factory,
             is_builtin_std,
         };
         iface.refresh_elab_summary();
@@ -1683,94 +1701,32 @@ impl Unifier {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_scheme_free_constraints(
         &self,
         scheme: &Scheme,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
-        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
-        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
-        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
-        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
-        visited_free_ty: &mut HashSet<TyVarId>,
-        visited_free_row: &mut HashSet<RowVarId>,
+        acc: &mut FreeConstraintAcc,
         budget: &mut usize,
         span: &Span,
     ) -> Result<(), Syntax> {
         let bound_ty = BoundTySet::from_slice(&scheme.ty_vars);
         let bound_row = BoundRowSet::from_slice(&scheme.row_vars);
-        self.collect_free_vars_in_ty(
-            &scheme.ty,
-            &bound_ty,
-            &bound_row,
-            free_var_kinds,
-            free_record_constraints,
-            free_homogeneous_rows,
-            free_lacks_rows,
-            free_escape_sink_ty_vars,
-            free_escape_sink_row_vars,
-            visited_free_ty,
-            visited_free_row,
-            0,
-            budget,
-            span,
-        )?;
+        for &rv in &scheme.dynamic_record_rows {
+            if !bound_row.contains(&rv) {
+                Self::debit_export_budget(budget, 1, span)?;
+                acc.dynamic_record_rows.insert(rv);
+            }
+        }
+        self.collect_free_vars_in_ty(&scheme.ty, &bound_ty, &bound_row, acc, 0, budget, span)?;
         for (_, rc) in &scheme.record_constraints {
             for fty in rc.fields.values() {
-                self.collect_free_vars_in_ty(
-                    fty,
-                    &bound_ty,
-                    &bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
-                    0,
-                    budget,
-                    span,
-                )?;
+                self.collect_free_vars_in_ty(fty, &bound_ty, &bound_row, acc, 0, budget, span)?;
             }
             if let Some(ref hom) = rc.homogeneous {
-                self.collect_free_vars_in_ty(
-                    hom,
-                    &bound_ty,
-                    &bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
-                    0,
-                    budget,
-                    span,
-                )?;
+                self.collect_free_vars_in_ty(hom, &bound_ty, &bound_row, acc, 0, budget, span)?;
             }
         }
         for (_, hty) in &scheme.homogeneous_rows {
-            self.collect_free_vars_in_ty(
-                hty,
-                &bound_ty,
-                &bound_row,
-                free_var_kinds,
-                free_record_constraints,
-                free_homogeneous_rows,
-                free_lacks_rows,
-                free_escape_sink_ty_vars,
-                free_escape_sink_row_vars,
-                visited_free_ty,
-                visited_free_row,
-                0,
-                budget,
-                span,
-            )?;
+            self.collect_free_vars_in_ty(hty, &bound_ty, &bound_row, acc, 0, budget, span)?;
         }
         Ok(())
     }
@@ -1781,14 +1737,7 @@ impl Unifier {
         ty: &Ty,
         bound_ty: &BoundTySet<'_>,
         bound_row: &BoundRowSet<'_>,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
-        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
-        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
-        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
-        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
-        visited_free_ty: &mut HashSet<TyVarId>,
-        visited_free_row: &mut HashSet<RowVarId>,
+        acc: &mut FreeConstraintAcc,
         depth: usize,
         budget: &mut usize,
         span: &Span,
@@ -1802,33 +1751,26 @@ impl Unifier {
         Self::debit_export_budget(budget, 1, span)?;
         match ty {
             Ty::Var(id) if !bound_ty.contains(id) => {
-                if !visited_free_ty.insert(*id) {
+                if !acc.visited_free_ty.insert(*id) {
                     return Ok(());
                 }
                 if self.effects.escape_sink_ty_vars.contains_key(id) {
-                    free_escape_sink_ty_vars.insert(*id);
+                    acc.escape_sink_ty_vars.insert(*id);
                 }
                 if let Some(TyVarState::Unbound { kind, record, .. }) = self.arena.ty_vars.get(id.0)
                 {
-                    free_var_kinds.insert(*id, *kind);
+                    acc.var_kinds.insert(*id, *kind);
                     if let Some(rc) = record {
-                        if !free_record_constraints.contains_key(id) {
+                        if !acc.record_constraints.contains_key(id) {
                             let resolved_rc =
                                 self.resolve_record_constraint_export(rc, budget, span)?;
-                            free_record_constraints.insert(*id, resolved_rc.clone());
+                            acc.record_constraints.insert(*id, resolved_rc.clone());
                             for fty in resolved_rc.fields.values() {
                                 self.collect_free_vars_in_ty(
                                     fty,
                                     bound_ty,
                                     bound_row,
-                                    free_var_kinds,
-                                    free_record_constraints,
-                                    free_homogeneous_rows,
-                                    free_lacks_rows,
-                                    free_escape_sink_ty_vars,
-                                    free_escape_sink_row_vars,
-                                    visited_free_ty,
-                                    visited_free_row,
+                                    acc,
                                     depth + 1,
                                     budget,
                                     span,
@@ -1839,14 +1781,7 @@ impl Unifier {
                                     hom,
                                     bound_ty,
                                     bound_row,
-                                    free_var_kinds,
-                                    free_record_constraints,
-                                    free_homogeneous_rows,
-                                    free_lacks_rows,
-                                    free_escape_sink_ty_vars,
-                                    free_escape_sink_row_vars,
-                                    visited_free_ty,
-                                    visited_free_row,
+                                    acc,
                                     depth + 1,
                                     budget,
                                     span,
@@ -1863,14 +1798,7 @@ impl Unifier {
                         x,
                         bound_ty,
                         bound_row,
-                        free_var_kinds,
-                        free_record_constraints,
-                        free_homogeneous_rows,
-                        free_lacks_rows,
-                        free_escape_sink_ty_vars,
-                        free_escape_sink_row_vars,
-                        visited_free_ty,
-                        visited_free_row,
+                        acc,
                         depth + 1,
                         budget,
                         span,
@@ -1878,69 +1806,19 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => self.collect_free_vars_in_ty(
-                e,
-                bound_ty,
-                bound_row,
-                free_var_kinds,
-                free_record_constraints,
-                free_homogeneous_rows,
-                free_lacks_rows,
-                free_escape_sink_ty_vars,
-                free_escape_sink_row_vars,
-                visited_free_ty,
-                visited_free_row,
-                depth + 1,
-                budget,
-                span,
-            ),
+            Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => {
+                self.collect_free_vars_in_ty(e, bound_ty, bound_row, acc, depth + 1, budget, span)
+            }
             Ty::Map(k, v) => {
-                self.collect_free_vars_in_ty(
-                    k,
-                    bound_ty,
-                    bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
-                    depth + 1,
-                    budget,
-                    span,
-                )?;
-                self.collect_free_vars_in_ty(
-                    v,
-                    bound_ty,
-                    bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
-                    depth + 1,
-                    budget,
-                    span,
-                )
+                self.collect_free_vars_in_ty(k, bound_ty, bound_row, acc, depth + 1, budget, span)?;
+                self.collect_free_vars_in_ty(v, bound_ty, bound_row, acc, depth + 1, budget, span)
             }
             Ty::Function { arg, ret, effect } => {
                 self.collect_free_vars_in_ty(
                     arg,
                     bound_ty,
                     bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
+                    acc,
                     depth + 1,
                     budget,
                     span,
@@ -1949,14 +1827,7 @@ impl Unifier {
                     ret,
                     bound_ty,
                     bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
+                    acc,
                     depth + 1,
                     budget,
                     span,
@@ -1968,10 +1839,10 @@ impl Unifier {
                 }
                 if let crate::common::EffectRow::Var(rv) = cur_eff {
                     if !bound_row.contains(rv)
-                        && visited_free_row.insert(*rv)
+                        && acc.visited_free_row.insert(*rv)
                         && self.effects.escape_sink_row_vars.contains_key(rv)
                     {
-                        free_escape_sink_row_vars.insert(*rv);
+                        acc.escape_sink_row_vars.insert(*rv);
                     }
                 }
                 Ok(())
@@ -1981,14 +1852,7 @@ impl Unifier {
                     arg,
                     bound_ty,
                     bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
+                    acc,
                     depth + 1,
                     budget,
                     span,
@@ -1997,14 +1861,7 @@ impl Unifier {
                     ret,
                     bound_ty,
                     bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                    free_escape_sink_ty_vars,
-                    free_escape_sink_row_vars,
-                    visited_free_ty,
-                    visited_free_row,
+                    acc,
                     depth + 1,
                     budget,
                     span,
@@ -2014,14 +1871,7 @@ impl Unifier {
                 row,
                 bound_ty,
                 bound_row,
-                free_var_kinds,
-                free_record_constraints,
-                free_homogeneous_rows,
-                free_lacks_rows,
-                free_escape_sink_ty_vars,
-                free_escape_sink_row_vars,
-                visited_free_ty,
-                visited_free_row,
+                acc,
                 depth + 1,
                 budget,
                 span,
@@ -2036,14 +1886,7 @@ impl Unifier {
         row: &FieldRow,
         bound_ty: &BoundTySet<'_>,
         bound_row: &BoundRowSet<'_>,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
-        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
-        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
-        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
-        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
-        visited_free_ty: &mut HashSet<TyVarId>,
-        visited_free_row: &mut HashSet<RowVarId>,
+        acc: &mut FreeConstraintAcc,
         depth: usize,
         budget: &mut usize,
         span: &Span,
@@ -2061,61 +1904,42 @@ impl Unifier {
         let mut cur = row;
         while let FieldRow::Extend { label, ty, tail } = cur {
             Self::debit_export_budget(budget, Self::ty_str_cost(label), span)?;
-            self.collect_free_vars_in_ty(
-                ty,
-                bound_ty,
-                bound_row,
-                free_var_kinds,
-                free_record_constraints,
-                free_homogeneous_rows,
-                free_lacks_rows,
-                free_escape_sink_ty_vars,
-                free_escape_sink_row_vars,
-                visited_free_ty,
-                visited_free_row,
-                depth + 1,
-                budget,
-                span,
-            )?;
+            self.collect_free_vars_in_ty(ty, bound_ty, bound_row, acc, depth + 1, budget, span)?;
             cur = tail;
         }
         Self::debit_export_budget(budget, 1, span)?;
         match cur {
             FieldRow::Empty => Ok(()),
             FieldRow::Var(rv) if !bound_row.contains(rv) => {
-                if !visited_free_row.insert(*rv) {
+                if !acc.visited_free_row.insert(*rv) {
                     return Ok(());
                 }
                 if self.effects.escape_sink_row_vars.contains_key(rv) {
-                    free_escape_sink_row_vars.insert(*rv);
+                    acc.escape_sink_row_vars.insert(*rv);
+                }
+                if self.effects.dynamic_record_rows.contains(rv) {
+                    acc.dynamic_record_rows.insert(*rv);
                 }
                 if let Some(RowVarState::UnboundField {
                     homogeneous, lacks, ..
                 }) = self.arena.row_vars.get(rv.0)
                 {
                     if let Some(hom) = homogeneous {
-                        if !free_homogeneous_rows.contains_key(rv) {
+                        if !acc.homogeneous_rows.contains_key(rv) {
                             let resolved_hom = self.resolve_ty_export(hom, budget, span)?;
-                            free_homogeneous_rows.insert(*rv, resolved_hom.clone());
+                            acc.homogeneous_rows.insert(*rv, resolved_hom.clone());
                             self.collect_free_vars_in_ty(
                                 &resolved_hom,
                                 bound_ty,
                                 bound_row,
-                                free_var_kinds,
-                                free_record_constraints,
-                                free_homogeneous_rows,
-                                free_lacks_rows,
-                                free_escape_sink_ty_vars,
-                                free_escape_sink_row_vars,
-                                visited_free_ty,
-                                visited_free_row,
+                                acc,
                                 depth + 1,
                                 budget,
                                 span,
                             )?;
                         }
                     }
-                    if !lacks.is_empty() && !free_lacks_rows.contains_key(rv) {
+                    if !lacks.is_empty() && !acc.lacks_rows.contains_key(rv) {
                         let mut lacks_cost = 1usize;
                         for f in lacks {
                             lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(f));
@@ -2124,7 +1948,7 @@ impl Unifier {
                             }
                         }
                         Self::debit_export_budget(budget, lacks_cost, span)?;
-                        free_lacks_rows.insert(*rv, lacks.clone());
+                        acc.lacks_rows.insert(*rv, lacks.clone());
                     }
                 }
                 Ok(())
@@ -2132,6 +1956,19 @@ impl Unifier {
             FieldRow::Var(_) | FieldRow::Extend { .. } => Ok(()),
         }
     }
+}
+
+#[derive(Default)]
+struct FreeConstraintAcc {
+    var_kinds: BTreeMap<TyVarId, crate::common::VarKind>,
+    record_constraints: BTreeMap<TyVarId, RecordConstraint>,
+    homogeneous_rows: BTreeMap<RowVarId, Ty>,
+    lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
+    escape_sink_ty_vars: BTreeSet<TyVarId>,
+    escape_sink_row_vars: BTreeSet<RowVarId>,
+    dynamic_record_rows: BTreeSet<RowVarId>,
+    visited_free_ty: HashSet<TyVarId>,
+    visited_free_row: HashSet<RowVarId>,
 }
 
 enum BoundTySet<'a> {

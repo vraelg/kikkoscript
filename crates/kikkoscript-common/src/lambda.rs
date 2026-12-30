@@ -28,6 +28,25 @@ pub enum Captured {
     Nonlocal(usize),
 }
 
+/// Budget error returned by [`Lambda::mutated_locals_budgeted_with_mem`] and
+/// [`Lambda::mutated_captures_budgeted_with_mem`] before exceeding configured
+/// step or transient byte caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutScanBudgetErr {
+    StepBudget,
+    MemoryBudget,
+}
+
+#[inline]
+fn debit_scan_bytes(rem_bytes: &mut usize, bytes: usize) -> Result<(), MutScanBudgetErr> {
+    if bytes > *rem_bytes {
+        *rem_bytes = 0;
+        return Err(MutScanBudgetErr::MemoryBudget);
+    }
+    *rem_bytes -= bytes;
+    Ok(())
+}
+
 /// Represents a single interpretable chunk of bytecode,
 /// think a function.
 #[derive(Debug, Clone)]
@@ -1766,6 +1785,484 @@ impl Lambda {
             .unwrap_or_else(|| Span::point(&crate::source::Source::source(""), 0))
     }
 
+    /// Decodes the bytecode jump target of any control-flow jump instruction at
+    /// `pc`, returning `None` for non-jump opcodes or truncated operands.
+    #[inline]
+    fn decode_jump_target(&self, opcode: Opcode, pc: usize) -> Option<usize> {
+        let raw = match opcode {
+            Opcode::Jump
+            | Opcode::JumpIfFalse
+            | Opcode::TryUnData
+            | Opcode::TryUnLabel
+            | Opcode::TryRecordField => self.read_u32_at(pc + 1)?,
+            Opcode::TryTupleLen | Opcode::LoadJumpIfFalse => self.read_u32_at(pc + 3)?,
+            Opcode::TryListLen => self.read_u32_at(pc + 4)?,
+            Opcode::LoadConEqJump
+            | Opcode::LoadConLtJump
+            | Opcode::LoadConLeJump
+            | Opcode::LoadConGtJump
+            | Opcode::LoadConGeJump => self.read_u32_at(pc + 5)?,
+            _ => return None,
+        };
+        Some(raw as usize)
+    }
+
+    #[inline]
+    fn is_unconditional_terminator(opcode: Opcode) -> bool {
+        matches!(
+            opcode,
+            Opcode::Jump
+                | Opcode::Return
+                | Opcode::MatchFail
+                | Opcode::TailCall
+                | Opcode::TailCallSelf
+                | Opcode::TailCallN
+                | Opcode::TailCallSelfN
+        )
+    }
+
+    /// Returns a boolean mask of length `self.decls` where entry `i` is `true`
+    /// iff local slot `i` can be mutated more than once in `self.code` (via
+    /// reachable repeated `Opcode::Save` or `Opcode::Save` inside a backward-jump
+    /// loop region) OR is captured by a child lambda/closure constant in
+    /// `self.constants` (recursively via `Captured::Nonlocal`) that mutates it
+    /// via `Opcode::SaveCap` or `Opcode::TakeCap`. Fails closed (`true`) on
+    /// invalid bytecode or excessive complexity.
+    pub fn mutated_locals(&self) -> Vec<bool> {
+        let mut scan_ops = 0usize;
+        self.mutated_locals_budgeted(&mut scan_ops, usize::MAX)
+            .unwrap_or_else(|| vec![true; self.decls.min(MAX_LAMBDA_DECLS)])
+    }
+
+    /// Budgeted, cycle-safe, pre-charged variant of [`Lambda::mutated_locals`].
+    /// Returns `None` immediately if `scan_ops` would exceed `max_scan_ops` or
+    /// if `self.decls > MAX_LAMBDA_DECLS`.
+    pub fn mutated_locals_budgeted(
+        &self,
+        scan_ops: &mut usize,
+        max_scan_ops: usize,
+    ) -> Option<Vec<bool>> {
+        self.mutated_locals_budgeted_with_mem(scan_ops, max_scan_ops, None)
+            .ok()
+    }
+
+    /// Step- and transient-memory-budgeted variant of [`Lambda::mutated_locals`].
+    /// Pre-charges every transient buffer (`mutated`, `save_counts`, `multi_locals`,
+    /// `instrs`, `written_in`, constant traversal worklists, and child cache
+    /// entries) against `max_bytes` before allocating.
+    pub fn mutated_locals_budgeted_with_mem(
+        &self,
+        scan_ops: &mut usize,
+        max_scan_ops: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<bool>, MutScanBudgetErr> {
+        if self.decls == 0 {
+            *scan_ops = scan_ops.saturating_add(1);
+            if *scan_ops > max_scan_ops {
+                return Err(MutScanBudgetErr::StepBudget);
+            }
+            return Ok(Vec::new());
+        }
+        if self.decls > MAX_LAMBDA_DECLS {
+            return Err(MutScanBudgetErr::StepBudget);
+        }
+        let base_cost = (self.decls / 8)
+            .saturating_add(self.code.len() / 8)
+            .max(1);
+        *scan_ops = scan_ops.saturating_add(base_cost);
+        if *scan_ops > max_scan_ops {
+            return Err(MutScanBudgetErr::StepBudget);
+        }
+
+        let mut rem_bytes = max_bytes.unwrap_or(usize::MAX);
+        debit_scan_bytes(&mut rem_bytes, self.decls.saturating_mul(2))?;
+
+        let mut mutated = vec![false; self.decls];
+        let mut save_counts = vec![0u8; self.decls];
+        let mut min_back_target: Option<usize> = None;
+        let mut any_multi_save = false;
+        let mut instr_count = 0usize;
+
+        let mut index = 0usize;
+        while index < self.code.len() {
+            let Some((opcode, next_pc)) = self.decode_instr_at(index) else {
+                mutated.fill(true);
+                return Ok(mutated);
+            };
+            instr_count = instr_count.saturating_add(1);
+            if opcode == Opcode::Save {
+                let Some(local_idx) = self.read_u16_at(index + 1) else {
+                    mutated.fill(true);
+                    return Ok(mutated);
+                };
+                let Some(cnt) = save_counts.get_mut(local_idx as usize) else {
+                    mutated.fill(true);
+                    return Ok(mutated);
+                };
+                *cnt = cnt.saturating_add(1);
+                if *cnt >= 2 {
+                    any_multi_save = true;
+                }
+            } else if let Some(target) = self.decode_jump_target(opcode, index) {
+                if target <= index {
+                    min_back_target = Some(min_back_target.map_or(target, |cur| cur.min(target)));
+                }
+            }
+            index = next_pc;
+        }
+
+        if let Some(back_start) = min_back_target {
+            for (idx, &cnt) in save_counts.iter().enumerate() {
+                if cnt >= 2 {
+                    mutated[idx] = true;
+                }
+            }
+            let loop_scan_cost = (self.code.len() / 8).max(1);
+            *scan_ops = scan_ops.saturating_add(loop_scan_cost);
+            if *scan_ops > max_scan_ops {
+                return Err(MutScanBudgetErr::StepBudget);
+            }
+            let mut pc = 0usize;
+            while pc < self.code.len() {
+                let Some((opcode, next_pc)) = self.decode_instr_at(pc) else {
+                    mutated.fill(true);
+                    return Ok(mutated);
+                };
+                if opcode == Opcode::Save && pc >= back_start {
+                    let Some(local_idx) = self.read_u16_at(pc + 1) else {
+                        mutated.fill(true);
+                        return Ok(mutated);
+                    };
+                    if let Some(slot) = mutated.get_mut(local_idx as usize) {
+                        *slot = true;
+                    } else {
+                        mutated.fill(true);
+                        return Ok(mutated);
+                    }
+                }
+                pc = next_pc;
+            }
+        } else if any_multi_save {
+            // Acyclic forward-only CFG: distinguish true reassignments
+            // (`mut x = 0; ...; x := 1`, where a second `Save` is reachable
+            // from an earlier `Save`) from mutually exclusive pattern branches
+            // (such as or-pattern alternatives `| Ok v | Err v -> ...`).
+            let decode_cost = (self.code.len() / 4).max(1);
+            *scan_ops = scan_ops.saturating_add(decode_cost);
+            if *scan_ops > max_scan_ops {
+                return Err(MutScanBudgetErr::StepBudget);
+            }
+            let multi_count = save_counts.iter().filter(|&&c| c >= 2).count();
+            debit_scan_bytes(
+                &mut rem_bytes,
+                multi_count.saturating_mul(core::mem::size_of::<usize>()),
+            )?;
+            let mut multi_locals: Vec<usize> = Vec::with_capacity(multi_count);
+            for (i, &c) in save_counts.iter().enumerate() {
+                if c >= 2 {
+                    multi_locals.push(i);
+                }
+            }
+            let instr_entry_bytes =
+                core::mem::size_of::<(usize, Opcode, Option<u16>, Option<usize>)>();
+            debit_scan_bytes(&mut rem_bytes, instr_count.saturating_mul(instr_entry_bytes))?;
+            let mut instrs: Vec<(usize, Opcode, Option<u16>, Option<usize>)> =
+                Vec::with_capacity(instr_count);
+            let mut pc = 0usize;
+            while pc < self.code.len() {
+                let Some((opcode, next_pc)) = self.decode_instr_at(pc) else {
+                    mutated.fill(true);
+                    return Ok(mutated);
+                };
+                let save_local = if opcode == Opcode::Save {
+                    self.read_u16_at(pc + 1)
+                } else {
+                    None
+                };
+                let jump_target = self.decode_jump_target(opcode, pc);
+                instrs.push((pc, opcode, save_local, jump_target));
+                pc = next_pc;
+            }
+            debit_scan_bytes(
+                &mut rem_bytes,
+                instrs.len().saturating_mul(core::mem::size_of::<u64>()),
+            )?;
+            let mut written_in = vec![0u64; instrs.len()];
+            for chunk in multi_locals.chunks(64) {
+                let chunk_cost = (instrs.len() / 4).max(1);
+                *scan_ops = scan_ops.saturating_add(chunk_cost);
+                if *scan_ops > max_scan_ops {
+                    return Err(MutScanBudgetErr::StepBudget);
+                }
+                written_in.fill(0);
+                for i in 0..instrs.len() {
+                    let mut state = written_in[i];
+                    let (_, op, save_local, jump_target) = instrs[i];
+                    if let Some(local_idx) = save_local {
+                        if let Ok(bit) = chunk.binary_search(&(local_idx as usize)) {
+                            let mask = 1u64 << bit;
+                            if (state & mask) != 0 {
+                                mutated[local_idx as usize] = true;
+                            }
+                            state |= mask;
+                        }
+                    }
+                    if state != 0 {
+                        if !Self::is_unconditional_terminator(op) && i + 1 < instrs.len() {
+                            written_in[i + 1] |= state;
+                        }
+                        if let Some(target_pc) = jump_target {
+                            if target_pc < self.code.len() {
+                                match instrs.binary_search_by_key(&target_pc, |t| t.0) {
+                                    Ok(target_idx) => {
+                                        written_in[target_idx] |= state;
+                                    }
+                                    Err(_) => {
+                                        mutated.fill(true);
+                                        return Ok(mutated);
+                                    }
+                                }
+                            } else if target_pc > self.code.len() {
+                                mutated.fill(true);
+                                return Ok(mutated);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const MAX_CONST_VISITS: usize = 65_536;
+        const MAX_CONST_STACK: usize = 65_536;
+
+        let mut cache = alloc::collections::BTreeMap::new();
+        let mut applied_children: alloc::collections::BTreeSet<usize> =
+            alloc::collections::BTreeSet::new();
+        let mut seen_consts: alloc::collections::BTreeSet<(u8, usize, usize)> =
+            alloc::collections::BTreeSet::new();
+        let mut const_stack: Vec<&Data> = Vec::new();
+        macro_rules! push_const {
+            ($item:expr) => {{
+                *scan_ops = scan_ops.saturating_add(1);
+                if *scan_ops > max_scan_ops {
+                    return Err(MutScanBudgetErr::StepBudget);
+                }
+                if const_stack.len() >= MAX_CONST_STACK {
+                    mutated.fill(true);
+                    return Ok(mutated);
+                }
+                debit_scan_bytes(&mut rem_bytes, core::mem::size_of::<&Data>())?;
+                const_stack.push($item);
+            }};
+        }
+        for c in &self.constants {
+            push_const!(c);
+        }
+        let mut const_visits = 0usize;
+        while let Some(constant) = const_stack.pop() {
+            const_visits += 1;
+            *scan_ops = scan_ops.saturating_add(1);
+            if *scan_ops > max_scan_ops {
+                return Err(MutScanBudgetErr::StepBudget);
+            }
+            if const_visits > MAX_CONST_VISITS {
+                mutated.fill(true);
+                return Ok(mutated);
+            }
+            if let Some(id) = constant.heap_identity() {
+                if !seen_consts.contains(&id) {
+                    debit_scan_bytes(
+                        &mut rem_bytes,
+                        core::mem::size_of::<(u8, usize, usize)>().saturating_add(16),
+                    )?;
+                    seen_consts.insert(id);
+                } else {
+                    continue;
+                }
+            }
+            match constant {
+                Data::Lambda(child) => {
+                    let ptr = Arc::as_ptr(child) as usize;
+                    if !applied_children.contains(&ptr) {
+                        debit_scan_bytes(
+                            &mut rem_bytes,
+                            core::mem::size_of::<usize>().saturating_add(16),
+                        )?;
+                        applied_children.insert(ptr);
+                        let cap_cost = (child.captures.len() / 8).max(1);
+                        *scan_ops = scan_ops.saturating_add(cap_cost);
+                        if *scan_ops > max_scan_ops {
+                            return Err(MutScanBudgetErr::StepBudget);
+                        }
+                        let mask_ref = if let Some(cached) = cache.get(&ptr) {
+                            cached
+                        } else {
+                            let res = child.mutated_captures_bounded_budgeted_with_mem(
+                                1,
+                                scan_ops,
+                                max_scan_ops,
+                                &mut rem_bytes,
+                                &mut cache,
+                            )?;
+                            if cache.len() < 65_536 {
+                                debit_scan_bytes(
+                                    &mut rem_bytes,
+                                    res.len()
+                                        .saturating_add(core::mem::size_of::<(usize, Vec<bool>)>())
+                                        .saturating_add(32),
+                                )?;
+                                cache.entry(ptr).or_insert(res)
+                            } else {
+                                for (child_idx, &is_mut) in res.iter().enumerate() {
+                                    if is_mut {
+                                        if let Some(Captured::Local(local_idx)) =
+                                            child.captures.get(child_idx)
+                                        {
+                                            if let Some(slot) = mutated.get_mut(*local_idx) {
+                                                *slot = true;
+                                            } else {
+                                                mutated.fill(true);
+                                                return Ok(mutated);
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        for (child_idx, &is_mut) in mask_ref.iter().enumerate() {
+                            if is_mut {
+                                if let Some(Captured::Local(local_idx)) =
+                                    child.captures.get(child_idx)
+                                {
+                                    if let Some(slot) = mutated.get_mut(*local_idx) {
+                                        *slot = true;
+                                    } else {
+                                        mutated.fill(true);
+                                        return Ok(mutated);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Data::Closure(c) => {
+                    let ptr = Arc::as_ptr(&c.lambda) as usize;
+                    if !applied_children.contains(&ptr) {
+                        debit_scan_bytes(
+                            &mut rem_bytes,
+                            core::mem::size_of::<usize>().saturating_add(16),
+                        )?;
+                        applied_children.insert(ptr);
+                        let cap_cost = (c.lambda.captures.len() / 8).max(1);
+                        *scan_ops = scan_ops.saturating_add(cap_cost);
+                        if *scan_ops > max_scan_ops {
+                            return Err(MutScanBudgetErr::StepBudget);
+                        }
+                        let mask_ref = if let Some(cached) = cache.get(&ptr) {
+                            cached
+                        } else {
+                            let res = c.lambda.mutated_captures_bounded_budgeted_with_mem(
+                                1,
+                                scan_ops,
+                                max_scan_ops,
+                                &mut rem_bytes,
+                                &mut cache,
+                            )?;
+                            if cache.len() < 65_536 {
+                                debit_scan_bytes(
+                                    &mut rem_bytes,
+                                    res.len()
+                                        .saturating_add(core::mem::size_of::<(usize, Vec<bool>)>())
+                                        .saturating_add(32),
+                                )?;
+                                cache.entry(ptr).or_insert(res)
+                            } else {
+                                for (child_idx, &is_mut) in res.iter().enumerate() {
+                                    if is_mut {
+                                        if let Some(Captured::Local(local_idx)) =
+                                            c.lambda.captures.get(child_idx)
+                                        {
+                                            if let Some(slot) = mutated.get_mut(*local_idx) {
+                                                *slot = true;
+                                            } else {
+                                                mutated.fill(true);
+                                                return Ok(mutated);
+                                            }
+                                        }
+                                    }
+                                }
+                                for arg in &c.partial_args {
+                                    push_const!(arg);
+                                }
+                                continue;
+                            }
+                        };
+                        for (child_idx, &is_mut) in mask_ref.iter().enumerate() {
+                            if is_mut {
+                                if let Some(Captured::Local(local_idx)) =
+                                    c.lambda.captures.get(child_idx)
+                                {
+                                    if let Some(slot) = mutated.get_mut(*local_idx) {
+                                        *slot = true;
+                                    } else {
+                                        mutated.fill(true);
+                                        return Ok(mutated);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for arg in &c.partial_args {
+                        push_const!(arg);
+                    }
+                }
+                Data::List(xs) => {
+                    for x in xs.iter() {
+                        push_const!(x);
+                    }
+                }
+                Data::Tuple(xs) => {
+                    for x in xs.iter() {
+                        push_const!(x);
+                    }
+                }
+                Data::Record(rec) => {
+                    for (_, v) in rec.iter() {
+                        push_const!(v);
+                    }
+                }
+                Data::Map(m) => {
+                    for (k, v) in m.iter() {
+                        push_const!(k);
+                        push_const!(v);
+                    }
+                }
+                Data::Set(s) => {
+                    for x in s.iter() {
+                        push_const!(x);
+                    }
+                }
+                Data::Label(lbl) => {
+                    push_const!(&lbl.1);
+                }
+                Data::PartialBuiltin(pb) => {
+                    for arg in &pb.0.args {
+                        push_const!(arg);
+                    }
+                }
+                Data::HostFn(hf) => {
+                    for arg in hf.captured_args() {
+                        push_const!(arg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(mutated)
+    }
+
     /// Returns a boolean mask of length `self.captures.len()` where entry `i`
     /// is `true` iff this lambda or any nested child lambda in `self.constants`
     /// mutates capture `i` via `Opcode::SaveCap` or `Opcode::TakeCap`
@@ -1773,8 +2270,7 @@ impl Lambda {
     /// invalid bytecode or excessive nesting depth.
     pub fn mutated_captures(&self) -> Vec<bool> {
         let mut scan_ops = 0usize;
-        let mut cache = alloc::collections::BTreeMap::new();
-        self.mutated_captures_bounded_budgeted(0, &mut scan_ops, usize::MAX, &mut cache)
+        self.mutated_captures_budgeted(&mut scan_ops, usize::MAX)
             .unwrap_or_else(|| vec![true; self.captures.len()])
     }
 
@@ -1788,36 +2284,67 @@ impl Lambda {
         scan_ops: &mut usize,
         max_scan_ops: usize,
     ) -> Option<Vec<bool>> {
-        let mut cache = alloc::collections::BTreeMap::new();
-        self.mutated_captures_bounded_budgeted(0, scan_ops, max_scan_ops, &mut cache)
+        self.mutated_captures_budgeted_with_mem(scan_ops, max_scan_ops, None)
+            .ok()
     }
 
-    fn mutated_captures_bounded_budgeted(
+    /// Step- and transient-memory-budgeted variant of [`Lambda::mutated_captures`].
+    /// Pre-charges every transient buffer (`marked`, constant traversal worklists,
+    /// and child cache entries) against `max_bytes` before allocating.
+    pub fn mutated_captures_budgeted_with_mem(
+        &self,
+        scan_ops: &mut usize,
+        max_scan_ops: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<bool>, MutScanBudgetErr> {
+        let mut rem_bytes = max_bytes.unwrap_or(usize::MAX);
+        let mut cache = alloc::collections::BTreeMap::new();
+        self.mutated_captures_bounded_budgeted_with_mem(
+            0,
+            scan_ops,
+            max_scan_ops,
+            &mut rem_bytes,
+            &mut cache,
+        )
+    }
+
+    fn mutated_captures_bounded_budgeted_with_mem(
         &self,
         depth: usize,
         scan_ops: &mut usize,
         max_scan_ops: usize,
+        rem_bytes: &mut usize,
         cache: &mut alloc::collections::BTreeMap<usize, Vec<bool>>,
-    ) -> Option<Vec<bool>> {
+    ) -> Result<Vec<bool>, MutScanBudgetErr> {
         if depth > 64 {
-            return Some(vec![true; self.captures.len()]);
+            debit_scan_bytes(rem_bytes, self.captures.len())?;
+            return Ok(vec![true; self.captures.len()]);
         }
-        let code_cost = (self.code.len() / 8).max(1);
-        *scan_ops = scan_ops.saturating_add(code_cost);
+        let base_cost = (self.code.len() / 8)
+            .saturating_add(self.captures.len() / 8)
+            .max(1);
+        *scan_ops = scan_ops.saturating_add(base_cost);
         if *scan_ops > max_scan_ops {
-            return None;
+            return Err(MutScanBudgetErr::StepBudget);
         }
-        let mut mutated = vec![false; self.captures.len()];
+        debit_scan_bytes(rem_bytes, self.captures.len())?;
+        let mut marked = vec![false; self.captures.len()];
         let mut index = 0usize;
         while index < self.code.len() {
             let Some((opcode, next_pc)) = self.decode_instr_at(index) else {
-                return Some(vec![true; self.captures.len()]);
+                marked.fill(true);
+                return Ok(marked);
             };
             if opcode == Opcode::SaveCap || opcode == Opcode::TakeCap {
-                if let Some(cap_idx) = self.read_u16_at(index + 1) {
-                    if let Some(slot) = mutated.get_mut(cap_idx as usize) {
-                        *slot = true;
-                    }
+                let Some(cap_idx) = self.read_u16_at(index + 1) else {
+                    marked.fill(true);
+                    return Ok(marked);
+                };
+                if let Some(slot) = marked.get_mut(cap_idx as usize) {
+                    *slot = true;
+                } else {
+                    marked.fill(true);
+                    return Ok(marked);
                 }
             }
             index = next_pc;
@@ -1834,11 +2361,13 @@ impl Lambda {
             ($item:expr) => {{
                 *scan_ops = scan_ops.saturating_add(1);
                 if *scan_ops > max_scan_ops {
-                    return None;
+                    return Err(MutScanBudgetErr::StepBudget);
                 }
                 if const_stack.len() >= MAX_CONST_STACK {
-                    return Some(vec![true; self.captures.len()]);
+                    marked.fill(true);
+                    return Ok(marked);
                 }
+                debit_scan_bytes(rem_bytes, core::mem::size_of::<&Data>())?;
                 const_stack.push($item);
             }};
         }
@@ -1850,56 +2379,81 @@ impl Lambda {
             const_visits += 1;
             *scan_ops = scan_ops.saturating_add(1);
             if *scan_ops > max_scan_ops {
-                return None;
+                return Err(MutScanBudgetErr::StepBudget);
             }
             if const_visits > MAX_CONST_VISITS {
-                return Some(vec![true; self.captures.len()]);
+                marked.fill(true);
+                return Ok(marked);
             }
             if let Some(id) = constant.heap_identity() {
-                if !seen_consts.insert(id) {
+                if !seen_consts.contains(&id) {
+                    debit_scan_bytes(
+                        rem_bytes,
+                        core::mem::size_of::<(u8, usize, usize)>().saturating_add(16),
+                    )?;
+                    seen_consts.insert(id);
+                } else {
                     continue;
                 }
             }
             match constant {
                 Data::Lambda(child) => {
                     let ptr = Arc::as_ptr(child) as usize;
-                    if applied_children.insert(ptr) {
+                    if !applied_children.contains(&ptr) {
+                        debit_scan_bytes(
+                            rem_bytes,
+                            core::mem::size_of::<usize>().saturating_add(16),
+                        )?;
+                        applied_children.insert(ptr);
                         let cap_cost = (child.captures.len() / 8).max(1);
                         *scan_ops = scan_ops.saturating_add(cap_cost);
                         if *scan_ops > max_scan_ops {
-                            return None;
+                            return Err(MutScanBudgetErr::StepBudget);
                         }
                         if let Some(cached) = cache.get(&ptr) {
-                            for (child_idx, &is_mut) in cached.iter().enumerate() {
-                                if is_mut {
+                            for (child_idx, &is_hit) in cached.iter().enumerate() {
+                                if is_hit {
                                     if let Some(Captured::Nonlocal(parent_idx)) =
                                         child.captures.get(child_idx)
                                     {
-                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                        if let Some(slot) = marked.get_mut(*parent_idx) {
                                             *slot = true;
+                                        } else {
+                                            marked.fill(true);
+                                            return Ok(marked);
                                         }
                                     }
                                 }
                             }
                         } else {
-                            let res = child.mutated_captures_bounded_budgeted(
+                            let res = child.mutated_captures_bounded_budgeted_with_mem(
                                 depth + 1,
                                 scan_ops,
                                 max_scan_ops,
+                                rem_bytes,
                                 cache,
                             )?;
-                            for (child_idx, &is_mut) in res.iter().enumerate() {
-                                if is_mut {
+                            for (child_idx, &is_hit) in res.iter().enumerate() {
+                                if is_hit {
                                     if let Some(Captured::Nonlocal(parent_idx)) =
                                         child.captures.get(child_idx)
                                     {
-                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                        if let Some(slot) = marked.get_mut(*parent_idx) {
                                             *slot = true;
+                                        } else {
+                                            marked.fill(true);
+                                            return Ok(marked);
                                         }
                                     }
                                 }
                             }
                             if cache.len() < 65_536 {
+                                debit_scan_bytes(
+                                    rem_bytes,
+                                    res.len()
+                                        .saturating_add(core::mem::size_of::<(usize, Vec<bool>)>())
+                                        .saturating_add(32),
+                                )?;
                                 cache.insert(ptr, res);
                             }
                         }
@@ -1907,43 +2461,61 @@ impl Lambda {
                 }
                 Data::Closure(c) => {
                     let ptr = Arc::as_ptr(&c.lambda) as usize;
-                    if applied_children.insert(ptr) {
+                    if !applied_children.contains(&ptr) {
+                        debit_scan_bytes(
+                            rem_bytes,
+                            core::mem::size_of::<usize>().saturating_add(16),
+                        )?;
+                        applied_children.insert(ptr);
                         let cap_cost = (c.lambda.captures.len() / 8).max(1);
                         *scan_ops = scan_ops.saturating_add(cap_cost);
                         if *scan_ops > max_scan_ops {
-                            return None;
+                            return Err(MutScanBudgetErr::StepBudget);
                         }
                         if let Some(cached) = cache.get(&ptr) {
-                            for (child_idx, &is_mut) in cached.iter().enumerate() {
-                                if is_mut {
+                            for (child_idx, &is_hit) in cached.iter().enumerate() {
+                                if is_hit {
                                     if let Some(Captured::Nonlocal(parent_idx)) =
                                         c.lambda.captures.get(child_idx)
                                     {
-                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                        if let Some(slot) = marked.get_mut(*parent_idx) {
                                             *slot = true;
+                                        } else {
+                                            marked.fill(true);
+                                            return Ok(marked);
                                         }
                                     }
                                 }
                             }
                         } else {
-                            let res = c.lambda.mutated_captures_bounded_budgeted(
+                            let res = c.lambda.mutated_captures_bounded_budgeted_with_mem(
                                 depth + 1,
                                 scan_ops,
                                 max_scan_ops,
+                                rem_bytes,
                                 cache,
                             )?;
-                            for (child_idx, &is_mut) in res.iter().enumerate() {
-                                if is_mut {
+                            for (child_idx, &is_hit) in res.iter().enumerate() {
+                                if is_hit {
                                     if let Some(Captured::Nonlocal(parent_idx)) =
                                         c.lambda.captures.get(child_idx)
                                     {
-                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                        if let Some(slot) = marked.get_mut(*parent_idx) {
                                             *slot = true;
+                                        } else {
+                                            marked.fill(true);
+                                            return Ok(marked);
                                         }
                                     }
                                 }
                             }
                             if cache.len() < 65_536 {
+                                debit_scan_bytes(
+                                    rem_bytes,
+                                    res.len()
+                                        .saturating_add(core::mem::size_of::<(usize, Vec<bool>)>())
+                                        .saturating_add(32),
+                                )?;
                                 cache.insert(ptr, res);
                             }
                         }
@@ -1994,7 +2566,7 @@ impl Lambda {
                 _ => {}
             }
         }
-        Some(mutated)
+        Ok(marked)
     }
 
     /// Returns `true` if this frame's bytecode contains any VM-internal peephole
@@ -3734,5 +4306,267 @@ mod tests {
             other => panic!("expected Data::HostFn, got {:?}", other),
         };
         assert_eq!(fused_id, second_id);
+    }
+
+    #[test]
+    fn high3b_mutated_locals_and_mutated_captures_budgeted() {
+        // 1. Single Save outside loops is immutable; two reachable Saves mark local mutable.
+        let mut single = Lambda::empty();
+        single.decls = 2;
+        single.constants.push(Data::Integer(1));
+        single.emit(Opcode::Con);
+        single.emit_u16(0);
+        single.emit(Opcode::Save);
+        single.emit_u16(0);
+        single.emit(Opcode::Con);
+        single.emit_u16(0);
+        single.emit(Opcode::Save);
+        single.emit_u16(1);
+        single.emit(Opcode::Con);
+        single.emit_u16(0);
+        single.emit(Opcode::Save);
+        single.emit_u16(1);
+        assert_eq!(single.mutated_locals(), alloc::vec![false, true]);
+
+        // 2. Mutually exclusive branch Saves (as emitted for Or-patterns) do not falsely
+        //    mark an immutable local mutable.
+        let mut disjoint = Lambda::empty();
+        disjoint.decls = 1;
+        disjoint.constants.push(Data::Boolean(true));
+        disjoint.constants.push(Data::Integer(1));
+        disjoint.emit(Opcode::Con);
+        disjoint.emit_u16(0);
+        let j_else = disjoint.emit_jump(Opcode::JumpIfFalse);
+        disjoint.emit(Opcode::Con);
+        disjoint.emit_u16(1);
+        disjoint.emit(Opcode::Save);
+        disjoint.emit_u16(0);
+        let j_end = disjoint.emit_jump(Opcode::Jump);
+        disjoint.patch_jump(j_else).unwrap();
+        disjoint.emit(Opcode::Con);
+        disjoint.emit_u16(1);
+        disjoint.emit(Opcode::Save);
+        disjoint.emit_u16(0);
+        disjoint.patch_jump(j_end).unwrap();
+        assert_eq!(disjoint.mutated_locals(), alloc::vec![false]);
+
+        // 3. Single Save inside a backward-jump loop region marks the local mutable,
+        //    while a Save strictly before the loop head remains immutable.
+        let mut looped = Lambda::empty();
+        looped.decls = 2;
+        looped.constants.push(Data::Integer(0));
+        looped.constants.push(Data::Boolean(false));
+        looped.emit(Opcode::Con);
+        looped.emit_u16(0);
+        looped.emit(Opcode::Save);
+        looped.emit_u16(0);
+        let loop_head = looped.code.len();
+        looped.emit(Opcode::Con);
+        looped.emit_u16(0);
+        looped.emit(Opcode::Save);
+        looped.emit_u16(1);
+        looped.emit(Opcode::Con);
+        looped.emit_u16(1);
+        let j_exit = looped.emit_jump(Opcode::JumpIfFalse);
+        looped.emit(Opcode::Jump);
+        looped.emit_u32(loop_head as u32);
+        looped.patch_jump(j_exit).unwrap();
+        assert_eq!(looped.mutated_locals(), alloc::vec![false, true]);
+
+        // 4. Child closure mutating a local via nested Nonlocal SaveCap/TakeCap taints
+        //    the defining frame's local slot; read-only LoadCap does not.
+        let mut inner_mut = Lambda::with_arity(1);
+        inner_mut.captures.push(Captured::Nonlocal(0));
+        inner_mut.constants.push(Data::Integer(9));
+        inner_mut.emit(Opcode::Con);
+        inner_mut.emit_u16(0);
+        inner_mut.emit(Opcode::SaveCap);
+        inner_mut.emit_u16(0);
+        inner_mut.emit(Opcode::Return);
+        inner_mut.emit_u16(0);
+        assert_eq!(inner_mut.mutated_captures(), alloc::vec![true]);
+
+        let mut mid_mut = Lambda::with_arity(1);
+        mid_mut.captures.push(Captured::Local(1));
+        mid_mut.constants.push(Data::Lambda(Arc::new(inner_mut)));
+        mid_mut.emit(Opcode::Return);
+        mid_mut.emit_u16(0);
+
+        let mut inner_read = Lambda::with_arity(1);
+        inner_read.captures.push(Captured::Local(0));
+        inner_read.emit(Opcode::LoadCap);
+        inner_read.emit_u16(0);
+        inner_read.emit(Opcode::Return);
+        inner_read.emit_u16(0);
+        assert_eq!(inner_read.mutated_captures(), alloc::vec![false]);
+
+        let mut outer = Lambda::empty();
+        outer.decls = 2;
+        outer.constants.push(Data::Lambda(Arc::new(inner_read)));
+        outer.constants.push(Data::Lambda(Arc::new(mid_mut)));
+        outer.emit(Opcode::Con);
+        outer.emit_u16(0);
+        assert_eq!(outer.mutated_locals(), alloc::vec![false, true]);
+
+        // 5. Tight budget returns None before allocating large local arrays.
+        let mut huge_decls = Lambda::empty();
+        huge_decls.decls = 16_000;
+        let mut ops = 0usize;
+        assert!(huge_decls.mutated_locals_budgeted(&mut ops, 10).is_none());
+    }
+
+    #[test]
+    fn wave13a2_r1_transient_byte_budget_oob_nonlocal_fail_closed_and_arity_saves() {
+        // R1-A-M2: Tight transient byte budget rejects before allocating `mutated` /
+        // `save_counts` / `instrs` / `written_in` or `marked`.
+        let mut big = Lambda::empty();
+        big.decls = 4096;
+        big.constants.push(Data::Integer(1));
+        // Emit two reachable Saves on slot 0 to exercise acyclic CFG buffers too.
+        big.emit(Opcode::Con);
+        big.emit_u16(0);
+        big.emit(Opcode::Save);
+        big.emit_u16(0);
+        big.emit(Opcode::Con);
+        big.emit_u16(0);
+        big.emit(Opcode::Save);
+        big.emit_u16(0);
+        let mut ops = 0usize;
+        assert_eq!(
+            big.mutated_locals_budgeted_with_mem(&mut ops, 100_000, Some(128)),
+            Err(MutScanBudgetErr::MemoryBudget)
+        );
+        // Tight enough to allow `mutated` + `save_counts` (8192 bytes) + `multi_locals`
+        // (8 bytes) but reject `instrs` / `written_in`.
+        let mut ops2 = 0usize;
+        assert_eq!(
+            big.mutated_locals_budgeted_with_mem(&mut ops2, 100_000, Some(8208)),
+            Err(MutScanBudgetErr::MemoryBudget)
+        );
+        let mut ops3 = 0usize;
+        let ok = big
+            .mutated_locals_budgeted_with_mem(&mut ops3, 100_000, Some(64 * 1024))
+            .expect("roomy transient byte budget must succeed");
+        assert!(ok[0]);
+        assert!(!ok[1]);
+
+        let mut big_caps = Lambda::with_arity(1);
+        for i in 0..1024 {
+            big_caps.captures.push(Captured::Local(i));
+        }
+        let mut cap_ops = 0usize;
+        assert_eq!(
+            big_caps.mutated_captures_budgeted_with_mem(&mut cap_ops, 100_000, Some(64)),
+            Err(MutScanBudgetErr::MemoryBudget)
+        );
+
+        // R1-B-L1 / R1-A-L1: Out-of-bounds `Captured::Nonlocal` in child `Data::Lambda`
+        // and `Data::Closure` (both cache-miss and cache-hit paths) must fail closed
+        // across the entire parent capture mask.
+        let mut bad_child = Lambda::with_arity(1);
+        bad_child.captures.push(Captured::Nonlocal(99));
+        bad_child.constants.push(Data::Integer(1));
+        bad_child.emit(Opcode::Con);
+        bad_child.emit_u16(0);
+        bad_child.emit(Opcode::SaveCap);
+        bad_child.emit_u16(0);
+        bad_child.emit(Opcode::Return);
+        bad_child.emit_u16(0);
+        let bad_arc = Arc::new(bad_child);
+
+        // 1) Cache-miss `Data::Lambda` with OOB Nonlocal.
+        let mut p_lam_miss = Lambda::with_arity(1);
+        p_lam_miss.captures = alloc::vec![Captured::Local(0), Captured::Local(1)];
+        p_lam_miss.constants.push(Data::Lambda(Arc::clone(&bad_arc)));
+        assert_eq!(p_lam_miss.mutated_captures(), alloc::vec![true, true]);
+
+        // 2) Cache-miss `Data::Closure` with OOB Nonlocal.
+        let mut p_clo_miss = Lambda::with_arity(1);
+        p_clo_miss.captures = alloc::vec![Captured::Local(0), Captured::Local(1)];
+        p_clo_miss
+            .constants
+            .push(Data::Closure(alloc::boxed::Box::new(
+                crate::closure::Closure::wrap(Arc::clone(&bad_arc)),
+            )));
+        assert_eq!(p_clo_miss.mutated_captures(), alloc::vec![true, true]);
+
+        // 3) Cache-hit `Data::Lambda` and `Data::Closure`: a pre-cached helper child
+        //    has valid `Nonlocal(0)` in sibling `mid_ok`, then `parent_hit` has fewer
+        //    captures (`len == 1`) while `bad_child` is populated in cache by an
+        //    earlier sibling with `len >= 100`.
+        let mut mid_wide = Lambda::with_arity(1);
+        for i in 0..100 {
+            mid_wide.captures.push(Captured::Nonlocal(i));
+        }
+        mid_wide.constants.push(Data::Lambda(Arc::clone(&bad_arc)));
+        let mid_wide_arc = Arc::new(mid_wide);
+
+        // First constant (`mid_wide`) populates `cache[bad_arc] = [true]`, then
+        // second constant (`bad_arc` directly as Lambda) hits `cache[bad_arc]`
+        // against a 2-capture parent.
+        let mut p_lam_hit = Lambda::with_arity(1);
+        p_lam_hit.captures = alloc::vec![Captured::Local(0), Captured::Local(1)];
+        // `const_stack` pops LIFO, so push `bad_arc` first and a wrapper that
+        // populates `cache[bad_arc]` without failing `p_lam_hit` second.
+        let mut benign_seeder = Lambda::with_arity(1);
+        benign_seeder.captures.push(Captured::Local(0));
+        let mut safe_wrap = Lambda::with_arity(1);
+        for _ in 0..100 {
+            safe_wrap.captures.push(Captured::Local(0));
+        }
+        safe_wrap.constants.push(Data::Lambda(Arc::clone(&bad_arc)));
+        p_lam_hit.constants.push(Data::Lambda(Arc::clone(&bad_arc)));
+        p_lam_hit.constants.push(Data::Lambda(Arc::new(safe_wrap)));
+        assert_eq!(p_lam_hit.mutated_captures(), alloc::vec![true, true]);
+
+        let mut safe_wrap_clo = Lambda::with_arity(1);
+        for _ in 0..100 {
+            safe_wrap_clo.captures.push(Captured::Local(0));
+        }
+        safe_wrap_clo
+            .constants
+            .push(Data::Lambda(Arc::clone(&bad_arc)));
+        let mut p_clo_hit = Lambda::with_arity(1);
+        p_clo_hit.captures = alloc::vec![Captured::Local(0), Captured::Local(1)];
+        p_clo_hit
+            .constants
+            .push(Data::Closure(alloc::boxed::Box::new(
+                crate::closure::Closure::wrap(Arc::clone(&bad_arc)),
+            )));
+        p_clo_hit
+            .constants
+            .push(Data::Lambda(Arc::new(safe_wrap_clo)));
+        assert_eq!(p_clo_hit.mutated_captures(), alloc::vec![true, true]);
+        let _ = (mid_wide_arc, benign_seeder);
+
+        // R1-A-M1 VM contract verification: in KikkoScript's VM, `declare(decls)`
+        // initializes all local slots to `Slot::NotInit` and arguments arrive on the
+        // operand stack, so a single prologue `Save 0` on an `arity = 1` lambda
+        // binds slot 0 once (immutable), whereas a second reachable `Save 0`
+        // (overwriting slot 0) marks slot 0 mutable.
+        let mut param_once = Lambda::with_arity(1);
+        param_once.decls = 1;
+        param_once.emit(Opcode::Save);
+        param_once.emit_u16(0);
+        param_once.emit(Opcode::Load);
+        param_once.emit_u16(0);
+        param_once.emit(Opcode::Return);
+        param_once.emit_u16(1);
+        assert_eq!(param_once.mutated_locals(), alloc::vec![false]);
+
+        let mut param_overwritten = Lambda::with_arity(1);
+        param_overwritten.decls = 1;
+        param_overwritten.constants.push(Data::Integer(99));
+        param_overwritten.emit(Opcode::Save);
+        param_overwritten.emit_u16(0);
+        param_overwritten.emit(Opcode::Con);
+        param_overwritten.emit_u16(0);
+        param_overwritten.emit(Opcode::Save);
+        param_overwritten.emit_u16(0);
+        param_overwritten.emit(Opcode::Load);
+        param_overwritten.emit_u16(0);
+        param_overwritten.emit(Opcode::Return);
+        param_overwritten.emit_u16(1);
+        assert_eq!(param_overwritten.mutated_locals(), alloc::vec![true]);
     }
 }

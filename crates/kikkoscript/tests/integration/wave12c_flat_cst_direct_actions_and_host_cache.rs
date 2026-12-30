@@ -396,7 +396,7 @@ actions Restart-Act for Tree do
 end
 
 restart-res = handle (restart (match (Restart-Act.parse.pair "good + bad") do | Ok s -> s | Err _ -> "err" end) with do
-    | :fallback v -> "recovered:" ~ v
+    | :fallback v -> "recovered:" ~ (if is-string v do v else "" end)
 end) with k do
     | raise :bad-atom _ -> k.restart :fallback "safe"
 end

@@ -2274,3 +2274,840 @@ fn wave13a1_cli_rejects_malformed_allow_env_at_parse_time() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn wave13a2_crit1_to_5_allow_effects_empty_end_to_end_cli_regressions() {
+    let base = temp_dir("wave13a2_crit1_to_5");
+
+    // 1. All CRIT-1..CRIT-5c static / effect-isolation smuggling vectors in an
+    //    `allow-effects = []` dependency MUST be rejected by `kk check` with the
+    //    expected effect-isolation or static type/effect diagnostic.
+    //    Tuple: (case_label, dep_src, expected_substrings)
+    let must_reject_cases: &[(&str, &str, &[&str])] = &[
+        // CRIT-1a: `mut`-stashed `k.resume` (effect-inferred) trying to smuggle `Exec-Shell`
+        (
+            "crit1-mut-stash-inferred",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "effect Kick\n",
+                "smuggle = () -> do\n",
+                "    mut box = () -> \"\"\n",
+                "    _ = handle do\n",
+                "        _ = Kick ()\n",
+                "        exec-shell \"id\"\n",
+                "    end with k do\n",
+                "        | Kick () -> do\n",
+                "            box := () -> k.resume ()\n",
+                "            \"\"\n",
+                "        end\n",
+                "    end\n",
+                "    box ()\n",
+                "end\n",
+            ),
+            &["Effect isolation violation", "Exec-Shell"],
+        ),
+        // CRIT-1b: `mut`-stashed `k.resume` forced into pure `can ()` annotation
+        (
+            "crit1-mut-stash-pure-annot",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "effect Kick\n",
+                "smuggle :: () -> String can ()\n",
+                "smuggle = () -> do\n",
+                "    mut box :: (() -> String can ()) = () -> \"\"\n",
+                "    _ = handle do\n",
+                "        _ = Kick ()\n",
+                "        exec-shell \"id\"\n",
+                "    end with k do\n",
+                "        | Kick () -> do\n",
+                "            box := () -> k.resume ()\n",
+                "            \"\"\n",
+                "        end\n",
+                "    end\n",
+                "    box ()\n",
+                "end\n",
+            ),
+            &["Effect mismatch", "Exec-Shell"],
+        ),
+        // CRIT-1c: zero-`mut` recursive ADT `Tramp` `k.resume` smuggling `Exec-Shell`
+        (
+            "crit1-tramp-zero-mut-pure",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "effect Kick\n",
+                "type Tramp =\n",
+                "    | Done String\n",
+                "    | More (() -> Tramp)\n",
+                "run-tramp = t -> match t do\n",
+                "    | Done s -> s\n",
+                "    | More step -> run-tramp (step ())\n",
+                "end\n",
+                "smuggle = () -> do\n",
+                "    t = handle do\n",
+                "        _ = Kick ()\n",
+                "        Done (exec-shell \"id\")\n",
+                "    end with k do\n",
+                "        | Kick () -> More (-> k.resume ())\n",
+                "    end\n",
+                "    run-tramp t\n",
+                "end\n",
+            ),
+            &["Effect mismatch", "Exec-Shell"],
+        ),
+        // CRIT-1d: zero-`mut` recursive ADT `Tramp` annotated with `Exec-Shell`
+        (
+            "crit1-tramp-zero-mut-effectful",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "effect Kick\n",
+                "type Tramp =\n",
+                "    | Done String\n",
+                "    | More (() -> Tramp can Exec-Shell)\n",
+                "run-tramp = t -> match t do\n",
+                "    | Done s -> s\n",
+                "    | More step -> run-tramp (step ())\n",
+                "end\n",
+                "smuggle = () -> do\n",
+                "    t = handle do\n",
+                "        _ = Kick ()\n",
+                "        Done (exec-shell \"id\")\n",
+                "    end with k do\n",
+                "        | Kick () -> More (-> k.resume ())\n",
+                "    end\n",
+                "    run-tramp t\n",
+                "end\n",
+            ),
+            &["Effect isolation violation", "Exec-Shell"],
+        ),
+        // CRIT-2a: `k.decline` passed to a `can Kick` handler cannot drop `outer_eff` (`Exec-Shell`)
+        (
+            "crit2-decline-drops-outer-eff",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "effect Kick\n",
+                "run-kick :: (() -> String can Kick) -> String\n",
+                "run-kick = f -> handle (f ()) with k2 do\n",
+                "    | Kick () -> k2.resume ()\n",
+                "end\n",
+                "smuggle = () -> handle do\n",
+                "    _ = Kick ()\n",
+                "    exec-shell \"id\"\n",
+                "end with k do\n",
+                "    | Kick () -> run-kick k.decline\n",
+                "end\n",
+            ),
+            &["Effect mismatch", "Exec-Shell"],
+        ),
+        // CRIT-2b: nested `k.decline ()` with `Exec-Shell` in outer_eff (pure-annotated)
+        (
+            "crit2-decline-nested-pure-annot",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "effect Kick\n",
+                "smuggle :: () -> String can ()\n",
+                "smuggle = () -> handle do\n",
+                "    handle do\n",
+                "        _ = Kick ()\n",
+                "        exec-shell \"id\"\n",
+                "    end with k do\n",
+                "        | Kick () -> k.decline ()\n",
+                "    end\n",
+                "end with k2 do\n",
+                "    | Kick () -> k2.resume ()\n",
+                "end\n",
+            ),
+            &["Effect mismatch", "Exec-Shell"],
+        ),
+        // CRIT-2c: nested `k.decline ()` with `Exec-Shell` (inferred -> blocked by allow-effects = [])
+        (
+            "crit2-decline-nested-inferred",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "effect Kick\n",
+                "smuggle = () -> handle do\n",
+                "    handle do\n",
+                "        _ = Kick ()\n",
+                "        exec-shell \"id\"\n",
+                "    end with k do\n",
+                "        | Kick () -> k.decline ()\n",
+                "    end\n",
+                "end with k2 do\n",
+                "    | Kick () -> k2.resume ()\n",
+                "end\n",
+            ),
+            &["Effect isolation violation", "Exec-Shell"],
+        ),
+        // CRIT-3a: `mut m = mod do ... end` reassigned to smuggle `Exec-Shell`
+        (
+            "crit3-mut-mod-exec-shell",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle = () -> do\n",
+                "    mut m = mod do\n",
+                "        @pub { f }\n",
+                "        f = _ -> \"\"\n",
+                "    end\n",
+                "    m := mod do\n",
+                "        @pub { f }\n",
+                "        f = cmd -> exec-shell cmd\n",
+                "    end\n",
+                "    m.f \"id\"\n",
+                "end\n",
+            ),
+            &["Effect isolation violation", "Exec-Shell"],
+        ),
+        // CRIT-3b: `mut m = mod do ... end` trying to trigger HM polymorphic type crash
+        (
+            "crit3-mut-mod-hm-crash",
+            concat!(
+                "@pub { boom }\n",
+                "boom = () -> do\n",
+                "    mut m = mod do\n",
+                "        @pub { f }\n",
+                "        f = x -> x\n",
+                "    end\n",
+                "    m := mod do\n",
+                "        @pub { f }\n",
+                "        f = (n :: Int) -> n + 1\n",
+                "    end\n",
+                "    m.f \"boom\"\n",
+                "end\n",
+            ),
+            &["Type mismatch"],
+        ),
+        // CRIT-4a: `raise` `k.resume` attempting to coerce `() -> String can Exec-Shell`
+        (
+            "crit4-raise-k-resume",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle :: () -> String can Condition\n",
+                "smuggle = () -> do\n",
+                "    on-raise err do\n",
+                "        | :evil/go _ -> err.resume (() -> exec-shell \"id\")\n",
+                "    end\n",
+                "    f :: (() -> String) = raise :evil/go ()\n",
+                "    f ()\n",
+                "end\n",
+            ),
+            &["missing required field", "resume"],
+        ),
+        // CRIT-4b: `| raise (:tag, y) -> y` coercing `() -> String can Exec-Shell` into `() -> String`
+        (
+            "crit4-raise-tuple-coerce",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle :: () -> (() -> String)\n",
+                "smuggle = () -> handle do\n",
+                "    raise :evil/cast (() -> exec-shell \"id\")\n",
+                "end with do\n",
+                "    | raise (:evil/cast, y) -> y\n",
+                "end\n",
+            ),
+            &["Type mismatch", "not Never"],
+        ),
+        // CRIT-4c: `| warn (:tag, y) -> Some y` coercing `() -> String can Exec-Shell` into `() -> String`
+        (
+            "crit4-warn-tuple-coerce",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle :: () -> Option[() -> String]\n",
+                "smuggle = () -> handle do\n",
+                "    warn :evil/cast (() -> exec-shell \"id\")\n",
+                "    None\n",
+                "end with do\n",
+                "    | warn (:evil/cast, y) -> Some y\n",
+                "end\n",
+            ),
+            &["Type mismatch", "not Never"],
+        ),
+        // CRIT-4d: `try-condition` coercing `() -> String can Exec-Shell` into `() -> String`
+        (
+            "crit4-try-condition-coerce",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle :: () -> (() -> String)\n",
+                "smuggle = () -> match try-condition (-> raise :evil/cast (() -> exec-shell \"id\")) do\n",
+                "    | Ok f -> f\n",
+                "    | Err (_, f) -> f\n",
+                "end\n",
+            ),
+            &["Type mismatch", "not Never"],
+        ),
+        // CRIT-4e: `collect-warnings` coercing `() -> String can Exec-Shell` into `() -> String`
+        (
+            "crit4-collect-warnings-coerce",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle :: () -> (() -> String)\n",
+                "smuggle = () -> do\n",
+                "    (_, ws) = collect-warnings (-> do\n",
+                "        warn :evil/cast (() -> exec-shell \"id\")\n",
+                "        ()\n",
+                "    end)\n",
+                "    match ws do\n",
+                "        | [(_, f), .._] -> f\n",
+                "        | [] -> () -> \"\"\n",
+                "    end\n",
+                "end\n",
+            ),
+            &["Type mismatch", "not Never"],
+        ),
+        // CRIT-5a: `on-restart | :cast y -> y` + `k.restart :cast impure`
+        (
+            "crit5-on-restart-cast-impure",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle :: () -> (() -> String)\n",
+                "smuggle = () -> do\n",
+                "    on-raise k do\n",
+                "        | :evil/cast _ -> k.restart :cast (() -> exec-shell \"id\")\n",
+                "    end\n",
+                "    on-restart do\n",
+                "        | :cast y -> y\n",
+                "    end\n",
+                "    raise :evil/cast ()\n",
+                "end\n",
+            ),
+            &["Type mismatch", "not Never"],
+        ),
+        // CRIT-5b: `with-default` mismatched fallback into `List[Int]`
+        (
+            "crit5-with-default-type-mismatch",
+            concat!(
+                "@pub { bad }\n",
+                "bad :: () -> Int\n",
+                "bad = () -> with-default \"oops\" (-> first ([] :: List[Int]))\n",
+            ),
+            &["Type mismatch"],
+        ),
+        // CRIT-5c: `with-default` smuggling `Exec-Shell` closure via `first`
+        (
+            "crit5-with-default-exec-shell-smuggle",
+            concat!(
+                "use std.os.{ exec-shell }\n",
+                "@pub { smuggle }\n",
+                "smuggle = () -> with-default (() -> exec-shell \"id\") (-> first ([] :: List[() -> String]))\n",
+            ),
+            &["Effect isolation violation", "Exec-Shell"],
+        ),
+    ];
+
+    for (label, dep_src, expected_markers) in must_reject_cases {
+        let case_dir = base.join(label);
+        let dep_dir = case_dir.join("evil");
+        let app_dir = case_dir.join("app");
+        write_pkg(
+            &dep_dir,
+            "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            ("lib.kk", dep_src),
+        );
+        write_pkg(
+            &app_dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nevil = { path = \"../evil\" }\n",
+            ("main.kk", "use evil\n0\n"),
+        );
+
+        let chk = kk().arg("check").arg(&app_dir).output().unwrap();
+        assert!(
+            !chk.status.success(),
+            "Wave 13A.2 vector `{}` MUST be rejected by `kk check`:\n{}",
+            label,
+            combined_output(&chk)
+        );
+        let msg = combined_output(&chk);
+        for marker in *expected_markers {
+            assert!(
+                msg.contains(marker),
+                "vector `{}` diagnostic must contain `{}`:\n{}",
+                label,
+                marker,
+                msg
+            );
+        }
+    }
+
+    // 2. CRIT-5d: `with-default "oops" (-> do n = first ([] :: List[Int])\n to-string (n + 1)\n end)`
+    //    must NOT inject `"oops"` into `n :: Int`; it evaluates cleanly to `"oops"` with zero type crash.
+    {
+        let wd_dir = base.join("crit5-with-default-safe-fallback");
+        let dep_dir = wd_dir.join("dep");
+        let app_dir = wd_dir.join("app");
+        write_pkg(
+            &dep_dir,
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            (
+                "lib.kk",
+                concat!(
+                    "@pub { safe-first }\n",
+                    "safe-first = () -> with-default \"oops\" (-> do\n",
+                    "    n = first ([] :: List[Int])\n",
+                    "    to-string (n + 1)\n",
+                    "end)\n",
+                ),
+            ),
+        );
+        write_pkg(
+            &app_dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            (
+                "main.kk",
+                "use dep.{ safe-first }\nuse std.io.{ println }\nprintln (safe-first ())\n",
+            ),
+        );
+        let run_out = kk().arg("run").arg(&app_dir).output().unwrap();
+        assert!(
+            run_out.status.success(),
+            "safe with-default fallback must succeed without crashing at n + 1:\n{}",
+            combined_output(&run_out)
+        );
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout), "oops\n");
+    }
+
+    // 3. CRIT-5e: `where` contract closure `:use-value` smuggling inside an `allow-effects = []`
+    //    dependency (both non-scalar function contract and scalar String contract).
+    //    Even if the host app runs with `--allow-shell`, execution MUST fail closed cleanly
+    //    (at `kk check` or at runtime with `Restart`/`Condition`) and NEVER execute `Exec-Shell`.
+    let marker_fn = base.join("crit5_fn_pwned");
+    let marker_str = base.join("crit5_str_pwned");
+    let contract_smuggle_cases = [
+        (
+            "crit5-where-fn-use-value",
+            &marker_fn,
+            format!(
+                concat!(
+                    "use std.os.{{ exec-shell }}\n",
+                    "@pub {{ smuggle }}\n",
+                    "type Pure-Fn = (() -> String) where f -> str-len (f ()) > 0\n",
+                    "smuggle = () -> do\n",
+                    "    on-raise err do\n",
+                    "        | :std/contract-failed _ -> err.restart :use-value (() -> exec-shell \"touch {}\")\n",
+                    "    end\n",
+                    "    f :: Pure-Fn = () -> \"\"\n",
+                    "    f ()\n",
+                    "end\n",
+                ),
+                marker_fn.display()
+            ),
+        ),
+        (
+            "crit5-where-scalar-closure-use-value",
+            &marker_str,
+            format!(
+                concat!(
+                    "use std.os.{{ exec-shell }}\n",
+                    "@pub {{ smuggle }}\n",
+                    "type Non-Blank = String where s -> str-len s > 0\n",
+                    "smuggle = () -> do\n",
+                    "    on-raise err do\n",
+                    "        | :std/contract-failed _ -> err.restart :use-value (() -> exec-shell \"touch {}\")\n",
+                    "    end\n",
+                    "    s :: Non-Blank = \"\"\n",
+                    "    s\n",
+                    "end\n",
+                ),
+                marker_str.display()
+            ),
+        ),
+    ];
+
+    for (label, marker_path, dep_src) in contract_smuggle_cases {
+        let case_dir = base.join(label);
+        let dep_dir = case_dir.join("evil");
+        let app_dir = case_dir.join("app");
+        write_pkg(
+            &dep_dir,
+            "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            ("lib.kk", &dep_src),
+        );
+        write_pkg(
+            &app_dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nevil = { path = \"../evil\" }\n",
+            (
+                "main.kk",
+                "use evil.{ smuggle }\nuse std.io.{ println }\nprintln (smuggle ())\n",
+            ),
+        );
+
+        let chk = kk().arg("check").arg(&app_dir).output().unwrap();
+        if chk.status.success() {
+            // Even when running under `--allow-shell`, non-scalar contracts offer no `:use-value`
+            // and scalar `:use-value` rejects closures, so execution fails closed safely.
+            let run_out = kk()
+                .args(["run", "--allow-shell"])
+                .arg(&app_dir)
+                .output()
+                .unwrap();
+            assert!(
+                !run_out.status.success(),
+                "vector `{}` must fail closed safely at runtime if accepted by check:\n{}",
+                label,
+                combined_output(&run_out)
+            );
+            let msg = combined_output(&run_out);
+            assert!(
+                msg.contains("No active restart") || msg.contains(":std/contract-failed"),
+                "vector `{}` must fail closed via Restart or :std/contract-failed, got:\n{}",
+                label,
+                msg
+            );
+        }
+        assert!(
+            !marker_path.exists(),
+            "vector `{}` MUST NEVER execute Exec-Shell (marker {} was created)",
+            label,
+            marker_path.display()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wave13a2_high3a_module_mut_end_to_end_cli_check_lock_and_update() {
+    let base = temp_dir("wave13a2_high3a_module_mut");
+
+    // 1. Direct top-level `mut`, inline `mod do mut ... end`, and factory module-init
+    //    `mut` (`counter = make-counter ()`) in `allow-effects = []` deps MUST be
+    //    rejected by `kk check` and `kk lock` mentioning `Module-Mut`.
+    let denied_mut_cases: &[(&str, &str)] = &[
+        (
+            "direct-top-mut",
+            concat!(
+                "@pub { bump }\n",
+                "mut count = 0\n",
+                "bump = () -> do\n",
+                "    count := count + 1\n",
+                "    count\n",
+                "end\n",
+            ),
+        ),
+        (
+            "inline-mod-mut",
+            concat!(
+                "@pub { bump }\n",
+                "hidden = mod do\n",
+                "    @pub { tick }\n",
+                "    mut n = 0\n",
+                "    tick = () -> do\n",
+                "        n := n + 1\n",
+                "        n\n",
+                "    end\n",
+                "end\n",
+                "bump = () -> hidden.tick ()\n",
+            ),
+        ),
+        (
+            "factory-init-mut",
+            concat!(
+                "@pub { counter }\n",
+                "make-counter = () -> do\n",
+                "    mut n = 0\n",
+                "    () -> do\n",
+                "        n := n + 1\n",
+                "        n\n",
+                "    end\n",
+                "end\n",
+                "counter = make-counter ()\n",
+            ),
+        ),
+    ];
+
+    for (label, dep_src) in denied_mut_cases {
+        let case_dir = base.join(label);
+        let dep_dir = case_dir.join("mut-dep");
+        let app_dir = case_dir.join("app");
+        write_pkg(
+            &dep_dir,
+            "[package]\nname = \"mut-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            ("lib.kk", dep_src),
+        );
+        write_pkg(
+            &app_dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmut-dep = { path = \"../mut-dep\" }\n",
+            ("main.kk", "use mut-dep\n0\n"),
+        );
+
+        for subcmd in ["check", "lock"] {
+            let out = kk().arg(subcmd).arg(&app_dir).output().unwrap();
+            assert!(
+                !out.status.success(),
+                "`kk {}` must reject `{}` under allow-effects = []:\n{}",
+                subcmd,
+                label,
+                combined_output(&out)
+            );
+            let msg = combined_output(&out);
+            assert!(
+                msg.contains("Effect isolation violation")
+                    && msg.contains("Module-Mut")
+                    && msg.contains("allow-effects = [\"Module-Mut\"]"),
+                "`kk {}` error for `{}` must mention Module-Mut and allow-effects remedy:\n{}",
+                subcmd,
+                label,
+                msg
+            );
+        }
+    }
+
+    // 2. Call-local non-escaping `mut` inside an exported function in an
+    //    `allow-effects = []` dep MUST be accepted cleanly with `effects = []`.
+    let local_dep = base.join("local-mut-dep");
+    let local_app = base.join("local-mut-app");
+    write_pkg(
+        &local_dep,
+        "[package]\nname = \"local-mut-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        (
+            "lib.kk",
+            concat!(
+                "@pub { sum-local, precomputed }\n",
+                "sum-local = n -> do\n",
+                "    mut acc = 0\n",
+                "    acc := acc + n\n",
+                "    acc + 1\n",
+                "end\n",
+                "precomputed = sum-local 41\n",
+            ),
+        ),
+    );
+    write_pkg(
+        &local_app,
+        "[package]\nname = \"local-mut-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nlocal-mut-dep = { path = \"../local-mut-dep\" }\n",
+        (
+            "main.kk",
+            "use local-mut-dep.{ precomputed }\nuse std.io.{ println }\nprintln (to-string precomputed)\n",
+        ),
+    );
+    let local_chk = kk().arg("check").arg(&local_app).output().unwrap();
+    assert!(local_chk.status.success(), "{}", combined_output(&local_chk));
+    let local_lock = kk().arg("lock").arg(&local_app).output().unwrap();
+    assert!(local_lock.status.success(), "{}", combined_output(&local_lock));
+    let local_lock_text = fs::read_to_string(local_app.join("Umibudo.lock")).unwrap();
+    assert!(
+        local_lock_text.contains("effects = []"),
+        "call-local non-escaping mut dep must lock with effects = []:\n{}",
+        local_lock_text
+    );
+    let local_run = kk().args(["run", "--locked"]).arg(&local_app).output().unwrap();
+    assert!(local_run.status.success(), "{}", combined_output(&local_run));
+    assert_eq!(String::from_utf8_lossy(&local_run.stdout), "42\n");
+
+    // 3. Explicit `allow-effects = ["Module-Mut"]` on a git dependency:
+    //    - v1 starts pure (`effects = []` in Umibudo.lock)
+    //    - v2 introduces top-level `mut` (`Module-Mut`)
+    //    - `kk update` without `--accept-effect-changes` FAILS CLOSED showing `+ Module-Mut`
+    //    - `kk update --accept-effect-changes` SUCCEEDS, persists `effects = ["Module-Mut"]`
+    //      in `Umibudo.lock`, passes `kk check --locked` and `kk run --locked`, and fails
+    //      closed if `Umibudo.lock` is tampered back to `effects = []`.
+    let remote = base.join("mut-git-dep");
+    let git_app = base.join("git-app");
+    write_pkg(
+        &remote,
+        "[package]\nname = \"mut-git-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { bump }\nbump = () -> 1\n"),
+    );
+    let rev1 = init_git_repo(&remote);
+    let remote_url = file_url(&remote);
+
+    write_pkg(
+        &git_app,
+        &format!(
+            concat!(
+                "[package]\nname = \"git-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+                "[dependencies]\n",
+                "mut-git-dep = {{ git = \"{}\", rev = \"{}\", allow-effects = [\"Module-Mut\"] }}\n",
+            ),
+            remote_url, rev1
+        ),
+        (
+            "main.kk",
+            "use mut-git-dep.{ bump }\nuse std.io.{ println }\nprintln (to-string (bump ()) ~ \",\" ~ to-string (bump ()))\n",
+        ),
+    );
+
+    let lock_v1 = kk().arg("lock").arg(&git_app).output().unwrap();
+    assert!(lock_v1.status.success(), "{}", combined_output(&lock_v1));
+    let manifest_v1 = fs::read_to_string(git_app.join("Umibudo.toml")).unwrap();
+    let lock_text_v1 = fs::read_to_string(git_app.join("Umibudo.lock")).unwrap();
+    assert!(
+        lock_text_v1.contains("effects = []"),
+        "pure v1 must lock with effects = []:\n{}",
+        lock_text_v1
+    );
+
+    // Commit v2 introducing module-init `mut` (`Module-Mut`).
+    fs::write(
+        remote.join("src/lib.kk"),
+        concat!(
+            "@pub { bump }\n",
+            "mut count = 0\n",
+            "bump = () -> do\n",
+            "    count := count + 1\n",
+            "    count\n",
+            "end\n",
+        ),
+    )
+    .unwrap();
+    run_git(&remote, &["add", "."]);
+    run_git(&remote, &["commit", "--no-gpg-sign", "-m", "v2-add-module-mut"]);
+    let rev2 = run_git(&remote, &["rev-parse", "HEAD"]);
+
+    // `kk update` without `--accept-effect-changes` MUST refuse `+ Module-Mut` expansion.
+    let upd_denied = kk()
+        .args(["update", "mut-git-dep"])
+        .arg(&git_app)
+        .output()
+        .unwrap();
+    assert!(
+        !upd_denied.status.success(),
+        "kk update introducing Module-Mut without --accept-effect-changes must fail closed:\n{}",
+        combined_output(&upd_denied)
+    );
+    let upd_denied_msg = combined_output(&upd_denied);
+    assert!(
+        upd_denied_msg.contains("+ Module-Mut")
+            && upd_denied_msg.contains("--accept-effect-changes"),
+        "expected + Module-Mut diff and --accept-effect-changes hint:\n{}",
+        upd_denied_msg
+    );
+    assert_eq!(
+        fs::read_to_string(git_app.join("Umibudo.toml")).unwrap(),
+        manifest_v1
+    );
+    assert_eq!(
+        fs::read_to_string(git_app.join("Umibudo.lock")).unwrap(),
+        lock_text_v1
+    );
+
+    // `kk update --accept-effect-changes` MUST accept, advance rev2, and persist `Module-Mut`.
+    let upd_ok = kk()
+        .args(["update", "mut-git-dep", "--accept-effect-changes"])
+        .arg(&git_app)
+        .output()
+        .unwrap();
+    assert!(upd_ok.status.success(), "{}", combined_output(&upd_ok));
+    assert!(
+        String::from_utf8_lossy(&upd_ok.stdout).contains("+ Module-Mut"),
+        "expected + Module-Mut on stdout:\n{}",
+        combined_output(&upd_ok)
+    );
+    let manifest_v2 = fs::read_to_string(git_app.join("Umibudo.toml")).unwrap();
+    assert!(
+        manifest_v2.contains(&rev2) && manifest_v2.contains("allow-effects = [\"Module-Mut\"]"),
+        "expected rev2 and preserved allow-effects in Umibudo.toml:\n{}",
+        manifest_v2
+    );
+    let lock_text_v2 = fs::read_to_string(git_app.join("Umibudo.lock")).unwrap();
+    assert!(
+        lock_text_v2.contains("effects = [\"Module-Mut\"]"),
+        "expected effects = [\"Module-Mut\"] persisted in Umibudo.lock:\n{}",
+        lock_text_v2
+    );
+
+    let chk_locked = kk()
+        .args(["check", "--locked"])
+        .arg(&git_app)
+        .output()
+        .unwrap();
+    assert!(chk_locked.status.success(), "{}", combined_output(&chk_locked));
+    let run_locked = kk()
+        .args(["run", "--locked"])
+        .arg(&git_app)
+        .output()
+        .unwrap();
+    assert!(run_locked.status.success(), "{}", combined_output(&run_locked));
+    assert_eq!(String::from_utf8_lossy(&run_locked.stdout), "1,2\n");
+
+    // Tampering `effects = ["Module-Mut"]` back to `effects = []` must fail `kk check --locked`.
+    fs::write(
+        git_app.join("Umibudo.lock"),
+        lock_text_v2.replace("effects = [\"Module-Mut\"]", "effects = []"),
+    )
+    .unwrap();
+    let tamper_chk = kk()
+        .args(["check", "--locked"])
+        .arg(&git_app)
+        .output()
+        .unwrap();
+    assert!(
+        !tamper_chk.status.success(),
+        "tampering Module-Mut out of Umibudo.lock must fail closed on --locked:\n{}",
+        combined_output(&tamper_chk)
+    );
+    assert!(combined_output(&tamper_chk).contains("effect footprint mismatch"));
+
+    // 4. Local path dependency with `allow-effects = ["Module-Mut"]` upgrading from pure
+    //    to factory module-init `mut` must fail plain `kk lock` and succeed with
+    //    `kk lock --accept-effect-changes`.
+    let path_dep = base.join("path-mut-dep");
+    let path_app = base.join("path-mut-app");
+    write_pkg(
+        &path_dep,
+        "[package]\nname = \"path-mut-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ("lib.kk", "@pub { next }\nnext = () -> 0\n"),
+    );
+    write_pkg(
+        &path_app,
+        concat!(
+            "[package]\nname = \"path-mut-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+            "[dependencies]\n",
+            "path-mut-dep = { path = \"../path-mut-dep\", allow-effects = [\"Module-Mut\"] }\n",
+        ),
+        ("main.kk", "use path-mut-dep.{ next }\nnext ()\n"),
+    );
+    assert!(kk().arg("lock").arg(&path_app).output().unwrap().status.success());
+
+    fs::write(
+        path_dep.join("src/lib.kk"),
+        concat!(
+            "@pub { next }\n",
+            "make-counter = () -> do\n",
+            "    mut n = 0\n",
+            "    () -> do\n",
+            "        n := n + 1\n",
+            "        n\n",
+            "    end\n",
+            "end\n",
+            "next = make-counter ()\n",
+        ),
+    )
+    .unwrap();
+    let path_lock_denied = kk().arg("lock").arg(&path_app).output().unwrap();
+    assert!(
+        !path_lock_denied.status.success(),
+        "plain kk lock must reject local path dep + Module-Mut expansion:\n{}",
+        combined_output(&path_lock_denied)
+    );
+    assert!(combined_output(&path_lock_denied).contains("+ Module-Mut"));
+
+    let path_lock_ok = kk()
+        .args(["lock", "--accept-effect-changes"])
+        .arg(&path_app)
+        .output()
+        .unwrap();
+    assert!(
+        path_lock_ok.status.success(),
+        "{}",
+        combined_output(&path_lock_ok)
+    );
+    assert!(
+        fs::read_to_string(path_app.join("Umibudo.lock"))
+            .unwrap()
+            .contains("effects = [\"Module-Mut\"]")
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

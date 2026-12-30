@@ -1516,10 +1516,14 @@ pub(crate) fn build_std_bundle_interface(
     let mut bundle = ModuleInterface::empty(bundle_id, "std", true);
     let mut shape_exports = Vec::with_capacity(mods.len());
     let mut all_pure = true;
+    let mut any_module_init_mut = false;
+    let mut any_escaping_mut_factory = false;
 
     for (which, compiled) in mods {
         let sub_name = which.submod_name();
         all_pure &= compiled.interface.is_pure_init;
+        any_module_init_mut |= compiled.interface.has_module_init_mut;
+        any_escaping_mut_factory |= compiled.interface.has_escaping_mut_factory;
 
         if let Some(std_iface) = compiled.interface.nested.get("std") {
             if let Some(sub_scheme) = std_iface.value_schemes.get(sub_name) {
@@ -1529,6 +1533,7 @@ pub(crate) fn build_std_bundle_interface(
             }
             if let Some(sub_iface) = std_iface.nested.get(sub_name) {
                 let mut detached = sub_iface.clone();
+                detached.has_escaping_mut_factory |= compiled.interface.has_escaping_mut_factory;
                 if detached.free_var_kinds.is_empty() {
                     detached.free_var_kinds = compiled.interface.free_var_kinds.clone();
                 }
@@ -1542,6 +1547,18 @@ pub(crate) fn build_std_bundle_interface(
                 }
                 if detached.free_lacks_rows.is_empty() {
                     detached.free_lacks_rows = compiled.interface.free_lacks_rows.clone();
+                }
+                if detached.free_escape_sink_ty_vars.is_empty() {
+                    detached.free_escape_sink_ty_vars =
+                        compiled.interface.free_escape_sink_ty_vars.clone();
+                }
+                if detached.free_escape_sink_row_vars.is_empty() {
+                    detached.free_escape_sink_row_vars =
+                        compiled.interface.free_escape_sink_row_vars.clone();
+                }
+                if detached.free_dynamic_record_rows.is_empty() {
+                    detached.free_dynamic_record_rows =
+                        compiled.interface.free_dynamic_record_rows.clone();
                 }
                 bundle.nested.insert(sub_name.to_string(), detached);
             }
@@ -1569,6 +1586,8 @@ pub(crate) fn build_std_bundle_interface(
         internal_origins: BTreeMap::new(),
     });
     bundle.is_pure_init = all_pure;
+    bundle.has_module_init_mut = any_module_init_mut;
+    bundle.has_escaping_mut_factory = any_escaping_mut_factory;
     bundle.refresh_elab_summary();
     bundle
 }

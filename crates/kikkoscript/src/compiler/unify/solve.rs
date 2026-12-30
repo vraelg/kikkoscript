@@ -2526,13 +2526,19 @@ impl Unifier {
                 }
                 Ok(())
             }
-            RowVarState::SkolemField { name, .. } => Err(Syntax::error(
-                &format!(
-                    "Cannot assume abstract `{}` has homogeneous field types",
-                    name
-                ),
-                span,
-            )),
+            RowVarState::SkolemField { name, .. } => {
+                if self.effects.dynamic_record_rows.contains(&rv) && self.is_top_ty(&elem_ty) {
+                    Ok(())
+                } else {
+                    Err(Syntax::error(
+                        &format!(
+                            "Cannot assume abstract `{}` has homogeneous field types",
+                            name
+                        ),
+                        span,
+                    ))
+                }
+            }
             RowVarState::LinkField(next) => {
                 let (fields, tail) = self.flatten_field_row(&next);
                 for ty in fields.values() {
@@ -3063,13 +3069,31 @@ impl Unifier {
                 (None, None) => Ok(()),
                 (Some(v1), Some(v2)) if v1 == v2 => Ok(()),
                 (Some(v1), Some(v2)) => {
-                    let min_lvl = self.row_level(v1).min(self.row_level(v2));
-                    self.set_row_var_checked(
-                        v2,
-                        RowVarState::UnboundEffect { level: min_lvl },
-                        span,
-                    )?;
-                    self.set_row_var_checked(v1, RowVarState::LinkEffect(EffectRow::Var(v2)), span)?;
+                    let lvl1 = self.row_level(v1);
+                    let lvl2 = self.row_level(v2);
+                    if lvl1 < lvl2 {
+                        // Link the higher-level row variable to the lower-level
+                        // root so outer-scope row variables stay canonical and
+                        // inner generalized row vars follow `LinkEffect` during
+                        // scheme instantiation.
+                        self.set_row_var_checked(
+                            v2,
+                            RowVarState::LinkEffect(EffectRow::Var(v1)),
+                            span,
+                        )?;
+                    } else {
+                        let min_lvl = lvl1.min(lvl2);
+                        self.set_row_var_checked(
+                            v2,
+                            RowVarState::UnboundEffect { level: min_lvl },
+                            span,
+                        )?;
+                        self.set_row_var_checked(
+                            v1,
+                            RowVarState::LinkEffect(EffectRow::Var(v2)),
+                            span,
+                        )?;
+                    }
                     Ok(())
                 }
                 (Some(v), None) | (None, Some(v)) => {

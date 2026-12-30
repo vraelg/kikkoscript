@@ -204,7 +204,13 @@ assert-eq recovered 12
 ; fails on `-2` MUST fail re-verification against the base `Even` contract
 smuggled-caught = do
     on-raise err do
-        | :std/contract-failed info -> err.try-restart :use-value 3 info.contract
+        | :std/contract-failed info if is-record info -> do
+            cname = match map-get "contract" (record-to-map info) do
+                | Some contract if is-string contract -> contract
+                | _                                   -> ""
+            end
+            err.try-restart :use-value 3 cname
+        end
     end
     (-2) :: Pos-Even
     "escaped"

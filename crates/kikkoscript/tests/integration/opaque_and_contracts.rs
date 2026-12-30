@@ -359,23 +359,25 @@ recovered = handle do
     bad :: Port = 70000
     bad
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, value }) ->
-        if contract == "Port" and value == 70000 do
-            k.restart :use-value 443
-        else
-            k.restart :use-value 80
+    | raise :std/contract-failed info if is-record info -> do
+        m = record-to-map info
+        match (map-get "contract" m, map-get "value" m) do
+            | (Some "Port", Some 70000) -> k.restart :use-value 443
+            | _                         -> k.restart :use-value 80
         end
+    end
 end
 
 recovered-zip = handle do
     ("nope" :: Zip)
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, value }) ->
-        if contract == "Zip" and value == "nope" do
-            k.restart :use-value "00000"
-        else
-            k.restart :use-value "99999"
+    | raise :std/contract-failed info if is-record info -> do
+        m = record-to-map info
+        match (map-get "contract" m, map-get "value" m) do
+            | (Some "Zip", Some "nope") -> k.restart :use-value "00000"
+            | _                         -> k.restart :use-value "99999"
         end
+    end
 end
 
 (p + 1, z, c, rng.hi - rng.lo, recovered, recovered-zip)
@@ -441,13 +443,15 @@ chain-neg = handle do
     x :: Port = -5
     x
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Positive" do 1 else 2 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Positive" -> 1 | _ -> 2 end)
 end
 chain-hi = handle do
     x :: Port = 70000
     x
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" do 3 else 4 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> 3 | _ -> 4 end)
 end
 
 ; 3. `mut` binding reassignment enforces the declared contract
@@ -456,7 +460,8 @@ mut-res = handle do
     p := 99999
     p
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" do 8081 else 0 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> 8081 | _ -> 0 end)
 end
 
 ; 4. Compound destructuring enforces inline typed contracts
@@ -464,7 +469,8 @@ destruct-res = handle do
     (a :: Port, b :: Positive) = (80, -3)
     a + b
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Positive" do 7 else 0 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Positive" -> 7 | _ -> 0 end)
 end
 
 ; 5. ADT constructor payload (both direct call and first-class `map`)
@@ -472,12 +478,14 @@ ep1 = Endpoint 8080
 ep-bad = handle do
     Endpoint 0
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Positive" do 443 else 0 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Positive" -> 443 | _ -> 0 end)
 end
 ep-mapped = handle do
     map Endpoint [80, 70000]
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" do 443 else 0 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> 443 | _ -> 0 end)
 end
 
 ep-num = e -> match e do | Endpoint n -> n end
@@ -521,8 +529,11 @@ p = make 8080
 bad-fallback = handle do
     make 99999
 end with do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) ->
-        if contract == "Port" do make 443 else make 80 end
+    | raise :std/contract-failed info if is-record info ->
+        match map-get "contract" (record-to-map info) do
+            | Some "Port" -> make 443
+            | _           -> make 80
+        end
 end
 (format-port p, format-port bad-fallback)
 "#;
@@ -562,7 +573,8 @@ recovered = handle do
     bad :: Port = 0
     bad
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" do net.default-port else 1 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> net.default-port | _ -> 1 end)
 end
 recovered
 "#;
@@ -664,7 +676,8 @@ handle do
     bad :: Port = 70000
     bad
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" do 443 else 0 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> 443 | _ -> 0 end)
 end
 "#,
         )
@@ -751,7 +764,8 @@ use-port = (p :: Port) -> p + 1
 recovered = handle do
     use-port 70000
 end with k do
-    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" do 443 else 0 end)
+    | raise :std/contract-failed info if is-record info ->
+        k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> 443 | _ -> 0 end)
 end
 z :: Zip = "94107"
 (use-port 8080, recovered, z)

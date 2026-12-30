@@ -460,14 +460,44 @@ impl Unifier {
                 )?;
                 Ok(())
             }
-            (Some(v1), Some(v2)) if v1 == v2 && only1.is_empty() => {
-                // `tags1 ∪ v ⊆ tags2 ∪ v` holds for every instantiation of `v`
-                // whenever `tags1 ⊆ tags2` (`only1` is empty). Avoid collapsing
-                // subtyping into row equality, which would trigger a spurious
-                // `Infinite effect row cycle` when a monomorphic callback or
-                // scope handle is invoked both outside and inside an effect
-                // handler (`handle`, `run-state`, `with-mock-term`, etc.).
-                Ok(())
+            (Some(v1), Some(v2)) if v1 == v2 => {
+                if only1.is_empty() {
+                    // `tags1 ∪ v ⊆ tags2 ∪ v` holds for every instantiation of `v`
+                    // whenever `tags1 ⊆ tags2` (`only1` is empty). Avoid collapsing
+                    // subtyping into row equality, which would trigger a spurious
+                    // `Infinite effect row cycle` when a monomorphic callback or
+                    // scope handle is invoked both outside and inside an effect
+                    // handler (`handle`, `run-state`, `with-mock-term`, etc.).
+                    Ok(())
+                } else {
+                    // `only1 ∪ v ⊆ v` requires `v` to already carry every tag in
+                    // `only1`, i.e. `v = only1 ∪ v_fresh` (for example when
+                    // `k.decline ()` with `Extend(tag, outer_eff)` is invoked
+                    // inside an open-row handler whose ambient row is `outer_eff`).
+                    crate::compiler::unify::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1usize.saturating_add(only1.len()),
+                        "Type inference exceeded unification complexity limit while widening open effect row",
+                        span,
+                    )?;
+                    let v1_lvl = self.row_level(v1);
+                    self.check_skolem_effect_tags(&only1, v1_lvl, span)?;
+                    let fresh_id = crate::common::RowVarId(self.arena.row_vars.len());
+                    self.arena
+                        .row_vars
+                        .push(RowVarState::UnboundEffect { level: v1_lvl });
+                    self.set_row_var_checked(
+                        v1,
+                        RowVarState::LinkEffect(EffectRow::from_tags(only1, Some(fresh_id))),
+                        span,
+                    )?;
+                    if let Some((min_id, ref mut cands)) = self.effects.closed_eff_candidates {
+                        if v1.0 >= min_id {
+                            cands.push(fresh_id);
+                        }
+                    }
+                    Ok(())
+                }
             }
             (Some(_), Some(_)) => self.unify_effect_row(e1, e2, span),
         }
@@ -1807,7 +1837,8 @@ impl Unifier {
             Ty::Named(n, _) => match self.lookup_canonical_type_def(n) {
                 Some(TypeDef::Record(_)) => exact(pred == TypePred::Record),
                 Some(TypeDef::Adt(_)) => (false, true),
-                Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
+                Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) => (true, true),
+                None => {
                     let base_name = crate::common::nominal_display_name(n);
                     if matches!(
                         base_name,
@@ -1833,11 +1864,30 @@ impl Unifier {
                 let mut may_match = true;
                 let mut may_fail = true;
                 let mut saw_positive = false;
+                let mut neg_cap = super::narrow::NEG_CONTAINER_STEP_LIMIT;
                 for m in members {
-                    match self.prune_ty_ref(m) {
+                    match self.peel_double_neg(m) {
                         Ty::Neg(inner) => {
                             if let Some(prim) = pred.primitive_ty() {
                                 if self.prune_ty_ref(inner) == &prim {
+                                    may_match = false;
+                                }
+                            } else if matches!(
+                                pred,
+                                TypePred::List | TypePred::Set | TypePred::Map | TypePred::Record
+                            ) {
+                                let initial = neg_cap.min(ctx.budget);
+                                let mut neg_steps = initial;
+                                let rel = self.classify_negated_member_for_container(
+                                    inner,
+                                    pred,
+                                    0,
+                                    &mut neg_steps,
+                                );
+                                let spent = initial.saturating_sub(neg_steps);
+                                neg_cap = neg_cap.saturating_sub(spent);
+                                ctx.budget = ctx.budget.saturating_sub(spent);
+                                if rel == super::narrow::NegContainerRelation::Full {
                                     may_match = false;
                                 }
                             }
@@ -1857,8 +1907,23 @@ impl Unifier {
                 }
             }
             Ty::Neg(inner) => {
+                if let Ty::Neg(pos) = self.prune_ty_ref(inner) {
+                    return self.ty_pred_outcome_inner(pos, pred, depth + 1, ctx);
+                }
                 if let Some(prim) = pred.primitive_ty() {
                     if self.prune_ty_ref(inner) == &prim {
+                        return (false, true);
+                    }
+                } else if matches!(
+                    pred,
+                    TypePred::List | TypePred::Set | TypePred::Map | TypePred::Record
+                ) {
+                    let initial = super::narrow::NEG_CONTAINER_STEP_LIMIT.min(ctx.budget);
+                    let mut neg_steps = initial;
+                    let rel =
+                        self.classify_negated_member_for_container(inner, pred, 0, &mut neg_steps);
+                    ctx.budget = ctx.budget.saturating_sub(initial.saturating_sub(neg_steps));
+                    if rel == super::narrow::NegContainerRelation::Full {
                         return (false, true);
                     }
                 }
@@ -4622,10 +4687,9 @@ impl Unifier {
         }
         for ((x, y), var) in a1.iter().zip(a2.iter()).zip(variances) {
             match var {
-                Variance::Bivariant => {}
                 Variance::Covariant => self.check_subtype(x, y, span)?,
                 Variance::Contravariant => self.check_subtype(y, x, span)?,
-                Variance::Invariant => self.unify(x, y, span)?,
+                Variance::Bivariant | Variance::Invariant => self.unify(x, y, span)?,
             }
         }
         Ok(())
@@ -4889,11 +4953,6 @@ impl Unifier {
         let mut in_queue: HashSet<String> = HashSet::new();
 
         for (qname, def) in &self.scopes.canonical_type_defs {
-            steps = steps.saturating_add(1);
-            if steps > MAX_UNIFY_STEPS {
-                self.limits.unify_steps = steps;
-                return Err(());
-            }
             let param_count = match def {
                 TypeDef::Adt(adt) => adt.param_count,
                 TypeDef::Record(rec) => rec.param_count,
@@ -4901,6 +4960,11 @@ impl Unifier {
                     *param_count
                 }
             };
+            steps = steps.saturating_add(1usize.saturating_add(param_count));
+            if steps > MAX_UNIFY_STEPS {
+                self.limits.unify_steps = steps;
+                return Err(());
+            }
             table.insert(qname.clone(), vec![Variance::Bivariant; param_count]);
             if in_queue.insert(qname.clone()) {
                 worklist.push(qname.clone());
@@ -4953,93 +5017,162 @@ impl Unifier {
             }
         }
 
-        while let Some(qname) = worklist.pop() {
-            in_queue.remove(&qname);
-            steps = steps.saturating_add(1);
-            if steps > MAX_UNIFY_STEPS {
-                self.limits.unify_steps = steps;
-                return Err(());
-            }
-            let Some(def) = self.scopes.canonical_type_defs.get(&qname) else {
-                continue;
-            };
-            let next_res: Result<Vec<Variance>, ()> = match def {
-                TypeDef::Adt(adt) => {
-                    let mut v = vec![Variance::Bivariant; adt.param_count];
-                    for payload in adt.constructors.values().flatten() {
-                        self.collect_portable_type_expr_variance(
-                            payload,
-                            Variance::Covariant,
-                            &table,
-                            &mut v,
-                            0,
-                            &mut steps,
-                        )?;
+        let run_worklist = |this: &Self,
+                            table: &mut HashMap<String, Vec<Variance>>,
+                            dependents: &HashMap<String, HashSet<String>>,
+                            worklist: &mut Vec<String>,
+                            in_queue: &mut HashSet<String>,
+                            steps: &mut usize,
+                            preserve_existing: bool|
+         -> Result<(), ()> {
+            while let Some(qname) = worklist.pop() {
+                in_queue.remove(&qname);
+                let Some(def) = this.scopes.canonical_type_defs.get(&qname) else {
+                    *steps = steps.saturating_add(1);
+                    if *steps > MAX_UNIFY_STEPS {
+                        return Err(());
                     }
-                    Ok(v)
-                }
-                TypeDef::Alias {
-                    param_count,
-                    target,
-                    ..
-                } => {
-                    let mut v = vec![Variance::Bivariant; *param_count];
-                    self.collect_portable_type_expr_variance(
-                        target,
-                        Variance::Covariant,
-                        &table,
-                        &mut v,
-                        0,
-                        &mut steps,
-                    )?;
-                    Ok(v)
-                }
-                TypeDef::Contract {
-                    param_count, base, ..
-                } => {
-                    let mut v = vec![Variance::Bivariant; *param_count];
-                    self.collect_portable_type_expr_variance(
-                        base,
-                        Variance::Covariant,
-                        &table,
-                        &mut v,
-                        0,
-                        &mut steps,
-                    )?;
-                    Ok(v)
-                }
-                TypeDef::Record(rec) => {
-                    let mut v = vec![Variance::Bivariant; rec.param_count];
-                    for (_, fte) in &rec.fields {
-                        self.collect_portable_type_expr_variance(
-                            fte,
-                            Variance::Covariant,
-                            &table,
-                            &mut v,
-                            0,
-                            &mut steps,
-                        )?;
+                    continue;
+                };
+                let param_count = match def {
+                    TypeDef::Adt(adt) => adt.param_count,
+                    TypeDef::Record(rec) => rec.param_count,
+                    TypeDef::Alias { param_count, .. } | TypeDef::Contract { param_count, .. } => {
+                        *param_count
                     }
-                    Ok(v)
-                }
-            };
-            let next = match next_res {
-                Ok(v) => v,
-                Err(()) => {
-                    self.limits.unify_steps = steps;
+                };
+                *steps = steps.saturating_add(1usize.saturating_add(param_count));
+                if *steps > MAX_UNIFY_STEPS {
                     return Err(());
                 }
-            };
-            if table.get(&qname) != Some(&next) {
-                table.insert(qname.clone(), next);
-                if let Some(callers) = dependents.get(&qname) {
-                    for caller in callers {
-                        if in_queue.insert(caller.clone()) {
-                            worklist.push(caller.clone());
+                let mut v = if preserve_existing {
+                    table
+                        .get(&qname)
+                        .cloned()
+                        .unwrap_or_else(|| vec![Variance::Bivariant; param_count])
+                } else {
+                    vec![Variance::Bivariant; param_count]
+                };
+                match def {
+                    TypeDef::Adt(adt) => {
+                        for payload in adt.constructors.values().flatten() {
+                            this.collect_portable_type_expr_variance(
+                                payload,
+                                Variance::Covariant,
+                                table,
+                                &mut v,
+                                0,
+                                steps,
+                            )?;
+                        }
+                    }
+                    TypeDef::Alias { target, .. } => {
+                        this.collect_portable_type_expr_variance(
+                            target,
+                            Variance::Covariant,
+                            table,
+                            &mut v,
+                            0,
+                            steps,
+                        )?;
+                    }
+                    TypeDef::Contract { base, .. } => {
+                        this.collect_portable_type_expr_variance(
+                            base,
+                            Variance::Covariant,
+                            table,
+                            &mut v,
+                            0,
+                            steps,
+                        )?;
+                    }
+                    TypeDef::Record(rec) => {
+                        for (_, fte) in &rec.fields {
+                            this.collect_portable_type_expr_variance(
+                                fte,
+                                Variance::Covariant,
+                                table,
+                                &mut v,
+                                0,
+                                steps,
+                            )?;
+                        }
+                    }
+                }
+                if table.get(&qname) != Some(&v) {
+                    table.insert(qname.clone(), v);
+                    if let Some(callers) = dependents.get(&qname) {
+                        for caller in callers {
+                            if in_queue.insert(caller.clone()) {
+                                worklist.push(caller.clone());
+                            }
                         }
                     }
                 }
             }
+            Ok(())
+        };
+
+        if run_worklist(
+            self,
+            &mut table,
+            &dependents,
+            &mut worklist,
+            &mut in_queue,
+            &mut steps,
+            false,
+        )
+        .is_err()
+        {
+            self.limits.unify_steps = steps;
+            return Err(());
+        }
+        // Normalize any remaining `Variance::Bivariant` parameters (phantom or
+        // unused type arguments) to `Variance::Invariant` after fixed-point
+        // convergence so phantom tokens and capabilities cannot coerce across
+        // unrelated type arguments, then re-propagate those changes to all
+        // dependent wrapper types under the same step budget.
+        let mut changed_qnames: Vec<String> = Vec::new();
+        for (qname, vars) in table.iter_mut() {
+            steps = steps.saturating_add(1usize.saturating_add(vars.len()));
+            if steps > MAX_UNIFY_STEPS {
+                self.limits.unify_steps = steps;
+                return Err(());
+            }
+            let mut changed = false;
+            for v in vars.iter_mut() {
+                if *v == Variance::Bivariant {
+                    *v = Variance::Invariant;
+                    changed = true;
+                }
+            }
+            if changed {
+                changed_qnames.push(qname.clone());
+            }
+        }
+        for qname in changed_qnames {
+            if let Some(callers) = dependents.get(&qname) {
+                for caller in callers {
+                    if in_queue.insert(caller.clone()) {
+                        worklist.push(caller.clone());
+                    }
+                }
+            }
+        }
+        if !worklist.is_empty()
+            && run_worklist(
+                self,
+                &mut table,
+                &dependents,
+                &mut worklist,
+                &mut in_queue,
+                &mut steps,
+                true,
+            )
+            .is_err()
+        {
+            self.limits.unify_steps = steps;
+            return Err(());
         }
         self.limits.unify_steps = steps;
         let arc = Arc::new(table);
@@ -5071,9 +5204,11 @@ impl Unifier {
         Vec::new()
     }
 
-    /// Computes exact parameter variance (`Bivariant`, `Covariant`,
-    /// `Contravariant`, or `Invariant`) for declared type `adt_name` via the
-    /// cached bounded least fixed-point over all types in scope.
+    /// Computes exact parameter variance (`Covariant`, `Contravariant`, or
+    /// `Invariant`) for declared type `adt_name` via the cached bounded least
+    /// fixed-point over all types in scope, normalizing any remaining
+    /// `Bivariant` (phantom/unused) parameters to `Invariant` and
+    /// re-propagating through dependent wrappers.
     ///
     /// Prevents the textbook soundness hole where `type Sink a = | Sink (a -> Int)`
     /// would falsely treat `Sink Int` as a subtype of `Sink (Int | String)`.
@@ -5639,5 +5774,58 @@ mod r22_r23_subtype_metering_tests {
             u.limits.unify_steps - before
         );
         assert_eq!(u.prune_ty_ref(&boxed_long), &Ty::Skolem(2, long_name));
+    }
+
+    #[test]
+    fn w13a2_r4_b_l1_ty_pred_outcome_bounds_neg_container_steps_by_ctx_budget() {
+        let meta = crate::compiler::hoist::HoistMeta::default();
+        let u = Unifier::new(&meta);
+
+        // Build a nested negated container union whose classification consumes many steps.
+        let mut big_inner = Ty::Union(vec![Ty::Int; 16]);
+        for _ in 0..4 {
+            big_inner = Ty::Union(vec![big_inner.clone(), big_inner]);
+        }
+
+        // 1. Direct `Ty::Neg` caps `classify_negated_member_for_container` by `ctx.budget`
+        //    and debits the spent steps from `ctx.budget` immediately.
+        let neg_ty = Ty::Neg(Box::new(big_inner.clone()));
+        let mut ctx_neg = RepWalkCtx::with_budget(12);
+        let outcome_neg = u.ty_pred_outcome_inner(&neg_ty, TypePred::List, 0, &mut ctx_neg);
+        assert_eq!(outcome_neg, (true, true));
+        assert_eq!(
+            ctx_neg.budget, 0,
+            "Ty::Neg container check must debit ctx.budget down to 0 without step amplification"
+        );
+
+        // 2. `Ty::Intersection` with multiple `Ty::Neg` members and a union of such
+        //    intersections must never refresh a separate `NEG_CONTAINER_STEP_LIMIT`
+        //    per node once `ctx.budget` is exhausted.
+        let inter_ty = Ty::Intersection(vec![
+            Ty::Neg(Box::new(big_inner.clone())),
+            Ty::Neg(Box::new(big_inner.clone())),
+            Ty::Neg(Box::new(big_inner.clone())),
+        ]);
+        let union_of_inters = Ty::Union(vec![inter_ty; 8]);
+        let mut ctx_inter = RepWalkCtx::with_budget(20);
+        let outcome_inter =
+            u.ty_pred_outcome_inner(&union_of_inters, TypePred::List, 0, &mut ctx_inter);
+        assert_eq!(outcome_inter, (true, true));
+        assert_eq!(
+            ctx_inter.budget, 0,
+            "Ty::Intersection container checks must share and debit ctx.budget"
+        );
+
+        // 3. Positive control: with sufficient budget, `not List[not Never]` still
+        //    disproves `is-list` cleanly and debits the small step count from `ctx.budget`.
+        let neg_full_list = Ty::Neg(Box::new(Ty::List(Box::new(Ty::Neg(Box::new(Ty::Never))))));
+        let mut ctx_ok = RepWalkCtx::with_budget(64);
+        let outcome_ok = u.ty_pred_outcome_inner(&neg_full_list, TypePred::List, 0, &mut ctx_ok);
+        assert_eq!(outcome_ok, (false, true));
+        assert!(
+            ctx_ok.budget < 63,
+            "successful container negation check must debit ctx.budget, remaining {}",
+            ctx_ok.budget
+        );
     }
 }

@@ -1114,12 +1114,13 @@ aborted = handle do
         defer (Write "handle-inner,")
         raise :boom "stop"
         Write "unreachable,"
+        "unreachable"
     end
     inner ()
 end with do
     | raise :boom msg -> do
         Write "handler-arm,"
-        msg
+        if is-string msg do msg else "" end
     end
 end
 
@@ -1132,18 +1133,19 @@ restarted = handle do
     end with do
         | :recover v -> do
             Write "restart-arm,"
-            v + 40
+            if is-int v do v + 40 else 0 end
         end
     end
 end with k do
-    | raise :need-fix n -> k.restart :recover (n + 1)
+    | raise :need-fix n -> k.restart :recover (if is-int n do n + 1 else 0 end)
 end
 
-; Resuming continuation normally runs `defer` only once at normal exit.
+; Resuming an algebraic effect continuation normally runs `defer` only once at normal exit.
+effect Ask-Val
 resumed = handle do
     defer (Write "resumed-defer,")
-    v = handle (raise :ask-val) with k do
-        | raise :ask-val () -> k.resume "ok"
+    v = handle (Ask-Val ()) with k do
+        | Ask-Val () -> k.resume "ok"
     end
     Write "resumed-after,"
     v
@@ -1287,9 +1289,9 @@ fail-caught = handle (scope (s -> do
         yield s
         raise :worker-crash "db-down"
     end)
-    ()
+    "ok"
 end)) with do
-    | raise :worker-crash msg -> msg
+    | raise :worker-crash msg -> if is-string msg do msg else "" end
 end
 
 ; 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO)
@@ -1558,7 +1560,7 @@ defer-fork = handle (scope (s -> do
     end)
     "ok"
 end)) with do
-    | raise :boom m -> m
+    | raise :boom m -> if is-string m do m else "" end
 end
 
 (
@@ -2255,8 +2257,12 @@ with-ask = v -> handler k do
 end
 
 recover-port = fallback -> handler k do
-    | raise :invalid-port (Port-Err { raw }) if raw == "http" -> try-use (k, 80)
-    | raise :invalid-port _                                   -> try-use (k, fallback)
+    | raise :invalid-port info if is-record info ->
+        match map-get "raw" (record-to-map info) do
+            | Some "http" -> try-use (k, 80)
+            | _           -> try-use (k, fallback)
+        end
+    | raise :invalid-port _ -> try-use (k, fallback)
 end
 
 silence-dep = handler k do
@@ -2271,7 +2277,7 @@ parse-port :: (String -> Int can (raise :invalid-port, warn :deprecated)) = raw 
         raise :invalid-port (Port-Err { raw = raw })
     end
 end with do
-    | :use-value p -> p
+    | :use-value p -> if is-int p do p else -1 end
     | :skip        -> -1
 end
 
@@ -2315,7 +2321,7 @@ r6 = rec.do + rec.with
 r7 = handle (restart do
     raise :need-fix 1
 end with do
-    | :use-value n -> n
+    | :use-value n -> if is-int n do n else 0 end
     | :skip        -> 99
 end) with k do
     | raise :need-fix n if n == 0 -> k.restart :use-value 0
@@ -2479,7 +2485,7 @@ record Phaser-Rec = { on-raise :: Int, on-restart :: Int }
 
 parse-port = (service, raw-port, env) -> do
     on-restart do
-        | :use-port replacement -> replacement
+        | :use-port replacement -> if is-int replacement do replacement else 0 end
     end
     match parse-int raw-port do
         | Ok n if n >= 1 and n <= 65535 -> n
@@ -2524,20 +2530,43 @@ sample-lines = [
 
 dev-result = do
     on-raise err do
-        | :invalid-port (Port-Err { env = "dev", .. }) -> err.restart :use-port 3000
-        | :invalid-port (Port-Err { env = "prod", .. }) -> err.restart :skip-row ()
-        | :malformed-line (Line-Err { line-no, .. }) if line-no > 1 -> err.restart :skip-row ()
-        | :malformed-line (Line-Err { line-no, raw }) -> Err "invalid header on line ${line-no}: ${raw}"
+        | :invalid-port info if is-record info -> match map-get "env" (record-to-map info) do
+            | Some "dev"  -> err.restart :use-port 3000
+            | Some "prod" -> err.restart :skip-row ()
+            | _           -> Err "invalid port"
+        end
+        | :malformed-line info if is-record info -> do
+            m = record-to-map info
+            match (map-get "line-no" m, map-get "raw" m) do
+                | (Some line-no, _) if is-int line-no and line-no > 1 -> err.restart :skip-row ()
+                | (Some line-no, Some raw) if is-int line-no and is-string raw -> Err "invalid header on line ${line-no}: ${raw}"
+                | _ -> Err "invalid header"
+            end
+        end
+        | :malformed-line _ -> Err "invalid header"
     end
     Ok (load-config sample-lines)
 end
 
 strict-result = do
     on-raise do
-        | :invalid-port (Port-Err { service, raw, env }) ->
-            Err "strict mode: ${env} service '${service}' has invalid port '${raw}'"
-        | :malformed-line (Line-Err { line-no, raw }) ->
-            Err "strict mode: malformed syntax on line ${line-no}: '${raw}'"
+        | :invalid-port info if is-record info -> do
+            m = record-to-map info
+            match (map-get "service" m, map-get "raw" m, map-get "env" m) do
+                | (Some service, Some raw, Some env) if is-string service and is-string raw and is-string env ->
+                    Err "strict mode: ${env} service '${service}' has invalid port '${raw}'"
+                | _ -> Err "strict mode: unknown error"
+            end
+        end
+        | :malformed-line info if is-record info -> do
+            m = record-to-map info
+            match (map-get "line-no" m, map-get "raw" m) do
+                | (Some line-no, Some raw) if is-int line-no and is-string raw ->
+                    Err "strict mode: malformed syntax on line ${line-no}: '${raw}'"
+                | _ -> Err "strict mode: unknown error"
+            end
+        end
+        | _ -> Err "strict mode: unknown error"
     end
     Ok (load-config sample-lines)
 end
@@ -2560,7 +2589,7 @@ stacked = do
         | :bad-input _ -> err.try-restart :use-value 42 0
     end
     on-restart do
-        | :use-value v -> v
+        | :use-value v -> if is-int v do v else 0 end
     end
     warn :deprecated "old"
     raise :bad-input "x"
@@ -2790,14 +2819,14 @@ restart-res = do
     on-raise err do
         | :bad-step n -> do
             steps := [..steps, "handler"]
-            err.try-restart :use-value (n * 10) (-1)
+            err.try-restart :use-value (if is-int n do n * 10 else -1 end) (-1)
         end
     end
     run-step = x -> do
         on-restart do
             | :use-value v -> do
                 steps := [..steps, "restarted"]
-                v
+                if is-int v do v else -1 end
             end
         end
         steps := [..steps, "before-raise"]
@@ -2813,8 +2842,11 @@ mut p-single :: Port = 80
 mut tag = "http"
 tuple-contract-res = do
     on-raise err do
-        | :std/contract-failed (Contract-Fail { contract, .. }) ->
-            err.try-restart :use-value (if contract == "Port" do 443 else 1 end) (0, "")
+        | :std/contract-failed info if is-record info ->
+            err.try-restart :use-value (match map-get "contract" (record-to-map info) do
+                | Some "Port" -> 443
+                | _           -> 1
+            end) (0, "")
     end
     (p-single, tag) := (99999, "https")
     (p-single, tag)
@@ -3091,7 +3123,7 @@ use net.{ Port, make, raw }
 
 parse-port :: String -> Int can raise :invalid-port = raw-str -> do
     on-restart do
-        | :use-value fallback -> fallback
+        | :use-value fallback -> if is-int fallback do fallback else -1 end
         | :skip               -> -1
     end
     match parse-int raw-str do

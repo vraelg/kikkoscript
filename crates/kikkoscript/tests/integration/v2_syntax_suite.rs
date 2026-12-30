@@ -259,11 +259,11 @@ b = Box { val = if false do 1 else "ok" end }
 seg = Range-Span { start = 2, end = 9 }
 seg-len = seg.end - seg.start
 
-; Opaque record contract succeeds on valid input, recovers via `:use-value` on invalid input
+; Opaque record contract succeeds on valid input, raises non-restartable `:std/contract-failed` on invalid input
 ok-port = vault.value (vault.bump (vault.make 8079))
 patched-port = do
     on-raise err do
-        | :std/contract-failed _ -> err.restart :use-value (vault.make 443)
+        | :std/contract-failed _ -> if err.has-restart :use-value do -1 else vault.value (vault.make 443) end
     end
     vault.value (vault.make 99999)
 end
@@ -756,7 +756,7 @@ fn v2_1_phase2_keyword_conditions_restarts_and_closed_title_kebab() {
 parse-port :: String -> Int can raise (:net/empty-port, :net/bad-port)
 parse-port = raw -> do
     on-restart do
-        | :use-value v -> v
+        | :use-value v -> if is-int v do v else -1 end
         | :skip        -> -1
     end
     if raw == "" do
@@ -787,7 +787,12 @@ r-patched = do
             has-sk = err.has-restart :skip
             has-no = err.has-restart :missing
             if has-uv and has-sk and not has-no and count err.restarts == 2 do
-                err.try-restart :use-value (if :raw info == Some "https" do 443 else 8080 end) 0
+                raw-opt = if is-map info do :raw info else None end
+                raw-val = match raw-opt do
+                    | Some s -> if is-string s do s else "" end
+                    | None   -> ""
+                end
+                err.try-restart :use-value (if raw-val == "https" do 443 else 8080 end) 0
             else
                 -99
             end
@@ -806,7 +811,7 @@ end
 ; 2. First-class `(:tag, payload)` forwarding & `as whole` aliasing
 forwarded = do
     on-raise do
-        | :app/deprecated msg -> "caught:" ~ msg
+        | :app/deprecated msg -> if is-string msg do "caught:" ~ msg else "caught:?" end
     end
     do
         on-warn do
@@ -820,17 +825,32 @@ end
 pair-alias = do
     on-raise do
         | (:db/timeout, info) as raw-pair -> do
-            (tag-k, _) = raw-pair
-            (tag-k == :db/timeout, :ms info)
+            tag-ok = match raw-pair do
+                | (tag-k, _) -> tag-k == :db/timeout
+                | _          -> false
+            end
+            ms-opt = if is-map info do
+                match :ms info do
+                    | Some n -> if is-int n do Some n else None end
+                    | None   -> None
+                end
+            else
+                None
+            end
+            (tag-ok, ms-opt)
         end
     end
     raise :db/timeout { :ms 250 }
 end
 
-; 3. Built-in `:std/*` conditions & `:use-value` restart
+; 3. Built-in `:std/*` conditions
 z-div = do
     on-raise do
-        | :std/zero-div info -> info.op
+        | :std/zero-div info if is-record info ->
+            match map-get "op" (record-to-map info) do
+                | Some op if is-string op -> op
+                | _                       -> ""
+            end
     end
     10 / 0
     "ok"
@@ -2754,8 +2774,15 @@ p6 = pure-slice 0 99 emoji == None
 
 ok-val = str-byte-slice 1 5 emoji == "🦀"
 caught-mid = do
-    on-raise err do
-        | :std/invalid-utf8-boundary info -> (info.start, info.end, info.byte-len)
+    on-raise do
+        | :std/invalid-utf8-boundary info if is-record info -> do
+            m = record-to-map info
+            match (map-get "start" m, map-get "end" m, map-get "byte-len" m) do
+                | (Some start, Some stop, Some byte-len) if is-int start and is-int stop and is-int byte-len ->
+                    (start, stop, byte-len)
+                | _ -> (0, 0, 0)
+            end
+        end
     end
     _ = str-byte-slice 1 3 emoji
     (0, 0, 0)
@@ -2901,15 +2928,19 @@ basic = (
     nth 19999 xs == 19999,
 )
 neg-msg = do
-    on-raise err do
-        | :std/index-out-of-bounds info -> info.message
+    on-raise do
+        | :std/index-out-of-bounds info if is-record info ->
+            match map-get "message" (record-to-map info) do
+                | Some message if is-string message -> message
+                | _                                 -> ""
+            end
     end
     _ = nth (-3) xs
     ""
 end
 oob-restarted = do
-    on-raise err do
-        | :std/index-out-of-bounds _ -> err.restart :use-value 777
+    on-raise do
+        | :std/index-out-of-bounds _ -> 777
     end
     nth 99999 xs
 end

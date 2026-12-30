@@ -2007,7 +2007,20 @@ impl TypeExpr {
                         ));
                     }
                     Frame::DivEffects { span, effs } => match val.item {
-                        TypeExpr::Function { arg, ret, .. } => {
+                        TypeExpr::Function {
+                            effects: Some(_), ..
+                        } => {
+                            return Err((
+                                "Duplicate effect clause `can ...` on the same function type (combine effects in one tuple, e.g. `can (Eff1, Eff2)`)"
+                                    .into(),
+                                span,
+                            ))
+                        }
+                        TypeExpr::Function {
+                            arg,
+                            ret,
+                            effects: None,
+                        } => {
                             ready = Some(Spanned::new(
                                 TypeExpr::Function {
                                     arg,

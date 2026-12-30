@@ -514,6 +514,9 @@ pub(super) fn freeze_replay_data(
                 return Arc::clone(existing);
             }
             let frozen_cell = UpvalueCell::new(None);
+            if cell.is_mutable() {
+                frozen_cell.mark_mutable();
+            }
             self.cells.insert(ptr, Arc::clone(&frozen_cell));
             self.tracked_upvalues.push(Arc::downgrade(&frozen_cell));
             if let Some(inner) = lock_unpoisoned(&cell.slot).clone() {
@@ -529,6 +532,9 @@ pub(super) fn freeze_replay_data(
             }
             let slot_vals: Vec<Option<Data>> = lock_unpoisoned(&grp.slots).clone();
             let frozen_grp = RecGroup::new(slot_vals.len());
+            if grp.is_mutable() {
+                frozen_grp.mark_mutable();
+            }
             self.groups.insert(ptr, Arc::clone(&frozen_grp));
             self.pending_groups
                 .push((Arc::clone(&frozen_grp), slot_vals));

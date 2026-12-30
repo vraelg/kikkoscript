@@ -107,7 +107,7 @@ std = mod do
         ;;; `std.concurrency.scope`. Returns a `Supervisor-Report` once all
         ;;; children complete cleanly or when the sliding-window restart
         ;;; intensity breaker trips (`intensity-exceeded = true`).
-        supervise :: Supervisor-Opts -> List[Child-Spec[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)]] -> Supervisor-Report[a] can (Condition, ..e)
+        supervise :: Supervisor-Opts -> List[Child-Spec[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Condition, Coop-Protocol, ..e), (not Never) -> () can (Condition, Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)]] -> Supervisor-Report[a] can (Condition, ..e)
         supervise = opts specs -> if is-empty specs do
             Supervisor-Report {
                 restarts = 0,
@@ -267,7 +267,7 @@ std = mod do
 
         ;;; Like `supervise`, but raises `:std/supervisor-intensity-exceeded` if
         ;;; the sliding-window restart limit is exceeded.
-        supervise-strict :: Supervisor-Opts -> List[Child-Spec[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Coop-Protocol, ..e), err -> () can (Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)]] -> Supervisor-Report[a] can (Condition, ..e)
+        supervise-strict :: Supervisor-Opts -> List[Child-Spec[Scope-Handle[(() -> () can (Condition, Coop-Protocol, ..e), () -> () can (Condition, Coop-Protocol, ..e), (not Never) -> () can (Condition, Coop-Protocol, ..e)) -> Int can (raise :std/scope-closed, raise :std/task-cancelled, Coop-Fork), () -> () can (Condition, Coop-Yield), Int -> () can (Condition, Coop-Wait), Int -> () can (Condition, Coop-Cancel), () -> Int can (Condition, Coop-Check), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), Int -> () can (Condition, Coop-Park, Coop-Wake), () -> () can (Condition, Coop-Check)] -> a can (Condition, Coop-Protocol, ..e)]] -> Supervisor-Report[a] can (Condition, ..e)
         supervise-strict = opts specs -> do
             report = supervise opts specs
             when (report.intensity-exceeded) do

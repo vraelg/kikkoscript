@@ -1438,7 +1438,7 @@ macro with-tmp = [expr] -> quote do
 end
 macro with-retry = [body] -> quote do
     restart $body with do
-        | :retry v -> v
+        | :retry v -> if is-int v do v else 0 end
     end
 end
 tmp = 100
@@ -1448,7 +1448,7 @@ b = handle do
         raise :fail 7
     end
 end with k do
-    | raise :fail n -> k.restart :retry (n * 6)
+    | raise :fail n -> k.restart :retry (if is-int n do n * 6 else 0 end)
 end
 (tmp, a, b)
 "#;

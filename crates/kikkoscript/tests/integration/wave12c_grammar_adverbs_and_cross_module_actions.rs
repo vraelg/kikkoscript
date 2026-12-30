@@ -5293,14 +5293,22 @@ r-poly-fn-contracts = do
         f :: Poly-Fn-Id[Int] = (n -> n)
         "stripped"
     end with k do
-        | raise :std/contract-failed (Contract-Fail { contract, .. }) -> contract
+        | raise :std/contract-failed info if is-record info ->
+            match map-get "contract" (record-to-map info) do
+                | Some contract if is-string contract -> contract
+                | _                                   -> ""
+            end
     end
 
     c2 = handle do
         g :: Poly-Fn-Lam[Int] = (n -> n)
         "stripped"
     end with k do
-        | raise :std/contract-failed (Contract-Fail { contract, .. }) -> contract
+        | raise :std/contract-failed info if is-record info ->
+            match map-get "contract" (record-to-map info) do
+                | Some contract if is-string contract -> contract
+                | _                                   -> ""
+            end
     end
 
     (c1, c2)

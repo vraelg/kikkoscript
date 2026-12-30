@@ -571,10 +571,13 @@ assert-eq (is-valid mini-spec { :port 80 }) true
 assert-eq (is-valid mini-spec { :port 80, :rogue 1 }) false
 
 recovered = do
-    on-raise err do
-        | (:std.spec/invalid, report) -> do
-            assert-eq report.spec :net/port
-            err.restart :use-value 8080
+    on-raise do
+        | (:std.spec/invalid, report) if is-record report -> do
+            match map-get "spec" (record-to-map report) do
+                | Some :net/port -> ()
+                | _              -> assert false "expected :net/port"
+            end
+            8080
         end
     end
     assert-valid port-spec (-9)

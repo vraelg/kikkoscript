@@ -42,7 +42,7 @@ Built-in conditions are signaled with `raise :ns/name payload` (backing first-cl
 | `:std/scope-aborted` | `Cond-Msg { message :: String }` | `std.concurrency.scope` sibling abort propagation | — |
 | `:std/task-cancelled` | `()` | Awaiting a cancelled task or dual-cancelled `race` | — |
 | `:std/queue-closed` | `Cond-Msg { message :: String }` | `q.send` on a closed bounded queue | — |
-| `:std.spec/invalid` | `Spec-Report { spec :: Keyword, value :: String, problems :: List[Spec-Problem] }` | `std.spec.assert-valid` on invalid values | `:use-value` |
+| `:std.spec/invalid` | `Spec-Report { spec :: Keyword, value :: String, problems :: List[Spec-Problem] }` | `std.spec.assert-valid` on invalid values | — |
 
 **Standard Restart Conventions**:
 - `:use-value replacement` — substitutes `replacement` at the signaling site without unwinding (`err.restart :use-value v`).
@@ -54,8 +54,11 @@ type Port = Int where n -> n >= 1 and n <= 65535
 
 recovered = do
     on-raise err do
-        | :std/contract-failed (Contract-Fail { contract, .. }) ->
-            err.try-restart :use-value (if contract == 'Port' do 8080 else 1 end) 0
+        | :std/contract-failed info if is-record info ->
+            err.try-restart :use-value (match map-get 'contract' (record-to-map info) do
+                | Some 'Port' -> 8080
+                | _           -> 1
+            end) 0
     end
     p :: Port = 99999
     p

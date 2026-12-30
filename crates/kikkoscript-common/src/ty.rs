@@ -1721,6 +1721,11 @@ pub struct Scheme {
     /// Quantified `RowVarId`s (effect or field rows) whose contents flow into
     /// a dynamically-typed escape sink.
     pub escape_sink_row_vars: Vec<RowVarId>,
+    /// Rigid `RowVarId`s narrowed from `is-record` on `Top` (`..record`
+    /// skolems) that must remain rigid `SkolemField`s and never degrade into
+    /// flexible `UnboundField`s across generalization, module interfaces, or
+    /// REPL turns.
+    pub dynamic_record_rows: Vec<RowVarId>,
     pub ty: Ty,
 }
 
@@ -1735,6 +1740,7 @@ impl Scheme {
             trait_bounds: Vec::new(),
             escape_sink_ty_vars: Vec::new(),
             escape_sink_row_vars: Vec::new(),
+            dynamic_record_rows: Vec::new(),
             ty,
         }
     }
@@ -3197,6 +3203,7 @@ mod tests {
             trait_bounds: Vec::new(),
             escape_sink_ty_vars: Vec::new(),
             escape_sink_row_vars: Vec::new(),
+            dynamic_record_rows: Vec::new(),
             ty: Ty::Function {
                 arg: Box::new(Ty::Var(TyVarId(0))),
                 ret: Box::new(Ty::Var(TyVarId(0))),

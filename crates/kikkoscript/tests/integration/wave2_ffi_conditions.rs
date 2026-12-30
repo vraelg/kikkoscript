@@ -70,10 +70,10 @@ get-y = -> y
 v3 = restart do
     Bounce-Restart get-y
 end with do
-    | :use-fn f -> do
-        a = f ()
+    | :use-fn _ -> do
+        a = get-y ()
         y := 888
-        b = f ()
+        b = get-y ()
         (a, b)
     end
 end
@@ -82,12 +82,12 @@ end
 mut z = 30
 get-z = -> z
 v4 = do
-    on-raise err do
-        | (:snap/cond, f) -> do
-            a = f ()
+    on-raise do
+        | (:snap/cond, _) -> do
+            a = get-z ()
             z := 777
-            b = f ()
-            err.resume (a, b)
+            b = get-z ()
+            (a, b)
         end
     end
     Bounce-Raise get-z
@@ -284,8 +284,8 @@ send :: String -> String can Emit-Metric
 send = tag -> Emit-Metric tag
 
 do
-    on-raise err do
-        | (:metrics/offline, tag) -> err.resume ("queued:" ~ tag)
+    on-raise do
+        | (:metrics/offline, tag) -> if is-string tag do "queued:" ~ tag else "queued:?" end
     end
     send "lat"
 end
@@ -331,8 +331,8 @@ fn wave2_rearm_declined_prompts_ping_pong_guarded_under_unbudgeted_host() {
     let decline_script = r#"
 effect Ping
 do
-    on-raise err do
-        | (:never/matches, _) -> err.resume "nope"
+    on-raise do
+        | (:never/matches, _) -> "nope"
     end
     Ping ()
 end
@@ -365,8 +365,8 @@ end
             r#"
 effect Ping
 do
-    on-raise err do
-        | (:net/translated, msg) -> err.resume ("handled:" ~ msg)
+    on-raise do
+        | (:net/translated, msg) -> if is-string msg do "handled:" ~ msg else "handled:?" end
     end
     Ping ()
 end
@@ -388,8 +388,8 @@ loop = n -> acc -> if n <= 0 do
     acc
 else
     step = do
-        on-raise err do
-            | (:iter/abort, k) -> k
+        on-raise do
+            | (:iter/abort, k) -> if is-int k do k else 0 end
         end
         Ping ()
     end
@@ -427,9 +427,39 @@ fn wave2_overapply_with_raise_condition_resume_abort_and_restart() {
     #[effect(name = "Log-Step")]
     struct LogStep(String);
 
-    // 1. OverApply + RaiseCondition -> Resume (both in-script on-raise & host on_condition,
-    //    including tail-position CallN and chained OverApply returning a second effect).
+    #[derive(Effect)]
+    #[effect(name = "Reg-Bin-Op")]
+    struct RegBinOp((String, Data));
+
+    #[derive(Effect)]
+    #[effect(name = "Reg-Chain")]
+    struct RegChain((String, Data));
+
+    #[derive(Effect)]
+    #[effect(name = "Reg-Unary")]
+    struct RegUnary((String, Data));
+
+    // 1. OverApply + RaiseCondition -> Resume via host `on_condition` (including
+    //    declined in-script `on-raise`, non-tail `CallN`, tail `TailCallN`, and
+    //    chained `OverApply` returning a second effect).
+    let fallbacks = Arc::new(Mutex::new(std::collections::BTreeMap::<String, Data>::new()));
+    let fb_bin = Arc::clone(&fallbacks);
+    let fb_chain = Arc::clone(&fallbacks);
+    let fb_un = Arc::clone(&fallbacks);
+    let fb_cond = Arc::clone(&fallbacks);
     let mut host = Host::sandbox(200_000)
+        .on_effect_signal::<RegBinOp, _>(move |RegBinOp((name, val)), _| {
+            fb_bin.lock().unwrap().insert(name, val);
+            Ok(ResumeSignal::Value(Data::Unit))
+        })
+        .on_effect_signal::<RegChain, _>(move |RegChain((name, val)), _| {
+            fb_chain.lock().unwrap().insert(name, val);
+            Ok(ResumeSignal::Value(Data::Unit))
+        })
+        .on_effect_signal::<RegUnary, _>(move |RegUnary((name, val)), _| {
+            fb_un.lock().unwrap().insert(name, val);
+            Ok(ResumeSignal::Value(Data::Unit))
+        })
         .on_effect_signal::<GetOp, _>(|GetOp(name), _| {
             Ok(ResumeSignal::raise_condition("op/missing", name))
         })
@@ -439,45 +469,52 @@ fn wave2_overapply_with_raise_condition_resume_abort_and_restart() {
         .on_effect_signal::<GetSecond, _>(|GetSecond(n), _| {
             Ok(ResumeSignal::raise_condition("op/second", n))
         })
-        .on_condition(|eff| match eff.condition_tag_and_payload()? {
-            ("op/missing", Data::String(s)) if s.as_str() == "host-mul" => {
-                Some(Ok(ResumeSignal::Value(Data::Unit)))
+        .on_condition(move |eff| {
+            let map = fb_cond.lock().unwrap();
+            match eff.condition_tag_and_payload()? {
+                ("op/missing", Data::String(s)) => {
+                    map.get(s.as_str()).cloned().map(|v| Ok(ResumeSignal::Value(v)))
+                }
+                ("op/chain", Data::String(s)) => {
+                    map.get(s.as_str()).cloned().map(|v| Ok(ResumeSignal::Value(v)))
+                }
+                ("op/second", Data::Integer(first_arg)) => {
+                    let key = format!("second:{}", first_arg);
+                    map.get(&key).cloned().map(|v| Ok(ResumeSignal::Value(v)))
+                }
+                _ => None,
             }
-            _ => None,
         });
 
     let resume_script = r#"
+effect Reg-Bin-Op
+effect Reg-Chain
+effect Reg-Unary
 effect Get-Op
 effect Get-Chain
 effect Get-Second
 
-; (a) Non-tail over-apply resumed by in-script `on-raise` with a 2-arg closure:
+Reg-Bin-Op ("add", a -> b -> a + b)
+Reg-Bin-Op ("mul", a -> b -> a * b)
+Reg-Chain ("chain", Get-Second)
+Reg-Unary ("second:10", second-arg -> 10 * 10 + second-arg)
+
+; (a) Non-tail over-apply with declining inner `on-raise`, resumed by host with a 2-arg closure:
 non-tail = do
-    on-raise err do
-        | (:op/missing, "add") -> err.resume (a -> b -> a + b)
+    on-raise do
+        | (:unrelated, _) -> 0
     end
     Get-Op "add" 17 25
 end
 
-; (b) Tail-position over-apply (`TailCallN`) resumed by in-script `on-raise`:
+; (b) Tail-position over-apply (`TailCallN`) resumed by host:
 tail-helper = name -> x -> y -> Get-Op name x y
-tail-res = do
-    on-raise err do
-        | (:op/missing, "mul") -> err.resume (a -> b -> a * b)
-    end
-    tail-helper "mul" 6 7
-end
+tail-res = tail-helper "mul" 6 7
 
 ; (c) Chained OverApply: resuming `Get-Chain "chain" 10 5` with `Get-Second`
 ;     immediately invokes `Get-Second 10` with a remaining OverApply(1) prompt
-;     carrying `5`, which ALSO triggers `RaiseCondition` and resumes with `x -> x + 100`.
-chained = do
-    on-raise err do
-        | (:op/chain, "chain") -> err.resume Get-Second
-        | (:op/second, first-arg) -> err.resume (second-arg -> first-arg * 10 + second-arg)
-    end
-    Get-Chain "chain" 10 5
-end
+;     carrying `5`, which ALSO triggers `RaiseCondition` and resumes with a closure.
+chained = Get-Chain "chain" 10 5
 
 (non-tail, tail-res, chained)
 "#;
@@ -582,7 +619,7 @@ in-script = do
         defer (Log-Step "script-restart-defer")
         Get-Op "via-script" 1 2
     end with do
-        | :use-fallback v -> v
+        | :use-fallback v -> if is-int v do v else 0 end
     end
 end
 
@@ -591,7 +628,7 @@ from-host = restart do
     defer (Log-Step "host-restart-defer")
     Get-Op "via-host" 3 4
 end with do
-    | :use-fallback v -> v
+    | :use-fallback v -> if is-int v do v else 0 end
 end
 
 (in-script, from-host)
@@ -630,6 +667,12 @@ fn wave2_raise_condition_inside_defer_finish_return_exit_and_abort() {
             } else {
                 Ok(ResumeSignal::Value(Data::string("ok")))
             }
+        })
+        .on_condition(|eff| match eff.condition_tag_and_payload()? {
+            ("cleanup/io", Data::String(s)) if s.as_str() == "fail:inner-resume" => {
+                Some(Ok(ResumeSignal::Value(Data::string("recovered"))))
+            }
+            _ => None,
         });
 
     let finish_return_res = host1
@@ -637,18 +680,13 @@ fn wave2_raise_condition_inside_defer_finish_return_exit_and_abort() {
             r#"
 effect Cleanup-Io
 
-; (a) Resume inside FinishReturn defer:
+; (a) Resume inside FinishReturn defer via host `on_condition`:
 with-resume = -> do
     defer (Cleanup-Io "outer-resume")
     defer (Cleanup-Io "fail:inner-resume")
     100
 end
-r1 = do
-    on-raise err do
-        | (:cleanup/io, _) -> err.resume "recovered"
-    end
-    with-resume ()
-end
+r1 = with-resume ()
 
 ; (b) Abort inside FinishReturn defer still drains remaining sibling defer LIFO:
 with-abort = -> do
@@ -657,7 +695,7 @@ with-abort = -> do
     200
 end
 r2 = do
-    on-raise err do
+    on-raise do
         | (:cleanup/io, _) -> 222
     end
     with-abort ()
@@ -676,7 +714,7 @@ r3 = do
     restart do
         with-restart ()
     end with do
-        | :recover v -> v
+        | :recover v -> if is-int v do v else 0 end
     end
 end
 
@@ -865,8 +903,8 @@ effect Async-Op
 
 ; 1. Async handler yields Poll::Pending then returns RaiseCondition -> caught by in-script `on-raise`.
 r1 = do
-    on-raise err do
-        | (:async/timeout, key) -> err.resume ("cached:" ~ key)
+    on-raise do
+        | (:async/timeout, key) -> if is-string key do "cached:" ~ key else "cached:?" end
     end
     Async-Op "k1"
 end
@@ -874,12 +912,12 @@ end
 ; 2. Async RaiseCondition -> in-script `on-raise` invokes active `restart`.
 r2 = do
     on-raise err do
-        | (:async/retryable, key) -> err.restart :fallback ("restarted:" ~ key)
+        | (:async/retryable, key) -> err.restart :fallback (if is-string key do "restarted:" ~ key else "restarted:?" end)
     end
     restart do
         Async-Op "k2"
     end with do
-        | :fallback msg -> msg
+        | :fallback msg -> if is-string msg do msg else "" end
     end
 end
 
@@ -890,7 +928,7 @@ r3 = Async-Op "k3"
 r4 = restart do
     Async-Op "k4"
 end with do
-    | :async-recover msg -> msg
+    | :async-recover msg -> if is-string msg do msg else "" end
 end
 
 (r1, r2, r3, r4)

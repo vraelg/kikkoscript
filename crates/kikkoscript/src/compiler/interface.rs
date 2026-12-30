@@ -74,7 +74,7 @@ pub(crate) fn is_reserved_compiler_ident(name: &str) -> bool {
 
 /// Format / compiler schema tag mixed into every [`ModuleId`] digest so format
 /// or calling-convention changes invalidate cached interfaces automatically.
-const MODULE_ID_SCHEMA_TAG: &[u8] = b"kikkoscript-module-interface-v3";
+const MODULE_ID_SCHEMA_TAG: &[u8] = b"kikkoscript-module-interface-v4";
 
 /// Static per-rule schemas for a single declared grammar (`rule_name -> RuleSchema`),
 /// shared via [`Arc`] for O(1) structural sharing across modules, parser aliases,
@@ -760,6 +760,10 @@ pub struct ModuleInterface {
     pub(crate) free_escape_sink_ty_vars: BTreeSet<TyVarId>,
     /// Unquantified module-shared free row variables flowing into escape sinks.
     pub(crate) free_escape_sink_row_vars: BTreeSet<RowVarId>,
+    /// Rigid `..record` dynamic record row variables narrowed by `is-record` on
+    /// `Top` that appear free in exported schemes and must be re-imported as
+    /// `SkolemField`s rather than `UnboundField`s.
+    pub(crate) free_dynamic_record_rows: BTreeSet<RowVarId>,
     /// Exported top-level / `@pub` types (opaque types already `sealed: true`
     /// when compiled as a file/`@pub` module).
     pub(crate) type_exports: BTreeMap<String, (PortableTypeDef, Vec<(String, String)>)>,
@@ -794,6 +798,15 @@ pub struct ModuleInterface {
     /// `true` iff initializing this module has zero top-level `mut` bindings,
     /// zero top-level `effect` declarations, and zero effectful top-level calls.
     pub is_pure_init: bool,
+    /// `true` iff initializing this module (or any transitive submodule)
+    /// allocates a module-level `mut` binding directly or executes a call or
+    /// effectful expression at module initialization while this module or any
+    /// transitive dependency exposes an escaping `mut` factory.
+    pub has_module_init_mut: bool,
+    /// `true` iff this module (or any transitive dependency or nested
+    /// submodule) defines a lambda whose allocated `mut` binding can escape
+    /// via a nested lambda, inline module, or continuation handle.
+    pub has_escaping_mut_factory: bool,
     /// `true` iff this module originated from authenticated built-in prelude / `std.*`.
     pub is_builtin_std: bool,
 }
@@ -814,6 +827,7 @@ impl ModuleInterface {
             free_lacks_rows: BTreeMap::new(),
             free_escape_sink_ty_vars: BTreeSet::new(),
             free_escape_sink_row_vars: BTreeSet::new(),
+            free_dynamic_record_rows: BTreeSet::new(),
             type_exports: BTreeMap::new(),
             trait_exports: PortableTraitExports::default(),
             internal_contract_defs: BTreeMap::new(),
@@ -825,6 +839,8 @@ impl ModuleInterface {
             grammar_schemas: BTreeMap::new(),
             elab_summary: ElabNamesSummary::default(),
             is_pure_init: true,
+            has_module_init_mut: false,
+            has_escaping_mut_factory: false,
             is_builtin_std,
         }
     }

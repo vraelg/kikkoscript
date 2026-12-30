@@ -3034,7 +3034,7 @@ ops = [
         );
         assert!(
             conc1.contains(
-                "            type Coop-Step[t, e] =\n                | Coop-Step-Done\n                | Coop-Step-Aborted\n                | Coop-Step-Fail e\n"
+                "            type Coop-Step[t, e, ks, kf] =\n                | Coop-Step-Done\n                | Coop-Step-Aborted\n                | Coop-Step-Fail e\n"
             ),
             "Coop-Step variants inside scope-core must align cleanly"
         );

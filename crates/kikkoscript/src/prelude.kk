@@ -920,56 +920,41 @@ sum = nums -> reduce add zero nums
 ;;; Multiplies all elements of `nums` (`Arith[a] => List[a] -> a`, returning `one` on `[]`).
 product = nums -> reduce mul one nums
 
-;; --- Condition-First Partial Accessors (with Named Restarts) -----------------
+;; --- Condition-First Partial Accessors ---------------------------------------
 
-;;; Returns the first element of `coll`, raising `:std/empty-list` with `:use-value` restart if empty.
-first = coll -> do
-    on-restart do
-        | :use-value value -> value
-    end
-    match coll do
-        | [item, .._] -> item
-        | [] -> raise :std/empty-list (Op-Cond {
-            op = "first",
-            message = "Cannot take `first` of an empty list",
-        })
-    end
+;;; Returns the first element of `coll`, raising `:std/empty-list` if empty.
+first = coll -> match coll do
+    | [item, .._] -> item
+    | [] -> raise :std/empty-list (Op-Cond {
+        op = "first",
+        message = "Cannot take `first` of an empty list",
+    })
 end
 
-;;; Returns all elements of `coll` after the first, raising `:std/empty-list` with `:use-value` restart if empty.
-rest = coll -> do
-    on-restart do
-        | :use-value value -> value
-    end
-    match coll do
-        | [_, ..tail-items] -> tail-items
-        | [] -> raise :std/empty-list (Op-Cond {
-            op = "rest",
-            message = "Cannot take `rest` of an empty list",
-        })
-    end
+;;; Returns all elements of `coll` after the first, raising `:std/empty-list` if empty.
+rest = coll -> match coll do
+    | [_, ..tail-items] -> tail-items
+    | [] -> raise :std/empty-list (Op-Cond {
+        op = "rest",
+        message = "Cannot take `rest` of an empty list",
+    })
 end
 
 ;;; Returns the 0-based `index`-th element of `coll` in O(1), raising
-;;; `:std/index-out-of-bounds` with a `:use-value` restart when out of bounds
-;;; (prefer pure total `list-get` for `Option[a]` lookup congruent with `map-get` and `str-at`).
-nth = index coll -> do
-    on-restart do
-        | :use-value value -> value
-    end
-    if index < 0 do
-        raise :std/index-out-of-bounds (Index-Cond {
+;;; `:std/index-out-of-bounds` when out of bounds (prefer pure total `list-get`
+;;; for `Option[a]` lookup congruent with `map-get` and `str-at`).
+nth = index coll -> if index < 0 do
+    raise :std/index-out-of-bounds (Index-Cond {
+        index = index,
+        message = "List index cannot be negative",
+    })
+else
+    match list-get index coll do
+        | Some item -> item
+        | None -> raise :std/index-out-of-bounds (Index-Cond {
             index = index,
-            message = "List index cannot be negative",
+            message = "List index out of bounds",
         })
-    else
-        match list-get index coll do
-            | Some item -> item
-            | None -> raise :std/index-out-of-bounds (Index-Cond {
-                index = index,
-                message = "List index out of bounds",
-            })
-        end
     end
 end
 
@@ -1017,31 +1002,21 @@ ok-or = err opt -> match opt do
     | None -> Err err
 end
 
-;;; Unwraps `Some`, raising `:std/unwrap-none` with `:use-value` restart on `None`.
-option-unwrap = opt -> do
-    on-restart do
-        | :use-value replacement -> replacement
-    end
-    match opt do
-        | Some inner -> inner
-        | None -> raise :std/unwrap-none (Cond-Msg {
-            message = "Called `option-unwrap` on `None`",
-        })
-    end
+;;; Unwraps `Some`, raising `:std/unwrap-none` on `None`.
+option-unwrap = opt -> match opt do
+    | Some inner -> inner
+    | None -> raise :std/unwrap-none (Cond-Msg {
+        message = "Called `option-unwrap` on `None`",
+    })
 end
 
-;;; Unwraps `Ok`, raising `:std/unwrap-err` with `:use-value` restart on `Err`.
-ok-unwrap = res -> do
-    on-restart do
-        | :use-value replacement -> replacement
-    end
-    match res do
-        | Ok inner -> inner
-        | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
-            error = reason,
-            message = "Called `ok-unwrap` on `Err`",
-        })
-    end
+;;; Unwraps `Ok`, raising `:std/unwrap-err` on `Err`.
+ok-unwrap = res -> match res do
+    | Ok inner -> inner
+    | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
+        error = reason,
+        message = "Called `ok-unwrap` on `Err`",
+    })
 end
 
 ;;; Intersection-typed unwrap with fallback across both `Option[a]` and `Result[a, e]`.
@@ -1051,22 +1026,17 @@ unwrap-or = fallback value -> match value do
     | None | Err _ -> fallback
 end
 
-;;; Intersection-typed unwrap across `Option[a]` and `Result[a, e]` with `:use-value` restart.
+;;; Intersection-typed unwrap across `Option[a]` and `Result[a, e]`.
 unwrap :: ([&] (Option[a] -> a can raise :std/unwrap-none) (Result[a, e] -> a can raise :std/unwrap-err))
-unwrap = value -> do
-    on-restart do
-        | :use-value replacement -> replacement
-    end
-    match value do
-        | Some inner | Ok inner -> inner
-        | None -> raise :std/unwrap-none (Cond-Msg {
-            message = "Called `unwrap` on `None`",
-        })
-        | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
-            error = reason,
-            message = "Called `unwrap` on `Err`",
-        })
-    end
+unwrap = value -> match value do
+    | Some inner | Ok inner -> inner
+    | None -> raise :std/unwrap-none (Cond-Msg {
+        message = "Called `unwrap` on `None`",
+    })
+    | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
+        error = reason,
+        message = "Called `unwrap` on `Err`",
+    })
 end
 
 ;;; Maps `transform` over the payload of `Some`, preserving `None`.
@@ -1423,7 +1393,16 @@ str-is-empty = text -> str-byte-len text == 0
 ;;; For total non-raising slicing, use `str-byte-slice-opt`.
 str-byte-slice = start stop text -> do
     on-restart do
-        | :use-value replacement -> replacement
+        | :use-value replacement -> if is-string replacement do
+            replacement
+        else
+            raise :std/invalid-utf8-boundary (Byte-Slice-Cond {
+                start = start,
+                end = stop,
+                byte-len = str-byte-len text,
+                message = "`:use-value` restart for `str-byte-slice` requires a `String` replacement",
+            })
+        end
     end
     match str-byte-slice-opt start stop text do
         | Some sliced -> sliced

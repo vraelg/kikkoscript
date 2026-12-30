@@ -362,7 +362,7 @@ warn :policy/bridge-version toml.version
 
 secret = do
     on-restart do
-        | :use-fallback v -> v
+        | :use-fallback v -> if is-string v do v else "" end
     end
     Fetch-Secret ref-uri
 end

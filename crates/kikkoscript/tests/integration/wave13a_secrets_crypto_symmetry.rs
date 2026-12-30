@@ -789,7 +789,7 @@ from-restart = () -> handle do
     end with do
         | :recover n -> do
             opaque record Restart-Sec = { n :: Int }
-            v = Restart-Sec { n = n }
+            v = Restart-Sec { n = if is-int n do n else 0 end }
             (inspect v, v)
         end
     end

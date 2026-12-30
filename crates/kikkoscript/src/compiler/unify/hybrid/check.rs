@@ -346,6 +346,7 @@ impl Unifier {
             ContractDef(UniqueSymbol),
             ContractAscribe(crate::common::SpanKey),
             ContractAssign(crate::common::SpanKey),
+            ContractCompoundAssign(crate::common::SpanKey),
             ContractCtorArg(crate::common::SpanKey),
             ContractCtorFn(crate::common::SpanKey),
             ContractReturn(crate::common::SpanKey),
@@ -447,6 +448,12 @@ impl Unifier {
             self.scopes
                 .mut_sym_contracts
                 .rollback_to_mark(mark.mut_contracts_trail_len);
+            self.scopes
+                .pending_forward_mut_decls
+                .rollback_to_mark(mark.pending_forward_mut_trail_len);
+            self.scopes
+                .uninitialized_forward_syms
+                .rollback_to_mark(mark.uninit_forward_syms_trail_len);
             self.pop_ann_scope();
             self.trackers.intersection_arm_ctx = prev_ctx;
             let arm_res = match arm_res {
@@ -651,8 +658,9 @@ impl Unifier {
                                 key,
                             ));
                         }
-                        let fmt_checks = |checks: &[(String, super::super::DictAccess)]| {
-                            let names: Vec<&str> = checks.iter().map(|(n, _)| n.as_str()).collect();
+                        let fmt_checks = |checks: &[super::super::ContractCheck]| {
+                            let names: Vec<&str> =
+                                checks.iter().map(|c| c.name.as_str()).collect();
                             (
                                 format!("{:?}", checks),
                                 format!("contract check(s) [{}]", names.join(", ")),
@@ -665,6 +673,20 @@ impl Unifier {
                         for (sk, checks) in &arm_sites.contract_assign_sites {
                             let (ck, cd) = fmt_checks(checks);
                             site_entries.push((InterElabSiteKey::ContractAssign(*sk), ck, cd));
+                        }
+                        for (sk, entries) in &arm_sites.contract_compound_assign_sites {
+                            let mut parts_k = Vec::with_capacity(entries.len());
+                            let mut parts_d = Vec::with_capacity(entries.len());
+                            for (sym, checks) in entries {
+                                let (ck, cd) = fmt_checks(checks);
+                                parts_k.push(format!("{:?}:{}", sym, ck));
+                                parts_d.push(cd);
+                            }
+                            site_entries.push((
+                                InterElabSiteKey::ContractCompoundAssign(*sk),
+                                parts_k.join(";"),
+                                format!("compound {}", parts_d.join(", ")),
+                            ));
                         }
                         for (sk, checks) in &arm_sites.contract_ctor_arg_sites {
                             let (ck, cd) = fmt_checks(checks);
@@ -876,7 +898,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let mut bound = Vec::new();
         self.bind_pattern(arg, exp_arg, &mut bound, false)?;
-        self.attach_pattern_typed_contracts(arg, exp_eff)?;
+        self.attach_pattern_typed_contracts(arg, &bound, exp_eff)?;
         for (sym, ty) in bound {
             let boxed = self.box_mono_ty(ty);
             self.scopes.env.insert(sym, Scheme::mono(boxed));
@@ -929,7 +951,7 @@ impl Unifier {
             self.pop_ann_scope();
             return Err(err);
         }
-        if let Err(err) = self.attach_pattern_typed_contracts(arg, exp_eff) {
+        if let Err(err) = self.attach_pattern_typed_contracts(arg, &bound, exp_eff) {
             self.pop_ann_scope();
             return Err(err);
         }
@@ -1076,6 +1098,10 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<(), Syntax> {
+        // Infer `base` before checking updated `fields` to match
+        // `infer_record_update`, `check_expr_nominal_record_update`,
+        // and `is_non_expansive_inner` typechecking order.
+        let base_ty = self.infer(base, eff)?;
         let (exp_fields, exp_tail) = self.flatten_field_row(row);
         let mut overridden = HashSet::new();
         let mut extra_fields: BTreeMap<String, Ty> = BTreeMap::new();
@@ -1097,7 +1123,6 @@ impl Unifier {
                 ));
             }
         }
-        let base_ty = self.infer(base, eff)?;
         let (base_fields, base_tail) =
             self.extract_structural_record_fields(&base_ty, &base.span)?;
         let mut missing_from_base = BTreeMap::new();
@@ -1284,7 +1309,8 @@ impl Unifier {
                     }
                 }
                 if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
-                    let checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
+                    let mut checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
+                    self.sanitize_contract_checks_for_ty(&mut checks, &payload_exp);
                     if !checks.is_empty() {
                         self.add_effect_tag(eff, crate::common::EffectTag::condition(), &arg.span)?;
                         self.traits
@@ -1472,14 +1498,7 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let ann_ty = self.resolve_type_expr(ty_expr)?;
-        let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
-        if !checks.is_empty() {
-            self.add_effect_tag(eff, crate::common::EffectTag::condition(), &ty_expr.span)?;
-            self.traits
-                .trait_plan
-                .contract_ascribe_sites
-                .insert(span.key(), checks);
-        }
+        let mut checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
         let prev_spans = self.trackers.pending_inter_arm_spans.take();
         if let TypeExpr::Intersection(arm_exprs) = &ty_expr.item {
             self.trackers.pending_inter_arm_spans =
@@ -1488,7 +1507,16 @@ impl Unifier {
         let check_res = self.check_expr(inner, &ann_ty, eff);
         self.trackers.pending_inter_arm_spans = prev_spans;
         check_res?;
-        self.check_subtype(&ann_ty, exp, &ty_expr.span)
+        self.check_subtype(&ann_ty, exp, &ty_expr.span)?;
+        self.sanitize_contract_checks_for_ty(&mut checks, &ann_ty);
+        if !checks.is_empty() {
+            self.add_effect_tag(eff, crate::common::EffectTag::condition(), &ty_expr.span)?;
+            self.traits
+                .trait_plan
+                .contract_ascribe_sites
+                .insert(span.key(), checks);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -1615,7 +1643,9 @@ impl Unifier {
                 let rt = self.refine_expr_ty_shallow(right, eff)?;
                 let w_lt = self.widen_singleton_or_refinement_metered(&lt, &expr.span)?;
                 let w_rt = self.widen_singleton_or_refinement_metered(&rt, &expr.span)?;
-                self.unify(&w_lt, &w_rt, &expr.span)?;
+                if !(self.is_top_ty(&w_lt) || self.is_top_ty(&w_rt)) {
+                    self.unify(&w_lt, &w_rt, &expr.span)?;
+                }
                 let r_lt = self.resolve_ty_metered_subtype(&lt, &expr.span)?;
                 let r_rt = self.resolve_ty_metered_subtype(&rt, &expr.span)?;
                 let is_eq = matches!(op, BinOp::Equal);

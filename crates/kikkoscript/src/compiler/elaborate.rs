@@ -538,13 +538,15 @@ pub(crate) fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<Un
 /// ```
 fn build_contract_check_stmt(
     val_sym: UniqueSymbol,
-    contract_name: &str,
-    check_access: &DictAccess,
-    recheck_prefix: &[(String, DictAccess)],
+    check_idx: usize,
+    all_checks: &[crate::compiler::unify::ContractCheck],
     next_sym: &mut usize,
     span: &Span,
 ) -> Spanned<SST> {
-    let check_fn = build_access_sst(check_access, span);
+    let check = &all_checks[check_idx];
+    let recheck_prefix = &all_checks[..=check_idx];
+    let contract_name = check.name.as_str();
+    let check_fn = build_access_sst(&check.access, span);
     let cond = Spanned::new(
         SST::Base(Base::call(
             check_fn,
@@ -582,28 +584,99 @@ fn build_contract_check_stmt(
     );
     let raise_body = Spanned::new(SST::Base(Base::Raise(Box::new(cond_val))), span.clone());
 
-    let name_sym = alloc_sym(next_sym);
-    let arg_sym = alloc_sym(next_sym);
-    let fixed_sym = alloc_sym(next_sym);
+    // Only emit a `:use-value` restart when EVERY contract in the entire
+    // `all_checks` chain (before, at, and after `check_idx`) shares the exact
+    // same runtime-verifiable ground scalar kind (`Int`, `Float`, `Rat`, `Bool`,
+    // `String`, `Keyword`, `Bytes`, `()`). If any contract in the chain has
+    // `scalar_kind == None` or a differing scalar kind, emit a direct
+    // non-restartable `raise` for every check in the chain so `:use-value`
+    // cannot smuggle an unverified closure, record, unsealed opaque value, or
+    // out-of-domain scalar.
+    let restart_scalar_kind = all_checks
+        .first()
+        .and_then(|c| c.scalar_kind)
+        .filter(|&k| all_checks.iter().all(|req| req.scalar_kind == Some(k)));
+    let else_branch = if let Some(scalar_kind) = restart_scalar_kind {
+        let name_sym = alloc_sym(next_sym);
+        let arg_sym = alloc_sym(next_sym);
+        let fixed_sym = alloc_sym(next_sym);
 
-    // Re-verify the entire contract prefix `recheck_prefix` (base contracts
-    // through this contract) so `:use-value` cannot bypass an earlier base
-    // `where` predicate in a nested contract chain like `type Pos-Even = Even where ...`.
-    let mut verified_fixed = Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone());
-    for (req_name, req_access) in recheck_prefix.iter().rev() {
-        let recheck_cond = Spanned::new(
+        // Re-verify the entire contract prefix `recheck_prefix` (base contracts
+        // through this contract) so `:use-value` cannot bypass an earlier base
+        // `where` predicate in a nested contract chain like `type Pos-Even = Even where ...`.
+        let mut verified_fixed = Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone());
+        for req in recheck_prefix.iter().rev() {
+            let recheck_cond = Spanned::new(
+                SST::Base(Base::call(
+                    build_access_sst(&req.access, span),
+                    Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
+                )),
+                span.clone(),
+            );
+            let reject_rec = Spanned::new(
+                SST::Base(Base::Record(vec![
+                    (
+                        "contract".to_string(),
+                        Spanned::new(
+                            SST::Base(Base::Lit(Lit::String(req.name.clone()))),
+                            span.clone(),
+                        ),
+                    ),
+                    (
+                        "value".to_string(),
+                        Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
+                    ),
+                    (
+                        "message".to_string(),
+                        Spanned::new(
+                            SST::Base(Base::Lit(Lit::String(format!(
+                                "Contract `:use-value` replacement failed `{}`",
+                                req.name
+                            )))),
+                            span.clone(),
+                        ),
+                    ),
+                ])),
+                span.clone(),
+            );
+            let reject_cond_val = Spanned::new(
+                SST::Base(Base::Tuple(vec![
+                    Spanned::new(
+                        SST::Base(Base::Lit(Lit::Keyword("std/contract-failed".to_string()))),
+                        span.clone(),
+                    ),
+                    reject_rec,
+                ])),
+                span.clone(),
+            );
+            verified_fixed = Spanned::new(
+                SST::Base(Base::if_expr(
+                    recheck_cond,
+                    verified_fixed,
+                    Spanned::new(SST::Base(Base::Raise(Box::new(reject_cond_val))), span.clone()),
+                )),
+                span.clone(),
+            );
+        }
+
+        // Guard the replacement's ground runtime type BEFORE running any contract
+        // predicate on `__fixed` so wrong-type payloads fail closed cleanly.
+        let type_cond = Spanned::new(
             SST::Base(Base::call(
-                build_access_sst(req_access, span),
+                Spanned::new(
+                    SST::Base(Base::Builtin(scalar_kind.predicate_builtin())),
+                    span.clone(),
+                ),
                 Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
             )),
             span.clone(),
         );
-        let reject_rec = Spanned::new(
+        let type_reject_rec = Spanned::new(
             SST::Base(Base::Record(vec![
                 (
                     "contract".to_string(),
                     Spanned::new(
-                        SST::Base(Base::Lit(Lit::String(req_name.clone()))),
+                        SST::Base(Base::Lit(Lit::String(contract_name.to_string()))),
                         span.clone(),
                     ),
                 ),
@@ -615,8 +688,8 @@ fn build_contract_check_stmt(
                     "message".to_string(),
                     Spanned::new(
                         SST::Base(Base::Lit(Lit::String(format!(
-                            "Contract `:use-value` replacement failed `{}`",
-                            req_name
+                            "Contract `:use-value` replacement has wrong runtime type for `{}`",
+                            contract_name
                         )))),
                         span.clone(),
                     ),
@@ -624,44 +697,46 @@ fn build_contract_check_stmt(
             ])),
             span.clone(),
         );
-        let reject_cond_val = Spanned::new(
+        let type_reject_val = Spanned::new(
             SST::Base(Base::Tuple(vec![
                 Spanned::new(
                     SST::Base(Base::Lit(Lit::Keyword("std/contract-failed".to_string()))),
                     span.clone(),
                 ),
-                reject_rec,
+                type_reject_rec,
             ])),
             span.clone(),
         );
         verified_fixed = Spanned::new(
             SST::Base(Base::if_expr(
-                recheck_cond,
+                type_cond,
                 verified_fixed,
-                Spanned::new(SST::Base(Base::Raise(Box::new(reject_cond_val))), span.clone()),
+                Spanned::new(SST::Base(Base::Raise(Box::new(type_reject_val))), span.clone()),
             )),
             span.clone(),
         );
-    }
 
-    let restart_expr = Spanned::new(
-        SST::ScopedRestart(Box::new(ScopedRestart {
-            body: Box::new(raise_body),
-            body_scope: Scope::new(),
-            arms: vec![RestartArm {
-                name: "use-value".to_string(),
-                pattern: Spanned::new(Pattern::Symbol(fixed_sym), span.clone()),
-                body: verified_fixed,
-            }],
-            dispatch_scope: Scope::new(),
-            name_sym,
-            arg_sym,
-        })),
-        span.clone(),
-    );
+        Spanned::new(
+            SST::ScopedRestart(Box::new(ScopedRestart {
+                body: Box::new(raise_body),
+                body_scope: Scope::new(),
+                arms: vec![RestartArm {
+                    name: "use-value".to_string(),
+                    pattern: Spanned::new(Pattern::Symbol(fixed_sym), span.clone()),
+                    body: verified_fixed,
+                }],
+                dispatch_scope: Scope::new(),
+                name_sym,
+                arg_sym,
+            })),
+            span.clone(),
+        )
+    } else {
+        raise_body
+    };
 
     let if_node = Spanned::new(
-        SST::Base(Base::if_expr(cond, then_branch, restart_expr)),
+        SST::Base(Base::if_expr(cond, then_branch, else_branch)),
         span.clone(),
     );
     Spanned::new(
@@ -676,7 +751,7 @@ fn build_contract_check_stmt(
 /// Wraps an expression `expr` with an ordered chain of boundary contract checks.
 fn wrap_contract_checks(
     expr: Spanned<SST>,
-    checks: &[(String, DictAccess)],
+    checks: &[crate::compiler::unify::ContractCheck],
     next_sym: &mut usize,
     span: &Span,
 ) -> Spanned<SST> {
@@ -692,12 +767,11 @@ fn wrap_contract_checks(
         )),
         span.clone(),
     ));
-    for (idx, (cname, access)) in checks.iter().enumerate() {
+    for idx in 0..checks.len() {
         stmts.push(build_contract_check_stmt(
             val_sym,
-            cname,
-            access,
-            &checks[..=idx],
+            idx,
+            checks,
             next_sym,
             span,
         ));
@@ -963,32 +1037,308 @@ fn rewrite_assign(
             }
         }
     }
-    let mut pat_syms = Vec::new();
-    collect_pattern_syms(&pat.item, &mut pat_syms);
-    let mut post_checks = Vec::new();
-    for sym in pat_syms {
-        if let Some(checks) = plan.contract_param_checks.get(&sym) {
-            for (idx, (cname, access)) in checks.iter().enumerate() {
-                post_checks.push(build_contract_check_stmt(
-                    sym,
-                    cname,
-                    access,
-                    &checks[..=idx],
-                    next_sym,
-                    &span,
+    let single_sym_covered_by_assign =
+        plan.contract_assign_sites.contains_key(&pat_key) && unwrap_single_symbol(&pat.item).is_some();
+    if !single_sym_covered_by_assign {
+        if let Some(site_checks) = plan
+            .contract_compound_assign_sites
+            .get(&pat_key)
+            .filter(|v| !v.is_empty())
+        {
+            let mut tmp_pat = pat;
+            let mut groups: Vec<Vec<(UniqueSymbol, UniqueSymbol)>> = Vec::new();
+            let mut commit_entries: Vec<(UniqueSymbol, UniqueSymbol)> = Vec::new();
+            rewrite_compound_pat_per_occ_temps(
+                &mut tmp_pat.item,
+                next_sym,
+                &mut groups,
+                &mut commit_entries,
+            );
+            let mut tmp_checks = Vec::new();
+            let mut occ_to_commit_tmp: HashMap<UniqueSymbol, UniqueSymbol> = HashMap::new();
+            for group in &groups {
+                let mut merged: Vec<crate::compiler::unify::ContractCheck> = Vec::new();
+                for (sym, _) in group {
+                    if let Some((_, checks)) = site_checks.iter().find(|(s, _)| s == sym) {
+                        merge_contract_checks(&mut merged, checks);
+                    }
+                }
+                if !merged.is_empty() {
+                    if let Some(&(_, primary_tmp)) = group.first() {
+                        for idx in 0..merged.len() {
+                            tmp_checks.push(build_contract_check_stmt(
+                                primary_tmp,
+                                idx,
+                                &merged,
+                                next_sym,
+                                &span,
+                            ));
+                        }
+                        for &(_, occ_tmp) in group {
+                            occ_to_commit_tmp.insert(occ_tmp, primary_tmp);
+                        }
+                    }
+                }
+            }
+            let mut stmts = Vec::with_capacity(1 + tmp_checks.len() + commit_entries.len() + 1);
+            stmts.push(Spanned::new(
+                SST::Base(Base::assign(tmp_pat, rhs_rewritten)),
+                span.clone(),
+            ));
+            stmts.extend(tmp_checks);
+            for (target_sym, occ_tmp) in commit_entries {
+                let src_tmp = occ_to_commit_tmp
+                    .get(&occ_tmp)
+                    .copied()
+                    .unwrap_or(occ_tmp);
+                stmts.push(Spanned::new(
+                    SST::Base(Base::assign(
+                        Spanned::new(Pattern::Symbol(target_sym), span.clone()),
+                        Spanned::new(SST::Base(Base::Symbol(src_tmp)), span.clone()),
+                    )),
+                    span.clone(),
                 ));
             }
+            stmts.push(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()));
+            return Spanned::new(SST::Base(Base::Block(stmts)), span);
         }
     }
-    let assign_stmt = Spanned::new(SST::Base(Base::assign(pat, rhs_rewritten)), span.clone());
-    if post_checks.is_empty() {
-        assign_stmt
-    } else {
-        let mut stmts = Vec::with_capacity(post_checks.len() + 2);
-        stmts.push(assign_stmt);
-        stmts.extend(post_checks);
-        stmts.push(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()));
-        Spanned::new(SST::Base(Base::Block(stmts)), span)
+    Spanned::new(SST::Base(Base::assign(pat, rhs_rewritten)), span)
+}
+
+fn merge_contract_checks(
+    dst: &mut Vec<crate::compiler::unify::ContractCheck>,
+    src: &[crate::compiler::unify::ContractCheck],
+) {
+    crate::compiler::unify::merge_contract_check_chains(dst, src, false);
+}
+
+/// Rewrites `pat` in place so each bound symbol occurrence receives its own
+/// fresh temporary `UniqueSymbol`, collecting maximal whole-value `as`-alias
+/// equivalence groups as `(orig_sym, occ_tmp)` pairs and left-to-right commit
+/// entries. Distinct per-occurrence temps prevent programmatic duplicate-target
+/// patterns from aliasing one temp slot.
+fn rewrite_compound_pat_per_occ_temps(
+    pat: &mut Pattern<UniqueSymbol>,
+    next_sym: &mut usize,
+    groups: &mut Vec<Vec<(UniqueSymbol, UniqueSymbol)>>,
+    commits: &mut Vec<(UniqueSymbol, UniqueSymbol)>,
+) {
+    let mut cur_group = Vec::new();
+    rewrite_compound_pat_per_occ_temps_inner(pat, next_sym, &mut cur_group, groups, commits);
+    if !cur_group.is_empty() {
+        groups.push(cur_group);
+    }
+}
+
+fn rewrite_compound_pat_per_occ_temps_inner(
+    pat: &mut Pattern<UniqueSymbol>,
+    next_sym: &mut usize,
+    cur_group: &mut Vec<(UniqueSymbol, UniqueSymbol)>,
+    groups: &mut Vec<Vec<(UniqueSymbol, UniqueSymbol)>>,
+    commits: &mut Vec<(UniqueSymbol, UniqueSymbol)>,
+) {
+    match pat {
+        Pattern::Symbol(sym) => {
+            let orig = *sym;
+            let tmp = alloc_sym(next_sym);
+            *sym = tmp;
+            cur_group.push((orig, tmp));
+            commits.push((orig, tmp));
+        }
+        Pattern::As(alias, inner) => {
+            let orig = alias.item;
+            let tmp = alloc_sym(next_sym);
+            alias.item = tmp;
+            cur_group.push((orig, tmp));
+            commits.push((orig, tmp));
+            rewrite_compound_pat_per_occ_temps_inner(
+                &mut inner.item,
+                next_sym,
+                cur_group,
+                groups,
+                commits,
+            );
+        }
+        Pattern::Typed(inner, _) => {
+            rewrite_compound_pat_per_occ_temps_inner(
+                &mut inner.item,
+                next_sym,
+                cur_group,
+                groups,
+                commits,
+            );
+        }
+        Pattern::Label(_, inner) => {
+            if !cur_group.is_empty() {
+                groups.push(core::mem::take(cur_group));
+            }
+            rewrite_compound_pat_per_occ_temps(&mut inner.item, next_sym, groups, commits);
+        }
+        Pattern::Tuple(elems) => {
+            if !cur_group.is_empty() {
+                groups.push(core::mem::take(cur_group));
+            }
+            for e in elems {
+                rewrite_compound_pat_per_occ_temps(&mut e.item, next_sym, groups, commits);
+            }
+        }
+        Pattern::List { head, rest } => {
+            if !cur_group.is_empty() {
+                groups.push(core::mem::take(cur_group));
+            }
+            for e in head {
+                rewrite_compound_pat_per_occ_temps(&mut e.item, next_sym, groups, commits);
+            }
+            if let Some(r) = rest {
+                rewrite_compound_pat_per_occ_temps(&mut r.item, next_sym, groups, commits);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            if !cur_group.is_empty() {
+                groups.push(core::mem::take(cur_group));
+            }
+            for (_, p) in fields {
+                rewrite_compound_pat_per_occ_temps(&mut p.item, next_sym, groups, commits);
+            }
+        }
+        Pattern::Or(alts) => {
+            if !cur_group.is_empty() {
+                groups.push(core::mem::take(cur_group));
+            }
+            if let Some((first, rest)) = alts.split_first_mut() {
+                let start = commits.len();
+                rewrite_compound_pat_per_occ_temps(&mut first.item, next_sym, groups, commits);
+                let mut local_map: HashMap<UniqueSymbol, UniqueSymbol> = HashMap::new();
+                for &(orig, tmp) in &commits[start..] {
+                    local_map.entry(orig).or_insert(tmp);
+                }
+                for alt in rest {
+                    replace_pattern_syms(&mut alt.item, &local_map);
+                }
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+/// Collects maximal whole-value `as`-alias equivalence groups in `pat` in
+/// deterministic left-to-right order so boundary contracts run once per
+/// equivalence group and all peer aliases receive the single validated value.
+fn collect_pattern_alias_groups(
+    pat: &Pattern<UniqueSymbol>,
+    out: &mut Vec<Vec<UniqueSymbol>>,
+) {
+    let mut cur_group = Vec::new();
+    collect_pattern_alias_groups_inner(pat, &mut cur_group, out);
+    if !cur_group.is_empty() {
+        out.push(cur_group);
+    }
+}
+
+fn collect_pattern_alias_groups_inner(
+    pat: &Pattern<UniqueSymbol>,
+    cur_group: &mut Vec<UniqueSymbol>,
+    out: &mut Vec<Vec<UniqueSymbol>>,
+) {
+    match pat {
+        Pattern::Symbol(sym) => {
+            if !cur_group.contains(sym) {
+                cur_group.push(*sym);
+            }
+        }
+        Pattern::As(alias, inner) => {
+            if !cur_group.contains(&alias.item) {
+                cur_group.push(alias.item);
+            }
+            collect_pattern_alias_groups_inner(&inner.item, cur_group, out);
+        }
+        Pattern::Typed(inner, _) => {
+            collect_pattern_alias_groups_inner(&inner.item, cur_group, out);
+        }
+        Pattern::Label(_, inner) => {
+            if !cur_group.is_empty() {
+                out.push(core::mem::take(cur_group));
+            }
+            collect_pattern_alias_groups(&inner.item, out);
+        }
+        Pattern::Tuple(elems) => {
+            if !cur_group.is_empty() {
+                out.push(core::mem::take(cur_group));
+            }
+            for e in elems {
+                collect_pattern_alias_groups(&e.item, out);
+            }
+        }
+        Pattern::List { head, rest } => {
+            if !cur_group.is_empty() {
+                out.push(core::mem::take(cur_group));
+            }
+            for e in head {
+                collect_pattern_alias_groups(&e.item, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_alias_groups(&r.item, out);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            if !cur_group.is_empty() {
+                out.push(core::mem::take(cur_group));
+            }
+            for (_, p) in fields {
+                collect_pattern_alias_groups(&p.item, out);
+            }
+        }
+        Pattern::Or(alts) => {
+            if !cur_group.is_empty() {
+                out.push(core::mem::take(cur_group));
+            }
+            if let Some(first) = alts.first() {
+                collect_pattern_alias_groups(&first.item, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn replace_pattern_syms(
+    pat: &mut Pattern<UniqueSymbol>,
+    map: &HashMap<UniqueSymbol, UniqueSymbol>,
+) {
+    match pat {
+        Pattern::Symbol(sym) => {
+            if let Some(&tmp) = map.get(sym) {
+                *sym = tmp;
+            }
+        }
+        Pattern::As(alias, inner) => {
+            if let Some(&tmp) = map.get(&alias.item) {
+                alias.item = tmp;
+            }
+            replace_pattern_syms(&mut inner.item, map);
+        }
+        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+            replace_pattern_syms(&mut inner.item, map);
+        }
+        Pattern::Tuple(elems) | Pattern::Or(elems) => {
+            for e in elems {
+                replace_pattern_syms(&mut e.item, map);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for e in head {
+                replace_pattern_syms(&mut e.item, map);
+            }
+            if let Some(r) = rest {
+                replace_pattern_syms(&mut r.item, map);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for (_, p) in fields {
+                replace_pattern_syms(&mut p.item, map);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
 
@@ -1042,30 +1392,60 @@ fn rewrite_lambda(
     if let Some(checks) = plan.contract_return_sites.get(&span.key()) {
         body_rewritten = wrap_contract_checks(body_rewritten, checks, next_sym, &span);
     }
-    let arg = rewrite_pattern(sl.arg, plan);
-    let extra_args: Vec<Spanned<Pattern<UniqueSymbol>>> = sl
+    let mut arg = rewrite_pattern(sl.arg, plan);
+    let mut extra_args: Vec<Spanned<Pattern<UniqueSymbol>>> = sl
         .extra_args
         .into_iter()
         .map(|p| rewrite_pattern(p, plan))
         .collect();
-    let mut arg_syms = Vec::new();
-    collect_pattern_syms(&arg.item, &mut arg_syms);
+    let mut groups = Vec::new();
+    collect_pattern_alias_groups(&arg.item, &mut groups);
     for extra in &extra_args {
-        collect_pattern_syms(&extra.item, &mut arg_syms);
+        collect_pattern_alias_groups(&extra.item, &mut groups);
     }
+    let mut sym_to_raw: HashMap<UniqueSymbol, UniqueSymbol> = HashMap::new();
     let mut pre_checks = Vec::new();
-    for sym in arg_syms {
-        if let Some(checks) = plan.contract_param_checks.get(&sym) {
-            for (idx, (cname, access)) in checks.iter().enumerate() {
-                pre_checks.push(build_contract_check_stmt(
-                    sym,
-                    cname,
-                    access,
-                    &checks[..=idx],
-                    next_sym,
-                    &span,
-                ));
+    for group in &groups {
+        let mut merged: Vec<crate::compiler::unify::ContractCheck> = Vec::new();
+        for sym in group {
+            if let Some(checks) = plan.contract_param_checks.get(sym) {
+                merge_contract_checks(&mut merged, checks);
             }
+        }
+        if !merged.is_empty() {
+            let mut raw_primary = None;
+            for &peer in group {
+                let raw = *sym_to_raw.entry(peer).or_insert_with(|| alloc_sym(next_sym));
+                if raw_primary.is_none() {
+                    raw_primary = Some(raw);
+                }
+            }
+            if let Some(raw_sym) = raw_primary {
+                for idx in 0..merged.len() {
+                    pre_checks.push(build_contract_check_stmt(
+                        raw_sym,
+                        idx,
+                        &merged,
+                        next_sym,
+                        &span,
+                    ));
+                }
+                for &peer in group {
+                    pre_checks.push(Spanned::new(
+                        SST::Base(Base::assign(
+                            Spanned::new(Pattern::Symbol(peer), span.clone()),
+                            Spanned::new(SST::Base(Base::Symbol(raw_sym)), span.clone()),
+                        )),
+                        span.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    if !sym_to_raw.is_empty() {
+        replace_pattern_syms(&mut arg.item, &sym_to_raw);
+        for extra in &mut extra_args {
+            replace_pattern_syms(&mut extra.item, &sym_to_raw);
         }
     }
     let final_body = if pre_checks.is_empty() {
@@ -2111,6 +2491,9 @@ fn recompute_expr_refs(
         SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
             let mut scope = Scope::new();
             collect_pattern_locals(&sl.arg.item, child_enclosing, false, &mut scope);
+            for extra in &sl.extra_args {
+                collect_pattern_locals(&extra.item, child_enclosing, false, &mut scope);
+            }
             collect_scope_locals(&sl.body, child_enclosing, &mut scope);
 
             let mut next_enclosing = child_enclosing.clone();
@@ -2975,5 +3358,130 @@ fn substitute_lazy_fields(
             | Base::Trait(_)
             | Base::Impl(_) => {}
         },
+    }
+}
+
+#[cfg(test)]
+mod r2_elaborate_tests {
+    use super::*;
+    use crate::common::Source;
+    use crate::compiler::unify::{ContractCheck, ContractKind, DictAccess, TraitPlan};
+
+    fn sst_contains_restart(sst: &SST) -> bool {
+        match sst {
+            SST::ScopedRestart(_) => true,
+            SST::ScopedLambda(sl) => sst_contains_restart(&sl.body.item),
+            SST::ScopedModule(sm) => sst_contains_restart(&sm.body.item),
+            SST::ScopedDefer(sd) => sst_contains_restart(&sd.body.item),
+            SST::ScopedHandle(sh) => {
+                sst_contains_restart(&sh.body.item)
+                    || sh.arms.iter().any(|a| sst_contains_restart(&a.body.item))
+            }
+            SST::Base(base) => match base {
+                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                    xs.iter().any(|x| sst_contains_restart(&x.item))
+                }
+                Base::Assign(_, rhs) | Base::DeclareMut(_, rhs) | Base::MutAssign(_, rhs) => {
+                    sst_contains_restart(&rhs.item)
+                }
+                Base::If(c, t, e) => {
+                    sst_contains_restart(&c.item)
+                        || sst_contains_restart(&t.item)
+                        || sst_contains_restart(&e.item)
+                }
+                Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                    sst_contains_restart(&a.item) || sst_contains_restart(&b.item)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    #[test]
+    fn r2_b_c2_mixed_order_contract_chain_emits_no_restart_at_any_index() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let checks = vec![
+            ContractCheck {
+                name: "Small".to_string(),
+                qualified_name: "Small\x1froot".to_string(),
+                access: DictAccess::Local(UniqueSymbol(10)),
+                scalar_kind: Some(crate::compiler::unify::ContractScalarKind::Int),
+            },
+            ContractCheck {
+                name: "Big".to_string(),
+                qualified_name: "Big\x1froot".to_string(),
+                access: DictAccess::Local(UniqueSymbol(11)),
+                scalar_kind: None,
+            },
+        ];
+        let mut next_sym = 100usize;
+        let wrapped = wrap_contract_checks(
+            Spanned::new(SST::Base(Base::Lit(Lit::Integer(1))), span.clone()),
+            &checks,
+            &mut next_sym,
+            &span,
+        );
+        assert!(
+            !sst_contains_restart(&wrapped.item),
+            "mixed [Some(Int), None] chain must not emit :use-value restart at index 0 or 1"
+        );
+    }
+
+    #[test]
+    fn r2_b_c1_compound_assign_isolates_duplicate_target_occurrences() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let sym_x = UniqueSymbol(1);
+        let sym_y = UniqueSymbol(2);
+        let chk_sym = UniqueSymbol(3);
+        let pat = Spanned::new(
+            Pattern::Tuple(vec![
+                Spanned::new(
+                    Pattern::As(
+                        Spanned::new(sym_y, span.clone()),
+                        Box::new(Spanned::new(Pattern::Symbol(sym_x), span.clone())),
+                    ),
+                    span.clone(),
+                ),
+                Spanned::new(Pattern::Symbol(sym_y), span.clone()),
+            ]),
+            span.clone(),
+        );
+        let rhs = Spanned::new(
+            SST::Base(Base::Tuple(vec![
+                Spanned::new(SST::Base(Base::Lit(Lit::Integer(1))), span.clone()),
+                Spanned::new(SST::Base(Base::Lit(Lit::Integer(2))), span.clone()),
+            ])),
+            span.clone(),
+        );
+        let mut plan = TraitPlan::default();
+        plan.contract_defs.insert(chk_sym, ContractKind::Fn);
+        plan.contract_compound_assign_sites.insert(
+            pat.span.key(),
+            vec![(
+                sym_x,
+                vec![ContractCheck {
+                    name: "Pos".to_string(),
+                    qualified_name: "Pos\x1froot".to_string(),
+                    access: DictAccess::Local(chk_sym),
+                    scalar_kind: Some(crate::compiler::unify::ContractScalarKind::Int),
+                }],
+            )],
+        );
+        let mut next_sym = 100usize;
+        let rewritten = rewrite_assign(pat, rhs, &plan, &mut next_sym, span);
+        let SST::Base(Base::Block(ref stmts)) = rewritten.item else {
+            panic!("expected compound assign block");
+        };
+        let SST::Base(Base::Assign(tmp_pat, _)) = &stmts[0].item else {
+            panic!("expected initial destructuring assign into temp pattern");
+        };
+        let mut tmp_syms = Vec::new();
+        collect_pattern_syms(&tmp_pat.item, &mut tmp_syms);
+        assert_eq!(tmp_syms.len(), 3, "expected 3 distinct temp slots");
+        assert_ne!(tmp_syms[0], tmp_syms[1]);
+        assert_ne!(tmp_syms[0], tmp_syms[2]);
+        assert_ne!(tmp_syms[1], tmp_syms[2]);
     }
 }

@@ -376,11 +376,11 @@ map Ask [1, 2, 3]
     // `k.restart` accepts both payloadless (`:skip ()`) and payloaded (`:use-value 42`)
     // keyword restarts in the SAME handler arm, while rejecting invalid tag types
     // such as `Int` or stringly-typed `"Use-Value"`.
-    let ok_restarts = typecheck(Source::source(
+    let ok_restarts = typecheck_with_prelude(Source::source(
         r#"
 handle (
     restart (raise :bad 1) with do
-        | :use-value v -> v
+        | :use-value v -> if is-int v do v else 0 end
         | :skip        -> 0
     end
 ) with k do
@@ -4873,4 +4873,479 @@ u2 |> map (c -> get-in [:db, :port] c |> option-or 0)
     let eff_ty = typecheck_with_prelude(Source::source(eff_src))
         .expect("effectful std.map update-in must typecheck");
     assert_eq!(eff_ty.to_string(), "List[Int] can Step");
+}
+
+#[test]
+fn wave13a2_r6_forward_mut_clamping_and_value_restriction_soundness() {
+    // --- R6-B-C1 (1): 8-line pure-prelude exploit (compound `mut (x, cell) = (1, [])`
+    //     completing a forward-referenced symbol group) must be rejected at compile time. ---
+    let r6_c1_compound = r#"
+_peek = () -> x
+mut (x, cell) = (1, [])
+put = v -> do
+    cell := [v]
+    ()
+end
+get = () -> cell
+put 42
+xs :: List[String] = get ()
+"#;
+    let err_c1_compound = typecheck_with_prelude(Source::source(r6_c1_compound))
+        .expect_err("R6-B-C1 compound `mut (x, cell) = (1, [])` forward-group exploit must be rejected at compile time");
+    assert!(
+        err_c1_compound.to_string().contains("Type mismatch"),
+        "R6-B-C1 compound exploit expected Type mismatch, got: {}",
+        err_c1_compound
+    );
+
+    // --- R6-B-C1 (2): nested non-scoped block variant (`_ = do x = 1; mut cell = []; () end`)
+    //     completing a forward-referenced symbol group must be rejected at compile time. ---
+    let r6_c1_nested = r#"
+_peek = () -> x
+_ = do
+    x = 1
+    mut cell = []
+    ()
+end
+put = v -> do
+    cell := [v]
+    ()
+end
+get = () -> cell
+put 42
+xs :: List[String] = get ()
+"#;
+    let err_c1_nested = typecheck_with_prelude(Source::source(r6_c1_nested))
+        .expect_err("R6-B-C1 nested `do x = 1; mut cell = []; () end` forward-group exploit must be rejected at compile time");
+    assert!(
+        err_c1_nested.to_string().contains("Type mismatch"),
+        "R6-B-C1 nested exploit expected Type mismatch, got: {}",
+        err_c1_nested
+    );
+
+    // --- R6-B-C1 positive control: benign non-mut polymorphic forward-ref block still works. ---
+    let r6_c1_ok = r#"
+peek = () -> x
+(x, id) = (41, a -> a)
+(peek () + id 1, id "ok")
+"#;
+    let c1_ok_closure = compile_with_prelude(Source::source(r6_c1_ok))
+        .expect("R6-B-C1 benign non-mut forward-ref block must compile");
+    assert_eq!(
+        run(c1_ok_closure).expect("R6-B-C1 benign non-mut forward-ref block must run"),
+        Data::tuple(vec![Data::Integer(42), Data::String("ok".into())])
+    );
+
+    // --- R6-B-L1: compound non-expansive RHS defining a non-scoped monomorphic binding
+    //     must clamp that binding's free type vars down to outer level (both polymorphic
+    //     and monomorphic-fallback paths of `infer_assign_compound_pat`). ---
+    let r6_b_l1_src = r#"
+(a, b) = do
+    _ = () -> x
+    (x, y) = ([], 1)
+    (x, y)
+end
+f = () -> x
+xs :: List[Int] = f ()
+ys :: List[String] = f ()
+(a, b, xs, ys)
+"#;
+    let err_b_l1 = typecheck_with_prelude(Source::source(r6_b_l1_src))
+        .expect_err("R6-B-L1 non-scoped monomorphic binding inside compound non-expansive RHS must stay monomorphic");
+    assert!(
+        err_b_l1.to_string().contains("Type mismatch"),
+        "R6-B-L1 expected Type mismatch, got: {}",
+        err_b_l1
+    );
+
+    let r6_b_l1_mono_fallback = r#"
+type Pos = Int
+(a, b :: Pos) = do
+    _ = () -> x
+    (x, y) = ([], 1)
+    type Pos = Int where n -> n > 0
+    (x, y)
+end
+f = () -> x
+xs :: List[Int] = f ()
+ys :: List[String] = f ()
+(a, b, xs, ys)
+"#;
+    let err_b_l1_fb = typecheck_with_prelude(Source::source(r6_b_l1_mono_fallback))
+        .expect_err("R6-B-L1 monomorphic fallback in infer_assign_compound_pat must clamp rhs non-scoped bindings");
+    assert!(
+        err_b_l1_fb.to_string().contains("Type mismatch"),
+        "R6-B-L1 monomorphic fallback expected Type mismatch, got: {}",
+        err_b_l1_fb
+    );
+
+    // --- R6-A-H1 Exploit A: trailing `type Inner = Strict` after `type Alias = Inner`,
+    //     `use m-plain.{ Inner }`, and `_ = (-1) :: Alias`. ---
+    // (a) Value restriction prevents polymorphic generalization of `None` across the block.
+    let r6_a_h1_exploit_a_poly = r#"
+type Strict = Int where n -> n > 0
+m-plain = mod do
+    @pub { Inner }
+    type Inner = Int
+end
+res = do
+    _ = do
+        type Alias = Inner
+        use m-plain.{ Inner }
+        _ = (-1) :: Alias
+        type Inner = Strict
+    end
+    None
+end
+a :: Option[Int] = res
+b :: Option[String] = res
+(a, b)
+"#;
+    let err_h1a_poly = typecheck_with_prelude(Source::source(r6_a_h1_exploit_a_poly))
+        .expect_err("R6-A-H1 Exploit A must not generalize polymorphic Option across trailing-TypeDecl contract block");
+    assert!(
+        err_h1a_poly.to_string().contains("Type mismatch"),
+        "R6-A-H1 Exploit A poly expected Type mismatch, got: {}",
+        err_h1a_poly
+    );
+
+    // (b) `handle` + `fn_dict_params` effect-escape variant: `g` must evaluate eagerly
+    //     inside `handle` (catching `:std/contract-failed`) rather than deferring into a
+    //     `Tag` dictionary thunk that escapes unhandled Condition to `f ()`.
+    let r6_a_h1_exploit_a_handle = r#"
+trait Tag[a] do tag :: a -> String end
+impl Tag for Int do tag = _ -> "int" end
+type Strict = Int where n -> n > 0
+m-plain = mod do
+    @pub { Inner }
+    type Inner = Int
+end
+f = handle (do
+    g = do
+        _ = do
+            type Alias = Inner
+            use m-plain.{ Inner }
+            _ = (-1) :: Alias
+            type Inner = Strict
+        end
+        a -> tag a
+    end
+    () -> g 42
+end) with k do
+    | raise :std/contract-failed _ -> (() -> "caught")
+end
+f ()
+"#;
+    let h1a_closure = compile_with_prelude(Source::source(r6_a_h1_exploit_a_handle))
+        .expect("R6-A-H1 Exploit A handle variant must compile");
+    assert_eq!(
+        run(h1a_closure).expect("R6-A-H1 Exploit A handle variant must catch Condition inside handle"),
+        Data::String("caught".into())
+    );
+
+    // --- R6-A-H1 Exploit B (same-block & outer): ADT struct variant `Foo` shadowed by
+    //     trailing contracted `record Foo`. ---
+    // (a) Value restriction prevents polymorphic generalization of `Option`.
+    let r6_a_h1_exploit_b_same_poly = r#"
+res = do
+    _ = do
+        type T = | Foo { x :: Int }
+        _ = Foo { x = -1 }
+        record Foo = { x :: Int } where r -> r.x > 0
+    end
+    None
+end
+a :: Option[Int] = res
+b :: Option[String] = res
+(a, b)
+"#;
+    let err_h1b_same = typecheck_with_prelude(Source::source(r6_a_h1_exploit_b_same_poly))
+        .expect_err("R6-A-H1 Exploit B same-block must prevent polymorphic generalization of Option");
+    assert!(
+        err_h1b_same.to_string().contains("Type mismatch"),
+        "R6-A-H1 Exploit B same-block poly expected Type mismatch, got: {}",
+        err_h1b_same
+    );
+
+    let r6_a_h1_exploit_b_outer_poly = r#"
+type T = | Foo { x :: Int }
+res = do
+    _ = do
+        _ = Foo { x = -1 }
+        record Foo = { x :: Int } where r -> r.x > 0
+    end
+    None
+end
+a :: Option[Int] = res
+b :: Option[String] = res
+(a, b)
+"#;
+    let err_h1b_outer = typecheck_with_prelude(Source::source(r6_a_h1_exploit_b_outer_poly))
+        .expect_err("R6-A-H1 Exploit B outer must prevent polymorphic generalization of Option");
+    assert!(
+        err_h1b_outer.to_string().contains("Type mismatch"),
+        "R6-A-H1 Exploit B outer poly expected Type mismatch, got: {}",
+        err_h1b_outer
+    );
+
+    // (b) `handle` + `fn_dict_params` check: even without calling `f ()`, `g` must
+    //     evaluate eagerly inside `handle` (never deferred into a dictionary thunk).
+    let r6_a_h1_exploit_b_same = r#"
+trait Tag[a] do tag :: a -> String end
+impl Tag for Int do tag = _ -> "int" end
+f = handle (do
+    g = do
+        _ = do
+            type T = | Foo { x :: Int }
+            _ = Foo { x = -1 }
+            record Foo = { x :: Int } where r -> r.x > 0
+        end
+        a -> tag a
+    end
+    () -> g 42
+end) with k do
+    | raise :std/contract-failed _ -> (() -> "caught-same")
+end
+"must-not-defer"
+"#;
+    let h1b_same = compile_with_prelude(Source::source(r6_a_h1_exploit_b_same))
+        .expect("R6-A-H1 Exploit B same-block must compile");
+    let h1b_same_err = run(h1b_same)
+        .expect_err("R6-A-H1 Exploit B same-block must evaluate eagerly inside handle instead of deferring");
+    assert!(
+        h1b_same_err.to_string().contains("Foo { x = -1 }"),
+        "R6-A-H1 Exploit B same-block expected eager Foo check error, got: {}",
+        h1b_same_err
+    );
+
+    let r6_a_h1_exploit_b_outer = r#"
+trait Tag[a] do tag :: a -> String end
+impl Tag for Int do tag = _ -> "int" end
+type T = | Foo { x :: Int }
+f = handle (do
+    g = do
+        _ = do
+            _ = Foo { x = -1 }
+            record Foo = { x :: Int } where r -> r.x > 0
+        end
+        a -> tag a
+    end
+    () -> g 42
+end) with k do
+    | raise :std/contract-failed _ -> (() -> "caught-outer")
+end
+"must-not-defer"
+"#;
+    let h1b_outer = compile_with_prelude(Source::source(r6_a_h1_exploit_b_outer))
+        .expect("R6-A-H1 Exploit B outer must compile");
+    let h1b_outer_err = run(h1b_outer)
+        .expect_err("R6-A-H1 Exploit B outer must evaluate eagerly inside handle instead of deferring");
+    assert!(
+        h1b_outer_err.to_string().contains("Foo { x = -1 }"),
+        "R6-A-H1 Exploit B outer expected eager Foo check error, got: {}",
+        h1b_outer_err
+    );
+
+    // --- R6-B-H1: prelude `Result.Ok` shadowed by trailing contracted `record Ok`. ---
+    let r6_b_h1_handle = r#"
+trait Tag[a] do tag :: a -> String end
+impl Tag for Int do tag = _ -> "int" end
+f = handle (do
+    g = do
+        _ = do
+            _x = Ok { a = 0 }
+            record Ok = { a :: Int } where r -> r.a > 0
+        end
+        a -> tag a
+    end
+    () -> g 42
+end) with k do
+    | raise :std/contract-failed _ -> (() -> "caught-ok")
+end
+"must-not-defer"
+"#;
+    let h1_ok = compile_with_prelude(Source::source(r6_b_h1_handle))
+        .expect("R6-B-H1 trailing record Ok must compile");
+    let h1_ok_err = run(h1_ok)
+        .expect_err("R6-B-H1 trailing record Ok must evaluate eagerly inside handle instead of deferring");
+    assert!(
+        h1_ok_err.to_string().contains("Ok { a = 0 }"),
+        "R6-B-H1 trailing record Ok expected eager Ok check error, got: {}",
+        h1_ok_err
+    );
+
+    let r6_b_h1_poly = r#"
+res = do
+    _ = do
+        _x = Ok { a = 0 }
+        record Ok = { a :: Int } where r -> r.a > 0
+    end
+    None
+end
+a :: Option[Int] = res
+b :: Option[String] = res
+(a, b)
+"#;
+    let err_h1_ok = typecheck_with_prelude(Source::source(r6_b_h1_poly))
+        .expect_err("R6-B-H1 trailing record Ok must prevent polymorphic generalization of Option");
+    assert!(
+        err_h1_ok.to_string().contains("Type mismatch"),
+        "R6-B-H1 trailing record Ok poly expected Type mismatch, got: {}",
+        err_h1_ok
+    );
+
+    // --- R6-B-H2 (1): inline `mod` exposing contracted `record Ok` shadowed over `Result.Ok`. ---
+    let r6_b_h2_inline_poly = r#"
+res = do
+    m = mod do
+        @pub { Ok }
+        record Ok = { a :: Int } where r -> r.a > 0
+    end
+    use m.{ Ok }
+    _x = Ok { a = 0 }
+    None
+end
+a :: Option[Int] = res
+b :: Option[String] = res
+(a, b)
+"#;
+    let err_h2_inline = typecheck_with_prelude(Source::source(r6_b_h2_inline_poly))
+        .expect_err("R6-B-H2 inline mod exposing record Ok must prevent polymorphic generalization");
+    assert!(
+        err_h2_inline.to_string().contains("Type mismatch"),
+        "R6-B-H2 inline mod poly expected Type mismatch, got: {}",
+        err_h2_inline
+    );
+
+    let r6_b_h2_inline_handle = r#"
+trait Tag[a] do tag :: a -> String end
+impl Tag for Int do tag = _ -> "int" end
+f = handle (do
+    g = do
+        m = mod do
+            @pub { Ok }
+            record Ok = { a :: Int } where r -> r.a > 0
+        end
+        use m.{ Ok }
+        _x = Ok { a = 0 }
+        a -> tag a
+    end
+    () -> g 42
+end) with k do
+    | raise :std/contract-failed _ -> (() -> "caught-mod-ok")
+end
+f ()
+"#;
+    let h2_inline = compile_with_prelude(Source::source(r6_b_h2_inline_handle))
+        .expect("R6-B-H2 inline mod handle variant must compile");
+    assert_eq!(
+        run(h2_inline).expect("R6-B-H2 inline mod must catch Condition inside handle"),
+        Data::String("caught-mod-ok".into())
+    );
+
+    // --- R6-B-H2 (2): nested `@pub { sub }` wrapping `sub` exposing contracted `record Ok`. ---
+    let r6_b_h2_nested_poly = r#"
+res = do
+    m = mod do
+        @pub { sub }
+        sub = mod do
+            @pub { Ok }
+            record Ok = { a :: Int } where r -> r.a > 0
+        end
+    end
+    use m.sub.{ Ok }
+    _x = Ok { a = 0 }
+    None
+end
+a :: Option[Int] = res
+b :: Option[String] = res
+(a, b)
+"#;
+    let err_h2_nested = typecheck_with_prelude(Source::source(r6_b_h2_nested_poly))
+        .expect_err("R6-B-H2 nested @pub sub exposing record Ok must prevent polymorphic generalization");
+    assert!(
+        err_h2_nested.to_string().contains("Type mismatch"),
+        "R6-B-H2 nested @pub sub poly expected Type mismatch, got: {}",
+        err_h2_nested
+    );
+
+    let r6_b_h2_nested_handle = r#"
+trait Tag[a] do tag :: a -> String end
+impl Tag for Int do tag = _ -> "int" end
+f = handle (do
+    g = do
+        m = mod do
+            @pub { sub }
+            sub = mod do
+                @pub { Ok }
+                record Ok = { a :: Int } where r -> r.a > 0
+            end
+        end
+        use m.sub.{ Ok }
+        _x = Ok { a = 0 }
+        a -> tag a
+    end
+    () -> g 42
+end) with k do
+    | raise :std/contract-failed _ -> (() -> "caught-nested-mod-ok")
+end
+f ()
+"#;
+    let h2_nested = compile_with_prelude(Source::source(r6_b_h2_nested_handle))
+        .expect("R6-B-H2 nested @pub sub handle variant must compile");
+    assert_eq!(
+        run(h2_nested).expect("R6-B-H2 nested @pub sub must catch Condition inside handle"),
+        Data::String("caught-nested-mod-ok".into())
+    );
+
+    // --- R6-B-H2 (3): `_ = std.json` + inline `mod` declaring contracted `type Json`. ---
+    let r6_b_h2_json_poly = r#"
+_ = std.json
+res = do
+    m = mod do
+        @pub { Json }
+        type Json = Int where x -> x > 0
+    end
+    use m.{ Json }
+    _ = (0 :: Json)
+    None
+end
+a :: Option[Int] = res
+b :: Option[String] = res
+(a, b)
+"#;
+    let err_h2_json = typecheck_with_prelude(Source::source(r6_b_h2_json_poly))
+        .expect_err("R6-B-H2 std.json canonical_type_defs shadow must prevent polymorphic generalization");
+    assert!(
+        err_h2_json.to_string().contains("Type mismatch"),
+        "R6-B-H2 std.json poly expected Type mismatch, got: {}",
+        err_h2_json
+    );
+
+    let r6_b_h2_json_handle = r#"
+trait Tag[a] do tag :: a -> String end
+impl Tag for Int do tag = _ -> "int" end
+_ = std.json
+f = handle (do
+    g = do
+        m = mod do
+            @pub { Json }
+            type Json = Int where x -> x > 0
+        end
+        use m.{ Json }
+        _ = (0 :: Json)
+        a -> tag a
+    end
+    () -> g 42
+end) with k do
+    | raise :std/contract-failed _ -> (() -> "caught-json")
+end
+f ()
+"#;
+    let h2_json = compile_with_prelude(Source::source(r6_b_h2_json_handle))
+        .expect("R6-B-H2 std.json handle variant must compile");
+    assert_eq!(
+        run(h2_json).expect("R6-B-H2 std.json shadow must catch Condition inside handle"),
+        Data::String("caught-json".into())
+    );
 }

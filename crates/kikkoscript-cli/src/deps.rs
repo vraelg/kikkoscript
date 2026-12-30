@@ -4124,4 +4124,100 @@ effects = [ # opening inline comment
         let big_pkg = parsed_big.find_by_name("big-effs").expect("big-effs");
         assert_eq!(big_pkg.effects.as_ref().unwrap().len(), count);
     }
+
+    #[test]
+    fn high3a_dependency_module_mut_isolation_lockfile_and_pure_local_mut() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_high3a_module_mut_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let mut_dep_src = base.join("mut-dep/src");
+        let pure_local_src = base.join("pure-local/src");
+        let app_src = base.join("app/src");
+        fs::create_dir_all(&mut_dep_src).unwrap();
+        fs::create_dir_all(&pure_local_src).unwrap();
+        fs::create_dir_all(&app_src).unwrap();
+
+        fs::write(
+            base.join("mut-dep/Umibudo.toml"),
+            "[package]\nname = \"mut-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            mut_dep_src.join("lib.kk"),
+            "@pub { bump }\nmut count = 0\nbump = () -> do\n    count := count + 1\n    count\nend\n",
+        )
+        .unwrap();
+
+        fs::write(
+            base.join("pure-local/Umibudo.toml"),
+            "[package]\nname = \"pure-local\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pure_local_src.join("lib.kk"),
+            "@pub { answer, local-sum }\nanswer = 1 + 2\nlocal-sum = x -> do\n    mut acc = x\n    acc := acc + 10\n    acc\nend\n",
+        )
+        .unwrap();
+
+        fs::write(
+            app_src.join("main.kk"),
+            "use pure-local.{ answer, local-sum }\nanswer + local-sum 5\n",
+        )
+        .unwrap();
+
+        // 1. Default `allow-effects = []` blocks dependency with top-level `mut` (`Module-Mut`).
+        let app_blocked_toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmut-dep = { path = \"../mut-dep\" }\n";
+        fs::write(base.join("app/Umibudo.toml"), app_blocked_toml).unwrap();
+        let app_manifest_blocked = Manifest::parse(app_blocked_toml).unwrap();
+        app_manifest_blocked
+            .validate()
+            .expect("manifest with empty allow-effects must validate");
+        let err = resolve_package_module(&base.join("app"), &app_manifest_blocked, false, false)
+            .expect_err("allow-effects = [] must reject dependency with module-init mut");
+        assert!(
+            err.contains("Module-Mut"),
+            "expected diagnostic mentioning Module-Mut, got: {}",
+            err
+        );
+
+        // 2. Explicit `allow-effects = ["Module-Mut"]` validates, resolves, persists in
+        //    Umibudo.lock, and diffs cleanly against a pure lockfile.
+        let app_allowed_toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmut-dep = { path = \"../mut-dep\", allow-effects = [\"Module-Mut\"] }\npure-local = { path = \"../pure-local\" }\n";
+        fs::write(base.join("app/Umibudo.toml"), app_allowed_toml).unwrap();
+        let app_manifest_allowed = Manifest::parse(app_allowed_toml).unwrap();
+        app_manifest_allowed
+            .validate()
+            .expect("validate_allow_effects must accept Module-Mut");
+        let (_mod, lock) =
+            resolve_package_module(&base.join("app"), &app_manifest_allowed, false, false)
+                .expect("allow-effects = [\"Module-Mut\"] and pure call-local mut dep must pass");
+
+        let mut_pkg = lock.find_by_name("mut-dep").expect("mut-dep in lockfile");
+        assert_eq!(
+            mut_pkg.effects.as_ref().map(|s| s.contains("Module-Mut")),
+            Some(true)
+        );
+        let pure_pkg = lock
+            .find_by_name("pure-local")
+            .expect("pure-local in lockfile");
+        assert_eq!(pure_pkg.effects.as_ref().map(|s| s.is_empty()), Some(true));
+
+        let rendered = lock.to_toml_string();
+        assert!(rendered.contains("\"Module-Mut\""));
+        let reparsed = Lockfile::parse(&rendered).expect("lockfile with Module-Mut must parse");
+        assert_eq!(reparsed, lock);
+
+        let diffs = diff_lockfile_effects(&Lockfile::empty(), &reparsed);
+        assert!(has_capability_expansion(&diffs));
+        let rendered_diff = format_capability_diff(&diffs);
+        assert!(
+            rendered_diff.contains("+ Module-Mut"),
+            "capability diff must show + Module-Mut, got:\n{}",
+            rendered_diff
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

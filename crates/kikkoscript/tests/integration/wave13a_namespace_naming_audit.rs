@@ -246,8 +246,8 @@ s-keys = spec.keys :s/cfg (Keys-Spec {
 })
 valid-cfg :: Map[Keyword, Int | String] = { :k/port 443 }
 recovered = do
-    on-raise err do
-        | (:std.spec/invalid, _) -> err.restart :use-value 8080
+    on-raise do
+        | (:std.spec/invalid, _) -> 8080
     end
     spec.assert-valid s-port 0
 end

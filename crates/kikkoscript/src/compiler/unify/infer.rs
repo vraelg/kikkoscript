@@ -15,14 +15,22 @@ use crate::{
 };
 
 use super::{
-    decls::{collect_sst_refs, is_non_expansive, pattern_has_mut, pattern_sym_has_ann},
-    infer_effects::single_pattern_sym,
+    decls::{analyze_scoped_module_mut, collect_sst_refs, pattern_has_mut, pattern_sym_has_ann},
+    infer_effects::{collect_all_pattern_syms, collect_pattern_sym_type_anns, single_pattern_sym},
     Unifier,
 };
+
+struct BlockDefSite<'a> {
+    stmt_idx: usize,
+    is_direct: bool,
+    decl_stmt: &'a Spanned<SST>,
+}
 
 struct ForwardBlockState {
     active: bool,
     forward_syms: HashSet<UniqueSymbol>,
+    forward_syms_by_stmt: HashMap<usize, Vec<UniqueSymbol>>,
+    direct_forward_decl_stmt: HashMap<UniqueSymbol, usize>,
     pending_gen: Vec<(UniqueSymbol, Ty)>,
     pending_syms: HashSet<UniqueSymbol>,
     clamped_syms: Vec<UniqueSymbol>,
@@ -33,8 +41,9 @@ struct ForwardBlockState {
 struct SingleSymAssignPrep<'a> {
     is_mut: bool,
     non_exp: bool,
-    assign_contract_checks: Vec<(String, super::DictAccess)>,
+    assign_contract_checks: Vec<super::ContractCheck>,
     ann_spec: Option<(Ty, &'a Spanned<TypeExpr>)>,
+    extra_ann_layers: Vec<(Ty, &'a Spanned<TypeExpr>)>,
     ann_record_snapshots: Vec<(TyVarId, BTreeSet<String>, bool, bool)>,
     prev_givens_len: usize,
     explicit_bounds_with_syms: Vec<(crate::common::TraitBound, UniqueSymbol)>,
@@ -100,7 +109,8 @@ impl Unifier {
                 Base::Field(rec, field) => self.infer_field(rec, field, eff, span),
                 Base::Block(stmts) => self.infer_block(stmts, eff, span),
                 Base::Assign(pat, expr) => {
-                    self.infer_assign(pat, expr, eff, is_direct_root_stmt)?;
+                    let stmt_ptr = sst as *const Spanned<SST> as usize;
+                    self.infer_assign(pat, expr, eff, is_direct_root_stmt, stmt_ptr)?;
                     Ok(Ty::Unit)
                 }
                 Base::DeclareMut(_, _) | Base::MutAssign(_, _) => {
@@ -249,7 +259,8 @@ impl Unifier {
             } else {
                 let fn_eff = self.fresh_effect_row();
                 if let Some(payload_te) = self.adt_ctor_payload_type_expr(name) {
-                    let checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
+                    let mut checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
+                    self.sanitize_contract_checks_for_ty(&mut checks, &payload_ty);
                     if !checks.is_empty() {
                         self.add_effect_tag(&fn_eff, EffectTag::condition(), span)?;
                         self.traits
@@ -442,8 +453,11 @@ impl Unifier {
                 }
             }
         }
-        if res.is_ok() && self.is_session_root_decl_scope() {
-            self.record_session_root_type_decl_binding(&td.name, is_direct_root_stmt);
+        if res.is_ok() {
+            if self.is_session_root_decl_scope() {
+                self.record_session_root_type_decl_binding(&td.name, is_direct_root_stmt);
+            }
+            self.refresh_pending_forward_mut_contracts(span)?;
         }
         res
     }
@@ -457,7 +471,10 @@ impl Unifier {
         span: &Span,
     ) -> Result<Ty, Syntax> {
         let ann_ty = self.resolve_type_expr(ty_expr)?;
-        let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
+        let mut checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
+        self.infer_or_check_against(expr, &ann_ty, eff, &ty_expr.span)?;
+        self.drain_active_tuple_indices(span)?;
+        self.sanitize_contract_checks_for_ty(&mut checks, &ann_ty);
         if !checks.is_empty() {
             self.add_contract_condition_effect(eff, &ty_expr.span)?;
             self.traits
@@ -465,8 +482,6 @@ impl Unifier {
                 .contract_ascribe_sites
                 .insert(span.key(), checks);
         }
-        self.infer_or_check_against(expr, &ann_ty, eff, &ty_expr.span)?;
-        self.drain_active_tuple_indices(span)?;
         Ok(ann_ty)
     }
 
@@ -565,7 +580,7 @@ impl Unifier {
         rec_name: &str,
         expected_fields: &BTreeMap<String, Ty>,
         fields: &[(String, Spanned<SST>)],
-        checks: Vec<(String, super::DictAccess)>,
+        checks: Vec<super::ContractCheck>,
         is_update: bool,
         check_mode: bool,
         eff: &EffectRow,
@@ -621,6 +636,10 @@ impl Unifier {
             }
         }
         if !checks.is_empty() {
+            let mut checks = checks;
+            for c in &mut checks {
+                c.scalar_kind = None;
+            }
             if check_mode {
                 self.add_effect_tag(eff, crate::common::EffectTag::condition(), span)?;
             } else {
@@ -712,13 +731,21 @@ impl Unifier {
                         span.key(),
                         super::RawFieldResolution::ModuleExport {
                             field: field.to_string(),
-                            scheme: scheme.clone(),
+                            scheme: Box::new(scheme.clone()),
                         },
                     );
                 }
                 let is_trait_method = exports.traits.method_to_trait.get(field).cloned();
                 if scheme.trait_bounds.is_empty() {
-                    let inst_ty = self.instantiate(&scheme, span)?;
+                    let is_opaque_nested_mod = exports
+                        .nested
+                        .get(field)
+                        .is_some_and(|sub| sub.has_opaque_module_ty_in_subtree);
+                    let inst_ty = if is_opaque_nested_mod {
+                        super::std_map_path_module_ty()
+                    } else {
+                        self.instantiate(&scheme, span)?
+                    };
                     if !self.scopes.session_dep_capture_stack.is_empty() {
                         if let Some((root_sym, _)) = Self::extract_module_path(&rec.item) {
                             self.record_session_sym_ref(root_sym);
@@ -744,7 +771,7 @@ impl Unifier {
                 if let Some((trait_name, method_name)) = is_trait_method {
                     let bound = &scheme.trait_bounds[0];
                     let inst_bound_ty = super::traits::instantiate_bound_target(bound, &ty_subst);
-                    let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
+                    let inst_eff = self.instantiated_bound_effect(bound, &row_subst, span)?;
                     let cid = self.push_wanted_constraint(
                         trait_name,
                         inst_bound_ty,
@@ -762,7 +789,7 @@ impl Unifier {
                     for bound in &scheme.trait_bounds {
                         let inst_bound_ty =
                             super::traits::instantiate_bound_target(bound, &ty_subst);
-                        let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
+                        let inst_eff = self.instantiated_bound_effect(bound, &row_subst, span)?;
                         let cid = self.push_wanted_constraint(
                             bound.trait_name.clone(),
                             inst_bound_ty,
@@ -814,7 +841,23 @@ impl Unifier {
             RecordConstraint::single(field.to_string(), field_ty.clone()),
             span,
         )?;
-        self.unify(&rec_ty, &expected, span)?;
+        if let Err(err) = self.unify(&rec_ty, &expected, span) {
+            if field == "resume" {
+                if let Ty::Record(row) = self.prune_ty_ref(&rec_ty) {
+                    let (fields, tail) = self.flatten_field_row(row);
+                    if tail.is_none()
+                        && fields.contains_key("decline")
+                        && fields.contains_key("try-restart")
+                        && !fields.contains_key("resume")
+                    {
+                        return Err(err.with_hint(
+                            "`raise` handlers cannot call `k.resume`; use `k.restart :name arg`, `k.try-restart :name arg fallback`, `k.decline ()`, or return a fallback value",
+                        ));
+                    }
+                }
+            }
+            return Err(err);
+        }
         self.record_session_ty_deps(&field_ty);
         self.trackers.field_access_sites
             .push((span.key(), rec_ty, field.to_string()));
@@ -1177,6 +1220,7 @@ impl Unifier {
                 {
                     self.mark_session_dep_capture_overflow();
                 }
+                self.refresh_pending_forward_mut_contracts(&module_expr.span)?;
             }
         }
         Ok(Ty::Unit)
@@ -1207,6 +1251,9 @@ impl Unifier {
         rec: &Spanned<SST>,
     ) -> Option<&Arc<super::ModuleExports>> {
         let (root_sym, segs) = Self::extract_module_path(&rec.item)?;
+        if self.scopes.mutable_symbols.contains(&root_sym) {
+            return None;
+        }
         let mut cur = self.scopes.modules.get(&root_sym)?;
         for seg in &segs {
             cur = cur.nested.get(seg)?;
@@ -1315,11 +1362,19 @@ impl Unifier {
     }
 
     #[inline(never)]
-    fn infer_block_pass1(
+    #[allow(clippy::type_complexity)]
+    fn infer_block_pass1<'a>(
         &mut self,
-        stmts: &[Spanned<SST>],
+        stmts: &'a [Spanned<SST>],
         is_session_root_block: bool,
-    ) -> Result<(HashMap<usize, String>, HashSet<UniqueSymbol>), Syntax> {
+    ) -> Result<
+        (
+            HashMap<usize, String>,
+            HashSet<UniqueSymbol>,
+            HashMap<UniqueSymbol, BlockDefSite<'a>>,
+        ),
+        Syntax,
+    > {
         // Pre-register `effect` declarations in this block BEFORE validating
         // `effect Alias = (...)` and `type` declarations so aliases resolve
         // against the exact same generative `EffectTag`.
@@ -1428,16 +1483,28 @@ impl Unifier {
             }
         }
 
-        // Pre-bind any forward-referenced top-level symbols in this block (such
-        // as mutually recursive `even`/`odd` functions) at `level + 1` so they
-        // can reference each other and still generalize cleanly together.
-        let mut defined_at: HashMap<UniqueSymbol, usize> = HashMap::new();
+        // Pre-bind any forward-referenced symbols in this lexical scope (such
+        // as mutually recursive `even`/`odd` functions or forward-referenced
+        // `mut` bindings in simple, compound, or nested transparent `Base::Block`
+        // patterns) at `level + 1` so they can reference each other and still
+        // generalize cleanly together. Walk transparent `Base::Block` and
+        // non-scoped subexpressions so a `mut` declared inside `do ... end` is
+        // recorded at its true earlier definition site and a later `x := ...`
+        // in the enclosing block is never mistaken for a forward declaration.
+        // Skip symbols already bound in an enclosing block so nested-block
+        // reassignments of outer `mut` variables are never mistaken for forward
+        // declarations.
+        let mut defined_at: HashMap<UniqueSymbol, BlockDefSite<'a>> = HashMap::new();
         for (idx, stmt) in stmts.iter().enumerate() {
-            if let SST::Base(Base::Assign(pat, _)) = &stmt.item {
-                if let Some(sym) = single_pattern_sym(&pat.item) {
-                    defined_at.entry(sym).or_insert(idx);
-                }
-            }
+            collect_non_scoped_assign_defs(
+                stmt,
+                idx,
+                true,
+                0,
+                &mut self.limits.unify_steps,
+                &self.scopes.env,
+                &mut defined_at,
+            )?;
         }
 
         let mut forward_syms: HashSet<UniqueSymbol> = HashSet::new();
@@ -1445,14 +1512,14 @@ impl Unifier {
             let mut refs = HashSet::new();
             collect_sst_refs(stmt, &mut refs);
             for r in refs {
-                if let Some(&def_idx) = defined_at.get(&r) {
-                    if idx < def_idx {
+                if let Some(def_site) = defined_at.get(&r) {
+                    if idx < def_site.stmt_idx {
                         forward_syms.insert(r);
                     }
                 }
             }
         }
-        Ok((block_type_qnames, forward_syms))
+        Ok((block_type_qnames, forward_syms, defined_at))
     }
 
     #[inline(never)]
@@ -1519,10 +1586,263 @@ impl Unifier {
                 }
             }
         }
-        if res.is_ok() && self.is_session_root_decl_scope() {
-            self.record_session_root_type_decl_binding(&td.name, is_direct_root_stmt);
+        if res.is_ok() {
+            if self.is_session_root_decl_scope() {
+                self.record_session_root_type_decl_binding(&td.name, is_direct_root_stmt);
+            }
+            self.refresh_pending_forward_mut_contracts(span)?;
         }
         res
+    }
+
+    fn ann_user_type_names_all_in_scope(
+        type_defs: &HashMap<String, super::TypeDef>,
+        anns: &[Spanned<TypeExpr>],
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        for ann in anns {
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while inspecting pending forward `mut` annotations",
+                span,
+            )?;
+            let mut inner_te = &ann.item;
+            while let TypeExpr::Constrained { ty, .. } = inner_te {
+                super::cost::charge_unify_steps(
+                    unify_steps,
+                    1,
+                    "Type inference exceeded unification complexity limit while inspecting pending forward `mut` annotations",
+                    span,
+                )?;
+                inner_te = &ty.item;
+            }
+            if let TypeExpr::Named(name, _) = inner_te {
+                if is_user_type_name(name) && !type_defs.contains_key(name) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn refresh_pending_forward_mut_contracts(&mut self, span: &Span) -> Result<(), Syntax> {
+        if self.scopes.pending_forward_mut_decls.is_empty() {
+            return Ok(());
+        }
+        let inspect_count = self.scopes.pending_forward_mut_decls.len();
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            inspect_count,
+            "Type inference exceeded unification complexity limit while refreshing pending forward `mut` contracts",
+            span,
+        )?;
+        let cur_scope_key = (
+            self.scopes.decl_scope_id,
+            self.scopes.module_decl_base_stack.len(),
+        );
+        let mut ready_syms: Vec<UniqueSymbol> = Vec::new();
+        for (&sym, entry) in &self.scopes.pending_forward_mut_decls {
+            if entry.decl_scope_key == cur_scope_key
+                && entry.blocked_until_stmt_idx.is_none()
+                && Self::ann_user_type_names_all_in_scope(
+                    &self.scopes.type_defs,
+                    &entry.anns,
+                    &mut self.limits.unify_steps,
+                    span,
+                )?
+            {
+                ready_syms.push(sym);
+            }
+        }
+        for sym in ready_syms {
+            let Some(entry) = self.scopes.pending_forward_mut_decls.remove(&sym) else {
+                continue;
+            };
+            let mut checks = Vec::new();
+            for ann in &entry.anns {
+                let chain = self.contract_chain_for_type_expr(&ann.item, true);
+                super::traits::merge_contract_check_chains(&mut checks, &chain, true);
+            }
+            if !checks.is_empty() {
+                self.record_mut_sym_contracts(sym, &checks);
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_pending_forward_mut_decls(
+        &mut self,
+        syms: &[UniqueSymbol],
+        stmt_idx: usize,
+        cur_scope_key: (usize, usize),
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if self.scopes.pending_forward_mut_decls.is_empty() || syms.is_empty() {
+            return Ok(());
+        }
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            syms.len(),
+            "Type inference exceeded unification complexity limit while advancing pending forward `mut` contracts",
+            span,
+        )?;
+        for &sym in syms {
+            let action = {
+                let Some(entry) = self.scopes.pending_forward_mut_decls.get(&sym) else {
+                    continue;
+                };
+                if entry.decl_scope_key != cur_scope_key {
+                    continue;
+                }
+                if entry
+                    .blocked_until_stmt_idx
+                    .is_some_and(|blocked_idx| stmt_idx < blocked_idx)
+                {
+                    continue;
+                }
+                if Self::ann_user_type_names_all_in_scope(
+                    &self.scopes.type_defs,
+                    &entry.anns,
+                    &mut self.limits.unify_steps,
+                    span,
+                )? {
+                    1u8
+                } else if entry.blocked_until_stmt_idx.is_some() {
+                    2u8
+                } else {
+                    0u8
+                }
+            };
+            if action == 1 {
+                if let Some(entry) = self.scopes.pending_forward_mut_decls.remove(&sym) {
+                    let mut checks = Vec::new();
+                    for ann in &entry.anns {
+                        let chain = self.contract_chain_for_type_expr(&ann.item, true);
+                        super::traits::merge_contract_check_chains(&mut checks, &chain, true);
+                    }
+                    if !checks.is_empty() {
+                        self.record_mut_sym_contracts(sym, &checks);
+                    }
+                }
+            } else if action == 2 {
+                if let Some(mut unblocked) = self.scopes.pending_forward_mut_decls.remove(&sym) {
+                    unblocked.blocked_until_stmt_idx = None;
+                    self.scopes
+                        .pending_forward_mut_decls
+                        .insert(sym, unblocked);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_pending_forward_mut_contracts(
+        &mut self,
+        sym: UniqueSymbol,
+        span: &Span,
+    ) -> Result<Vec<super::traits::ContractCheck>, Syntax> {
+        let Some(entry) = self.scopes.pending_forward_mut_decls.get(&sym).cloned() else {
+            return Ok(Vec::new());
+        };
+        let cur_scope_key = (
+            self.scopes.decl_scope_id,
+            self.scopes.module_decl_base_stack.len(),
+        );
+        if cur_scope_key != entry.decl_scope_key || entry.blocked_until_stmt_idx.is_some() {
+            let var_name = self
+                .scopes
+                .symbol_names
+                .get(&sym)
+                .map(|s| s.as_str())
+                .unwrap_or("variable");
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot reassign forward-referenced `mut` binding `{}` before its contracted type annotation is resolved in its declaring scope",
+                    var_name
+                ),
+                span,
+            ));
+        }
+        let mut resolved = Vec::new();
+        for ann in &entry.anns {
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while resolving pending forward `mut` contracts",
+                span,
+            )?;
+            let mut inner_te = &ann.item;
+            while let TypeExpr::Constrained { ty, .. } = inner_te {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    1,
+                    "Type inference exceeded unification complexity limit while resolving pending forward `mut` contracts",
+                    span,
+                )?;
+                inner_te = &ty.item;
+            }
+            if let TypeExpr::Named(name, _) = inner_te {
+                if is_user_type_name(name) && !self.scopes.type_defs.contains_key(name) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot reassign forward-declared `mut` variable before its annotated type `{}` is in scope",
+                            name
+                        ),
+                        span,
+                    ));
+                }
+            }
+            let chain = self.contract_chain_for_type_expr(&ann.item, true);
+            super::traits::merge_contract_check_chains(&mut resolved, &chain, true);
+        }
+        if !resolved.is_empty() {
+            self.record_mut_sym_contracts(sym, &resolved);
+        }
+        self.scopes.pending_forward_mut_decls.remove(&sym);
+        Ok(resolved)
+    }
+
+    fn clamp_bound_sym_free_levels(
+        &mut self,
+        sym: UniqueSymbol,
+        max_level: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if let Some(sch) = self.scopes.env.get(&sym).cloned() {
+            self.clamp_scheme_free_levels(&sch, max_level, span)?;
+        }
+        if let Some(exports) = self.scopes.modules.get(&sym).cloned() {
+            self.clamp_module_exports_free_levels(&exports, max_level, span)?;
+        }
+        Ok(())
+    }
+
+    fn finalize_forward_block_group(
+        &mut self,
+        fg: &mut ForwardBlockState,
+        stmt_span: &Span,
+    ) -> Result<(), Syntax> {
+        self.arena.level -= 1;
+        fg.active = false;
+        self.clamp_wanted_from(fg.constraint_start_id, stmt_span)?;
+        for csym in fg.clamped_syms.drain(..) {
+            if !fg.pending_syms.contains(&csym) {
+                self.clamp_bound_sym_free_levels(csym, self.arena.level, stmt_span)?;
+            }
+        }
+        for &(gsym, _) in &fg.pending_gen {
+            if let Some(exports) = self.scopes.modules.get(&gsym).cloned() {
+                self.clamp_module_exports_free_levels(&exports, self.arena.level, stmt_span)?;
+            }
+        }
+        for (gsym, gty) in fg.pending_gen.drain(..) {
+            let scheme = self.generalize_checked(&gty, stmt_span)?;
+            self.env_insert(gsym, scheme);
+        }
+        fg.pending_syms.clear();
+        Ok(())
     }
 
     #[inline(never)]
@@ -1536,70 +1856,128 @@ impl Unifier {
         eff: &EffectRow,
         fg: &mut ForwardBlockState,
     ) -> Result<(), Syntax> {
+        let expr_non_exp = self.is_non_expansive(expr);
+        self.scopes.uninitialized_forward_syms.remove(&sym);
+        self.scopes.pending_forward_mut_decls.remove(&sym);
         let existing = self.scopes.env[&sym].ty.clone();
-        let rhs_ty = if let Pattern::Typed(_, ann) = &pat.item {
+        if let Pattern::Typed(outer_inner, ann) = &pat.item {
             self.push_ann_scope(HashMap::new());
-            let ann_ty = self.resolve_type_expr(ann);
+            type AnnLayers = Vec<(Spanned<TypeExpr>, Ty, Vec<super::traits::ContractCheck>)>;
+            let ann_res: Result<(Ty, AnnLayers), Syntax> = (|| {
+                let outer_ty = self.resolve_type_expr(ann)?;
+                let outer_chain = self.contract_chain_for_type_expr(&ann.item, true);
+                let mut layers = vec![((**ann).clone(), outer_ty.clone(), outer_chain)];
+                let mut cur_ty = outer_ty.clone();
+                let mut cur_pat = &outer_inner.item;
+                while let Pattern::Typed(next_inner, inner_ann) = cur_pat {
+                    let inner_ty = self.resolve_type_expr(inner_ann)?;
+                    let inner_chain = self.contract_chain_for_type_expr(&inner_ann.item, true);
+                    if self.ty_needs_bidirectional(&cur_ty)
+                        || self.ty_needs_bidirectional(&inner_ty)
+                    {
+                        self.check_subtype(&cur_ty, &inner_ty, &inner_ann.span)?;
+                    } else {
+                        self.unify(&cur_ty, &inner_ty, &inner_ann.span)?;
+                    }
+                    layers.push(((**inner_ann).clone(), inner_ty.clone(), inner_chain));
+                    cur_ty = inner_ty;
+                    cur_pat = &next_inner.item;
+                }
+                Ok((outer_ty, layers))
+            })();
             self.pop_ann_scope();
-            let ann_ty = ann_ty?;
-            self.infer_or_check_against(expr, &ann_ty, eff, &ann.span)?;
-            let ty = ann_ty;
-            let checks = self.contract_chain_for_type_expr(&ann.item, true);
+            let (outer_ty, layers) = ann_res?;
+            self.infer_or_check_against(expr, &outer_ty, eff, &ann.span)?;
+            self.unify(&existing, &outer_ty, stmt_span)?;
+            let mut checks = self
+                .scopes
+                .mut_sym_contracts
+                .get(&sym)
+                .cloned()
+                .unwrap_or_default();
+            for (_, _, chain) in &layers {
+                super::traits::merge_contract_check_chains(&mut checks, chain, false);
+            }
             if !checks.is_empty() {
+                self.sanitize_contract_checks_for_ty(&mut checks, &existing);
+                for (_, layer_ty, _) in &layers {
+                    self.sanitize_contract_checks_for_ty(&mut checks, layer_ty);
+                }
                 self.add_contract_condition_effect(eff, &pat.span)?;
+                self.record_mut_sym_contracts(sym, &checks);
                 self.traits
                     .trait_plan
                     .contract_assign_sites
                     .insert(pat.span.key(), checks);
             }
-            self.attach_fn_type_contracts(expr, &ann.item, &ty, &ann.span)?;
-            ty
+            for (layer_ann, layer_ty, _) in &layers {
+                self.attach_fn_type_contracts(
+                    expr,
+                    &layer_ann.item,
+                    layer_ty,
+                    &existing,
+                    &layer_ann.span,
+                )?;
+            }
         } else {
-            self.infer(expr, eff)?
-        };
-        self.unify(&existing, &rhs_ty, stmt_span)?;
+            let rhs_ty = self.infer(expr, eff)?;
+            self.unify(&existing, &rhs_ty, stmt_span)?;
+            if let Some(mut checks) = self.scopes.mut_sym_contracts.get(&sym).cloned() {
+                if !checks.is_empty() {
+                    self.sanitize_contract_checks_for_ty(&mut checks, &existing);
+                    self.sanitize_contract_checks_for_ty(&mut checks, &rhs_ty);
+                    self.add_contract_condition_effect(eff, &pat.span)?;
+                    self.traits
+                        .trait_plan
+                        .contract_assign_sites
+                        .insert(pat.span.key(), checks);
+                }
+            }
+        }
         if pat.span.source().is_builtin_std() {
             self.register_builtin_std_binding(sym, pat.span.source().path_str());
         }
-        if is_non_expansive(expr, &self.scopes.mutable_symbols)
+        let pat_key = pat.span.key();
+        if expr_non_exp
             && !self.scopes.mutable_symbols.contains(&sym)
+            && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols)
+            && !self.traits.trait_plan.contract_assign_sites.contains_key(&pat_key)
+            && !self
+                .traits
+                .trait_plan
+                .contract_compound_assign_sites
+                .contains_key(&pat_key)
+            && !self
+                .lookup_module_exports(expr)
+                .is_some_and(|e| !e.is_pure_init)
         {
             fg.pending_gen.push((sym, existing));
             fg.pending_syms.insert(sym);
         } else {
             self.clamp_levels(&existing, self.arena.level - 1, stmt_span)?;
+            if let Some(exports) = self.scopes.modules.get(&sym).cloned() {
+                self.clamp_module_exports_free_levels(&exports, self.arena.level - 1, stmt_span)?;
+            }
             fg.clamped_syms.push(sym);
         }
         let mut rhs_bound = Vec::new();
-        collect_non_scoped_bound_syms(&expr.item, &mut rhs_bound);
+        collect_non_scoped_bound_syms(expr, 0, &mut self.limits.unify_steps, &mut rhs_bound)?;
+        let mut seen_rhs_bound: HashSet<UniqueSymbol> = HashSet::new();
         for bsym in rhs_bound {
+            if !seen_rhs_bound.insert(bsym) {
+                continue;
+            }
             if bsym != sym
                 && !fg.pending_syms.contains(&bsym)
                 && !fg.forward_syms.contains(&bsym)
             {
-                if let Some(sch) = self.scopes.env.get(&bsym).cloned() {
-                    self.clamp_scheme_free_levels(&sch, self.arena.level - 1, stmt_span)?;
-                }
+                self.clamp_bound_sym_free_levels(bsym, self.arena.level - 1, stmt_span)?;
                 fg.clamped_syms.push(bsym);
             }
         }
         fg.remaining_defs -= 1;
         if fg.remaining_defs == 0 {
-            self.arena.level -= 1;
-            fg.active = false;
-            self.clamp_wanted_from(fg.constraint_start_id, stmt_span)?;
-            for csym in fg.clamped_syms.drain(..) {
-                if !fg.pending_syms.contains(&csym) {
-                    if let Some(sch) = self.scopes.env.get(&csym).cloned() {
-                        self.clamp_scheme_free_levels(&sch, self.arena.level, stmt_span)?;
-                    }
-                }
-            }
-            for (gsym, gty) in fg.pending_gen.drain(..) {
-                let scheme = self.generalize_checked(&gty, stmt_span)?;
-                self.env_insert(gsym, scheme);
-            }
-            fg.pending_syms.clear();
+            self.finalize_forward_block_group(fg, stmt_span)?;
         }
         Ok(())
     }
@@ -1608,35 +1986,52 @@ impl Unifier {
     fn infer_block_clamp_forward_stmt(
         &mut self,
         stmt: &Spanned<SST>,
+        pre_stmt_non_exp: bool,
+        declared_here: &[UniqueSymbol],
         fg: &mut ForwardBlockState,
     ) -> Result<(), Syntax> {
         let mut promoted_sym: Option<UniqueSymbol> = None;
         if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
             if let Some(sym) = single_pattern_sym(&pat.item) {
-                if let Some(sch) = self.scopes.env.get(&sym).cloned() {
-                    if sch.trait_bounds.is_empty()
-                        && is_non_expansive(expr, &self.scopes.mutable_symbols)
-                        && !self.scopes.mutable_symbols.contains(&sym)
-                    {
-                        fg.pending_gen.push((sym, sch.ty));
-                        fg.pending_syms.insert(sym);
-                        promoted_sym = Some(sym);
+                let pat_key = pat.span.key();
+                if !declared_here.contains(&sym) {
+                    if let Some(sch) = self.scopes.env.get(&sym).cloned() {
+                        if sch.trait_bounds.is_empty()
+                            && pre_stmt_non_exp
+                            && !self.scopes.mutable_symbols.contains(&sym)
+                            && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols)
+                            && !self.traits.trait_plan.contract_assign_sites.contains_key(&pat_key)
+                            && !self
+                                .traits
+                                .trait_plan
+                                .contract_compound_assign_sites
+                                .contains_key(&pat_key)
+                            && !self
+                                .lookup_module_exports(expr)
+                                .is_some_and(|e| !e.is_pure_init)
+                            && !self.scopes.modules.get(&sym).is_some_and(|e| !e.is_pure_init)
+                        {
+                            fg.pending_gen.push((sym, sch.ty));
+                            fg.pending_syms.insert(sym);
+                            promoted_sym = Some(sym);
+                        }
                     }
                 }
             }
         }
         let mut stmt_bound = Vec::new();
-        collect_non_scoped_bound_syms(&stmt.item, &mut stmt_bound);
+        collect_non_scoped_bound_syms(stmt, 0, &mut self.limits.unify_steps, &mut stmt_bound)?;
+        let mut seen_stmt_bound: HashSet<UniqueSymbol> = HashSet::new();
         for bsym in stmt_bound {
-            if Some(bsym) == promoted_sym
+            if !seen_stmt_bound.insert(bsym)
+                || Some(bsym) == promoted_sym
+                || declared_here.contains(&bsym)
                 || fg.pending_syms.contains(&bsym)
                 || fg.forward_syms.contains(&bsym)
             {
                 continue;
             }
-            if let Some(sch) = self.scopes.env.get(&bsym).cloned() {
-                self.clamp_scheme_free_levels(&sch, self.arena.level - 1, &stmt.span)?;
-            }
+            self.clamp_bound_sym_free_levels(bsym, self.arena.level - 1, &stmt.span)?;
             fg.clamped_syms.push(bsym);
         }
         Ok(())
@@ -1651,9 +2046,7 @@ impl Unifier {
         self.arena.level -= 1;
         self.clamp_wanted_from(fg.constraint_start_id, fallback_span)?;
         for csym in fg.clamped_syms.drain(..) {
-            if let Some(sch) = self.scopes.env.get(&csym).cloned() {
-                self.clamp_scheme_free_levels(&sch, self.arena.level, fallback_span)?;
-            }
+            self.clamp_bound_sym_free_levels(csym, self.arena.level, fallback_span)?;
         }
         Ok(())
     }
@@ -1678,19 +2071,200 @@ impl Unifier {
             return Ok(Ty::Unit);
         }
 
-        let (block_type_qnames, forward_syms) =
+        let (block_type_qnames, forward_syms, defined_at) =
             self.infer_block_pass1(stmts, is_session_root_block)?;
+        let block_forward_syms: Vec<UniqueSymbol> = forward_syms.iter().copied().collect();
+        let cur_scope_key = (
+            self.scopes.decl_scope_id,
+            self.scopes.module_decl_base_stack.len(),
+        );
+        let mut pending_by_unblock_stmt: BTreeMap<usize, Vec<UniqueSymbol>> = BTreeMap::new();
+        struct PrecomputedForwardMut {
+            sym: UniqueSymbol,
+            anns: Vec<Spanned<TypeExpr>>,
+            blocked_until: Option<usize>,
+            all_names_in_scope: bool,
+        }
+        let mut precomputed_forward_muts: Vec<PrecomputedForwardMut> = Vec::new();
+        if !forward_syms.is_empty() {
+            struct AnnotatedForwardMut {
+                sym: UniqueSymbol,
+                def_stmt_idx: usize,
+                is_pre_rhs_direct: bool,
+                anns: Vec<Spanned<TypeExpr>>,
+                ann_names: Vec<String>,
+            }
+            // Collect declaring-statement annotations for forward-referenced
+            // `mut` bindings BEFORE mutating `self.arena.level`, caching per
+            // `decl_ptr` so compound patterns are scanned once.
+            let mut anns_by_stmt_cache: HashMap<
+                usize,
+                HashMap<UniqueSymbol, Vec<Spanned<TypeExpr>>>,
+            > = HashMap::new();
+            let mut annotated_forward_muts: Vec<AnnotatedForwardMut> = Vec::new();
+            let mut needs_rebind_index = false;
+            for &sym in &block_forward_syms {
+                if !self.scopes.mutable_symbols.contains(&sym) {
+                    continue;
+                }
+                let Some(def_site) = defined_at.get(&sym) else {
+                    continue;
+                };
+                let decl_ptr = def_site.decl_stmt as *const Spanned<SST> as usize;
+                let anns_map = anns_by_stmt_cache.entry(decl_ptr).or_insert_with(|| {
+                    let mut m = HashMap::new();
+                    if let SST::Base(Base::Assign(pat, _)) = &def_site.decl_stmt.item {
+                        collect_pattern_sym_type_anns(pat, &mut m);
+                    }
+                    m
+                });
+                let Some(anns) = anns_map.remove(&sym).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let mut ann_names: Vec<String> = Vec::new();
+                collect_ann_user_type_names_vec(
+                    &anns,
+                    &mut ann_names,
+                    &mut self.limits.unify_steps,
+                    &def_site.decl_stmt.span,
+                )?;
+                // Only direct single-symbol forward assignments resolve their
+                // pattern annotation before evaluating the RHS (`infer_block_forward_assign`).
+                // All non-direct and compound-pattern declarations defer whenever
+                // any type rebind occurs anywhere inside their declaring statement.
+                let is_pre_rhs_direct = def_site.is_direct
+                    && matches!(
+                        &def_site.decl_stmt.item,
+                        SST::Base(Base::Assign(pat, _)) if single_pattern_sym(&pat.item).is_some()
+                    );
+                if !ann_names.is_empty() {
+                    needs_rebind_index = true;
+                }
+                annotated_forward_muts.push(AnnotatedForwardMut {
+                    sym,
+                    def_stmt_idx: def_site.stmt_idx,
+                    is_pre_rhs_direct,
+                    anns,
+                    ann_names,
+                });
+            }
+            let rebind_index = if needs_rebind_index {
+                let mut idx = BlockTypeRebindIndex::default();
+                for (i, s) in stmts.iter().enumerate() {
+                    index_stmt_type_rebinds(
+                        s,
+                        i,
+                        0,
+                        false,
+                        &mut self.limits.unify_steps,
+                        &mut idx,
+                    )?;
+                }
+                Some(idx)
+            } else {
+                None
+            };
+            precomputed_forward_muts.reserve(annotated_forward_muts.len());
+            for item in annotated_forward_muts {
+                let blocked_until = if let Some(ref idx) = rebind_index {
+                    if item.ann_names.is_empty() {
+                        None
+                    } else {
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            item.ann_names.len().saturating_add(1),
+                            "Type inference exceeded unification complexity limit while indexing forward `mut` type rebinds",
+                            &stmts[item.def_stmt_idx].span,
+                        )?;
+                        idx.latest_rebind_before(
+                            item.def_stmt_idx,
+                            item.is_pre_rhs_direct,
+                            &item.ann_names,
+                        )
+                    }
+                } else {
+                    None
+                };
+                let all_names_in_scope = Self::ann_user_type_names_all_in_scope(
+                    &self.scopes.type_defs,
+                    &item.anns,
+                    &mut self.limits.unify_steps,
+                    &stmts[item.def_stmt_idx].span,
+                )?;
+                precomputed_forward_muts.push(PrecomputedForwardMut {
+                    sym: item.sym,
+                    anns: item.anns,
+                    blocked_until,
+                    all_names_in_scope,
+                });
+            }
+        }
         let mut fg: Option<Box<ForwardBlockState>> = if !forward_syms.is_empty() {
             let constraint_start_id = self.traits.next_constraint_id;
             self.arena.level += 1;
-            for &sym in &forward_syms {
+            let mut forward_syms_by_stmt: HashMap<usize, Vec<UniqueSymbol>> = HashMap::new();
+            let mut direct_forward_decl_stmt: HashMap<UniqueSymbol, usize> = HashMap::new();
+            for &sym in &block_forward_syms {
                 let placeholder = self.fresh_ty_var(VarKind::Any);
                 self.env_insert(sym, Scheme::mono(placeholder));
+                if let Some(def_site) = defined_at.get(&sym) {
+                    let decl_ptr = def_site.decl_stmt as *const Spanned<SST> as usize;
+                    self.scopes.uninitialized_forward_syms.insert(sym, decl_ptr);
+                    forward_syms_by_stmt
+                        .entry(def_site.stmt_idx)
+                        .or_default()
+                        .push(sym);
+                    if def_site.is_direct {
+                        direct_forward_decl_stmt.insert(sym, def_site.stmt_idx);
+                    }
+                }
+            }
+            // Record declaring-statement contracts for forward-referenced `mut`
+            // bindings, deferring any binding whose annotated user type name is
+            // declared, imported, or shadowed by an earlier statement in Pass 2
+            // (or not yet in scope) and bucketing blocked symbols by their exact
+            // unblocking statement index.
+            for PrecomputedForwardMut {
+                sym,
+                anns,
+                blocked_until,
+                all_names_in_scope,
+            } in precomputed_forward_muts
+            {
+                if blocked_until.is_none() && all_names_in_scope {
+                    let mut checks = Vec::new();
+                    for ann in &anns {
+                        let chain = self.contract_chain_for_type_expr(&ann.item, true);
+                        super::traits::merge_contract_check_chains(&mut checks, &chain, true);
+                    }
+                    if !checks.is_empty() {
+                        self.record_mut_sym_contracts(sym, &checks);
+                    }
+                } else {
+                    if let Some(unblock_idx) = blocked_until {
+                        if unblock_idx < stmts.len() {
+                            pending_by_unblock_stmt
+                                .entry(unblock_idx)
+                                .or_default()
+                                .push(sym);
+                        }
+                    }
+                    self.scopes.pending_forward_mut_decls.insert(
+                        sym,
+                        super::PendingForwardMutDecl {
+                            decl_scope_key: cur_scope_key,
+                            anns,
+                            blocked_until_stmt_idx: blocked_until,
+                        },
+                    );
+                }
             }
             let remaining_defs = forward_syms.len();
             Some(Box::new(ForwardBlockState {
                 active: true,
                 forward_syms,
+                forward_syms_by_stmt,
+                direct_forward_decl_stmt,
                 pending_gen: Vec::new(),
                 pending_syms: HashSet::new(),
                 clamped_syms: Vec::new(),
@@ -1708,7 +2282,9 @@ impl Unifier {
                 if fg_state.active {
                     if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
                         if let Some(sym) = single_pattern_sym(&pat.item) {
-                            if fg_state.forward_syms.remove(&sym) {
+                            if fg_state.direct_forward_decl_stmt.get(&sym) == Some(&stmt_idx)
+                                && fg_state.forward_syms.remove(&sym)
+                            {
                                 if !is_session_root_block
                                     && self.is_session_root_decl_scope()
                                     && !self.scopes.session_dep_capture_stack.is_empty()
@@ -1720,6 +2296,55 @@ impl Unifier {
                                 ) {
                                     loop_err = Some(err);
                                     break;
+                                }
+                                // Finalize any non-direct forward symbols whose
+                                // declaring assignment lived inside `expr`.
+                                if fg_state.active {
+                                    if let Some(declared_nested) =
+                                        fg_state.forward_syms_by_stmt.remove(&stmt_idx)
+                                    {
+                                        for fsym in declared_nested {
+                                            if !fg_state.forward_syms.remove(&fsym) {
+                                                continue;
+                                            }
+                                            self.scopes.uninitialized_forward_syms.remove(&fsym);
+                                            self.scopes.pending_forward_mut_decls.remove(&fsym);
+                                            if let Err(err) = self.clamp_bound_sym_free_levels(
+                                                fsym,
+                                                self.arena.level - 1,
+                                                &stmt.span,
+                                            ) {
+                                                loop_err = Some(err);
+                                                break;
+                                            }
+                                            fg_state.clamped_syms.push(fsym);
+                                            fg_state.remaining_defs =
+                                                fg_state.remaining_defs.saturating_sub(1);
+                                        }
+                                    }
+                                    if loop_err.is_some() {
+                                        break;
+                                    }
+                                    if fg_state.remaining_defs == 0 {
+                                        if let Err(err) =
+                                            self.finalize_forward_block_group(fg_state, &stmt.span)
+                                        {
+                                            loop_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(unblock_syms) = pending_by_unblock_stmt.remove(&stmt_idx)
+                                {
+                                    if let Err(err) = self.advance_pending_forward_mut_decls(
+                                        &unblock_syms,
+                                        stmt_idx,
+                                        cur_scope_key,
+                                        &stmt.span,
+                                    ) {
+                                        loop_err = Some(err);
+                                        break;
+                                    }
                                 }
                                 last_ty = Ty::Unit;
                                 continue;
@@ -1740,10 +2365,33 @@ impl Unifier {
                     loop_err = Some(err);
                     break;
                 }
+                if let Some(unblock_syms) = pending_by_unblock_stmt.remove(&stmt_idx) {
+                    if let Err(err) = self.advance_pending_forward_mut_decls(
+                        &unblock_syms,
+                        stmt_idx,
+                        cur_scope_key,
+                        &stmt.span,
+                    ) {
+                        loop_err = Some(err);
+                        break;
+                    }
+                }
                 last_ty = Ty::Unit;
                 continue;
             }
 
+            let pre_stmt_non_exp = if fg.as_deref().is_some_and(|fg_state| fg_state.active) {
+                match &stmt.item {
+                    SST::Base(Base::Assign(pat, expr))
+                        if single_pattern_sym(&pat.item).is_some() =>
+                    {
+                        self.is_non_expansive(expr)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
             let prev_direct_ptr = self.scopes.session_direct_root_node_ptr;
             if is_session_root_block {
                 self.scopes.session_direct_root_node_ptr = match &stmt.item {
@@ -1763,14 +2411,72 @@ impl Unifier {
                 }
             }
 
+            if let Some(unblock_syms) = pending_by_unblock_stmt.remove(&stmt_idx) {
+                if let Err(err) = self.advance_pending_forward_mut_decls(
+                    &unblock_syms,
+                    stmt_idx,
+                    cur_scope_key,
+                    &stmt.span,
+                ) {
+                    loop_err = Some(err);
+                    break;
+                }
+            }
+
             if let Some(fg_state) = fg.as_deref_mut() {
                 if fg_state.active {
-                    if let Err(err) = self.infer_block_clamp_forward_stmt(stmt, fg_state) {
+                    // If this statement was a compound or nested forward-declaring
+                    // statement, mark its forward symbols as defined, clamp all
+                    // sibling and nested non-scoped bindings down to the outer
+                    // level BEFORE decrementing `self.arena.level`, and finalize
+                    // the forward group once all definitions arrive.
+                    let mut declared_here: Vec<UniqueSymbol> = Vec::new();
+                    if let Some(stmt_forward_syms) = fg_state.forward_syms_by_stmt.remove(&stmt_idx)
+                    {
+                        for fsym in stmt_forward_syms {
+                            if !fg_state.forward_syms.remove(&fsym) {
+                                continue;
+                            }
+                            declared_here.push(fsym);
+                            self.scopes.uninitialized_forward_syms.remove(&fsym);
+                            self.scopes.pending_forward_mut_decls.remove(&fsym);
+                            if let Err(err) = self.clamp_bound_sym_free_levels(
+                                fsym,
+                                self.arena.level - 1,
+                                &stmt.span,
+                            ) {
+                                loop_err = Some(err);
+                                break;
+                            }
+                            fg_state.clamped_syms.push(fsym);
+                            fg_state.remaining_defs = fg_state.remaining_defs.saturating_sub(1);
+                        }
+                    }
+                    if loop_err.is_some() {
+                        break;
+                    }
+                    if let Err(err) = self.infer_block_clamp_forward_stmt(
+                        stmt,
+                        pre_stmt_non_exp,
+                        &declared_here,
+                        fg_state,
+                    ) {
                         loop_err = Some(err);
                         break;
                     }
+                    if fg_state.remaining_defs == 0 {
+                        if let Err(err) = self.finalize_forward_block_group(fg_state, &stmt.span) {
+                            loop_err = Some(err);
+                            break;
+                        }
+                    }
                 }
             }
+        }
+
+        for sym in block_forward_syms {
+            self.scopes.uninitialized_forward_syms.remove(&sym);
+            self.scopes.pending_forward_mut_decls.remove(&sym);
         }
 
         if let Some(mut fg_state) = fg {
@@ -1825,10 +2531,7 @@ impl Unifier {
             }
             self.clamp_levels(&wc.ty, self.arena.level, span)?;
             if let Some(er) = wc.effect {
-                let (_, tail) = self.flatten_effect_row(&er);
-                if let Some(rv) = tail {
-                    self.lower_row_var_level(rv, self.arena.level);
-                }
+                self.clamp_effect_row_levels(&er, self.arena.level, span)?;
             }
         }
         let new_sm: Vec<(Ty, Ty, EffectRow)> = self
@@ -1845,10 +2548,7 @@ impl Unifier {
         for (lty, rty, er) in new_sm {
             self.clamp_levels(&lty, self.arena.level, span)?;
             self.clamp_levels(&rty, self.arena.level, span)?;
-            let (_, tail) = self.flatten_effect_row(&er);
-            if let Some(rv) = tail {
-                self.lower_row_var_level(rv, self.arena.level);
-            }
+            self.clamp_effect_row_levels(&er, self.arena.level, span)?;
         }
         let new_ti: Vec<(Ty, Ty)> = self
             .traits
@@ -1878,6 +2578,7 @@ impl Unifier {
         expr: &Spanned<SST>,
         eff: &EffectRow,
         is_direct_root_stmt: bool,
+        stmt_ptr: usize,
     ) -> Result<(), Syntax> {
         if !is_direct_root_stmt
             && self.is_session_root_decl_scope()
@@ -1896,22 +2597,36 @@ impl Unifier {
             }
         }
 
-        // Case 1: Single symbol binding (`x = expr`, `x: T = expr`, `mut x = expr`, or `x := expr`).
-        let single_sym_and_ann: Option<(UniqueSymbol, Option<&Spanned<TypeExpr>>)> = match &pat.item
-        {
-            Pattern::Symbol(sym) => Some((*sym, None)),
-            Pattern::Typed(inner, ty_ann) => match &inner.item {
-                Pattern::Symbol(sym) => Some((*sym, Some(ty_ann))),
-                _ => None,
-            },
-            _ => None,
+        // Case 1: Single symbol binding (`x = expr`, `x :: T = expr`,
+        // stacked `(x :: T1) :: T2 = expr`, `mut x = expr`, or `x := expr`).
+        let mut stacked_anns: Vec<&Spanned<TypeExpr>> = Vec::new();
+        let single_sym = {
+            let mut cur = &pat.item;
+            loop {
+                match cur {
+                    Pattern::Symbol(sym) => break Some(*sym),
+                    Pattern::Typed(inner, ty_ann) => {
+                        stacked_anns.push(ty_ann);
+                        cur = &inner.item;
+                    }
+                    _ => break None,
+                }
+            }
         };
-        if let Some((sym, ty_ann)) = single_sym_and_ann {
-            return self.infer_assign_single_sym(sym, ty_ann, pat, expr, eff, is_direct_root_stmt);
+        if let Some(sym) = single_sym {
+            return self.infer_assign_single_sym(
+                sym,
+                &stacked_anns,
+                pat,
+                expr,
+                eff,
+                is_direct_root_stmt,
+                stmt_ptr,
+            );
         }
 
         // Case 2: Compound pattern destructuring.
-        self.infer_assign_compound_pat(pat, expr, eff)
+        self.infer_assign_compound_pat(pat, expr, eff, stmt_ptr)
     }
 
     #[inline(never)]
@@ -2277,6 +2992,7 @@ impl Unifier {
                 };
                 if changed {
                     self.insert_scoped_type_def_rebind(local_tname, updated);
+                    self.refresh_pending_forward_mut_contracts(&pat.span)?;
                 }
             }
         }
@@ -2290,7 +3006,9 @@ impl Unifier {
         self.record_session_sym_ref(sym);
         self.record_session_ty_deps(existing_ty);
         if let Some(checks) = self.scopes.mut_sym_contracts.get(&sym).cloned() {
-            for (cname, access) in checks {
+            for check in checks {
+                let cname = check.name;
+                let access = check.access;
                 if let Some(def) = self.scopes.canonical_type_defs.get(&cname) {
                     Self::record_session_canonical_dep_lookup_on(
                         &mut self.scopes.session_dep_capture_stack,
@@ -2331,27 +3049,77 @@ impl Unifier {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn infer_assign_mut_reassign(
         &mut self,
         sym: UniqueSymbol,
         existing: Scheme,
-        ty_ann: Option<&Spanned<TypeExpr>>,
+        ty_anns: &[&Spanned<TypeExpr>],
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
+        stmt_ptr: usize,
     ) -> Result<(), Syntax> {
-        self.record_session_mut_reassign_deps(sym, &existing.ty);
-        if self.ty_contains_union(&existing.ty) {
+        let is_forward_init = self
+            .scopes
+            .uninitialized_forward_syms
+            .get(&sym)
+            .copied()
+            == Some(stmt_ptr);
+        if is_forward_init {
+            self.scopes.uninitialized_forward_syms.remove(&sym);
+            self.scopes.pending_forward_mut_decls.remove(&sym);
+        } else {
+            self.record_session_mut_reassign_deps(sym, &existing.ty);
+        }
+        let mut resolved_ann_layers: Vec<(
+            &Spanned<TypeExpr>,
+            Ty,
+            Vec<super::traits::ContractCheck>,
+        )> = Vec::with_capacity(ty_anns.len());
+        if !ty_anns.is_empty() {
+            self.push_ann_scope(HashMap::new());
+            let ann_res: Result<(), Syntax> = (|| {
+                let outer_ann = ty_anns[0];
+                let outer_ty = self.resolve_type_expr(outer_ann)?;
+                let outer_chain = self.contract_chain_for_type_expr(&outer_ann.item, true);
+                resolved_ann_layers.push((outer_ann, outer_ty.clone(), outer_chain));
+                let mut cur_ty = outer_ty;
+                for &inner_ann in &ty_anns[1..] {
+                    let inner_ty = self.resolve_type_expr(inner_ann)?;
+                    let inner_chain = self.contract_chain_for_type_expr(&inner_ann.item, true);
+                    if self.ty_needs_bidirectional(&cur_ty)
+                        || self.ty_needs_bidirectional(&inner_ty)
+                    {
+                        self.check_subtype(&cur_ty, &inner_ty, &inner_ann.span)?;
+                    } else {
+                        self.unify(&cur_ty, &inner_ty, &inner_ann.span)?;
+                    }
+                    resolved_ann_layers.push((inner_ann, inner_ty.clone(), inner_chain));
+                    cur_ty = inner_ty;
+                }
+                Ok(())
+            })();
+            self.pop_ann_scope();
+            ann_res?;
+        }
+        if is_forward_init && !resolved_ann_layers.is_empty() {
+            let (outer_ann, outer_ty, _) = &resolved_ann_layers[0];
+            self.infer_or_check_against(expr, outer_ty, eff, &outer_ann.span)?;
+            self.unify(&existing.ty, outer_ty, &pat.span)?;
+        } else if self.ty_contains_union(&existing.ty) {
             self.check_expr(expr, &existing.ty, eff)?;
-            if let Some(ann) = ty_ann {
-                let ann_ty = self.resolve_type_expr(ann)?;
-                self.check_subtype(&existing.ty, &ann_ty, &ann.span)?;
+            for (ann, ann_ty, _) in &resolved_ann_layers {
+                self.check_subtype(&existing.ty, ann_ty, &ann.span)?;
             }
         } else {
             let rhs_ty = self.infer(expr, eff)?;
-            if let Some(ann) = ty_ann {
-                let ann_ty = self.resolve_type_expr(ann)?;
-                self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+            for (ann, ann_ty, _) in &resolved_ann_layers {
+                if self.ty_needs_bidirectional(&rhs_ty) || self.ty_needs_bidirectional(ann_ty) {
+                    self.check_subtype(&rhs_ty, ann_ty, &ann.span)?;
+                } else {
+                    self.unify(&rhs_ty, ann_ty, &ann.span)?;
+                }
             }
             if self.ty_needs_bidirectional(&existing.ty) || self.ty_needs_bidirectional(&rhs_ty) {
                 self.check_subtype(&rhs_ty, &existing.ty, &pat.span)?;
@@ -2359,31 +3127,46 @@ impl Unifier {
                 self.unify(&existing.ty, &rhs_ty, &pat.span)?;
             }
         }
+        let pending_checks = if is_forward_init {
+            Vec::new()
+        } else {
+            self.resolve_pending_forward_mut_contracts(sym, &pat.span)?
+        };
         let mut checks = self
             .scopes
             .mut_sym_contracts
             .get(&sym)
             .cloned()
             .unwrap_or_default();
-        if let Some(ann) = ty_ann {
-            for c in self.contract_chain_for_type_expr(&ann.item, true) {
-                if !checks.iter().any(|(n, _)| n == &c.0) {
-                    checks.push(c);
-                }
-            }
+        super::traits::merge_contract_check_chains(&mut checks, &pending_checks, false);
+        for (_, _, chain) in &resolved_ann_layers {
+            super::traits::merge_contract_check_chains(&mut checks, chain, false);
         }
         if !checks.is_empty() {
+            self.sanitize_contract_checks_for_ty(&mut checks, &existing.ty);
+            for (_, ann_ty, _) in &resolved_ann_layers {
+                self.sanitize_contract_checks_for_ty(&mut checks, ann_ty);
+            }
             self.add_contract_condition_effect(eff, &pat.span)?;
+            if is_forward_init {
+                self.record_mut_sym_contracts(sym, &checks);
+            }
             self.traits
                 .trait_plan
                 .contract_assign_sites
                 .insert(pat.span.key(), checks);
         }
-        // Any reassignment invalidates prior static module/path metadata for `sym`.
-        self.scopes.std_map_mod_syms.remove(&sym);
-        self.scopes.std_map_path_fns.remove(&sym);
-        if self.scopes.modules.remove(&sym).is_some() {
-            self.scopes.dead_mod_syms.insert(sym, ());
+        if is_forward_init {
+            for (ann, ann_ty, _) in &resolved_ann_layers {
+                self.attach_fn_type_contracts(expr, &ann.item, ann_ty, &existing.ty, &ann.span)?;
+            }
+        } else {
+            // Any reassignment invalidates prior static module/path metadata for `sym`.
+            self.scopes.std_map_mod_syms.remove(&sym);
+            self.scopes.std_map_path_fns.remove(&sym);
+            if self.scopes.modules.remove(&sym).is_some() {
+                self.scopes.dead_mod_syms.insert(sym, ());
+            }
         }
         Ok(())
     }
@@ -2437,7 +3220,11 @@ impl Unifier {
                             }
                             self.record_session_ty_deps(&field_scheme.ty);
                         }
+                        let mut bound_scheme = field_scheme;
                         if let Some(sub) = mod_exports.nested.get(field) {
+                            if sub.has_opaque_module_ty_in_subtree {
+                                bound_scheme = Scheme::mono(super::std_map_path_module_ty());
+                            }
                             let is_synthetic_std_unpack = pat.span.source().is_builtin_std()
                                 || (self.is_repl_env_field_expr(expr) && field == "std");
                             let bound_sub = if is_synthetic_std_unpack {
@@ -2448,7 +3235,7 @@ impl Unifier {
                             };
                             self.register_live_module(sym, bound_sub);
                         }
-                        self.env_insert(sym, field_scheme);
+                        self.env_insert(sym, bound_scheme);
                         return true;
                     }
                 }
@@ -2462,15 +3249,20 @@ impl Unifier {
         &mut self,
         sym: UniqueSymbol,
         is_mut: bool,
-        ty_ann: Option<&'a Spanned<TypeExpr>>,
+        ty_anns: &[&'a Spanned<TypeExpr>],
         expr: &Spanned<SST>,
     ) -> Result<Box<SingleSymAssignPrep<'a>>, Syntax> {
-        let assign_contract_checks = ty_ann
-            .map(|ann| self.contract_chain_for_type_expr(&ann.item, true))
-            .unwrap_or_default();
+        let mut assign_contract_checks = Vec::new();
+        for ann in ty_anns {
+            let chain = self.contract_chain_for_type_expr(&ann.item, true);
+            super::traits::merge_contract_check_chains(&mut assign_contract_checks, &chain, false);
+        }
         let non_exp = !is_mut
             && assign_contract_checks.is_empty()
-            && is_non_expansive(expr, &self.scopes.mutable_symbols);
+            && self.is_non_expansive(expr)
+            && !self
+                .lookup_module_exports(expr)
+                .is_some_and(|e| !e.is_pure_init);
 
         // Check for direct self-recursion (`f = pat -> ... f ...`).
         let mut rhs_refs = HashSet::new();
@@ -2481,7 +3273,8 @@ impl Unifier {
             self.arena.level += 1;
         }
         self.push_ann_scope(HashMap::new());
-        let (ann_spec, explicit_bounds, ann_record_snapshots) = match ty_ann {
+        let ty_ann = ty_anns.first().copied();
+        let (ann_spec, extra_ann_layers, explicit_bounds, ann_record_snapshots) = match ty_ann {
             Some(ann) => {
                 let (t, bounds, explicit_has_vars) = match self.resolve_maybe_constrained_type(ann)
                 {
@@ -2494,10 +3287,38 @@ impl Unifier {
                         return Err(err);
                     }
                 };
+                let mut extra_layers: Vec<(Ty, &'a Spanned<TypeExpr>)> =
+                    Vec::with_capacity(ty_anns.len().saturating_sub(1));
+                let mut cur_ty = t.clone();
+                for &inner_ann in &ty_anns[1..] {
+                    let inner_res: Result<Ty, Syntax> = (|| {
+                        let inner_ty = self.resolve_type_expr(inner_ann)?;
+                        if self.ty_needs_bidirectional(&cur_ty)
+                            || self.ty_needs_bidirectional(&inner_ty)
+                        {
+                            self.check_subtype(&cur_ty, &inner_ty, &inner_ann.span)?;
+                        } else {
+                            self.unify(&cur_ty, &inner_ty, &inner_ann.span)?;
+                        }
+                        Ok(inner_ty)
+                    })();
+                    let inner_ty = match inner_res {
+                        Ok(it) => it,
+                        Err(err) => {
+                            self.pop_ann_scope();
+                            if non_exp {
+                                self.arena.level -= 1;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    extra_layers.push((inner_ty.clone(), inner_ann));
+                    cur_ty = inner_ty;
+                }
                 let snaps = self.snapshot_record_constraint_vars(&t, &explicit_has_vars);
-                (Some((t, ann)), bounds, snaps)
+                (Some((t, ann)), extra_layers, bounds, snaps)
             }
-            None => (None, Vec::new(), Vec::new()),
+            None => (None, Vec::new(), Vec::new(), Vec::new()),
         };
         let prev_givens_len = self.traits.given_dicts.len();
         let mut explicit_bounds_with_syms: Vec<(crate::common::TraitBound, UniqueSymbol)> =
@@ -2556,6 +3377,7 @@ impl Unifier {
             non_exp,
             assign_contract_checks,
             ann_spec,
+            extra_ann_layers,
             ann_record_snapshots,
             prev_givens_len,
             explicit_bounds_with_syms,
@@ -2569,7 +3391,7 @@ impl Unifier {
     fn infer_assign_single_sym_finish(
         &mut self,
         sym: UniqueSymbol,
-        ty_ann: Option<&Spanned<TypeExpr>>,
+        ty_anns: &[&Spanned<TypeExpr>],
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
@@ -2577,11 +3399,13 @@ impl Unifier {
         rhs_ty: Ty,
         mod_exports_out: Option<Arc<super::ModuleExports>>,
     ) -> Result<(), Syntax> {
+        let ty_ann = ty_anns.first().copied();
         let SingleSymAssignPrep {
             is_mut,
             non_exp,
             assign_contract_checks,
             ann_spec,
+            extra_ann_layers,
             ann_record_snapshots,
             prev_givens_len,
             explicit_bounds_with_syms,
@@ -2628,21 +3452,33 @@ impl Unifier {
         };
 
         // Enforce boundary contracts on the binding's value or function signature.
+        let mut assign_contract_checks = assign_contract_checks;
         let contract_res: Result<(), Syntax> = (|| {
             if !assign_contract_checks.is_empty() {
+                self.sanitize_contract_checks_for_ty(&mut assign_contract_checks, &final_ty);
+                for (layer_ty, _) in &extra_ann_layers {
+                    self.sanitize_contract_checks_for_ty(&mut assign_contract_checks, layer_ty);
+                }
                 self.add_contract_condition_effect(eff, &pat.span)?;
                 self.traits
                     .trait_plan
                     .contract_assign_sites
                     .insert(pat.span.key(), assign_contract_checks.clone());
                 if is_mut {
-                    self.scopes
-                        .mut_sym_contracts
-                        .insert(sym, assign_contract_checks);
+                    self.record_mut_sym_contracts(sym, &assign_contract_checks);
                 }
             }
             if let Some(ann) = ty_ann {
-                self.attach_fn_type_contracts(expr, &ann.item, &final_ty, &ann.span)?;
+                self.attach_fn_type_contracts(expr, &ann.item, &final_ty, &final_ty, &ann.span)?;
+            }
+            for (layer_ty, layer_ann) in &extra_ann_layers {
+                self.attach_fn_type_contracts(
+                    expr,
+                    &layer_ann.item,
+                    layer_ty,
+                    &final_ty,
+                    &layer_ann.span,
+                )?;
             }
             Ok(())
         })();
@@ -2835,10 +3671,7 @@ impl Unifier {
                 for sm in to_bubble {
                     self.clamp_levels(&sm.lhs_ty, outer_level, &sm.span)?;
                     self.clamp_levels(&sm.rhs_ty, outer_level, &sm.span)?;
-                    let (_, tail) = self.flatten_effect_row(&sm.eff);
-                    if let Some(rv) = tail {
-                        self.lower_row_var_level(rv, outer_level);
-                    }
+                    self.clamp_effect_row_levels(&sm.eff, outer_level, &sm.span)?;
                     self.push_deferred_smartmatch(sm);
                 }
                 let remaining_ti = self.drain_resolved_tuple_indices(pending_tuple_indices)?;
@@ -2877,6 +3710,29 @@ impl Unifier {
             }
 
             self.arena.level -= 1;
+            let rhs_clamp_res: Result<(), Syntax> = (|| {
+                let mut rhs_bound = Vec::new();
+                collect_non_scoped_bound_syms(
+                    expr,
+                    0,
+                    &mut self.limits.unify_steps,
+                    &mut rhs_bound,
+                )?;
+                let mut seen_rhs_bound: HashSet<UniqueSymbol> = HashSet::new();
+                for bsym in rhs_bound {
+                    if bsym != sym && seen_rhs_bound.insert(bsym) {
+                        self.clamp_bound_sym_free_levels(bsym, self.arena.level, &pat.span)?;
+                    }
+                }
+                if let Some(ref exports) = mod_exports_out {
+                    self.clamp_module_exports_free_levels(exports, self.arena.level, &pat.span)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = rhs_clamp_res {
+                self.traits.given_dicts.truncate(prev_givens_len);
+                return Err(err);
+            }
             let mut scheme = match self.generalize_checked(&final_ty, &pat.span) {
                 Ok(s) => s,
                 Err(err) => {
@@ -2889,14 +3745,27 @@ impl Unifier {
             } else {
                 None
             };
-            let abstracted = self.resolve_wanted_for_scope(
-                rhs_wanted,
-                Some(sym),
-                &scheme.ty_vars,
-                &scheme.row_vars,
-                explicit_opt,
-                false,
-            );
+            let abstracted = if mod_exports_out.is_some() {
+                self.resolve_wanted_for_scope(rhs_wanted, None, Some(&mut scheme), None, false)
+            } else if matches!(&expr.item, SST::ScopedModule(_))
+                && explicit_bounds_with_syms.is_empty()
+            {
+                self.resolve_wanted_for_scope(
+                    rhs_wanted,
+                    None,
+                    Some(&mut scheme),
+                    explicit_opt,
+                    false,
+                )
+            } else {
+                self.resolve_wanted_for_scope(
+                    rhs_wanted,
+                    Some(sym),
+                    Some(&mut scheme),
+                    explicit_opt,
+                    false,
+                )
+            };
             self.traits.given_dicts.truncate(prev_givens_len);
             scheme.trait_bounds = abstracted?;
             if !scheme.trait_bounds.is_empty() {
@@ -2957,6 +3826,9 @@ impl Unifier {
             };
             let clamp_res = (|| -> Result<(), Syntax> {
                 self.clamp_levels(&stored_ty, self.arena.level, &pat.span)?;
+                if let Some(ref exports) = mod_exports_out {
+                    self.clamp_module_exports_free_levels(exports, self.arena.level, &pat.span)?;
+                }
                 if !pending_smartmatches.is_empty()
                     && self.traits.smartmatch_stack.len() == 1
                     && !self.scopes.session_dep_capture_stack.is_empty()
@@ -2966,10 +3838,7 @@ impl Unifier {
                 for sm in pending_smartmatches {
                     self.clamp_levels(&sm.lhs_ty, self.arena.level, &sm.span)?;
                     self.clamp_levels(&sm.rhs_ty, self.arena.level, &sm.span)?;
-                    let (_, tail) = self.flatten_effect_row(&sm.eff);
-                    if let Some(rv) = tail {
-                        self.lower_row_var_level(rv, self.arena.level);
-                    }
+                    self.clamp_effect_row_levels(&sm.eff, self.arena.level, &sm.span)?;
                     self.push_deferred_smartmatch(sm);
                 }
                 if !pending_tuple_indices.is_empty()
@@ -2989,7 +3858,7 @@ impl Unifier {
                 self.traits.given_dicts.truncate(prev_givens_len);
                 return Err(err);
             }
-            let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], &[], None, false);
+            let res = self.resolve_wanted_for_scope(rhs_wanted, None, None, None, false);
             self.traits.given_dicts.truncate(prev_givens_len);
             let _ = res?;
             let boxed_ty = self.box_mono_ty(stored_ty);
@@ -3004,7 +3873,15 @@ impl Unifier {
         }
         if ty_ann.is_none() {
             if let Some(exports) = mod_exports_out {
-                if !is_mut || !exports.has_std_map_path_in_subtree {
+                let sym_has_trait_bounds = self
+                    .scopes
+                    .env
+                    .get(&sym)
+                    .is_some_and(|sch| !sch.trait_bounds.is_empty());
+                if !is_mut
+                    && !self.traits.trait_plan.fn_dict_params.contains_key(&sym)
+                    && !sym_has_trait_bounds
+                {
                     let is_synthetic_std_unpack = pat.span.source().is_builtin_std()
                         || (self.is_repl_env_field_expr(expr)
                             && matches!(
@@ -3037,22 +3914,27 @@ impl Unifier {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn infer_assign_single_sym(
         &mut self,
         sym: UniqueSymbol,
-        ty_ann: Option<&Spanned<TypeExpr>>,
+        ty_anns: &[&Spanned<TypeExpr>],
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
         is_direct_root_stmt: bool,
+        stmt_ptr: usize,
     ) -> Result<(), Syntax> {
-        // Re-assignment of an existing `mut` variable (`x := expr`).
+        // Re-assignment of an existing `mut` variable (`x := expr`) or
+        // initialization of a forward-referenced symbol inside a nested block.
         if let Some(existing) = self.scopes.env.get(&sym).cloned() {
-            return self.infer_assign_mut_reassign(sym, existing, ty_ann, pat, expr, eff);
+            return self.infer_assign_mut_reassign(
+                sym, existing, ty_anns, pat, expr, eff, stmt_ptr,
+            );
         }
 
         let is_mut = self.scopes.mutable_symbols.contains(&sym);
-        if !is_mut && ty_ann.is_none() && self.infer_assign_try_mod_field_rebind(sym, pat, expr) {
+        if !is_mut && ty_anns.is_empty() && self.infer_assign_try_mod_field_rebind(sym, pat, expr) {
             return Ok(());
         }
 
@@ -3061,11 +3943,11 @@ impl Unifier {
             && !is_mut
             && !self.is_repl_env_field_expr(expr)
             && !matches!(&expr.item, SST::ScopedModule(_))
-            && is_non_expansive(expr, &self.scopes.mutable_symbols);
+            && self.is_non_expansive(expr);
         if capture_constrained {
             self.push_session_dep_capture(None, None);
         }
-        let res = self.infer_assign_single_sym_body(sym, is_mut, ty_ann, pat, expr, eff);
+        let res = self.infer_assign_single_sym_body(sym, is_mut, ty_anns, pat, expr, eff);
         if capture_constrained {
             if let Some(frame) = self.pop_session_dep_capture() {
                 if res.is_ok() && self.traits.trait_plan.fn_dict_params.contains_key(&sym) {
@@ -3083,12 +3965,13 @@ impl Unifier {
         &mut self,
         sym: UniqueSymbol,
         is_mut: bool,
-        ty_ann: Option<&Spanned<TypeExpr>>,
+        ty_anns: &[&Spanned<TypeExpr>],
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
-        let prep = self.infer_assign_single_sym_prepare(sym, is_mut, ty_ann, expr)?;
+        let ty_ann = ty_anns.first().copied();
+        let prep = self.infer_assign_single_sym_prepare(sym, is_mut, ty_anns, expr)?;
 
         // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
         let infer_rhs_res: Result<(Ty, Option<Arc<super::ModuleExports>>), Syntax> =
@@ -3104,9 +3987,7 @@ impl Unifier {
                 self.trackers.pending_inter_arm_spans = prev_spans;
                 res
             } else {
-                let allow_mod_exports = |exports: &super::ModuleExports| {
-                    ty_ann.is_none() && (!is_mut || !exports.has_std_map_path_in_subtree)
-                };
+                let allow_mod_exports = |_exports: &super::ModuleExports| ty_ann.is_none() && !is_mut;
                 match &expr.item {
                     SST::ScopedModule(sm) => self
                         .infer_module_detailed(sm, eff, true)
@@ -3135,7 +4016,16 @@ impl Unifier {
             }
         };
 
-        self.infer_assign_single_sym_finish(sym, ty_ann, pat, expr, eff, prep, rhs_ty, mod_exports_out)
+        self.infer_assign_single_sym_finish(
+            sym,
+            ty_anns,
+            pat,
+            expr,
+            eff,
+            prep,
+            rhs_ty,
+            mod_exports_out,
+        )
     }
 
     #[inline(never)]
@@ -3144,15 +4034,36 @@ impl Unifier {
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
+        stmt_ptr: usize,
     ) -> Result<(), Syntax> {
-        let non_exp = is_non_expansive(expr, &self.scopes.mutable_symbols)
-            && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols);
+        let mut pat_syms_check = Vec::new();
+        collect_all_pattern_syms(&pat.item, &mut pat_syms_check);
+        let declares_forward_sym = pat_syms_check.iter().any(|s| {
+            self.scopes
+                .uninitialized_forward_syms
+                .get(s)
+                .copied()
+                == Some(stmt_ptr)
+        });
+        let pre_expr_non_exp = self.is_non_expansive(expr);
+        let pre_pat_non_exp = self.is_pattern_non_expansive(&pat.item);
+        let pre_non_exp = !declares_forward_sym
+            && pre_expr_non_exp
+            && pre_pat_non_exp
+            && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols)
+            && !self
+                .lookup_module_exports(expr)
+                .is_some_and(|e| !e.is_pure_init);
         let prev_constraint_id = self.traits.next_constraint_id;
-        if non_exp {
+        if pre_non_exp {
             self.arena.level += 1;
         }
         self.push_ann_scope(HashMap::new());
-        let bind_outcome: Result<Vec<(UniqueSymbol, Ty)>, Syntax> = (|| {
+        type CompoundAssignBind = (
+            Vec<(UniqueSymbol, Ty)>,
+            Vec<(UniqueSymbol, Vec<super::traits::ContractCheck>)>,
+        );
+        let bind_outcome: Result<CompoundAssignBind, Syntax> = (|| {
             let union_hint = self.pattern_union_hint(pat)?;
             let rhs_ty = if let Some(hint_ty) = union_hint {
                 self.check_expr(expr, &hint_ty, eff)?;
@@ -3163,41 +4074,132 @@ impl Unifier {
             let mut bound = Vec::new();
             self.bind_pattern(pat, &rhs_ty, &mut bound, false)?;
             self.drain_active_tuple_indices(&pat.span)?;
-            self.attach_pattern_typed_contracts(pat, eff)?;
-            Ok(bound)
+            let typed_checks = self.collect_pattern_typed_contracts(pat, &bound, eff)?;
+            Ok((bound, typed_checks))
         })();
         self.pop_ann_scope();
-        let bound = match bind_outcome {
+        let (bound, typed_checks) = match bind_outcome {
             Ok(b) => b,
             Err(err) => {
-                if non_exp {
+                if pre_non_exp {
                     self.arena.level -= 1;
                 }
                 return Err(err);
             }
         };
-        if non_exp {
+        let post_pat_non_exp = self.is_pattern_non_expansive(&pat.item);
+        let typed_checks_map: HashMap<UniqueSymbol, Vec<super::traits::ContractCheck>> =
+            typed_checks.into_iter().collect();
+        let mut site_checks: Vec<(UniqueSymbol, Vec<super::traits::ContractCheck>)> = Vec::new();
+        let mut push_site = |sym: UniqueSymbol, mut checks: Vec<super::traits::ContractCheck>| {
+            if checks.is_empty() {
+                return;
+            }
+            if let Some((_, existing)) = site_checks.iter_mut().find(|(s, _)| *s == sym) {
+                super::traits::merge_contract_check_chains(existing, &checks, false);
+            } else {
+                super::traits::normalize_chain_scalar_kinds(&mut checks);
+                site_checks.push((sym, checks));
+            }
+        };
+        if pre_non_exp {
             self.arena.level -= 1;
             self.clamp_wanted_from(prev_constraint_id, &pat.span)?;
-            for (sym, ty) in bound {
-                let scheme = self.generalize_checked(&ty, &pat.span)?;
-                self.env_insert(sym, scheme);
+            let mut rhs_bound = Vec::new();
+            collect_non_scoped_bound_syms(expr, 0, &mut self.limits.unify_steps, &mut rhs_bound)?;
+            let mut seen_rhs_bound: HashSet<UniqueSymbol> = HashSet::new();
+            for bsym in rhs_bound {
+                if seen_rhs_bound.insert(bsym) {
+                    self.clamp_bound_sym_free_levels(bsym, self.arena.level, &pat.span)?;
+                }
+            }
+            if post_pat_non_exp && typed_checks_map.is_empty() {
+                for (sym, ty) in &bound {
+                    let scheme = self.generalize_checked(ty, &pat.span)?;
+                    self.env_insert(*sym, scheme);
+                }
+            } else {
+                for (sym, ty) in &bound {
+                    self.clamp_levels(ty, self.arena.level, &pat.span)?;
+                    if let Some(inline_checks) = typed_checks_map.get(sym) {
+                        push_site(*sym, inline_checks.clone());
+                    }
+                    let boxed_ty = self.box_mono_ty(ty.clone());
+                    self.env_insert(*sym, Scheme::mono(boxed_ty));
+                }
             }
         } else {
-            for (sym, ty) in bound {
+            for (sym, ty) in &bound {
+                let sym = *sym;
+                let ty = ty.clone();
                 self.clamp_levels(&ty, self.arena.level, &pat.span)?;
-                if let Some(existing) = self.scopes.env.get(&sym).cloned() {
+                let is_forward_init = self
+                    .scopes
+                    .uninitialized_forward_syms
+                    .get(&sym)
+                    .copied()
+                    == Some(stmt_ptr);
+                if is_forward_init {
+                    self.scopes.uninitialized_forward_syms.remove(&sym);
+                    self.scopes.pending_forward_mut_decls.remove(&sym);
+                    let mut checks = self
+                        .scopes
+                        .mut_sym_contracts
+                        .get(&sym)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(inline_checks) = typed_checks_map.get(&sym) {
+                        super::traits::merge_contract_check_chains(&mut checks, inline_checks, false);
+                    }
+                    if let Some(existing) = self.scopes.env.get(&sym).cloned() {
+                        if self.ty_needs_bidirectional(&existing.ty)
+                            || self.ty_needs_bidirectional(&ty)
+                        {
+                            self.check_subtype(&ty, &existing.ty, &pat.span)?;
+                        } else {
+                            self.unify(&existing.ty, &ty, &pat.span)?;
+                        }
+                        if !checks.is_empty() {
+                            self.sanitize_contract_checks_for_ty(&mut checks, &existing.ty);
+                            self.sanitize_contract_checks_for_ty(&mut checks, &ty);
+                            self.add_contract_condition_effect(eff, &pat.span)?;
+                            self.record_mut_sym_contracts(sym, &checks);
+                            push_site(sym, checks);
+                        }
+                    } else if !checks.is_empty() {
+                        self.sanitize_contract_checks_for_ty(&mut checks, &ty);
+                        self.add_contract_condition_effect(eff, &pat.span)?;
+                        self.record_mut_sym_contracts(sym, &checks);
+                        push_site(sym, checks);
+                    }
+                } else if let Some(existing) = self.scopes.env.get(&sym).cloned() {
                     self.record_session_mut_reassign_deps(sym, &existing.ty);
                     if self.ty_needs_bidirectional(&existing.ty) || self.ty_needs_bidirectional(&ty) {
                         self.check_subtype(&ty, &existing.ty, &pat.span)?;
                     } else {
                         self.unify(&existing.ty, &ty, &pat.span)?;
                     }
-                    if let Some(checks) = self.scopes.mut_sym_contracts.get(&sym).cloned() {
-                        if !checks.is_empty() {
-                            self.add_contract_condition_effect(eff, &pat.span)?;
-                            self.push_param_contract_checks(sym, &checks);
-                        }
+                    let pending_checks =
+                        self.resolve_pending_forward_mut_contracts(sym, &pat.span)?;
+                    let mut checks = self
+                        .scopes
+                        .mut_sym_contracts
+                        .get(&sym)
+                        .cloned()
+                        .unwrap_or_default();
+                    super::traits::merge_contract_check_chains(&mut checks, &pending_checks, false);
+                    if let Some(inline_checks) = typed_checks_map.get(&sym) {
+                        super::traits::merge_contract_check_chains(
+                            &mut checks,
+                            inline_checks,
+                            false,
+                        );
+                    }
+                    if !checks.is_empty() {
+                        self.sanitize_contract_checks_for_ty(&mut checks, &existing.ty);
+                        self.sanitize_contract_checks_for_ty(&mut checks, &ty);
+                        self.add_contract_condition_effect(eff, &pat.span)?;
+                        push_site(sym, checks);
                     }
                     // Any reassignment invalidates prior static module/path metadata for `sym`.
                     self.scopes.std_map_mod_syms.remove(&sym);
@@ -3206,6 +4208,10 @@ impl Unifier {
                         self.scopes.dead_mod_syms.insert(sym, ());
                     }
                 } else {
+                    if let Some(inline_checks) = typed_checks_map.get(&sym) {
+                        self.record_mut_sym_contracts(sym, inline_checks);
+                        push_site(sym, inline_checks.clone());
+                    }
                     let stored = if self.scopes.mutable_symbols.contains(&sym)
                         && !pattern_sym_has_ann(&pat.item, sym)
                     {
@@ -3217,6 +4223,13 @@ impl Unifier {
                     self.env_insert(sym, Scheme::mono(boxed_ty));
                 }
             }
+        }
+        if !site_checks.is_empty() {
+            self.sanitize_compound_site_checks(pat, &bound, &mut site_checks);
+            self.traits
+                .trait_plan
+                .contract_compound_assign_sites
+                .insert(pat.span.key(), site_checks);
         }
         Ok(())
     }
@@ -3230,15 +4243,14 @@ impl Unifier {
             self.pop_ann_scope();
             return Err(err);
         }
+        let body_eff = self.fresh_effect_row();
+        if let Err(err) = self.attach_pattern_typed_contracts(&sl.arg, &bound, &body_eff) {
+            self.pop_ann_scope();
+            return Err(err);
+        }
         for (sym, ty) in bound {
             let boxed_ty = self.box_mono_ty(ty);
             self.scopes.env.insert(sym, Scheme::mono(boxed_ty));
-        }
-
-        let body_eff = self.fresh_effect_row();
-        if let Err(err) = self.attach_pattern_typed_contracts(&sl.arg, &body_eff) {
-            self.pop_ann_scope();
-            return Err(err);
         }
         let ret_ty = self.with_decl_scope_and_effects_ty_extra(
             &body_eff,
@@ -3314,14 +4326,15 @@ impl Unifier {
         exports: &Arc<super::ModuleExports>,
         seen: &mut HashSet<usize>,
         span: &Span,
-    ) -> Result<(), Syntax> {
+    ) -> Result<bool, Syntax> {
         if !exports.has_contracts_in_subtree {
-            return Ok(());
+            return Ok(false);
         }
         let ptr = exports.data_ptr();
         if !seen.insert(ptr) {
-            return Ok(());
+            return Ok(false);
         }
+        let mut any_type_def_updated = false;
         self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
         if prefix.len() > 128 || self.limits.unify_steps > super::MAX_UNIFY_STEPS {
             return Err(Syntax::error(
@@ -3445,6 +4458,7 @@ impl Unifier {
                 } else {
                     self.insert_scoped_type_def_rebind(cname.clone(), updated);
                 }
+                any_type_def_updated = true;
             }
         }
         for (sub_name, sub_exports) in &exports.nested {
@@ -3453,9 +4467,13 @@ impl Unifier {
             }
             let mut sub_prefix = prefix.to_vec();
             sub_prefix.push(sub_name.clone());
-            self.rebind_module_contracts_recursive(root_sym, &sub_prefix, sub_exports, seen, span)?;
+            any_type_def_updated |=
+                self.rebind_module_contracts_recursive(root_sym, &sub_prefix, sub_exports, seen, span)?;
         }
-        Ok(())
+        if any_type_def_updated && prefix.is_empty() {
+            self.refresh_pending_forward_mut_contracts(span)?;
+        }
+        Ok(any_type_def_updated)
     }
 
     pub(super) fn infer_module(
@@ -3522,7 +4540,9 @@ impl Unifier {
         if !is_builtin_std {
             self.push_effect_scope();
         }
-        let body_res = self.infer(&sm.body, eff);
+        let mod_body_eff = self.fresh_effect_row();
+        let body_non_exp = self.is_non_expansive(&sm.body);
+        let body_res = self.infer(&sm.body, &mod_body_eff);
         self.effects.in_root_block = prev_root;
         if let Some(prev) = prev_provenance {
             self.scopes.module_provenance_prefix = prev;
@@ -3530,6 +4550,7 @@ impl Unifier {
         self.infer_module_detailed_finish(
             sm,
             eff,
+            &mod_body_eff,
             build_record_ty,
             is_builtin_std,
             prev_impls_len,
@@ -3537,6 +4558,7 @@ impl Unifier {
             mod_undo_len,
             pre_mod_mut_len,
             pre_mod_live_mod_len,
+            body_non_exp,
             body_res,
         )
     }
@@ -3547,6 +4569,7 @@ impl Unifier {
         &mut self,
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
+        mod_body_eff: &EffectRow,
         build_record_ty: bool,
         is_builtin_std: bool,
         prev_impls_len: usize,
@@ -3554,6 +4577,7 @@ impl Unifier {
         mod_undo_len: usize,
         pre_mod_mut_len: usize,
         pre_mod_live_mod_len: usize,
+        body_non_exp: bool,
         body_res: Result<Ty, Syntax>,
     ) -> Result<(Ty, Arc<super::ModuleExports>), Syntax> {
         let (mut mod_wanted, mod_smartmatches, mod_tuple_indices) = self.pop_wanted_frame();
@@ -3642,7 +4666,7 @@ impl Unifier {
             self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
-        if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, &[], &[], None, false) {
+        if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, None, None, false) {
             if !is_builtin_std {
                 let _ = self.pop_effect_scope();
                 self.maybe_clear_effect_mut_logs();
@@ -3691,7 +4715,7 @@ impl Unifier {
         let is_std_map_mod = is_builtin_std
             && matches!(sm.body.span.source().path_str(), "<std.map>" | "<std>")
             && sm.exports.iter().any(|(n, _)| n == "assoc-in");
-        let has_path_exports = sm.exports.iter().any(|(name, unique)| {
+        let has_opaque_module_exports = sm.exports.iter().any(|(name, unique)| {
             let kind = self
                 .scopes
                 .std_map_path_fns
@@ -3704,7 +4728,29 @@ impl Unifier {
                         None
                     }
                 });
-            matches!(kind, Some(1..=3))
+            if matches!(kind, Some(1..=3)) {
+                return true;
+            }
+            if self.traits.trait_plan.fn_dict_params.contains_key(unique)
+                || self.traits.trait_method_syms.contains_key(unique)
+            {
+                return true;
+            }
+            if self
+                .scopes
+                .modules
+                .get(unique)
+                .is_some_and(|sub| sub.has_opaque_module_ty_in_subtree)
+            {
+                return true;
+            }
+            self.scopes.env.get(unique).is_some_and(|sch| {
+                !sch.trait_bounds.is_empty()
+                    || matches!(
+                        self.prune_ty(&sch.ty),
+                        Ty::Named(ref qn, _) if qn == super::STD_MAP_PATH_MODULE_TY_NAME
+                    )
+            })
         });
 
         for (name, unique) in &sm.exports {
@@ -3729,15 +4775,16 @@ impl Unifier {
             if let Some(kind) = std_map_kind {
                 std_map_path_exports.insert(name.clone(), kind);
             }
-            // Modules exporting nested-path combinators (kinds 1..=3) receive
-            // the opaque nominal type `__StdMapPathModule` instead of a
-            // structural `Ty::Record` so passing `std.map` or a re-exporting
-            // module through structural record operations (`record-merge`,
-            // `record-to-map`, `{ ..m }`, destructuring, or polymorphic
-            // projection) is rejected statically while direct module-qualified
-            // calls and `use` imports still resolve via `export_schemes` and
-            // `std_map_path_exports`.
-            if build_record_ty && !has_path_exports {
+            // Modules exporting nested-path combinators (kinds 1..=3),
+            // dictionary-ABI constrained functions, trait methods, or opaque
+            // submodules receive the opaque nominal type `__StdMapPathModule`
+            // instead of a structural `Ty::Record` so passing the module
+            // through `mut` bindings, structural record operations
+            // (`record-merge`, `record-to-map`, `{ ..m }`), or polymorphic
+            // projection cannot erase dictionary/effect invariants while direct
+            // static module-qualified calls and `use` imports still resolve via
+            // `export_schemes`.
+            if build_record_ty && !has_opaque_module_exports {
                 let field_ty = match self.instantiate(&scheme, &sm.body.span) {
                     Ok(ty) => ty,
                     Err(err) => {
@@ -3752,19 +4799,22 @@ impl Unifier {
                 };
                 record_fields.insert(name.clone(), field_ty);
             }
+            let scheme_has_bounds = !scheme.trait_bounds.is_empty();
             export_schemes.insert(name.clone(), scheme);
             if let Some((tname, mname)) = self.traits.trait_method_syms.get(unique) {
                 mod_traits
                     .method_to_trait
                     .insert(name.clone(), (tname.clone(), mname.clone()));
             }
-            if let Some(sub) = self.scopes.modules.get(unique).cloned() {
-                let bound_sub = if is_builtin_std {
-                    sub
-                } else {
-                    self.retag_user_module_origin(sub, None)
-                };
-                nested_modules.insert(name.clone(), bound_sub);
+            if !self.traits.trait_plan.fn_dict_params.contains_key(unique) && !scheme_has_bounds {
+                if let Some(sub) = self.scopes.modules.get(unique).cloned() {
+                    let bound_sub = if is_builtin_std {
+                        sub
+                    } else {
+                        self.retag_user_module_origin(sub, None)
+                    };
+                    nested_modules.insert(name.clone(), bound_sub);
+                }
             }
         }
 
@@ -4356,6 +5406,17 @@ impl Unifier {
             }
         }
 
+        let mod_body_eff_pure = self.flatten_effect_row(mod_body_eff).0.is_empty();
+        if let Err(err) = self.check_effect_subtype(mod_body_eff, eff, &sm.body.span) {
+            self.maybe_clear_effect_mut_logs();
+            self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.retire_live_mod_syms_from(pre_mod_live_mod_len);
+            self.scopes.module_decl_base_stack.pop();
+            self.truncate_impl_defs(prev_impls_len);
+            self.replay_decl_undo_to(mod_undo_len);
+            return Err(err);
+        }
+
         // Restore module-body mutations in O(mutations) via `decl_undo_stack`:
         // - Replay all `trait_defs`, `type_defs`, `ctor_to_adt`, `effect_aliases`,
         //   and (for non-std modules) `effect_tags_by_name` mutations.
@@ -4422,9 +5483,11 @@ impl Unifier {
         for (aname, tags) in builtin_std_exported_aliases {
             self.insert_scoped_effect_alias(aname, tags);
         }
+        let mut exposed_any_inline_type = false;
         for (tname, tdef) in expose_inline_types {
             if !self.scopes.type_defs.contains_key(&tname) {
                 self.insert_scoped_type_def(tname.clone(), tdef.clone());
+                exposed_any_inline_type = true;
                 if let super::TypeDef::Adt(adt) = &tdef {
                     if !adt.sealed {
                         for ctor in adt.constructors.keys() {
@@ -4535,9 +5598,25 @@ impl Unifier {
             }
         }
         self.prune_closed_mut_syms_from(pre_mod_mut_len);
+        if exposed_any_inline_type {
+            self.refresh_pending_forward_mut_contracts(&sm.body.span)?;
+        }
 
-        let is_pure_init = super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols)
+        let is_pure_init = body_non_exp
+            && mod_body_eff_pure
             && nested_modules.values().all(|sub| sub.is_pure_init);
+        let mut_profile =
+            analyze_scoped_module_mut(sm, &self.scopes.mutable_symbols, is_builtin_std);
+        let has_escaping_mut_factory = mut_profile.has_escaping_mut_factory
+            || nested_modules
+                .values()
+                .any(|sub| sub.has_escaping_mut_factory);
+        let init_executes_call = mut_profile.init_executes_call
+            || !mod_body_eff_pure
+            || nested_modules.values().any(|sub| sub.init_executes_call);
+        let has_module_init_mut = mut_profile.direct_init_mut
+            || nested_modules.values().any(|sub| sub.has_module_init_mut)
+            || (init_executes_call && has_escaping_mut_factory);
         let has_contracts_in_subtree = !mod_traits.contracts.is_empty()
             || !internal_contracts.is_empty()
             || nested_modules
@@ -4548,8 +5627,18 @@ impl Unifier {
                 .values()
                 .any(|sub| sub.has_std_map_path_in_subtree);
 
+        let has_opaque_module_ty_in_subtree = has_opaque_module_exports
+            || super::has_std_map_path_exports(&std_map_path_exports)
+            || !mod_traits.method_to_trait.is_empty()
+            || export_schemes
+                .values()
+                .any(|sch| !sch.trait_bounds.is_empty())
+            || nested_modules
+                .values()
+                .any(|sub| sub.has_opaque_module_ty_in_subtree);
+
         let mod_ty = if build_record_ty {
-            if super::has_std_map_path_exports(&std_map_path_exports) {
+            if has_opaque_module_ty_in_subtree {
                 super::std_map_path_module_ty()
             } else {
                 Ty::Record(FieldRow::from_fields(record_fields, None))
@@ -4571,10 +5660,14 @@ impl Unifier {
                     nested: nested_modules,
                     internal_contracts,
                     is_pure_init,
+                    has_module_init_mut,
+                    init_executes_call,
+                    has_escaping_mut_factory,
                     expose_types_to_outer: sm.type_exports.is_none(),
                     has_contracts_in_subtree,
                     std_map_path_exports,
                     has_std_map_path_in_subtree,
+                    has_opaque_module_ty_in_subtree,
                 },
                 origin,
             )),
@@ -6342,6 +7435,17 @@ impl Unifier {
         if let SST::Base(Base::Builtin(Builtin::RecordToMap)) = &fun.item {
             self.record_session_builtin_ref(Builtin::RecordToMap.name());
             let arg_ty = self.infer(arg, eff)?;
+            if let Ty::Record(row) = self.prune_ty(&arg_ty) {
+                let (fields, tail) = self.flatten_field_row(&row);
+                if fields.is_empty()
+                    && tail.is_some_and(|rv| self.effects.dynamic_record_rows.contains(&rv))
+                {
+                    return Ok(Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::Neg(Box::new(Ty::Never))),
+                    ));
+                }
+            }
             let val_ty = self.fresh_ty_var(VarKind::Any);
             let req = self.fresh_record_var_checked(
                 RecordConstraint::homogeneous(val_ty.clone()),
@@ -6391,8 +7495,9 @@ impl Unifier {
             if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag, span)? {
                 if !is_nullary {
                     if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
-                        let checks =
+                        let mut checks =
                             self.contract_chain_for_portable_type_expr(&payload_te, true);
+                        self.sanitize_contract_checks_for_ty(&mut checks, &payload_ty);
                         if !checks.is_empty() {
                             self.add_contract_condition_effect(eff, &arg.span)?;
                             self.traits.trait_plan
@@ -6510,6 +7615,11 @@ impl Unifier {
             self.prune_ty(&fun_ty),
             Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_))
         ) {
+            if let Ty::Map(k_ty, v_ty) = self.prune_ty(&arg_ty) {
+                if self.is_top_ty(&k_ty) {
+                    return Ok(self.option_ty(*v_ty));
+                }
+            }
             let val_ty = self.fresh_ty_var(VarKind::Any);
             let map_ty = Ty::Map(Box::new(Ty::Keyword), Box::new(val_ty.clone()));
             self.unify(&arg_ty, &map_ty, arg_span)?;
@@ -6780,14 +7890,14 @@ impl Unifier {
                         if variances.len() == args.len() {
                             for (arg, var) in args.iter().zip(variances) {
                                 match var {
-                                    super::hybrid::Variance::Bivariant => {}
                                     super::hybrid::Variance::Covariant => {
                                         self.scan(u, arg, covariant, depth + 1);
                                     }
                                     super::hybrid::Variance::Contravariant => {
                                         self.scan(u, arg, !covariant, depth + 1);
                                     }
-                                    super::hybrid::Variance::Invariant => {
+                                    super::hybrid::Variance::Bivariant
+                                    | super::hybrid::Variance::Invariant => {
                                         if ty_contains_eff_rv(
                                             u,
                                             arg,
@@ -6976,7 +8086,9 @@ impl Unifier {
             BinOp::Equal | BinOp::NotEqual => {
                 let w_lt = self.widen_singleton_or_refinement(&lt);
                 let w_rt = self.widen_singleton_or_refinement(&rt);
-                self.unify(&w_lt, &w_rt, span)?;
+                if !(self.is_top_ty(&w_lt) || self.is_top_ty(&w_rt)) {
+                    self.unify(&w_lt, &w_rt, span)?;
+                }
                 self.drain_active_tuple_indices(span)?;
                 Ok(Ty::Bool)
             }
@@ -7002,12 +8114,31 @@ impl Unifier {
     }
 }
 
+const MAX_NON_SCOPED_WALK_DEPTH: usize = 256;
+
 /// Exhaustively collects every symbol bound in the enclosing lexical scope
 /// within `sst`, recursing through all non-scoped subexpressions (`Base::*`)
 /// and stopping only at child lexical scopes (`ScopedLambda`, `ScopedModule`,
 /// `ScopedHandle`, `ScopedRestart`, `ScopedDefer`) and arm-scoped branches.
-fn collect_non_scoped_bound_syms(sst: &SST, out: &mut Vec<UniqueSymbol>) {
-    match sst {
+fn collect_non_scoped_bound_syms(
+    sst: &Spanned<SST>,
+    depth: usize,
+    unify_steps: &mut usize,
+    out: &mut Vec<UniqueSymbol>,
+) -> Result<(), Syntax> {
+    if depth > MAX_NON_SCOPED_WALK_DEPTH {
+        return Err(Syntax::error(
+            "Block nesting exceeded maximum non-scoped binding analysis depth",
+            &sst.span,
+        ));
+    }
+    super::cost::charge_unify_steps(
+        unify_steps,
+        1,
+        "Type inference exceeded unification complexity limit while collecting non-scoped bindings",
+        &sst.span,
+    )?;
+    match &sst.item {
         SST::ScopedLambda(_)
         | SST::ScopedModule(_)
         | SST::ScopedHandle(_)
@@ -7029,27 +8160,21 @@ fn collect_non_scoped_bound_syms(sst: &SST, out: &mut Vec<UniqueSymbol>) {
                     out.push(m.sym.item);
                 }
             }
+            // `hoist.rs` wraps `Impl` method bodies and `TypeDecl` contract
+            // predicates in `enter_arm()` / `exit_arm()`, so only `dict_sym`
+            // and `check_sym` live in the enclosing lexical scope.
             Base::Impl(imp) => {
                 out.push(imp.dict_sym);
-                for (_, _, body) in &imp.methods {
-                    collect_non_scoped_bound_syms(&body.item, out);
-                }
             }
             Base::TypeDecl(td) => match &td.body {
                 crate::construct::tree::TypeDeclBody::Adt(_)
                 | crate::construct::tree::TypeDeclBody::Alias(_) => {}
-                crate::construct::tree::TypeDeclBody::Contract {
-                    predicate,
-                    check_sym,
-                    ..
-                } => {
+                crate::construct::tree::TypeDeclBody::Contract { check_sym, .. } => {
                     out.push(*check_sym);
-                    collect_non_scoped_bound_syms(&predicate.item, out);
                 }
                 crate::construct::tree::TypeDeclBody::Record { contract, .. } => {
                     if let Some(c) = contract {
                         out.push(c.check_sym);
-                        collect_non_scoped_bound_syms(&c.predicate.item, out);
                     }
                 }
             },
@@ -7057,23 +8182,23 @@ fn collect_non_scoped_bound_syms(sst: &SST, out: &mut Vec<UniqueSymbol>) {
             | Base::DeclareMut(pat, expr)
             | Base::MutAssign(pat, expr) => {
                 crate::compiler::elaborate::collect_pattern_syms(&pat.item, out);
-                collect_non_scoped_bound_syms(&expr.item, out);
+                collect_non_scoped_bound_syms(expr, depth + 1, unify_steps, out)?;
             }
             Base::Block(stmts) | Base::Tuple(stmts) | Base::List(stmts) => {
                 for s in stmts {
-                    collect_non_scoped_bound_syms(&s.item, out);
+                    collect_non_scoped_bound_syms(s, depth + 1, unify_steps, out)?;
                 }
             }
             Base::Record(fields) | Base::NominalRecord(_, fields) => {
                 for (_, val) in fields {
-                    collect_non_scoped_bound_syms(&val.item, out);
+                    collect_non_scoped_bound_syms(val, depth + 1, unify_steps, out)?;
                 }
             }
             Base::RecordUpdate(base_expr, fields)
             | Base::NominalRecordUpdate(_, base_expr, fields) => {
-                collect_non_scoped_bound_syms(&base_expr.item, out);
+                collect_non_scoped_bound_syms(base_expr, depth + 1, unify_steps, out)?;
                 for (_, val) in fields {
-                    collect_non_scoped_bound_syms(&val.item, out);
+                    collect_non_scoped_bound_syms(val, depth + 1, unify_steps, out)?;
                 }
             }
             Base::Field(e, _)
@@ -7083,28 +8208,570 @@ fn collect_non_scoped_bound_syms(sst: &SST, out: &mut Vec<UniqueSymbol>) {
             | Base::Warn(e)
             | Base::Defer(e)
             | Base::Module(e, _) => {
-                collect_non_scoped_bound_syms(&e.item, out);
+                collect_non_scoped_bound_syms(e, depth + 1, unify_steps, out)?;
             }
             Base::TypeUse(tu) => {
-                collect_non_scoped_bound_syms(&tu.0.item, out);
+                collect_non_scoped_bound_syms(&tu.0, depth + 1, unify_steps, out)?;
             }
             Base::Call(a, b) | Base::BinOp(_, a, b) => {
-                collect_non_scoped_bound_syms(&a.item, out);
-                collect_non_scoped_bound_syms(&b.item, out);
+                collect_non_scoped_bound_syms(a, depth + 1, unify_steps, out)?;
+                collect_non_scoped_bound_syms(b, depth + 1, unify_steps, out)?;
             }
             // `If` branches and `Match` arms enter arm-local scopes in `hoist.rs`,
             // while `cond` and `scrutinee` evaluate in the enclosing lexical scope.
             Base::If(cond, _, _) => {
-                collect_non_scoped_bound_syms(&cond.item, out);
+                collect_non_scoped_bound_syms(cond, depth + 1, unify_steps, out)?;
             }
             Base::Match(scrutinee, _) => {
-                collect_non_scoped_bound_syms(&scrutinee.item, out);
+                collect_non_scoped_bound_syms(scrutinee, depth + 1, unify_steps, out)?;
             }
             Base::Restart { body, .. } | Base::Handle { body, .. } => {
-                collect_non_scoped_bound_syms(&body.item, out);
+                collect_non_scoped_bound_syms(body, depth + 1, unify_steps, out)?;
             }
         },
     }
+    Ok(())
+}
+
+/// Collects the first `Base::Assign` definition site for each unbound symbol
+/// reachable in the enclosing lexical scope (descending through transparent
+/// `Base::Block` and non-scoped subexpressions in `hoist.rs` evaluation order,
+/// and never descending into scoped forms or `if`/`match` branches).
+fn collect_non_scoped_assign_defs<'a>(
+    stmt: &'a Spanned<SST>,
+    top_idx: usize,
+    is_direct: bool,
+    depth: usize,
+    unify_steps: &mut usize,
+    env: &super::TrailMap<UniqueSymbol, Scheme>,
+    out: &mut HashMap<UniqueSymbol, BlockDefSite<'a>>,
+) -> Result<(), Syntax> {
+    if depth > MAX_NON_SCOPED_WALK_DEPTH {
+        return Err(Syntax::error(
+            "Block nesting exceeded maximum forward-declaration analysis depth",
+            &stmt.span,
+        ));
+    }
+    super::cost::charge_unify_steps(
+        unify_steps,
+        1,
+        "Type inference exceeded unification complexity limit while scanning block definitions",
+        &stmt.span,
+    )?;
+    match &stmt.item {
+        SST::ScopedLambda(_)
+        | SST::ScopedModule(_)
+        | SST::ScopedHandle(_)
+        | SST::ScopedRestart(_)
+        | SST::ScopedDefer(_) => {}
+        SST::Base(base) => match base {
+            Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::Builtin(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Trait(_)
+            | Base::Pub(_)
+            | Base::Use(_) => {}
+            Base::Assign(pat, expr) | Base::DeclareMut(pat, expr) | Base::MutAssign(pat, expr) => {
+                // `hoist.rs` walks RHS before binding LHS.
+                collect_non_scoped_assign_defs(
+                    expr,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+                let mut syms = Vec::new();
+                collect_all_pattern_syms(&pat.item, &mut syms);
+                for sym in syms {
+                    if !env.contains_key(&sym) {
+                        out.entry(sym).or_insert(BlockDefSite {
+                            stmt_idx: top_idx,
+                            is_direct,
+                            decl_stmt: stmt,
+                        });
+                    }
+                }
+            }
+            Base::Block(stmts) | Base::Tuple(stmts) | Base::List(stmts) => {
+                for s in stmts {
+                    collect_non_scoped_assign_defs(
+                        s,
+                        top_idx,
+                        false,
+                        depth + 1,
+                        unify_steps,
+                        env,
+                        out,
+                    )?;
+                }
+            }
+            Base::Record(fields) | Base::NominalRecord(_, fields) => {
+                for (_, val) in fields {
+                    collect_non_scoped_assign_defs(
+                        val,
+                        top_idx,
+                        false,
+                        depth + 1,
+                        unify_steps,
+                        env,
+                        out,
+                    )?;
+                }
+            }
+            Base::RecordUpdate(base_expr, fields)
+            | Base::NominalRecordUpdate(_, base_expr, fields) => {
+                collect_non_scoped_assign_defs(
+                    base_expr,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+                for (_, val) in fields {
+                    collect_non_scoped_assign_defs(
+                        val,
+                        top_idx,
+                        false,
+                        depth + 1,
+                        unify_steps,
+                        env,
+                        out,
+                    )?;
+                }
+            }
+            Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e)
+            | Base::Module(e, _) => {
+                collect_non_scoped_assign_defs(
+                    e,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+            }
+            Base::TypeUse(tu) => {
+                collect_non_scoped_assign_defs(
+                    &tu.0,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+            }
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                collect_non_scoped_assign_defs(
+                    a,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+                collect_non_scoped_assign_defs(
+                    b,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+            }
+            Base::If(cond, _, _) => {
+                collect_non_scoped_assign_defs(
+                    cond,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+            }
+            Base::Match(scrutinee, _) => {
+                collect_non_scoped_assign_defs(
+                    scrutinee,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+            }
+            Base::Restart { body, .. } | Base::Handle { body, .. } => {
+                collect_non_scoped_assign_defs(
+                    body,
+                    top_idx,
+                    false,
+                    depth + 1,
+                    unify_steps,
+                    env,
+                    out,
+                )?;
+            }
+            // `hoist.rs` wraps `Impl` method bodies and `TypeDecl` contract
+            // predicates in `enter_arm()` / `exit_arm()`, so assignments inside
+            // them never declare bindings in the enclosing block's lexical scope.
+            Base::Impl(_) | Base::TypeDecl(_) => {}
+        },
+    }
+    Ok(())
+}
+
+fn is_user_type_name(name: &str) -> bool {
+    crate::common::builtin_type_arity(name).is_none()
+        && name.chars().next().is_some_and(|c| c.is_uppercase())
+}
+
+fn collect_ann_user_type_names_vec(
+    anns: &[Spanned<TypeExpr>],
+    out: &mut Vec<String>,
+    unify_steps: &mut usize,
+    span: &Span,
+) -> Result<(), Syntax> {
+    for ann in anns {
+        super::cost::charge_unify_steps(
+            unify_steps,
+            1,
+            "Type inference exceeded unification complexity limit while inspecting forward `mut` annotations",
+            span,
+        )?;
+        let mut inner_te = &ann.item;
+        while let TypeExpr::Constrained { ty, .. } = inner_te {
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while inspecting forward `mut` annotations",
+                span,
+            )?;
+            inner_te = &ty.item;
+        }
+        if let TypeExpr::Named(name, _) = inner_te {
+            if is_user_type_name(name) && !out.iter().any(|n| n == name) {
+                out.push(name.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct BlockTypeRebindIndex<'a> {
+    rebinds_by_name: HashMap<&'a str, Vec<usize>>,
+    wildcard_rebinds: Vec<usize>,
+}
+
+impl<'a> BlockTypeRebindIndex<'a> {
+    fn push_event(events: &mut Vec<usize>, top_idx: usize) {
+        if events.last().copied() != Some(top_idx) {
+            events.push(top_idx);
+        }
+    }
+
+    fn check_events(
+        events: &[usize],
+        def_stmt_idx: usize,
+        is_pre_rhs_direct: bool,
+        blocked_until: &mut Option<usize>,
+    ) {
+        let k = events.partition_point(|&stmt_idx| stmt_idx < def_stmt_idx);
+        if !is_pre_rhs_direct && events.get(k) == Some(&def_stmt_idx) {
+            *blocked_until = Some(usize::MAX);
+            return;
+        }
+        if k > 0 {
+            let prev_idx = events[k - 1];
+            *blocked_until = Some(blocked_until.map_or(prev_idx, |cur| cur.max(prev_idx)));
+        }
+    }
+
+    fn latest_rebind_before(
+        &self,
+        def_stmt_idx: usize,
+        is_pre_rhs_direct: bool,
+        ann_names: &[String],
+    ) -> Option<usize> {
+        let mut blocked_until: Option<usize> = None;
+        Self::check_events(
+            &self.wildcard_rebinds,
+            def_stmt_idx,
+            is_pre_rhs_direct,
+            &mut blocked_until,
+        );
+        for name in ann_names {
+            if let Some(events) = self.rebinds_by_name.get(name.as_str()) {
+                Self::check_events(events, def_stmt_idx, is_pre_rhs_direct, &mut blocked_until);
+            }
+        }
+        blocked_until
+    }
+}
+
+/// Single-pass `O(S)` indexer recording every same-scope `Base::TypeDecl`,
+/// `Base::TypeUse` (including wildcard imports), and non-`@pub` inline
+/// `ScopedModule` type exposure by ascending top-level statement index.
+fn index_stmt_type_rebinds<'a>(
+    stmt: &'a Spanned<SST>,
+    top_idx: usize,
+    depth: usize,
+    in_inline_mod: bool,
+    unify_steps: &mut usize,
+    index: &mut BlockTypeRebindIndex<'a>,
+) -> Result<(), Syntax> {
+    if depth > MAX_NON_SCOPED_WALK_DEPTH {
+        return Err(Syntax::error(
+            "Block nesting exceeded maximum forward-declaration analysis depth",
+            &stmt.span,
+        ));
+    }
+    super::cost::charge_unify_steps(
+        unify_steps,
+        1,
+        "Type inference exceeded unification complexity limit while indexing block type rebinds",
+        &stmt.span,
+    )?;
+    match &stmt.item {
+        SST::ScopedLambda(_)
+        | SST::ScopedHandle(_)
+        | SST::ScopedRestart(_)
+        | SST::ScopedDefer(_) => {}
+        SST::ScopedModule(sm) => {
+            if sm.type_exports.is_none() {
+                index_stmt_type_rebinds(
+                    &sm.body,
+                    top_idx,
+                    depth + 1,
+                    true,
+                    unify_steps,
+                    index,
+                )?;
+            }
+        }
+        SST::Base(base) => match base {
+            Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::Builtin(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Trait(_)
+            | Base::Pub(_)
+            | Base::Use(_) => {}
+            Base::TypeDecl(td) => {
+                match &td.body {
+                    crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                        index_stmt_type_rebinds(
+                            predicate,
+                            top_idx,
+                            depth + 1,
+                            in_inline_mod,
+                            unify_steps,
+                            index,
+                        )?;
+                    }
+                    crate::construct::tree::TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        index_stmt_type_rebinds(
+                            &c.predicate,
+                            top_idx,
+                            depth + 1,
+                            in_inline_mod,
+                            unify_steps,
+                            index,
+                        )?;
+                    }
+                    _ => {}
+                }
+                BlockTypeRebindIndex::push_event(
+                    index.rebinds_by_name.entry(td.name.as_str()).or_default(),
+                    top_idx,
+                );
+            }
+            Base::TypeUse(tu) => {
+                index_stmt_type_rebinds(
+                    &tu.0,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+                if !in_inline_mod {
+                    if !tu.1.is_empty() {
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            tu.1.len(),
+                            "Type inference exceeded unification complexity limit while indexing block type imports",
+                            &stmt.span,
+                        )?;
+                    }
+                    for (orig, alias) in &tu.1 {
+                        if orig == "*" {
+                            BlockTypeRebindIndex::push_event(&mut index.wildcard_rebinds, top_idx);
+                        } else {
+                            BlockTypeRebindIndex::push_event(
+                                index.rebinds_by_name.entry(alias.as_str()).or_default(),
+                                top_idx,
+                            );
+                        }
+                    }
+                }
+            }
+            Base::Block(stmts) | Base::Tuple(stmts) | Base::List(stmts) => {
+                for s in stmts {
+                    index_stmt_type_rebinds(
+                        s,
+                        top_idx,
+                        depth + 1,
+                        in_inline_mod,
+                        unify_steps,
+                        index,
+                    )?;
+                }
+            }
+            Base::Assign(_, expr) | Base::DeclareMut(_, expr) | Base::MutAssign(_, expr) => {
+                index_stmt_type_rebinds(
+                    expr,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+            }
+            Base::Record(fields) | Base::NominalRecord(_, fields) => {
+                for (_, val) in fields {
+                    index_stmt_type_rebinds(
+                        val,
+                        top_idx,
+                        depth + 1,
+                        in_inline_mod,
+                        unify_steps,
+                        index,
+                    )?;
+                }
+            }
+            Base::RecordUpdate(base_expr, fields)
+            | Base::NominalRecordUpdate(_, base_expr, fields) => {
+                index_stmt_type_rebinds(
+                    base_expr,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+                for (_, val) in fields {
+                    index_stmt_type_rebinds(
+                        val,
+                        top_idx,
+                        depth + 1,
+                        in_inline_mod,
+                        unify_steps,
+                        index,
+                    )?;
+                }
+            }
+            Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e)
+            | Base::Module(e, _) => {
+                index_stmt_type_rebinds(
+                    e,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+            }
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                index_stmt_type_rebinds(
+                    a,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+                index_stmt_type_rebinds(
+                    b,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+            }
+            Base::If(cond, _, _) => {
+                index_stmt_type_rebinds(
+                    cond,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+            }
+            Base::Match(scrutinee, _) => {
+                index_stmt_type_rebinds(
+                    scrutinee,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+            }
+            Base::Restart { body, .. } | Base::Handle { body, .. } => {
+                index_stmt_type_rebinds(
+                    body,
+                    top_idx,
+                    depth + 1,
+                    in_inline_mod,
+                    unify_steps,
+                    index,
+                )?;
+            }
+            Base::Impl(imp) => {
+                for (_, _, body) in &imp.methods {
+                    index_stmt_type_rebinds(
+                        body,
+                        top_idx,
+                        depth + 1,
+                        in_inline_mod,
+                        unify_steps,
+                        index,
+                    )?;
+                }
+            }
+        },
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -7942,6 +9609,2413 @@ mod w12a_infer_tests {
                 err.to_string().contains("duplicate subrule"),
                 "expected duplicate subrule diagnostic, got: {}",
                 err
+            );
+        }
+    }
+
+    #[test]
+    fn r2_a_h2_resolve_pending_forward_mut_scope_and_shadow_guards() {
+        use crate::compiler::interface::PortableTypeExpr;
+        use crate::compiler::unify::{ContractKind, DictAccess, PendingForwardMutDecl, TypeDef};
+        use crate::construct::symbol::UniqueSymbol;
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let sym_x = UniqueSymbol(50);
+        let inner_chk = UniqueSymbol(51);
+        let outer_chk = UniqueSymbol(52);
+        let mut meta = HoistMeta::default();
+        meta.mutable_symbols.insert(sym_x);
+        meta.symbol_names.insert(sym_x, "x".to_string());
+
+        // 1. Repro A: calling `resolve_pending_forward_mut_contracts` from a deeper
+        //    nested `mod` scope where a private `Extra` exists must fail closed and
+        //    must NEVER leak `inner_chk` into `mut_sym_contracts`.
+        {
+            let mut u = Unifier::new(&meta);
+            let outer_scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: outer_scope_key,
+                    anns: vec![Spanned::new(
+                        TypeExpr::Named("Extra".to_string(), Vec::new()),
+                        sp.clone(),
+                    )],
+                    blocked_until_stmt_idx: None,
+                },
+            );
+            // Simulate entering an inner `mod do ... end` scope with private `type Extra`.
+            u.scopes.module_decl_base_stack.push(u.scopes.decl_scope_depth);
+            let mark = u.push_decl_scope();
+            u.insert_scoped_type_def(
+                "Extra".to_string(),
+                TypeDef::Contract {
+                    name: "Extra".to_string(),
+                    qualified_name: "Extra\x1froot.m0".to_string(),
+                    param_count: 0,
+                    base: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                    check_access: DictAccess::Local(inner_chk),
+                    check_field_name: "__contract_Extra".to_string(),
+                    kind: ContractKind::Fn,
+                },
+            );
+            let err = u
+                .resolve_pending_forward_mut_contracts(sym_x, &sp)
+                .expect_err("inner mod scope must not resolve outer pending forward mut");
+            assert!(
+                err.to_string().contains("declaring scope"),
+                "unexpected error: {}",
+                err
+            );
+            u.pop_decl_scope(mark, false, None).unwrap();
+            u.scopes.module_decl_base_stack.pop();
+            assert!(
+                u.scopes.mut_sym_contracts.get(&sym_x).is_none(),
+                "inner mod private contract must never leak into outer mut_sym_contracts"
+            );
+        }
+
+        // 2. Repro B: same scope with an uncontracted outer `Port`, while a later
+        //    `TypeUse`/`TypeDecl` before `decl_stmt` sets `blocked_until_stmt_idx = Some(3)`,
+        //    must fail closed rather than resolving to the uncontracted outer `Port`.
+        {
+            let mut u = Unifier::new(&meta);
+            let outer_scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            u.insert_scoped_type_def(
+                "Port".to_string(),
+                TypeDef::Alias {
+                    name: "Port".to_string(),
+                    qualified_name: "Port\x1froot".to_string(),
+                    param_count: 0,
+                    target: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                },
+            );
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: outer_scope_key,
+                    anns: vec![Spanned::new(
+                        TypeExpr::Named("Port".to_string(), Vec::new()),
+                        sp.clone(),
+                    )],
+                    blocked_until_stmt_idx: Some(3),
+                },
+            );
+            let err = u
+                .resolve_pending_forward_mut_contracts(sym_x, &sp)
+                .expect_err("blocked pending forward mut must fail closed before later TypeUse");
+            assert!(
+                err.to_string().contains("declaring scope"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // 3. Positive control: once `advance_pending_forward_mut_decls` passes
+        //    `blocked_until_stmt_idx` in `decl_scope_key`, `Port` resolves cleanly,
+        //    populates `mut_sym_contracts`, and removes `sym_x` from pending.
+        {
+            let mut u = Unifier::new(&meta);
+            let outer_scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: outer_scope_key,
+                    anns: vec![Spanned::new(
+                        TypeExpr::Named("Port".to_string(), Vec::new()),
+                        sp.clone(),
+                    )],
+                    blocked_until_stmt_idx: Some(1),
+                },
+            );
+            u.insert_scoped_type_def(
+                "Port".to_string(),
+                TypeDef::Contract {
+                    name: "Port".to_string(),
+                    qualified_name: "Port\x1fm".to_string(),
+                    param_count: 0,
+                    base: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                    check_access: DictAccess::Local(outer_chk),
+                    check_field_name: "__contract_Port".to_string(),
+                    kind: ContractKind::Fn,
+                },
+            );
+            // Statement 0 is still before blocked_until_stmt_idx (1).
+            u.advance_pending_forward_mut_decls(&[sym_x], 0, outer_scope_key, &sp)
+                .expect("advance stmt 0 must succeed");
+            assert!(u.scopes.pending_forward_mut_decls.get(&sym_x).is_some());
+            // Statement 1 satisfies blocked_until_stmt_idx (1) and resolves Port.
+            u.advance_pending_forward_mut_decls(&[sym_x], 1, outer_scope_key, &sp)
+                .expect("advance stmt 1 must succeed");
+            assert!(u.scopes.pending_forward_mut_decls.get(&sym_x).is_none());
+            let checks = u
+                .scopes
+                .mut_sym_contracts
+                .get(&sym_x)
+                .expect("Port contract must be recorded on sym_x");
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "Port");
+        }
+
+        // 4. R3-B-H3 / R3-A-M2: deep transparent `Base::Block` nesting beyond
+        //    `MAX_NON_SCOPED_WALK_DEPTH` must fail closed cleanly in both
+        //    `collect_non_scoped_assign_defs` and `index_stmt_type_rebinds`.
+        {
+            let mut nested = Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone());
+            for _ in 0..(MAX_NON_SCOPED_WALK_DEPTH + 4) {
+                nested = Spanned::new(SST::Base(Base::Block(vec![nested])), sp.clone());
+            }
+            let u = Unifier::new(&meta);
+            let mut steps = 0usize;
+            let mut defined_at = HashMap::new();
+            let err = collect_non_scoped_assign_defs(
+                &nested,
+                0,
+                true,
+                0,
+                &mut steps,
+                &u.scopes.env,
+                &mut defined_at,
+            )
+            .expect_err("excessive transparent block depth must fail closed");
+            assert!(
+                err.to_string().contains("depth"),
+                "unexpected depth error: {}",
+                err
+            );
+
+            let mut steps2 = 0usize;
+            let mut idx = BlockTypeRebindIndex::default();
+            let err2 = index_stmt_type_rebinds(&nested, 0, 0, false, &mut steps2, &mut idx)
+                .expect_err("excessive depth in type-rebind indexer must fail closed");
+            assert!(
+                err2.to_string().contains("depth"),
+                "unexpected indexer depth error: {}",
+                err2
+            );
+        }
+    }
+
+    #[test]
+    fn w13a2_r4_b_m1_pending_forward_mut_annotation_metering() {
+        use crate::compiler::unify::{PendingForwardMutDecl, MAX_UNIFY_STEPS};
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let sym_x = UniqueSymbol(7001);
+
+        // Build a pending forward mut entry with many annotations wrapped in nested
+        // `TypeExpr::Constrained` layers so unmetered loops would skip charging per
+        // annotation and wrapper.
+        let mut constrained_te = TypeExpr::Named("MissingType".to_string(), Vec::new());
+        for _ in 0..40 {
+            constrained_te = TypeExpr::Constrained {
+                constraints: Vec::new(),
+                has_fields: Vec::new(),
+                ty: Box::new(Spanned::new(constrained_te, sp.clone())),
+            };
+        }
+        let many_anns: Vec<Spanned<TypeExpr>> = (0..25)
+            .map(|_| {
+                Spanned::new(
+                    TypeExpr::Named("Int".to_string(), Vec::new()),
+                    sp.clone(),
+                )
+            })
+            .chain(core::iter::once(Spanned::new(constrained_te, sp.clone())))
+            .collect();
+
+        // 1. `refresh_pending_forward_mut_contracts` charges every annotation and
+        //    nested `Constrained` wrapper visited.
+        {
+            let mut u = Unifier::new(&meta);
+            let scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: scope_key,
+                    anns: many_anns.clone(),
+                    blocked_until_stmt_idx: None,
+                },
+            );
+            let before = u.limits.unify_steps;
+            u.refresh_pending_forward_mut_contracts(&sp)
+                .expect("refresh within budget must succeed");
+            let spent = u.limits.unify_steps - before;
+            assert!(
+                spent >= 66,
+                "refresh must charge per annotation and nested Constrained wrapper, got {}",
+                spent
+            );
+        }
+
+        // 2. Near `MAX_UNIFY_STEPS`, `refresh_pending_forward_mut_contracts` fails closed
+        //    instead of spinning unmetered through the annotation chain.
+        {
+            let mut u = Unifier::new(&meta);
+            let scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: scope_key,
+                    anns: many_anns.clone(),
+                    blocked_until_stmt_idx: None,
+                },
+            );
+            u.limits.unify_steps = MAX_UNIFY_STEPS - 10;
+            let err = u
+                .refresh_pending_forward_mut_contracts(&sp)
+                .expect_err("refresh near MAX_UNIFY_STEPS must fail closed");
+            assert!(
+                err.to_string().contains("complexity limit"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // 3. `collect_ann_user_type_names_vec` also charges per annotation and wrapper.
+        {
+            let mut names = Vec::new();
+            let mut steps = MAX_UNIFY_STEPS - 10;
+            let err = collect_ann_user_type_names_vec(&many_anns, &mut names, &mut steps, &sp)
+                .expect_err("collect_ann_user_type_names_vec near MAX_UNIFY_STEPS must fail closed");
+            assert!(
+                err.to_string().contains("complexity limit"),
+                "unexpected error: {}",
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn w13a2_r4_c1_compound_forward_mut_rhs_rebind_and_inline_mod_indexing() {
+        use crate::common::Lit;
+        use crate::construct::scope::Scope;
+        use crate::construct::tree::{ScopedModule, TypeDecl, TypeDeclBody};
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let sym_x = UniqueSymbol(7101);
+        let sym_y = UniqueSymbol(7102);
+        let sym_m = UniqueSymbol(7103);
+
+        let td_t = Spanned::new(
+            SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                name: "T".to_string(),
+                params: Vec::new(),
+                is_opaque: false,
+                body: TypeDeclBody::Alias(Spanned::new(
+                    TypeExpr::Named("String".to_string(), Vec::new()),
+                    sp.clone(),
+                )),
+            }))),
+            sp.clone(),
+        );
+        let pat_tuple = Spanned::new(
+            Pattern::Tuple(vec![
+                Spanned::new(
+                    Pattern::Typed(
+                        Box::new(Spanned::new(Pattern::Symbol(sym_x), sp.clone())),
+                        Box::new(Spanned::new(
+                            TypeExpr::Named("T".to_string(), Vec::new()),
+                            sp.clone(),
+                        )),
+                    ),
+                    sp.clone(),
+                ),
+                Spanned::new(Pattern::Symbol(sym_y), sp.clone()),
+            ]),
+            sp.clone(),
+        );
+        let pat_as = Spanned::new(
+            Pattern::As(
+                Spanned::new(sym_y, sp.clone()),
+                Box::new(Spanned::new(
+                    Pattern::Typed(
+                        Box::new(Spanned::new(Pattern::Symbol(sym_x), sp.clone())),
+                        Box::new(Spanned::new(
+                            TypeExpr::Named("T".to_string(), Vec::new()),
+                            sp.clone(),
+                        )),
+                    ),
+                    sp.clone(),
+                )),
+            ),
+            sp.clone(),
+        );
+        assert!(single_pattern_sym(&pat_tuple.item).is_none());
+        assert!(single_pattern_sym(&pat_as.item).is_none());
+
+        // 1. Direct compound tuple assign whose RHS rebinds `T` via `TypeDecl` blocks at usize::MAX.
+        let rhs_with_td = Spanned::new(
+            SST::Base(Base::Block(vec![
+                td_t.clone(),
+                Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone()),
+            ])),
+            sp.clone(),
+        );
+        let assign_tuple = Spanned::new(
+            SST::Base(Base::Assign(
+                Box::new(pat_tuple.clone()),
+                Box::new(rhs_with_td.clone()),
+            )),
+            sp.clone(),
+        );
+        let mut steps = 0usize;
+        let mut idx = BlockTypeRebindIndex::default();
+        index_stmt_type_rebinds(&assign_tuple, 0, 0, false, &mut steps, &mut idx)
+            .expect("index tuple assign");
+        assert_eq!(
+            idx.latest_rebind_before(0, false, &["T".to_string()]),
+            Some(usize::MAX),
+            "compound tuple assign with RHS TypeDecl must block Pass 1 eager resolution"
+        );
+
+        // 2. Direct compound as-alias assign whose RHS rebinds `T` blocks at usize::MAX.
+        let assign_as = Spanned::new(
+            SST::Base(Base::Assign(Box::new(pat_as), Box::new(rhs_with_td))),
+            sp.clone(),
+        );
+        let mut idx_as = BlockTypeRebindIndex::default();
+        index_stmt_type_rebinds(&assign_as, 0, 0, false, &mut steps, &mut idx_as)
+            .expect("index as-alias assign");
+        assert_eq!(
+            idx_as.latest_rebind_before(0, false, &["T".to_string()]),
+            Some(usize::MAX),
+            "compound as-alias assign with RHS TypeDecl must block Pass 1 eager resolution"
+        );
+
+        // 3. Non-`@pub` inline `mod do ... end` inside RHS exposing `T` blocks at usize::MAX,
+        //    while wildcard `use` inside that inline `mod` does not pollute outer wildcards.
+        let inline_mod = Spanned::new(
+            SST::ScopedModule(Box::new(ScopedModule {
+                body: Box::new(Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        Spanned::new(
+                            SST::Base(Base::TypeUse(Box::new((
+                                Spanned::new(SST::Base(Base::Symbol(sym_m)), sp.clone()),
+                                vec![("*".to_string(), "*".to_string())],
+                            )))),
+                            sp.clone(),
+                        ),
+                        td_t,
+                    ])),
+                    sp.clone(),
+                )),
+                scope: Scope::default(),
+                exports: Vec::new(),
+                type_exports: None,
+            })),
+            sp.clone(),
+        );
+        let assign_mod_rhs = Spanned::new(
+            SST::Base(Base::Assign(
+                Box::new(pat_tuple.clone()),
+                Box::new(Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        Spanned::new(
+                            SST::Base(Base::Assign(
+                                Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                                Box::new(inline_mod),
+                            )),
+                            sp.clone(),
+                        ),
+                        Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone()),
+                    ])),
+                    sp.clone(),
+                )),
+            )),
+            sp.clone(),
+        );
+        let mut idx_mod = BlockTypeRebindIndex::default();
+        index_stmt_type_rebinds(&assign_mod_rhs, 0, 0, false, &mut steps, &mut idx_mod)
+            .expect("index inline-mod RHS assign");
+        assert!(
+            idx_mod.wildcard_rebinds.is_empty(),
+            "wildcard TypeUse inside inline mod must not pollute outer wildcard_rebinds"
+        );
+        assert_eq!(
+            idx_mod.latest_rebind_before(0, false, &["T".to_string()]),
+            Some(usize::MAX),
+            "non-@pub inline mod exposing T inside compound RHS must block Pass 1 eager resolution"
+        );
+
+        // 4. Positive control: compound assign with no RHS rebind returns None.
+        let assign_plain = Spanned::new(
+            SST::Base(Base::Assign(
+                Box::new(pat_tuple),
+                Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone())),
+            )),
+            sp.clone(),
+        );
+        let mut idx_plain = BlockTypeRebindIndex::default();
+        index_stmt_type_rebinds(&assign_plain, 0, 0, false, &mut steps, &mut idx_plain)
+            .expect("index plain compound assign");
+        assert_eq!(
+            idx_plain.latest_rebind_before(0, false, &["T".to_string()]),
+            None,
+            "compound assign without RHS rebind must allow Pass 1 eager resolution"
+        );
+    }
+
+    #[test]
+    fn w13a2_r4_b_l2_inline_mod_exposure_refreshes_pending_forward_mut() {
+        use crate::common::{EffectRow, Lit};
+        use crate::construct::scope::Scope;
+        use crate::compiler::interface::PortableTypeExpr;
+        use crate::compiler::unify::{
+            ContractKind, DictAccess, ModuleExports, ModuleExportsData, ModuleOrigin,
+            ModuleTraitExports, PendingForwardMutDecl, TypeDef,
+        };
+        use crate::construct::tree::{ScopedModule, TypeDecl, TypeDeclBody};
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let sym_x = UniqueSymbol(7201);
+        let sym_m = UniqueSymbol(7202);
+        let sym_chk = UniqueSymbol(7203);
+        let mut meta = HoistMeta::default();
+        meta.mutable_symbols.insert(sym_x);
+
+        // 1. `rebind_module_contracts_recursive` exposing an inline `mod` contract
+        //    (`expose_types_to_outer = true`) triggers `refresh_pending_forward_mut_contracts`.
+        {
+            let mut u = Unifier::new(&meta);
+            let scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: scope_key,
+                    anns: vec![Spanned::new(
+                        TypeExpr::Named("Pos".to_string(), Vec::new()),
+                        sp.clone(),
+                    )],
+                    blocked_until_stmt_idx: None,
+                },
+            );
+            let pos_def = TypeDef::Contract {
+                name: "Pos".to_string(),
+                qualified_name: "Pos\x1finline".to_string(),
+                param_count: 0,
+                base: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                check_access: DictAccess::Local(sym_chk),
+                check_field_name: "__contract_Pos".to_string(),
+                kind: ContractKind::Fn,
+            };
+            let mut mt = ModuleTraitExports::default();
+            mt.types.insert("Pos".to_string(), (pos_def, Vec::new()));
+            mt.contracts.insert(
+                "Pos".to_string(),
+                ("__contract_Pos".to_string(), ContractKind::Fn),
+            );
+            let exports = Arc::new(ModuleExports::new(
+                ModuleExportsData {
+                    schemes: HashMap::new(),
+                    traits: mt,
+                    nested: HashMap::new(),
+                    internal_contracts: Vec::new(),
+                    is_pure_init: true,
+                    has_module_init_mut: false,
+                    init_executes_call: false,
+                    has_escaping_mut_factory: false,
+                    expose_types_to_outer: true,
+                    has_contracts_in_subtree: true,
+                    std_map_path_exports: HashMap::new(),
+                    has_std_map_path_in_subtree: false,
+                    has_opaque_module_ty_in_subtree: false,
+                },
+                ModuleOrigin::LocalUser(1),
+            ));
+            let mut seen = HashSet::new();
+            let updated = u
+                .rebind_module_contracts_recursive(sym_m, &[], &exports, &mut seen, &sp)
+                .expect("rebind inline mod contract");
+            assert!(updated, "rebind must report updated type_defs");
+            assert!(
+                u.scopes.pending_forward_mut_decls.get(&sym_x).is_none(),
+                "rebind_module_contracts_recursive must immediately refresh pending forward mut once inline mod exposes Pos"
+            );
+            let checks = u
+                .scopes
+                .mut_sym_contracts
+                .get(&sym_x)
+                .expect("Pos contract must be recorded on sym_x");
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "Pos");
+        }
+
+        // 2. `infer_module_detailed` exposing a non-contract alias (`MyPos = Pos`) from an
+        //    inline `mod` (`type_exports: None`) immediately refreshes `pending_forward_mut_decls`.
+        {
+            let mut u = Unifier::new(&meta);
+            let scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            let outer_pos_def = TypeDef::Contract {
+                name: "Pos".to_string(),
+                qualified_name: "Pos\x1fouter".to_string(),
+                param_count: 0,
+                base: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                check_access: DictAccess::Local(sym_chk),
+                check_field_name: "__contract_Pos".to_string(),
+                kind: ContractKind::Fn,
+            };
+            u.insert_scoped_canonical_type_def("Pos\x1fouter".to_string(), outer_pos_def.clone());
+            u.insert_scoped_type_def("Pos".to_string(), outer_pos_def);
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: scope_key,
+                    anns: vec![Spanned::new(
+                        TypeExpr::Named("MyPos".to_string(), Vec::new()),
+                        sp.clone(),
+                    )],
+                    blocked_until_stmt_idx: None,
+                },
+            );
+            let sm = ScopedModule {
+                body: Box::new(Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        Spanned::new(
+                            SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                                name: "MyPos".to_string(),
+                                params: Vec::new(),
+                                is_opaque: false,
+                                body: TypeDeclBody::Alias(Spanned::new(
+                                    TypeExpr::Named("Pos".to_string(), Vec::new()),
+                                    sp.clone(),
+                                )),
+                            }))),
+                            sp.clone(),
+                        ),
+                        Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone()),
+                    ])),
+                    sp.clone(),
+                )),
+                scope: Scope::default(),
+                exports: Vec::new(),
+                type_exports: None,
+            };
+            let eff = EffectRow::from_tags(BTreeSet::new(), None);
+            u.infer_module_detailed(&sm, &eff, true)
+                .expect("infer inline mod exposing MyPos alias");
+            assert!(
+                u.scopes.pending_forward_mut_decls.get(&sym_x).is_none(),
+                "infer_module_detailed must immediately refresh pending forward mut for exposed MyPos"
+            );
+            let checks = u
+                .scopes
+                .mut_sym_contracts
+                .get(&sym_x)
+                .expect("aliased Pos contract must be recorded on sym_x");
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "Pos");
+        }
+    }
+
+    #[test]
+    fn w13a2_r5_rebind_index_shadowed_adt_and_expr_type_decl() {
+        use crate::common::{EffectRow, Lit};
+        use crate::compiler::interface::PortableTypeExpr;
+        use crate::compiler::unify::{
+            AdtDef, ContractKind, DictAccess, PendingForwardMutDecl, TypeDef,
+        };
+        use crate::construct::tree::{TypeDecl, TypeDeclBody};
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let sym_x = UniqueSymbol(7301);
+        let sym_m = UniqueSymbol(7302);
+        let sym_chk = UniqueSymbol(7303);
+        let mut meta = HoistMeta::default();
+        meta.mutable_symbols.insert(sym_x);
+
+        let td_t = Spanned::new(
+            SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                name: "T".to_string(),
+                params: Vec::new(),
+                is_opaque: false,
+                body: TypeDeclBody::Alias(Spanned::new(
+                    TypeExpr::Named("Int".to_string(), Vec::new()),
+                    sp.clone(),
+                )),
+            }))),
+            sp.clone(),
+        );
+        let mut_x_decl = Spanned::new(
+            SST::Base(Base::Assign(
+                Box::new(Spanned::new(
+                    Pattern::Typed(
+                        Box::new(Spanned::new(Pattern::Symbol(sym_x), sp.clone())),
+                        Box::new(Spanned::new(
+                            TypeExpr::Named("T".to_string(), Vec::new()),
+                            sp.clone(),
+                        )),
+                    ),
+                    sp.clone(),
+                )),
+                Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Integer(1))), sp.clone())),
+            )),
+            sp.clone(),
+        );
+
+        // 1. R5-C1: Nested `Base::Block` with `TypeDecl(T)` trailing after
+        //    `mut x :: T = 1` blocks non-direct resolution at `usize::MAX`
+        //    regardless of intra-statement AST order.
+        {
+            let nested_block = Spanned::new(
+                SST::Base(Base::Block(vec![mut_x_decl.clone(), td_t.clone()])),
+                sp.clone(),
+            );
+            let mut steps = 0usize;
+            let mut idx = BlockTypeRebindIndex::default();
+            index_stmt_type_rebinds(&td_t, 0, 0, false, &mut steps, &mut idx)
+                .expect("index prior TypeDecl");
+            index_stmt_type_rebinds(&nested_block, 2, 0, false, &mut steps, &mut idx)
+                .expect("index nested block");
+            assert_eq!(
+                idx.latest_rebind_before(2, false, &["T".to_string()]),
+                Some(usize::MAX),
+                "R5-C1: nested block TypeDecl in same statement must block non-direct decl at usize::MAX"
+            );
+            assert_eq!(
+                idx.latest_rebind_before(2, true, &["T".to_string()]),
+                Some(0),
+                "direct pre-RHS single-sym assign must only block on strictly earlier statements"
+            );
+            assert_eq!(
+                idx.latest_rebind_before(0, true, &["T".to_string()]),
+                None,
+                "direct pre-RHS single-sym assign at stmt 0 must ignore same-statement RHS rebind"
+            );
+        }
+
+        // 2. R5-C2: `Base::RecordUpdate` and `Base::Call` with a sibling
+        //    subexpression rebinding `T` (or wildcard `TypeUse`) both block
+        //    non-direct declarations at `usize::MAX`.
+        {
+            let rec_update = Spanned::new(
+                SST::Base(Base::RecordUpdate(
+                    Box::new(mut_x_decl.clone()),
+                    vec![("a".to_string(), td_t.clone())],
+                )),
+                sp.clone(),
+            );
+            let mut steps = 0usize;
+            let mut idx = BlockTypeRebindIndex::default();
+            index_stmt_type_rebinds(&rec_update, 1, 0, false, &mut steps, &mut idx)
+                .expect("index record update");
+            assert_eq!(
+                idx.latest_rebind_before(1, false, &["T".to_string()]),
+                Some(usize::MAX),
+                "R5-C2: RecordUpdate field TypeDecl must block non-direct decl at usize::MAX"
+            );
+
+            let wildcard_tu = Spanned::new(
+                SST::Base(Base::TypeUse(Box::new((
+                    Spanned::new(SST::Base(Base::Symbol(sym_m)), sp.clone()),
+                    vec![("*".to_string(), "*".to_string())],
+                )))),
+                sp.clone(),
+            );
+            let call_rebind = Spanned::new(
+                SST::Base(Base::Call(Box::new(mut_x_decl), Box::new(wildcard_tu))),
+                sp.clone(),
+            );
+            let mut idx_call = BlockTypeRebindIndex::default();
+            index_stmt_type_rebinds(&call_rebind, 3, 0, false, &mut steps, &mut idx_call)
+                .expect("index call rebind");
+            assert_eq!(
+                idx_call.latest_rebind_before(3, false, &["T".to_string()]),
+                Some(usize::MAX),
+                "R5-C2: same-statement wildcard TypeUse in Call must block at usize::MAX"
+            );
+        }
+
+        // 3. R5-A-L1: Shadowed ADT missing the looked-up constructor tag must
+        //    fail closed in `label_ctor_may_have_contract` and `is_pattern_non_expansive`.
+        {
+            let mut u = Unifier::new(&meta);
+            let mut shadowed_ctors = BTreeMap::new();
+            shadowed_ctors.insert("Other".to_string(), None);
+            let shadowed_adt = TypeDef::Adt(AdtDef {
+                name: "Wrap".to_string(),
+                qualified_name: "Wrap\x1fshadow".to_string(),
+                param_count: 0,
+                constructors: shadowed_ctors,
+                ctor_order: vec!["Other".to_string()],
+                is_opaque: false,
+                sealed: false,
+            });
+            u.insert_scoped_type_def("Wrap".to_string(), shadowed_adt);
+            u.insert_scoped_ctor_to_adt("Tag".to_string(), "Wrap".to_string());
+
+            let call_tag = Spanned::new(
+                SST::Base(Base::Call(
+                    Box::new(Spanned::new(
+                        SST::Base(Base::Label(UniqueSymbol(7304), "Tag".to_string())),
+                        sp.clone(),
+                    )),
+                    Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Integer(1))), sp.clone())),
+                )),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&call_tag),
+                "R5-A-L1: label_ctor_may_have_contract must fail closed when shadowed ADT lacks tag"
+            );
+
+            let pat_tag = Pattern::Label(
+                "Tag".to_string(),
+                Box::new(Spanned::new(Pattern::Wildcard, sp.clone())),
+            );
+            assert!(
+                !u.is_pattern_non_expansive(&pat_tag),
+                "R5-A-L1: is_pattern_non_expansive must fail closed when shadowed ADT lacks tag"
+            );
+        }
+
+        // 4. R5-B-L1: Expression-position `infer_type_decl_stmt` immediately
+        //    refreshes unblocked `pending_forward_mut_decls` in the same scope.
+        {
+            let mut u = Unifier::new(&meta);
+            let scope_key = (u.scopes.decl_scope_id, u.scopes.module_decl_base_stack.len());
+            let outer_pos = TypeDef::Contract {
+                name: "Pos".to_string(),
+                qualified_name: "Pos\x1fouter".to_string(),
+                param_count: 0,
+                base: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                check_access: DictAccess::Local(sym_chk),
+                check_field_name: "__contract_Pos".to_string(),
+                kind: ContractKind::Fn,
+            };
+            u.insert_scoped_canonical_type_def("Pos\x1fouter".to_string(), outer_pos.clone());
+            u.insert_scoped_type_def("Pos".to_string(), outer_pos);
+            u.scopes.pending_forward_mut_decls.insert(
+                sym_x,
+                PendingForwardMutDecl {
+                    decl_scope_key: scope_key,
+                    anns: vec![Spanned::new(
+                        TypeExpr::Named("MyPos".to_string(), Vec::new()),
+                        sp.clone(),
+                    )],
+                    blocked_until_stmt_idx: None,
+                },
+            );
+            let td_alias = TypeDecl {
+                name: "MyPos".to_string(),
+                params: Vec::new(),
+                is_opaque: false,
+                body: TypeDeclBody::Alias(Spanned::new(
+                    TypeExpr::Named("Pos".to_string(), Vec::new()),
+                    sp.clone(),
+                )),
+            };
+            let eff = EffectRow::from_tags(BTreeSet::new(), None);
+            u.infer_type_decl_stmt(&td_alias, &eff, &sp, false)
+                .expect("infer_type_decl_stmt must succeed");
+            assert!(
+                u.scopes.pending_forward_mut_decls.get(&sym_x).is_none(),
+                "R5-B-L1: infer_type_decl_stmt must drain ready pending_forward_mut_decls"
+            );
+            let checks = u
+                .scopes
+                .mut_sym_contracts
+                .get(&sym_x)
+                .expect("R5-B-L1: aliased Pos contract must be recorded on sym_x");
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "Pos");
+        }
+
+        // 5. R5-H2: `check_expr_record_update` infers `base` before checking `fields`,
+        //    so a `TypeAscribe` in `base` sees the outer `Pos` contract before `fields`
+        //    shadow `Pos = Int`, and a `TypeDecl` in `base` is visible when checking `fields`.
+        {
+            let make_pos_def = || TypeDef::Contract {
+                name: "Pos".to_string(),
+                qualified_name: "Pos\x1fouter".to_string(),
+                param_count: 0,
+                base: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                check_access: DictAccess::Local(sym_chk),
+                check_field_name: "__contract_Pos".to_string(),
+                kind: ContractKind::Fn,
+            };
+            let td_pos_shadow_int = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "Pos".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Alias(Spanned::new(
+                        TypeExpr::Named("Int".to_string(), Vec::new()),
+                        sp.clone(),
+                    )),
+                }))),
+                sp.clone(),
+            );
+            let td_alias_to_pos = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "MyPos".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Alias(Spanned::new(
+                        TypeExpr::Named("Pos".to_string(), Vec::new()),
+                        sp.clone(),
+                    )),
+                }))),
+                sp.clone(),
+            );
+            let src_a = Source::source("base_ascribe");
+            let sp_ascribe = Span::new(&src_a, 0, 4);
+            let mut exp_fields = BTreeMap::new();
+            exp_fields.insert("a".to_string(), Ty::Int);
+            let exp_rec_ty = Ty::Record(FieldRow::from_fields(exp_fields, None));
+
+            // 5a. `base` ascribes `Pos` (outer contract) while `fields` shadows `Pos = Int`.
+            {
+                let mut u = Unifier::new(&meta);
+                let pos_def = make_pos_def();
+                u.insert_scoped_canonical_type_def("Pos\x1fouter".to_string(), pos_def.clone());
+                u.insert_scoped_type_def("Pos".to_string(), pos_def);
+
+                let base_expr = Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        Spanned::new(
+                            SST::Base(Base::TypeAscribe(
+                                Box::new(Spanned::new(
+                                    SST::Base(Base::Lit(Lit::Integer(-1))),
+                                    sp.clone(),
+                                )),
+                                Box::new(Spanned::new(
+                                    TypeExpr::Named("Pos".to_string(), Vec::new()),
+                                    sp_ascribe.clone(),
+                                )),
+                            )),
+                            sp_ascribe.clone(),
+                        ),
+                        Spanned::new(
+                            SST::Base(Base::Record(vec![(
+                                "a".to_string(),
+                                Spanned::new(SST::Base(Base::Lit(Lit::Integer(1))), sp.clone()),
+                            )])),
+                            sp.clone(),
+                        ),
+                    ])),
+                    sp.clone(),
+                );
+                let field_expr = Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        td_pos_shadow_int,
+                        Spanned::new(SST::Base(Base::Lit(Lit::Integer(2))), sp.clone()),
+                    ])),
+                    sp.clone(),
+                );
+                let rec_update = Spanned::new(
+                    SST::Base(Base::RecordUpdate(
+                        Box::new(base_expr),
+                        vec![("a".to_string(), field_expr)],
+                    )),
+                    sp.clone(),
+                );
+                let eff = u.fresh_effect_row();
+                u.check_expr(&rec_update, &exp_rec_ty, &eff)
+                    .expect("R5-H2a: check_expr_record_update must succeed");
+                assert!(
+                    u.traits
+                        .trait_plan
+                        .contract_ascribe_sites
+                        .contains_key(&sp_ascribe.key()),
+                    "R5-H2a: base TypeAscribe must see outer Pos contract before fields shadow Pos"
+                );
+            }
+
+            // 5b. `base` declares `MyPos = Pos` (contracted alias) and `fields` ascribes `MyPos`.
+            {
+                let mut u = Unifier::new(&meta);
+                let pos_def = make_pos_def();
+                u.insert_scoped_canonical_type_def("Pos\x1fouter".to_string(), pos_def.clone());
+                u.insert_scoped_type_def("Pos".to_string(), pos_def);
+
+                let base_expr = Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        td_alias_to_pos,
+                        Spanned::new(
+                            SST::Base(Base::Record(vec![(
+                                "a".to_string(),
+                                Spanned::new(SST::Base(Base::Lit(Lit::Integer(1))), sp.clone()),
+                            )])),
+                            sp.clone(),
+                        ),
+                    ])),
+                    sp.clone(),
+                );
+                let field_expr = Spanned::new(
+                    SST::Base(Base::TypeAscribe(
+                        Box::new(Spanned::new(
+                            SST::Base(Base::Lit(Lit::Integer(-1))),
+                            sp.clone(),
+                        )),
+                        Box::new(Spanned::new(
+                            TypeExpr::Named("MyPos".to_string(), Vec::new()),
+                            sp_ascribe.clone(),
+                        )),
+                    )),
+                    sp_ascribe.clone(),
+                );
+                let rec_update = Spanned::new(
+                    SST::Base(Base::RecordUpdate(
+                        Box::new(base_expr),
+                        vec![("a".to_string(), field_expr)],
+                    )),
+                    sp.clone(),
+                );
+                let eff = u.fresh_effect_row();
+                u.check_expr(&rec_update, &exp_rec_ty, &eff)
+                    .expect("R5-H2b: fields must resolve MyPos declared in base");
+                assert!(
+                    u.traits
+                        .trait_plan
+                        .contract_ascribe_sites
+                        .contains_key(&sp_ascribe.key()),
+                    "R5-H2b: field TypeAscribe must attach contract for MyPos declared in base"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w13a2_r6_non_expansive_trailing_mod_canonical_and_budget_regressions() {
+        use crate::common::Lit;
+        use crate::compiler::interface::PortableTypeExpr;
+        use crate::compiler::unify::{
+            AdtDef, ContractKind, DictAccess, ModuleExports, ModuleExportsData, ModuleOrigin,
+            ModuleTraitExports, RecordDef, TypeDef,
+        };
+        use crate::construct::scope::Scope;
+        use crate::construct::tree::{
+            RecordContract, ScopedLambda, ScopedModule, TypeDecl, TypeDeclBody, VariantDef,
+        };
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let sym_chk = UniqueSymbol(7401);
+        let sym_m = UniqueSymbol(7402);
+        let sym_sub = UniqueSymbol(7403);
+        let sym_x = UniqueSymbol(7404);
+        let sym_mut = UniqueSymbol(7405);
+        let sym_p = UniqueSymbol(7406);
+        let dummy_pred = Spanned::new(
+            SST::ScopedLambda(Box::new(ScopedLambda {
+                arg: Spanned::new(Pattern::Wildcard, sp.clone()),
+                extra_args: Vec::new(),
+                body: Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone())),
+                scope: Scope::default(),
+            })),
+            sp.clone(),
+        );
+        let mut meta = HoistMeta::default();
+        meta.mutable_symbols.insert(sym_mut);
+
+        // 1. R6-A-H1 Exploit A: trailing `type Inner = Strict` after `type Alias = Inner`,
+        //    `use m-plain.{ Inner }`, and `_ = (-1) :: Alias` must fail closed.
+        {
+            let mut u = Unifier::new(&meta);
+            let strict_def = TypeDef::Contract {
+                name: "Strict".to_string(),
+                qualified_name: "Strict\x1f0".to_string(),
+                param_count: 0,
+                base: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                check_access: DictAccess::Local(sym_chk),
+                check_field_name: "__contract_Strict".to_string(),
+                kind: ContractKind::Fn,
+            };
+            u.insert_scoped_canonical_type_def("Strict\x1f0".to_string(), strict_def.clone());
+            u.insert_scoped_type_def("Strict".to_string(), strict_def);
+
+            let plain_inner = TypeDef::Alias {
+                name: "Inner".to_string(),
+                qualified_name: "m_plain.Inner\x1f0".to_string(),
+                param_count: 0,
+                target: PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+            };
+            let mut mt = ModuleTraitExports::default();
+            mt.types
+                .insert("Inner".to_string(), (plain_inner, Vec::new()));
+            let plain_exports = Arc::new(ModuleExports::new(
+                ModuleExportsData {
+                    schemes: HashMap::new(),
+                    traits: mt,
+                    nested: HashMap::new(),
+                    internal_contracts: Vec::new(),
+                    is_pure_init: true,
+                    has_module_init_mut: false,
+                    init_executes_call: false,
+                    has_escaping_mut_factory: false,
+                    expose_types_to_outer: false,
+                    has_contracts_in_subtree: false,
+                    std_map_path_exports: HashMap::new(),
+                    has_std_map_path_in_subtree: false,
+                    has_opaque_module_ty_in_subtree: false,
+                },
+                ModuleOrigin::LocalUser(11),
+            ));
+            u.register_live_module(sym_m, plain_exports);
+
+            let block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    Spanned::new(
+                        SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                            name: "Alias".to_string(),
+                            params: Vec::new(),
+                            is_opaque: false,
+                            body: TypeDeclBody::Alias(Spanned::new(
+                                TypeExpr::Named("Inner".to_string(), Vec::new()),
+                                sp.clone(),
+                            )),
+                        }))),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::TypeUse(Box::new((
+                            Spanned::new(SST::Base(Base::Symbol(sym_m)), sp.clone()),
+                            vec![("Inner".to_string(), "Inner".to_string())],
+                        )))),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Wildcard, sp.clone())),
+                            Box::new(Spanned::new(
+                                SST::Base(Base::TypeAscribe(
+                                    Box::new(Spanned::new(
+                                        SST::Base(Base::Lit(Lit::Integer(-1))),
+                                        sp.clone(),
+                                    )),
+                                    Box::new(Spanned::new(
+                                        TypeExpr::Named("Alias".to_string(), Vec::new()),
+                                        sp.clone(),
+                                    )),
+                                )),
+                                sp.clone(),
+                            )),
+                        )),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                            name: "Inner".to_string(),
+                            params: Vec::new(),
+                            is_opaque: false,
+                            body: TypeDeclBody::Alias(Spanned::new(
+                                TypeExpr::Named("Strict".to_string(), Vec::new()),
+                                sp.clone(),
+                            )),
+                        }))),
+                        sp.clone(),
+                    ),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&block),
+                "R6-A-H1 Exploit A: trailing TypeDecl must poison Inner before intervening TypeUse"
+            );
+        }
+
+        // 2. R6-A-H1 Exploit B (same-block & outer) and R6-B-H1 (`Ok { a = 0 }`):
+        //    trailing contracted record colliding with an ADT constructor must fail closed.
+        {
+            let mk_contracted_record = |name: &str, field: &str| {
+                Spanned::new(
+                    SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                        name: name.to_string(),
+                        params: Vec::new(),
+                        is_opaque: false,
+                        body: TypeDeclBody::Record {
+                            fields: vec![(
+                                field.to_string(),
+                                Spanned::new(
+                                    TypeExpr::Named("Int".to_string(), Vec::new()),
+                                    sp.clone(),
+                                ),
+                            )],
+                            contract: Some(Box::new(RecordContract {
+                                predicate: Box::new(dummy_pred.clone()),
+                                check_sym: sym_chk,
+                                check_field_name: format!("__contract_{}", name),
+                            })),
+                        },
+                    }))),
+                    sp.clone(),
+                )
+            };
+            let mk_nominal_lit = |name: &str, field: &str, v: i64| {
+                Spanned::new(
+                    SST::Base(Base::Assign(
+                        Box::new(Spanned::new(Pattern::Symbol(sym_x), sp.clone())),
+                        Box::new(Spanned::new(
+                            SST::Base(Base::NominalRecord(
+                                name.to_string(),
+                                vec![(
+                                    field.to_string(),
+                                    Spanned::new(
+                                        SST::Base(Base::Lit(Lit::Integer(v))),
+                                        sp.clone(),
+                                    ),
+                                )],
+                            )),
+                            sp.clone(),
+                        )),
+                    )),
+                    sp.clone(),
+                )
+            };
+
+            // 2a. Same-block ADT struct variant `Foo` shadowed by trailing `record Foo`.
+            {
+                let u = Unifier::new(&meta);
+                let block = Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        Spanned::new(
+                            SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                                name: "T".to_string(),
+                                params: Vec::new(),
+                                is_opaque: false,
+                                body: TypeDeclBody::Adt(vec![VariantDef {
+                                    name: "Foo".to_string(),
+                                    payload: Some(Spanned::new(
+                                        TypeExpr::Record {
+                                            fields: vec![(
+                                                "x".to_string(),
+                                                Spanned::new(
+                                                    TypeExpr::Named("Int".to_string(), Vec::new()),
+                                                    sp.clone(),
+                                                ),
+                                            )],
+                                            open: false,
+                                        },
+                                        sp.clone(),
+                                    )),
+                                    span: sp.clone(),
+                                }]),
+                            }))),
+                            sp.clone(),
+                        ),
+                        mk_nominal_lit("Foo", "x", -1),
+                        mk_contracted_record("Foo", "x"),
+                    ])),
+                    sp.clone(),
+                );
+                assert!(
+                    !u.is_non_expansive(&block),
+                    "R6-A-H1 Exploit B (same-block): trailing record Foo must poison ADT ctor Foo"
+                );
+            }
+
+            // 2b. Outer ADT ctor `Ok` (e.g. Result.Ok) shadowed by trailing `record Ok`.
+            {
+                let mut u = Unifier::new(&meta);
+                let mut ctors = BTreeMap::new();
+                ctors.insert("Ok".to_string(), None);
+                ctors.insert("Err".to_string(), None);
+                let res_adt = TypeDef::Adt(AdtDef {
+                    name: "Result".to_string(),
+                    qualified_name: "Result".to_string(),
+                    param_count: 0,
+                    constructors: ctors,
+                    ctor_order: vec!["Ok".to_string(), "Err".to_string()],
+                    is_opaque: false,
+                    sealed: false,
+                });
+                u.insert_scoped_type_def("Result".to_string(), res_adt);
+                u.insert_scoped_ctor_to_adt("Ok".to_string(), "Result".to_string());
+
+                let block = Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        mk_nominal_lit("Ok", "a", 0),
+                        mk_contracted_record("Ok", "a"),
+                    ])),
+                    sp.clone(),
+                );
+                assert!(
+                    !u.is_non_expansive(&block),
+                    "R6-B-H1: trailing record Ok must poison outer ctor_to_adt entry Ok"
+                );
+            }
+        }
+
+        // 3. R6-B-H2 Part 1: `type_expr_may_have_contract` must NOT fall back to
+        //    `canonical_type_defs` when the bare name is absent from `type_defs`.
+        {
+            let mut u = Unifier::new(&meta);
+            let json_rec = TypeDef::Record(RecordDef {
+                name: "Json".to_string(),
+                qualified_name: "Json".to_string(),
+                param_count: 0,
+                fields: Vec::new(),
+                contract: None,
+                is_opaque: false,
+                sealed: false,
+            });
+            u.insert_scoped_canonical_type_def("Json".to_string(), json_rec);
+            let ascribe_json = Spanned::new(
+                SST::Base(Base::TypeAscribe(
+                    Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Integer(0))), sp.clone())),
+                    Box::new(Spanned::new(
+                        TypeExpr::Named("Json".to_string(), Vec::new()),
+                        sp.clone(),
+                    )),
+                )),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&ascribe_json),
+                "R6-B-H2 Part 1: bare TypeExpr absent from type_defs must fail closed even if present in canonical_type_defs"
+            );
+        }
+
+        // 4. R6-B-H2 Part 2: `SST::ScopedModule` must propagate newly introduced types
+        //    (including through nested `@pub` wrappers and `use unknown.*` wildcards).
+        {
+            let mut u = Unifier::new(&meta);
+            let mut ctors = BTreeMap::new();
+            ctors.insert("Ok".to_string(), None);
+            let res_adt = TypeDef::Adt(AdtDef {
+                name: "Result".to_string(),
+                qualified_name: "Result".to_string(),
+                param_count: 0,
+                constructors: ctors,
+                ctor_order: vec!["Ok".to_string()],
+                is_opaque: false,
+                sealed: false,
+            });
+            u.insert_scoped_type_def("Result".to_string(), res_adt);
+            u.insert_scoped_ctor_to_adt("Ok".to_string(), "Result".to_string());
+
+            let td_ok = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "Ok".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Record {
+                        fields: vec![(
+                            "a".to_string(),
+                            Spanned::new(
+                                TypeExpr::Named("Int".to_string(), Vec::new()),
+                                sp.clone(),
+                            ),
+                        )],
+                        contract: Some(Box::new(RecordContract {
+                            predicate: Box::new(dummy_pred.clone()),
+                            check_sym: sym_chk,
+                            check_field_name: "__contract_Ok".to_string(),
+                        })),
+                    },
+                }))),
+                sp.clone(),
+            );
+            let inner_mod = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![td_ok])),
+                        sp.clone(),
+                    )),
+                    exports: Vec::new(),
+                    type_exports: None,
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+            let outer_pub_mod = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![Spanned::new(
+                            SST::Base(Base::Assign(
+                                Box::new(Spanned::new(Pattern::Symbol(sym_sub), sp.clone())),
+                                Box::new(inner_mod),
+                            )),
+                            sp.clone(),
+                        )])),
+                        sp.clone(),
+                    )),
+                    exports: vec![("sub".to_string(), sym_sub)],
+                    type_exports: Some(Box::new(Vec::new())),
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+            let block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(outer_pub_mod),
+                        )),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::NominalRecord(
+                            "Ok".to_string(),
+                            vec![(
+                                "a".to_string(),
+                                Spanned::new(SST::Base(Base::Lit(Lit::Integer(0))), sp.clone()),
+                            )],
+                        )),
+                        sp.clone(),
+                    ),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&block),
+                "R6-B-H2 Part 2: nested ScopedModule declaring record Ok must propagate Ok -> Unknown to enclosing local_env"
+            );
+
+            // 4b. Direct (un-nested) non-`@pub` `ScopedModule` declaring `record Ok` followed by `Ok { a = 0 }`.
+            let direct_mod = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![Spanned::new(
+                            SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                                name: "Ok".to_string(),
+                                params: Vec::new(),
+                                is_opaque: false,
+                                body: TypeDeclBody::Record {
+                                    fields: vec![(
+                                        "a".to_string(),
+                                        Spanned::new(
+                                            TypeExpr::Named("Int".to_string(), Vec::new()),
+                                            sp.clone(),
+                                        ),
+                                    )],
+                                    contract: Some(Box::new(RecordContract {
+                                        predicate: Box::new(dummy_pred.clone()),
+                                        check_sym: sym_chk,
+                                        check_field_name: "__contract_Ok".to_string(),
+                                    })),
+                                },
+                            }))),
+                            sp.clone(),
+                        )])),
+                        sp.clone(),
+                    )),
+                    exports: Vec::new(),
+                    type_exports: None,
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+            let direct_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(direct_mod),
+                        )),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::NominalRecord(
+                            "Ok".to_string(),
+                            vec![(
+                                "a".to_string(),
+                                Spanned::new(SST::Base(Base::Lit(Lit::Integer(0))), sp.clone()),
+                            )],
+                        )),
+                        sp.clone(),
+                    ),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&direct_block),
+                "R6-B-H2 Part 2: direct non-@pub ScopedModule declaring record Ok must fail closed"
+            );
+
+            // 4c. `ScopedModule` with `use unknown.*` wildcard wipeout after declaring `record Ok`.
+            let sym_unknown_mod = UniqueSymbol(7407);
+            let wildcard_mod = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![
+                            Spanned::new(
+                                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                                    name: "Ok".to_string(),
+                                    params: Vec::new(),
+                                    is_opaque: false,
+                                    body: TypeDeclBody::Record {
+                                        fields: vec![(
+                                            "a".to_string(),
+                                            Spanned::new(
+                                                TypeExpr::Named("Int".to_string(), Vec::new()),
+                                                sp.clone(),
+                                            ),
+                                        )],
+                                        contract: Some(Box::new(RecordContract {
+                                            predicate: Box::new(dummy_pred.clone()),
+                                            check_sym: sym_chk,
+                                            check_field_name: "__contract_Ok".to_string(),
+                                        })),
+                                    },
+                                }))),
+                                sp.clone(),
+                            ),
+                            Spanned::new(
+                                SST::Base(Base::TypeUse(Box::new((
+                                    Spanned::new(
+                                        SST::Base(Base::Symbol(sym_unknown_mod)),
+                                        sp.clone(),
+                                    ),
+                                    vec![("*".to_string(), "*".to_string())],
+                                )))),
+                                sp.clone(),
+                            ),
+                        ])),
+                        sp.clone(),
+                    )),
+                    exports: Vec::new(),
+                    type_exports: None,
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+            let wildcard_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(wildcard_mod),
+                        )),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::NominalRecord(
+                            "Ok".to_string(),
+                            vec![(
+                                "a".to_string(),
+                                Spanned::new(SST::Base(Base::Lit(Lit::Integer(0))), sp.clone()),
+                            )],
+                        )),
+                        sp.clone(),
+                    ),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&wildcard_block),
+                "R6-B-H2 Part 2: ScopedModule with unknown wildcard use must propagate has_unknown_wildcard"
+            );
+        }
+
+        // 5. R6-B-L2: `pattern_has_mut_budgeted` in `is_non_expansive_inner` fails closed
+        //    when pattern nesting exceeds MAX_SST_WALK_DEPTH under non-empty mutable_symbols.
+        {
+            let u = Unifier::new(&meta);
+            let mut deep_pat = Spanned::new(Pattern::Symbol(sym_p), sp.clone());
+            for _ in 0..300 {
+                deep_pat = Spanned::new(Pattern::Tuple(vec![deep_pat]), sp.clone());
+            }
+            let block = Spanned::new(
+                SST::Base(Base::Block(vec![Spanned::new(
+                    SST::Base(Base::Assign(
+                        Box::new(deep_pat),
+                        Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone())),
+                    )),
+                    sp.clone(),
+                )])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&block),
+                "R6-B-L2: deeply nested assignment pattern must fail closed under budgeted mut scan"
+            );
+        }
+    }
+
+    #[test]
+    fn w13a2_r7_non_expansive_and_walk_regressions() {
+        use crate::common::Lit;
+        use crate::compiler::interface::PortableTypeExpr;
+        use crate::compiler::unify::{
+            AdtDef, DictAccess, ModuleExports, ModuleExportsData, ModuleOrigin,
+            ModuleTraitExports, RecordDef, TypeDef, MAX_UNIFY_STEPS,
+        };
+        use crate::construct::scope::Scope;
+        use crate::construct::tree::{
+            ImplDecl, RecordContract, ScopedLambda, ScopedModule, TypeDecl, TypeDeclBody,
+            VariantDef,
+        };
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let sym_chk = UniqueSymbol(7501);
+        let sym_m = UniqueSymbol(7502);
+        let sym_unknown = UniqueSymbol(7503);
+        let sym_unknown2 = UniqueSymbol(7504);
+        let sym_adt_mod = UniqueSymbol(7505);
+        let sym_x = UniqueSymbol(7506);
+        let sym_a = UniqueSymbol(7507);
+        let sym_b = UniqueSymbol(7508);
+        let sym_c = UniqueSymbol(7509);
+        let sym_dict = UniqueSymbol(7510);
+
+        let dummy_pred = Spanned::new(
+            SST::ScopedLambda(Box::new(ScopedLambda {
+                arg: Spanned::new(Pattern::Wildcard, sp.clone()),
+                extra_args: Vec::new(),
+                body: Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone())),
+                scope: Scope::default(),
+            })),
+            sp.clone(),
+        );
+        let meta = HoistMeta::default();
+
+        let mk_adt_exports = |adt_name: &str, ctor_name: &str| {
+            let mut ctors = BTreeMap::new();
+            ctors.insert(
+                ctor_name.to_string(),
+                Some(PortableTypeExpr::Record {
+                    fields: vec![(
+                        "x".to_string(),
+                        PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                    )],
+                    open: false,
+                }),
+            );
+            let adt_def = TypeDef::Adt(AdtDef {
+                name: adt_name.to_string(),
+                qualified_name: format!("m_adt.{}\x1f0", adt_name),
+                param_count: 0,
+                constructors: ctors,
+                ctor_order: vec![ctor_name.to_string()],
+                is_opaque: false,
+                sealed: false,
+            });
+            let mut mt = ModuleTraitExports::default();
+            mt.types
+                .insert(adt_name.to_string(), (adt_def, Vec::new()));
+            Arc::new(ModuleExports::new(
+                ModuleExportsData {
+                    schemes: HashMap::new(),
+                    traits: mt,
+                    nested: HashMap::new(),
+                    internal_contracts: Vec::new(),
+                    is_pure_init: true,
+                    has_module_init_mut: false,
+                    init_executes_call: false,
+                    has_escaping_mut_factory: false,
+                    expose_types_to_outer: false,
+                    has_contracts_in_subtree: false,
+                    std_map_path_exports: HashMap::new(),
+                    has_std_map_path_in_subtree: false,
+                    has_opaque_module_ty_in_subtree: false,
+                },
+                ModuleOrigin::LocalUser(21),
+            ))
+        };
+
+        let mk_local_struct_adt = |adt_name: &str, ctor_name: &str| {
+            Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: adt_name.to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Adt(vec![VariantDef {
+                        name: ctor_name.to_string(),
+                        payload: Some(Spanned::new(
+                            TypeExpr::Record {
+                                fields: vec![(
+                                    "x".to_string(),
+                                    Spanned::new(
+                                        TypeExpr::Named("Int".to_string(), Vec::new()),
+                                        sp.clone(),
+                                    ),
+                                )],
+                                open: false,
+                            },
+                            sp.clone(),
+                        )),
+                        span: sp.clone(),
+                    }]),
+                }))),
+                sp.clone(),
+            )
+        };
+
+        let mk_contracted_record = |name: &str| {
+            Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Record {
+                        fields: vec![(
+                            "x".to_string(),
+                            Spanned::new(
+                                TypeExpr::Named("Int".to_string(), Vec::new()),
+                                sp.clone(),
+                            ),
+                        )],
+                        contract: Some(Box::new(RecordContract {
+                            predicate: Box::new(dummy_pred.clone()),
+                            check_sym: sym_chk,
+                            check_field_name: format!("__contract_{}", name),
+                        })),
+                    },
+                }))),
+                sp.clone(),
+            )
+        };
+
+        let mk_nominal_expr = |name: &str| {
+            Spanned::new(
+                SST::Base(Base::NominalRecord(
+                    name.to_string(),
+                    vec![(
+                        "x".to_string(),
+                        Spanned::new(SST::Base(Base::Lit(Lit::Integer(-1))), sp.clone()),
+                    )],
+                )),
+                sp.clone(),
+            )
+        };
+
+        let mk_nominal_pat_assign = |name: &str| {
+            Spanned::new(
+                SST::Base(Base::Assign(
+                    Box::new(Spanned::new(
+                        Pattern::Record {
+                            name: Some(name.to_string()),
+                            fields: vec![(
+                                "x".to_string(),
+                                Spanned::new(Pattern::Symbol(sym_x), sp.clone()),
+                            )],
+                            open: false,
+                        },
+                        sp.clone(),
+                    )),
+                    Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone())),
+                )),
+                sp.clone(),
+            )
+        };
+
+        let mk_unknown_wildcard = |mod_sym: UniqueSymbol| {
+            Spanned::new(
+                SST::Base(Base::TypeUse(Box::new((
+                    Spanned::new(SST::Base(Base::Symbol(mod_sym)), sp.clone()),
+                    vec![("*".to_string(), "*".to_string())],
+                )))),
+                sp.clone(),
+            )
+        };
+
+        // 1. R7-H1 / R7-M1 Variant A (`NonExpCtor::Imported`):
+        //    (a) prior unknown wildcard followed by `use m_adt.{ SomeAdt }` importing
+        //    struct variant `Foo` must fail closed on both `Foo { x = -1 }` and
+        //    `Pattern::Record { name: Some("Foo"), .. }`.
+        {
+            let mut u = Unifier::new(&meta);
+            u.register_live_module(sym_adt_mod, mk_adt_exports("SomeAdt", "Foo"));
+
+            let use_adt = Spanned::new(
+                SST::Base(Base::TypeUse(Box::new((
+                    Spanned::new(SST::Base(Base::Symbol(sym_adt_mod)), sp.clone()),
+                    vec![("SomeAdt".to_string(), "SomeAdt".to_string())],
+                )))),
+                sp.clone(),
+            );
+
+            let expr_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_wildcard(sym_unknown),
+                    use_adt.clone(),
+                    mk_nominal_expr("Foo"),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&expr_block),
+                "R7-H1 Variant A (expr): has_unknown_wildcard must preempt NonExpCtor::Imported"
+            );
+
+            let pat_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_wildcard(sym_unknown),
+                    use_adt.clone(),
+                    mk_nominal_pat_assign("Foo"),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&pat_block),
+                "R7-M1 Variant A (pat): has_unknown_wildcard must preempt NonExpCtor::Imported"
+            );
+
+            // (b) `NonExpCtor::Imported` with `has_shadowed_type = true` (without wildcard)
+            // must also fail closed on both `NominalRecord` and `Pattern::Record`.
+            let dup_other = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "Other".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Alias(Spanned::new(
+                        TypeExpr::Named("Int".to_string(), Vec::new()),
+                        sp.clone(),
+                    )),
+                }))),
+                sp.clone(),
+            );
+            let shadowed_expr_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    use_adt.clone(),
+                    dup_other.clone(),
+                    dup_other.clone(),
+                    mk_nominal_expr("Foo"),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&shadowed_expr_block),
+                "R7-H1 Variant A (shadowed_type expr): NonExpCtor::Imported must fail closed when has_shadowed_type"
+            );
+
+            let shadowed_pat_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    use_adt.clone(),
+                    dup_other.clone(),
+                    dup_other,
+                    mk_nominal_pat_assign("Foo"),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&shadowed_pat_block),
+                "R7-M1 Variant A (shadowed_type pat): NonExpCtor::Imported must fail closed when has_shadowed_type"
+            );
+
+            // (c) Outer contracted `record Foo` in `self.scopes.type_defs` must take
+            // precedence over a newly imported struct variant `Foo` in `local_env.ctors`.
+            let mut u_outer = Unifier::new(&meta);
+            u_outer.register_live_module(sym_adt_mod, mk_adt_exports("SomeAdt", "Foo"));
+            u_outer.insert_scoped_type_def(
+                "Foo".to_string(),
+                TypeDef::Record(RecordDef {
+                    name: "Foo".to_string(),
+                    qualified_name: "Foo\x1f0".to_string(),
+                    param_count: 0,
+                    fields: vec![(
+                        "x".to_string(),
+                        PortableTypeExpr::Named("Int".to_string(), Vec::new()),
+                    )],
+                    contract: Some((DictAccess::Local(sym_chk), "__contract_Foo".to_string())),
+                    is_opaque: false,
+                    sealed: false,
+                }),
+            );
+            let outer_shadow_block = Spanned::new(
+                SST::Base(Base::Block(vec![use_adt, mk_nominal_expr("Foo")])),
+                sp.clone(),
+            );
+            assert!(
+                !u_outer.is_non_expansive(&outer_shadow_block),
+                "R7-H1: outer contracted record Foo must take precedence over imported struct variant Foo"
+            );
+        }
+
+        // 2. R7-H1 / R7-M1 Variant B (`NonExpCtor::Local` with prior `has_unknown_wildcard`
+        //    and `ScopedModule` wildcard / unknown-ctor propagation when flags are already true):
+        {
+            let u = Unifier::new(&meta);
+
+            // (a) Prior unknown wildcard (empty env -> `has_shadowed_type == false`), then
+            // nested block declaring local `type T = Foo { x :: Int }` followed by `Foo { x = -1 }`
+            // or `Foo { x } = ()`.
+            let local_expr_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_wildcard(sym_unknown),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![
+                            mk_local_struct_adt("T", "Foo"),
+                            mk_nominal_expr("Foo"),
+                        ])),
+                        sp.clone(),
+                    ),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&local_expr_block),
+                "R7-H1 Variant B (expr): has_unknown_wildcard must preempt NonExpCtor::Local"
+            );
+
+            let local_pat_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_wildcard(sym_unknown),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![
+                            mk_local_struct_adt("T", "Foo"),
+                            mk_nominal_pat_assign("Foo"),
+                        ])),
+                        sp.clone(),
+                    ),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&local_pat_block),
+                "R7-M1 Variant B (pat): has_unknown_wildcard must preempt NonExpCtor::Local"
+            );
+
+            // (b) `ScopedModule` with `mod_env.has_unknown_wildcard` when
+            // `local_env.has_unknown_wildcard` is already true must clear `local_env.ctors`
+            // and mark shadowing so even a subsequent label call `Foo 0` fails closed.
+            let mod_with_wildcard = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![
+                            mk_contracted_record("Foo"),
+                            mk_unknown_wildcard(sym_unknown2),
+                        ])),
+                        sp.clone(),
+                    )),
+                    exports: Vec::new(),
+                    type_exports: None,
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+            let label_call_foo = Spanned::new(
+                SST::Base(Base::Call(
+                    Box::new(Spanned::new(
+                        SST::Base(Base::Label(sym_x, "Foo".to_string())),
+                        sp.clone(),
+                    )),
+                    Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Integer(0))), sp.clone())),
+                )),
+                sp.clone(),
+            );
+            let mod_wildcard_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_wildcard(sym_unknown),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![mk_local_struct_adt("T", "Foo")])),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(mod_with_wildcard),
+                        )),
+                        sp.clone(),
+                    ),
+                    label_call_foo,
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&mod_wildcard_block),
+                "R7-H1 Variant B (ScopedModule): propagating has_unknown_wildcard must clear local_env.ctors"
+            );
+
+            // (c) Non-`@pub` `ScopedModule` with `mod_env.has_unknown_ctors` when
+            // `local_env.has_unknown_ctors` is already true must clear `local_env.ctors`
+            // and update `has_shadowed_ctor`.
+            let mk_unknown_named = |mod_sym: UniqueSymbol, name: &str| {
+                Spanned::new(
+                    SST::Base(Base::TypeUse(Box::new((
+                        Spanned::new(SST::Base(Base::Symbol(mod_sym)), sp.clone()),
+                        vec![(name.to_string(), name.to_string())],
+                    )))),
+                    sp.clone(),
+                )
+            };
+            let mod_with_unknown_ctors = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![mk_unknown_named(sym_unknown2, "Other")])),
+                        sp.clone(),
+                    )),
+                    exports: Vec::new(),
+                    type_exports: None,
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+            let label_call_tag = Spanned::new(
+                SST::Base(Base::Call(
+                    Box::new(Spanned::new(
+                        SST::Base(Base::Label(sym_x, "Tag".to_string())),
+                        sp.clone(),
+                    )),
+                    Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Integer(0))), sp.clone())),
+                )),
+                sp.clone(),
+            );
+            let mod_unknown_ctors_block = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_named(sym_unknown, "First"),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![mk_local_struct_adt("T", "Tag")])),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(mod_with_unknown_ctors),
+                        )),
+                        sp.clone(),
+                    ),
+                    label_call_tag,
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&mod_unknown_ctors_block),
+                "R7-H1 Variant B (ScopedModule unknown_ctors): propagating has_unknown_ctors must clear local_env.ctors"
+            );
+        }
+
+        // 3. R7-B-L1: `collect_non_scoped_assign_defs` must NOT descend into
+        //    `Base::Impl` method bodies or `Base::TypeDecl` contract predicates.
+        {
+            let mk_assign_sym = |s: UniqueSymbol| {
+                Spanned::new(
+                    SST::Base(Base::Assign(
+                        Box::new(Spanned::new(Pattern::Symbol(s), sp.clone())),
+                        Box::new(Spanned::new(SST::Base(Base::Lit(Lit::Integer(1))), sp.clone())),
+                    )),
+                    sp.clone(),
+                )
+            };
+            let impl_stmt = Spanned::new(
+                SST::Base(Base::Impl(Box::new(ImplDecl {
+                    constraints: Vec::new(),
+                    trait_name: "Show".to_string(),
+                    trait_span: sp.clone(),
+                    target: Spanned::new(
+                        TypeExpr::Named("Int".to_string(), Vec::new()),
+                        sp.clone(),
+                    ),
+                    target_is_multi: false,
+                    effect: None,
+                    dict_sym: sym_dict,
+                    dict_field_name: "__impl_Show_Int".to_string(),
+                    methods: vec![("show".to_string(), sp.clone(), mk_assign_sym(sym_a))],
+                }))),
+                sp.clone(),
+            );
+            let contract_td_stmt = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "Pos".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Contract {
+                        base: Spanned::new(
+                            TypeExpr::Named("Int".to_string(), Vec::new()),
+                            sp.clone(),
+                        ),
+                        predicate: Box::new(mk_assign_sym(sym_b)),
+                        check_sym: sym_chk,
+                        check_field_name: "__contract_Pos".to_string(),
+                    },
+                }))),
+                sp.clone(),
+            );
+            let rec_contract_td_stmt = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "RecPos".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Record {
+                        fields: Vec::new(),
+                        contract: Some(Box::new(RecordContract {
+                            predicate: Box::new(mk_assign_sym(sym_c)),
+                            check_sym: sym_chk,
+                            check_field_name: "__contract_RecPos".to_string(),
+                        })),
+                    },
+                }))),
+                sp.clone(),
+            );
+
+            let u = Unifier::new(&meta);
+            let mut steps = 0usize;
+            let mut defined_at = HashMap::new();
+            for (idx, st) in [&impl_stmt, &contract_td_stmt, &rec_contract_td_stmt]
+                .into_iter()
+                .enumerate()
+            {
+                collect_non_scoped_assign_defs(
+                    st,
+                    idx,
+                    true,
+                    0,
+                    &mut steps,
+                    &u.scopes.env,
+                    &mut defined_at,
+                )
+                .expect("R7-B-L1: scanning Impl and TypeDecl must succeed");
+            }
+            assert!(
+                defined_at.is_empty(),
+                "R7-B-L1: collect_non_scoped_assign_defs must ignore arm-scoped assignments inside Impl methods and TypeDecl predicates, got: {:?}",
+                defined_at.keys().collect::<Vec<_>>()
+            );
+        }
+
+        // 4. R7-B-L2: `collect_non_scoped_bound_syms` enforces `MAX_NON_SCOPED_WALK_DEPTH`
+        //    and charges `unify_steps`.
+        {
+            let mut nested = Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone());
+            for _ in 0..(MAX_NON_SCOPED_WALK_DEPTH + 4) {
+                nested = Spanned::new(SST::Base(Base::Block(vec![nested])), sp.clone());
+            }
+            let mut steps = 0usize;
+            let mut out = Vec::new();
+            let err = collect_non_scoped_bound_syms(&nested, 0, &mut steps, &mut out)
+                .expect_err("R7-B-L2: deeply nested SST must fail closed at depth cap");
+            assert!(
+                err.to_string().contains("depth"),
+                "R7-B-L2: expected depth error, got: {}",
+                err
+            );
+
+            let leaf = Spanned::new(SST::Base(Base::Lit(Lit::Unit)), sp.clone());
+            let mut maxed_steps = MAX_UNIFY_STEPS;
+            let mut out2 = Vec::new();
+            let budget_err =
+                collect_non_scoped_bound_syms(&leaf, 0, &mut maxed_steps, &mut out2)
+                    .expect_err("R7-B-L2: exhausted unify_steps must fail closed");
+            assert!(
+                budget_err.to_string().contains("complexity limit"),
+                "R7-B-L2: expected complexity limit error, got: {}",
+                budget_err
+            );
+        }
+    }
+
+    #[test]
+    fn w13a2_r8_non_expansive_and_bound_sym_regressions() {
+        use crate::common::Lit;
+        use crate::construct::scope::Scope;
+        use crate::construct::tree::{
+            ImplDecl, RecordContract, ScopedModule, TypeDecl, TypeDeclBody, VariantDef,
+        };
+
+        let src = Source::source("");
+        let sp = Span::point(&src, 0);
+        let sym_unknown = UniqueSymbol(800);
+        let sym_unknown2 = UniqueSymbol(801);
+        let sym_m = UniqueSymbol(802);
+        let sym_tag = UniqueSymbol(803);
+        let sym_dict = UniqueSymbol(804);
+        let sym_chk_c = UniqueSymbol(805);
+        let sym_chk_r = UniqueSymbol(806);
+        let sym_inner_a = UniqueSymbol(807);
+        let sym_inner_b = UniqueSymbol(808);
+        let sym_inner_c = UniqueSymbol(809);
+        let meta = HoistMeta::default();
+
+        // 1. R8-A-M1: Unconditional `has_shadowed_type`/`has_shadowed_ctor` on
+        //    unknown wildcard and unknown ctors across `apply_non_exp_type_use`,
+        //    `SST::ScopedModule`, and `Base::Block` Pass 1.
+        {
+            let u = Unifier::new(&meta);
+            let mk_unknown_wildcard = |mod_sym: UniqueSymbol| {
+                Spanned::new(
+                    SST::Base(Base::TypeUse(Box::new((
+                        Spanned::new(SST::Base(Base::Symbol(mod_sym)), sp.clone()),
+                        vec![("*".to_string(), "*".to_string())],
+                    )))),
+                    sp.clone(),
+                )
+            };
+            let mk_unknown_named = |mod_sym: UniqueSymbol, name: &str| {
+                Spanned::new(
+                    SST::Base(Base::TypeUse(Box::new((
+                        Spanned::new(SST::Base(Base::Symbol(mod_sym)), sp.clone()),
+                        vec![(name.to_string(), name.to_string())],
+                    )))),
+                    sp.clone(),
+                )
+            };
+            let mk_local_record = |rec_name: &str| {
+                Spanned::new(
+                    SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                        name: rec_name.to_string(),
+                        params: Vec::new(),
+                        is_opaque: false,
+                        body: TypeDeclBody::Record {
+                            fields: vec![(
+                                "x".to_string(),
+                                Spanned::new(
+                                    TypeExpr::Named("Int".to_string(), Vec::new()),
+                                    sp.clone(),
+                                ),
+                            )],
+                            contract: None,
+                        },
+                    }))),
+                    sp.clone(),
+                )
+            };
+            let mk_local_adt = |adt_name: &str, ctor_name: &str| {
+                Spanned::new(
+                    SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                        name: adt_name.to_string(),
+                        params: Vec::new(),
+                        is_opaque: false,
+                        body: TypeDeclBody::Adt(vec![VariantDef {
+                            name: ctor_name.to_string(),
+                            span: sp.clone(),
+                            payload: Some(Spanned::new(
+                                TypeExpr::Named("Int".to_string(), Vec::new()),
+                                sp.clone(),
+                            )),
+                        }]),
+                    }))),
+                    sp.clone(),
+                )
+            };
+            let nom_rec_r = Spanned::new(
+                SST::Base(Base::NominalRecord(
+                    "R".to_string(),
+                    vec![(
+                        "x".to_string(),
+                        Spanned::new(SST::Base(Base::Lit(Lit::Integer(0))), sp.clone()),
+                    )],
+                )),
+                sp.clone(),
+            );
+            let tag_call = Spanned::new(
+                SST::Base(Base::Call(
+                    Box::new(Spanned::new(
+                        SST::Base(Base::Label(sym_tag, "Tag".to_string())),
+                        sp.clone(),
+                    )),
+                    Box::new(Spanned::new(
+                        SST::Base(Base::Lit(Lit::Integer(0))),
+                        sp.clone(),
+                    )),
+                )),
+                sp.clone(),
+            );
+            let mod_with_unknown_wildcard = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![mk_unknown_wildcard(sym_unknown2)])),
+                        sp.clone(),
+                    )),
+                    exports: Vec::new(),
+                    type_exports: None,
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+            let mod_with_unknown_ctors = Spanned::new(
+                SST::ScopedModule(Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(
+                        SST::Base(Base::Block(vec![mk_unknown_named(sym_unknown2, "Other")])),
+                        sp.clone(),
+                    )),
+                    exports: Vec::new(),
+                    type_exports: None,
+                    scope: Scope::default(),
+                })),
+                sp.clone(),
+            );
+
+            // (a) Panel A's 4-statement SST repro:
+            //   1. TypeUse(unknown, *) on empty local_env
+            //   2. Nested Block([TypeDecl(record R = { x :: Int })]) (empty ctors)
+            //   3. Assign(m, ScopedModule(TypeUse(unknown2, *))) with empty local_env.ctors
+            //   4. NominalRecord("R", { x = 0 })
+            let panel_a_4stmt = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_wildcard(sym_unknown),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![mk_local_record("R")])),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(mod_with_unknown_wildcard.clone()),
+                        )),
+                        sp.clone(),
+                    ),
+                    nom_rec_r.clone(),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&panel_a_4stmt),
+                "R8-A-M1: 4-stmt SST with unknown wildcard + local record + ScopedModule wildcard must fail closed"
+            );
+
+            // (b) 3-stmt variant without ScopedModule: TypeUse(unknown, *) on empty
+            //     local_env followed by nested Block([TypeDecl(record R)]) and R { x = 0 }.
+            let wildcard_then_local_rec = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_wildcard(sym_unknown),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![mk_local_record("R")])),
+                        sp.clone(),
+                    ),
+                    nom_rec_r.clone(),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&wildcard_then_local_rec),
+                "R8-A-M1: unknown wildcard on empty env must set has_shadowed_type for later local record"
+            );
+
+            // (c) ScopedModule with unknown wildcard when local_env.ctors is empty
+            //     must still mark has_shadowed_type and clear local_env.decls.
+            let local_rec_then_mod_wildcard = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![mk_local_record("R")])),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(mod_with_unknown_wildcard),
+                        )),
+                        sp.clone(),
+                    ),
+                    nom_rec_r,
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&local_rec_then_mod_wildcard),
+                "R8-A-M1: ScopedModule unknown wildcard with empty local_env.ctors must fail closed on local record"
+            );
+
+            // (d) Unknown named import on empty local_env sets has_shadowed_ctor
+            //     unconditionally so a later local single-variant ADT ctor fails closed.
+            let unknown_ctor_then_local_adt = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    mk_unknown_named(sym_unknown, "U"),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![mk_local_adt("T", "Tag")])),
+                        sp.clone(),
+                    ),
+                    tag_call.clone(),
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&unknown_ctor_then_local_adt),
+                "R8-A-M1: unknown named import on empty env must set has_shadowed_ctor for later local ADT ctor"
+            );
+
+            // (e) ScopedModule propagating has_unknown_ctors when local_env is empty
+            //     sets has_shadowed_ctor unconditionally for a later local ADT ctor.
+            let mod_unknown_ctors_then_local_adt = Spanned::new(
+                SST::Base(Base::Block(vec![
+                    Spanned::new(
+                        SST::Base(Base::Assign(
+                            Box::new(Spanned::new(Pattern::Symbol(sym_m), sp.clone())),
+                            Box::new(mod_with_unknown_ctors),
+                        )),
+                        sp.clone(),
+                    ),
+                    Spanned::new(
+                        SST::Base(Base::Block(vec![mk_local_adt("T", "Tag")])),
+                        sp.clone(),
+                    ),
+                    tag_call,
+                ])),
+                sp.clone(),
+            );
+            assert!(
+                !u.is_non_expansive(&mod_unknown_ctors_then_local_adt),
+                "R8-A-M1: ScopedModule unknown_ctors on empty env must set has_shadowed_ctor for later local ADT ctor"
+            );
+        }
+
+        // 2. R8-B-L2: `collect_non_scoped_bound_syms` must record `imp.dict_sym`
+        //    and `TypeDecl` `check_sym` (enclosing scope) while ignoring arm-scoped
+        //    assignments inside `Base::Impl` method bodies and `Base::TypeDecl`
+        //    contract predicates.
+        {
+            let mk_assign_sym = |s: UniqueSymbol| {
+                Spanned::new(
+                    SST::Base(Base::Assign(
+                        Box::new(Spanned::new(Pattern::Symbol(s), sp.clone())),
+                        Box::new(Spanned::new(
+                            SST::Base(Base::Lit(Lit::Integer(1))),
+                            sp.clone(),
+                        )),
+                    )),
+                    sp.clone(),
+                )
+            };
+            let impl_stmt = Spanned::new(
+                SST::Base(Base::Impl(Box::new(ImplDecl {
+                    constraints: Vec::new(),
+                    trait_name: "Show".to_string(),
+                    trait_span: sp.clone(),
+                    target: Spanned::new(
+                        TypeExpr::Named("Int".to_string(), Vec::new()),
+                        sp.clone(),
+                    ),
+                    target_is_multi: false,
+                    effect: None,
+                    dict_sym: sym_dict,
+                    dict_field_name: "__impl_Show_Int".to_string(),
+                    methods: vec![("show".to_string(), sp.clone(), mk_assign_sym(sym_inner_a))],
+                }))),
+                sp.clone(),
+            );
+            let contract_td_stmt = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "Pos".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Contract {
+                        base: Spanned::new(
+                            TypeExpr::Named("Int".to_string(), Vec::new()),
+                            sp.clone(),
+                        ),
+                        predicate: Box::new(mk_assign_sym(sym_inner_b)),
+                        check_sym: sym_chk_c,
+                        check_field_name: "__contract_Pos".to_string(),
+                    },
+                }))),
+                sp.clone(),
+            );
+            let rec_contract_td_stmt = Spanned::new(
+                SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                    name: "RecPos".to_string(),
+                    params: Vec::new(),
+                    is_opaque: false,
+                    body: TypeDeclBody::Record {
+                        fields: Vec::new(),
+                        contract: Some(Box::new(RecordContract {
+                            predicate: Box::new(mk_assign_sym(sym_inner_c)),
+                            check_sym: sym_chk_r,
+                            check_field_name: "__contract_RecPos".to_string(),
+                        })),
+                    },
+                }))),
+                sp.clone(),
+            );
+
+            let mut steps = 0usize;
+            let mut out = Vec::new();
+            for st in [&impl_stmt, &contract_td_stmt, &rec_contract_td_stmt] {
+                collect_non_scoped_bound_syms(st, 0, &mut steps, &mut out)
+                    .expect("R8-B-L2: scanning Impl and TypeDecl must succeed");
+            }
+            assert_eq!(
+                out,
+                vec![sym_dict, sym_chk_c, sym_chk_r],
+                "R8-B-L2: collect_non_scoped_bound_syms must collect dict_sym and check_syms only, skipping arm-scoped method/predicate bindings"
             );
         }
     }
